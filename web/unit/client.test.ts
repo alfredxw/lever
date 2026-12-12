@@ -126,15 +126,18 @@ test("quiet successes suppress desktop alerts while attention and foreground res
     status: string,
     quiet: boolean,
     quietFailure = false,
+    customNotified = false,
   ) {
     observe({
       sequence: 1,
       type: "run",
       conversation,
-      run: { ...run, id, status, quiet, quietFailure },
+      run: { ...run, id, status, quiet, quietFailure, customNotified },
     });
   }
   result("routine", "completed", true);
+  result("custom-done", "completed", false, false, true);
+  result("custom-fail", "failed", false, false, true);
   result("delegated-fail", "failed", true, true);
   result("problem", "unknown", true);
   result("problem", "failed", true);
@@ -156,7 +159,7 @@ test("quiet successes suppress desktop alerts while attention and foreground res
       questions: [],
     },
   });
-  assert.deepEqual(kinds, ["unknown", "failed", "completed", "input"]);
+  assert.deepEqual(kinds, ["failed", "unknown", "failed", "completed", "input"]);
 
   assert.equal(
     shouldShowInAppNotice(

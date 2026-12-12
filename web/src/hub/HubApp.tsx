@@ -453,7 +453,7 @@ function Workbench({
           d.role !== "controller" &&
           !!d.node &&
           canUsePeerChat(d.node) &&
-          (d.online || !!d.node.cacheEpoch),
+          d.online,
       ),
     [list],
   );
@@ -771,7 +771,7 @@ function Workbench({
               {activePeerDevice.name} ·{" "}
               {activePeerDevice.draining
                 ? t("hub.device.status.draining")
-                : t("hub.device.offlineCache")}
+                : t("hub.device.status.offline")}
             </span>
           </div>
         )}

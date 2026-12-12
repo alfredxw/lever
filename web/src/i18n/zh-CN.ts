@@ -1181,6 +1181,8 @@ export const zhCN: Record<keyof typeof enUS, string> = {
   "plugins.ref": "分支、标签或 commit",
   "plugins.defaultBranch": "默认分支",
   "plugins.gitHint": "预览来源和启动命令后，确认使用这个版本。",
+  "plugins.localExecutableNotice":
+    "本地插件命令会以当前操作系统用户权限运行（无 OS 沙箱隔离），请仅安装你信任的插件包。",
   "plugins.preview": "预览插件",
   "plugins.preparingPreview": "正在读取插件包…",
   "plugins.reviewUpdate": "预览更新",
@@ -2097,7 +2099,7 @@ export const zhCN: Record<keyof typeof enUS, string> = {
   "plugins.directory": "插件目录",
   "plugins.chooseDirectory": "选择插件目录",
   "plugins.installHint":
-    "选择包含 lever-plugin.json 的本地目录。卸载会保留对话和源文件。",
+    "选择包含 lever-plugin.json 的本地目录。本地插件命令将以当前系统用户权限运行；卸载会保留对话和源文件。",
   "connections.mine": "我的连接",
   "connections.details": "运行时详情",
   "connections.connected": "已接入",
@@ -3514,9 +3516,27 @@ export const zhCN: Record<keyof typeof enUS, string> = {
   "settings.guardrails": "自动处理卡死与死循环",
   "settings.guardrailsDescription":
     "无在途工具且连续 15 分钟无响应时自动重启续跑一次；高频重复调用同一工具返回相同结果或错误时自动暂停或停止。休眠、审批与长跑命令自动豁免。",
-  "settings.keepAwakeAuto": "盯盘时自动防止休眠",
+  "settings.keepAwakeAuto": "防休眠策略",
   "settings.keepAwakeAutoDescription":
-    "有活跃的会话盯盘或前置检查脚本时，在轮询间隔期间自动阻止电脑空闲休眠（不影响息屏），全部停止 1 分钟后恢复。",
+    "控制电脑空闲时的自动唤醒策略（允许正常息屏锁屏；笔记本合盖仍会休眠）。",
+  "settings.keepAwakeModeOff": "关闭",
+  "settings.keepAwakeModeActive": "仅任务期",
+  "settings.keepAwakeModeRemoteAC": "插电远控",
+  "settings.keepAwakeModeAlways": "始终",
+  "settings.keepAwakeModeOffDescription":
+    "交由系统电源策略管理，不额外阻止空闲休眠。",
+  "settings.keepAwakeModeActiveDescription":
+    "仅在任务运行、等待审批、会话盯盘及完工后 5 分钟内防止空闲休眠（允许正常息屏锁屏）。",
+  "settings.keepAwakeModeRemoteACDescription":
+    "接通电源且启用远程访问时保持在线唤醒（允许正常息屏锁屏，合盖仍会休眠）；拔电切电池自动退回仅任务期保护。",
+  "settings.keepAwakeModeAlwaysDescription":
+    "无论插电还是使用电池都持续阻止空闲休眠（允许正常息屏锁屏，合盖仍会休眠）。",
+  "settings.keepAwakeStatusRemoteAC": "当前状态：已生效（插电远控待机中）。",
+  "settings.keepAwakeStatusAlways": "当前状态：已生效（始终保持唤醒）。",
+  "settings.keepAwakeStatusActive": "当前状态：已生效（任务或审批进行中）。",
+  "settings.keepAwakeStatusGrace": "当前状态：已生效（任务刚结束宽限期）。",
+  "settings.keepAwakeStatusBattery":
+    "当前状态：使用电池供电，待机唤醒已自动暂停。",
   "automations.sessionWatches": "会话盯盘",
   "chat.watch.interval": "每 {{count}} 分钟",
   "chat.watch.nextIn": "{{time}} 后巡检",
@@ -3548,13 +3568,6 @@ export const zhCN: Record<keyof typeof enUS, string> = {
   "settings.autoRetryUsageReset": "额度重置后自动唤醒",
   "settings.autoRetryUsageResetDescription":
     "订阅额度窗口触顶时自动等待额度重置时间点，并在重置后继续执行。",
-  "settings.sandboxAgent": "Agent 凭据隔离沙箱",
-  "settings.sandboxAgentDescription":
-    "使用系统沙箱（{{backend}}）阻止 Agent 进程读写 Lever 数据库、配对密钥与通道凭据，同时保持工作区与开发工具链可用。",
-  "settings.sandboxPlugin": "插件进程沙箱与网络白名单",
-  "settings.sandboxPluginDescription":
-    "隔离外部插件子进程的文件访问，并通过本地出口代理严格限制插件仅访问声明的 connectOrigins。",
-  "settings.sandboxUnsupported": "当前系统未检测到可用的 OS 沙箱后端（macOS Seatbelt / Linux bwrap）。",
   "permissionSetup.title": "选择默认权限模式",
   "permissionSetup.description":
     "首次启动时选择全局默认权限偏好，Lever 会在各个配置点自动对应到各运行时的等价权限级别。",
@@ -5108,8 +5121,11 @@ export const zhCN: Record<keyof typeof enUS, string> = {
   "tray.statusUnread": "{{count}} 条未读",
   "tray.statusIdle": "空闲",
   "tray.keepAwake": "保持电脑唤醒",
-  "tray.keepAwakeOn": "已开启防休眠，点击关闭",
-  "tray.keepAwakeOff": "点击防止电脑空闲休眠",
+  "tray.keepAwakeOn": "任务防休眠生效中 · 点击关闭",
+  "tray.keepAwakeOff": "点击始终保持电脑唤醒（不阻止息屏）",
+  "tray.keepAwakeRemoteAC": "插电远控防休眠中 · 点击暂停待机唤醒",
+  "tray.keepAwakeAlways": "已设为始终保持唤醒 · 点击恢复「插电远控」",
+  "tray.keepAwakeBattery": "当前使用电池（仅任务期唤醒）· 点击始终保持唤醒",
   "tray.settings": "菜单栏设置",
   "tray.openLever": "打开",
   "tray.quickTopicPlaceholder": "向 {{name}} 派发新话题…",
@@ -5141,11 +5157,11 @@ export const zhCN: Record<keyof typeof enUS, string> = {
   "settings.browserComputer": "浏览器与桌面",
   "settings.browserComputerDescription":
     "为当前宿主机开启浏览器访问与桌面控制（Computer Use），并按 Agent 单独授权。配置仅作用于当前设备。",
-  "settings.browserComputerBrowser": "浏览器控制 playwright agent-browser browser use",
-  "settings.browserComputerChrome": "连接我的 Chrome chrome-devtools remote debugging",
+  "settings.browserComputerBrowser": "浏览器控制 playwright agent-browser browser use 扩展 extension",
+  "settings.browserComputerChrome": "连接我的 Chrome chrome-devtools remote debugging EPERM 文件与文件夹",
   "settings.browserComputerProfiles": "内置浏览器配置 导入 cookie 登录态 profile chrome firefox edge brave arc",
   "settings.browserComputerDesktop": "桌面控制 computer use cua-driver 键鼠 截图",
-  "settings.browserComputerPermissions": "辅助功能 录屏 屏幕录制 系统权限",
+  "settings.browserComputerPermissions": "辅助功能 录屏 屏幕录制 文件与文件夹 完全磁盘访问 系统权限",
   "automation.peerReadOnlyBanner":
     "当前正在查看远端宿主设备。浏览器与桌面的总开关、连接检测与系统权限仅支持在宿主机本地操作。",
   "automation.status.off": "未开启",
@@ -5182,18 +5198,19 @@ export const zhCN: Record<keyof typeof enUS, string> = {
   "automation.browser.chromeModeDesc":
     "通过 Chrome 原生远程调试接入你正在使用的日常 Chrome，直接复用现有登录态与扩展（需本机安装 Node / npx）。",
   "automation.browser.playwrightModeDesc":
-    "由 Microsoft 官方 @playwright/mcp 托管独立浏览器与无障碍树快照，适合稳定表单、页面验收与 E2E 自动化（需 Node / npx）。",
+    "由 Microsoft 官方 @playwright/mcp 驱动，支持持久化独立浏览器（自动保留登录态、免系统权限）或通过官方 Chrome 扩展接入现有标签页（需 Node / npx）。",
   "automation.browser.agentBrowserModeDesc":
     "由 Vercel Labs agent-browser 驱动的高速浏览器自动化 MCP，Token 消耗更低，适合重度前端 QA 与高频浏览（需 Node / npx）。",
   "automation.browser.npxMissing": "缺少 npx",
   "automation.browser.npxMissingHint":
     "未在 PATH 中检测到 npx。请先安装 Node.js 后再启用或检测浏览器 MCP。",
   "automation.browser.chromeConnected": "Chrome 已连接",
+  "automation.browser.permissionRequired": "需系统授权",
   "automation.browser.pendingVerify": "待验证连接",
   "automation.browser.chromeDevtoolsDesc":
     "通过 Chrome 原生远程调试授权连接当前正在运行的真实 Chrome 浏览器。",
   "automation.browser.playwrightDesc":
-    "Microsoft 官方 Playwright MCP，通过无障碍树快照稳定操控独立受控浏览器。",
+    "Microsoft 官方 Playwright MCP，通过无障碍树快照稳定操控持久化独立浏览器或官方 Chrome 扩展。",
   "automation.browser.agentBrowserDesc":
     "Vercel Labs 出品的高速浏览器自动化 MCP，低 Token 占用并支持持久化登录态。",
   "automation.browser.mcpStepDesc":
@@ -5204,6 +5221,45 @@ export const zhCN: Record<keyof typeof enUS, string> = {
   "automation.browser.chromeStep2Title": "验证并接入 Lever",
   "automation.browser.chromeStep2Desc":
     "Lever 会通过 chrome-devtools-mcp 连接并探测可用工具，随后即可按 Agent 启用。",
+  "automation.browser.chromeMacPermissionTitle":
+    "macOS 拦截了对 Chrome 调试端口的访问",
+  "automation.browser.chromeMacPermissionDesc":
+    "请在「系统设置 → 隐私与安全性 → 文件与文件夹」中为 {{hostApp}} 开启 Google Chrome 权限；若列表未出现该应用，可在「完全磁盘访问权限」中勾选。授权后切回 Lever 将自动重新检测。",
+  "automation.browser.chromeMacHostFallback": "Lever（开发态为当前终端）",
+  "automation.browser.openFilesAndFolders": "打开「文件与文件夹」",
+  "automation.browser.openFullDiskAccess": "完全磁盘访问",
+  "automation.browser.switchToPlaywright": "改用 Playwright（免目录权限）",
+  "automation.browser.chromeRemoteDebuggingOffDesc":
+    "未检测到正在监听的 Chrome 远程调试端口。请确认 Chrome 正在运行，并已完成步骤 1 勾选允许远程调试后重新检测。",
+  "automation.browser.openedPrivacyToast":
+    "已打开 macOS 系统设置，授权后切回 Lever 将自动重新检测。",
+  "automation.browser.playwrightConnectionTitle": "连接方式",
+  "automation.browser.playwrightConnStandalone": "独立浏览器",
+  "automation.browser.playwrightConnExtension": "Chrome 扩展",
+  "automation.browser.playwrightConnStandaloneDesc":
+    "独立持久化浏览器会话，登录一次即可保留 Cookie，无需系统目录权限、不干扰日常 Chrome。",
+  "automation.browser.playwrightConnExtensionDesc":
+    "通过微软官方 Playwright 扩展接入当前日常 Chrome，免 macOS 文件目录权限，可按标签页分组精细授权。",
+  "automation.browser.playwrightExtStep1Title": "安装 Playwright Chrome 扩展",
+  "automation.browser.playwrightExtStep1Desc":
+    "在 Chrome / Edge 中安装微软官方扩展。首次连接时浏览器会打开授权页让你挑选要共享的标签页；如需跳过每次手动确认，可在下方保存扩展页面显示的 Token。",
+  "automation.browser.playwrightExtOpenStore": "前往 Chrome 应用商店",
+  "automation.browser.playwrightExtOpenDocs": "官方扩展说明",
+  "automation.browser.playwrightTokenOptional": "可选",
+  "automation.browser.playwrightTokenSaved": "已安全保存",
+  "automation.browser.playwrightTokenPlaceholder":
+    "可选：粘贴扩展中的 PLAYWRIGHT_MCP_EXTENSION_TOKEN",
+  "automation.browser.playwrightTokenSavedPlaceholder":
+    "已安全保存（留空保持不变，输入新值可替换）",
+  "automation.browser.playwrightTokenSave": "保存",
+  "automation.browser.playwrightTokenClear": "清除",
+  "automation.browser.playwrightTokenSavedToast":
+    "已安全保存 Playwright 扩展 Token。",
+  "automation.browser.playwrightTokenClearedToast":
+    "已清除 Playwright 扩展 Token。",
+  "automation.browser.playwrightExtStep2Title": "验证并接入 Lever",
+  "automation.browser.playwrightExtStep2Desc":
+    "Lever 会以 --extension 模式启动并探测 Playwright MCP，随后即可按 Agent 启用。",
   "automation.browser.verifyAndConnect": "检测并接入",
   "automation.browser.chromeBudgetNote":
     "提示：chrome-devtools-mcp 暴露的工具 schema 相对较大，仅建议为真正需要复用日常 Chrome 的 Agent 开启。",

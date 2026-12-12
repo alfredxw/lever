@@ -76,7 +76,7 @@ type NodeRequest = <T>(
   body?: unknown,
 ) => Promise<T>;
 let requestOnDevice: NodeRequest | undefined;
-export function bindMobileNodeRequests(request: NodeRequest) {
+export function bindMobileNodeRequests(request: NodeRequest | undefined) {
   requestOnDevice = request;
 }
 export type HttpMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
@@ -711,6 +711,9 @@ export function connectEvents(_after: number, onEvent?: (event: Event) => void) 
     }
     if (event.type === "script-decision") {
       void queryClient.invalidateQueries({ queryKey: ["script-decisions"] });
+      return;
+    }
+    if (event.type === "script-notification") {
       return;
     }
     if (event.type === "task-reminder-settings") {

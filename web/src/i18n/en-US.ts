@@ -1226,6 +1226,8 @@ export const enUS = {
   "plugins.defaultBranch": "Default branch",
   "plugins.gitHint":
     "Review the source and launch commands before applying this version.",
+  "plugins.localExecutableNotice":
+    "Local plugin commands run with your current OS user permissions without an OS sandbox. Only install packages you trust.",
   "plugins.preview": "Preview plugin",
   "plugins.preparingPreview": "Reading package…",
   "plugins.reviewUpdate": "Review update",
@@ -2183,7 +2185,7 @@ export const enUS = {
   "plugins.directory": "Plugin directory",
   "plugins.chooseDirectory": "Choose plugin directory",
   "plugins.installHint":
-    "Choose a local directory containing lever-plugin.json. Uninstalling keeps conversations and source files.",
+    "Choose a local directory containing lever-plugin.json. Local plugin commands run with your OS user permissions; uninstalling keeps conversations and source files.",
   "connections.mine": "My connections",
   "connections.details": "Runtime details",
   "connections.connected": "Connected",
@@ -3650,9 +3652,28 @@ export const enUS = {
   "settings.guardrails": "Stop stalled or looping runs",
   "settings.guardrailsDescription":
     "Restart and retry once after 15 minutes of silence with no active tools, and pause or stop tight identical tool loops. Host sleep, approvals, and running tools are exempt.",
-  "settings.keepAwakeAuto": "Keep computer awake during watches",
+  "settings.keepAwakeAuto": "Keep computer awake",
   "settings.keepAwakeAutoDescription":
-    "Prevent idle sleep between active session watch checks and pre-run hooks (display sleep unaffected), releasing 1 minute after watches stop.",
+    "Control idle sleep prevention while allowing normal display sleep and screen lock (closing a laptop lid still sleeps).",
+  "settings.keepAwakeModeOff": "Off",
+  "settings.keepAwakeModeActive": "Tasks",
+  "settings.keepAwakeModeRemoteAC": "Remote (AC)",
+  "settings.keepAwakeModeAlways": "Always",
+  "settings.keepAwakeModeOffDescription":
+    "Follow the system power plan without extra idle sleep prevention.",
+  "settings.keepAwakeModeActiveDescription":
+    "Prevent idle sleep during active runs, pending approvals, session watches, and for 5 minutes after a run finishes (display sleep unaffected).",
+  "settings.keepAwakeModeRemoteACDescription":
+    "Stay awake while plugged into AC power with remote access enabled (display sleep and lock unaffected; closing the lid still sleeps). Automatically falls back to active tasks only on battery.",
+  "settings.keepAwakeModeAlwaysDescription":
+    "Prevent idle sleep on both AC power and battery (display sleep and lock unaffected; closing the lid still sleeps).",
+  "settings.keepAwakeStatusRemoteAC":
+    "Active now (plugged in for remote access).",
+  "settings.keepAwakeStatusAlways": "Active now (always awake).",
+  "settings.keepAwakeStatusActive": "Active now (run or approval in progress).",
+  "settings.keepAwakeStatusGrace": "Active now (post-run grace period).",
+  "settings.keepAwakeStatusBattery":
+    "On battery — standby keep-awake paused automatically.",
   "automations.sessionWatches": "Session watches",
   "chat.watch.interval": "Every {{count}}m",
   "chat.watch.nextIn": "Next in {{time}}",
@@ -3685,13 +3706,6 @@ export const enUS = {
   "settings.autoRetryUsageReset": "Wake on usage reset",
   "settings.autoRetryUsageResetDescription":
     "Wait until the provider usage window resets after hitting a subscription limit, then resume automatically.",
-  "settings.sandboxAgent": "Agent credential sandbox",
-  "settings.sandboxAgentDescription":
-    "Isolate Agent processes with the OS sandbox ({{backend}}) so they cannot read or modify Lever’s database, pairing keys, or channel tokens.",
-  "settings.sandboxPlugin": "Plugin sandbox & egress allowlist",
-  "settings.sandboxPluginDescription":
-    "Isolate external plugin stdio backends and enforce declared connectOrigins through an authenticated loopback egress proxy.",
-  "settings.sandboxUnsupported": "No supported OS sandbox backend detected (macOS Seatbelt / Linux bwrap).",
   "permissionSetup.title": "Choose default permission mode",
   "permissionSetup.description":
     "Pick your default permission preference on first launch. Lever maps it to the equivalent permission level for each runtime across configuration points.",
@@ -5309,8 +5323,12 @@ export const enUS = {
   "tray.statusUnread": "{{count}} unread",
   "tray.statusIdle": "Idle",
   "tray.keepAwake": "Keep computer awake",
-  "tray.keepAwakeOn": "Preventing idle sleep (click to turn off)",
-  "tray.keepAwakeOff": "Prevent idle sleep while Agents run",
+  "tray.keepAwakeOn": "Preventing idle sleep during tasks · Click to turn off",
+  "tray.keepAwakeOff": "Click to keep computer awake (display sleep unaffected)",
+  "tray.keepAwakeRemoteAC":
+    "Awake on AC for remote access · Click to pause standby",
+  "tray.keepAwakeAlways": "Always keeping awake · Click to restore Remote (AC)",
+  "tray.keepAwakeBattery": "On battery (tasks only) · Click to keep awake always",
   "tray.settings": "Menu bar settings",
   "tray.openLever": "Open",
   "tray.quickTopicPlaceholder": "New Topic for {{name}}…",
@@ -5342,11 +5360,11 @@ export const enUS = {
   "settings.browserComputer": "Browser & desktop",
   "settings.browserComputerDescription":
     "Enable browser control and desktop Computer Use for this host machine, and pick which Agents can use them.",
-  "settings.browserComputerBrowser": "browser control playwright agent-browser browser use",
-  "settings.browserComputerChrome": "connect my chrome chrome-devtools remote debugging",
+  "settings.browserComputerBrowser": "browser control playwright agent-browser browser use extension",
+  "settings.browserComputerChrome": "connect my chrome chrome-devtools remote debugging EPERM files and folders",
   "settings.browserComputerProfiles": "built-in browser profiles import cookies session chrome firefox edge brave arc",
   "settings.browserComputerDesktop": "desktop control computer use cua-driver screen mouse keyboard",
-  "settings.browserComputerPermissions": "accessibility screen recording system privacy permissions",
+  "settings.browserComputerPermissions": "accessibility screen recording files and folders full disk access system privacy permissions",
   "automation.peerReadOnlyBanner":
     "You are viewing a paired remote host. Host switches, connection probes, and OS privacy settings can only be changed directly on that machine.",
   "automation.status.off": "Off",
@@ -5383,18 +5401,19 @@ export const enUS = {
   "automation.browser.chromeModeDesc":
     "Attach to your running daily Chrome via Chrome’s native remote debugging approval to reuse existing sessions and extensions (requires Node / npx).",
   "automation.browser.playwrightModeDesc":
-    "Managed by Microsoft’s official @playwright/mcp with isolated browser instances and accessibility snapshots for reliable forms and E2E flows (requires Node / npx).",
+    "Powered by Microsoft’s official @playwright/mcp: use a persistent standalone browser (keeps logins without OS folder permissions) or attach to existing Chrome tabs via the official extension (requires Node / npx).",
   "automation.browser.agentBrowserModeDesc":
     "Fast browser automation MCP from Vercel Labs with low token overhead, suited for heavy frontend QA and frequent browsing (requires Node / npx).",
   "automation.browser.npxMissing": "npx missing",
   "automation.browser.npxMissingHint":
     "npx was not found in PATH. Install Node.js before enabling or probing browser MCP servers.",
   "automation.browser.chromeConnected": "Chrome connected",
+  "automation.browser.permissionRequired": "Permission needed",
   "automation.browser.pendingVerify": "Pending verification",
   "automation.browser.chromeDevtoolsDesc":
     "Connect to your running Chrome browser via Chrome’s native remote debugging approval.",
   "automation.browser.playwrightDesc":
-    "Official Microsoft Playwright MCP for reliable isolated browser automation via accessibility snapshots.",
+    "Official Microsoft Playwright MCP for persistent standalone automation or Chrome extension bridge.",
   "automation.browser.agentBrowserDesc":
     "High-speed browser automation MCP from Vercel Labs with low token overhead and persistent auth.",
   "automation.browser.mcpStepDesc":
@@ -5405,6 +5424,46 @@ export const enUS = {
   "automation.browser.chromeStep2Title": "Verify and connect to Lever",
   "automation.browser.chromeStep2Desc":
     "Lever connects through chrome-devtools-mcp and probes available tools so you can assign it per Agent.",
+  "automation.browser.chromeMacPermissionTitle":
+    "macOS blocked access to Chrome’s debugging port",
+  "automation.browser.chromeMacPermissionDesc":
+    "Grant {{hostApp}} access to Google Chrome in System Settings → Privacy & Security → Files & Folders (or enable it under Full Disk Access if it is not listed). Return to Lever after granting access to recheck automatically.",
+  "automation.browser.chromeMacHostFallback": "Lever (or your terminal in dev mode)",
+  "automation.browser.openFilesAndFolders": "Open Files & Folders",
+  "automation.browser.openFullDiskAccess": "Full Disk Access",
+  "automation.browser.switchToPlaywright": "Switch to Playwright",
+  "automation.browser.chromeRemoteDebuggingOffDesc":
+    "No active Chrome remote debugging port was detected. Keep Chrome open, enable remote debugging in Step 1, and click Recheck.",
+  "automation.browser.openedPrivacyToast":
+    "Opened macOS System Settings. Return to Lever after granting access to recheck automatically.",
+  "automation.browser.playwrightConnectionTitle": "Connection",
+  "automation.browser.playwrightConnStandalone": "Standalone",
+  "automation.browser.playwrightConnExtension": "Chrome extension",
+  "automation.browser.playwrightConnStandaloneDesc":
+    "Dedicated persistent browser profile that keeps logins across turns, without touching your daily Chrome or needing OS folder permissions.",
+  "automation.browser.playwrightConnExtensionDesc":
+    "Attach to your running Chrome via Microsoft’s official Playwright Extension without macOS folder permissions, with per-tab-group approval.",
+  "automation.browser.playwrightExtStep1Title":
+    "Install the Playwright Chrome extension",
+  "automation.browser.playwrightExtStep1Desc":
+    "Install Microsoft’s official extension in Chrome or Edge. Chrome will open a tab-picker approval page on first connection, or save the extension token below to connect automatically.",
+  "automation.browser.playwrightExtOpenStore": "Open Chrome Web Store",
+  "automation.browser.playwrightExtOpenDocs": "Extension docs",
+  "automation.browser.playwrightTokenOptional": "Optional",
+  "automation.browser.playwrightTokenSaved": "Saved securely",
+  "automation.browser.playwrightTokenPlaceholder":
+    "Optional: paste PLAYWRIGHT_MCP_EXTENSION_TOKEN from the extension",
+  "automation.browser.playwrightTokenSavedPlaceholder":
+    "Saved securely (leave blank to keep, or enter a new value)",
+  "automation.browser.playwrightTokenSave": "Save",
+  "automation.browser.playwrightTokenClear": "Clear",
+  "automation.browser.playwrightTokenSavedToast":
+    "Saved Playwright extension token securely.",
+  "automation.browser.playwrightTokenClearedToast":
+    "Cleared Playwright extension token.",
+  "automation.browser.playwrightExtStep2Title": "Verify and connect to Lever",
+  "automation.browser.playwrightExtStep2Desc":
+    "Lever launches and probes Playwright MCP with --extension so you can assign it per Agent.",
   "automation.browser.verifyAndConnect": "Verify & connect",
   "automation.browser.chromeBudgetNote":
     "Note: chrome-devtools-mcp exposes a relatively large tool schema. Enable it only on Agents that need your daily Chrome session.",

@@ -8,6 +8,14 @@ Lever 仅在此记录用户有明确感知的重大功能、重要不兼容或�
 
 ## [Unreleased]
 
+### 新增
+
+- **移动端与 Hub Web 支持远程实时刷新 Provider 模型列表**：手机端（iOS / Android）与 Hub Web 的模型选择器及 Agent 配置页新增刷新入口，可按当前或全部 Provider 触发桌面端实时拉取最新模型并立即选用（覆盖 Codex、Claude Code、Antigravity、Pi、ACP 等全部运行时），同时修复桌面端多目录缓存覆盖新列表、慢 Provider 刷新超时以及 Android 模型拉取路径错误与 12 条截断问题。
+
+### 变更
+
+- **移除自研 OS 进程沙箱与插件出口代理，统一收敛安全边界**：移除「设置 → 通用」中的自研 Agent/插件 OS 沙箱开关与本地出口代理；Agent 隔离完全委托各运行时原生沙箱与 Git Worktree，前端插件视图保持独立端口 iframe 沙箱与 CSP `connectOrigins` 限制，本地可执行插件改为安装预览显式风险提示并自动剥离 Lever 控制面环境变量，同时新增根目录 `SECURITY.md` 说明安全模型。
+
 ## [0.5.0] - 2026-12-10
 
 ### 简要说明

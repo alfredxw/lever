@@ -27,7 +27,6 @@ import type {
   SessionRuns,
   SessionView,
   TopicSource,
-  WorksSnapshot,
 } from "./types.gen.ts";
 
 export type PeerNodeConfig = {
@@ -58,15 +57,6 @@ let composerMetaCache: {
   at: number;
 } | null = null;
 let composerMetaInflight = new Map<string, Promise<ComposerMeta | null>>();
-let worksSnapshotCache: {
-  nodeId: string;
-  data: WorksSnapshot;
-  at: number;
-} | null = null;
-let worksSnapshotInflight: {
-  nodeId: string;
-  promise: Promise<WorksSnapshot | null>;
-} | null = null;
 let knownAgentIds: string[] = [];
 let knownChatAgents = new Map<string, string>();
 let cachedRuns = new Map<string, Run>();
@@ -79,8 +69,6 @@ export function setPeerNode(config: PeerNodeConfig | null) {
   if (prevId !== nextId) {
     composerMetaCache = null;
     composerMetaInflight.clear();
-    worksSnapshotCache = null;
-    worksSnapshotInflight = null;
     knownAgentIds = [];
     knownChatAgents.clear();
     cachedRuns.clear();
@@ -107,14 +95,6 @@ export function apiUrl(path: string): string {
     return `/api${path}`;
   }
   return `${apiBaseUrl()}${path}`;
-}
-
-export function peerEventsUrl(after: number | string): string {
-  const cursor = encodeURIComponent(String(after));
-  if (!activePeer) {
-    return `/api/events?scope=local&live=1&toolOutput=lazy&after=${cursor}`;
-  }
-  return `${apiBaseUrl()}/events?live=1&toolOutput=lazy&after=${cursor}`;
 }
 
 export interface PeerRealtimeConfig {
@@ -342,7 +322,13 @@ async function fetchComposerMeta(
   peer: PeerNodeConfig,
   rawRequest: RawApiCaller,
   queryClient: QueryClient,
-  options?: { agentId?: string; provider?: string; force?: boolean },
+  options?: {
+    agentId?: string;
+    provider?: string;
+    force?: boolean;
+    refresh?: boolean;
+    signal?: AbortSignal;
+  },
 ): Promise<ComposerMeta | null> {
   const overview = queryClient.getQueryData<Overview>(["overview"]);
   const agents = overview?.agents ?? [];
@@ -354,9 +340,11 @@ async function fetchComposerMeta(
   if (!targetAgentId) return null;
 
   const provider = options?.provider ?? "";
+  const refresh = options?.refresh === true;
   const cacheKey = `${peer.nodeId}:${targetAgentId}:${provider}`;
   if (
     !options?.force &&
+    !refresh &&
     composerMetaCache &&
     composerMetaCache.nodeId === peer.nodeId &&
     (composerMetaCache.key === cacheKey || (!options?.agentId && !provider)) &&
@@ -365,10 +353,14 @@ async function fetchComposerMeta(
     return composerMetaCache.data;
   }
 
-  const inflight = !options?.force && composerMetaInflight.get(cacheKey);
+  const inflightKey = refresh ? `${cacheKey}:refresh` : cacheKey;
+  const inflight = !options?.force && composerMetaInflight.get(inflightKey);
   if (inflight) return inflight;
 
-  const query = provider ? `?provider=${encodeURIComponent(provider)}` : "";
+  const qs = new URLSearchParams();
+  if (provider) qs.set("provider", provider);
+  if (refresh) qs.set("refresh", "true");
+  const query = qs.toString() ? `?${qs.toString()}` : "";
   const promise = rawRequest<ComposerMeta>(
     nodeSubPath(
       peer.nodeId,
@@ -376,6 +368,7 @@ async function fetchComposerMeta(
     ),
     undefined,
     "GET",
+    options?.signal,
   )
     .then((data) => {
       if (activePeer?.nodeId === peer.nodeId) {
@@ -388,11 +381,14 @@ async function fetchComposerMeta(
       }
       return data;
     })
-    .catch(() => null)
+    .catch((err) => {
+      if (refresh) throw err;
+      return null;
+    })
     .finally(() => {
-      composerMetaInflight.delete(cacheKey);
+      composerMetaInflight.delete(inflightKey);
     });
-  composerMetaInflight.set(cacheKey, promise);
+  composerMetaInflight.set(inflightKey, promise);
   return promise;
 }
 
@@ -485,7 +481,7 @@ export async function peerApi<T>(
         waitForUsageReset: true,
       },
       guardrailSettings: { enabled: true },
-      keepAwakeSettings: { enabled: true },
+      keepAwakeSettings: { enabled: true, mode: "remote_ac" },
       changeActionSettings: raw.changeActionSettings ?? {
         customized: false,
         actions: [],
@@ -917,22 +913,45 @@ export async function peerApi<T>(
   if (httpMethod === "GET" && modelsMatch) {
     const providerId = decodeURIComponent(modelsMatch[1]);
     const refresh = params.get("refresh") === "true";
+    if (refresh) {
+      if (!peer.node.online) {
+        throw Object.assign(
+          new Error("Target computer is offline and cannot refresh models."),
+          { status: 503 },
+        );
+      }
+      if (!peer.node.features?.includes("model_refresh_v1")) {
+        throw Object.assign(
+          new Error(
+            "Update Lever Desktop on this computer to refresh models remotely.",
+          ),
+          { status: 426, code: "model_refresh_unsupported" },
+        );
+      }
+    }
     const meta = await fetchComposerMeta(peer, rawRequest, queryClient, {
+      provider: refresh ? providerId : undefined,
       force: refresh,
+      refresh,
+      signal,
     });
     const catalog = meta?.providers?.find((p) => p.id === providerId);
     if (catalog) return mapCatalog(catalog) as T;
 
     if (isAdmin) {
+      const q = refresh ? "?refresh=true" : "";
       const models = await rawRequest<ModelInfo[]>(
         nodeSubPath(
           peer.nodeId,
-          `/providers/${encodeURIComponent(providerId)}/models`,
+          `/providers/${encodeURIComponent(providerId)}/models${q}`,
         ),
         undefined,
         "GET",
         signal,
-      ).catch(() => []);
+      ).catch((err) => {
+        if (refresh) throw err;
+        return [] as ModelInfo[];
+      });
       const fallback: Catalog = {
         provider: providerId,
         models: Array.isArray(models) ? models : [],
@@ -1119,7 +1138,7 @@ export async function peerApi<T>(
     ).catch(() => [] as T);
   }
 
-  // 16b. Works (tasks, notes, deadlines, triage, settings) with offline hot-cache projection
+  // 16b. Works (tasks, notes, deadlines, triage, settings)
   const isWorksRead =
     httpMethod === "GET" &&
     (pathname.startsWith("/tasks/") ||
@@ -1142,21 +1161,7 @@ export async function peerApi<T>(
           return [];
       }
     };
-    if (!canWorkspace) {
-      return emptyForWorks() as T;
-    }
-    if (!peer.node.online) {
-      if (/^\/tasks\/notes\/[^/]+$/.test(pathname) && pathname !== "/tasks/notes/bookmark" && pathname !== "/tasks/notes/references") {
-        return rawRequest<T>(nodeSubPath(peer.nodeId, path), undefined, "GET", signal);
-      }
-      if (pathname === "/tasks/board/references" || pathname === "/tasks/notes/references" || pathname === "/tasks/triage/capabilities") {
-        return [] as T;
-      }
-      const snap = await loadCachedWorksSnapshot(peer.nodeId, rawRequest, signal);
-      if (snap) {
-        const projected = projectWorksSnapshot(pathname, snap);
-        if (projected !== undefined) return projected as T;
-      }
+    if (!canWorkspace || !peer.node.online) {
       return emptyForWorks() as T;
     }
     return rawRequest<T>(nodeSubPath(peer.nodeId, path), undefined, "GET", signal);
@@ -1236,68 +1241,4 @@ export async function peerApi<T>(
 
   // 18. Default pass-through to /api/nodes/{nodeId}{path}
   return rawRequest<T>(nodeSubPath(peer.nodeId, path), body, httpMethod, signal);
-}
-
-async function loadCachedWorksSnapshot(
-  nodeId: string,
-  rawRequest: RawApiCaller,
-  signal: AbortSignal | undefined,
-): Promise<WorksSnapshot | null> {
-  if (
-    worksSnapshotCache &&
-    worksSnapshotCache.nodeId === nodeId &&
-    Date.now() - worksSnapshotCache.at < 5_000
-  ) {
-    return worksSnapshotCache.data;
-  }
-  if (worksSnapshotInflight && worksSnapshotInflight.nodeId === nodeId) {
-    return worksSnapshotInflight.promise;
-  }
-  const promise = rawRequest<WorksSnapshot>(
-    nodeSubPath(nodeId, "/tasks/snapshot"),
-    undefined,
-    "GET",
-    signal,
-  )
-    .then((data) => {
-      worksSnapshotCache = { nodeId, data, at: Date.now() };
-      return data;
-    })
-    .catch(() => null)
-    .finally(() => {
-      if (worksSnapshotInflight?.promise === promise) {
-        worksSnapshotInflight = null;
-      }
-    });
-  worksSnapshotInflight = { nodeId, promise };
-  return promise;
-}
-
-function projectWorksSnapshot(pathname: string, snap: WorksSnapshot): unknown {
-  switch (pathname) {
-    case "/tasks/snapshot":
-      return snap;
-    case "/tasks/notes":
-      return snap.notes ?? [];
-    case "/tasks/issues":
-      return snap.issues ?? [];
-    case "/tasks/views":
-      return snap.views ?? [];
-    case "/tasks/sources":
-      return snap.sources ?? [];
-    case "/tasks/notes/bookmark":
-      return { noteId: snap.bookmarkNoteId ?? "" };
-    case "/tasks/triage/latest":
-      return snap.triageSnapshot ?? null;
-    case "/settings/task-reminders":
-      return snap.reminderSettings ?? { defaultRemindOffsets: [30], allDayReminderTime: "09:00" };
-    case "/settings/task-dispatch":
-      return snap.dispatchSettings ?? {};
-    default:
-      if (pathname.startsWith("/tasks/issues/")) {
-        const id = decodeURIComponent(pathname.slice("/tasks/issues/".length));
-        return (snap.issues ?? []).find((item) => item.id === id);
-      }
-      return undefined;
-  }
 }

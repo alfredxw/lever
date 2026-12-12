@@ -63,7 +63,7 @@ export function observeAgentNotifications(
       event.type === "run" &&
       run &&
       !run.superseded &&
-      ((!run.quiet && run.status === "completed") ||
+      ((!run.quiet && !run.customNotified && run.status === "completed") ||
         (!run.quietFailure && run.status === "failed") ||
         (run.quiet && run.status === "unknown"))
     ) {

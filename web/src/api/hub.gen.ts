@@ -45,11 +45,6 @@ export interface NodeOverview {
   cursor: number /* int64 */;
   syncCursor?: SyncCursor;
 }
-export interface CacheIndex {
-  NodeOverview: NodeOverview;
-  revisions: { [key: string]: number /* int64 */};
-  sessionRevisions?: { [key: string]: number /* int64 */};
-}
 export interface PeerComparison {
   results: ComparisonResult[];
   requests: Request[];
@@ -206,6 +201,7 @@ export interface ComposerMeta {
   providers: ProviderCatalog[];
   starredModels: { [key: string]: string[]};
   skills: Reference[];
+  providerErrors?: { [key: string]: string};
 }
 export interface Group {
   id: string;
@@ -357,6 +353,8 @@ export interface PushNotice {
   allowOptionId?: string;
   denyOptionId?: string;
   kind: string;
+  subKind?: string;
+  noticeId?: string;
   deviceName?: string;
   agentId?: string;
   agentName?: string;
@@ -413,6 +411,27 @@ export interface LiveRunItem {
   startedAt?: number /* int64 */;
   finishedAt?: number /* int64 */;
 }
+/**
+ * PushNoticeEvent is a lightweight, privacy-filtered notification emitted by a
+ * Host over the tunnel control stream when a push-worthy event occurs.
+ */
+export interface PushNoticeEvent {
+  eventId: string;
+  eventSeq?: number /* int64 */;
+  kind: string; // "request" | "result" | "failure"
+  subKind?: string; // "approval" | "question" | "completed" | "failed" | "interrupted" | "guardrail_loop_paused" | "guardrail_loop_stopped" | "guardrail_stall" | "script_notice"
+  chatId: string;
+  sessionId?: string;
+  runId?: string;
+  requestId?: string;
+  agentId?: string;
+  agentName?: string;
+  sessionTitle?: string;
+  title?: string;
+  allowOptionId?: string;
+  denyOptionId?: string;
+  createdAt?: number /* int64 */;
+}
 export interface Frame {
   features?: string[];
   tunnelId?: string;
@@ -435,11 +454,13 @@ export interface Frame {
   epoch?: string;
   base?: number /* int64 */;
   version?: number /* int64 */;
+  ackSeq?: number /* int64 */;
   full?: boolean;
   changes?: Change[];
   readMarks?: ReadMark[];
   clearMarks?: ClearMark[];
   liveRuns?: LiveRunItem[];
+  pushNotices?: PushNoticeEvent[];
 }
 export interface ChatRef {
   deviceId: string;
@@ -481,6 +502,7 @@ export interface Intent {
   steerRunId?: string;
   afterRunIds?: string[];
   editRunId?: string;
+  replaceRunId?: string;
   handoffFromSessionId?: string;
   referenceSource?: boolean;
   quiet?: boolean;
@@ -526,7 +548,6 @@ export const FeatureDelegationTargets = "delegation_targets_v1";
 export const FeatureDelegate = "delegation_v1";
 export const FeatureManage = "agent_manage_v1";
 export const FeatureGit = "git_v1";
-export const FeatureHotCache = "hot_cache_v1";
 export const FeaturePeer = "peer_v1";
 export const FeatureTunnel = "tunnel_v1";
 export const FeatureFiles = "fs_v1";
@@ -535,9 +556,11 @@ export const FeatureWorks = "works_v1";
 export const FeatureAutomations = "automations_v1";
 export const FeatureMailbox = "mailbox_v1";
 export const FeatureLiveRuns = "live_runs_v1";
+export const FeaturePushNotices = "push_notices_v1";
 export const FeatureClearSync = "clear_sync_v1";
 export const FeatureUsage = "usage_v1";
-export type Feature = typeof FeatureWorkspaceAssets | typeof FeatureAgentSkills | typeof FeatureHealth | typeof FeatureChatControls | typeof FeatureTerminal | typeof FeatureTerminalV2 | typeof FeatureDelegationTargets | typeof FeatureDelegate | typeof FeatureManage | typeof FeatureGit | typeof FeatureHotCache | typeof FeaturePeer | typeof FeatureTunnel | typeof FeatureFiles | typeof FeatureHostFiles | typeof FeatureWorks | typeof FeatureAutomations | typeof FeatureMailbox | typeof FeatureLiveRuns | typeof FeatureClearSync | typeof FeatureUsage;
+export const FeatureModelRefresh = "model_refresh_v1";
+export type Feature = typeof FeatureWorkspaceAssets | typeof FeatureAgentSkills | typeof FeatureHealth | typeof FeatureChatControls | typeof FeatureTerminal | typeof FeatureTerminalV2 | typeof FeatureDelegationTargets | typeof FeatureDelegate | typeof FeatureManage | typeof FeatureGit | typeof FeaturePeer | typeof FeatureTunnel | typeof FeatureFiles | typeof FeatureHostFiles | typeof FeatureWorks | typeof FeatureAutomations | typeof FeatureMailbox | typeof FeatureLiveRuns | typeof FeaturePushNotices | typeof FeatureClearSync | typeof FeatureUsage | typeof FeatureModelRefresh;
 export interface BrowseRootInfo {
   id: string;
   name: string;
@@ -547,9 +570,6 @@ export interface NodeDescriptor {
   lanAddrs?: string[];
   leverVersion?: string;
   delegationEnabled?: boolean;
-  cacheEpoch?: string;
-  cacheRevision?: number /* int64 */;
-  worksRevision?: number /* int64 */;
   nodeId: string;
   publicKey: string /* []byte */;
   name: string;

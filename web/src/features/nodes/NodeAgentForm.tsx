@@ -7,6 +7,7 @@ import {
   FolderPlus,
   Laptop,
   Pencil,
+  RefreshCw,
   Server,
   Terminal,
   Trash2,
@@ -372,6 +373,17 @@ export function NodeAgentForm({
         `/providers/${encodeURIComponent(provider)}/models`,
       ),
   });
+  const supportsModelRefresh = node.features.includes("model_refresh_v1");
+  const refreshModels = useMutation({
+    mutationFn: (targetProvider: string) =>
+      nodeApi<ModelInfo[]>(
+        id,
+        `/providers/${encodeURIComponent(targetProvider)}/models?refresh=true`,
+      ),
+    onSuccess: (fresh, targetProvider) => {
+      qc.setQueryData(["node", id, "models", targetProvider], fresh);
+    },
+  });
 
   const activeProviderChoice = availableProviders.find(
     (p) => p.id === provider,
@@ -705,8 +717,47 @@ export function NodeAgentForm({
                   </SelectContent>
                 </Select>
               )}
+              {!!provider && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-sm"
+                  aria-label="刷新模型列表"
+                  title={
+                    !node.online
+                      ? "电脑离线，无法刷新模型列表"
+                      : !supportsModelRefresh
+                        ? "请升级桌面端 Lever 以支持远程刷新模型列表"
+                        : "刷新模型列表"
+                  }
+                  disabled={
+                    !node.online ||
+                    !supportsModelRefresh ||
+                    refreshModels.isPending
+                  }
+                  onClick={() => refreshModels.mutate(provider)}
+                >
+                  <RefreshCw
+                    className={
+                      refreshModels.isPending
+                        ? "size-3.5 animate-spin"
+                        : "size-3.5"
+                    }
+                  />
+                </Button>
+              )}
             </div>
           </div>
+          {refreshModels.error && (
+            <ErrorNotice
+              error={refreshModels.error}
+              retry={
+                provider && node.online && supportsModelRefresh
+                  ? () => refreshModels.mutate(provider)
+                  : undefined
+              }
+            />
+          )}
 
           {efforts.length > 0 && (
             <div className="profile-panel-row is-responsive">

@@ -695,6 +695,7 @@ export interface ViewContribution {
 export interface ViewBackend {
   driver: 'action-stdio-v1';
   command: string;
+  timeoutSeconds?: number /* int */;
 }
 export interface PluginViewSession {
   url: string;
@@ -902,6 +903,11 @@ export interface TaskNote {
    * because concurrent changes on the Host were merged into it.
    */
   merged?: boolean;
+  /**
+   * Force bypasses optimistic version conflict checking when explicitly
+   * chosen by a client resolving a conflict.
+   */
+  force?: boolean;
 }
 export interface TaskNoteBase {
   title: string;
@@ -1793,8 +1799,17 @@ export interface AutoRetrySettings {
 export interface GuardrailSettings {
   enabled: boolean;
 }
+export type KeepAwakeMode = string;
+export const KeepAwakeOff: KeepAwakeMode = "off";
+export const KeepAwakeActive: KeepAwakeMode = "active";
+export const KeepAwakeRemoteAC: KeepAwakeMode = "remote_ac";
+export const KeepAwakeAlways: KeepAwakeMode = "always";
 export interface KeepAwakeSettings {
   enabled: boolean;
+  mode?: 'off' | 'active' | 'remote_ac' | 'always';
+  active?: boolean;
+  reason?: string;
+  onAcPower?: boolean;
 }
 /**
  * RunGuardrail records why Lever's runtime watchdog stopped or paused a run.
@@ -2105,6 +2120,7 @@ export interface MCPProbeResult {
   ok: boolean;
   probedAt: string;
   error?: string;
+  errorCode?: 'chrome_macos_permission' | 'chrome_remote_debugging_off' | '';
   toolCount: number /* int */;
   estimatedTokens: number /* int */;
   tools?: MCPToolSummary[];
@@ -2197,6 +2213,7 @@ export interface AutomationEnvironment {
   os: string;
   arch?: string;
   npxAvailable: boolean;
+  macHostApp?: string;
   cuaDriverAvailable: boolean;
   cuaDriverInstallable?: boolean;
   cuaDriverInstallReason?: 'unsupported_platform' | 'applications_not_writable' | 'missing_shell_tools' | '';
@@ -2486,6 +2503,7 @@ export interface Run {
   memoryReviewCeiling?: number /* int64 */;
   quiet?: boolean;
   quietFailure?: boolean;
+  customNotified?: boolean; // Run emitted a custom lever run notify alert; skip redundant generic completion alert.
   localDelegation?: boolean;
   disableWriteTools?: boolean;
   task?: RunTask;
@@ -3130,16 +3148,6 @@ export interface ScreenShareStatus {
   port: number /* int */;
   banner?: string;
   os: string;
-}
-export interface SandboxSettings {
-  agentSandbox: boolean;
-  pluginSandbox: boolean;
-}
-export interface SandboxStatus {
-  supported: boolean;
-  backend: string;
-  detail?: string;
-  settings: SandboxSettings;
 }
 export interface ScriptDecisionOption {
   id: string;

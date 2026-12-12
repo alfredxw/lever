@@ -30,6 +30,7 @@ import {
   MessagesCircle,
   Paperclip,
   Plus,
+  RefreshCw,
   Search,
   TerminalSquare,
   User,
@@ -172,7 +173,7 @@ export function NodeWorkspace({
     queryKey: ["node", id, "overview"],
     queryFn: ({ signal }) =>
       nodeApi<NodeOverview>(id, "/overview", undefined, "GET", signal),
-    enabled: node.online || !!node.cacheEpoch,
+    enabled: node.online,
     initialData: index,
     initialDataUpdatedAt: 0,
   });
@@ -1001,6 +1002,28 @@ function NodeChat({
     enabled: node.online && node.features.includes("chat_controls_v1"),
     queryFn: () => nodeApi<ComposerMeta>(id, `/agents/${agentId}/composer`),
   });
+  const supportsModelRefresh = node.features.includes("model_refresh_v1");
+  const refreshModels = useMutation({
+    mutationFn: () =>
+      nodeApi<ComposerMeta>(
+        id,
+        `/agents/${encodeURIComponent(agentId)}/composer?refresh=true`,
+      ),
+    onSuccess: (fresh) => {
+      qc.setQueryData(["node", id, "composer", agentId], fresh);
+      const errEntries = Object.entries(fresh.providerErrors ?? {});
+      if (errEntries.length > 0) {
+        toast.error(errEntries.map(([, msg]) => msg).join("；"));
+      } else {
+        toast.success("已刷新模型列表");
+      }
+    },
+    onError: (err) => {
+      toast.error(
+        err instanceof Error ? err.message : "刷新模型列表失败",
+      );
+    },
+  });
   const models = (composer.data?.providers ?? []).flatMap((p) =>
     (p.models ?? []).map((m) => {
       const fullModel = m.name || m.id;
@@ -1049,7 +1072,7 @@ function NodeChat({
   const key = ["node", id, "chat", chat, topic, firstPageSize];
   const pages = useInfiniteQuery({
     queryKey: key,
-    enabled: !!chat && (node.online || !!node.cacheEpoch),
+    enabled: !!chat && node.online,
     initialPageParam: 0,
     queryFn: async ({ pageParam, signal }) => {
       const before = `?limit=${pageParam ? historyPageSize : firstPageSize}&before=${pageParam}&steps=collapsed&toolOutput=lazy`;
@@ -1584,33 +1607,64 @@ function NodeChat({
                     附件与文件
                   </Button>
                 )}
-                {!!models.length && (
-                  <Select
-                    value={modelChoice || "default"}
-                    disabled={!!pending || !node.online}
-                    onValueChange={(v) =>
-                      setModelChoice(v === "default" ? "" : v)
-                    }
-                  >
-                    <SelectTrigger
-                      size="sm"
-                      aria-label="运行模型"
-                      className="node-ws-model-trigger"
-                      title={selectedModel?.name}
+                {(models.length > 0 ||
+                  (composer.data?.providers?.length ?? 0) > 0) && (
+                  <div className="flex items-center gap-0.5">
+                    {!!models.length && (
+                      <Select
+                        value={modelChoice || "default"}
+                        disabled={!!pending || !node.online}
+                        onValueChange={(v) =>
+                          setModelChoice(v === "default" ? "" : v)
+                        }
+                      >
+                        <SelectTrigger
+                          size="sm"
+                          aria-label="运行模型"
+                          className="node-ws-model-trigger"
+                          title={selectedModel?.name}
+                        >
+                          <SelectValue>
+                            {selectedModel?.compactName ?? "沿用当前模型"}
+                          </SelectValue>
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="default">沿用当前模型</SelectItem>
+                          {models.map((m) => (
+                            <SelectItem key={m.value} value={m.value}>
+                              {m.name}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    )}
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon-xs"
+                      aria-label="刷新模型列表"
+                      title={
+                        !node.online
+                          ? "电脑离线，无法刷新模型列表"
+                          : !supportsModelRefresh
+                            ? "请升级桌面端 Lever 以支持远程刷新模型列表"
+                            : "刷新模型列表"
+                      }
+                      disabled={
+                        !node.online ||
+                        !supportsModelRefresh ||
+                        refreshModels.isPending
+                      }
+                      onClick={() => refreshModels.mutate()}
                     >
-                      <SelectValue>
-                        {selectedModel?.compactName ?? "沿用当前模型"}
-                      </SelectValue>
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="default">沿用当前模型</SelectItem>
-                      {models.map((m) => (
-                        <SelectItem key={m.value} value={m.value}>
-                          {m.name}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
+                      <RefreshCw
+                        className={cn(
+                          "size-3.5",
+                          refreshModels.isPending && "animate-spin",
+                        )}
+                      />
+                    </Button>
+                  </div>
                 )}
               </div>
 

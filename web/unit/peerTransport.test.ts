@@ -4,7 +4,6 @@ import {
   apiBaseUrl,
   apiUrl,
   peerApi,
-  peerEventsUrl,
   peerRealtimeConfig,
   setPeerNode,
 } from "../src/api/peerTransport.ts";
@@ -37,10 +36,6 @@ test("peerRealtimeConfig uses local /api/realtime when spaceId is empty (Desktop
     assert.equal(
       apiUrl("/nodes/other/overview"),
       "/api/nodes/other/overview",
-    );
-    assert.equal(
-      peerEventsUrl(42),
-      "/api/nodes/node-ssh-1/events?live=1&toolOutput=lazy&after=42",
     );
   } finally {
     setPeerNode(null);
@@ -113,4 +108,102 @@ test("peerApi forwards DELETE /agents/{id}/terminal and tolerates 404/405 on leg
     fakeQC,
   );
   assert.equal(fallback, true);
+});
+
+test("peerApi GET /providers/{id}/models?refresh=true triggers live remote refresh and degrades on offline/legacy hosts", async () => {
+  const fakeQC = {
+    getQueryData: (key: unknown[]) =>
+      key[0] === "overview"
+        ? { agents: [{ id: "agent-1", archived: false }] }
+        : undefined,
+  } as never;
+
+  const modernPeer = {
+    nodeId: sampleNode.nodeId,
+    node: {
+      ...sampleNode,
+      features: [...sampleNode.features, "model_refresh_v1"],
+    },
+    spaceId: "space-1",
+  };
+  const calls: string[] = [];
+  try {
+    setPeerNode(modernPeer);
+    const cat = await peerApi<{ provider: string; models: Array<{ id: string }> }>(
+      modernPeer,
+      "/providers/codex/models?refresh=true&cwd=%2Frepo",
+      undefined,
+      "GET",
+      undefined,
+      async (path) => {
+        calls.push(path);
+        return {
+          providers: [
+            {
+              id: "codex",
+              name: "Codex",
+              type: "codex",
+              models: [{ id: "gpt-6-new", name: "GPT-6 New" }],
+            },
+          ],
+          starredModels: {},
+          skills: [],
+        } as never;
+      },
+      fakeQC,
+    );
+    assert.deepEqual(calls, [
+      "/nodes/node-ssh-1/agents/agent-1/composer?provider=codex&refresh=true",
+    ]);
+    assert.equal(cat.provider, "codex");
+    assert.deepEqual(
+      cat.models.map((m) => m.id),
+      ["gpt-6-new"],
+    );
+
+    // Offline node fails fast with 503.
+    const offlinePeer = {
+      ...modernPeer,
+      node: { ...modernPeer.node, online: false },
+    };
+    await assert.rejects(
+      () =>
+        peerApi(
+          offlinePeer,
+          "/providers/codex/models?refresh=true",
+          undefined,
+          "GET",
+          undefined,
+          async () => {
+            throw new Error("should not call remote");
+          },
+          fakeQC,
+        ),
+      (err: Error & { status?: number }) => err.status === 503,
+    );
+
+    // Legacy desktop without model_refresh_v1 fails fast with 426.
+    const legacyPeer = {
+      ...modernPeer,
+      node: { ...sampleNode },
+    };
+    await assert.rejects(
+      () =>
+        peerApi(
+          legacyPeer,
+          "/providers/codex/models?refresh=true",
+          undefined,
+          "GET",
+          undefined,
+          async () => {
+            throw new Error("should not call remote");
+          },
+          fakeQC,
+        ),
+      (err: Error & { status?: number; code?: string }) =>
+        err.status === 426 && err.code === "model_refresh_unsupported",
+    );
+  } finally {
+    setPeerNode(null);
+  }
 });

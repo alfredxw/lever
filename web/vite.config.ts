@@ -15,6 +15,7 @@ export default defineConfig(({ command, mode }) => {
       react(),
       tailwindcss(),
       mode !== "hub" &&
+        mode !== "cloud" &&
         mode !== "mobile-note" &&
         mode !== "mobile-terminal" &&
         viteStaticCopy({
@@ -50,6 +51,14 @@ export default defineConfig(({ command, mode }) => {
               input: fileURLToPath(new URL("./hub.html", import.meta.url)),
             },
           }
+        : mode === "cloud"
+          ? {
+              outDir: "dist-cloud",
+              emptyOutDir: true,
+              rollupOptions: {
+                input: fileURLToPath(new URL("./cloud.html", import.meta.url)),
+              },
+            }
         : mode === "mobile-note"
           ? {
               outDir: "dist-mobile-note",

@@ -131,14 +131,10 @@ import {
 } from "@/features/runtime/guardrailSettings";
 import {
   defaultKeepAwakeSettings,
+  resolveKeepAwakeMode,
   useKeepAwakeSettings,
   useSaveKeepAwakeSettings,
 } from "@/features/runtime/keepAwakeSettings";
-import {
-  defaultSandboxStatus,
-  useSandboxStatus,
-  useSaveSandboxSettings,
-} from "@/features/runtime/sandboxSettings";
 import {
   automationEnvironmentQuery,
   mcpServersQuery,
@@ -272,11 +268,6 @@ const sectionGroups = [
           "guardrailsDescription",
           "keepAwakeAuto",
           "keepAwakeAutoDescription",
-          "sandboxAgent",
-          "sandboxAgentDescription",
-          "sandboxUnsupported",
-          "sandboxPlugin",
-          "sandboxPluginDescription",
         ],
       },
       { id: "providers", icon: Plug, fields: [] },
@@ -650,9 +641,6 @@ export function SettingsPage({
     keepAwakeSettingsQuery.data ??
     overview.data?.keepAwakeSettings ??
     defaultKeepAwakeSettings;
-  const sandboxStatusQuery = useSandboxStatus(visible);
-  const saveSandboxSettings = useSaveSandboxSettings();
-  const sandboxStatus = sandboxStatusQuery.data ?? defaultSandboxStatus;
   const changeActionsQuery = useChangeActionSettings(visible);
   const saveChangeActions = useSaveChangeActionSettings();
   const changeActionSettings =
@@ -1415,62 +1403,60 @@ export function SettingsPage({
                   }
                 />
               </SettingsRow>
-              <SettingsRow
+              <SettingsChoiceRow
                 title={t("settings.keepAwakeAuto")}
-                description={t("settings.keepAwakeAutoDescription")}
-              >
-                <Switch
-                  checked={keepAwakeSettings.enabled}
-                  disabled={saveKeepAwakeSettings.isPending}
-                  aria-label={t("settings.keepAwakeAuto")}
-                  onCheckedChange={(enabled) =>
-                    saveKeepAwakeSettings.mutate(
-                      { enabled },
-                      { onError: (error) => toast.error(error.message) },
-                    )
+                description={(() => {
+                  const mode = resolveKeepAwakeMode(keepAwakeSettings);
+                  const base =
+                    mode === "off"
+                      ? t("settings.keepAwakeModeOffDescription")
+                      : mode === "active"
+                        ? t("settings.keepAwakeModeActiveDescription")
+                        : mode === "always"
+                          ? t("settings.keepAwakeModeAlwaysDescription")
+                          : t("settings.keepAwakeModeRemoteACDescription");
+                  if (keepAwakeSettings.active) {
+                    const reasonKey =
+                      keepAwakeSettings.reason === "remote_ac"
+                        ? "settings.keepAwakeStatusRemoteAC"
+                        : keepAwakeSettings.reason === "always"
+                          ? "settings.keepAwakeStatusAlways"
+                          : keepAwakeSettings.reason === "grace"
+                            ? "settings.keepAwakeStatusGrace"
+                            : "settings.keepAwakeStatusActive";
+                    return `${base} ${t(reasonKey)}`;
                   }
-                />
-              </SettingsRow>
-              <SettingsRow
-                title={t("settings.sandboxAgent")}
-                description={
-                  sandboxStatus.supported
-                    ? t("settings.sandboxAgentDescription", {
-                        backend: sandboxStatus.detail || sandboxStatus.backend,
-                      })
-                    : t("settings.sandboxUnsupported")
-                }
-              >
-                <Switch
-                  checked={sandboxStatus.settings.agentSandbox}
-                  disabled={
-                    !sandboxStatus.supported || saveSandboxSettings.isPending
+                  if (
+                    mode === "remote_ac" &&
+                    keepAwakeSettings.reason === "on_battery"
+                  ) {
+                    return `${base} ${t("settings.keepAwakeStatusBattery")}`;
                   }
-                  aria-label={t("settings.sandboxAgent")}
-                  onCheckedChange={(agentSandbox) =>
-                    saveSandboxSettings.mutate(
-                      { ...sandboxStatus.settings, agentSandbox },
-                      { onError: (error) => toast.error(error.message) },
-                    )
-                  }
-                />
-              </SettingsRow>
-              <SettingsRow
-                title={t("settings.sandboxPlugin")}
-                description={t("settings.sandboxPluginDescription")}
-              >
-                <Switch
-                  checked={sandboxStatus.settings.pluginSandbox}
-                  disabled={saveSandboxSettings.isPending}
-                  aria-label={t("settings.sandboxPlugin")}
-                  onCheckedChange={(pluginSandbox) =>
-                    saveSandboxSettings.mutate(
-                      { ...sandboxStatus.settings, pluginSandbox },
-                      { onError: (error) => toast.error(error.message) },
-                    )
-                  }
-                />
-              </SettingsRow>
+                  return base;
+                })()}
+                value={resolveKeepAwakeMode(keepAwakeSettings)}
+                disabled={saveKeepAwakeSettings.isPending}
+                options={[
+                  { value: "off", label: t("settings.keepAwakeModeOff") },
+                  { value: "active", label: t("settings.keepAwakeModeActive") },
+                  {
+                    value: "remote_ac",
+                    label: t("settings.keepAwakeModeRemoteAC"),
+                  },
+                  { value: "always", label: t("settings.keepAwakeModeAlways") },
+                ]}
+                onChange={(nextMode) => {
+                  const mode = nextMode as
+                    | "off"
+                    | "active"
+                    | "remote_ac"
+                    | "always";
+                  saveKeepAwakeSettings.mutate(
+                    { enabled: mode !== "off", mode },
+                    { onError: (error) => toast.error(error.message) },
+                  );
+                }}
+              />
             </SettingsGroup>
             <p className="settings-note">{t("settings.autoSave")}</p>
           </>

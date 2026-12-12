@@ -1037,6 +1037,7 @@ export default function App({
     recentState.syncServerPinned,
   ]);
   const seenTaskReminders = useRef(new Set<string>());
+  const seenScriptNotifications = useRef(new Set<string>());
   const notifyTaskReminder = useEffectEvent((notice: TaskReminderNotice) => {
     if (seenTaskReminders.current.has(notice.id)) return;
     seenTaskReminders.current.add(notice.id);
@@ -1218,20 +1219,54 @@ export default function App({
       }
       if (event.type === "script-notification" && event.scriptNotification) {
         const notice = event.scriptNotification;
+        if (seenScriptNotifications.current.has(notice.id)) return;
+        if (seenScriptNotifications.current.size >= 256) {
+          const oldest = seenScriptNotifications.current.values().next().value;
+          if (oldest !== undefined) seenScriptNotifications.current.delete(oldest);
+        }
+        seenScriptNotifications.current.add(notice.id);
+        const overviewData = queryClient.getQueryData<Overview>(["overview"]);
+        const matchedConv =
+          event.conversation ??
+          (event.sessionId
+            ? overviewData?.conversations.find(
+                (item) =>
+                  item.id === event.sessionId &&
+                  (!event.nodeId || event.nodeId === item.nodeId),
+              )
+            : undefined);
+        const topicId =
+          matchedConv?.kind === "topic" ? matchedConv.id : undefined;
+        const target: NotificationTarget = {
+          kind: "chat",
+          chatId: event.chatId || "",
+          topicId,
+          runId: event.runId || undefined,
+        };
+        const toastId = `script-notify:${notice.id}`;
+        const toastOptions = {
+          id: toastId,
+          description: notice.body || undefined,
+          action:
+            target.chatId && !isNoticeVisibleRef.current(target)
+              ? {
+                  label: t("agents.notification.open"),
+                  onClick: () => {
+                    toast.dismiss(toastId);
+                    void openNotifiedConversation(target);
+                  },
+                }
+              : undefined,
+        };
         if (notice.severity === "error") {
-          toast.error(notice.title, { description: notice.body || undefined });
+          toast.error(notice.title, toastOptions);
         } else {
-          toast(notice.title, { description: notice.body || undefined });
+          toast(notice.title, toastOptions);
         }
         if (hasDesktopNotifications && preferences.desktopNotifications) {
           void Notifications.show(
-            `script-notify:${notice.id}`,
-            {
-              kind: "chat",
-              chatId: event.chatId || "",
-              topicId: event.sessionId || undefined,
-              runId: event.runId || undefined,
-            },
+            toastId,
+            target,
             notice.title,
             notice.body || "",
           ).catch(() => {});

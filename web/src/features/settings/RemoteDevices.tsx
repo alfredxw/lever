@@ -35,6 +35,7 @@ import {
   SSHHostConnectDialog,
   type SSHPeerConfig,
 } from "./SSHHostDialog";
+import { CloudRelaySection } from "./CloudRelaySection";
 import { deviceLink } from "@/hub/client";
 import { AgentAvatar } from "@/features/agents/AgentAvatar";
 import { Badge } from "@/components/ui/badge";
@@ -692,8 +693,7 @@ export function RemoteDevices({
             {title}
           </h2>
           <p className="mt-1 text-[13px] text-muted-foreground">
-            支持通过 SSH 直连 Devbox 或远程服务器、同网免 Hub
-            直连手机或其他电脑，也可接入自托管 Lever Hub 实现跨网远程访问与锁屏推送。
+            支持通过 Lever Cloud、自部署盲中继（lever-relay）、SSH 直连或同网免中继直连手机与其他电脑。
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -713,6 +713,9 @@ export function RemoteDevices({
           {String(bindings.error)}
         </p>
       )}
+
+      {/* 0. Lever Cloud 与独立盲中继 */}
+      <CloudRelaySection />
 
       {/* 1. Lever Hub 连接 */}
       <SettingsGroup title="Lever Hub 连接">
