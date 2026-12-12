@@ -11,6 +11,9 @@ struct ChatDetailView: View {
     @Bindable var store: LeverStore
     let route: ChatRoute
     let onOpenTopic: (TopicRoute) -> Void
+    var works: WorksStore? = nil
+    var onOpenAutomationPlan: ((PlanRoute) -> Void)? = nil
+    var onOpenChat: ((ChatRoute) -> Void)? = nil
     var onLiveChatRouteChange: ((ChatRoute) -> Void)? = nil
     var onBottomBarHeightChange: ((CGFloat) -> Void)? = nil
 
@@ -26,12 +29,18 @@ struct ChatDetailView: View {
         store: LeverStore,
         route: ChatRoute,
         onOpenTopic: @escaping (TopicRoute) -> Void,
+        works: WorksStore? = nil,
+        onOpenAutomationPlan: ((PlanRoute) -> Void)? = nil,
+        onOpenChat: ((ChatRoute) -> Void)? = nil,
         onLiveChatRouteChange: ((ChatRoute) -> Void)? = nil,
         onBottomBarHeightChange: ((CGFloat) -> Void)? = nil
     ) {
         self.store = store
         self.route = route
         self.onOpenTopic = onOpenTopic
+        self.works = works
+        self.onOpenAutomationPlan = onOpenAutomationPlan
+        self.onOpenChat = onOpenChat
         self.onLiveChatRouteChange = onLiveChatRouteChange
         self.onBottomBarHeightChange = onBottomBarHeightChange
         _currentScope = State(initialValue: route.scope)
@@ -178,6 +187,10 @@ struct ChatDetailView: View {
     @State private var showComparisonAgentPicker = false
     @State private var comparisonModelPickerAgentId: String? = nil
     @State private var editingQueuedRun: ArchiveRecord? = nil
+    @State private var editingSentRun: ArchiveRecord? = nil
+    @State private var quotedMessage: MessageQuote? = nil
+    @State private var forwardRequest: ForwardMessageRequest? = nil
+    @State private var renameTarget: RenameConversationTarget? = nil
     @State private var preEditDraft: ComposerDraft? = nil
     @State private var showModelPicker = false
     @State private var restoreFocusAfterModelPicker = false
@@ -341,6 +354,14 @@ struct ChatDetailView: View {
         return store.isLoadingChat(deviceId: route.deviceId, chatId: cid, isPrivate: currentIsPrivate)
     }
 
+    private var isSyncingCurrentChat: Bool {
+        if isAllTopicsMode {
+            return store.isLoadingAgentTopics(deviceId: route.deviceId, agentId: route.agentId)
+        }
+        guard let cid = currentChatId else { return false }
+        return store.isSyncingChat(deviceId: route.deviceId, chatId: cid, isPrivate: currentIsPrivate)
+    }
+
     private var hasMainTailInMemory: Bool {
         if isAllTopicsMode { return true }
         guard let cid = currentChatId else { return true }
@@ -393,6 +414,7 @@ struct ChatDetailView: View {
         let isBusy: Bool
         let isSessionCleared: Bool
         let canRetry: Bool
+        let syncTransition: RunSyncTransition?
         let lazySteps: [RunItem]?
         let isLoadingSteps: Bool
         let delegatedRuns: [DelegatedRunSpec]
@@ -475,6 +497,15 @@ struct ChatDetailView: View {
                         relevantChildReqs[d.runId] = reqs
                     }
                 }
+                let syncTransition: RunSyncTransition? = currentChatId.flatMap { cid in
+                    store.runSyncTransition(
+                        deviceId: route.deviceId,
+                        chatId: cid,
+                        isPrivate: currentIsPrivate,
+                        topicId: nil,
+                        run: run
+                    )
+                }
                 return DisplayEntry(
                     id: viewID,
                     entry: entry,
@@ -486,6 +517,7 @@ struct ChatDetailView: View {
                     isBusy: isSending,
                     isSessionCleared: mainCleared,
                     canRetry: run.id == lastMainRunId,
+                    syncTransition: syncTransition,
                     lazySteps: store.runSteps(deviceId: route.deviceId, runId: run.id),
                     isLoadingSteps: store.isLoadingRunSteps(deviceId: route.deviceId, runId: run.id),
                     delegatedRuns: delegations,
@@ -508,6 +540,7 @@ struct ChatDetailView: View {
                     isBusy: false,
                     isSessionCleared: false,
                     canRetry: false,
+                    syncTransition: nil,
                     lazySteps: nil,
                     isLoadingSteps: false,
                     delegatedRuns: [],
@@ -530,6 +563,7 @@ struct ChatDetailView: View {
                     isBusy: isSending,
                     isSessionCleared: false,
                     canRetry: false,
+                    syncTransition: nil,
                     lazySteps: nil,
                     isLoadingSteps: false,
                     delegatedRuns: [],
@@ -904,6 +938,20 @@ struct ChatDetailView: View {
                 chatNavigationBar
             } bottomBar: {
                 VStack(spacing: 6) {
+                    if !isAllTopicsMode,
+                       let cid = currentChatId,
+                       !visibleEntries.isEmpty,
+                       let unseenHint = store.unseenPushCompletionHint(
+                           deviceId: route.deviceId,
+                           chatId: cid,
+                           isPrivate: currentIsPrivate,
+                           topicId: nil,
+                           visibleRunIds: Set(mainRuns.map(\.id))
+                       ) {
+                        UnseenPushSyncPillView(isFailure: unseenHint.isFailure)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
+
                     if let loadErr = currentChatLoadError, !visibleEntries.isEmpty {
                         if isAllTopicsMode {
                             allTopicsSyncRetryBanner(loadErr)
@@ -1586,6 +1634,17 @@ struct ChatDetailView: View {
                 agentId: ref.agentId
             )
         }
+        .sheet(item: $forwardRequest) { req in
+            ForwardMessageSheetView(
+                store: store,
+                request: req,
+                onOpenChat: { nextChat in onOpenChat?(nextChat) },
+                onOpenTopic: { nextTopic in onOpenTopic(nextTopic) }
+            )
+        }
+        .sheet(item: $renameTarget) { target in
+            RenameConversationSheetView(store: store, target: target)
+        }
     }
 
     // MARK: - Navigation Header
@@ -1601,8 +1660,8 @@ struct ChatDetailView: View {
         return VStack(spacing: 4) {
             ConversationTopBar(
                 title: navigationBarTitle,
-                isSyncing: (isAllTopicsMode && isLoadingCurrentChat)
-                    || (!isAllTopicsMode && currentChatId != nil && (isLoadingCurrentChat || (!initialLoadFinished && !hasMainTailInMemory))),
+                isSyncing: (isAllTopicsMode && (isLoadingCurrentChat || store.showForegroundSyncIndicator))
+                    || (!isAllTopicsMode && currentChatId != nil && (isSyncingCurrentChat || store.showForegroundSyncIndicator || (!initialLoadFinished && !hasMainTailInMemory))),
                 device: store.devices.first { $0.id == route.deviceId },
                 agentId: route.agentId,
                 agentName: agentName,
@@ -1630,6 +1689,22 @@ struct ChatDetailView: View {
             if isAllTopicsMode,
                (!agentTopicsSnap.unreadMainChats.isEmpty || !agentTopicsSnap.runningMainChats.isEmpty) {
                 mainSessionAttentionBar
+            }
+
+            if !isAllTopicsMode,
+               let works,
+               let mainSessionId = snapshot.mainSession?.id {
+                let watches = works.sessionWatches(device: route.deviceId, sessionId: mainSessionId)
+                if !watches.isEmpty {
+                    let dev = store.devices.first { $0.id == route.deviceId }
+                    SessionWatchBarView(
+                        deviceId: route.deviceId,
+                        watches: watches,
+                        readOnly: dev?.node?.readOnlyFs == true || dev?.node?.accessLevel != "admin",
+                        works: works,
+                        onOpenAutomation: onOpenAutomationPlan
+                    )
+                }
             }
 
             if !isAllTopicsMode, let source = snapshot.delegations?.source {
@@ -1698,6 +1773,24 @@ struct ChatDetailView: View {
         }
 
         Divider()
+
+        if currentScope == .chat,
+           let cid = currentChatId,
+           store.hasNativeOwner(route.deviceId),
+           store.devices.first(where: { $0.id == route.deviceId })?.node?.readOnlyFs != true {
+            Button {
+                Haptics.light()
+                renameTarget = RenameConversationTarget(
+                    deviceId: route.deviceId,
+                    chatId: cid,
+                    isPrivate: currentIsPrivate,
+                    topicId: nil,
+                    currentTitle: navigationBarTitle
+                )
+            } label: {
+                Label(L("重命名对话", "Rename Chat"), systemImage: "pencil")
+            }
+        }
 
         Button {
             guard currentScope != .newChat else { return }
@@ -1921,6 +2014,8 @@ struct ChatDetailView: View {
                 isBusy: item.isBusy,
                 isSessionCleared: item.isSessionCleared,
                 canRetry: item.canRetry,
+                canEditSent: agentRecord?.archived != true && activeMainRun == nil && store.hasNativeOwner(route.deviceId),
+                syncTransition: item.syncTransition,
                 lazySteps: item.lazySteps,
                 isLoadingSteps: item.isLoadingSteps,
                 onLoadSteps: { runId in
@@ -1945,6 +2040,16 @@ struct ChatDetailView: View {
                     guard let cid = currentChatId else { return }
                     handleCancelTimeout(chatId: cid, requestId: reqId)
                 },
+                onClarifyRequest: (store.hasNativeOwner(route.deviceId) && store.devices.first(where: { $0.id == route.deviceId })?.node?.readOnlyFs != true) ? { req, question in
+                    guard let cid = currentChatId else { return }
+                    _ = try await store.clarifyRequest(
+                        deviceId: route.deviceId,
+                        chatId: cid,
+                        isPrivate: currentIsPrivate,
+                        requestId: req.id,
+                        question: question
+                    )
+                } : nil,
                 onStop: { runId in
                     guard let cid = currentChatId else { return }
                     handleStop(chatId: cid, runId: runId)
@@ -1961,6 +2066,16 @@ struct ChatDetailView: View {
                     guard let cid = currentChatId else { return }
                     handleRunAction(chatId: cid, runId: runId, kind: "retry")
                 },
+                onCancelAutoRetry: (store.hasNativeOwner(route.deviceId) && store.devices.first(where: { $0.id == route.deviceId })?.node?.readOnlyFs != true) ? { runId in
+                    guard let cid = currentChatId else { return }
+                    Task {
+                        do {
+                            try await store.cancelAutoRetry(deviceId: route.deviceId, chatId: cid, isPrivate: currentIsPrivate, runId: runId)
+                        } catch {
+                            inlineError = error.localizedDescription
+                        }
+                    }
+                } : nil,
                 onResolveUnknown: { runId in
                     guard let cid = currentChatId else { return }
                     handleRunAction(chatId: cid, runId: runId, kind: "resolve_unknown")
@@ -1988,6 +2103,28 @@ struct ChatDetailView: View {
                         }
                     }
                 } : nil,
+                onQuote: agentRecord?.archived != true ? { quote in
+                    editingSentRun = nil
+                    quotedMessage = quote
+                    inputFocused = true
+                } : nil,
+                onForward: { quote in
+                    dismissComposerKeyboard()
+                    forwardRequest = ForwardMessageRequest(
+                        sourceDeviceId: route.deviceId,
+                        sourceAgentId: route.agentId,
+                        sourceChatId: currentChatId ?? "",
+                        quote: quote
+                    )
+                },
+                onEditSent: { targetRun in
+                    editingQueuedRun = nil
+                    quotedMessage = targetRun.quote
+                    editingSentRun = targetRun
+                    composerText = targetRun.text ?? ""
+                    composeNewTopic = false
+                    inputFocused = true
+                },
                 onOpenRunDependency: { dep in
                     openRunDependency(dep)
                 },
@@ -2313,6 +2450,12 @@ struct ChatDetailView: View {
             VStack(spacing: 8) {
                 if editingQueuedRun != nil {
                     ComposerEditingQueuedBanner(onCancel: cancelEditingQueuedRun)
+                } else if let sentRun = editingSentRun {
+                    EditingSentBannerView(run: sentRun) {
+                        editingSentRun = nil
+                        quotedMessage = nil
+                        composerText = ""
+                    }
                 } else if let compIds = comparisonAgentIds {
                     ComparisonComposerBar(
                         deviceId: route.deviceId,
@@ -2356,6 +2499,12 @@ struct ChatDetailView: View {
                             afterRunIds = nil
                         }
                     )
+                }
+
+                if let q = quotedMessage {
+                    QuotedMessageBannerView(quote: q) {
+                        quotedMessage = nil
+                    }
                 }
 
                 ComposerAttachmentsAndRefsBar(
@@ -2463,13 +2612,13 @@ struct ChatDetailView: View {
 
                     let hasUploading = draftAttachments.contains(where: \.isUploading)
                     let hasUploadedFiles = draftAttachments.contains { $0.uploaded != nil }
-                    let hasPayload = !composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || hasUploadedFiles
+                    let hasPayload = !composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || hasUploadedFiles || quotedMessage != nil
                     let comparisonReady = !isComparing || (comparisonAgentIds?.count ?? 0) >= 2
                     let canSend = !isSending && !hasUploading && hasPayload && comparisonReady
                     ComposerTrailingActionControls(
                         isSending: isSending,
                         canSend: canSend,
-                        isEditingQueued: editingQueuedRun != nil,
+                        isEditingQueued: editingQueuedRun != nil || editingSentRun != nil,
                         isWaitingAfter: isWaitingAfter && !(afterRunIds ?? []).isEmpty,
                         isFollowUp: isMainFollowUp,
                         canSteer: canSteerMain,
@@ -3906,7 +4055,45 @@ struct ChatDetailView: View {
         let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         let uploadedRefs = draftAttachments.compactMap(\.uploaded)
         let uploadedIds = uploadedRefs.map(\.id)
-        guard (!text.isEmpty || !uploadedIds.isEmpty), !isSending else { return }
+        let savedQuote = quotedMessage
+        guard (!text.isEmpty || !uploadedIds.isEmpty || savedQuote != nil), !isSending else { return }
+
+        // 0. Editing & resending a historical sent message
+        if let sentRun = editingSentRun {
+            Haptics.light()
+            let targetChatId = currentChatId ?? sentRun.chatId
+            let selection = buildSelection()
+            let resolvedRefs = ComposerMediaHelper.resolveReferences(in: text, references: draftReferences)
+            isSending = true
+            inlineError = nil
+            Task {
+                defer { isSending = false }
+                do {
+                    _ = try await store.sendMessage(
+                        deviceId: route.deviceId,
+                        agentId: route.agentId,
+                        chatId: targetChatId,
+                        isPrivate: currentIsPrivate,
+                        text: text,
+                        mode: .main,
+                        selection: selection,
+                        attachmentIds: uploadedIds.isEmpty ? nil : uploadedIds,
+                        references: resolvedRefs.isEmpty ? nil : resolvedRefs,
+                        quote: savedQuote,
+                        replaceRunId: sentRun.id
+                    )
+                    editingSentRun = nil
+                    quotedMessage = nil
+                    composerText = ""
+                    draftAttachments = []
+                    draftReferences = []
+                } catch {
+                    Haptics.error()
+                    inlineError = error.localizedDescription
+                }
+            }
+            return
+        }
 
         // 1. `/compare` multi-agent comparison submission
         if let compAgents = comparisonAgentIds, editingQueuedRun == nil {
@@ -4083,6 +4270,7 @@ struct ChatDetailView: View {
         composerText = ""
         draftAttachments = []
         draftReferences = []
+        quotedMessage = nil
         afterRunIds = nil
         store.clearComposerDraft(
             forKey: sourceDraftKey,
@@ -4111,6 +4299,7 @@ struct ChatDetailView: View {
                     selection: selection,
                     attachmentIds: uploadedIds.isEmpty ? nil : uploadedIds,
                     references: resolvedRefs.isEmpty ? nil : resolvedRefs,
+                    quote: savedQuote,
                     delivery: effectiveDelivery,
                     steerRunId: targetSteerRunId,
                     afterRunIds: savedAfterIds,

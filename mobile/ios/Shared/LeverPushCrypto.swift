@@ -16,6 +16,8 @@ struct DecryptedPushNotice: Codable, Sendable, Equatable {
     let allowOptionId: String?
     let denyOptionId: String?
     let kind: String
+    let subKind: String?
+    let noticeId: String?
     let deviceName: String?
     let agentId: String?
     let agentName: String?
@@ -97,13 +99,20 @@ enum LeverPushCrypto {
             fallbackBody = L("有请求等待你处理", "A request needs your attention")
         case "failure":
             category = "LEVER_FAILURE"
-            fallbackBody = L("有执行需要你查看", "A run needs your review")
+            fallbackBody = notice.subKind == "script_notice"
+                ? L("收到一条告警通知", "Alert received")
+                : L("有执行需要你查看", "A run needs your review")
         case "test":
             category = "LEVER_TEST"
             fallbackBody = L("Lever 推送通道连接正常", "Lever push channel is working")
         default:
-            category = "LEVER_RESULT"
-            fallbackBody = L("有新的执行结果", "New response ready")
+            if notice.subKind == "script_notice" {
+                category = "LEVER_NOTICE"
+                fallbackBody = L("收到一条会话提醒", "Session alert received")
+            } else {
+                category = "LEVER_RESULT"
+                fallbackBody = L("有新的执行结果", "New response ready")
+            }
         }
 
         let threadScope = notice.agentId ?? notice.chatId ?? notice.kind

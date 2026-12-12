@@ -60,6 +60,163 @@ extension LeverStore {
 
     private func performSingleRefresh(silent: Bool, revision: Int) async {
         do {
+            let hasPendingWrites = !pendingReadSyncByDevice.isEmpty
+                || !pendingClearSyncByDevice.isEmpty
+                || !pendingPinSyncByDevice.isEmpty
+            let cachedSpacePath = spacePath
+            let cachedHosts = hostDevices.filter { !$0.revoked }
+
+            // Warm parallel path: when workspace identity and hosts are already cached and there
+            // are no local read/clear/pin writes to flush first, fire `/api/me`, `/devices`,
+            // cursors, host overviews, and the currently visible conversation concurrently in 1 RTT
+            // instead of waiting through a 5-step serial waterfall.
+            if !hasPendingWrites, let sPath = cachedSpacePath, !cachedHosts.isEmpty {
+                let cachedHostIDs = Set(cachedHosts.map(\.id))
+                let isDirect = isDirectMode
+                let snapshotActiveAgentKey = activeAgentTopicsKey
+                let snapshotActiveChatKey = activeChatKey
+                let snapshotActiveTopicId = activeTopicId
+
+                async let meResult: Result<AccountInfo, Error> = {
+                    do {
+                        let me: AccountInfo = try await bridge.request("GET", path: "/api/me")
+                        return .success(me)
+                    } catch {
+                        return .failure(error)
+                    }
+                }()
+                async let devicesResult: Result<[DeviceInfo], Error> = {
+                    do {
+                        let fetched: [DeviceInfo] = try await bridge.request("GET", path: "\(sPath)/devices")
+                        return .success(fetched)
+                    } catch {
+                        return .failure(error)
+                    }
+                }()
+                async let readReq: [String: [String: Int64]]? = isDirect ? nil : (try? bridge.request("GET", path: "\(sPath)/read"))
+                async let clearedReq: [String: [String: Int64]]? = isDirect ? nil : (try? bridge.request("GET", path: "\(sPath)/cleared"))
+                async let tasksReq: [SharedTask]? = isDirect ? nil : (try? bridge.request("GET", path: "\(sPath)/tasks"))
+                async let indexSummary = syncHostIndices(cachedHosts, spacePath: sPath, revision: revision)
+                async let activeRefreshDone: Void = refreshActiveConversation(
+                    spacePath: sPath,
+                    activeAgentKey: snapshotActiveAgentKey,
+                    activeChatKey: snapshotActiveChatKey,
+                    activeTopicId: snapshotActiveTopicId,
+                    schedulePreloads: false
+                )
+
+                let (meRes, devicesRes, cursors, cleared, fetchedTasks, initialIndex, _) = await (
+                    meResult, devicesResult, readReq, clearedReq, tasksReq, indexSummary, activeRefreshDone
+                )
+                guard revision == workspaceRevision else { return }
+
+                var projectionsDirty = initialIndex.changed
+                var anyHostSucceeded = initialIndex.anySucceeded
+                var effectiveSpacePath = sPath
+
+                switch meRes {
+                case .success(let me):
+                    if account != me {
+                        account = me
+                        db.saveKV(me, forKey: "account")
+                    }
+                    if let updatedPath = spacePath, !updatedPath.isEmpty {
+                        effectiveSpacePath = updatedPath
+                    }
+                case .failure(let err):
+                    if !anyHostSucceeded {
+                        throw err
+                    }
+                }
+
+                switch devicesRes {
+                case .success(let fetchedDevices):
+                    if applyFetchedDevices(fetchedDevices) {
+                        projectionsDirty = true
+                    }
+                case .failure(let err):
+                    if !anyHostSucceeded {
+                        throw err
+                    }
+                }
+
+                scheduleDurableOutboxDrain()
+
+                if !isDirect {
+                    if let cursors, hubReadCursors != cursors {
+                        hubReadCursors = cursors
+                        db.saveKV(cursors, forKey: "hub_read_cursors")
+                        projectionsDirty = true
+                    }
+                    if let cleared, hubClearedCursors != cleared {
+                        hubClearedCursors = cleared
+                        db.saveKV(cleared, forKey: "hub_cleared_cursors")
+                        projectionsDirty = true
+                    }
+                    if let fetchedTasks, tasks != fetchedTasks {
+                        tasks = fetchedTasks
+                    }
+                }
+
+                // If any newly paired host appeared (or spacePath changed), sync it now.
+                let latestHosts = hostDevices.filter { !$0.revoked }
+                let unqueriedHosts = (effectiveSpacePath != sPath)
+                    ? latestHosts
+                    : latestHosts.filter { !cachedHostIDs.contains($0.id) }
+                if !unqueriedHosts.isEmpty {
+                    let extra = await syncHostIndices(unqueriedHosts, spacePath: effectiveSpacePath, revision: revision)
+                    guard revision == workspaceRevision else { return }
+                    if extra.changed { projectionsDirty = true }
+                    if extra.anySucceeded { anyHostSucceeded = true }
+                } else if latestHosts.isEmpty {
+                    anyHostSucceeded = true
+                }
+
+                if projectionsDirty {
+                    invalidateAllProjections()
+                }
+                syncActiveChatWatch()
+
+                // If the user switched to a different conversation while the parallel batch was in flight,
+                // refresh the newly active one; otherwise schedule normal background preloads.
+                if activeAgentTopicsKey != snapshotActiveAgentKey
+                    || activeChatKey != snapshotActiveChatKey
+                    || activeTopicId != snapshotActiveTopicId {
+                    await refreshActiveConversation(
+                        spacePath: effectiveSpacePath,
+                        activeAgentKey: activeAgentTopicsKey,
+                        activeChatKey: activeChatKey,
+                        activeTopicId: activeTopicId,
+                        schedulePreloads: true
+                    )
+                } else {
+                    schedulePostRefreshPreloads(
+                        spacePath: effectiveSpacePath,
+                        activeAgentKey: activeAgentTopicsKey,
+                        activeChatKey: activeChatKey,
+                        activeTopicId: activeTopicId
+                    )
+                }
+                guard revision == workspaceRevision else { return }
+
+                openPendingActivity()
+                consumePendingPushNotice()
+                updateLiveActivity()
+                if !silent || projectionsDirty || lastSyncAt == nil {
+                    lastSyncAt = Date()
+                }
+                if anyHostSucceeded {
+                    if errorMessage != nil {
+                        errorMessage = nil
+                    }
+                } else if !silent && errorMessage == nil {
+                    errorMessage = L("暂时无法连接到设备", "Unable to connect to device right now")
+                }
+                return
+            }
+
+            // Cold or pending-write path: resolve space/devices and flush local state writes first,
+            // then still run host index sync and active conversation refresh concurrently.
             let me: AccountInfo = try await bridge.request("GET", path: "/api/me")
             guard revision == workspaceRevision else { return }
             if account != me {
@@ -73,73 +230,11 @@ extension LeverStore {
 
             let fetchedDevices: [DeviceInfo] = try await bridge.request("GET", path: "\(sPath)/devices")
             guard revision == workspaceRevision else { return }
-            let devicesProjectionChanged = devices.count != fetchedDevices.count
-                || zip(devices, fetchedDevices).contains { !$0.isProjectionEqual(to: $1) }
-            if devicesProjectionChanged {
-                let oldIds = Set(hostDevices.map(\.id))
-                devices = fetchedDevices
-                db.saveKV(fetchedDevices, forKey: "devices")
-                let activeIds = Set(hostDevices.map(\.id))
-                for removedId in oldIds.subtracting(activeIds) {
-                    liveRunsByDevice[removedId] = nil
-                    overviewRunsByDevice.removeValue(forKey: removedId)
-                    delegationSettingsByDevice.removeValue(forKey: removedId)
-                    permissionSettingsByDevice.removeValue(forKey: removedId)
-                    if usageOverviewByDevice.removeValue(forKey: removedId) != nil {
-                        db.saveKV(usageOverviewByDevice, forKey: "usage_overview_by_device")
-                    }
-                    usageLoadingDevices.remove(removedId)
-                    usageErrorByDevice.removeValue(forKey: removedId)
-                    usageUnsupportedDevices.remove(removedId)
-                    usageLastFetchedAt.removeValue(forKey: removedId)
-                    agentTopicsUnsupportedDevices.remove(removedId)
-                    let agentTopicsPrefix = "\(removedId):"
-                    loadingAgentTopicsKeys = loadingAgentTopicsKeys.filter { !$0.hasPrefix(agentTopicsPrefix) }
-                    loadingOlderAgentTopicsKeys = loadingOlderAgentTopicsKeys.filter { !$0.hasPrefix(agentTopicsPrefix) }
-                    agentTopicsLoadErrorByKey = agentTopicsLoadErrorByKey.filter { !$0.key.hasPrefix(agentTopicsPrefix) }
-                    hasMoreAgentTopicsByKey = hasMoreAgentTopicsByKey.filter { !$0.key.hasPrefix(agentTopicsPrefix) }
-                    agentTopicsNextBeforeByKey = agentTopicsNextBeforeByKey.filter { !$0.key.hasPrefix(agentTopicsPrefix) }
-                    agentTopicsSignalsByKey = agentTopicsSignalsByKey.filter { !$0.key.hasPrefix(agentTopicsPrefix) }
-                    dirtyOccludedAgentTopicsKeys = dirtyOccludedAgentTopicsKeys.filter { !$0.hasPrefix(agentTopicsPrefix) }
-                    agentUnreadSignalsByKey = agentUnreadSignalsByKey.filter { !$0.key.hasPrefix(agentTopicsPrefix) }
-                    unreadTopicIdsByAgent = unreadTopicIdsByAgent.filter { !$0.key.hasPrefix(agentTopicsPrefix) }
-                    unreadMainChatIdsByAgent = unreadMainChatIdsByAgent.filter { !$0.key.hasPrefix(agentTopicsPrefix) }
-                    deviceDataSignalsById.removeValue(forKey: removedId)
-                    agentTopicsSnapshotCache = agentTopicsSnapshotCache.filter { !$0.key.hasPrefix(agentTopicsPrefix) }
-                    remoteTargetsByDevice.removeValue(forKey: removedId)
-                    let removedPrefix = "\(removedId):"
-                    comparisonResultsByKey = comparisonResultsByKey.filter { !$0.key.hasPrefix(removedPrefix) }
-                    comparisonErrorByKey = comparisonErrorByKey.filter { !$0.key.hasPrefix(removedPrefix) }
-                    for old in indexByDevice[removedId] ?? [] where old.kind == "chat" {
-                        forgetHistory(device: removedId, chat: old.id)
-                    }
-                    indexByDevice.removeValue(forKey: removedId)
-                    syncCursorByDevice.removeValue(forKey: removedId)
-                    providersByDevice.removeValue(forKey: removedId)
-                    starredModelsByDevice.removeValue(forKey: removedId)
-                    removeComposerDrafts(forDevice: removedId)
-                    removeLastExitedChats(forDevice: removedId)
-                    removeAgentOrderState(forDevice: removedId)
-                    removeTopicPinState(forDevice: removedId)
-                    let devPrefix = "\(removedId):"
-                    let hadAgentSel = rememberedSelectionsByAgent.keys.contains { $0.hasPrefix(devPrefix) }
-                    if hadAgentSel {
-                        rememberedSelectionsByAgent = rememberedSelectionsByAgent.filter { !$0.key.hasPrefix(devPrefix) }
-                        db.saveKV(rememberedSelectionsByAgent, forKey: "composer_selections")
-                    }
-                    let hadSessSel = rememberedSelectionsBySession.keys.contains { $0.hasPrefix(devPrefix) }
-                    if hadSessSel {
-                        rememberedSelectionsBySession = rememberedSelectionsBySession.filter { !$0.key.hasPrefix(devPrefix) }
-                        db.saveKV(rememberedSelectionsBySession, forKey: "composer_session_selections")
-                    }
-                    db.deleteScope("index:\(removedId)")
-                    db.deleteScope("priv:\(removedId)")
-                    db.deleteKV("index_cursor:\(removedId)")
-                }
+            if applyFetchedDevices(fetchedDevices) {
                 projectionsDirty = true
             }
 
-            if !pendingReadSyncByDevice.isEmpty || !pendingClearSyncByDevice.isEmpty || !pendingPinSyncByDevice.isEmpty {
+            if hasPendingWrites {
                 await flushPendingStateSync(spacePath: sPath)
                 guard revision == workspaceRevision else { return }
             }
@@ -167,52 +262,33 @@ extension LeverStore {
             }
 
             let targetHosts = hostDevices.filter { !$0.revoked }
-            var anyHostSucceeded = targetHosts.isEmpty
-            if !targetHosts.isEmpty {
-                await withTaskGroup(of: IndexSyncResult.self) { group in
-                    for host in targetHosts {
-                        group.addTask { @MainActor [weak self] in
-                            guard let self, revision == self.workspaceRevision else { return .failed }
-                            return await self.syncDeviceIndex(deviceId: host.id, spacePath: sPath)
-                        }
-                    }
-                    for await result in group {
-                        if result.changed { projectionsDirty = true }
-                        if result.succeeded { anyHostSucceeded = true }
-                    }
-                }
-            }
+            let snapAgentKey = activeAgentTopicsKey
+            let snapChatKey = activeChatKey
+            let snapTopicId = activeTopicId
 
+            async let indexSummary = syncHostIndices(targetHosts, spacePath: sPath, revision: revision)
+            async let activeDone: Void = refreshActiveConversation(
+                spacePath: sPath,
+                activeAgentKey: snapAgentKey,
+                activeChatKey: snapChatKey,
+                activeTopicId: snapTopicId,
+                schedulePreloads: false
+            )
+            let (idxRes, _) = await (indexSummary, activeDone)
             guard revision == workspaceRevision else { return }
+            if idxRes.changed { projectionsDirty = true }
+            let anyHostSucceeded = targetHosts.isEmpty || idxRes.anySucceeded
+
             if projectionsDirty {
                 invalidateAllProjections()
             }
             syncActiveChatWatch()
-
-            if let agentKey = activeAgentTopicsKey,
-               activeTopicId == nil,
-               let colon = agentKey.firstIndex(of: ":") {
-                let devId = String(agentKey[..<colon])
-                let agId = String(agentKey[agentKey.index(after: colon)...])
-                await loadAgentTopics(deviceId: devId, agentId: agId, showLoading: false)
-            } else if let key = activeChatKey {
-                if let tid = activeTopicId,
-                   let parsed = parseChatKey(key) {
-                    await refreshTopic(
-                        deviceId: parsed.deviceId,
-                        chatId: parsed.chatId,
-                        isPrivate: parsed.isPrivate,
-                        topicId: tid,
-                        spacePath: sPath,
-                        showLoading: false
-                    )
-                } else {
-                    await refreshChatByKey(key, spacePath: sPath, showLoading: false)
-                    scheduleChatTopicPrefetch(forChatKey: key, spacePath: sPath)
-                }
-            } else {
-                scheduleFeedPreload(spacePath: sPath)
-            }
+            schedulePostRefreshPreloads(
+                spacePath: sPath,
+                activeAgentKey: activeAgentTopicsKey,
+                activeChatKey: activeChatKey,
+                activeTopicId: activeTopicId
+            )
 
             openPendingActivity()
             consumePendingPushNotice()
@@ -231,6 +307,151 @@ extension LeverStore {
             if !silent && revision == workspaceRevision && !(error is CancellationError) {
                 errorMessage = error.localizedDescription
             }
+        }
+    }
+
+    private func applyFetchedDevices(_ fetchedDevices: [DeviceInfo]) -> Bool {
+        let devicesProjectionChanged = devices.count != fetchedDevices.count
+            || zip(devices, fetchedDevices).contains { !$0.isProjectionEqual(to: $1) }
+        guard devicesProjectionChanged else { return false }
+
+        let oldIds = Set(hostDevices.map(\.id))
+        devices = fetchedDevices
+        db.saveKV(fetchedDevices, forKey: "devices")
+        let activeIds = Set(hostDevices.map(\.id))
+        for removedId in oldIds.subtracting(activeIds) {
+            liveRunsByDevice[removedId] = nil
+            overviewRunsByDevice.removeValue(forKey: removedId)
+            delegationSettingsByDevice.removeValue(forKey: removedId)
+            permissionSettingsByDevice.removeValue(forKey: removedId)
+            if usageOverviewByDevice.removeValue(forKey: removedId) != nil {
+                db.saveKV(usageOverviewByDevice, forKey: "usage_overview_by_device")
+            }
+            usageLoadingDevices.remove(removedId)
+            usageErrorByDevice.removeValue(forKey: removedId)
+            usageUnsupportedDevices.remove(removedId)
+            usageLastFetchedAt.removeValue(forKey: removedId)
+            agentTopicsUnsupportedDevices.remove(removedId)
+            let agentTopicsPrefix = "\(removedId):"
+            loadingAgentTopicsKeys = loadingAgentTopicsKeys.filter { !$0.hasPrefix(agentTopicsPrefix) }
+            loadingOlderAgentTopicsKeys = loadingOlderAgentTopicsKeys.filter { !$0.hasPrefix(agentTopicsPrefix) }
+            agentTopicsLoadErrorByKey = agentTopicsLoadErrorByKey.filter { !$0.key.hasPrefix(agentTopicsPrefix) }
+            hasMoreAgentTopicsByKey = hasMoreAgentTopicsByKey.filter { !$0.key.hasPrefix(agentTopicsPrefix) }
+            agentTopicsNextBeforeByKey = agentTopicsNextBeforeByKey.filter { !$0.key.hasPrefix(agentTopicsPrefix) }
+            agentTopicsSignalsByKey = agentTopicsSignalsByKey.filter { !$0.key.hasPrefix(agentTopicsPrefix) }
+            dirtyOccludedAgentTopicsKeys = dirtyOccludedAgentTopicsKeys.filter { !$0.hasPrefix(agentTopicsPrefix) }
+            agentUnreadSignalsByKey = agentUnreadSignalsByKey.filter { !$0.key.hasPrefix(agentTopicsPrefix) }
+            unreadTopicIdsByAgent = unreadTopicIdsByAgent.filter { !$0.key.hasPrefix(agentTopicsPrefix) }
+            unreadMainChatIdsByAgent = unreadMainChatIdsByAgent.filter { !$0.key.hasPrefix(agentTopicsPrefix) }
+            deviceDataSignalsById.removeValue(forKey: removedId)
+            agentTopicsSnapshotCache = agentTopicsSnapshotCache.filter { !$0.key.hasPrefix(agentTopicsPrefix) }
+            remoteTargetsByDevice.removeValue(forKey: removedId)
+            let removedPrefix = "\(removedId):"
+            comparisonResultsByKey = comparisonResultsByKey.filter { !$0.key.hasPrefix(removedPrefix) }
+            comparisonErrorByKey = comparisonErrorByKey.filter { !$0.key.hasPrefix(removedPrefix) }
+            pushCompletionHints.removeAll { $0.deviceId == removedId }
+            for old in indexByDevice[removedId] ?? [] where old.kind == "chat" {
+                forgetHistory(device: removedId, chat: old.id)
+            }
+            indexByDevice.removeValue(forKey: removedId)
+            syncCursorByDevice.removeValue(forKey: removedId)
+            providersByDevice.removeValue(forKey: removedId)
+            starredModelsByDevice.removeValue(forKey: removedId)
+            removeComposerDrafts(forDevice: removedId)
+            removeLastExitedChats(forDevice: removedId)
+            removeAgentOrderState(forDevice: removedId)
+            removeTopicPinState(forDevice: removedId)
+            let devPrefix = "\(removedId):"
+            let hadAgentSel = rememberedSelectionsByAgent.keys.contains { $0.hasPrefix(devPrefix) }
+            if hadAgentSel {
+                rememberedSelectionsByAgent = rememberedSelectionsByAgent.filter { !$0.key.hasPrefix(devPrefix) }
+                db.saveKV(rememberedSelectionsByAgent, forKey: "composer_selections")
+            }
+            let hadSessSel = rememberedSelectionsBySession.keys.contains { $0.hasPrefix(devPrefix) }
+            if hadSessSel {
+                rememberedSelectionsBySession = rememberedSelectionsBySession.filter { !$0.key.hasPrefix(devPrefix) }
+                db.saveKV(rememberedSelectionsBySession, forKey: "composer_session_selections")
+            }
+            db.deleteScope("index:\(removedId)")
+            db.deleteScope("priv:\(removedId)")
+            db.deleteKV("index_cursor:\(removedId)")
+        }
+        return true
+    }
+
+    private func syncHostIndices(
+        _ hosts: [DeviceInfo],
+        spacePath sPath: String,
+        revision: Int
+    ) async -> (changed: Bool, anySucceeded: Bool) {
+        guard !hosts.isEmpty else { return (false, true) }
+        var changed = false
+        var anySucceeded = false
+        await withTaskGroup(of: IndexSyncResult.self) { group in
+            for host in hosts {
+                group.addTask { @MainActor [weak self] in
+                    guard let self, revision == self.workspaceRevision else { return .failed }
+                    return await self.syncDeviceIndex(deviceId: host.id, spacePath: sPath)
+                }
+            }
+            for await result in group {
+                if result.changed { changed = true }
+                if result.succeeded { anySucceeded = true }
+            }
+        }
+        return (changed, anySucceeded)
+    }
+
+    private func refreshActiveConversation(
+        spacePath sPath: String,
+        activeAgentKey: String?,
+        activeChatKey: String?,
+        activeTopicId: String?,
+        schedulePreloads: Bool
+    ) async {
+        if let agentKey = activeAgentKey,
+           activeTopicId == nil,
+           let colon = agentKey.firstIndex(of: ":") {
+            let devId = String(agentKey[..<colon])
+            let agId = String(agentKey[agentKey.index(after: colon)...])
+            await loadAgentTopics(deviceId: devId, agentId: agId, showLoading: false)
+        } else if let key = activeChatKey {
+            if let tid = activeTopicId,
+               let parsed = parseChatKey(key) {
+                await refreshTopic(
+                    deviceId: parsed.deviceId,
+                    chatId: parsed.chatId,
+                    isPrivate: parsed.isPrivate,
+                    topicId: tid,
+                    spacePath: sPath,
+                    showLoading: false
+                )
+            } else {
+                await refreshChatByKey(key, spacePath: sPath, showLoading: false)
+                if schedulePreloads {
+                    scheduleChatTopicPrefetch(forChatKey: key, spacePath: sPath)
+                }
+            }
+        } else if schedulePreloads {
+            scheduleFeedPreload(spacePath: sPath)
+        }
+    }
+
+    private func schedulePostRefreshPreloads(
+        spacePath sPath: String,
+        activeAgentKey: String?,
+        activeChatKey: String?,
+        activeTopicId: String?
+    ) {
+        if activeAgentKey != nil && activeTopicId == nil {
+            return
+        }
+        if let key = activeChatKey {
+            if activeTopicId == nil {
+                scheduleChatTopicPrefetch(forChatKey: key, spacePath: sPath)
+            }
+        } else {
+            scheduleFeedPreload(spacePath: sPath)
         }
     }
 
@@ -495,6 +716,7 @@ extension LeverStore {
             }
             let pinReconciled = !fromCache && reconcileTopicPinOverrides(deviceId: deviceId, records: rows)
             let clearReconciled = !fromCache && reconcileClearedState(deviceId: deviceId, records: rows, spacePath: spacePath)
+            let hintsMarkedIndexSynced = !fromCache && markPushCompletionHintsIndexSynced(deviceId: deviceId)
             let indexRowsChanged = epochReset || prevRows != rows
             if indexRowsChanged {
                 if !fromCache {
@@ -518,6 +740,7 @@ extension LeverStore {
                 || permissionSettingsChanged
                 || pinReconciled
                 || clearReconciled
+                || hintsMarkedIndexSynced
             return IndexSyncResult(
                 changed: changed,
                 indexChanged: indexRowsChanged || pinReconciled || clearReconciled || delegationSettingsChanged || permissionSettingsChanged,
@@ -593,6 +816,121 @@ extension LeverStore {
     func isLoadingTopic(deviceId: String, chatId: String, isPrivate: Bool, topicId: String) -> Bool {
         let key = chatKey(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate)
         return loadingTopicKeys.contains(topicPageKey(chatKey: key, topicId: topicId))
+    }
+
+    func isSyncingChat(deviceId: String, chatId: String, isPrivate: Bool) -> Bool {
+        let key = chatKey(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate)
+        return loadingChatKeys.contains(key) || syncingChatKeys.contains(key)
+    }
+
+    func isSyncingTopic(deviceId: String, chatId: String, isPrivate: Bool, topicId: String) -> Bool {
+        let key = chatKey(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate)
+        let tKey = topicPageKey(chatKey: key, topicId: topicId)
+        return loadingTopicKeys.contains(tKey) || syncingTopicKeys.contains(tKey)
+    }
+
+    // MARK: - Foreground Sync Status & Reconnect Coalescing
+
+    static let pushCompletionHintMaxLifetime: TimeInterval = 90
+
+    var isShowingFeedSyncIndicator: Bool {
+        isSyncing || showForegroundSyncIndicator
+    }
+
+    @discardableResult
+    func beginForegroundSync(immediate: Bool) -> Int {
+        foregroundSyncGeneration &+= 1
+        let gen = foregroundSyncGeneration
+        foregroundSyncRevealTask?.cancel()
+        foregroundSyncRevealTask = nil
+        postResumeSyncedConversationKeys.removeAll()
+        isForegroundSyncing = true
+        if immediate {
+            showForegroundSyncIndicator = true
+        } else {
+            let revision = workspaceRevision
+            foregroundSyncRevealTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(200))
+                guard !Task.isCancelled,
+                      let self,
+                      revision == self.workspaceRevision,
+                      self.foregroundSyncGeneration == gen,
+                      self.isForegroundSyncing else {
+                    return
+                }
+                self.showForegroundSyncIndicator = true
+            }
+        }
+        return gen
+    }
+
+    func promoteForegroundSyncIndicatorImmediately(generation: Int) {
+        guard foregroundSyncGeneration == generation, isForegroundSyncing else { return }
+        foregroundSyncRevealTask?.cancel()
+        foregroundSyncRevealTask = nil
+        if !showForegroundSyncIndicator {
+            showForegroundSyncIndicator = true
+        }
+    }
+
+    func endForegroundSync(generation: Int) {
+        guard foregroundSyncGeneration == generation else { return }
+        foregroundSyncRevealTask?.cancel()
+        foregroundSyncRevealTask = nil
+        if isForegroundSyncing { isForegroundSyncing = false }
+        if showForegroundSyncIndicator { showForegroundSyncIndicator = false }
+    }
+
+    func prepareReconnectCoalesced(forceRestart: Bool) async {
+        let now = Date()
+        if let last = lastReconnectPreparedAt,
+           now.timeIntervalSince(last) < 1.2,
+           (!forceRestart || lastReconnectWasForceRestart) {
+            return
+        }
+        lastReconnectPreparedAt = now
+        lastReconnectWasForceRestart = forceRestart
+        await bridge.prepareReconnect(forceRestart: forceRestart)
+    }
+
+    private func beginChatSyncIndicator(key: String, immediate: Bool) {
+        chatSyncRevealTasks.removeValue(forKey: key)?.cancel()
+        if immediate {
+            syncingChatKeys.insert(key)
+        } else {
+            let revision = workspaceRevision
+            chatSyncRevealTasks[key] = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(250))
+                guard !Task.isCancelled, let self, revision == self.workspaceRevision else { return }
+                self.chatSyncRevealTasks.removeValue(forKey: key)
+                self.syncingChatKeys.insert(key)
+            }
+        }
+    }
+
+    private func endChatSyncIndicator(key: String) {
+        chatSyncRevealTasks.removeValue(forKey: key)?.cancel()
+        syncingChatKeys.remove(key)
+    }
+
+    private func beginTopicSyncIndicator(topicKey tKey: String, immediate: Bool) {
+        topicSyncRevealTasks.removeValue(forKey: tKey)?.cancel()
+        if immediate {
+            syncingTopicKeys.insert(tKey)
+        } else {
+            let revision = workspaceRevision
+            topicSyncRevealTasks[tKey] = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(250))
+                guard !Task.isCancelled, let self, revision == self.workspaceRevision else { return }
+                self.topicSyncRevealTasks.removeValue(forKey: tKey)
+                self.syncingTopicKeys.insert(tKey)
+            }
+        }
+    }
+
+    private func endTopicSyncIndicator(topicKey tKey: String) {
+        topicSyncRevealTasks.removeValue(forKey: tKey)?.cancel()
+        syncingTopicKeys.remove(tKey)
     }
 
     func isLoadingOlderChat(deviceId: String, chatId: String, isPrivate: Bool) -> Bool {
@@ -1376,9 +1714,16 @@ extension LeverStore {
         if showLoading {
             loadingChatKeys.insert(key)
         }
+        if !isBackground {
+            let immediateSync = showLoading || isForegroundSyncing || hasPushCompletionHint(forChatKey: key, topicId: nil)
+            beginChatSyncIndicator(key: key, immediate: immediateSync)
+        }
         defer {
             if showLoading {
                 loadingChatKeys.remove(key)
+            }
+            if !isBackground {
+                endChatSyncIndicator(key: key)
             }
         }
 
@@ -1484,6 +1829,11 @@ extension LeverStore {
                 }
             }
             reconcilePendingSends(deviceId: parsed.deviceId, chatId: parsed.chatId, isPrivate: parsed.isPrivate)
+            reconcileSettledRunsSync(deviceId: parsed.deviceId, from: incoming, chatKey: key)
+            if !page.fromCache {
+                postResumeSyncedConversationKeys.insert(key)
+                clearPushCompletionHints(deviceId: parsed.deviceId, chatId: parsed.chatId, topicId: nil)
+            }
             if chatChanged {
                 invalidateChatCache(forKey: key)
                 if key == activeChatKey {
@@ -1998,9 +2348,16 @@ extension LeverStore {
         if showLoading {
             loadingTopicKeys.insert(tKey)
         }
+        if !isBackground {
+            let immediateSync = showLoading || isForegroundSyncing || hasPushCompletionHint(forChatKey: key, topicId: topicId)
+            beginTopicSyncIndicator(topicKey: tKey, immediate: immediateSync)
+        }
         defer {
             if showLoading {
                 loadingTopicKeys.remove(tKey)
+            }
+            if !isBackground {
+                endTopicSyncIndicator(topicKey: tKey)
             }
         }
 
@@ -2077,6 +2434,11 @@ extension LeverStore {
                 }
             }
             reconcilePendingSends(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate)
+            reconcileSettledRunsSync(deviceId: deviceId, from: incoming, chatKey: key)
+            if !page.fromCache {
+                postResumeSyncedConversationKeys.insert(tKey)
+                clearPushCompletionHints(deviceId: deviceId, chatId: chatId, topicId: topicId)
+            }
             if topicChanged {
                 invalidateChatCache(forKey: key)
                 if key == activeChatKey {
@@ -3070,6 +3432,8 @@ extension LeverStore {
             allowOptionId: raw.allowOptionId,
             denyOptionId: raw.denyOptionId,
             kind: raw.kind,
+            subKind: raw.subKind,
+            noticeId: raw.noticeId,
             deviceName: raw.deviceName,
             agentId: raw.agentId,
             agentName: raw.agentName,
@@ -3103,11 +3467,16 @@ extension LeverStore {
 
         let expectedHub = coreStatus.hubId
         let expectedSpace = coreStatus.spaceId
+        let directPeerSet = Set(coreStatus.directPeerIds ?? [])
         let filtered = entries.filter { entry in
-            if let expectedHub, !expectedHub.isEmpty, entry.meta.hubId != expectedHub {
-                return false
-            }
-            if let expectedSpace, !expectedSpace.isEmpty, entry.meta.spaceId != expectedSpace {
+            let isDirectEntry = entry.meta.hubId == entry.meta.deviceId && entry.meta.spaceId == entry.meta.deviceId
+            let matchesDirect = isDirectEntry && (
+                directPeerSet.contains(entry.meta.deviceId) ||
+                (expectedHub == entry.meta.hubId && expectedSpace == entry.meta.spaceId)
+            )
+            let matchesHub = (expectedHub == nil || expectedHub?.isEmpty == true || entry.meta.hubId == expectedHub) &&
+                (expectedSpace == nil || expectedSpace?.isEmpty == true || entry.meta.spaceId == expectedSpace)
+            if !matchesDirect && !matchesHub {
                 return false
             }
             if devices.contains(where: { $0.id == entry.meta.deviceId && $0.revoked }) {
@@ -3170,6 +3539,7 @@ extension LeverStore {
         }
         let topicId = (notice.sessionId?.isEmpty == false) ? notice.sessionId : nil
         let targetSpace = !notice.spaceId.isEmpty ? "/api/spaces/\(notice.spaceId)" : spacePath
+        recordPushCompletionHint(from: notice)
 
         let alreadyFresh = LeverPushPrefetchStore.hasFreshTarget(
             spaceId: notice.spaceId,
@@ -3314,10 +3684,11 @@ extension LeverStore {
                 hydratedTopicKeys.insert(tKey)
                 if hasMoreTopicByKey[tKey] == nil {
                     let minSeq = topicRuns.compactMap(\.sequence).min() ?? 0
+                    let prefetchFloor = min(pageSize, LeverPushPrefetcher.defaultLimit)
                     if let explicitNext = nextBefore, explicitNext > 0 {
                         topicNextBeforeByKey[tKey] = explicitNext
                         hasMoreTopicByKey[tKey] = true
-                    } else if topicRuns.count >= pageSize && minSeq > 1 {
+                    } else if topicRuns.count >= prefetchFloor && minSeq > 1 {
                         topicNextBeforeByKey[tKey] = minSeq
                         hasMoreTopicByKey[tKey] = true
                     } else {
@@ -3357,7 +3728,501 @@ extension LeverStore {
             deviceId: deviceId,
             awaitPersistence: awaitPersistence
         )
-        return !diff.changed.isEmpty || metaUpdated
+        let settledUpdated = await reconcileSettledRuns(
+            deviceId: deviceId,
+            from: incoming,
+            chatKey: key,
+            awaitPersistence: awaitPersistence,
+            rebuildAll: true
+        )
+        return !diff.changed.isEmpty || metaUpdated || settledUpdated
+    }
+
+    // MARK: - Push Completion Hints & Settled-Run Reconciliation
+
+    /// Consumes lightweight terminal-run push receipts written by NSE into the shared App Group,
+    /// registering in-memory transition hints for any runs that have not yet synced locally.
+    @discardableResult
+    func ingestStagedPushReceipts() async -> Bool {
+        guard isPaired else { return false }
+        let revision = workspaceRevision
+        let receipts: [StagedPushReceipt] = await Task.detached(priority: .userInitiated) {
+            LeverPushReceiptStore.consumeAll()
+        }.value
+        guard !receipts.isEmpty, isPaired, revision == workspaceRevision else { return false }
+
+        let expectedHub = coreStatus.hubId
+        let expectedSpace = coreStatus.spaceId
+        var addedAny = false
+        var touchedDevices = Set<String>()
+        let now = Date()
+
+        for receipt in receipts {
+            if let expectedHub, !expectedHub.isEmpty, receipt.hubId != expectedHub {
+                continue
+            }
+            if let expectedSpace, !expectedSpace.isEmpty, receipt.spaceId != expectedSpace {
+                continue
+            }
+            if devices.contains(where: { $0.id == receipt.deviceId && $0.revoked }) {
+                continue
+            }
+            let receivedAt = Date(timeIntervalSince1970: TimeInterval(receipt.receivedAt))
+            guard now.timeIntervalSince(receivedAt) <= Self.pushCompletionHintMaxLifetime else {
+                continue
+            }
+            if let rid = receipt.runId, !rid.isEmpty,
+               isRunAlreadySettledLocally(deviceId: receipt.deviceId, chatId: receipt.chatId, runId: rid) {
+                continue
+            }
+            let hint = PushCompletionHint(
+                deviceId: receipt.deviceId,
+                chatId: receipt.chatId,
+                sessionId: receipt.sessionId,
+                runId: receipt.runId,
+                kind: receipt.kind,
+                subKind: receipt.subKind,
+                receivedAt: receivedAt
+            )
+            if upsertPushCompletionHint(hint) {
+                addedAny = true
+                touchedDevices.insert(receipt.deviceId)
+            }
+        }
+
+        if addedAny {
+            schedulePushHintExpiryTimer()
+            for devId in touchedDevices {
+                invalidateDeviceProjections(deviceId: devId, invalidateTimelines: true)
+            }
+        }
+        return addedAny
+    }
+
+    func recordPushCompletionHint(from notice: DecryptedPushNotice, receivedAt: Date = Date()) {
+        guard isPaired,
+              LeverPushReceiptStore.isTerminalRunNotice(notice),
+              let chatId = notice.chatId,
+              !devices.contains(where: { $0.id == notice.deviceId && $0.revoked }) else {
+            return
+        }
+        let sessionId = (notice.sessionId?.isEmpty == false) ? notice.sessionId : nil
+        let runId = (notice.runId?.isEmpty == false) ? notice.runId : nil
+        if let runId, isRunAlreadySettledLocally(deviceId: notice.deviceId, chatId: chatId, runId: runId) {
+            return
+        }
+        let hint = PushCompletionHint(
+            deviceId: notice.deviceId,
+            chatId: chatId,
+            sessionId: sessionId,
+            runId: runId,
+            kind: notice.kind,
+            subKind: (notice.subKind?.isEmpty == false) ? notice.subKind : nil,
+            receivedAt: receivedAt
+        )
+        if upsertPushCompletionHint(hint) {
+            schedulePushHintExpiryTimer()
+            invalidateDeviceProjections(deviceId: notice.deviceId, invalidateTimelines: true)
+        }
+    }
+
+    private func upsertPushCompletionHint(_ hint: PushCompletionHint) -> Bool {
+        if let idx = pushCompletionHints.firstIndex(where: {
+            $0.deviceId == hint.deviceId
+                && $0.chatId == hint.chatId
+                && $0.sessionId == hint.sessionId
+                && $0.runId == hint.runId
+        }) {
+            if pushCompletionHints[idx] == hint {
+                return false
+            }
+            pushCompletionHints[idx] = hint
+            return true
+        }
+        pushCompletionHints.append(hint)
+        if pushCompletionHints.count > 64 {
+            pushCompletionHints.removeFirst(pushCompletionHints.count - 64)
+        }
+        return true
+    }
+
+    private func isRunAlreadySettledLocally(deviceId: String, chatId: String, runId: String) -> Bool {
+        for isPrivate in [false, true] {
+            let key = chatKey(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate)
+            if let rec = chatRecordsByKey[key]?.first(where: { $0.kind == "run" && $0.id == runId }) {
+                if isTerminalRunStatus(rec.status) || rec.superseded == true || rec.status == "paused" {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private func schedulePushHintExpiryTimer() {
+        pushHintExpiryTask?.cancel()
+        pushHintExpiryTask = nil
+        guard !pushCompletionHints.isEmpty else { return }
+        let now = Date()
+        let earliestExpiry = pushCompletionHints
+            .map { $0.receivedAt.addingTimeInterval(Self.pushCompletionHintMaxLifetime) }
+            .min() ?? now
+        let delay = max(1.0, earliestExpiry.timeIntervalSince(now) + 0.25)
+        let revision = workspaceRevision
+        pushHintExpiryTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard !Task.isCancelled, let self, revision == self.workspaceRevision else { return }
+            self.pruneExpiredPushCompletionHints()
+        }
+    }
+
+    private func pruneExpiredPushCompletionHints() {
+        let cutoff = Date().addingTimeInterval(-Self.pushCompletionHintMaxLifetime)
+        var removedDevices = Set<String>()
+        pushCompletionHints.removeAll { hint in
+            if hint.receivedAt < cutoff {
+                removedDevices.insert(hint.deviceId)
+                return true
+            }
+            return false
+        }
+        if !removedDevices.isEmpty {
+            for devId in removedDevices {
+                invalidateDeviceProjections(deviceId: devId, invalidateTimelines: true)
+            }
+        }
+        schedulePushHintExpiryTimer()
+    }
+
+    private func markPushCompletionHintsIndexSynced(deviceId: String) -> Bool {
+        guard !pushCompletionHints.isEmpty else { return false }
+        let activeRunIds = Set(
+            (liveRunsByDevice[deviceId] ?? [])
+                .filter { $0.superseded != true && isActiveRunStatus($0.status) }
+                .map(\.id)
+        )
+        var changed = false
+        for i in pushCompletionHints.indices {
+            guard pushCompletionHints[i].deviceId == deviceId, !pushCompletionHints[i].indexSynced else {
+                continue
+            }
+            if let rid = pushCompletionHints[i].runId, !rid.isEmpty, activeRunIds.contains(rid) {
+                continue
+            }
+            pushCompletionHints[i].indexSynced = true
+            changed = true
+        }
+        return changed
+    }
+
+    @discardableResult
+    private func clearPushCompletionHints(deviceId: String, runIds: Set<String>) -> Bool {
+        guard !runIds.isEmpty, !pushCompletionHints.isEmpty else { return false }
+        let before = pushCompletionHints.count
+        pushCompletionHints.removeAll { hint in
+            hint.deviceId == deviceId && hint.runId.map(runIds.contains) == true
+        }
+        if pushCompletionHints.count != before {
+            schedulePushHintExpiryTimer()
+            return true
+        }
+        return false
+    }
+
+    func clearPushCompletionHints(deviceId: String, chatId: String, topicId: String?) {
+        guard !pushCompletionHints.isEmpty else { return }
+        let before = pushCompletionHints.count
+        pushCompletionHints.removeAll { hint in
+            guard hint.deviceId == deviceId && hint.chatId == chatId else { return false }
+            if let topicId {
+                return hint.sessionId == topicId
+            }
+            return hint.sessionId == nil
+        }
+        if pushCompletionHints.count != before {
+            schedulePushHintExpiryTimer()
+            invalidateDeviceProjections(deviceId: deviceId, invalidateTimelines: false)
+        }
+    }
+
+    func hasPushCompletionHint(forChatKey key: String, topicId: String?) -> Bool {
+        guard !pushCompletionHints.isEmpty, let parsed = parseChatKey(key) else { return false }
+        return pushCompletionHints.contains { hint in
+            guard hint.deviceId == parsed.deviceId && hint.chatId == parsed.chatId else { return false }
+            if let topicId {
+                return hint.sessionId == topicId
+            }
+            return hint.sessionId == nil
+        }
+    }
+
+    func pushCompletionHint(deviceId: String, runId: String) -> PushCompletionHint? {
+        guard !pushCompletionHints.isEmpty, !runId.isEmpty else { return nil }
+        let cutoff = Date().addingTimeInterval(-Self.pushCompletionHintMaxLifetime)
+        return pushCompletionHints.last {
+            $0.deviceId == deviceId && $0.runId == runId && $0.receivedAt >= cutoff
+        }
+    }
+
+    func pushCompletionHint(forSession session: ArchiveRecord, deviceId: String) -> PushCompletionHint? {
+        guard !pushCompletionHints.isEmpty, let chatId = session.chatId, !chatId.isEmpty else { return nil }
+        let cutoff = Date().addingTimeInterval(-Self.pushCompletionHintMaxLifetime)
+        guard let hint = pushCompletionHints.last(where: { h in
+            guard h.deviceId == deviceId && h.chatId == chatId && h.receivedAt >= cutoff else { return false }
+            if session.type == "topic" {
+                return h.sessionId == session.id
+            }
+            return h.sessionId == nil || h.sessionId == session.id
+        }) else {
+            return nil
+        }
+        // Never suppress a genuinely newer active run started after the push arrived.
+        if let hintRunId = hint.runId, !hintRunId.isEmpty {
+            let hintTs = hint.receivedAt.timeIntervalSince1970 - 2.0
+            if let live = liveRunsByDevice[deviceId] {
+                for run in live where run.superseded != true && run.sessionId == session.id && isActiveRunStatus(run.status) {
+                    if run.id != hintRunId && LeverDate.timestamp(run.createdAt) > hintTs {
+                        return nil
+                    }
+                }
+            }
+        }
+        return hint
+    }
+
+    func unseenPushCompletionHint(
+        deviceId: String,
+        chatId: String,
+        isPrivate: Bool,
+        topicId: String?,
+        visibleRunIds: Set<String>
+    ) -> PushCompletionHint? {
+        guard !pushCompletionHints.isEmpty else { return nil }
+        let cutoff = Date().addingTimeInterval(-Self.pushCompletionHintMaxLifetime)
+        return pushCompletionHints.last { hint in
+            guard hint.deviceId == deviceId,
+                  hint.chatId == chatId,
+                  hint.receivedAt >= cutoff else {
+                return false
+            }
+            if let topicId {
+                guard hint.sessionId == topicId else { return false }
+            } else {
+                guard hint.sessionId == nil else { return false }
+            }
+            if let rid = hint.runId, !rid.isEmpty {
+                return !visibleRunIds.contains(rid)
+                    && !isRunAlreadySettledLocally(deviceId: deviceId, chatId: chatId, runId: rid)
+            }
+            let key = chatKey(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate)
+            let syncKey = topicId.map { topicPageKey(chatKey: key, topicId: $0) } ?? key
+            return !postResumeSyncedConversationKeys.contains(syncKey)
+        }
+    }
+
+    func runSyncTransition(
+        deviceId: String,
+        chatId: String,
+        isPrivate: Bool,
+        topicId: String?,
+        run: ArchiveRecord
+    ) -> RunSyncTransition? {
+        guard isActiveRunStatus(run.status) else { return nil }
+        if let hint = pushCompletionHint(deviceId: deviceId, runId: run.id) {
+            return hint.isFailure ? .failedSyncing : .completedSyncing
+        }
+        let cutoff = Date().addingTimeInterval(-Self.pushCompletionHintMaxLifetime)
+        if let sessionHint = pushCompletionHints.last(where: { hint in
+            guard hint.deviceId == deviceId,
+                  hint.chatId == chatId,
+                  hint.runId == nil,
+                  hint.receivedAt >= cutoff else {
+                return false
+            }
+            if let topicId {
+                return hint.sessionId == topicId
+            }
+            return hint.sessionId == nil
+        }) {
+            return sessionHint.isFailure ? .failedSyncing : .completedSyncing
+        }
+        let key = chatKey(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate)
+        let syncKey = topicId.map { topicPageKey(chatKey: key, topicId: $0) } ?? key
+        if showForegroundSyncIndicator && !postResumeSyncedConversationKeys.contains(syncKey) {
+            return .refreshingState
+        }
+        return nil
+    }
+
+    private func applySettledRunsToIndexAndLiveOverlay(
+        deviceId: String,
+        from incoming: [ArchiveRecord],
+        chatKey key: String?
+    ) -> (changedIndexRecords: [ArchiveRecord], hintsCleared: Bool, overlayChanged: Bool) {
+        var settledHintRunIds = Set<String>()
+        var terminalRunIds = Set<String>()
+        var latestTerminalBySession: [String: ArchiveRecord] = [:]
+        var activeSessionsInIncoming = Set<String>()
+        var pendingRequestSessions = Set<String>()
+
+        for rec in incoming {
+            if rec.kind == "request", rec.status == "pending", let sid = rec.sessionId, !sid.isEmpty {
+                pendingRequestSessions.insert(sid)
+            } else if rec.kind == "run" {
+                let isTerminal = isTerminalRunStatus(rec.status) || rec.superseded == true
+                if isTerminal || rec.status == "paused" {
+                    settledHintRunIds.insert(rec.id)
+                }
+                if isTerminal {
+                    terminalRunIds.insert(rec.id)
+                    if rec.superseded != true, let sid = rec.sessionId, !sid.isEmpty {
+                        if let existing = latestTerminalBySession[sid] {
+                            let curSeq = existing.sequence ?? 0
+                            let nextSeq = rec.sequence ?? 0
+                            if nextSeq >= curSeq {
+                                latestTerminalBySession[sid] = rec
+                            }
+                        } else {
+                            latestTerminalBySession[sid] = rec
+                        }
+                    }
+                } else if rec.superseded != true, blocksClearingRunStatus(rec.status), let sid = rec.sessionId, !sid.isEmpty {
+                    activeSessionsInIncoming.insert(sid)
+                }
+            }
+        }
+
+        let hintsCleared = clearPushCompletionHints(deviceId: deviceId, runIds: settledHintRunIds)
+        guard !terminalRunIds.isEmpty else {
+            return ([], hintsCleared, false)
+        }
+
+        var overlayChanged = false
+        if var live = liveRunsByDevice[deviceId], !live.isEmpty {
+            let before = live.count
+            live.removeAll { terminalRunIds.contains($0.id) }
+            if live.count != before {
+                liveRunsByDevice[deviceId] = live
+                overlayChanged = true
+            }
+        }
+
+        var remainingActiveSessions = activeSessionsInIncoming
+        for run in liveRunsByDevice[deviceId] ?? [] where run.superseded != true {
+            if let sid = run.sessionId, !sid.isEmpty, blocksClearingRunStatus(run.status) || (run.pendingCount ?? 0) > 0 {
+                remainingActiveSessions.insert(sid)
+            }
+        }
+        if let key, let cached = chatRecordsByKey[key] {
+            for rec in cached where rec.kind == "run" && rec.superseded != true && !terminalRunIds.contains(rec.id) {
+                if let sid = rec.sessionId, !sid.isEmpty, blocksClearingRunStatus(rec.status) {
+                    remainingActiveSessions.insert(sid)
+                }
+            }
+        }
+
+        var changedIndexRecords: [ArchiveRecord] = []
+        if var indexRecords = indexByDevice[deviceId], !latestTerminalBySession.isEmpty {
+            var indexMutated = false
+            for (sid, termRun) in latestTerminalBySession where !remainingActiveSessions.contains(sid) {
+                guard let idx = indexRecords.firstIndex(where: { $0.kind == "session" && $0.id == sid }) else {
+                    continue
+                }
+                var copy = indexRecords[idx]
+                let hasPendingReq = pendingRequestSessions.contains(sid)
+                if let activeSt = copy.activeStatus, isActiveRunStatus(activeSt) {
+                    if !(activeSt == "waiting_user" && hasPendingReq) {
+                        copy.activeStatus = nil
+                    }
+                }
+                if !hasPendingReq, (copy.pendingCount ?? 0) > 0 {
+                    copy.pendingCount = nil
+                }
+                if let uSeq = termRun.unreadSequence, uSeq > (copy.unreadSequence ?? 0) {
+                    copy.unreadSequence = uSeq
+                }
+                if let fin = termRun.finishedAt, !fin.isEmpty,
+                   LeverDate.timestamp(fin) > LeverDate.timestamp(copy.finishedAt) {
+                    copy.finishedAt = fin
+                }
+                let runActivityRaw = termRun.finishedAt ?? termRun.updatedAt
+                if let raw = runActivityRaw, !raw.isEmpty,
+                   LeverDate.timestamp(raw) > LeverDate.timestamp(copy.messageAt) {
+                    copy.messageAt = raw
+                }
+                if let textPreview = Self.terminalRunPreviewText(termRun), !textPreview.isEmpty {
+                    let termTs = LeverDate.timestamp(termRun.finishedAt ?? termRun.updatedAt)
+                    if termTs >= LeverDate.timestamp(copy.messageAt) - 1.0 {
+                        copy.preview = textPreview
+                    }
+                }
+                if copy != indexRecords[idx] {
+                    indexRecords[idx] = copy
+                    changedIndexRecords.append(copy)
+                    indexMutated = true
+                }
+            }
+            if indexMutated {
+                indexByDevice[deviceId] = indexRecords
+            }
+        }
+
+        return (changedIndexRecords, hintsCleared, overlayChanged)
+    }
+
+    private nonisolated static func terminalRunPreviewText(_ run: ArchiveRecord) -> String? {
+        if let items = run.items {
+            for item in items.reversed() where item.kind == "text" {
+                let trimmed = item.displayText.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    return String(trimmed.prefix(160))
+                }
+            }
+        }
+        if let err = run.error?.trimmingCharacters(in: .whitespacesAndNewlines), !err.isEmpty {
+            return String(err.prefix(160))
+        }
+        return nil
+    }
+
+    @discardableResult
+    private func reconcileSettledRuns(
+        deviceId: String,
+        from incoming: [ArchiveRecord],
+        chatKey key: String?,
+        awaitPersistence: Bool,
+        rebuildAll: Bool
+    ) async -> Bool {
+        let res = applySettledRunsToIndexAndLiveOverlay(deviceId: deviceId, from: incoming, chatKey: key)
+        if !res.changedIndexRecords.isEmpty {
+            if awaitPersistence {
+                await db.upsertRecordsAwait(scope: "index:\(deviceId)", records: res.changedIndexRecords)
+            } else {
+                db.upsertRecords(scope: "index:\(deviceId)", records: res.changedIndexRecords)
+            }
+        }
+        let changed = !res.changedIndexRecords.isEmpty || res.overlayChanged || res.hintsCleared
+        if changed {
+            if rebuildAll {
+                invalidateAllProjections()
+            } else {
+                invalidateDeviceProjections(deviceId: deviceId, invalidateTimelines: false)
+            }
+        }
+        return changed
+    }
+
+    private func reconcileSettledRunsSync(
+        deviceId: String,
+        from incoming: [ArchiveRecord],
+        chatKey key: String?
+    ) {
+        let res = applySettledRunsToIndexAndLiveOverlay(deviceId: deviceId, from: incoming, chatKey: key)
+        if !res.changedIndexRecords.isEmpty {
+            db.upsertRecords(scope: "index:\(deviceId)", records: res.changedIndexRecords)
+        }
+        if !res.changedIndexRecords.isEmpty || res.overlayChanged || res.hintsCleared {
+            invalidateDeviceProjections(deviceId: deviceId, invalidateTimelines: false)
+        }
     }
 
     /// Updates `indexByDevice` with chat/session headers from a prefetched page so the Feed list,
@@ -3543,6 +4408,7 @@ extension LeverStore {
                         || evType == "conversation-cleared"
                         || evType == "topic-created"
                         || evType == "session-evidences"
+                        || evType == "script-notification"
                         || env.event.request != nil
                         || (env.event.run.map { $0.superseded == true || Self.isTerminalRunStatusStatic($0.status) } ?? false)
                     let shouldSchedule = batchLock.withLock { st -> Bool in
@@ -3738,6 +4604,16 @@ extension LeverStore {
             scheduleCoalescedRefresh()
             return
         }
+        if type == "script-notification", let notice = signal.scriptNotification {
+            handleScriptNotification(
+                deviceId: signal.nodeId,
+                chatId: signal.chatId,
+                sessionId: signal.sessionId,
+                conversation: signal.conversation,
+                notice: notice
+            )
+            return
+        }
         guard let nodeId = signal.nodeId, !nodeId.isEmpty else {
             scheduleCoalescedRefresh()
             return
@@ -3923,6 +4799,19 @@ extension LeverStore {
             applyReadSequenceInPlace(deviceId: env.nodeId, sessionId: sid, readSequence: rseq)
             return
         }
+        if evType == "script-notification", let notice = ev.scriptNotification {
+            let conv = ev.conversation.map {
+                PeerSignalConversation(id: $0.id, chatId: $0.chatId, agentId: $0.agentId, kind: $0.kind, title: $0.title)
+            }
+            handleScriptNotification(
+                deviceId: env.nodeId,
+                chatId: ev.chatId ?? env.chatId,
+                sessionId: ev.sessionId,
+                conversation: conv,
+                notice: notice
+            )
+            return
+        }
         if evType == "conversation-cleared" {
             if let sid = ev.sessionId, !sid.isEmpty {
                 applyClearedSequenceInPlace(
@@ -4027,6 +4916,7 @@ extension LeverStore {
                         clearLiveTopicPreview(deviceId: env.nodeId, sessionId: sid)
                     }
                 }
+                reconcileSettledRunsSync(deviceId: env.nodeId, from: diff.changed, chatKey: cKey)
             }
             if !diff.changed.isEmpty || prunedQueued {
                 reconcilePendingSends(deviceId: env.nodeId, chatId: env.chatId, isPrivate: isPrivate)

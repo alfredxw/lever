@@ -837,6 +837,54 @@ struct ComposerModeToggleButton: View {
     }
 }
 
+// MARK: - In-Place New Topic Toggle Inside TopicDetailView (Desktop-Aligned)
+
+struct ComposerNewTopicToggleButton: View {
+    let isActive: Bool
+    let hasOtherDraft: Bool
+    var isDisabled: Bool = false
+    let action: () -> Void
+
+    private var accessibilityText: String {
+        if isActive {
+            return hasOtherDraft
+                ? L("新话题模式已开启，点击切回回复当前话题（有未发草稿）", "New Topic mode active, tap to return to replying (unsent draft)")
+                : L("新话题模式已开启，点击取消并切回回复当前话题", "New Topic mode active, tap to cancel and return to replying")
+        }
+        return hasOtherDraft
+            ? L("切到新话题模式（有未发草稿）", "Switch to New Topic mode (unsent draft)")
+            : L("原地发起新话题", "Start a new Topic here")
+    }
+
+    var body: some View {
+        Button {
+            action()
+        } label: {
+            HStack(spacing: 4) {
+                ConversationIconView(kind: .topic, size: 13.5)
+                    .foregroundStyle(isActive ? LeverTheme.surface : LeverTheme.inkSecondary)
+                Text(L("新话题", "New Topic"))
+                    .font(.system(size: 12, weight: isActive ? .semibold : .medium))
+                    .foregroundStyle(isActive ? LeverTheme.surface : LeverTheme.inkPrimary)
+                if hasOtherDraft {
+                    Circle()
+                        .fill(isActive ? LeverTheme.surface.opacity(0.85) : LeverTheme.inkSecondary)
+                        .frame(width: 5, height: 5)
+                }
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 30)
+            .background(isActive ? LeverTheme.inkPrimary : LeverTheme.glassControlFill, in: Capsule())
+            .fixedSize(horizontal: true, vertical: false)
+            .opacity(isDisabled ? 0.45 : 1)
+        }
+        .buttonStyle(.plain)
+        .disabled(isDisabled)
+        .accessibilityLabel(accessibilityText)
+        .accessibilityAddTraits(isActive ? .isSelected : [])
+    }
+}
+
 // MARK: - Desktop-Aligned `+` Menu (Photos, Files, @ Mentions, / Skills — NO canned prompts)
 
 struct ComposerPlusMenu: View {
@@ -954,6 +1002,38 @@ struct ComposerEditingQueuedBanner: View {
             Spacer()
             Button(L("取消", "Cancel")) {
                 Haptics.light()
+                onCancel()
+            }
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(LeverTheme.inkSecondary)
+            .buttonStyle(.plain)
+        }
+        .padding(.bottom, 2)
+    }
+}
+
+// MARK: - In-Place New Topic Mode Header Banner
+
+struct ComposerNewTopicModeBanner: View {
+    let agentName: String
+    let onCancel: () -> Void
+
+    var body: some View {
+        HStack(spacing: 6) {
+            ConversationIconView(kind: .topic, size: 12)
+                .foregroundStyle(LeverTheme.inkPrimary)
+            Text(L("新建话题", "New Topic"))
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(LeverTheme.inkPrimary)
+                .fixedSize()
+            if !agentName.isEmpty {
+                Text("· \(agentName)")
+                    .font(.system(size: 12))
+                    .foregroundStyle(LeverTheme.inkSecondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 8)
+            Button(L("取消", "Cancel")) {
                 onCancel()
             }
             .font(.system(size: 12, weight: .medium))

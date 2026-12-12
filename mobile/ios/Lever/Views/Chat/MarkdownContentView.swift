@@ -1,3 +1,4 @@
+import CoreText
 import os
 import SwiftUI
 import Textual
@@ -1045,6 +1046,18 @@ private struct DirectCodeBlockCard: View, Equatable {
     }
 }
 
+/// Hierarchical unordered list bullets (`disc → circle → square`).
+/// U+25AA must carry text variation selector U+FE0E so iOS does not fall back to
+/// `.AppleColorEmojiUI` (21pt wide glossy emoji that breaks TextKit tab stops and
+/// ignores theme foreground colors).
+private enum MarkdownListBullets {
+    static let symbols = ["•", "◦", "▪\u{FE0E}"]
+
+    static func symbol(forDepth depth: Int) -> String {
+        symbols[max(0, depth) % symbols.count]
+    }
+}
+
 private struct DirectMarkdownBlocksView: View, Equatable {
     let blocks: [DirectMarkdownNode]
     let isUserBubble: Bool
@@ -1056,7 +1069,6 @@ private struct DirectMarkdownBlocksView: View, Equatable {
             && lhs.blocks == rhs.blocks
     }
 
-    private static let bullets = ["•", "◦", "▪"]
     private static let headingScales: [CGFloat] = [1.24, 1.14, 1.06, 1.0, 0.95, 0.92]
 
     var body: some View {
@@ -1108,7 +1120,7 @@ private struct DirectMarkdownBlocksView: View, Equatable {
             .padding(.bottom, isLast ? 0 : 10)
 
         case let .unorderedList(depth, items):
-            let bullet = Self.bullets[max(0, depth) % Self.bullets.count]
+            let bullet = MarkdownListBullets.symbol(forDepth: depth)
             VStack(alignment: .leading, spacing: 5) {
                 ForEach(Array(items.enumerated()), id: \.offset) { _, itemBlocks in
                     HStack(alignment: .top, spacing: 7) {
@@ -2778,7 +2790,6 @@ private final class InlineMarkdownBlockCache {
 /// `NSAttributedString`) are safe to invoke off the main thread during background prewarming.
 private enum InlineMarkdownBuilder {
     private static let headingScales: [CGFloat] = [1.24, 1.14, 1.06, 1.0, 0.95, 0.92]
-    private static let bullets = ["•", "◦", "▪"]
 
     static let assistantPrimaryColor = UIColor { tc in
         tc.userInterfaceStyle == .dark
@@ -3351,6 +3362,23 @@ private enum InlineMarkdownBuilder {
         }
     }
 
+    private static func markerAdvanceWidth(_ text: String, font: UIFont) -> CGFloat {
+        let line = CTLineCreateWithAttributedString(
+            NSAttributedString(string: text, attributes: [.font: font])
+        )
+        return CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+    }
+
+    private static func listContentIndent(
+        baseIndent: CGFloat,
+        minimumColumnWidth: CGFloat,
+        markerText: String,
+        markerFont: UIFont
+    ) -> CGFloat {
+        let measured = ceil(markerAdvanceWidth(markerText, font: markerFont)) + 6
+        return baseIndent + max(minimumColumnWidth, measured)
+    }
+
     private static func appendParagraph(
         _ slice: AttributedSubstring,
         into output: NSMutableAttributedString,
@@ -3369,14 +3397,26 @@ private enum InlineMarkdownBuilder {
     ) {
         let startLocation = output.length
 
+        var effectiveHeadIndent = headIndent
+        var effectiveTabStops = tabStops
+        if let marker {
+            // Ensure the tab stop stays strictly beyond the marker's rendered width so
+            // TextKit 1 never wraps `\t` onto a blank line when a glyph exceeds the column.
+            let minTabLocation = firstLineIndent + ceil(markerAdvanceWidth(marker.text, font: marker.font)) + 4
+            if minTabLocation > effectiveHeadIndent {
+                effectiveHeadIndent = minTabLocation
+                effectiveTabStops = [NSTextTab(textAlignment: .left, location: effectiveHeadIndent)]
+            }
+        }
+
         let finalStyle = NSMutableParagraphStyle()
         finalStyle.lineSpacing = lineSpacing
         finalStyle.paragraphSpacingBefore = spacingBefore
         finalStyle.paragraphSpacing = spacingAfter
         finalStyle.firstLineHeadIndent = firstLineIndent
-        finalStyle.headIndent = headIndent
-        if let tabStops {
-            finalStyle.tabStops = tabStops
+        finalStyle.headIndent = effectiveHeadIndent
+        if let effectiveTabStops {
+            finalStyle.tabStops = effectiveTabStops
         }
 
         if let marker {
@@ -3427,7 +3467,7 @@ private enum InlineMarkdownBuilder {
             let middleStyle = finalStyle.mutableCopy() as! NSMutableParagraphStyle
             middleStyle.paragraphSpacingBefore = 0
             middleStyle.paragraphSpacing = 0
-            middleStyle.firstLineHeadIndent = headIndent
+            middleStyle.firstLineHeadIndent = effectiveHeadIndent
             output.addAttribute(
                 .paragraphStyle,
                 value: middleStyle,
@@ -3438,7 +3478,7 @@ private enum InlineMarkdownBuilder {
         if lastLineStart < startLocation + addedLength {
             let tailStyle = finalStyle.mutableCopy() as! NSMutableParagraphStyle
             tailStyle.paragraphSpacingBefore = 0
-            tailStyle.firstLineHeadIndent = headIndent
+            tailStyle.firstLineHeadIndent = effectiveHeadIndent
             output.addAttribute(
                 .paragraphStyle,
                 value: tailStyle,
@@ -3458,10 +3498,15 @@ private enum InlineMarkdownBuilder {
         config: StyleConfig,
         includeAttachmentDescriptions: Bool
     ) {
-        let bullet = bullets[max(0, listDepth) % bullets.count]
+        let bullet = MarkdownListBullets.symbol(forDepth: listDepth)
         let itemGroups = DirectMarkdownBuilder.splitBlockRuns(in: slice, parent: listIntent)
-        let contentIndent = baseIndent + 19
         let markerFont = UIFont.systemFont(ofSize: 15, weight: .regular)
+        let contentIndent = listContentIndent(
+            baseIndent: baseIndent,
+            minimumColumnWidth: 19,
+            markerText: bullet,
+            markerFont: markerFont
+        )
         for (idx, (itemIntent, itemRange)) in itemGroups.enumerated() {
             let isLastItem = (idx == itemGroups.count - 1)
             appendFlattenedListItem(
@@ -3498,8 +3543,13 @@ private enum InlineMarkdownBuilder {
         }.max() ?? 1
         let digits = max(1, String(maxOrd).count)
         let markerWidth = max(18, CGFloat(digits) * 8.8 + 6)
-        let contentIndent = baseIndent + markerWidth + 7
         let markerFont = UIFont.monospacedDigitSystemFont(ofSize: 15, weight: .regular)
+        let contentIndent = listContentIndent(
+            baseIndent: baseIndent,
+            minimumColumnWidth: markerWidth + 7,
+            markerText: "\(maxOrd).",
+            markerFont: markerFont
+        )
         for (idx, (itemIntent, itemRange)) in itemGroups.enumerated() {
             let isLastItem = (idx == itemGroups.count - 1)
             let ord: Int = {
@@ -3790,9 +3840,15 @@ private enum InlineMarkdownBuilder {
                 )
 
             case .unorderedList:
-                let bullet = bullets[max(0, listDepth) % bullets.count]
+                let bullet = MarkdownListBullets.symbol(forDepth: listDepth)
                 let itemGroups = DirectMarkdownBuilder.splitBlockRuns(in: slice, parent: intent)
-                let contentIndent = baseIndent + 19
+                let markerFont = UIFont.systemFont(ofSize: 15, weight: .regular)
+                let contentIndent = listContentIndent(
+                    baseIndent: baseIndent,
+                    minimumColumnWidth: 19,
+                    markerText: bullet,
+                    markerFont: markerFont
+                )
                 for (itemIntent, itemRange) in itemGroups {
                     appendFlattenedFallbackBlocks(
                         from: slice[itemRange],
@@ -3803,7 +3859,7 @@ private enum InlineMarkdownBuilder {
                         textColor: textColor,
                         compactSpacing: true,
                         config: config,
-                        leadingMarker: (bullet, UIFont.systemFont(ofSize: 15, weight: .regular), baseIndent)
+                        leadingMarker: (bullet, markerFont, baseIndent)
                     )
                 }
 
@@ -3815,8 +3871,13 @@ private enum InlineMarkdownBuilder {
                 }.max() ?? 1
                 let digits = max(1, String(maxOrd).count)
                 let markerWidth = max(18, CGFloat(digits) * 8.8 + 6)
-                let contentIndent = baseIndent + markerWidth + 7
                 let markerFont = UIFont.monospacedDigitSystemFont(ofSize: 15, weight: .regular)
+                let contentIndent = listContentIndent(
+                    baseIndent: baseIndent,
+                    minimumColumnWidth: markerWidth + 7,
+                    markerText: "\(maxOrd).",
+                    markerFont: markerFont
+                )
                 for (idx, (itemIntent, itemRange)) in itemGroups.enumerated() {
                     let ord: Int = {
                         if case .listItem(let value) = itemIntent?.kind { return value }
@@ -4518,8 +4579,6 @@ private struct InlineSelectableMarkdownBlocksView: View, Equatable {
             && lhs.media == rhs.media
     }
 
-    private static let bullets = ["•", "◦", "▪"]
-
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             ForEach(blocks.indices, id: \.self) { idx in
@@ -4578,7 +4637,7 @@ private struct InlineSelectableMarkdownBlocksView: View, Equatable {
             .padding(.bottom, bottomSpacing)
 
         case let .unorderedList(depth, items, bottomSpacing):
-            let bullet = Self.bullets[max(0, depth) % Self.bullets.count]
+            let bullet = MarkdownListBullets.symbol(forDepth: depth)
             VStack(alignment: .leading, spacing: 5) {
                 ForEach(items.indices, id: \.self) { itemIdx in
                     HStack(alignment: .top, spacing: 7) {
@@ -4900,7 +4959,7 @@ private struct LeverCodeBlockBody: View {
                 .fill(LeverTheme.hairline)
                 .frame(height: 0.5)
 
-            Overflow { state in
+            MeasuredHorizontalScrollView(showsIndicators: false) { containerWidth in
                 configuration.label
                     .textual.lineSpacing(.fontScaled(0.24))
                     .textual.fontScale(0.84)
@@ -4908,7 +4967,7 @@ private struct LeverCodeBlockBody: View {
                     .foregroundStyle(LeverTheme.inkPrimary)
                     .multilineTextAlignment(.leading)
                     .fixedSize(horizontal: true, vertical: true)
-                    .frame(minWidth: state.containerWidth, alignment: .leading)
+                    .frame(minWidth: containerWidth, alignment: .leading)
                     .padding(11)
             }
         }
@@ -4926,8 +4985,51 @@ private struct LeverCodeBlockBody: View {
     }
 }
 
+/// Horizontal scroll container that explicitly binds its outer height to the measured height of
+/// its content. Unlike `Textual.Overflow` (which relies on an inner `Color.clear.frame(minHeight:)`
+/// inside a `ZStack` inside `ScrollView(.horizontal)`), locking `.frame(height: contentHeight)`
+/// directly on the outer `ScrollView(.horizontal)` ensures `BlockVStackLayout`, `VStack`, and
+/// `UIHostingConfiguration` always reserve the exact rendered height after multi-pass cell
+/// wrapping or width updates, preventing tables and code blocks from overlapping following prose.
+private struct MeasuredHorizontalScrollView<Content: View>: View {
+    let showsIndicators: Bool
+    @ViewBuilder let content: (_ containerWidth: CGFloat?) -> Content
+
+    @State private var containerWidth: CGFloat?
+    @State private var contentHeight: CGFloat?
+
+    init(
+        showsIndicators: Bool = true,
+        @ViewBuilder content: @escaping (_ containerWidth: CGFloat?) -> Content
+    ) {
+        self.showsIndicators = showsIndicators
+        self.content = content
+    }
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: showsIndicators) {
+            content(containerWidth)
+                .fixedSize(horizontal: false, vertical: true)
+                .onGeometryChange(for: CGFloat.self, of: \.size.height) { newHeight in
+                    let rounded = ceil(newHeight)
+                    if rounded > 0, abs((contentHeight ?? 0) - rounded) > 0.5 {
+                        contentHeight = rounded
+                    }
+                }
+        }
+        .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+        .frame(height: contentHeight, alignment: .top)
+        .clipped()
+        .onGeometryChange(for: CGFloat.self, of: \.size.width) { newWidth in
+            if newWidth > 1, abs((containerWidth ?? 0) - newWidth) > 0.5 {
+                containerWidth = newWidth
+            }
+        }
+    }
+}
+
 private struct LeverTableCellMaxWidthKey: EnvironmentKey {
-    static let defaultValue: CGFloat = 234
+    static let defaultValue: CGFloat = 212
 }
 
 private extension EnvironmentValues {
@@ -5016,14 +5118,16 @@ struct LeverTableStyle: StructuredText.TableStyle {
     private static let borderWidth: CGFloat = 0.5
 
     func makeBody(configuration: Configuration) -> some View {
-        Overflow { state in
+        MeasuredHorizontalScrollView { containerWidth in
             // Bound individual cells rather than capping total table width so multi-column
             // tables stay readable and scroll horizontally instead of crushing columns.
-            let cellMaxWidth = min(max((state.containerWidth ?? 360) * 0.65, 210), 280)
+            // Default to a standard iPhone message column width (~326pt -> 212pt max cell width)
+            // so initial layout matches real iPhone width instead of starting wider and growing taller.
+            let cellMaxWidth = min(max((containerWidth ?? 326) * 0.65, 210), 280)
             configuration.label
                 .environment(\.leverTableCellMaxWidth, cellMaxWidth)
                 .fixedSize(horizontal: false, vertical: true)
-                .frame(minWidth: state.containerWidth, alignment: .leading)
+                .frame(minWidth: containerWidth, alignment: .leading)
                 .textual.tableBackground { layout in
                     Canvas { context, _ in
                         if layout.numberOfRows > 0 {

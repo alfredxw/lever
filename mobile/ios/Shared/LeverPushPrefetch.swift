@@ -6,6 +6,7 @@ import Security
 /// Mirror of `internal/multinode.Accounts` stored in shared Keychain under `paired-controller-v1`.
 struct StoredPushIdentity: Decodable, Sendable {
     let id: String
+    let publicKey: Data?
 }
 
 struct StoredPushMembership: Decodable, Sendable {
@@ -17,6 +18,7 @@ struct StoredPushMembership: Decodable, Sendable {
 }
 
 struct StoredPushClientState: Decodable, Sendable {
+    let directGrant: String?
     let origin: String?
     let direct: Bool?
     let membership: StoredPushMembership
@@ -29,6 +31,7 @@ struct StoredPushClientState: Decodable, Sendable {
 }
 
 private struct StoredPushAccounts: Decodable {
+    let directGrant: String?
     let origin: String?
     let direct: Bool?
     let membership: StoredPushMembership
@@ -36,7 +39,43 @@ private struct StoredPushAccounts: Decodable {
     let peers: [StoredPushClientState]?
 
     var primary: StoredPushClientState {
-        StoredPushClientState(origin: origin, direct: direct, membership: membership, key: key)
+        StoredPushClientState(
+            directGrant: directGrant,
+            origin: origin,
+            direct: direct,
+            membership: membership,
+            key: key
+        )
+    }
+}
+
+private struct StoredCloudPrefetchConfig: Decodable, Sendable {
+    let enabled: Bool?
+    let controlPlaneUrl: String?
+    let accessToken: String?
+    let registered: Bool?
+    let endorsed: Bool?
+    let relayTlsPin: String?
+
+    var isUsable: Bool {
+        enabled == true &&
+        registered == true &&
+        endorsed == true &&
+        !(accessToken?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) &&
+        LeverHubSigner.normalizedOrigin(controlPlaneUrl ?? "https://api.lever.wang") != nil
+    }
+}
+
+private struct StoredRelayPrefetchConfig: Decodable, Sendable {
+    let enabled: Bool?
+    let endpoint: String?
+    let secret: String?
+    let tlsPin: String?
+
+    var isUsable: Bool {
+        enabled == true &&
+        !(secret?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) &&
+        LeverHubSigner.normalizedOrigin(endpoint ?? "") != nil
     }
 }
 
@@ -165,6 +204,20 @@ enum LeverHubSigner {
         }
         guard let chat = encodePathSegment(chatId) else { return nil }
         return "/api/spaces/\(space)/nodes/\(device)/chats/\(chat)?limit=\(clampedLimit)&before=0&steps=lazy"
+    }
+
+    static func peerHistoryPath(
+        chatId: String,
+        topicId: String?,
+        limit: Int = 6
+    ) -> String? {
+        let clampedLimit = max(1, min(limit, 40))
+        if let topicId, !topicId.isEmpty {
+            guard let topic = encodePathSegment(topicId) else { return nil }
+            return "/peer/v1/sessions/\(topic)/runs?limit=\(clampedLimit)&before=0&steps=lazy"
+        }
+        guard let chat = encodePathSegment(chatId) else { return nil }
+        return "/peer/v1/chats/\(chat)?limit=\(clampedLimit)&before=0&steps=lazy"
     }
 
     static func sha256Hex(_ data: Data) -> String {
@@ -685,10 +738,223 @@ enum LeverPushPrefetchStore {
     }
 }
 
-/// Low-memory Hub conversation tail prefetcher designed for iOS Notification Service Extension.
+/// Lightweight terminal-run push receipt persisted by NSE (and background wakeups) inside the
+/// shared App Group regardless of whether HTTP prefetch succeeded or the device uses Direct LAN.
+/// Lets the main app immediately show an honest "completed · syncing result" transition instead
+/// of stale cached "running" UI on Frame 0.
+struct StagedPushReceipt: Codable, Sendable, Equatable {
+    let version: Int
+    let hubId: String
+    let spaceId: String
+    let deviceId: String
+    let chatId: String
+    let sessionId: String?
+    let runId: String?
+    let kind: String
+    let subKind: String?
+    let receivedAt: Int64
+
+    static let currentVersion = 1
+}
+
+enum LeverPushReceiptStore {
+    static let maxFiles = 64
+    static let defaultMaxAge: TimeInterval = 5 * 60
+    private static let fileExtension = "receipt"
+    private static let maxFileBytes = 8 * 1024
+
+    static func containerDirectory(override: URL? = nil) -> URL? {
+        if let override { return override }
+        return FileManager.default
+            .containerURL(forSecurityApplicationGroupIdentifier: LeverPushPrefetchStore.appGroupID)?
+            .appendingPathComponent("Library/Caches/PushReceipts", isDirectory: true)
+    }
+
+    static func isTerminalRunNotice(_ notice: DecryptedPushNotice) -> Bool {
+        guard notice.kind == "result" || notice.kind == "failure",
+              notice.subKind != "script_notice",
+              !notice.deviceId.isEmpty,
+              let chatId = notice.chatId, !chatId.isEmpty else {
+            return false
+        }
+        return true
+    }
+
+    private static func fileName(
+        spaceId: String,
+        deviceId: String,
+        chatId: String,
+        sessionId: String?,
+        runId: String?
+    ) -> String {
+        let key = "\(spaceId)|\(deviceId)|\(chatId)|\(sessionId ?? "")|\(runId ?? "")"
+        let prefix = LeverHubSigner.sha256Hex(Data(key.utf8)).prefix(32)
+        return "\(prefix).\(fileExtension)"
+    }
+
+    @discardableResult
+    static func save(
+        notice: DecryptedPushNotice,
+        now: Date = Date(),
+        directory: URL? = nil
+    ) -> Bool {
+        guard isTerminalRunNotice(notice),
+              !notice.spaceId.isEmpty,
+              let chatId = notice.chatId,
+              let dir = containerDirectory(override: directory) else {
+            return false
+        }
+        let sessionId = (notice.sessionId?.isEmpty == false) ? notice.sessionId : nil
+        let runId = (notice.runId?.isEmpty == false) ? notice.runId : nil
+        let receipt = StagedPushReceipt(
+            version: StagedPushReceipt.currentVersion,
+            hubId: notice.hubId,
+            spaceId: notice.spaceId,
+            deviceId: notice.deviceId,
+            chatId: chatId,
+            sessionId: sessionId,
+            runId: runId,
+            kind: notice.kind,
+            subKind: (notice.subKind?.isEmpty == false) ? notice.subKind : nil,
+            receivedAt: Int64(now.timeIntervalSince1970)
+        )
+        guard let data = try? JSONEncoder().encode(receipt),
+              data.count <= maxFileBytes else {
+            return false
+        }
+        let fm = FileManager.default
+        do {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            let url = dir.appendingPathComponent(
+                fileName(
+                    spaceId: receipt.spaceId,
+                    deviceId: receipt.deviceId,
+                    chatId: receipt.chatId,
+                    sessionId: receipt.sessionId,
+                    runId: receipt.runId
+                ),
+                isDirectory: false
+            )
+            #if os(iOS)
+            let options: Data.WritingOptions = [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
+            #else
+            let options: Data.WritingOptions = [.atomic]
+            #endif
+            try data.write(to: url, options: options)
+            pruneOverflow(in: dir, limit: maxFiles)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    static func consumeAll(
+        maxAge: TimeInterval = defaultMaxAge,
+        directory: URL? = nil,
+        now: Date = Date()
+    ) -> [StagedPushReceipt] {
+        guard let dir = containerDirectory(override: directory) else { return [] }
+        let fm = FileManager.default
+        var receipts: [StagedPushReceipt] = []
+        for url in receiptFiles(in: dir) {
+            let receipt = readReceipt(at: url, maxAge: maxAge, now: now)
+            try? fm.removeItem(at: url)
+            if let receipt {
+                receipts.append(receipt)
+            }
+        }
+        return receipts.sorted { $0.receivedAt < $1.receivedAt }
+    }
+
+    static func retainDevices(_ retained: Set<String>, directory: URL? = nil) {
+        guard let dir = containerDirectory(override: directory) else { return }
+        let fm = FileManager.default
+        for url in receiptFiles(in: dir) {
+            guard let receipt = readReceiptUnchecked(at: url),
+                  retained.contains(receipt.deviceId) else {
+                try? fm.removeItem(at: url)
+                continue
+            }
+        }
+    }
+
+    static func clearAll(directory: URL? = nil) {
+        guard let dir = containerDirectory(override: directory) else { return }
+        try? FileManager.default.removeItem(at: dir)
+    }
+
+    private static func receiptFiles(in dir: URL) -> [URL] {
+        let urls = (try? FileManager.default.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        )) ?? []
+        return urls.filter { $0.pathExtension == fileExtension }
+    }
+
+    private static func readReceiptUnchecked(at url: URL) -> StagedPushReceipt? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let size = attrs[.size] as? Int,
+              size > 2,
+              size <= maxFileBytes,
+              let raw = try? Data(contentsOf: url),
+              let receipt = try? JSONDecoder().decode(StagedPushReceipt.self, from: raw),
+              receipt.version == StagedPushReceipt.currentVersion,
+              receipt.kind == "result" || receipt.kind == "failure",
+              receipt.subKind != "script_notice",
+              !receipt.deviceId.isEmpty,
+              !receipt.chatId.isEmpty else {
+            return nil
+        }
+        return receipt
+    }
+
+    private static func readReceipt(at url: URL, maxAge: TimeInterval, now: Date) -> StagedPushReceipt? {
+        guard let receipt = readReceiptUnchecked(at: url) else {
+            return nil
+        }
+        let age = now.timeIntervalSince1970 - TimeInterval(receipt.receivedAt)
+        guard age >= -300, age <= maxAge else { return nil }
+        return receipt
+    }
+
+    private static func pruneOverflow(in dir: URL, limit: Int) {
+        let files = receiptFiles(in: dir)
+        guard files.count > limit else { return }
+        let sorted = files.sorted { a, b in
+            let ta = readReceiptUnchecked(at: a)?.receivedAt ?? 0
+            let tb = readReceiptUnchecked(at: b)?.receivedAt ?? 0
+            return ta < tb
+        }
+        for url in sorted.prefix(files.count - limit) {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+}
+
+/// Low-memory Hub & Blind Relay (`web-e2ee-v1`) conversation tail prefetcher
+/// designed for iOS Notification Service Extension (strict 24 MB sandbox).
 enum LeverPushPrefetcher {
-    static let defaultLimit = 15
-    static let defaultTimeout: TimeInterval = 3.5
+    static let defaultLimit = 6
+    static let defaultTimeout: TimeInterval = 4.5
+    fileprivate static let cloudConfigAccount = "lever.cloud.config.v1"
+    fileprivate static let relayConfigAccount = "lever.relay.config.v1"
+
+    fileprivate static func loadCloudConfig() -> StoredCloudPrefetchConfig? {
+        guard let raw = LeverPushCrypto.readKeychainString(account: cloudConfigAccount),
+              let data = raw.data(using: .utf8) else {
+            return nil
+        }
+        return try? JSONDecoder().decode(StoredCloudPrefetchConfig.self, from: data)
+    }
+
+    fileprivate static func loadRelayConfig() -> StoredRelayPrefetchConfig? {
+        guard let raw = LeverPushCrypto.readKeychainString(account: relayConfigAccount),
+              let data = raw.data(using: .utf8) else {
+            return nil
+        }
+        return try? JSONDecoder().decode(StoredRelayPrefetchConfig.self, from: data)
+    }
 
     static func canPrefetch(_ verified: VerifiedPushNotice, directory: URL? = nil) -> Bool {
         let notice = verified.notice
@@ -696,12 +962,23 @@ enum LeverPushPrefetcher {
               let chatId = notice.chatId, !chatId.isEmpty,
               !notice.spaceId.isEmpty,
               !notice.deviceId.isEmpty,
-              !verified.account.isDirect,
-              let origin = verified.account.origin,
-              LeverHubSigner.normalizedOrigin(origin) != nil,
-              !verified.account.membership.token.isEmpty,
               let key = verified.account.key, key.count == 64 || key.count == 32,
               LeverPushPrefetchStore.containerDirectory(override: directory) != nil else {
+            return false
+        }
+        if verified.account.isDirect {
+            guard let grant = verified.account.directGrant, !grant.isEmpty,
+                  let hostPub = verified.account.membership.hub.publicKey, hostPub.count == 32,
+                  !verified.account.membership.deviceId.isEmpty else {
+                return false
+            }
+            if loadCloudConfig()?.isUsable == true { return true }
+            if loadRelayConfig()?.isUsable == true { return true }
+            return false
+        }
+        guard let origin = verified.account.origin,
+              LeverHubSigner.normalizedOrigin(origin) != nil,
+              !verified.account.membership.token.isEmpty else {
             return false
         }
         return true
@@ -716,25 +993,52 @@ enum LeverPushPrefetcher {
     ) async -> Bool {
         guard canPrefetch(verified, directory: directory),
               let chatId = verified.notice.chatId,
-              let origin = verified.account.origin,
               let key = verified.account.key else {
             return false
         }
         let notice = verified.notice
         let topicId = (notice.sessionId?.isEmpty == false) ? notice.sessionId : nil
-        guard let requestURI = LeverHubSigner.historyRequestURI(
-            spaceId: notice.spaceId,
-            deviceId: notice.deviceId,
-            chatId: chatId,
-            topicId: topicId,
-            limit: limit
-        ),
-        var request = LeverHubSigner.signedRequest(
-            origin: origin,
-            requestURI: requestURI,
-            token: verified.account.membership.token,
-            privateKey: key
-        ) else {
+
+        if verified.account.isDirect {
+            guard let body = await WebE2EERelayPrefetcher.fetchHistory(
+                verified: verified,
+                chatId: chatId,
+                topicId: topicId,
+                limit: limit,
+                timeout: timeout
+            ) else {
+                return false
+            }
+            let meta = StagedPushMeta(
+                version: StagedPushMeta.currentVersion,
+                hubId: notice.hubId,
+                spaceId: notice.spaceId,
+                deviceId: notice.deviceId,
+                chatId: chatId,
+                topicId: topicId,
+                noticeKind: notice.kind.isEmpty ? nil : notice.kind,
+                runId: (notice.runId?.isEmpty == false) ? notice.runId : nil,
+                requestId: (notice.requestId?.isEmpty == false) ? notice.requestId : nil,
+                fromCache: false,
+                fetchedAt: Int64(Date().timeIntervalSince1970)
+            )
+            return LeverPushPrefetchStore.save(meta: meta, body: body, directory: directory)
+        }
+
+        guard let origin = verified.account.origin,
+              let requestURI = LeverHubSigner.historyRequestURI(
+                spaceId: notice.spaceId,
+                deviceId: notice.deviceId,
+                chatId: chatId,
+                topicId: topicId,
+                limit: limit
+              ),
+              var request = LeverHubSigner.signedRequest(
+                origin: origin,
+                requestURI: requestURI,
+                token: verified.account.membership.token,
+                privateKey: key
+              ) else {
             return false
         }
         request.timeoutInterval = timeout
@@ -950,5 +1254,478 @@ private final class BoundedHTTPFetcher: NSObject, URLSessionDataDelegate, @unche
         let cached = fromCache
         lock.unlock()
         complete(with: ok ? Response(body: body, fromCache: cached) : nil)
+    }
+}
+
+/// Pure-Swift `web-e2ee-v1` Blind Relay prefetcher for iOS Notification Service Extension.
+/// Connects directly to Lever Cloud or Standalone `lever-relay` over WebSocket + CryptoKit
+/// (P-256 ECDH + Ed25519 host-key pinning + HKDF-SHA256 + AES-256-GCM) with <2 MB memory
+/// overhead so lockscreen push taps render fresh conversations on Frame 0.
+private enum WebE2EERelayPrefetcher {
+    private struct RelayTarget: Sendable {
+        let wsURL: URL
+        let ticket: String
+        let tlsPin: String?
+        let clientDeviceId: String
+    }
+
+    private struct ConnectTicketPayload: Decodable {
+        struct RelayInfo: Decodable {
+            let endpoint: String
+        }
+        let ticket: String
+        let relay: RelayInfo
+        let customRelayUrl: String?
+    }
+
+    private struct ClientHello: Encodable {
+        let v: Int
+        let clientEphemeralPub: String
+        let clientNonce: String
+        let authMode: String
+        let grant: String
+        let signature: String
+    }
+
+    private struct ServerHello: Decodable {
+        let ok: Bool
+        let hostId: String?
+        let hostEphemeralPub: String?
+        let serverNonce: String?
+        let signature: String?
+    }
+
+    private struct ReqMessage: Encodable {
+        let type: String
+        let id: UInt64
+        let method: String
+        let path: String
+    }
+
+    private struct ResMessage: Decodable {
+        let type: String
+        let id: UInt64?
+        let status: Int?
+        let bodyB64: String?
+    }
+
+    static func fetchHistory(
+        verified: VerifiedPushNotice,
+        chatId: String,
+        topicId: String?,
+        limit: Int,
+        timeout: TimeInterval
+    ) async -> Data? {
+        guard let grant = verified.account.directGrant, !grant.isEmpty,
+              let hostPubRaw = verified.account.membership.hub.publicKey, hostPubRaw.count == 32,
+              let hostPub = try? Curve25519.Signing.PublicKey(rawRepresentation: hostPubRaw),
+              let privRaw = verified.account.key, privRaw.count == 64 || privRaw.count == 32,
+              let signingKey = try? Curve25519.Signing.PrivateKey(rawRepresentation: privRaw.prefix(32)),
+              let peerPath = LeverHubSigner.peerHistoryPath(chatId: chatId, topicId: topicId, limit: limit) else {
+            return nil
+        }
+        if privRaw.count == 64 && signingKey.publicKey.rawRepresentation != Data(privRaw.suffix(32)) {
+            return nil
+        }
+
+        let clientDeviceId = verified.account.membership.deviceId
+        let targetHostId = verified.notice.deviceId
+        let deadline = Date().addingTimeInterval(max(1.0, timeout))
+
+        guard let target = await resolveRelayTarget(
+            clientDeviceId: clientDeviceId,
+            targetHostId: targetHostId,
+            signingKey: signingKey,
+            deadline: deadline
+        ) else {
+            return nil
+        }
+
+        let remaining = deadline.timeIntervalSinceNow
+        guard remaining > 0.4 else { return nil }
+
+        return await runWebE2EERequest(
+            target: target,
+            targetHostId: targetHostId,
+            hostPub: hostPub,
+            grant: grant,
+            signingKey: signingKey,
+            peerPath: peerPath,
+            timeout: remaining
+        )
+    }
+
+    private static func resolveRelayTarget(
+        clientDeviceId: String,
+        targetHostId: String,
+        signingKey: Curve25519.Signing.PrivateKey,
+        deadline: Date
+    ) async -> RelayTarget? {
+        if let cloud = LeverPushPrefetcher.loadCloudConfig(), cloud.isUsable,
+           let base = LeverHubSigner.normalizedOrigin(cloud.controlPlaneUrl ?? "https://api.lever.wang"),
+           let accessToken = cloud.accessToken?.trimmingCharacters(in: .whitespacesAndNewlines), !accessToken.isEmpty {
+            let ticketTimeout = min(2.4, max(0.8, deadline.timeIntervalSinceNow - 1.2))
+            if let ct = await mintCloudConnectTicket(
+                controlPlaneOrigin: base,
+                accessToken: accessToken,
+                clientDeviceId: clientDeviceId,
+                targetHostId: targetHostId,
+                signingKey: signingKey,
+                timeout: ticketTimeout
+            ) {
+                let rawEndpoint = (ct.customRelayUrl?.isEmpty == false) ? ct.customRelayUrl! : ct.relay.endpoint
+                if let wsURL = buildRelayConnectWSURL(endpoint: rawEndpoint, clientDeviceId: clientDeviceId, targetHostId: targetHostId) {
+                    let pin = cloud.relayTlsPin?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let validPin: String? = {
+                        guard let pin, !pin.isEmpty else { return nil }
+                        return LeverSPKIPinning.decodeCanonicalPin(pin) != nil ? pin : nil
+                    }()
+                    if pin == nil || pin?.isEmpty == true || validPin != nil {
+                        return RelayTarget(wsURL: wsURL, ticket: ct.ticket, tlsPin: validPin, clientDeviceId: clientDeviceId)
+                    }
+                }
+            }
+        }
+
+        if let relay = LeverPushPrefetcher.loadRelayConfig(), relay.isUsable,
+           let endpoint = relay.endpoint,
+           let secret = relay.secret?.trimmingCharacters(in: .whitespacesAndNewlines), !secret.isEmpty,
+           let wsURL = buildRelayConnectWSURL(endpoint: endpoint, clientDeviceId: clientDeviceId, targetHostId: targetHostId) {
+            let pin = relay.tlsPin?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let pin, !pin.isEmpty, LeverSPKIPinning.decodeCanonicalPin(pin) == nil {
+                return nil
+            }
+            return RelayTarget(
+                wsURL: wsURL,
+                ticket: secret,
+                tlsPin: (pin?.isEmpty == false) ? pin : nil,
+                clientDeviceId: clientDeviceId
+            )
+        }
+        return nil
+    }
+
+    private static func mintCloudConnectTicket(
+        controlPlaneOrigin: String,
+        accessToken: String,
+        clientDeviceId: String,
+        targetHostId: String,
+        signingKey: Curve25519.Signing.PrivateKey,
+        timeout: TimeInterval
+    ) async -> ConnectTicketPayload? {
+        let path = "/v1/relay/connect-ticket"
+        guard let url = URL(string: controlPlaneOrigin + path) else { return nil }
+        let payload: [String: String] = [
+            "clientDeviceId": clientDeviceId,
+            "targetHostId": targetHostId,
+            "protocol": "web-e2ee-v1",
+        ]
+        guard let body = try? JSONSerialization.data(withJSONObject: payload, options: []) else {
+            return nil
+        }
+        let ts = String(Int64(Date().timeIntervalSince1970))
+        let canonical = [
+            "lever-device-pop-v1",
+            "POST",
+            path,
+            clientDeviceId,
+            ts,
+            LeverHubSigner.sha256Hex(body),
+        ].joined(separator: "\n")
+        guard let sig = try? signingKey.signature(for: Data(canonical.utf8)) else { return nil }
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.httpBody = body
+        req.timeoutInterval = timeout
+        req.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue(clientDeviceId, forHTTPHeaderField: "X-Lever-Device-ID")
+        req.setValue(ts, forHTTPHeaderField: "X-Lever-Timestamp")
+        req.setValue(LeverPushCrypto.encodeBase64URL(sig), forHTTPHeaderField: "X-Lever-Signature")
+
+        guard let resp = await BoundedHTTPFetcher.fetch(
+            request: req,
+            tlsPin: nil,
+            timeout: timeout,
+            maxBytes: 64 * 1024
+        ) else {
+            return nil
+        }
+        return try? JSONDecoder().decode(ConnectTicketPayload.self, from: resp.body)
+    }
+
+    private static func buildRelayConnectWSURL(endpoint: String, clientDeviceId: String, targetHostId: String) -> URL? {
+        guard let normalized = LeverHubSigner.normalizedOrigin(endpoint),
+              var comps = URLComponents(string: normalized + "/relay/v1/connect") else {
+            return nil
+        }
+        comps.scheme = (comps.scheme == "http") ? "ws" : "wss"
+        comps.queryItems = [
+            URLQueryItem(name: "deviceId", value: clientDeviceId),
+            URLQueryItem(name: "targetHostId", value: targetHostId),
+            URLQueryItem(name: "protocol", value: "web-e2ee-v1"),
+        ]
+        return comps.url
+    }
+
+    private static func runWebE2EERequest(
+        target: RelayTarget,
+        targetHostId: String,
+        hostPub: Curve25519.Signing.PublicKey,
+        grant: String,
+        signingKey: Curve25519.Signing.PrivateKey,
+        peerPath: String,
+        timeout: TimeInterval
+    ) async -> Data? {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = timeout
+        config.timeoutIntervalForResource = timeout
+        config.waitsForConnectivity = false
+        config.urlCache = nil
+        config.httpCookieStorage = nil
+
+        let delegate = PinnedWSDelegate(tlsPin: target.tlsPin)
+        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+
+        var wsReq = URLRequest(url: target.wsURL)
+        wsReq.timeoutInterval = timeout
+        wsReq.setValue("lever-ticket.\(target.ticket)", forHTTPHeaderField: "Sec-WebSocket-Protocol")
+        wsReq.setValue(target.clientDeviceId, forHTTPHeaderField: "X-Lever-Device-ID")
+        wsReq.setValue(targetHostId, forHTTPHeaderField: "X-Lever-Target-Host")
+        wsReq.setValue("web-e2ee-v1", forHTTPHeaderField: "X-Lever-Protocol")
+
+        let ws = session.webSocketTask(with: wsReq)
+        ws.maximumMessageSize = LeverPushPrefetchStore.maxBodyBytes + 64 * 1024
+        ws.resume()
+        defer { ws.cancel(with: .goingAway, reason: nil) }
+
+        return await withTaskGroup(of: Data?.self) { group in
+            group.addTask {
+                await performE2EEExchange(
+                    ws: ws,
+                    targetHostId: targetHostId,
+                    hostPub: hostPub,
+                    grant: grant,
+                    signingKey: signingKey,
+                    peerPath: peerPath
+                )
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: UInt64(max(0.2, timeout) * 1_000_000_000))
+                ws.cancel(with: .goingAway, reason: nil)
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first
+        }
+    }
+
+    private static func performE2EEExchange(
+        ws: URLSessionWebSocketTask,
+        targetHostId: String,
+        hostPub: Curve25519.Signing.PublicKey,
+        grant: String,
+        signingKey: Curve25519.Signing.PrivateKey,
+        peerPath: String
+    ) async -> Data? {
+        do {
+            // 1. Generate ephemeral P-256 keypair + 32-byte random nonce and sign ClientHello.
+            let clientEphPriv = P256.KeyAgreement.PrivateKey()
+            let clientEphPubB64 = LeverPushCrypto.encodeBase64URL(clientEphPriv.publicKey.x963Representation)
+            var clientNonceBytes = [UInt8](repeating: 0, count: 32)
+            guard SecRandomCopyBytes(kSecRandomDefault, clientNonceBytes.count, &clientNonceBytes) == errSecSuccess else {
+                return nil
+            }
+            let clientNonce = Data(clientNonceBytes)
+            let clientNonceB64 = LeverPushCrypto.encodeBase64URL(clientNonce)
+            let signMsg = "lever-web-e2ee-grant-v1\n\(targetHostId)\n\(clientEphPubB64)\n\(clientNonceB64)"
+            let clientSig = try signingKey.signature(for: Data(signMsg.utf8))
+
+            let hello = ClientHello(
+                v: 1,
+                clientEphemeralPub: clientEphPubB64,
+                clientNonce: clientNonceB64,
+                authMode: "grant",
+                grant: grant,
+                signature: LeverPushCrypto.encodeBase64URL(clientSig)
+            )
+            let helloData = try JSONEncoder().encode(hello)
+            try await ws.send(.data(encodeFrame(helloData)))
+
+            // 2. Read ServerHello and verify Host's permanent Ed25519 signature.
+            let reader = WSFrameReader(ws: ws, maxFrameBytes: LeverPushPrefetchStore.maxBodyBytes + 64 * 1024)
+            guard let shData = try await reader.readFrame() else { return nil }
+            let sh = try JSONDecoder().decode(ServerHello.self, from: shData)
+            guard sh.ok,
+                  sh.hostId == targetHostId,
+                  let hostEphB64 = sh.hostEphemeralPub,
+                  let serverNonceB64 = sh.serverNonce,
+                  let srvSigB64 = sh.signature,
+                  let hostEphRaw = LeverPushCrypto.decodeBase64URL(hostEphB64), hostEphRaw.count == 65,
+                  let serverNonce = LeverPushCrypto.decodeBase64URL(serverNonceB64), serverNonce.count == 32,
+                  let srvSig = LeverPushCrypto.decodeBase64URL(srvSigB64), srvSig.count == 64 else {
+                return nil
+            }
+            let srvVerifyMsg = "lever-web-e2ee-srv-v1\n\(targetHostId)\n\(clientEphPubB64)\n\(clientNonceB64)\n\(hostEphB64)\n\(serverNonceB64)"
+            guard hostPub.isValidSignature(srvSig, for: Data(srvVerifyMsg.utf8)) else {
+                return nil
+            }
+
+            // 3. Derive c2s & s2c AES-256-GCM keys via ECDH P-256 + HKDF-SHA256.
+            let hostEphPub = try P256.KeyAgreement.PublicKey(x963Representation: hostEphRaw)
+            let shared = try clientEphPriv.sharedSecretFromKeyAgreement(with: hostEphPub)
+            var saltInput = Data("lever-web-e2ee-salt-v1\n".utf8)
+            saltInput.append(clientNonce)
+            saltInput.append(serverNonce)
+            let salt = Data(SHA256.hash(data: saltInput))
+            let c2sKey = shared.hkdfDerivedSymmetricKey(
+                using: SHA256.self,
+                salt: salt,
+                sharedInfo: Data("lever-web-e2ee-c2s-v1".utf8),
+                outputByteCount: 32
+            )
+            let s2cKey = shared.hkdfDerivedSymmetricKey(
+                using: SHA256.self,
+                salt: salt,
+                sharedInfo: Data("lever-web-e2ee-s2c-v1".utf8),
+                outputByteCount: 32
+            )
+
+            // 4. Send one encrypted GET /peer/v1/... request (seq = 1) and read encrypted response (seq = 1).
+            let reqBytes = try JSONEncoder().encode(ReqMessage(type: "req", id: 1, method: "GET", path: peerPath))
+            let sealedReq = try sealPayload(reqBytes, key: c2sKey, seq: 1)
+            try await ws.send(.data(encodeFrame(sealedReq)))
+
+            guard let encResp = try await reader.readFrame() else { return nil }
+            let respPlain = try openPayload(encResp, key: s2cKey, expectedSeq: 1)
+            let res = try JSONDecoder().decode(ResMessage.self, from: respPlain)
+            guard res.type == "res",
+                  res.id == 1,
+                  res.status == 200,
+                  let b64 = res.bodyB64,
+                  let body = Data(base64Encoded: b64),
+                  !body.isEmpty,
+                  body.count <= LeverPushPrefetchStore.maxBodyBytes,
+                  LeverPushPrefetchStore.looksLikeJSONObject(body) else {
+                return nil
+            }
+            return body
+        } catch {
+            return nil
+        }
+    }
+
+    private static func encodeFrame(_ payload: Data) -> Data {
+        var lenBE = UInt32(payload.count).bigEndian
+        var out = Data(capacity: 4 + payload.count)
+        withUnsafeBytes(of: &lenBE) { out.append(contentsOf: $0) }
+        out.append(payload)
+        return out
+    }
+
+    private static func sealPayload(_ plaintext: Data, key: SymmetricKey, seq: UInt64) throws -> Data {
+        var seqBE = seq.bigEndian
+        let aad = withUnsafeBytes(of: &seqBE) { Data($0) }
+        var nonceBytes = Data(repeating: 0, count: 4)
+        nonceBytes.append(aad)
+        let nonce = try AES.GCM.Nonce(data: nonceBytes)
+        let sealed = try AES.GCM.seal(plaintext, using: key, nonce: nonce, authenticating: aad)
+        var out = Data(capacity: 8 + sealed.ciphertext.count + sealed.tag.count)
+        out.append(aad)
+        out.append(sealed.ciphertext)
+        out.append(sealed.tag)
+        return out
+    }
+
+    private static func openPayload(_ frame: Data, key: SymmetricKey, expectedSeq: UInt64) throws -> Data {
+        guard frame.count >= 8 + 16 else { throw NSError(domain: "LeverWebE2EE", code: 1) }
+        var seqBE = expectedSeq.bigEndian
+        let expectedAAD = withUnsafeBytes(of: &seqBE) { Data($0) }
+        guard frame.prefix(8) == expectedAAD else { throw NSError(domain: "LeverWebE2EE", code: 2) }
+        var nonceBytes = Data(repeating: 0, count: 4)
+        nonceBytes.append(expectedAAD)
+        let nonce = try AES.GCM.Nonce(data: nonceBytes)
+        let ctEnd = frame.count - 16
+        let box = try AES.GCM.SealedBox(nonce: nonce, ciphertext: frame[8..<ctEnd], tag: frame[ctEnd...])
+        return try AES.GCM.open(box, using: key, authenticating: expectedAAD)
+    }
+
+    private final class WSFrameReader {
+        private let ws: URLSessionWebSocketTask
+        private let maxFrameBytes: Int
+        private var buffer = Data()
+
+        init(ws: URLSessionWebSocketTask, maxFrameBytes: Int) {
+            self.ws = ws
+            self.maxFrameBytes = maxFrameBytes
+        }
+
+        func readFrame() async throws -> Data? {
+            while true {
+                if buffer.count >= 4 {
+                    let len = (UInt32(buffer[buffer.startIndex]) << 24)
+                        | (UInt32(buffer[buffer.startIndex + 1]) << 16)
+                        | (UInt32(buffer[buffer.startIndex + 2]) << 8)
+                        | UInt32(buffer[buffer.startIndex + 3])
+                    guard len > 0, Int(len) <= maxFrameBytes else { return nil }
+                    let total = 4 + Int(len)
+                    if buffer.count >= total {
+                        let start = buffer.startIndex + 4
+                        let end = buffer.startIndex + total
+                        let frame = Data(buffer[start..<end])
+                        buffer.removeFirst(total)
+                        return frame
+                    }
+                }
+                let message = try await ws.receive()
+                switch message {
+                case .data(let chunk):
+                    if buffer.count + chunk.count > maxFrameBytes + 16 { return nil }
+                    buffer.append(chunk)
+                case .string(let text):
+                    let chunk = Data(text.utf8)
+                    if buffer.count + chunk.count > maxFrameBytes + 16 { return nil }
+                    buffer.append(chunk)
+                @unknown default:
+                    return nil
+                }
+            }
+        }
+    }
+
+    private final class PinnedWSDelegate: NSObject, URLSessionDelegate, @unchecked Sendable {
+        private let tlsPin: String?
+
+        init(tlsPin: String?) {
+            self.tlsPin = tlsPin
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            didReceive challenge: URLAuthenticationChallenge,
+            completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+        ) {
+            guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+                  let tlsPin else {
+                completionHandler(.performDefaultHandling, nil)
+                return
+            }
+            guard let trust = challenge.protectionSpace.serverTrust,
+                  let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate],
+                  let leaf = chain.first else {
+                completionHandler(.cancelAuthenticationChallenge, nil)
+                return
+            }
+            let der = SecCertificateCopyData(leaf) as Data
+            if LeverSPKIPinning.verifyLeafDER(der, expectedPin: tlsPin) {
+                completionHandler(.useCredential, URLCredential(trust: trust))
+            } else {
+                completionHandler(.cancelAuthenticationChallenge, nil)
+            }
+        }
     }
 }

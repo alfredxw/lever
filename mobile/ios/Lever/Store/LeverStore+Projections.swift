@@ -277,6 +277,7 @@ extension LeverStore {
                 var unreadSessions = 0
                 var pendingApprovals = 0
                 var isRunning = false
+                var isSyncingResult = false
                 var unreadMarks: [ReadMark] = []
                 var clearableMarks: [ClearMark] = []
                 var clearableReadMarks: [ReadMark] = []
@@ -344,14 +345,18 @@ extension LeverStore {
                         if status == "waiting_user" && pending == 0 {
                             pendingApprovals += 1
                         }
-                        if isActiveRunStatus(status) || status == "queued" {
+                        let completionHint = pushCompletionHint(forSession: sess, deviceId: device.id)
+                        let hasCompletionHint = completionHint.map { !$0.indexSynced || state.blocked } ?? false
+                        if hasCompletionHint {
+                            isSyncingResult = true
+                        } else if isActiveRunStatus(status) || status == "queued" {
                             isRunning = true
                         }
 
                         let pinnedAt = effectiveTopicPinnedAt(deviceId: device.id, session: sess)
                         let isPinned = pinnedAt > 0
-                        let cleared = isSessionCleared(deviceId: device.id, session: sess, isActiveRun: state.blocked, overlay: activeOverlay)
-                        if !cleared && !state.blocked && !hasDraft && !isPinned {
+                        let cleared = isSessionCleared(deviceId: device.id, session: sess, isActiveRun: state.blocked || hasCompletionHint, overlay: activeOverlay)
+                        if !cleared && !state.blocked && !hasCompletionHint && !hasDraft && !isPinned {
                             clearableMarks.append(ClearMark(sessionId: sess.id, sequence: max(uSeq, 1)))
                             if unread && uSeq > 0 {
                                 clearableReadMarks.append(ReadMark(sessionId: sess.id, sequence: uSeq))
@@ -393,6 +398,8 @@ extension LeverStore {
                                 let cueStatus: String
                                 if pending > 0 || status == "waiting_user" {
                                     cueStatus = "approval"
+                                } else if hasCompletionHint {
+                                    cueStatus = "syncing"
                                 } else if isActiveRunStatus(status) || status == "queued" {
                                     cueStatus = "running"
                                 } else if unread {
@@ -400,7 +407,7 @@ extension LeverStore {
                                 } else {
                                     cueStatus = "idle"
                                 }
-                                let cueCanClear = !state.blocked && !hasTopicDraft && !isPinned
+                                let cueCanClear = !state.blocked && !hasCompletionHint && !hasTopicDraft && !isPinned
                                 let topicActivityTime = max(sessTime, tDraftUpdatedAt)
                                 let topicTimeRaw = tDraftUpdatedAt > sessTime
                                     ? LeverDate.isoString(from: Date(timeIntervalSince1970: tDraftUpdatedAt))
@@ -535,6 +542,7 @@ extension LeverStore {
                     unreadSessionCount: unreadSessions,
                     pendingApprovalCount: pendingApprovals,
                     isRunning: isRunning,
+                    isSyncingResult: isSyncingResult,
                     sortTimestamp: sortTime,
                     createdTimestamp: agentCreatedTime,
                     timeText: LeverDate.compact(displayTimeRaw),
@@ -1211,8 +1219,11 @@ extension LeverStore {
                 }
 
                 let status: String
+                let hasCompletionHint = pushCompletionHint(forSession: sess, deviceId: deviceId).map { !$0.indexSynced || blocked } ?? false
                 if pending > 0 || state.status == "waiting_user" {
                     status = "approval"
+                } else if hasCompletionHint {
+                    status = "syncing"
                 } else if isForegroundTopic && blocked {
                     status = "running"
                 } else if unread {
@@ -1222,7 +1233,7 @@ extension LeverStore {
                 }
 
                 // Allow clearing any idle (non-running, non-pending, non-queued, non-draft, non-pinned) topic even if unread (auto-marks read)
-                let canClear = isForegroundTopic && !blocked && !cleared && !hasTopicDraft && !isPinned
+                let canClear = isForegroundTopic && !blocked && !hasCompletionHint && !cleared && !hasTopicDraft && !isPinned
                 let topicBadge: String? = chatSourceBadge ?? (sess.parentRunId?.isEmpty == false ? L("委派", "Delegation") : nil)
 
                 let item = AgentDrawerTopicItem(
@@ -2061,9 +2072,14 @@ extension LeverStore {
             let sessActiveState = effectiveSessionActiveState(deviceId: deviceId, session: sess, overlay: activeOverlay)
             let hasBlockedDetailRun = tRuns.contains { blocksClearingRunStatus($0.status) || $0.status == "sending" }
                 || !tQueuedRuns.isEmpty
+            let hasCompletionHint = pushCompletionHint(forSession: sess, deviceId: deviceId).map {
+                !$0.indexSynced || hasBlockedDetailRun || sessActiveState.blocked
+            } ?? false
             let status: String
             if pendingReq != nil || lastRun?.status == "waiting_user" || sessActiveState.pending > 0 || sessActiveState.status == "waiting_user" {
                 status = "approval"
+            } else if hasCompletionHint {
+                status = "syncing"
             } else if hasBlockedDetailRun || sessActiveState.blocked {
                 status = "running"
             } else if lastRun?.status == "failed" {
@@ -2104,7 +2120,7 @@ extension LeverStore {
             if maxTopicRunUnread > (effectiveSess.unreadSequence ?? 0) {
                 effectiveSess.unreadSequence = maxTopicRunUnread
             }
-            let isActive = status == "approval" || status == "running"
+            let isActive = status == "approval" || status == "running" || status == "syncing"
             let unread = isSessionUnread(deviceId: deviceId, session: effectiveSess)
             let pinnedAt = effectiveTopicPinnedAt(deviceId: deviceId, session: effectiveSess)
             let isPinned = pinnedAt > 0

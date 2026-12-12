@@ -1113,6 +1113,10 @@ struct ExpandedComposerSheetView: View {
 
     @Binding var text: String
     var composeNewTopic: Binding<Bool>? = nil
+    var isLaunchingNewTopic: Bool = false
+    var hasOtherNewTopicDraft: Bool = false
+    var newTopicAgentName: String? = nil
+    var onToggleNewTopic: (() -> Void)? = nil
     let workingCopies: [DirectoryGroup]
     @Binding var selectedWorkingCopyId: String?
 
@@ -1183,6 +1187,19 @@ struct ExpandedComposerSheetView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
+                if isLaunchingNewTopic, let onToggleNewTopic {
+                    ComposerNewTopicModeBanner(
+                        agentName: newTopicAgentName ?? "",
+                        onCancel: onToggleNewTopic
+                    )
+                    .padding(.horizontal, 16)
+                    .padding(.top, 8)
+                    .padding(.bottom, 6)
+                    .background(LeverTheme.surface)
+
+                    Rectangle().fill(LeverTheme.hairline).frame(height: 0.5)
+                }
+
                 if !attachments.isEmpty || !references.isEmpty {
                     ComposerAttachmentsAndRefsBar(
                         attachments: attachments,
@@ -1517,7 +1534,14 @@ struct ExpandedComposerSheetView: View {
                     }
                 )
 
-                if let modeBinding = composeNewTopic {
+                if let onToggleNewTopic {
+                    ComposerNewTopicToggleButton(
+                        isActive: isLaunchingNewTopic,
+                        hasOtherDraft: hasOtherNewTopicDraft,
+                        isDisabled: isSending,
+                        action: onToggleNewTopic
+                    )
+                } else if let modeBinding = composeNewTopic {
                     ComposerModeToggleButton(composeNewTopic: modeBinding)
                 }
 

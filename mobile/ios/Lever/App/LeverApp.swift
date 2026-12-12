@@ -156,8 +156,9 @@ final class LeverAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificatio
         let reqCat = UNNotificationCategory(identifier: "LEVER_REQUEST", actions: [openHandle], intentIdentifiers: [])
         let failCat = UNNotificationCategory(identifier: "LEVER_FAILURE", actions: [openView], intentIdentifiers: [])
         let resCat = UNNotificationCategory(identifier: "LEVER_RESULT", actions: [openView, markRead], intentIdentifiers: [])
+        let noticeCat = UNNotificationCategory(identifier: "LEVER_NOTICE", actions: [openView], intentIdentifiers: [])
         let deadlineCat = UNNotificationCategory(identifier: "LEVER_DEADLINE", actions: [openWorks, snooze15, snooze60], intentIdentifiers: [])
-        center.setNotificationCategories([approvalCat, reqCat, failCat, resCat, deadlineCat])
+        center.setNotificationCategories([approvalCat, reqCat, failCat, resCat, noticeCat, deadlineCat])
     }
 
     func application(_ application: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {
@@ -192,6 +193,7 @@ final class LeverAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificatio
               let chatId = verified.notice.chatId, !chatId.isEmpty else {
             return .noData
         }
+        _ = LeverPushReceiptStore.save(notice: verified.notice)
         let notice = verified.notice
         let topicId = (notice.sessionId?.isEmpty == false) ? notice.sessionId : nil
         if LeverPushPrefetchStore.hasFreshTarget(
@@ -221,17 +223,28 @@ final class LeverAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificatio
         if let payload = userInfo["lever"] as? String,
            let notice = LeverPushCrypto.decryptNotice(payload: payload),
            notice.kind != "test" {
-            let viewingSame = await MainActor.run { [weak self] in
-                self?.store?.isViewingConversation(
-                    deviceId: notice.deviceId,
-                    chatId: notice.chatId,
-                    sessionId: notice.sessionId
-                ) ?? false
-            }
-            if viewingSame {
-                return []
+            if notice.subKind == "script_notice" {
+                let shouldPresent = await MainActor.run { [weak self] in
+                    guard let nid = notice.noticeId, !nid.isEmpty else { return true }
+                    return self?.store?.recordScriptNotificationIfUnseen(nid) ?? true
+                }
+                if !shouldPresent {
+                    return []
+                }
+            } else {
+                let viewingSame = await MainActor.run { [weak self] in
+                    self?.store?.isViewingConversation(
+                        deviceId: notice.deviceId,
+                        chatId: notice.chatId,
+                        sessionId: notice.sessionId
+                    ) ?? false
+                }
+                if viewingSame {
+                    return []
+                }
             }
             Task { @MainActor [weak self] in
+                self?.store?.recordPushCompletionHint(from: notice)
                 if !notice.deviceId.isEmpty {
                     self?.store?.scheduleTargetedIndexSync(deviceId: notice.deviceId)
                 } else {
@@ -496,6 +509,237 @@ private struct RootContainerView: View {
     @State private var automationsSearchPresentation = SearchPresentationState()
     @State private var toastMetrics = RootToastMetrics()
 
+    @ViewBuilder
+    private func destinationView(for dest: NavDestination) -> some View {
+        switch dest {
+        case .chat(let route):
+            ChatDetailView(
+                store: store,
+                route: route,
+                onOpenTopic: { topicRoute in
+                    store.prepareTopicForOpen(
+                        deviceId: topicRoute.deviceId,
+                        chatId: topicRoute.chatId,
+                        isPrivate: topicRoute.isPrivate,
+                        topicId: topicRoute.topicId
+                    )
+                    navPath.append(.topic(topicRoute))
+                },
+                works: works,
+                onOpenAutomationPlan: { planRoute in
+                    navPath.append(.automationPlan(planRoute))
+                },
+                onOpenChat: { nextChat in
+                    if let cid = nextChat.chatId, !cid.isEmpty {
+                        store.prepareChatForOpen(
+                            deviceId: nextChat.deviceId,
+                            chatId: cid,
+                            isPrivate: nextChat.isPrivate
+                        )
+                    }
+                    navPath.append(.chat(nextChat))
+                },
+                onLiveChatRouteChange: { liveRoute in
+                    if liveChatRoute != liveRoute {
+                        liveChatRoute = liveRoute
+                    }
+                },
+                onBottomBarHeightChange: { height in
+                    if abs(toastMetrics.chatBottomBarHeight - height) > 0.5 {
+                        toastMetrics.chatBottomBarHeight = height
+                    }
+                }
+            )
+            .id(route)
+        case .topic(let topicRoute):
+            TopicDetailView(
+                store: store,
+                route: topicRoute,
+                onSelectTopic: { nextTopic in
+                    handleSelectTopic(from: topicRoute, to: nextTopic)
+                },
+                onSelectChat: { chatRoute in
+                    if let cid = chatRoute.chatId, !cid.isEmpty {
+                        store.prepareChatForOpen(
+                            deviceId: chatRoute.deviceId,
+                            chatId: cid,
+                            isPrivate: chatRoute.isPrivate
+                        )
+                    }
+                    if navPath.count == 2, case .chat = navPath[0], liveChatRoute == chatRoute {
+                        navPath.removeLast()
+                    } else {
+                        navPath = [.chat(chatRoute)]
+                    }
+                },
+                onSelectAllTopics: { allRoute in
+                    store.prepareAgentTopicsForOpen(
+                        deviceId: allRoute.deviceId,
+                        agentId: allRoute.agentId
+                    )
+                    if navPath.count == 2, case .chat = navPath[0], liveChatRoute == allRoute {
+                        navPath.removeLast()
+                    } else {
+                        navPath = [.chat(allRoute)]
+                    }
+                },
+                onStartNewChat: { newChatRoute in
+                    if navPath.count == 2, case .chat = navPath[0], liveChatRoute == newChatRoute {
+                        navPath.removeLast()
+                    } else {
+                        navPath = [.chat(newChatRoute)]
+                    }
+                },
+                works: works,
+                onOpenAutomationPlan: { planRoute in
+                    navPath.append(.automationPlan(planRoute))
+                },
+                onBottomBarHeightChange: { height in
+                    if abs(toastMetrics.topicBottomBarHeight - height) > 0.5 {
+                        toastMetrics.topicBottomBarHeight = height
+                    }
+                }
+            )
+            .id(topicRoute)
+        case .note(let noteRoute):
+            if let works {
+                NoteEditorView(
+                    works: works,
+                    deviceId: noteRoute.deviceId,
+                    noteId: noteRoute.noteId,
+                    onOpenNote: { nextRoute in
+                        navPath.append(.note(nextRoute))
+                    },
+                    onOpenConversation: { sessionId, chatId, kind, runId in
+                        openNoteConversation(
+                            deviceId: noteRoute.deviceId,
+                            sessionId: sessionId,
+                            chatId: chatId,
+                            kind: kind,
+                            runId: runId
+                        )
+                    }
+                )
+                .id(noteRoute)
+            }
+        case .automationPlan(let planRoute):
+            if let works {
+                PlanDetailView(works: works, deviceId: planRoute.deviceId, planId: planRoute.planId) { runRoute in
+                    navPath.append(.automationRun(runRoute))
+                }
+                .id(planRoute)
+            }
+        case .automationRun(let runRoute):
+            if let works {
+                RunDetailView(works: works, deviceId: runRoute.deviceId, runId: runRoute.runId)
+                    .id(runRoute)
+            }
+        case .settings(let settingsDest):
+            switch settingsDest {
+            case .cloudRelay:
+                CloudRelaySettingsView(store: store)
+            case .usage:
+                UsageOverviewView(store: store)
+            case .notifications:
+                NotificationSettingsView(store: store, works: works)
+            case .chatDisplay:
+                ChatDisplaySettingsView(store: store)
+            case .agentCollaboration:
+                AgentCollaborationSettingsView(store: store) {
+                    navPath.append(.settings(.archivedAgents))
+                }
+            case .archivedAgents:
+                ArchivedAgentsView(store: store)
+            }
+        }
+    }
+
+    private func handleSelectTopic(from topicRoute: TopicRoute, to nextTopic: TopicRoute) {
+        guard nextTopic != topicRoute else { return }
+        store.prepareTopicForOpen(
+            deviceId: nextTopic.deviceId,
+            chatId: nextTopic.chatId,
+            isPrivate: nextTopic.isPrivate,
+            topicId: nextTopic.topicId
+        )
+        let parentChatDest = navPath.dropLast().first {
+            if case .chat = $0 { return true }
+            return false
+        }
+        if case .chat(let existingParent) = parentChatDest {
+            let activeParentScope: ChatViewScope = (liveChatRoute?.deviceId == existingParent.deviceId && liveChatRoute?.agentId == existingParent.agentId)
+                ? (liveChatRoute?.scope ?? existingParent.scope)
+                : existingParent.scope
+            let keepAllTopics = activeParentScope == .allTopics
+                && existingParent.deviceId == nextTopic.deviceId
+                && existingParent.agentId == nextTopic.agentId
+            if keepAllTopics {
+                let allParent = ChatRoute(
+                    deviceId: nextTopic.deviceId,
+                    agentId: nextTopic.agentId,
+                    chatId: nil,
+                    isPrivate: false,
+                    initialTopicId: nil,
+                    scope: .allTopics
+                )
+                navPath = [.chat(allParent), .topic(nextTopic)]
+            } else {
+                let parentChat = ChatRoute(
+                    deviceId: nextTopic.deviceId,
+                    agentId: nextTopic.agentId,
+                    chatId: nextTopic.chatId,
+                    isPrivate: nextTopic.isPrivate,
+                    initialTopicId: nil
+                )
+                navPath = [.chat(parentChat), .topic(nextTopic)]
+            }
+        } else {
+            navPath = [.topic(nextTopic)]
+        }
+    }
+
+    private func openNoteConversation(
+        deviceId: String,
+        sessionId: String,
+        chatId: String?,
+        kind: String,
+        runId: String?
+    ) {
+        let resolved = store.resolveNoteConversationTarget(
+            deviceId: deviceId,
+            sessionId: sessionId,
+            chatId: chatId,
+            kind: kind
+        )
+        if let topicRoute = resolved.topicRoute {
+            if let runId, !runId.isEmpty {
+                store.pendingScrollToRunId = runId
+            }
+            store.prepareTopicForOpen(
+                deviceId: topicRoute.deviceId,
+                chatId: topicRoute.chatId,
+                isPrivate: topicRoute.isPrivate,
+                topicId: topicRoute.topicId
+            )
+            navPath.append(.topic(topicRoute))
+        } else if let chatRoute = resolved.chatRoute {
+            if let runId, !runId.isEmpty {
+                store.pendingScrollToRunId = runId
+            }
+            if let cid = chatRoute.chatId, !cid.isEmpty {
+                store.prepareChatForOpen(
+                    deviceId: chatRoute.deviceId,
+                    chatId: cid,
+                    isPrivate: chatRoute.isPrivate
+                )
+            }
+            navPath.append(.chat(chatRoute))
+        } else {
+            store.scheduleTargetedIndexSync(deviceId: deviceId)
+            store.errorMessage = L("该会话未同步或已不可访问", "Conversation unavailable or not synced yet")
+        }
+    }
+
     private func dismissAllSearchesImmediately() {
         searchPresentation.dismissImmediately()
         worksSearchPresentation.dismissImmediately()
@@ -503,7 +747,7 @@ private struct RootContainerView: View {
     }
 
     var body: some View {
-        Group {
+        let rootContent = Group {
             if store.isBootstrapping {
                 ZStack {
                     LeverTheme.canvas.ignoresSafeArea()
@@ -618,158 +862,7 @@ private struct RootContainerView: View {
                     }
                     .toolbar(.hidden, for: .navigationBar)
                     .navigationDestination(for: NavDestination.self) { dest in
-                        switch dest {
-                        case .chat(let route):
-                            ChatDetailView(
-                                store: store,
-                                route: route,
-                                onOpenTopic: { topicRoute in
-                                    store.prepareTopicForOpen(
-                                        deviceId: topicRoute.deviceId,
-                                        chatId: topicRoute.chatId,
-                                        isPrivate: topicRoute.isPrivate,
-                                        topicId: topicRoute.topicId
-                                    )
-                                    navPath.append(.topic(topicRoute))
-                                },
-                                onLiveChatRouteChange: { liveRoute in
-                                    if liveChatRoute != liveRoute {
-                                        liveChatRoute = liveRoute
-                                    }
-                                },
-                                onBottomBarHeightChange: { height in
-                                    if abs(toastMetrics.chatBottomBarHeight - height) > 0.5 {
-                                        toastMetrics.chatBottomBarHeight = height
-                                    }
-                                }
-                            )
-                            .id(route)
-                        case .topic(let topicRoute):
-                            TopicDetailView(
-                                store: store,
-                                route: topicRoute,
-                                onSelectTopic: { nextTopic in
-                                    guard nextTopic != topicRoute else { return }
-                                    store.prepareTopicForOpen(
-                                        deviceId: nextTopic.deviceId,
-                                        chatId: nextTopic.chatId,
-                                        isPrivate: nextTopic.isPrivate,
-                                        topicId: nextTopic.topicId
-                                    )
-                                    let parentChatDest = navPath.dropLast().first {
-                                        if case .chat = $0 { return true }
-                                        return false
-                                    }
-                                    if case .chat(let existingParent) = parentChatDest {
-                                        let activeParentScope = (liveChatRoute?.deviceId == existingParent.deviceId && liveChatRoute?.agentId == existingParent.agentId)
-                                            ? (liveChatRoute?.scope ?? existingParent.scope)
-                                            : existingParent.scope
-                                        let keepAllTopics = activeParentScope == .allTopics
-                                            && existingParent.deviceId == nextTopic.deviceId
-                                            && existingParent.agentId == nextTopic.agentId
-                                        if keepAllTopics {
-                                            let allParent = ChatRoute(
-                                                deviceId: nextTopic.deviceId,
-                                                agentId: nextTopic.agentId,
-                                                chatId: nil,
-                                                isPrivate: false,
-                                                initialTopicId: nil,
-                                                scope: .allTopics
-                                            )
-                                            navPath = [.chat(allParent), .topic(nextTopic)]
-                                        } else {
-                                            let parentChat = ChatRoute(
-                                                deviceId: nextTopic.deviceId,
-                                                agentId: nextTopic.agentId,
-                                                chatId: nextTopic.chatId,
-                                                isPrivate: nextTopic.isPrivate,
-                                                initialTopicId: nil
-                                            )
-                                            navPath = [.chat(parentChat), .topic(nextTopic)]
-                                        }
-                                    } else {
-                                        navPath = [.topic(nextTopic)]
-                                    }
-                                },
-                                onSelectChat: { chatRoute in
-                                    if let cid = chatRoute.chatId, !cid.isEmpty {
-                                        store.prepareChatForOpen(
-                                            deviceId: chatRoute.deviceId,
-                                            chatId: cid,
-                                            isPrivate: chatRoute.isPrivate
-                                        )
-                                    }
-                                    if navPath.count == 2, case .chat = navPath[0], liveChatRoute == chatRoute {
-                                        navPath.removeLast()
-                                    } else {
-                                        navPath = [.chat(chatRoute)]
-                                    }
-                                },
-                                onSelectAllTopics: { allRoute in
-                                    store.prepareAgentTopicsForOpen(
-                                        deviceId: allRoute.deviceId,
-                                        agentId: allRoute.agentId
-                                    )
-                                    if navPath.count == 2, case .chat = navPath[0], liveChatRoute == allRoute {
-                                        navPath.removeLast()
-                                    } else {
-                                        navPath = [.chat(allRoute)]
-                                    }
-                                },
-                                onStartNewChat: { newChatRoute in
-                                    if navPath.count == 2, case .chat = navPath[0], liveChatRoute == newChatRoute {
-                                        navPath.removeLast()
-                                    } else {
-                                        navPath = [.chat(newChatRoute)]
-                                    }
-                                },
-                                onBottomBarHeightChange: { height in
-                                    if abs(toastMetrics.topicBottomBarHeight - height) > 0.5 {
-                                        toastMetrics.topicBottomBarHeight = height
-                                    }
-                                }
-                            )
-                            .id(topicRoute)
-                        case .note(let noteRoute):
-                            if let works {
-                                NoteEditorView(
-                                    works: works,
-                                    deviceId: noteRoute.deviceId,
-                                    noteId: noteRoute.noteId,
-                                    onOpenNote: { nextRoute in
-                                        navPath.append(.note(nextRoute))
-                                    }
-                                )
-                                .id(noteRoute)
-                            }
-                        case .automationPlan(let planRoute):
-                            if let works {
-                                PlanDetailView(works: works, deviceId: planRoute.deviceId, planId: planRoute.planId) { runRoute in
-                                    navPath.append(.automationRun(runRoute))
-                                }
-                                .id(planRoute)
-                            }
-                        case .automationRun(let runRoute):
-                            if let works {
-                                RunDetailView(works: works, deviceId: runRoute.deviceId, runId: runRoute.runId)
-                                    .id(runRoute)
-                            }
-                        case .settings(let settingsDest):
-                            switch settingsDest {
-                            case .usage:
-                                UsageOverviewView(store: store)
-                            case .notifications:
-                                NotificationSettingsView(store: store, works: works)
-                            case .chatDisplay:
-                                ChatDisplaySettingsView(store: store)
-                            case .agentCollaboration:
-                                AgentCollaborationSettingsView(store: store) {
-                                    navPath.append(.settings(.archivedAgents))
-                                }
-                            case .archivedAgents:
-                                ArchivedAgentsView(store: store)
-                            }
-                        }
+                        destinationView(for: dest)
                     }
                 }
             }
@@ -780,15 +873,30 @@ private struct RootContainerView: View {
             }
         }
         .environment(\.locale, AppLocalization.shared.locale)
+
+        let withOverlays = rootContent
         .overlay(alignment: .bottom) {
-            RootToastOverlay(
-                store: store,
-                searchPresentation: searchPresentation,
-                worksSearchPresentation: worksSearchPresentation,
-                automationsSearchPresentation: automationsSearchPresentation,
-                navPath: navPath,
-                metrics: toastMetrics
-            )
+            VStack(spacing: 8) {
+                if store.isPaired && !searchPresentation.isExpanded && !worksSearchPresentation.isExpanded && !automationsSearchPresentation.isExpanded {
+                    ScriptDecisionsBannerView(store: store)
+                        .padding(.bottom, navPath.isEmpty ? 64 : max(toastMetrics.chatBottomBarHeight, toastMetrics.topicBottomBarHeight, 76) + 10)
+                }
+                RootToastOverlay(
+                    store: store,
+                    searchPresentation: searchPresentation,
+                    worksSearchPresentation: worksSearchPresentation,
+                    automationsSearchPresentation: automationsSearchPresentation,
+                    navPath: navPath,
+                    metrics: toastMetrics
+                )
+            }
+            .task(id: store.isPaired) {
+                guard store.isPaired else { return }
+                while !Task.isCancelled {
+                    await store.refreshScriptDecisions()
+                    try? await Task.sleep(for: .seconds(30))
+                }
+            }
         }
         .sheet(isPresented: Binding(get: { store.isPaired && store.pendingPairLink != nil }, set: { if !$0 { store.pendingPairLink = nil } })) {
             PairingView(store: store)
@@ -812,6 +920,8 @@ private struct RootContainerView: View {
         .onChange(of: selectedTab) { _, _ in
             dismissAllSearchesImmediately()
         }
+
+        return withOverlays
         .onChange(of: navPath) { _, path in
             dismissKeyboard()
             if !path.contains(where: { if case .chat = $0 { return true }; return false }) {
@@ -1094,6 +1204,7 @@ private struct RootToastOverlay: View {
                 let hasAction = store.lastSyncBannerActionLabel != nil
                 LeverFloatingToast(
                     message: banner,
+                    tone: store.lastSyncBannerTone,
                     actionLabel: store.lastSyncBannerActionLabel,
                     onAction: hasAction ? { store.triggerBannerAction() } : nil
                 )
@@ -1108,8 +1219,25 @@ private struct RootToastOverlay: View {
 
 struct LeverFloatingToast: View {
     let message: String
+    var tone: LeverStore.BannerTone = .standard
     var actionLabel: String? = nil
     var onAction: (() -> Void)? = nil
+
+    private var iconName: String {
+        switch tone {
+        case .error: return "exclamationmark.triangle.fill"
+        case .info: return "bell.fill"
+        case .standard: return isWarningOrInfo ? "info.circle.fill" : "checkmark.circle.fill"
+        }
+    }
+
+    private var iconColor: Color {
+        switch tone {
+        case .error: return LeverTheme.unreadRed
+        case .info: return LeverTheme.inkPrimary
+        case .standard: return isWarningOrInfo ? LeverTheme.inkSecondary : LeverTheme.runningEmerald
+        }
+    }
 
     private var isWarningOrInfo: Bool {
         let lower = message.lowercased()
@@ -1132,9 +1260,9 @@ struct LeverFloatingToast: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            Image(systemName: isWarningOrInfo ? "info.circle.fill" : "checkmark.circle.fill")
+            Image(systemName: iconName)
                 .font(.system(size: 13.5, weight: .semibold))
-                .foregroundStyle(isWarningOrInfo ? LeverTheme.inkSecondary : LeverTheme.runningEmerald)
+                .foregroundStyle(iconColor)
             Text(message)
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(LeverTheme.inkPrimary)

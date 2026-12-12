@@ -28,6 +28,7 @@ struct AgentDrawerView: View {
     @State private var showQuietDelegations = false
     @State private var showProfileSheet = false
     @State private var duplicateTemplate: ArchiveRecord? = nil
+    @State private var renameTarget: RenameConversationTarget? = nil
 
     private var data: AgentDrawerData {
         store.agentDrawerData(deviceId: deviceId, agentId: agentId)
@@ -329,6 +330,9 @@ struct AgentDrawerView: View {
                 initialDeviceId: deviceId,
                 initialTemplate: tpl
             )
+        }
+        .sheet(item: $renameTarget) { target in
+            RenameConversationSheetView(store: store, target: target)
         }
     }
 
@@ -698,7 +702,7 @@ struct AgentDrawerView: View {
             return [
                 SwipeActionItem(
                     id: "clear-topic-busy",
-                    title: item.status == "approval" ? L("待审批", "Approval") : L("运行中", "Running"),
+                    title: item.status == "approval" ? L("待审批", "Approval") : (item.status == "syncing" ? L("同步中", "Syncing") : L("运行中", "Running")),
                     systemImage: "archivebox",
                     background: LeverTheme.surfaceInset,
                     foreground: LeverTheme.inkTertiary,
@@ -863,6 +867,15 @@ struct AgentDrawerView: View {
                                         .font(.system(size: 11, weight: .medium))
                                         .foregroundStyle(LeverTheme.approvalAmber)
                                 }
+                            } else if item.status == "syncing" {
+                                Text(L("同步中…", "Syncing…"))
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(LeverTheme.inkSecondary)
+                                if item.hasDraft {
+                                    Text(L("· 草稿", "· Draft"))
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundStyle(LeverTheme.approvalAmber)
+                                }
                             } else if item.status == "running" {
                                 Text(L("运行中", "Running"))
                                     .font(.system(size: 11, weight: .medium))
@@ -887,7 +900,7 @@ struct AgentDrawerView: View {
                                     .foregroundStyle(LeverTheme.inkTertiary)
                                     .lineLimit(1)
                             }
-                            if !item.timeText.isEmpty && (item.status == "approval" || item.status == "running" || !item.hasDraft) {
+                            if !item.timeText.isEmpty && (item.status == "approval" || item.status == "running" || item.status == "syncing" || !item.hasDraft) {
                                 Text("· \(item.timeText)")
                                     .font(.system(size: 11).monospacedDigit())
                                     .foregroundStyle(LeverTheme.inkTertiary)
@@ -955,6 +968,20 @@ struct AgentDrawerView: View {
                 .strokeBorder(isCurrent ? LeverTheme.hairlineStrong : LeverTheme.hairline, lineWidth: 0.5)
         )
         .contextMenu {
+            if store.hasNativeOwner(deviceId),
+               store.devices.first(where: { $0.id == deviceId })?.node?.readOnlyFs != true {
+                Button {
+                    renameTarget = RenameConversationTarget(
+                        deviceId: deviceId,
+                        chatId: item.chatId,
+                        isPrivate: item.isPrivate,
+                        topicId: item.id,
+                        currentTitle: item.title
+                    )
+                } label: {
+                    Label(L("重命名话题", "Rename Topic"), systemImage: "pencil")
+                }
+            }
             Button {
                 withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
                     store.toggleTopicPin(
@@ -1159,6 +1186,20 @@ struct AgentDrawerView: View {
                 .strokeBorder(isCurrent ? LeverTheme.hairlineStrong : LeverTheme.hairline, lineWidth: 0.5)
         )
         .contextMenu {
+            if store.hasNativeOwner(deviceId),
+               store.devices.first(where: { $0.id == deviceId })?.node?.readOnlyFs != true {
+                Button {
+                    renameTarget = RenameConversationTarget(
+                        deviceId: deviceId,
+                        chatId: item.id,
+                        isPrivate: item.isPrivate,
+                        topicId: nil,
+                        currentTitle: item.title
+                    )
+                } label: {
+                    Label(L("重命名对话", "Rename Chat"), systemImage: "pencil")
+                }
+            }
             if let dk = item.draftKey {
                 Button(role: .destructive) {
                     store.discardComposerDraft(forKey: dk)
@@ -1187,6 +1228,7 @@ struct AgentDrawerView: View {
         switch item.status {
         case "approval": return LeverTheme.approvalAmberDot
         case "running": return LeverTheme.runningEmerald
+        case "syncing": return LeverTheme.inkTertiary
         case "unread": return LeverTheme.inkPrimary
         default: return item.hasDraft ? LeverTheme.approvalAmberDot : LeverTheme.inkTertiary.opacity(0.65)
         }

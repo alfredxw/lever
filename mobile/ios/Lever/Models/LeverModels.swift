@@ -521,7 +521,7 @@ struct ProviderCatalog: Codable, Sendable, Equatable, Hashable, Identifiable {
     let name: String
     let type: String
     let pluginId: String?
-    let models: [ModelOption]?
+    var models: [ModelOption]?
     let commands: [SlashCommandOption]?
     var capabilities: ProviderCapabilities? = nil
     var permissions: [PermissionOption]? = nil
@@ -534,6 +534,7 @@ struct ComposerMeta: Codable, Sendable, Equatable {
     let providers: [ProviderCatalog]
     let starredModels: [String: [String]]
     let skills: [MessageReference]
+    var providerErrors: [String: String]? = nil
 }
 
 struct DirectoryGroup: Codable, Sendable, Equatable, Identifiable {
@@ -1142,6 +1143,57 @@ struct RequestAnswer: Codable, Sendable, Equatable {
     let answers: [String: [String]]?
 }
 
+struct RequestClarification: Codable, Sendable, Equatable, Identifiable {
+    let id: String
+    let question: String
+    let answer: String?
+    let status: String
+    let error: String?
+    let createdAt: String
+    let answeredAt: String?
+}
+
+struct MessageQuote: Codable, Sendable, Equatable, Hashable {
+    let runId: String
+    let role: String
+    let author: String
+    let text: String
+}
+
+struct ChannelTurnSpec: Codable, Sendable, Equatable {
+    let status: String?
+}
+
+struct ScriptDecisionOption: Codable, Sendable, Equatable, Identifiable {
+    let id: String
+    let label: String
+    let description: String?
+    let style: String?
+}
+
+struct ScriptDecision: Codable, Sendable, Equatable, Identifiable {
+    let id: String
+    let ref: String?
+    let kind: String
+    let title: String
+    let body: String?
+    let source: String?
+    let options: [ScriptDecisionOption]?
+    let status: String
+    let allow: Bool?
+    let selected: String?
+    let note: String?
+    let createdAt: String
+    let answeredAt: String?
+    let expiresAt: String?
+}
+
+struct ScriptDecisionAnswer: Encodable, Sendable {
+    let allow: Bool
+    let selected: String?
+    let note: String?
+}
+
 struct SessionEvidence: Codable, Sendable, Equatable, Identifiable {
     let key: String
     var kind: String?
@@ -1368,6 +1420,12 @@ struct ArchiveRecord: Codable, Sendable, Equatable, Identifiable {
     var delegationAgentId: String?
     var subagentId: String?
     var evidences: [SessionEvidence]? = nil
+    var quote: MessageQuote? = nil
+    var autoRetryAt: String? = nil
+    var autoRetryCount: Int? = nil
+    var autoRetryReason: String? = nil
+    var clarifications: [RequestClarification]? = nil
+    var channelTurn: ChannelTurnSpec? = nil
 
     enum CodingKeys: String, CodingKey {
         case kind, id, agentId, chatId, sessionId, runId, taskId, dispatchId
@@ -1385,7 +1443,21 @@ struct ArchiveRecord: Codable, Sendable, Equatable, Identifiable {
         case memoryEnabled, memoryIsolateExternal, disableNativeMemory
         case source, channel, delegationSender, backgroundOnly, parentRunId
         case localDelegation, createdAgents, createdTopics, opening, handoffFrom, delegationReceipts, delegationAgentId, subagentId, evidences
+        case quote, autoRetryAt, autoRetryCount, autoRetryReason, clarifications, channelTurn
         case privateFlag = "private"
+    }
+
+    /// Mirrors desktop `canEditSentMessage(run)` so mobile offers Edit & Resend on the exact same turns.
+    var canEditSentMessage: Bool {
+        guard kind == "run" else { return false }
+        guard channelTurn == nil, superseded != true, (comparisonId ?? "").isEmpty else { return false }
+        guard (delegationReceipts ?? []).isEmpty else { return false }
+        switch status {
+        case "completed", "failed", "interrupted", "paused":
+            return true
+        default:
+            return false
+        }
     }
 
     var isPrivate: Bool { privateFlag == true }
@@ -1587,6 +1659,7 @@ struct CommandIntent: Codable, Sendable, Equatable {
     var steerRunId: String? = nil
     var afterRunIds: [String]? = nil
     var editRunId: String? = nil
+    var replaceRunId: String? = nil
     var referenceSource: Bool? = nil
     var allowApprovals: Bool? = nil
     var permission: String? = nil
@@ -1594,12 +1667,13 @@ struct CommandIntent: Codable, Sendable, Equatable {
     var selection: ModelSelection?
     var attachmentIds: [String]?
     var references: [MessageReference]?
+    var quote: MessageQuote? = nil
     var answer: RequestAnswer?
 
     enum CodingKeys: String, CodingKey {
         case id, kind, deviceId, agentId, workingCopyId, chatId, sessionId
-        case runId, requestId, operation, delivery, steerRunId, afterRunIds, editRunId, referenceSource, allowApprovals, permission
-        case text, selection, attachmentIds, references, answer
+        case runId, requestId, operation, delivery, steerRunId, afterRunIds, editRunId, replaceRunId, referenceSource, allowApprovals, permission
+        case text, selection, attachmentIds, references, quote, answer
         case privateFlag = "private"
     }
 }
@@ -1739,6 +1813,8 @@ struct PushNotice: Codable, Sendable, Equatable {
     let runId: String?
     let requestId: String?
     let kind: String
+    let subKind: String?
+    let noticeId: String?
     let requestKind: String?
     let allowOptionId: String?
     let denyOptionId: String?
@@ -1982,12 +2058,31 @@ enum AgentFeedSorting {
     }
 }
 
+struct PushCompletionHint: Equatable, Sendable {
+    let deviceId: String
+    let chatId: String
+    let sessionId: String? // non-nil for topic sessions; nil for main chat session
+    let runId: String?
+    let kind: String // "result" | "failure"
+    let subKind: String?
+    let receivedAt: Date
+    var indexSynced: Bool = false
+
+    var isFailure: Bool { kind == "failure" }
+}
+
+enum RunSyncTransition: Equatable, Sendable {
+    case completedSyncing
+    case failedSyncing
+    case refreshingState
+}
+
 struct ActiveTopicCue: Equatable, Identifiable {
     let id: String
     let chatId: String
     let isPrivate: Bool
     let title: String
-    let status: String // "approval" | "running" | "unread" | "idle"
+    let status: String // "approval" | "running" | "syncing" | "unread" | "idle"
     let pendingCount: Int
     let isUnread: Bool
     let unreadSequence: Int64
@@ -2018,6 +2113,7 @@ struct AgentFeedRow: Identifiable, Equatable {
     let unreadSessionCount: Int
     let pendingApprovalCount: Int
     let isRunning: Bool
+    var isSyncingResult: Bool = false
     let sortTimestamp: TimeInterval
     var createdTimestamp: TimeInterval = 0
     let timeText: String
@@ -2050,6 +2146,7 @@ struct AgentFeedRow: Identifiable, Equatable {
             && lhs.unreadSessionCount == rhs.unreadSessionCount
             && lhs.pendingApprovalCount == rhs.pendingApprovalCount
             && lhs.isRunning == rhs.isRunning
+            && lhs.isSyncingResult == rhs.isSyncingResult
             && lhs.sortTimestamp == rhs.sortTimestamp
             && lhs.createdTimestamp == rhs.createdTimestamp
             && lhs.timeText == rhs.timeText
@@ -2075,7 +2172,7 @@ struct AgentDrawerTopicItem: Identifiable, Equatable {
     let isPrivate: Bool
     let title: String
     let preview: String
-    let status: String // "approval" | "running" | "unread" | "idle"
+    let status: String // "approval" | "running" | "syncing" | "unread" | "idle"
     let isUnread: Bool
     let isCleared: Bool
     let canClear: Bool
@@ -2377,7 +2474,7 @@ struct TopicSummary: Identifiable, Equatable {
     let latestReplyIsUser: Bool
     let previewLines: [TopicPreviewLine]
     let pendingRequest: ArchiveRecord?
-    let status: String // "sending" | "approval" | "running" | "failed" | "done"
+    let status: String // "sending" | "approval" | "running" | "syncing" | "failed" | "done"
     let model: String?
     let effort: String?
     let fast: Bool
@@ -3263,6 +3360,7 @@ struct PeerNodeInfo: Codable, Sendable, Equatable {
     var supportsAgentManage: Bool { supportsChat && features.contains("agent_manage_v1") && accessLevel == "admin" }
     var supportsDelegation: Bool { supportsChat && features.contains("delegation_v1") }
     var supportsUsage: Bool { supportsChat && features.contains("usage_v1") }
+    var supportsModelRefresh: Bool { supportsChat && features.contains("model_refresh_v1") }
     var isDemo: Bool { features.contains("demo_v1") }
 }
 
@@ -3517,6 +3615,11 @@ struct PeerHistory: Decodable {
         let createdAgents: [CreatedAgentRef]?
         let createdTopics: [CreatedTopicRef]?
         let delegationReceipts: [DelegationReceiptSpec]?
+        let quote: MessageQuote?
+        let autoRetryAt: String?
+        let autoRetryCount: Int?
+        let autoRetryReason: String?
+        let channel: ChannelTurnSpec?
         var record: ArchiveRecord {
             var r = ArchiveRecord(kind: "run", id: id, agentId: agentId, chatId: chatId, sessionId: sessionId, status: status)
             r.superseded = superseded
@@ -3546,6 +3649,11 @@ struct PeerHistory: Decodable {
             r.createdAgents = createdAgents
             r.createdTopics = createdTopics
             r.delegationReceipts = delegationReceipts
+            r.quote = quote
+            r.autoRetryAt = autoRetryAt
+            r.autoRetryCount = autoRetryCount
+            r.autoRetryReason = autoRetryReason
+            r.channelTurn = channel
             r.error = error
             r.createdAt = createdAt
             r.startedAt = startedAt
@@ -3571,6 +3679,7 @@ struct PeerHistory: Decodable {
         let answer, allowOnce: RequestAnswer?
         let expiresAt: String?
         let autoAnswered: Bool?
+        let clarifications: [RequestClarification]?
         var record: ArchiveRecord {
             var r = ArchiveRecord(kind: "request", id: id, chatId: chatId, sessionId: sessionId, runId: runId, title: title,
                                   status: status, type: kind, text: detail, questions: questions, options: options, answer: answer, allowOnce: allowOnce)
@@ -3579,6 +3688,7 @@ struct PeerHistory: Decodable {
             r.answeredByUserId = answeredByUserId
             r.expiresAt = expiresAt
             r.autoAnswered = autoAnswered
+            r.clarifications = clarifications
             return r
         }
     }
@@ -3655,6 +3765,22 @@ struct SyncCursor: Codable, Sendable, Equatable {
     let sequence: Int64
 }
 
+struct PeerScriptNotification: Decodable, Sendable {
+    let id: String
+    let title: String
+    let body: String?
+    let severity: String?
+    let createdAt: String?
+}
+
+struct PeerSignalConversation: Decodable, Sendable {
+    let id: String
+    let chatId: String?
+    let agentId: String?
+    let kind: String?
+    let title: String?
+}
+
 struct PeerSignalEvent: Decodable, Sendable {
     let type: String?
     let epoch: String?
@@ -3671,6 +3797,8 @@ struct PeerSignalEvent: Decodable, Sendable {
     let runStatus: String?
     let runWaiting: Bool?
     let runCanPause: Bool?
+    let conversation: PeerSignalConversation?
+    let scriptNotification: PeerScriptNotification?
 }
 
 struct PeerTextProgress: Decodable, Sendable {
@@ -3710,6 +3838,7 @@ struct PeerChatStreamEvent: Decodable, @unchecked Sendable {
     let run: PeerHistory.Run?
     let request: PeerHistory.Request?
     let conversation: PeerIndex.Session?
+    let scriptNotification: PeerScriptNotification?
 }
 
 struct PeerChatStreamEnvelope: Decodable, @unchecked Sendable {
@@ -3723,7 +3852,7 @@ struct PeerCommandBody: Encodable {
     enum Keys: String, CodingKey {
         case commandId, action, steerRunId, allow, permission
         case agentId, workingCopyId, chatId, sessionId, operation, delivery
-        case afterRunIds, editRunId, referenceSource, text, selection, attachmentIds, references
+        case afterRunIds, editRunId, replaceRunId, referenceSource, text, selection, attachmentIds, references, quote
     }
     func encode(to encoder: Encoder) throws {
         switch intent.kind {
@@ -3738,11 +3867,13 @@ struct PeerCommandBody: Encodable {
             try c.encodeIfPresent(intent.steerRunId, forKey: .steerRunId)
             try c.encodeIfPresent(intent.afterRunIds, forKey: .afterRunIds)
             try c.encodeIfPresent(intent.editRunId, forKey: .editRunId)
+            try c.encodeIfPresent(intent.replaceRunId, forKey: .replaceRunId)
             try c.encodeIfPresent(intent.referenceSource, forKey: .referenceSource)
             try c.encodeIfPresent(intent.text, forKey: .text)
             try c.encodeIfPresent(intent.selection, forKey: .selection)
             try c.encodeIfPresent(intent.attachmentIds, forKey: .attachmentIds)
             try c.encodeIfPresent(intent.references, forKey: .references)
+            try c.encodeIfPresent(intent.quote, forKey: .quote)
         case "answer":
             try intent.answer?.encode(to: encoder)
         case "queue_action":

@@ -54,12 +54,23 @@ extension LeverStore {
         return try await bridge.request("GET", path: "\(sPath)/nodes/\(deviceId)/providers")
     }
 
-    func fetchAdminModels(deviceId: String, providerId: String) async throws -> [ModelOption] {
+    func fetchAdminModels(deviceId: String, providerId: String, refresh: Bool = false) async throws -> [ModelOption] {
         guard let sPath = spacePath else { throw LeverCoreError.message(L("尚未连接工作区", "Workspace not connected")) }
-        return try await bridge.request(
+        if refresh, let reason = modelRefreshUnavailableReason(for: deviceId) {
+            throw LeverCoreError.message(reason)
+        }
+        let qs = refresh ? "?refresh=true" : ""
+        let models: [ModelOption] = try await bridge.request(
             "GET",
-            path: "\(sPath)/nodes/\(deviceId)/providers/\(urlEncode(providerId))/models"
+            path: "\(sPath)/nodes/\(deviceId)/providers/\(urlEncode(providerId))/models\(qs)"
         )
+        if refresh, var list = providersByDevice[deviceId],
+           let idx = list.firstIndex(where: { $0.id == providerId }) {
+            list[idx].models = models
+            providersByDevice[deviceId] = list
+            db.saveKV(providersByDevice, forKey: "providers_by_device")
+        }
+        return models
     }
 
     func fetchAdminProjects(deviceId: String) async throws -> [AdminProjectChoice] {
@@ -625,5 +636,236 @@ extension LeverStore {
         }
 
         throw LeverCoreError.message(L("暂无法加载该委派对话详情", "Unable to load delegation details"))
+    }
+
+    // MARK: - Clarify Request, Cancel Auto-Retry, Rename Conversation, Script Decisions
+
+    private struct ClarifyRequestBody: Encodable {
+        let question: String
+    }
+
+    private struct RenameConversationBody: Encodable {
+        let title: String
+        let topicId: String?
+    }
+
+    private struct EmptyBody: Encodable {}
+
+    private func upsertRecordInChatCache(
+        deviceId: String,
+        chatId: String,
+        isPrivate: Bool,
+        record: ArchiveRecord
+    ) {
+        var rec = record
+        if isPrivate { rec.privateFlag = true }
+        let key = chatKey(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate)
+        if var records = chatRecordsByKey[key] {
+            if let idx = records.firstIndex(where: { $0.kind == rec.kind && $0.id == rec.id }) {
+                records[idx] = rec
+            } else {
+                records.append(rec)
+            }
+            chatRecordsByKey[key] = records
+            db.upsertRecords(scope: "chat:\(key)", records: [rec])
+            invalidateChatCache(forKey: key)
+        }
+        if var indexRecords = indexByDevice[deviceId],
+           let idx = indexRecords.firstIndex(where: { $0.kind == rec.kind && $0.id == rec.id }) {
+            indexRecords[idx] = rec
+            indexByDevice[deviceId] = indexRecords
+            db.upsertRecords(scope: "index:\(deviceId)", records: [rec])
+            invalidateDerivedProjections(deviceId: deviceId)
+        }
+    }
+
+    func clarifyRequest(
+        deviceId: String,
+        chatId: String,
+        isPrivate: Bool,
+        requestId: String,
+        question: String
+    ) async throws -> ArchiveRecord {
+        guard let sPath = spacePath, hasNativeOwner(deviceId), !requestId.isEmpty else {
+            throw LeverCoreError.message(L("当前设备离线或不可写", "Device is offline or read-only"))
+        }
+        let trimmed = question.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw LeverCoreError.message(L("请输入追问内容", "Enter a clarification question"))
+        }
+        let updated: PeerHistory.Request = try await bridge.request(
+            "POST",
+            path: "\(sPath)/nodes/\(deviceId)/requests/\(urlEncode(requestId))/clarify",
+            body: ClarifyRequestBody(question: trimmed)
+        )
+        let rec = updated.record
+        upsertRecordInChatCache(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate, record: rec)
+        return rec
+    }
+
+    func cancelAutoRetry(
+        deviceId: String,
+        chatId: String,
+        isPrivate: Bool,
+        runId: String
+    ) async throws {
+        guard let sPath = spacePath, hasNativeOwner(deviceId), !runId.isEmpty else {
+            throw LeverCoreError.message(L("当前设备离线或不可写", "Device is offline or read-only"))
+        }
+        let updated: PeerHistory.Run = try await bridge.request(
+            "POST",
+            path: "\(sPath)/nodes/\(deviceId)/runs/\(urlEncode(runId))/cancel-retry",
+            body: EmptyBody()
+        )
+        upsertRecordInChatCache(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate, record: updated.record)
+        let key = chatKey(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate)
+        await refreshChatByKey(key, forceFresh: true)
+    }
+
+    func renameConversation(
+        deviceId: String,
+        chatId: String,
+        isPrivate: Bool,
+        topicId: String?,
+        title: String
+    ) async throws {
+        guard let sPath = spacePath, hasNativeOwner(deviceId), !chatId.isEmpty else {
+            throw LeverCoreError.message(L("当前设备离线或不可写", "Device is offline or read-only"))
+        }
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 120 else {
+            throw LeverCoreError.message(L("请输入 1~120 字的单行标题", "Enter a single-line title of 1-120 characters"))
+        }
+        let normalizedTopic = (topicId?.isEmpty == false) ? topicId : nil
+        let _: Bool = try await bridge.request(
+            "PUT",
+            path: "\(sPath)/nodes/\(deviceId)/chats/\(urlEncode(chatId))/title",
+            body: RenameConversationBody(title: trimmed, topicId: normalizedTopic)
+        )
+
+        let targetKind = normalizedTopic != nil ? "session" : "chat"
+        let targetId = normalizedTopic ?? chatId
+        if var indexRecords = indexByDevice[deviceId],
+           let idx = indexRecords.firstIndex(where: { $0.kind == targetKind && $0.id == targetId }) {
+            indexRecords[idx].title = trimmed
+            indexByDevice[deviceId] = indexRecords
+            db.upsertRecords(scope: "index:\(deviceId)", records: [indexRecords[idx]])
+            invalidateDerivedProjections(deviceId: deviceId)
+        }
+        let key = chatKey(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate)
+        if var records = chatRecordsByKey[key],
+           let idx = records.firstIndex(where: { $0.kind == targetKind && $0.id == targetId }) {
+            records[idx].title = trimmed
+            chatRecordsByKey[key] = records
+            db.upsertRecords(scope: "chat:\(key)", records: [records[idx]])
+            invalidateChatCache(forKey: key)
+        }
+        scheduleTargetedIndexSync(deviceId: deviceId)
+    }
+
+    func refreshScriptDecisions() async {
+        guard isPaired, let sPath = spacePath else {
+            scriptDecisionsByDevice = [:]
+            return
+        }
+        let adminHosts = devices.filter { dev in
+            dev.online && dev.node?.accessLevel == "admin" && hasNativeOwner(dev.id)
+        }
+        if adminHosts.isEmpty {
+            if !scriptDecisionsByDevice.isEmpty {
+                scriptDecisionsByDevice = [:]
+            }
+            return
+        }
+        var updated: [String: [ScriptDecision]] = [:]
+        await withTaskGroup(of: (String, [ScriptDecision]?).self) { group in
+            for dev in adminHosts {
+                let devId = dev.id
+                let path = "\(sPath)/nodes/\(devId)/script/decisions?status=pending"
+                group.addTask { [bridge] in
+                    let list: [ScriptDecision]? = try? await bridge.request("GET", path: path)
+                    return (devId, list)
+                }
+            }
+            for await (devId, list) in group {
+                if let list {
+                    let pending = list.filter { $0.status == "pending" }
+                    if !pending.isEmpty {
+                        updated[devId] = pending
+                    }
+                } else if let prev = scriptDecisionsByDevice[devId] {
+                    updated[devId] = prev
+                }
+            }
+        }
+        if scriptDecisionsByDevice != updated {
+            scriptDecisionsByDevice = updated
+        }
+    }
+
+    func answerScriptDecision(
+        deviceId: String,
+        decisionId: String,
+        allow: Bool,
+        selected: String? = nil
+    ) async throws {
+        guard let sPath = spacePath, hasNativeOwner(deviceId) else {
+            throw LeverCoreError.message(L("当前设备离线或不可写", "Device is offline or read-only"))
+        }
+        let busyKey = "\(deviceId):\(decisionId)"
+        busyScriptDecisionIds.insert(busyKey)
+        defer { busyScriptDecisionIds.remove(busyKey) }
+        let _: ScriptDecision = try await bridge.request(
+            "POST",
+            path: "\(sPath)/nodes/\(deviceId)/script/decisions/\(urlEncode(decisionId))/answer",
+            body: ScriptDecisionAnswer(allow: allow, selected: selected, note: nil)
+        )
+        scriptDecisionsByDevice[deviceId]?.removeAll { $0.id == decisionId }
+        if scriptDecisionsByDevice[deviceId]?.isEmpty == true {
+            scriptDecisionsByDevice.removeValue(forKey: deviceId)
+        }
+    }
+
+    func withdrawScriptDecision(deviceId: String, decisionId: String) async throws {
+        guard let sPath = spacePath, hasNativeOwner(deviceId) else {
+            throw LeverCoreError.message(L("当前设备离线或不可写", "Device is offline or read-only"))
+        }
+        let busyKey = "\(deviceId):\(decisionId)"
+        busyScriptDecisionIds.insert(busyKey)
+        defer { busyScriptDecisionIds.remove(busyKey) }
+        let _: ScriptDecision = try await bridge.request(
+            "POST",
+            path: "\(sPath)/nodes/\(deviceId)/script/decisions/\(urlEncode(decisionId))/withdraw",
+            body: EmptyBody()
+        )
+        scriptDecisionsByDevice[deviceId]?.removeAll { $0.id == decisionId }
+        if scriptDecisionsByDevice[deviceId]?.isEmpty == true {
+            scriptDecisionsByDevice.removeValue(forKey: deviceId)
+        }
+    }
+
+    /// Resolves a conversation link from Notes (`openConversation`) into a navigable chat or topic destination.
+    func resolveNoteConversationTarget(
+        deviceId: String,
+        sessionId: String,
+        chatId: String?,
+        kind: String
+    ) -> (chatRoute: ChatRoute?, topicRoute: TopicRoute?) {
+        let records = indexByDevice[deviceId] ?? []
+        let session = records.first(where: { $0.kind == "session" && $0.id == sessionId })
+        let resolvedChatId = (chatId?.isEmpty == false ? chatId : nil) ?? session?.chatId ?? (kind == "chat" ? sessionId : nil)
+        let chat = resolvedChatId.flatMap { cid in
+            records.first(where: { $0.kind == "chat" && $0.id == cid })
+        }
+        let resolvedAgentId = session?.agentId ?? chat?.agentId ?? ""
+        let isPrivate = session?.isPrivate ?? chat?.isPrivate ?? false
+        guard !resolvedAgentId.isEmpty, let cid = resolvedChatId, !cid.isEmpty else {
+            return (nil, nil)
+        }
+        if kind == "topic" || session?.type == "topic" {
+            let sid = session?.id ?? sessionId
+            return (nil, TopicRoute(deviceId: deviceId, agentId: resolvedAgentId, chatId: cid, isPrivate: isPrivate, topicId: sid))
+        }
+        return (ChatRoute(deviceId: deviceId, agentId: resolvedAgentId, chatId: cid, isPrivate: isPrivate, initialTopicId: nil), nil)
     }
 }

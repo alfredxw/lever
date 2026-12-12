@@ -162,7 +162,7 @@ struct TaskDetailView: View {
 
                     Spacer(minLength: 4)
 
-                    if let item = workItem, editable, item.sourceKind != "external", item.sourceKind != "automation" {
+                    if let item = workItem, editable, item.sourceKind != "external", item.sourceKind != "automation", item.sourceKind != "note" {
                         LiquidGlassCapsuleButton(title: L("编辑", "Edit"), systemImage: "pencil", size: .xs) {
                             editing = EditingWorkItem(deviceId: current.deviceId, item: item)
                         }
@@ -303,7 +303,7 @@ struct TaskDetailView: View {
 
     private var propertiesCard: some View {
         let canPatchIssue = editable && current.record != "automation" && workItem != nil && current.execution == nil && current.queue == nil
-        let canPatchProject = canPatchIssue && workItem?.sourceKind != "external"
+        let canPatchProject = canPatchIssue && workItem?.sourceKind != "external" && workItem?.sourceKind != "note"
 
         return WorkbenchCard(padding: 0) {
             VStack(spacing: 0) {
@@ -883,7 +883,7 @@ struct TaskDetailView: View {
 
     private var moreMenuButton: some View {
         Menu {
-            if let item = workItem, item.sourceKind != "external", item.sourceKind != "automation" {
+            if let item = workItem, item.sourceKind != "external", item.sourceKind != "automation", item.sourceKind != "note" {
                 Button {
                     editing = EditingWorkItem(deviceId: current.deviceId, item: item)
                 } label: {

@@ -518,6 +518,51 @@ extension LeverStore {
         }
     }
 
+    func modelRefreshUnavailableReason(for deviceId: String) -> String? {
+        guard let dev = hostDevices.first(where: { $0.id == deviceId }) else {
+            return L("该设备已不可用", "This device is no longer available")
+        }
+        if !dev.online {
+            return L("电脑当前离线，无法刷新模型列表", "Computer is offline and cannot refresh models")
+        }
+        guard hasNativeOwner(deviceId), let node = dev.node else {
+            return L("当前设备暂不支持远程刷新模型列表", "This device does not support remote model refresh yet")
+        }
+        if !node.supportsModelRefresh {
+            return L("请升级电脑端 Lever 以支持远程刷新模型列表", "Update Lever Desktop on this computer to refresh models remotely")
+        }
+        return nil
+    }
+
+    private func applyComposerMeta(
+        _ meta: ComposerMeta,
+        deviceId: String,
+        agentId: String,
+        providerId: String?
+    ) {
+        if !meta.providers.isEmpty && providersByDevice[deviceId] != meta.providers {
+            providersByDevice[deviceId] = meta.providers
+            db.saveKV(providersByDevice, forKey: "providers_by_device")
+        }
+        // Merge remote starred models with local cache (remote authoritative when non-empty)
+        if !meta.starredModels.isEmpty || starredModelsByDevice[deviceId] == nil {
+            if starredModelsByDevice[deviceId] != meta.starredModels {
+                starredModelsByDevice[deviceId] = meta.starredModels
+                db.saveKV(starredModelsByDevice, forKey: "starred_models")
+            }
+        }
+        let exactKey = composerScopeKey(deviceId: deviceId, agentId: agentId, providerId: providerId)
+        if skillsByScopeKey[exactKey] != meta.skills {
+            skillsByScopeKey[exactKey] = meta.skills
+        }
+        let fallbackKey = composerScopeKey(deviceId: deviceId, agentId: agentId, providerId: nil)
+        if providerId == nil || skillsByScopeKey[fallbackKey] == nil {
+            if skillsByScopeKey[fallbackKey] != meta.skills {
+                skillsByScopeKey[fallbackKey] = meta.skills
+            }
+        }
+    }
+
     func loadComposerMeta(
         deviceId: String,
         agentId: String,
@@ -546,32 +591,40 @@ extension LeverStore {
             fetchedMeta = try? await bridge.request("GET", path: "\(sPath)/composer-meta/\(deviceId)\(qs)")
         }
         guard let meta = fetchedMeta else { return }
-        if !meta.providers.isEmpty && providersByDevice[deviceId] != meta.providers {
-            providersByDevice[deviceId] = meta.providers
-            db.saveKV(providersByDevice, forKey: "providers_by_device")
-        }
-        // Merge remote starred models with local cache (remote authoritative when non-empty)
-        if !meta.starredModels.isEmpty || starredModelsByDevice[deviceId] == nil {
-            if starredModelsByDevice[deviceId] != meta.starredModels {
-                starredModelsByDevice[deviceId] = meta.starredModels
-                db.saveKV(starredModelsByDevice, forKey: "starred_models")
-            }
-        }
-        let exactKey = composerScopeKey(deviceId: deviceId, agentId: agentId, providerId: providerId)
-        if skillsByScopeKey[exactKey] != meta.skills {
-            skillsByScopeKey[exactKey] = meta.skills
-        }
-        let fallbackKey = composerScopeKey(deviceId: deviceId, agentId: agentId, providerId: nil)
-        if providerId == nil || skillsByScopeKey[fallbackKey] == nil {
-            if skillsByScopeKey[fallbackKey] != meta.skills {
-                skillsByScopeKey[fallbackKey] = meta.skills
-            }
-        }
+        applyComposerMeta(meta, deviceId: deviceId, agentId: agentId, providerId: providerId)
         if providerId == nil && hasNativeOwner(deviceId) {
             Task { [weak self] in
                 await self?.refreshRemoteDelegationTargets(deviceId: deviceId, chatId: chatId, agentId: agentId)
             }
         }
+    }
+
+    @discardableResult
+    func refreshComposerModels(
+        deviceId: String,
+        agentId: String,
+        providerId: String? = nil
+    ) async throws -> ComposerMeta {
+        guard let sPath = spacePath else {
+            throw LeverCoreError.message(L("尚未连接工作区", "Workspace not connected"))
+        }
+        if let reason = modelRefreshUnavailableReason(for: deviceId) {
+            throw LeverCoreError.message(reason)
+        }
+        guard !agentId.isEmpty else {
+            throw LeverCoreError.message(L("未找到目标 Agent", "Target agent not found"))
+        }
+        var params = ["refresh=true"]
+        if let providerId, !providerId.isEmpty {
+            params.append("provider=\(urlEncode(providerId))")
+        }
+        let qs = "?\(params.joined(separator: "&"))"
+        let meta: ComposerMeta = try await bridge.request(
+            "GET",
+            path: "\(sPath)/nodes/\(deviceId)/agents/\(urlEncode(agentId))/composer\(qs)"
+        )
+        applyComposerMeta(meta, deviceId: deviceId, agentId: agentId, providerId: providerId)
+        return meta
     }
 
     func uploadAttachment(
@@ -1357,10 +1410,12 @@ extension LeverStore {
         selection: ModelSelection? = nil,
         attachmentIds: [String]? = nil,
         references: [MessageReference]? = nil,
+        quote: MessageQuote? = nil,
         delivery: String? = nil,
         steerRunId: String? = nil,
         afterRunIds: [String]? = nil,
         editRunId: String? = nil,
+        replaceRunId: String? = nil,
         referenceSource: Bool? = nil,
         commandId: String? = nil,
         onAccepted: ((CommandReceipt) -> Void)? = nil
@@ -1368,7 +1423,7 @@ extension LeverStore {
         guard let sPath = spacePath else { throw LeverCoreError.message(L("尚未连接工作区", "Workspace not connected")) }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let hasAttachments = !(attachmentIds ?? []).isEmpty
-        guard !trimmed.isEmpty || hasAttachments else { throw LeverCoreError.message(L("请输入消息内容或添加附件", "Enter a message or add an attachment")) }
+        guard !trimmed.isEmpty || hasAttachments || quote != nil else { throw LeverCoreError.message(L("请输入消息内容或添加附件", "Enter a message or add an attachment")) }
 
         var operation = "main"
         var sessionId: String? = nil
@@ -1407,11 +1462,13 @@ extension LeverStore {
             steerRunId: steerRunId,
             afterRunIds: (afterRunIds?.isEmpty == false) ? afterRunIds : nil,
             editRunId: editRunId,
+            replaceRunId: replaceRunId,
             referenceSource: referenceSource == true ? true : nil,
             text: trimmed,
             selection: selection,
             attachmentIds: (attachmentIds?.isEmpty == false) ? attachmentIds : nil,
             references: (references?.isEmpty == false) ? references : nil,
+            quote: quote,
             answer: nil
         )
 

@@ -31,6 +31,8 @@ struct ModelPickerSheetView: View {
     @State private var searchText = ""
     @State private var didPerformInitialScroll = false
     @State private var suppressDockDuringDismiss = false
+    @State private var isRefreshingModels = false
+    @State private var refreshError: String? = nil
     @FocusState private var searchFocused: Bool
 
     init(
@@ -155,6 +157,19 @@ struct ModelPickerSheetView: View {
     private var activeModelDisplayName: String {
         if let opt = activeModelOption { return opt.compactDisplayName }
         return compactModelDisplayName(effectiveModelId)
+    }
+
+    private var refreshUnavailableReason: String? {
+        store.modelRefreshUnavailableReason(for: deviceId)
+    }
+
+    private var refreshTargetProviderId: String? {
+        switch activeTab {
+        case .favorites:
+            return nil
+        case .provider(let pid):
+            return pid.isEmpty ? nil : pid
+        }
     }
 
     private var hasDockControls: Bool {
@@ -340,6 +355,10 @@ struct ModelPickerSheetView: View {
                             subscriptionLimitsStrip
                         }
 
+                        if let err = refreshError, !err.isEmpty {
+                            refreshErrorBanner(err)
+                        }
+
                         LazyVStack(alignment: .leading, spacing: 0) {
                             if entries.isEmpty {
                                 emptyState
@@ -392,6 +411,9 @@ struct ModelPickerSheetView: View {
                     .padding(.vertical, 12)
                 }
                 .scrollDismissesKeyboard(.interactively)
+                .refreshable {
+                    await triggerModelRefresh()
+                }
                 .background(LeverTheme.canvas)
                 .onAppear {
                     guard !didPerformInitialScroll else { return }
@@ -399,6 +421,7 @@ struct ModelPickerSheetView: View {
                     scrollToSelectedModelIfNeeded(proxy: proxy, entries: entries, targetId: targetEntryId, skipTopRows: true)
                 }
                 .onChange(of: activeTab) { _, _ in
+                    refreshError = nil
                     scrollToSelectedModelIfNeeded(proxy: proxy, entries: entries, targetId: targetEntryId, skipTopRows: false)
                 }
             }
@@ -629,37 +652,136 @@ struct ModelPickerSheetView: View {
         .buttonStyle(.plain)
     }
 
-    // MARK: - Search Bar
+    // MARK: - Search Bar & Live Model Refresh
 
     private var searchBar: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 13.5, weight: .medium))
-                .foregroundStyle(LeverTheme.inkTertiary)
-            TextField(L("搜索模型或 Provider", "Search models or providers"), text: $searchText)
-                .font(.system(size: 14))
-                .foregroundStyle(LeverTheme.inkPrimary)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .focused($searchFocused)
-            if !searchText.isEmpty {
-                Button {
-                    searchText = ""
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 14))
-                        .foregroundStyle(LeverTheme.inkTertiary)
+        let unavailable = refreshUnavailableReason != nil
+        return HStack(spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(LeverTheme.inkTertiary)
+                TextField(L("搜索模型或 Provider", "Search models or providers"), text: $searchText)
+                    .font(.system(size: 14))
+                    .foregroundStyle(LeverTheme.inkPrimary)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .focused($searchFocused)
+                if !searchText.isEmpty {
+                    Button {
+                        searchText = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 14))
+                            .foregroundStyle(LeverTheme.inkTertiary)
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
             }
+            .padding(.horizontal, 11)
+            .frame(height: 36)
+            .background(LeverTheme.surfaceInset)
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+            Button {
+                Haptics.light()
+                Task { await triggerModelRefresh() }
+            } label: {
+                Group {
+                    if isRefreshingModels {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(unavailable ? LeverTheme.inkTertiary : LeverTheme.inkSecondary)
+                    }
+                }
+                .frame(width: 36, height: 36)
+                .background(LeverTheme.surfaceInset)
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(isRefreshingModels)
+            .accessibilityLabel(L("刷新模型列表", "Refresh model list"))
         }
-        .padding(.horizontal, 11)
-        .frame(height: 36)
-        .background(LeverTheme.surfaceInset)
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         .padding(.horizontal, 14)
         .padding(.bottom, 10)
         .background(LeverTheme.surface)
+    }
+
+    @ViewBuilder
+    private func refreshErrorBanner(_ message: String) -> some View {
+        HStack(alignment: .center, spacing: 8) {
+            Image(systemName: "exclamationmark.circle")
+                .font(.system(size: 13.5, weight: .medium))
+                .foregroundStyle(LeverTheme.approvalAmber)
+            Text(message)
+                .font(.system(size: 12.5))
+                .foregroundStyle(LeverTheme.inkSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 4)
+            if refreshUnavailableReason == nil && !isRefreshingModels {
+                Button(L("重试", "Retry")) {
+                    Haptics.light()
+                    Task { await triggerModelRefresh() }
+                }
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(LeverTheme.inkPrimary)
+                .buttonStyle(.plain)
+            }
+            Button {
+                refreshError = nil
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(LeverTheme.inkTertiary)
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(LeverTheme.surface)
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(LeverTheme.hairline, lineWidth: 0.5)
+        )
+    }
+
+    @MainActor
+    private func triggerModelRefresh() async {
+        guard !isRefreshingModels else { return }
+        if let reason = refreshUnavailableReason {
+            refreshError = reason
+            return
+        }
+        isRefreshingModels = true
+        refreshError = nil
+        defer { isRefreshingModels = false }
+        let targetPid = refreshTargetProviderId
+        do {
+            let meta = try await store.refreshComposerModels(
+                deviceId: deviceId,
+                agentId: agentId,
+                providerId: targetPid
+            )
+            if case .provider(let pid) = activeTab, pid.isEmpty, let first = providers.first {
+                activeTab = .provider(first.id)
+            }
+            if let errs = meta.providerErrors, !errs.isEmpty {
+                let summary = errs.values.sorted().joined(separator: " · ")
+                refreshError = summary
+            } else {
+                Haptics.light()
+                store.showBanner(L("已刷新模型列表", "Model list refreshed"))
+            }
+        } catch {
+            refreshError = error.localizedDescription
+        }
     }
 
     // MARK: - Compact Subscription Limits Strip (Zero-Height When Unavailable)
@@ -1001,7 +1123,7 @@ struct ModelPickerSheetView: View {
     }
 
     private var emptyState: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: 10) {
             Image(systemName: activeTab == .favorites ? "star" : "magnifyingglass")
                 .font(.system(size: 24, weight: .light))
                 .foregroundStyle(LeverTheme.inkTertiary)
@@ -1009,6 +1131,31 @@ struct ModelPickerSheetView: View {
                 .font(.system(size: 13))
                 .foregroundStyle(LeverTheme.inkTertiary)
                 .multilineTextAlignment(.center)
+            if searchText.isEmpty && activeTab != .favorites {
+                Button {
+                    Haptics.light()
+                    Task { await triggerModelRefresh() }
+                } label: {
+                    HStack(spacing: 5) {
+                        if isRefreshingModels {
+                            ProgressView()
+                                .controlSize(.mini)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 12, weight: .medium))
+                        }
+                        Text(L("刷新模型列表", "Refresh model list"))
+                            .font(.system(size: 13, weight: .medium))
+                    }
+                    .foregroundStyle(LeverTheme.inkPrimary)
+                    .padding(.horizontal, 12)
+                    .frame(height: 32)
+                    .background(LeverTheme.surfaceInset)
+                    .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(isRefreshingModels)
+            }
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 34)

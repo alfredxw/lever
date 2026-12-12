@@ -4,11 +4,15 @@ import UIKit
 
 struct PushTargets: Codable, Equatable, Sendable {
     var hub: Bool = false
+    var cloud: Bool? = nil
     var directHostIds: [String] = []
 
-    var anyAvailable: Bool { hub || !directHostIds.isEmpty }
+    var anyAvailable: Bool { hub || (cloud == true) || !directHostIds.isEmpty }
 
     func supports(scope: String) -> Bool {
+        if cloud == true {
+            return true
+        }
         if scope.hasPrefix("direct:") {
             let hostId = String(scope.dropFirst("direct:".count))
             return directHostIds.contains(hostId)

@@ -130,6 +130,7 @@ D8298818B7734E0834D62B26 = {isa = XCBuildConfiguration; buildSettings = {
 		9872ADDCCA174C4B2CB86BF2 /* AutomationsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3205C57BFAB3DBE4AF2BDC1A /* AutomationsView.swift */; };
 		DA8FD62F592E323D0F98D7BF /* AgentDrawerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 95CB66199240AF6885D30A99 /* AgentDrawerView.swift */; };
 		B46755B233755AA691684AF9 /* AttachmentPreviewViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0FDEB6407B1DD527B08F918E /* AttachmentPreviewViews.swift */; };
+		FA93373FC21194467487AC1A /* ChatControlsOverlayViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 47BBE5C7DFA626530049F2F9 /* ChatControlsOverlayViews.swift */; };
 		3CDDDB2100A699493E0A715B /* ChatDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 73DB2D3D531130856CAD8CF1 /* ChatDetailView.swift */; };
 		CB797FDA215F1827F74B4E49 /* ChatLinkHandling.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0065C94BED5C2EEAFB078570 /* ChatLinkHandling.swift */; };
 		31CA4905A1296DB56FC18263 /* ComparisonViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1F1BF2FAB00861AAA4B85F1 /* ComparisonViews.swift */; };
@@ -228,6 +229,7 @@ D8298818B7734E0834D62B26 = {isa = XCBuildConfiguration; buildSettings = {
 		3205C57BFAB3DBE4AF2BDC1A /* AutomationsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "AutomationsView.swift"; path = "Lever/Views/Automations/AutomationsView.swift"; sourceTree = "<group>"; };
 		95CB66199240AF6885D30A99 /* AgentDrawerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "AgentDrawerView.swift"; path = "Lever/Views/Chat/AgentDrawerView.swift"; sourceTree = "<group>"; };
 		0FDEB6407B1DD527B08F918E /* AttachmentPreviewViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "AttachmentPreviewViews.swift"; path = "Lever/Views/Chat/AttachmentPreviewViews.swift"; sourceTree = "<group>"; };
+		47BBE5C7DFA626530049F2F9 /* ChatControlsOverlayViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ChatControlsOverlayViews.swift"; path = "Lever/Views/Chat/ChatControlsOverlayViews.swift"; sourceTree = "<group>"; };
 		73DB2D3D531130856CAD8CF1 /* ChatDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ChatDetailView.swift"; path = "Lever/Views/Chat/ChatDetailView.swift"; sourceTree = "<group>"; };
 		0065C94BED5C2EEAFB078570 /* ChatLinkHandling.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ChatLinkHandling.swift"; path = "Lever/Views/Chat/ChatLinkHandling.swift"; sourceTree = "<group>"; };
 		B1F1BF2FAB00861AAA4B85F1 /* ComparisonViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ComparisonViews.swift"; path = "Lever/Views/Chat/ComparisonViews.swift"; sourceTree = "<group>"; };
@@ -338,6 +340,7 @@ D8298818B7734E0834D62B26 = {isa = XCBuildConfiguration; buildSettings = {
 				3205C57BFAB3DBE4AF2BDC1A /* AutomationsView.swift */,
 				95CB66199240AF6885D30A99 /* AgentDrawerView.swift */,
 				0FDEB6407B1DD527B08F918E /* AttachmentPreviewViews.swift */,
+				47BBE5C7DFA626530049F2F9 /* ChatControlsOverlayViews.swift */,
 				73DB2D3D531130856CAD8CF1 /* ChatDetailView.swift */,
 				0065C94BED5C2EEAFB078570 /* ChatLinkHandling.swift */,
 				B1F1BF2FAB00861AAA4B85F1 /* ComparisonViews.swift */,
@@ -516,6 +519,7 @@ D8298818B7734E0834D62B26 = {isa = XCBuildConfiguration; buildSettings = {
 				9872ADDCCA174C4B2CB86BF2 /* AutomationsView.swift in Sources */,
 				DA8FD62F592E323D0F98D7BF /* AgentDrawerView.swift in Sources */,
 				B46755B233755AA691684AF9 /* AttachmentPreviewViews.swift in Sources */,
+				FA93373FC21194467487AC1A /* ChatControlsOverlayViews.swift in Sources */,
 				3CDDDB2100A699493E0A715B /* ChatDetailView.swift in Sources */,
 				CB797FDA215F1827F74B4E49 /* ChatLinkHandling.swift in Sources */,
 				31CA4905A1296DB56FC18263 /* ComparisonViews.swift in Sources */,

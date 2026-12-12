@@ -2,6 +2,7 @@ import SwiftUI
 import UIKit
 
 enum SettingsDestination: Hashable {
+    case cloudRelay
     case usage
     case notifications
     case chatDisplay
@@ -18,6 +19,7 @@ struct SettingsView: View {
     @State private var pairAnother = false
     @State private var reconnectTarget: DeviceInfo?
     @State private var unpairTarget: String?
+    @State private var cloudRelaySummary: String = ""
 
     private var isPushOn: Bool {
         store.pushSettings.enabled || store.coreStatus.pushEnabled == true
@@ -88,6 +90,17 @@ struct SettingsView: View {
 
     var body: some View {
         List {
+            // Lever Cloud & Self-Hosted Blind Relay
+            Section(L("云端与盲中继", "Cloud & Blind Relay")) {
+                SettingsNavigationRow(
+                    icon: "icloud",
+                    title: L("Lever Cloud 与盲中继", "Lever Cloud & Relay"),
+                    summary: cloudRelaySummary.isEmpty ? L("未配置", "Not configured") : cloudRelaySummary
+                ) {
+                    onOpenSettings(.cloudRelay)
+                }
+            }
+
             // Connected Computers & Channel Actions
             Section(L("连接设备 (\(store.hostDevices.count))", "Connected Devices (\(store.hostDevices.count))")) {
                 if store.hostDevices.isEmpty {
@@ -330,9 +343,13 @@ struct SettingsView: View {
         .modifier(SoftBottomScrollEdgeModifier())
         .task {
             await refreshDiagnostics()
+            await refreshCloudRelaySummary()
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
-            Task { await refreshDiagnostics() }
+            Task {
+                await refreshDiagnostics()
+                await refreshCloudRelaySummary()
+            }
         }
         .sheet(isPresented: $pairAnother) {
             PairingView(store: store)
@@ -375,10 +392,27 @@ struct SettingsView: View {
         async let usageTask: Void = store.loadAllUsageOverviews(force: false)
         await store.refreshNotificationDiagnostics()
         await store.refreshDirectPeerEndpoints()
-        if !store.isDirectMode {
-            await store.refreshPushSettings()
-        }
+        await store.refreshPushSettings()
         await usageTask
+    }
+
+    @MainActor
+    private func refreshCloudRelaySummary() async {
+        let cloud: MobileCloudStatus? = try? await LeverBridge.shared.request("GET", path: "/native/cloud/status")
+        let relay: MobileRelayConfigStatus? = try? await LeverBridge.shared.request("GET", path: "/native/relay/config")
+        if let cloud, cloud.signedIn {
+            if let email = cloud.email, !email.isEmpty {
+                cloudRelaySummary = cloud.endorsed
+                    ? email
+                    : L("\(email) · 待背书", "\(email) · Pending")
+            } else {
+                cloudRelaySummary = L("已登录 Lever Cloud", "Signed in to Cloud")
+            }
+        } else if relay?.enabled == true {
+            cloudRelaySummary = L("已启用独立盲中继", "Standalone Relay On")
+        } else {
+            cloudRelaySummary = ""
+        }
     }
 
     private func hostSubtitle(_ host: DeviceInfo) -> String {

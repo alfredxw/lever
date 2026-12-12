@@ -342,6 +342,7 @@ struct AutomationSchedule: Codable, Sendable, Hashable {
     var weekdays: [Int]? = nil
     var dayOfMonth: Int? = nil
     var intervalMinutes: Int? = nil
+    var expiresAt: Int64? = nil
 }
 
 struct AutomationEventSource: Codable, Sendable, Hashable {
@@ -360,6 +361,7 @@ struct AutomationTrigger: Codable, Sendable, Hashable {
 struct AutomationDestination: Codable, Sendable, Hashable {
     var mode: String
     var chatId: String? = nil
+    var sessionId: String? = nil
     var agentId: String? = nil
     var workingCopyId: String? = nil
 }

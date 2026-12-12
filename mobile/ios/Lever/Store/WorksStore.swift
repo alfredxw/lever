@@ -3616,4 +3616,11 @@ final class WorksStore {
         }
         return nil
     }
+
+    func sessionWatches(device: String, sessionId: String) -> [Automation] {
+        guard !sessionId.isEmpty else { return [] }
+        return (automations[device]?.automations ?? []).filter { plan in
+            plan.sessionBound == true && plan.destination.sessionId == sessionId
+        }
+    }
 }

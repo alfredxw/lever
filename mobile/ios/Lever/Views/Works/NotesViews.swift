@@ -552,6 +552,7 @@ struct NoteEditorView: View {
     let deviceId: String
     let noteId: String
     var onOpenNote: ((NoteRoute) -> Void)? = nil
+    var onOpenConversation: ((String, String?, String, String?) -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var scheme
@@ -1259,6 +1260,10 @@ struct NoteEditorView: View {
             Haptics.light()
             onOpenNote?(NoteRoute(deviceId: deviceId, noteId: linkedId))
         }
+        editor.onOpenConversation = { sessionId, chatId, kind, runId in
+            Haptics.light()
+            onOpenConversation?(sessionId, chatId, kind, runId)
+        }
         editor.onTaskAction = { action in
             handleInlineTaskAction(action)
         }
@@ -1784,6 +1789,7 @@ final class NoteWebController {
     @ObservationIgnored var onProcessTerminated: (() -> Void)?
     @ObservationIgnored var onTaskAction: ((NoteWebTaskAction) -> Void)?
     @ObservationIgnored var onOpenNote: ((String) -> Void)?
+    @ObservationIgnored var onOpenConversation: ((String, String?, String, String?) -> Void)?
     @ObservationIgnored var onCopyText: ((String) -> Void)?
     @ObservationIgnored var onStoreAsset: ((String, String, String, Data) -> Void)?
     @ObservationIgnored var onOpenAttachment: ((String, String) -> Void)?
@@ -2096,6 +2102,13 @@ final class NoteWebController {
         case "openNote":
             if let id = message["noteId"] as? String, !id.isEmpty {
                 onOpenNote?(id)
+            }
+        case "openConversation":
+            if let sessionId = message["sessionId"] as? String, !sessionId.isEmpty {
+                let chatId = message["chatId"] as? String
+                let kind = message["kind"] as? String ?? "topic"
+                let runId = message["runId"] as? String
+                onOpenConversation?(sessionId, chatId, kind, runId)
             }
         case "copy":
             if let text = message["text"] as? String {

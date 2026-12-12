@@ -44,17 +44,24 @@ struct RunTurnView: View, Equatable {
     var isSessionCleared: Bool = false
     var showUserBubble: Bool = true
     var canRetry: Bool = true
+    var canEditSent: Bool = false
+    var syncTransition: RunSyncTransition? = nil
     var lazySteps: [RunItem]? = nil
     var isLoadingSteps: Bool = false
     var onLoadSteps: ((String) -> Void)? = nil
     let onAnswer: (ArchiveRecord, RequestAnswer?, Bool) -> Void
     var onCancelTimeout: ((String) -> Void)? = nil
+    var onClarifyRequest: ((ArchiveRecord, String) async throws -> Void)? = nil
     let onStop: (String) -> Void
     var onPause: ((String) -> Void)? = nil
     var onResume: ((String) -> Void)? = nil
     var onRetry: ((String) -> Void)? = nil
+    var onCancelAutoRetry: ((String) -> Void)? = nil
     var onResolveUnknown: ((String) -> Void)? = nil
     var onFork: ((String) -> Void)? = nil
+    var onQuote: ((MessageQuote) -> Void)? = nil
+    var onForward: ((MessageQuote) -> Void)? = nil
+    var onEditSent: ((ArchiveRecord) -> Void)? = nil
     var onOpenRunDependency: ((RunDependency) -> Void)? = nil
     var delegatedRuns: [DelegatedRunSpec] = []
     var localChildRequestsByRun: [String: [ArchiveRecord]] = [:]
@@ -87,6 +94,8 @@ struct RunTurnView: View, Equatable {
             && lhs.isSessionCleared == rhs.isSessionCleared
             && lhs.showUserBubble == rhs.showUserBubble
             && lhs.canRetry == rhs.canRetry
+            && lhs.canEditSent == rhs.canEditSent
+            && lhs.syncTransition == rhs.syncTransition
             && lhs.lazySteps == rhs.lazySteps
             && lhs.isLoadingSteps == rhs.isLoadingSteps
     }
@@ -157,6 +166,9 @@ struct RunTurnView: View, Equatable {
             },
             onCancelTimeout: onCancelTimeout.map { handler in
                 { handler(req.id) }
+            },
+            onClarify: onClarifyRequest.map { handler in
+                { question in try await handler(req, question) }
             }
         )
         .transition(.opacity.combined(with: .scale(scale: 0.97, anchor: .top)))
@@ -350,7 +362,21 @@ struct RunTurnView: View, Equatable {
     }
 
     private var runTiming: RunTiming? {
-        run.resolvedRunTiming(effectiveStatus: effectiveStatus)
+        if syncTransition == .completedSyncing || syncTransition == .failedSyncing {
+            return nil
+        }
+        return run.resolvedRunTiming(effectiveStatus: effectiveStatus)
+    }
+
+    private func syncTransitionLabel(_ transition: RunSyncTransition) -> String {
+        switch transition {
+        case .completedSyncing:
+            return L("任务已完成，正在同步结果…", "Task completed, syncing result…")
+        case .failedSyncing:
+            return L("执行已结束，正在同步状态…", "Run ended, syncing status…")
+        case .refreshingState:
+            return L("正在同步最新状态…", "Syncing latest status…")
+        }
     }
 
     private struct StructuralMotionKey: Equatable {
@@ -405,7 +431,7 @@ struct RunTurnView: View, Equatable {
                         { receipt in handler(.fromReceipt(receipt)) }
                     }
                 )
-            } else if showUserBubble && (!userText.isEmpty || !runAttachments.isEmpty) {
+            } else if showUserBubble && (!userText.isEmpty || !runAttachments.isEmpty || run.quote != nil) {
                 HStack {
                     Spacer(minLength: 48)
                     VStack(alignment: .trailing, spacing: 6) {
@@ -413,13 +439,20 @@ struct RunTurnView: View, Equatable {
                             AttachmentPreviewViews(attachments: runAttachments, device: device, store: store)
                         }
 
-                        if !userText.isEmpty {
-                            MarkdownTextView(
-                                text: userText,
-                                foreground: LeverTheme.userBubbleInk,
-                                isUserBubble: true,
-                                enableTextMenu: false
-                            )
+                        if !userText.isEmpty || run.quote != nil {
+                            VStack(alignment: .leading, spacing: 6) {
+                                if let q = run.quote {
+                                    QuotedMessageBannerView(quote: q, isOnUserBubble: true)
+                                }
+                                if !userText.isEmpty {
+                                    MarkdownTextView(
+                                        text: userText,
+                                        foreground: LeverTheme.userBubbleInk,
+                                        isUserBubble: true,
+                                        enableTextMenu: false
+                                    )
+                                }
+                            }
                                 .padding(.horizontal, 14)
                                 .padding(.vertical, 10)
                                 .background(LeverTheme.userBubbleBg)
@@ -443,6 +476,58 @@ struct RunTurnView: View, Equatable {
                                     .strokeBorder(LeverTheme.userBubbleBorder, lineWidth: 0.5)
                                 )
                                 .leverTextEditMenu(text: userText, isUserBubble: true)
+                        }
+
+                        if !isSendingPending && !isUnverifiable && run.status != "queued" && !userText.isEmpty {
+                            let showEdit = canEditSent && run.canEditSentMessage && onEditSent != nil
+                            if onQuote != nil || onForward != nil || showEdit {
+                                let userQuote = MessageQuote(
+                                    runId: run.id,
+                                    role: "user",
+                                    author: "",
+                                    text: String(userText.prefix(240))
+                                )
+                                HStack(spacing: 12) {
+                                    if let onQuote {
+                                        Button {
+                                            Haptics.light()
+                                            onQuote(userQuote)
+                                        } label: {
+                                            Image(systemName: "arrowshape.turn.up.left")
+                                                .font(.system(size: 11.5, weight: .medium))
+                                                .foregroundStyle(LeverTheme.inkTertiary)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .accessibilityLabel(L("引用回复", "Quote"))
+                                    }
+                                    if let onForward {
+                                        Button {
+                                            Haptics.light()
+                                            onForward(userQuote)
+                                        } label: {
+                                            Image(systemName: "arrowshape.turn.up.forward")
+                                                .font(.system(size: 11.5, weight: .medium))
+                                                .foregroundStyle(LeverTheme.inkTertiary)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .accessibilityLabel(L("转发消息", "Forward"))
+                                    }
+                                    if showEdit, let onEditSent {
+                                        Button {
+                                            Haptics.light()
+                                            onEditSent(run)
+                                        } label: {
+                                            Image(systemName: "pencil")
+                                                .font(.system(size: 11.5, weight: .medium))
+                                                .foregroundStyle(LeverTheme.inkTertiary)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .disabled(isBusy)
+                                        .accessibilityLabel(L("编辑重发", "Edit and resend"))
+                                    }
+                                }
+                                .padding(.trailing, 4)
+                            }
                         }
                     }
                 }
@@ -638,7 +723,23 @@ struct RunTurnView: View, Equatable {
                                 .transition(.opacity.combined(with: .offset(y: 4)))
                         }
 
-                        if diffSummary != nil || (!isActive && !isSendingPending && !isUnverifiable && run.status != "queued" && device?.node?.features.contains("git_v1") == true) || (!isActive && !isSendingPending && !isUnverifiable && effectiveStatus == "completed" && run.superseded != true && onFork != nil) {
+                        if effectiveStatus == "failed", run.autoRetryAt != nil, let onCancelAutoRetry {
+                            AutoRetryNoticeView(
+                                run: run,
+                                disabled: isBusy,
+                                onCancel: { onCancelAutoRetry(run.id) }
+                            )
+                            .transition(.opacity)
+                        }
+
+                        let assistantReplyText = visibleContentItems
+                            .filter { $0.kind == "text" }
+                            .map(\.displayText)
+                            .joined(separator: "\n\n")
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        let showAssistantQuoteActions = !isActive && !isSendingPending && !isUnverifiable && run.status != "queued" && !assistantReplyText.isEmpty && (onQuote != nil || onForward != nil)
+
+                        if diffSummary != nil || (!isActive && !isSendingPending && !isUnverifiable && run.status != "queued" && device?.node?.features.contains("git_v1") == true) || (!isActive && !isSendingPending && !isUnverifiable && effectiveStatus == "completed" && run.superseded != true && onFork != nil) || showAssistantQuoteActions {
                             HStack(spacing: 8) {
                                 if diffSummary != nil || (!isActive && !isSendingPending && !isUnverifiable && run.status != "queued" && device?.node?.features.contains("git_v1") == true) {
                                     Button { showChanges = true } label: {
@@ -676,6 +777,44 @@ struct RunTurnView: View, Equatable {
                                     .disabled(isBusy)
                                     .accessibilityLabel(L("从此处开启新话题", "Fork new topic from here"))
                                 }
+                                if showAssistantQuoteActions {
+                                    let assistantQuote = MessageQuote(
+                                        runId: run.id,
+                                        role: "assistant",
+                                        author: agentName,
+                                        text: String(assistantReplyText.prefix(240))
+                                    )
+                                    if let onQuote {
+                                        Button {
+                                            Haptics.light()
+                                            onQuote(assistantQuote)
+                                        } label: {
+                                            Image(systemName: "arrowshape.turn.up.left")
+                                                .font(.system(size: 11, weight: .medium))
+                                                .foregroundStyle(LeverTheme.inkSecondary)
+                                                .padding(.horizontal, 7)
+                                                .padding(.vertical, 5)
+                                                .background(LeverTheme.surfaceInset, in: Capsule())
+                                        }
+                                        .buttonStyle(.plain)
+                                        .accessibilityLabel(L("引用回复", "Quote reply"))
+                                    }
+                                    if let onForward {
+                                        Button {
+                                            Haptics.light()
+                                            onForward(assistantQuote)
+                                        } label: {
+                                            Image(systemName: "arrowshape.turn.up.forward")
+                                                .font(.system(size: 11, weight: .medium))
+                                                .foregroundStyle(LeverTheme.inkSecondary)
+                                                .padding(.horizontal, 7)
+                                                .padding(.vertical, 5)
+                                                .background(LeverTheme.surfaceInset, in: Capsule())
+                                        }
+                                        .buttonStyle(.plain)
+                                        .accessibilityLabel(L("转发回复", "Forward reply"))
+                                    }
+                                }
                                 Spacer(minLength: 0)
                             }
                             .transition(.opacity)
@@ -693,6 +832,20 @@ struct RunTurnView: View, Equatable {
                             .padding(.top, 2)
                             .transition(.opacity)
                         } else if isActive {
+                            if let syncTransition {
+                                HStack(spacing: 8) {
+                                    ProgressView()
+                                        .scaleEffect(0.72)
+                                        .tint(LeverTheme.inkTertiary)
+                                    Text(syncTransitionLabel(syncTransition))
+                                        .font(.system(size: 12, weight: .medium))
+                                        .foregroundStyle(syncTransition == .refreshingState ? LeverTheme.inkTertiary : LeverTheme.inkSecondary)
+                                    Spacer()
+                                }
+                                .frame(minHeight: 24)
+                                .padding(.top, 2)
+                                .transition(.opacity)
+                            } else {
                             HStack(spacing: 8) {
                                 ProgressView()
                                     .scaleEffect(0.72)
@@ -762,6 +915,7 @@ struct RunTurnView: View, Equatable {
                             .frame(minHeight: 24)
                             .padding(.top, 2)
                             .transition(.opacity)
+                            }
                         } else if isPaused {
                             HStack(spacing: 8) {
                                 HStack(spacing: 5) {
@@ -1026,6 +1180,7 @@ struct InlineTopicCardView: View, Equatable {
 
     private var isSending: Bool { topic.status == "sending" }
     private var isApproval: Bool { topic.status == "approval" }
+    private var isSyncingResult: Bool { topic.status == "syncing" }
     private var isRunning: Bool { topic.status == "running" }
 
     private struct CardMotionKey: Equatable {
@@ -1338,6 +1493,21 @@ struct InlineTopicCardView: View, Equatable {
                         .background(LeverTheme.approvalAmberSoft)
                         .clipShape(Capsule())
                         .transition(.opacity)
+                    } else if isSyncingResult {
+                        HStack(spacing: 4) {
+                            ProgressView()
+                                .scaleEffect(0.5)
+                                .frame(width: 10, height: 10)
+                                .tint(LeverTheme.inkTertiary)
+                            Text(L("同步结果中…", "Syncing…"))
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        .foregroundStyle(LeverTheme.inkSecondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(LeverTheme.surfaceInset)
+                        .clipShape(Capsule())
+                        .transition(.opacity)
                     } else if isRunning {
                         HStack(spacing: 4) {
                             PulsingStatusDot(color: LeverTheme.runningEmerald, size: 5.5)
@@ -1462,6 +1632,7 @@ struct RequestActionCard: View {
     var sourceLabel: String? = nil
     let onSubmit: (RequestAnswer?, Bool) -> Void
     var onCancelTimeout: (() -> Void)? = nil
+    var onClarify: ((String) async throws -> Void)? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.leverTimelineBeginInlineResize) private var beginInlineResize
@@ -1471,6 +1642,10 @@ struct RequestActionCard: View {
     @State private var initializedDefaults = false
     @State private var expandedResolved = false
     @State private var didCancelTimeout = false
+    @State private var clarifyOpen = false
+    @State private var clarifyDraft = ""
+    @State private var clarifying = false
+    @State private var clarifyError: String? = nil
 
     private var isPending: Bool { request.status == "pending" }
     private var expiresDate: Date? { LeverDate.parse(request.expiresAt) }
@@ -1592,6 +1767,24 @@ struct RequestActionCard: View {
         guard isPending, expiresDate != nil, !didCancelTimeout, !disabled, let onCancelTimeout else { return }
         didCancelTimeout = true
         onCancelTimeout()
+    }
+
+    private func submitClarify(_ handler: @escaping (String) async throws -> Void) {
+        let trimmed = clarifyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !clarifying else { return }
+        Haptics.light()
+        clarifying = true
+        clarifyError = nil
+        Task {
+            do {
+                try await handler(trimmed)
+                clarifyDraft = ""
+                clarifying = false
+            } catch {
+                clarifyError = error.localizedDescription
+                clarifying = false
+            }
+        }
     }
 
     var body: some View {
@@ -1889,6 +2082,91 @@ struct RequestActionCard: View {
                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
 
+            if let clarifications = request.clarifications, !clarifications.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(clarifications) { item in
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(L("追问：\(item.question)", "Q: \(item.question)"))
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(LeverTheme.inkPrimary)
+                            if item.status == "pending" {
+                                HStack(spacing: 6) {
+                                    ProgressView()
+                                        .scaleEffect(0.65)
+                                        .tint(LeverTheme.inkTertiary)
+                                    Text(L("正在解释…", "Explaining…"))
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(LeverTheme.inkTertiary)
+                                }
+                            } else if item.status == "failed" {
+                                Text(item.error?.isEmpty == false ? item.error! : L("追问失败", "Clarification failed"))
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(LeverTheme.unreadRed)
+                            } else if let ans = item.answer, !ans.isEmpty {
+                                Text(ans)
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(LeverTheme.inkSecondary)
+                                    .textSelection(.enabled)
+                            }
+                        }
+                    }
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(LeverTheme.surfaceInset, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(LeverTheme.hairline, lineWidth: 0.5)
+                )
+            }
+
+            if isPending, request.type != "question", let onClarify {
+                if clarifyOpen {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 6) {
+                            TextField(L("先追问风险或细节…", "Ask about risk or details…"), text: $clarifyDraft)
+                                .font(.system(size: 13))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 7)
+                                .background(LeverTheme.surfaceInset, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                .disabled(clarifying)
+                                .submitLabel(.send)
+                                .onSubmit { submitClarify(onClarify) }
+
+                            Button {
+                                submitClarify(onClarify)
+                            } label: {
+                                Group {
+                                    if clarifying {
+                                        ProgressView()
+                                            .scaleEffect(0.7)
+                                            .tint(LeverTheme.surface)
+                                    } else {
+                                        Image(systemName: "arrow.up")
+                                            .font(.system(size: 12, weight: .bold))
+                                            .foregroundStyle(LeverTheme.surface)
+                                    }
+                                }
+                                .frame(width: 32, height: 32)
+                                .background(
+                                    clarifyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || clarifying
+                                        ? LeverTheme.inkTertiary
+                                        : LeverTheme.inkPrimary,
+                                    in: Circle()
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(clarifyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || clarifying)
+                        }
+                        if let clarifyError {
+                            Text(clarifyError)
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(LeverTheme.unreadRed)
+                        }
+                    }
+                }
+            }
+
             if !isPending {
                 Text(resolvedSummary)
                     .font(.system(size: 12, weight: .medium))
@@ -2014,6 +2292,25 @@ struct RequestActionCard: View {
                             .buttonStyle(.plain)
                             .disabled(disabled)
                         }
+                    }
+                    if onClarify != nil {
+                        Button {
+                            Haptics.light()
+                            beginInlineResize()
+                            clarifyOpen.toggle()
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "questionmark.bubble")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                Text(clarifyOpen ? L("收起追问", "Hide Question") : L("先追问再决定", "Ask Before Deciding"))
+                                    .font(.system(size: 12, weight: .medium))
+                            }
+                            .foregroundStyle(LeverTheme.inkSecondary)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 30)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(disabled)
                     }
                 }
             }
@@ -2467,6 +2764,34 @@ struct NavSyncSubtitleView: View {
         }
         .animation(.easeOut(duration: 0.2), value: isSyncing)
         .animation(.easeOut(duration: 0.2), value: text)
+    }
+}
+
+/// Calm monochrome pill shown above the composer when a completion/failure push arrived for a
+/// brand-new turn that started and finished while the phone was asleep and isn't in local cache yet.
+struct UnseenPushSyncPillView: View {
+    let isFailure: Bool
+
+    var body: some View {
+        HStack(spacing: 7) {
+            ProgressView()
+                .scaleEffect(0.62)
+                .frame(width: 12, height: 12)
+                .tint(LeverTheme.inkTertiary)
+            Text(
+                isFailure
+                    ? L("执行已结束，正在同步最新状态…", "Run ended, syncing latest status…")
+                    : L("任务已完成，正在同步最新回复…", "Task completed, syncing latest reply…")
+            )
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(LeverTheme.inkSecondary)
+            .lineLimit(1)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .composerGlassSurface(cornerRadius: 14)
+        .padding(.horizontal, 12)
     }
 }
 

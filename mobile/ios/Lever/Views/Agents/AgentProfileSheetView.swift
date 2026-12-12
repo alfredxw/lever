@@ -56,6 +56,8 @@ struct AdminRuntimePickerSheetView: View {
     @State private var modelsByProvider: [String: [ModelOption]] = [:]
     @State private var isLoadingProviders = true
     @State private var isLoadingModels = false
+    @State private var isRefreshingModels = false
+    @State private var refreshError: String? = nil
     @State private var searchQuery = ""
 
     private var activeProvider: AdminProviderChoice? {
@@ -98,6 +100,7 @@ struct AdminRuntimePickerSheetView: View {
                                                 Haptics.light()
                                                 providerId = prov.id
                                                 selectedProviderCapabilities = prov.capabilities
+                                                refreshError = nil
                                                 Task { await ensureModelsLoaded(for: prov.id, selectDefaultIfNeeded: true) }
                                             } label: {
                                                 HStack(spacing: 5) {
@@ -192,6 +195,37 @@ struct AdminRuntimePickerSheetView: View {
                                 )
                             }
 
+                            if let err = refreshError, !err.isEmpty {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "exclamationmark.circle")
+                                        .font(.system(size: 13.5, weight: .medium))
+                                        .foregroundStyle(LeverTheme.approvalAmber)
+                                    Text(err)
+                                        .font(.system(size: 12.5))
+                                        .foregroundStyle(LeverTheme.inkSecondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    Spacer(minLength: 4)
+                                    Button {
+                                        refreshError = nil
+                                    } label: {
+                                        Image(systemName: "xmark")
+                                            .font(.system(size: 11, weight: .semibold))
+                                            .foregroundStyle(LeverTheme.inkTertiary)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 9)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .fill(LeverTheme.surface)
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                .strokeBorder(LeverTheme.hairline, lineWidth: 0.5)
+                                        )
+                                )
+                            }
+
                             if isLoadingModels {
                                 HStack {
                                     Spacer()
@@ -200,11 +234,37 @@ struct AdminRuntimePickerSheetView: View {
                                 }
                                 .padding(.vertical, 24)
                             } else if currentModels.isEmpty {
-                                Text(L("当前运行时未返回模型列表", "No models returned by this runtime"))
-                                    .font(.system(size: 13))
-                                    .foregroundStyle(LeverTheme.inkSecondary)
-                                    .frame(maxWidth: .infinity, alignment: .center)
-                                    .padding(.vertical, 20)
+                                VStack(spacing: 10) {
+                                    Text(L("当前运行时未返回模型列表", "No models returned by this runtime"))
+                                        .font(.system(size: 13))
+                                        .foregroundStyle(LeverTheme.inkSecondary)
+                                    if searchQuery.isEmpty, activeProvider != nil {
+                                        Button {
+                                            Haptics.light()
+                                            Task { await refreshActiveProviderModels() }
+                                        } label: {
+                                            HStack(spacing: 5) {
+                                                if isRefreshingModels {
+                                                    ProgressView().controlSize(.mini)
+                                                } else {
+                                                    Image(systemName: "arrow.clockwise")
+                                                        .font(.system(size: 12, weight: .medium))
+                                                }
+                                                Text(L("刷新模型列表", "Refresh model list"))
+                                                    .font(.system(size: 13, weight: .medium))
+                                            }
+                                            .foregroundStyle(LeverTheme.inkPrimary)
+                                            .padding(.horizontal, 12)
+                                            .frame(height: 32)
+                                            .background(LeverTheme.surfaceInset)
+                                            .clipShape(Capsule())
+                                        }
+                                        .buttonStyle(.plain)
+                                        .disabled(isRefreshingModels)
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, alignment: .center)
+                                .padding(.vertical, 20)
                             } else {
                                 VStack(spacing: 0) {
                                     ForEach(Array(currentModels.enumerated()), id: \.element.id) { idx, item in
@@ -269,12 +329,36 @@ struct AdminRuntimePickerSheetView: View {
                         .padding(.top, 12)
                         .padding(.bottom, 32)
                     }
+                    .refreshable {
+                        await refreshActiveProviderModels()
+                    }
                 }
             }
             .background(LeverTheme.canvas.ignoresSafeArea())
             .navigationTitle(L("运行时与模型", "Runtime & Model"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        Haptics.light()
+                        Task { await refreshActiveProviderModels() }
+                    } label: {
+                        if isRefreshingModels {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundStyle(
+                                    store.modelRefreshUnavailableReason(for: deviceId) != nil
+                                        ? LeverTheme.inkTertiary
+                                        : LeverTheme.inkPrimary
+                                )
+                        }
+                    }
+                    .disabled(isRefreshingModels || activeProvider == nil)
+                    .accessibilityLabel(L("刷新模型列表", "Refresh model list"))
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button(L("完成", "Done")) {
                         dismiss()
@@ -322,6 +406,31 @@ struct AdminRuntimePickerSheetView: View {
                 effort = first.defaultEffort ?? first.efforts?.last ?? ""
                 speed = ""
             }
+        }
+    }
+
+    @MainActor
+    private func refreshActiveProviderModels() async {
+        guard !isRefreshingModels, let pid = activeProvider?.id, !pid.isEmpty else { return }
+        if let reason = store.modelRefreshUnavailableReason(for: deviceId) {
+            refreshError = reason
+            return
+        }
+        isRefreshingModels = true
+        refreshError = nil
+        defer { isRefreshingModels = false }
+        do {
+            let list = try await store.fetchAdminModels(deviceId: deviceId, providerId: pid, refresh: true)
+            modelsByProvider[pid] = list
+            if modelId.isEmpty, let first = list.first {
+                modelId = first.id
+                effort = first.defaultEffort ?? first.efforts?.last ?? ""
+                speed = ""
+            }
+            Haptics.light()
+            store.showBanner(L("已刷新模型列表", "Model list refreshed"))
+        } catch {
+            refreshError = error.localizedDescription
         }
     }
 }

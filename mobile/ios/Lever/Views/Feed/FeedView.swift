@@ -477,17 +477,25 @@ struct FeedView: View {
 
     @ViewBuilder
     private var connectionDotPill: some View {
+        let isSyncing = store.isShowingFeedSyncIndicator
         let online = store.hostDevices.contains(where: \.online)
         let offlineDirect = store.firstOfflineDirectDevice
         let pill = HStack(spacing: 5) {
-            Circle()
-                .fill(online ? LeverTheme.runningEmerald : LeverTheme.inkTertiary)
-                .frame(width: 6, height: 6)
-            Text(store.connectionSummary)
+            if isSyncing {
+                ProgressView()
+                    .scaleEffect(0.54)
+                    .frame(width: 10, height: 10)
+                    .tint(LeverTheme.inkTertiary)
+            } else {
+                Circle()
+                    .fill(online ? LeverTheme.runningEmerald : LeverTheme.inkTertiary)
+                    .frame(width: 6, height: 6)
+            }
+            Text(isSyncing ? L("同步中…", "Syncing…") : store.connectionSummary)
                 .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(offlineDirect != nil && !online ? LeverTheme.inkPrimary : LeverTheme.inkTertiary)
+                .foregroundStyle(isSyncing ? LeverTheme.inkSecondary : (offlineDirect != nil && !online ? LeverTheme.inkPrimary : LeverTheme.inkTertiary))
                 .lineLimit(1)
-            if offlineDirect != nil && !online {
+            if !isSyncing && offlineDirect != nil && !online {
                 Image(systemName: "chevron.right")
                     .font(.system(size: 8.5, weight: .semibold))
                     .foregroundStyle(LeverTheme.inkTertiary)
@@ -497,8 +505,9 @@ struct FeedView: View {
         .padding(.vertical, 3.5)
         .background(LeverTheme.surfaceInset)
         .clipShape(Capsule())
+        .animation(.easeOut(duration: 0.2), value: isSyncing)
 
-        if let offlineDirect, !online {
+        if !isSyncing, let offlineDirect, !online {
             Button {
                 Haptics.light()
                 reconnectTargetDevice = offlineDirect
@@ -1137,7 +1146,7 @@ private struct AgentWeChatGroupView: View {
                     }
                 )
             ]
-        } else if cue.isPinned && cue.status != "approval" && cue.status != "running" {
+        } else if cue.isPinned && cue.status != "approval" && cue.status != "running" && cue.status != "syncing" {
             return [
                 SwipeActionItem(
                     id: "clear-topic-pinned",
@@ -1151,7 +1160,7 @@ private struct AgentWeChatGroupView: View {
                     }
                 )
             ]
-        } else if cue.hasDraft && cue.status != "approval" && cue.status != "running" {
+        } else if cue.hasDraft && cue.status != "approval" && cue.status != "running" && cue.status != "syncing" {
             return [
                 SwipeActionItem(
                     id: "clear-topic-draft",
@@ -1169,7 +1178,7 @@ private struct AgentWeChatGroupView: View {
             return [
                 SwipeActionItem(
                     id: "clear-topic-busy",
-                    title: cue.status == "approval" ? L("待审批", "Pending") : L("运行中", "Running"),
+                    title: cue.status == "approval" ? L("待审批", "Pending") : (cue.status == "syncing" ? L("同步中", "Syncing") : L("运行中", "Running")),
                     systemImage: "archivebox",
                     background: LeverTheme.surfaceInset,
                     foreground: LeverTheme.inkTertiary,
@@ -1288,11 +1297,25 @@ private struct AgentWeChatGroupView: View {
                                             Circle()
                                                 .fill(LeverTheme.runningEmerald)
                                                 .frame(width: 6.5, height: 6.5)
+                                            Text(row.cleanPreview.isEmpty ? row.preview : row.cleanPreview)
+                                                .font(.system(size: 13.5))
+                                                .foregroundStyle(LeverTheme.inkTertiary)
+                                                .lineLimit(1)
+                                        } else if row.isSyncingResult {
+                                            ProgressView()
+                                                .scaleEffect(0.54)
+                                                .frame(width: 11, height: 11)
+                                                .tint(LeverTheme.inkTertiary)
+                                            Text(L("正在同步结果…", "Syncing result…"))
+                                                .font(.system(size: 13.5))
+                                                .foregroundStyle(LeverTheme.inkSecondary)
+                                                .lineLimit(1)
+                                        } else {
+                                            Text(row.cleanPreview.isEmpty ? row.preview : row.cleanPreview)
+                                                .font(.system(size: 13.5))
+                                                .foregroundStyle(LeverTheme.inkTertiary)
+                                                .lineLimit(1)
                                         }
-                                        Text(row.cleanPreview.isEmpty ? row.preview : row.cleanPreview)
-                                            .font(.system(size: 13.5))
-                                            .foregroundStyle(LeverTheme.inkTertiary)
-                                            .lineLimit(1)
                                     }
 
                                     Spacer(minLength: 4)
@@ -1420,9 +1443,16 @@ private struct AgentWeChatGroupView: View {
                                         onOpenTopic(cue)
                                     } label: {
                                         HStack(spacing: 7) {
-                                            Circle()
-                                                .fill(subTopicDotColor(cue))
-                                                .frame(width: 6, height: 6)
+                                            if cue.status == "syncing" {
+                                                ProgressView()
+                                                    .scaleEffect(0.5)
+                                                    .frame(width: 10, height: 10)
+                                                    .tint(LeverTheme.inkTertiary)
+                                            } else {
+                                                Circle()
+                                                    .fill(subTopicDotColor(cue))
+                                                    .frame(width: 6, height: 6)
+                                            }
 
                                             Text(cue.title)
                                                 .font(.system(size: 13, weight: (cue.isUnread || cue.isPinned) ? .medium : .regular))
@@ -1446,6 +1476,15 @@ private struct AgentWeChatGroupView: View {
                                                 Text(L("待审批", "Approval"))
                                                     .font(.system(size: 11, weight: .medium))
                                                     .foregroundStyle(LeverTheme.approvalAmber)
+                                            } else if cue.status == "syncing" {
+                                                if cue.hasDraft {
+                                                    Image(systemName: "pencil.line")
+                                                        .font(.system(size: 10.5, weight: .semibold))
+                                                        .foregroundStyle(LeverTheme.approvalAmber)
+                                                }
+                                                Text(L("同步中…", "Syncing…"))
+                                                    .font(.system(size: 11, weight: .medium))
+                                                    .foregroundStyle(LeverTheme.inkSecondary)
                                             } else if cue.status == "running" {
                                                 if cue.hasDraft {
                                                     Image(systemName: "pencil.line")
@@ -1550,6 +1589,7 @@ private struct AgentWeChatGroupView: View {
         switch cue.status {
         case "approval": return LeverTheme.approvalAmberDot
         case "running": return LeverTheme.runningEmerald
+        case "syncing": return LeverTheme.inkTertiary
         case "unread": return LeverTheme.inkPrimary
         default: return cue.hasDraft ? LeverTheme.approvalAmberDot : LeverTheme.inkTertiary.opacity(0.6)
         }

@@ -177,6 +177,8 @@ final class LeverStore {
     // Pagination & loading state
     var loadingChatKeys: Set<String> = []
     var loadingTopicKeys: Set<String> = []
+    var syncingChatKeys: Set<String> = []
+    var syncingTopicKeys: Set<String> = []
     var loadingOlderKeys: Set<String> = []
     var loadingAgentTopicsKeys: Set<String> = []
     var loadingOlderAgentTopicsKeys: Set<String> = []
@@ -216,6 +218,35 @@ final class LeverStore {
     var draftVersion: Int = 0
     var draftDiscardToken: Int = 0
     var pendingSendVersion: Int = 0
+
+    // Pending CLI / script decisions across connected admin hosts
+    var scriptDecisionsByDevice: [String: [ScriptDecision]] = [:]
+    var busyScriptDecisionIds: Set<String> = []
+
+    struct PendingScriptDecisionItem: Identifiable, Equatable {
+        let deviceId: String
+        let deviceName: String
+        let readOnly: Bool
+        let decision: ScriptDecision
+        var id: String { "\(deviceId):\(decision.id)" }
+    }
+
+    var pendingScriptDecisions: [PendingScriptDecisionItem] {
+        var out: [PendingScriptDecisionItem] = []
+        for dev in devices where dev.online {
+            guard let list = scriptDecisionsByDevice[dev.id], !list.isEmpty else { continue }
+            let ro = dev.node?.readOnlyFs == true
+            for d in list where d.status == "pending" {
+                out.append(PendingScriptDecisionItem(
+                    deviceId: dev.id,
+                    deviceName: dev.name,
+                    readOnly: ro,
+                    decision: d
+                ))
+            }
+        }
+        return out
+    }
 
     func deviceDataSignal(for deviceId: String) -> ObservationSignal {
         if let existing = deviceDataSignalsById[deviceId] { return existing }
@@ -499,11 +530,23 @@ final class LeverStore {
     // UI Preferences
     var isBootstrapping = true
     var isSyncing = false
+    var isForegroundSyncing = false
+    var showForegroundSyncIndicator = false
+    var pushCompletionHints: [PushCompletionHint] = []
     var isPairing = false
+    enum BannerTone: Sendable, Equatable {
+        case standard
+        case info
+        case error
+    }
+
     var lastSyncAt: Date?
     var lastSyncBanner: String?
+    var lastSyncBannerTone: BannerTone = .standard
     var lastSyncBannerActionLabel: String?
     @ObservationIgnored private var bannerActionHandler: (() -> Void)?
+    @ObservationIgnored private var seenScriptNotificationIDs: Set<String> = []
+    @ObservationIgnored private var seenScriptNotificationOrder: [String] = []
     var errorMessage: String?
     var pendingPairLink: String?
     var pendingNavigationRoute: ChatRoute?
@@ -591,6 +634,14 @@ final class LeverStore {
     @ObservationIgnored var isSceneActive = true
     @ObservationIgnored private var backgroundedAt: Date?
     @ObservationIgnored private var pendingNetworkChangeOnForeground = false
+    @ObservationIgnored var foregroundSyncGeneration: Int = 0
+    @ObservationIgnored var foregroundSyncRevealTask: Task<Void, Never>?
+    @ObservationIgnored var pushHintExpiryTask: Task<Void, Never>?
+    @ObservationIgnored var chatSyncRevealTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored var topicSyncRevealTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored var postResumeSyncedConversationKeys = Set<String>()
+    @ObservationIgnored var lastReconnectPreparedAt: Date?
+    @ObservationIgnored var lastReconnectWasForceRestart = false
     @ObservationIgnored var coalescedRefreshFirstAt: Date?
     @ObservationIgnored var chatRefreshGeneration: [String: Int] = [:]
     @ObservationIgnored var pendingLiveProgressByKey: [String: PeerLiveProgressEnvelope] = [:]
@@ -825,15 +876,18 @@ final class LeverStore {
         } else if coreStatus.paired {
             await restoreCachedWorkspace()
             _ = await ingestStagedPushPrefetches()
+            _ = await ingestStagedPushReceipts()
             await consumePendingPushNoticeNow(triggerBackgroundRefresh: false)
             isBootstrapping = false
             if pendingPushPayload != nil { consumePendingPushNotice() }
+            let syncGen = beginForegroundSync(immediate: true)
             await refreshDirectPeerEndpoints()
             scheduleFeedDiskHydration()
             activities.startBackgroundObservers()
             await bridge.watch(true)
             syncActiveChatWatch(forceRestart: true)
             await refreshAll(silent: true)
+            endForegroundSync(generation: syncGen)
             startPollingLoop()
             scheduleForegroundPushSync()
         } else {
@@ -843,15 +897,18 @@ final class LeverStore {
         if coreStatus.paired {
             await restoreCachedWorkspace()
             _ = await ingestStagedPushPrefetches()
+            _ = await ingestStagedPushReceipts()
             await consumePendingPushNoticeNow(triggerBackgroundRefresh: false)
             isBootstrapping = false
             if pendingPushPayload != nil { consumePendingPushNotice() }
+            let syncGen = beginForegroundSync(immediate: true)
             await refreshDirectPeerEndpoints()
             scheduleFeedDiskHydration()
             activities.startBackgroundObservers()
             await bridge.watch(true)
             syncActiveChatWatch(forceRestart: true)
             await refreshAll(silent: true)
+            endForegroundSync(generation: syncGen)
             startPollingLoop()
             scheduleForegroundPushSync()
         } else {
@@ -889,20 +946,32 @@ final class LeverStore {
         switch phase {
         case .active:
             isSceneActive = true
-            let wasBackgroundedLong = backgroundedAt.map { Date().timeIntervalSince($0) >= 5 } ?? false
+            let bgDuration = backgroundedAt.map { Date().timeIntervalSince($0) } ?? 0
+            let wasBackgroundedLong = bgDuration >= 5
+            let shouldShowImmediateSync = bgDuration >= 3 || !pushCompletionHints.isEmpty
             backgroundedAt = nil
             let effectiveNetworkChanged = networkChanged || pendingNetworkChangeOnForeground
             pendingNetworkChangeOnForeground = false
             guard isPaired else { return }
             prewarmActiveConversationMarkdown()
+            let syncGen = beginForegroundSync(immediate: shouldShowImmediateSync)
             sceneLifecycleTask?.cancel()
             sceneLifecycleTask = Task {
+                defer {
+                    self.endForegroundSync(generation: syncGen)
+                }
                 _ = await ingestStagedPushPrefetches()
+                let hadReceipts = await ingestStagedPushReceipts()
+                if hadReceipts {
+                    self.promoteForegroundSyncIndicatorImmediately(generation: syncGen)
+                }
                 guard !Task.isCancelled else { return }
                 if effectiveNetworkChanged {
+                    lastReconnectPreparedAt = Date()
+                    lastReconnectWasForceRestart = true
                     await bridge.networkChanged()
                 } else {
-                    await bridge.prepareReconnect(forceRestart: wasBackgroundedLong)
+                    await prepareReconnectCoalesced(forceRestart: wasBackgroundedLong)
                 }
                 guard !Task.isCancelled else { return }
                 await bridge.watch(true)
@@ -921,6 +990,8 @@ final class LeverStore {
         case .background:
             isSceneActive = false
             backgroundedAt = Date()
+            lastReconnectPreparedAt = nil
+            lastReconnectWasForceRestart = false
             flushComposerDrafts()
             db.flushPendingWrites()
             pollTask?.cancel()
@@ -1089,6 +1160,29 @@ final class LeverStore {
         }
     }
 
+    func reloadAfterCloudOrRelayChange() async {
+        do {
+            let wasDemo = isDemoMode
+            let nextStatus = try await bridge.status()
+            if wasDemo && nextStatus.demo != true && nextStatus.paired {
+                await resetWorkspaceState(clearDisk: true)
+            }
+            coreStatus = nextStatus
+            if nextStatus.paired {
+                await refreshDirectPeerEndpoints()
+                await bridge.watch(true)
+                await refreshPushSettings(reconcileLiveActivity: true)
+                await refreshAll(silent: false, forceReconnect: true)
+                startPollingLoop()
+                if systemNotificationStatus == .authorized || systemNotificationStatus == .provisional {
+                    UIApplication.shared.registerForRemoteNotifications()
+                }
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
     func handleAPNsRegistrationFailure(_ error: Error) {
         let msg = L(
             "系统推送注册失败：\(error.localizedDescription)",
@@ -1150,7 +1244,9 @@ final class LeverStore {
             chatId: chatId,
             topicId: initialTopicId
         ))
+        _ = await ingestStagedPushReceipts()
         guard isPaired, revision == workspaceRevision else { return }
+        recordPushCompletionHint(from: notice)
 
         let index = mergedIndex(for: notice.deviceId)
         let chatRec = index.first { $0.kind == "chat" && $0.id == chatId }
@@ -1167,9 +1263,10 @@ final class LeverStore {
         }()
 
         // When waking from background, drop stale idle sockets before kicking off the target fetch
-        // so the request never stalls on a pre-suspend TCP connection.
+        // so the request never stalls on a pre-suspend TCP connection, coalesced with scene resume.
         if !isSceneActive && !isBootstrapping {
-            await bridge.prepareReconnect(forceRestart: false)
+            let wasLong = backgroundedAt.map { Date().timeIntervalSince($0) >= 5 } ?? false
+            await prepareReconnectCoalesced(forceRestart: wasLong)
             guard isPaired, revision == workspaceRevision else { return }
         }
 
@@ -1201,7 +1298,7 @@ final class LeverStore {
             initialTopicId: initialTopicId
         )
 
-        if triggerBackgroundRefresh && !inFlightRefresh {
+        if triggerBackgroundRefresh && isSceneActive && !inFlightRefresh && !isForegroundSyncing {
             Task { @MainActor [weak self] in
                 await self?.refreshAll(silent: true)
             }
@@ -1488,6 +1585,7 @@ final class LeverStore {
         }
         db.retainDeviceScopes(retained)
         LeverPushPrefetchStore.retainDevices(retained)
+        LeverPushReceiptStore.retainDevices(retained)
         pruneComposerDrafts(retainingDeviceIds: retained)
         pruneLastExitedChats(retainingDeviceIds: retained)
         pruneAgentOrderState(retainingDeviceIds: retained)
@@ -1526,6 +1624,7 @@ final class LeverStore {
         if clearDisk {
             db.clearAll()
             LeverPushPrefetchStore.clearAll()
+            LeverPushReceiptStore.clearAll()
             composerDrafts = [:]
             lastExitedChatByAgent = [:]
             localTopicPinOverrides = [:]
@@ -1579,6 +1678,23 @@ final class LeverStore {
         pendingScrollToRunId = nil
         loadingChatKeys = []
         loadingTopicKeys = []
+        syncingChatKeys = []
+        syncingTopicKeys = []
+        for task in chatSyncRevealTasks.values { task.cancel() }
+        chatSyncRevealTasks.removeAll()
+        for task in topicSyncRevealTasks.values { task.cancel() }
+        topicSyncRevealTasks.removeAll()
+        foregroundSyncRevealTask?.cancel()
+        foregroundSyncRevealTask = nil
+        isForegroundSyncing = false
+        showForegroundSyncIndicator = false
+        foregroundSyncGeneration &+= 1
+        postResumeSyncedConversationKeys.removeAll()
+        pushHintExpiryTask?.cancel()
+        pushHintExpiryTask = nil
+        pushCompletionHints = []
+        lastReconnectPreparedAt = nil
+        lastReconnectWasForceRestart = false
         loadingOlderKeys = []
         loadingAgentTopicsKeys = []
         loadingOlderAgentTopicsKeys = []
@@ -1860,20 +1976,145 @@ final class LeverStore {
 
     // MARK: - Helpers
 
+    func recordScriptNotificationIfUnseen(_ id: String) -> Bool {
+        let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        guard seenScriptNotificationIDs.insert(trimmed).inserted else { return false }
+        seenScriptNotificationOrder.append(trimmed)
+        if seenScriptNotificationOrder.count > 256 {
+            let oldest = seenScriptNotificationOrder.removeFirst()
+            seenScriptNotificationIDs.remove(oldest)
+        }
+        return true
+    }
+
+    func handleScriptNotification(
+        deviceId: String?,
+        chatId: String?,
+        sessionId: String?,
+        conversation: PeerSignalConversation?,
+        notice: PeerScriptNotification
+    ) {
+        guard isSceneActive else { return }
+        guard recordScriptNotificationIfUnseen(notice.id) else { return }
+        let title = notice.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let body = notice.body?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let message: String
+        if !title.isEmpty && !body.isEmpty {
+            message = "\(title) · \(body)"
+        } else if !title.isEmpty {
+            message = title
+        } else if !body.isEmpty {
+            message = body
+        } else {
+            return
+        }
+
+        let devId = (deviceId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let cid = (chatId ?? conversation?.chatId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawSid = (sessionId ?? conversation?.id ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let index = devId.isEmpty ? [] : mergedIndex(for: devId)
+        let topicId: String? = {
+            if conversation?.kind == "topic", !conversation!.id.isEmpty {
+                return conversation!.id
+            }
+            guard !rawSid.isEmpty else { return nil }
+            if let rec = index.first(where: { $0.kind == "session" && $0.id == rawSid }) {
+                return rec.type == "topic" ? rec.id : nil
+            }
+            return nil
+        }()
+
+        let viewingSame = !devId.isEmpty && !cid.isEmpty && isViewingConversation(
+            deviceId: devId,
+            chatId: cid,
+            sessionId: topicId
+        )
+        let isError = notice.severity == "error"
+        if isError {
+            Haptics.error()
+        } else {
+            Haptics.light()
+        }
+
+        let canOpen = !viewingSame && !devId.isEmpty && !cid.isEmpty
+        showBanner(
+            message,
+            actionLabel: canOpen ? L("查看", "Open") : nil,
+            duration: isError ? 6.5 : 5.0,
+            tone: isError ? .error : .info,
+            action: canOpen ? { [weak self] in
+                self?.openConversationFromNotice(
+                    deviceId: devId,
+                    chatId: cid,
+                    topicId: topicId,
+                    agentIdHint: conversation?.agentId
+                )
+            } : nil
+        )
+    }
+
+    private func openConversationFromNotice(
+        deviceId: String,
+        chatId: String,
+        topicId: String?,
+        agentIdHint: String?
+    ) {
+        let index = mergedIndex(for: deviceId)
+        let chatRec = index.first { $0.kind == "chat" && $0.id == chatId }
+        let isPrivate = chatRec?.isPrivate ?? false
+        let key = chatKey(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate)
+        let agentId: String = {
+            if let aid = agentIdHint, !aid.isEmpty { return aid }
+            if let aid = chatRec?.agentId, !aid.isEmpty { return aid }
+            if let stagedChat = chatRecordsByKey[key]?.first(where: { $0.kind == "chat" && $0.id == chatId }),
+               let aid = stagedChat.agentId, !aid.isEmpty {
+                return aid
+            }
+            return "__chat:\(chatId)"
+        }()
+
+        activeChatKey = key
+        activeTopicId = topicId
+        if let topicId {
+            prepareTopicForOpen(
+                deviceId: deviceId,
+                chatId: chatId,
+                isPrivate: isPrivate,
+                topicId: topicId
+            )
+        } else {
+            prepareChatForOpen(
+                deviceId: deviceId,
+                chatId: chatId,
+                isPrivate: isPrivate
+            )
+        }
+        pendingNavigationRoute = ChatRoute(
+            deviceId: deviceId,
+            agentId: agentId,
+            chatId: chatId,
+            isPrivate: isPrivate,
+            initialTopicId: topicId
+        )
+    }
+
     func showBanner(_ message: String) {
-        showBanner(message, actionLabel: nil, duration: 2.6, action: nil)
+        showBanner(message, actionLabel: nil, duration: 2.6, tone: .standard, action: nil)
     }
 
     func showBanner(
         _ message: String,
         actionLabel: String?,
         duration: Double = 4.2,
+        tone: BannerTone = .standard,
         action: (() -> Void)?
     ) {
         bannerTask?.cancel()
         bannerActionHandler = action
         withAnimation(.easeOut(duration: 0.2)) {
             lastSyncBanner = message
+            lastSyncBannerTone = tone
             lastSyncBannerActionLabel = action != nil ? actionLabel : nil
         }
         let nanos = UInt64(max(1.0, duration) * 1_000_000_000)
@@ -1883,6 +2124,7 @@ final class LeverStore {
                 bannerActionHandler = nil
                 withAnimation(.easeOut(duration: 0.2)) {
                     lastSyncBanner = nil
+                    lastSyncBannerTone = .standard
                     lastSyncBannerActionLabel = nil
                 }
             }
@@ -1895,6 +2137,7 @@ final class LeverStore {
         bannerActionHandler = nil
         withAnimation(.easeOut(duration: 0.18)) {
             lastSyncBanner = nil
+            lastSyncBannerTone = .standard
             lastSyncBannerActionLabel = nil
         }
         handler?()

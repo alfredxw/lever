@@ -10,6 +10,10 @@ struct PairingView: View {
     @State private var addressText = ""
     @State private var codeText = ""
     @State private var showScanner = false
+    @State private var showCloudRelay = false
+    @State private var pendingWebQRLink: String?
+    @State private var pendingWebQRName: String = ""
+    @State private var webQRBanner: String?
 
     private enum InputMode: String, CaseIterable, Identifiable {
         case link
@@ -159,7 +163,12 @@ struct PairingView: View {
 
                                 Button {
                                     let resolved = effectivePairLink
-                                    Task { await store.pair(link: resolved) }
+                                    if let webName = Self.webQRName(from: resolved) {
+                                        pendingWebQRLink = resolved
+                                        pendingWebQRName = webName
+                                    } else {
+                                        Task { await store.pair(link: resolved) }
+                                    }
                                 } label: {
                                     HStack(spacing: 8) {
                                         if store.isPairing {
@@ -178,6 +187,16 @@ struct PairingView: View {
                                 .buttonStyle(.plain)
                                 .disabled(store.isPairing || effectivePairLink.isEmpty)
                                 .opacity(effectivePairLink.isEmpty ? 0.55 : 1)
+                            }
+
+                            if let msg = webQRBanner, !msg.isEmpty {
+                                Text(msg)
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(LeverTheme.runningEmerald)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(12)
+                                    .background(LeverTheme.runningEmerald.opacity(0.10))
+                                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                             }
 
                             if let err = store.errorMessage, !err.isEmpty {
@@ -206,6 +225,38 @@ struct PairingView: View {
                         .foregroundStyle(LeverTheme.inkTertiary)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.horizontal, 6)
+
+                        Button {
+                            Haptics.light()
+                            showCloudRelay = true
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: "icloud")
+                                    .font(.system(size: 16, weight: .medium))
+                                    .foregroundStyle(LeverTheme.inkPrimary)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(L("登录 Lever Cloud 或配置盲中继", "Sign in to Lever Cloud or Blind Relay"))
+                                        .font(.system(size: 14.5, weight: .semibold))
+                                        .foregroundStyle(LeverTheme.inkPrimary)
+                                    Text(L("免扫码跨网端到端自动发现名下电脑，支持自部署 lever-relay", "Zero-QR E2EE discovery across networks or self-hosted lever-relay"))
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(LeverTheme.inkSecondary)
+                                }
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(LeverTheme.inkTertiary)
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 13)
+                            .background(LeverTheme.surface)
+                            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                    .strokeBorder(LeverTheme.hairline, lineWidth: 0.5)
+                            )
+                        }
+                        .buttonStyle(.plain)
 
                         if !store.isPaired {
                             Button {
@@ -254,7 +305,51 @@ struct PairingView: View {
                     showScanner = false
                     inputMode = .link
                     linkText = scanned
-                    Task { await store.pair(link: scanned) }
+                    if let webName = Self.webQRName(from: scanned) {
+                        pendingWebQRLink = scanned
+                        pendingWebQRName = webName
+                    } else {
+                        Task { await store.pair(link: scanned) }
+                    }
+                }
+            }
+            .alert(
+                L("批准临时网页登录？", "Approve Temporary Web Login?"),
+                isPresented: Binding(
+                    get: { pendingWebQRLink != nil },
+                    set: { if !$0 { pendingWebQRLink = nil } }
+                )
+            ) {
+                Button(L("取消", "Cancel"), role: .cancel) { pendingWebQRLink = nil }
+                Button(L("批准（7 天有效）", "Approve (7 days)")) {
+                    if let link = pendingWebQRLink {
+                        pendingWebQRLink = nil
+                        Task {
+                            do {
+                                try await LeverBridge.shared.requestVoid("POST", path: "/native/cloud/web-qr/approve", body: ["qrLink": link])
+                                Haptics.success()
+                                store.errorMessage = nil
+                                webQRBanner = L("已批准「\(pendingWebQRName)」临时登录（7 天自动过期）", "Approved \"\(pendingWebQRName)\" (7 days)")
+                            } catch {
+                                store.errorMessage = error.localizedDescription
+                            }
+                        }
+                    }
+                }
+            } message: {
+                Text(L(
+                    "将为「\(pendingWebQRName)」签发 7 天自动过期的临时端到端访问权限。",
+                    "Grants 7-day auto-expiring E2EE access to \"\(pendingWebQRName)\"."
+                ))
+            }
+            .sheet(isPresented: $showCloudRelay) {
+                NavigationStack {
+                    CloudRelaySettingsView(store: store, dismissOnPair: true)
+                        .toolbar {
+                            ToolbarItem(placement: .cancellationAction) {
+                                Button(L("完成", "Done")) { showCloudRelay = false }
+                            }
+                        }
                 }
             }
             .onChange(of: store.isPairing) { wasPairing, pairing in
@@ -266,6 +361,23 @@ struct PairingView: View {
                 }
             }
         }
+    }
+
+    private static func webQRName(from raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let comps = URLComponents(string: trimmed),
+              comps.scheme?.lowercased() == "leverdevice",
+              comps.host?.lowercased() == "web-auth" else {
+            return nil
+        }
+        let items = comps.queryItems ?? []
+        guard let id = items.first(where: { $0.name == "id" })?.value, !id.isEmpty,
+              let dev = items.first(where: { $0.name == "dev" })?.value, !dev.isEmpty,
+              let pub = items.first(where: { $0.name == "pub" })?.value, !pub.isEmpty else {
+            return nil
+        }
+        let name = items.first(where: { $0.name == "name" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (name?.isEmpty == false) ? name! : "Web Browser"
     }
 }
 

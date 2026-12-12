@@ -20,6 +20,12 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
         var verifiedNotice: VerifiedPushNotice?
         if let payload = content.userInfo["lever"] as? String {
             verifiedNotice = LeverPushAuth.openVerifiedNotice(payload: payload)
+            if let verifiedNotice {
+                // Persist a zero-RTT completion receipt immediately before attempting any
+                // network prefetch so both Hub timeout fallbacks and Direct LAN still know
+                // this run has ended on Frame 0 when the user opens the app.
+                _ = LeverPushReceiptStore.save(notice: verifiedNotice.notice)
+            }
             if let notice = verifiedNotice?.notice ?? LeverPushCrypto.decryptNotice(payload: payload) {
                 let mode = LeverPushCrypto.readDisplayMode()
                 let formatted = LeverPushCrypto.formatAlert(for: notice, displayMode: mode)
