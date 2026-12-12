@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -17,7 +16,7 @@ import (
 
 	acp "github.com/coder/acp-go-sdk"
 	"lever/internal/model"
-	_ "modernc.org/sqlite"
+	"lever/internal/sqlitedb"
 )
 
 var antigravitySessionID = regexp.MustCompile(`^[\w-]+$`)
@@ -139,20 +138,7 @@ func (s *antigravitySessionDB) regular() os.FileInfo {
 }
 
 func (s *antigravitySessionDB) open() (*sql.DB, error) {
-	uri := url.URL{Scheme: "file", Path: filepath.ToSlash(s.path)}
-	if !strings.HasPrefix(uri.Path, "/") {
-		uri.Path = "/" + uri.Path
-	}
-	query := url.Values{"mode": {"ro"}, "_pragma": {"busy_timeout(500)"}}
-	// SQLite needs the WAL index in read-only mode. A closed session can remove
-	// it; an absent or empty WAL has no commit that could be lost.
-	if _, err := os.Stat(s.path + "-shm"); errors.Is(err, os.ErrNotExist) {
-		if wal, walErr := os.Stat(s.path + "-wal"); errors.Is(walErr, os.ErrNotExist) || walErr == nil && wal.Size() <= 32 {
-			query.Set("immutable", "1")
-		}
-	}
-	uri.RawQuery = query.Encode()
-	return sql.Open("sqlite", uri.String())
+	return sqlitedb.OpenExternalReadOnly(s.path, 500*time.Millisecond)
 }
 
 func (s *antigravitySessionDB) conversationID() string {

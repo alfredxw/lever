@@ -3,12 +3,13 @@ package hub
 import (
 	"archive/tar"
 	"compress/gzip"
-	"database/sql"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+
+	"lever/internal/sqlitedb"
 )
 
 func Backup(dir, output string) error {
@@ -87,14 +88,14 @@ func checkSnapshot(path, identity string) error {
 	if err != nil {
 		return err
 	}
-	db, err := sql.Open("sqlite", path)
+	db, err := sqlitedb.OpenReader(path, sqlitedb.OpenOptions{ReadMaxOpen: 1})
 	if err != nil {
 		return err
 	}
 	defer db.Close()
 	var v int
 	var integrity, hubID string
-	if err = db.QueryRow("PRAGMA user_version").Scan(&v); err != nil || v != 1 {
+	if err = db.QueryRow("PRAGMA user_version").Scan(&v); err != nil || v < 1 || v > CurrentSchemaVersion {
 		return errors.New("incompatible Hub database")
 	}
 	if err = db.QueryRow("PRAGMA integrity_check").Scan(&integrity); err != nil || integrity != "ok" {

@@ -67,44 +67,6 @@ func TestProgressIsAReadOverlayNotACommit(t *testing.T) {
 	}
 }
 
-func TestPeerRevisionsSeparatePreviewReadAndTopicContent(t *testing.T) {
-	s := activityStore(t)
-	stamp := func() [4]int64 {
-		t.Helper()
-		var revisions [4]int64
-		err := s.DB.QueryRow(`SELECT revision,(SELECT revision FROM peer_chat_revisions WHERE chat_id='chat'),(SELECT revision FROM peer_session_revisions WHERE session_id='main'),(SELECT revision FROM peer_session_revisions WHERE session_id='topic') FROM peer_clock`).Scan(&revisions[0], &revisions[1], &revisions[2], &revisions[3])
-		if err != nil {
-			t.Fatal(err)
-		}
-		return revisions
-	}
-	for _, session := range []string{"topic", "main"} {
-		run := model.Run{ID: session, ChatID: "chat", SessionID: session, AgentID: "agent", Status: "running", Input: "start"}
-		if err := s.Write(t.Context(), func(tx *sql.Tx) error { return InsertRun(tx, &run, run.ID, run.ID) }); err != nil {
-			t.Fatal(err)
-		}
-	}
-	prior := stamp()
-	if _, err := s.DB.Exec(`UPDATE sessions SET activity=json_set(activity,'$.preview','new text','$.messageAt','now') WHERE id='main'`); err != nil {
-		t.Fatal(err)
-	}
-	if after := stamp(); after != prior {
-		t.Fatal("preview advanced revisions", prior, after)
-	}
-	if _, err := s.DB.Exec(`UPDATE sessions SET activity=json_set(activity,'$.readSequence',10) WHERE id='main'`); err != nil {
-		t.Fatal(err)
-	}
-	if after := stamp(); after[0] <= prior[0] || after[1] != prior[1] || after[2] != prior[2] || after[3] != prior[3] {
-		t.Fatal("read invalidated history", prior, after)
-	}
-	if _, err := s.DB.Exec(`UPDATE runs SET status='completed' WHERE id='main'`); err != nil {
-		t.Fatal(err)
-	}
-	if after := stamp(); after[1] <= prior[1] || after[2] <= prior[2] || after[3] != prior[3] {
-		t.Fatal("completion invalidated wrong topic", prior, after)
-	}
-}
-
 func TestReplayPageCoalescesInterleavedRunsInSequenceOrder(t *testing.T) {
 	s := activityStore(t)
 	err := s.Write(t.Context(), func(tx *sql.Tx) error {

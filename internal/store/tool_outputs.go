@@ -211,9 +211,14 @@ WHERE r.id=?1 AND item.value->>'$.id'=?2 AND item.value->>'$.kind'='tool' LIMIT 
 }
 
 func (s *Store) extractToolOutputs() error {
-	ctx := context.Background()
+	return s.Write(context.Background(), func(tx *sql.Tx) error {
+		return extractToolOutputsTx(context.Background(), tx)
+	})
+}
+
+func extractToolOutputsTx(ctx context.Context, tx *sql.Tx) error {
 	var done string
-	err := s.DB.QueryRow("SELECT value FROM settings WHERE key=?", toolOutputsExtractedFlag).Scan(&done)
+	err := tx.QueryRowContext(ctx, "SELECT value FROM settings WHERE key=?", toolOutputsExtractedFlag).Scan(&done)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
@@ -221,9 +226,9 @@ func (s *Store) extractToolOutputs() error {
 		return nil
 	}
 	if done == "1" {
-		return s.finishToolExtraction(ctx)
+		return finishToolExtractionTx(ctx, tx)
 	}
-	rows, err := s.DB.QueryContext(ctx, "SELECT id FROM runs WHERE length(data) > ?", InlineToolBytes)
+	rows, err := tx.QueryContext(ctx, "SELECT id FROM runs WHERE length(data) > ?", InlineToolBytes)
 	if err != nil {
 		return err
 	}
@@ -243,49 +248,37 @@ func (s *Store) extractToolOutputs() error {
 	if err := rows.Close(); err != nil {
 		return err
 	}
-	const batchSize = 40
-	for start := 0; start < len(ids); start += batchSize {
-		batch := ids[start:min(start+batchSize, len(ids))]
-		if err := s.Write(ctx, func(tx *sql.Tx) error {
-			for _, id := range batch {
-				run, err := Get[model.Run](ctx, tx, "SELECT data FROM runs WHERE id=?", id)
-				if errors.Is(err, sql.ErrNoRows) {
-					continue
-				}
-				if err != nil {
-					return err
-				}
-				before := len(run.Items)
-				if before == 0 {
-					continue
-				}
-				origPtr := &run.Items[0]
-				if err := offloadRunToolOutputs(tx, &run); err != nil {
-					return err
-				}
-				if len(run.Items) > 0 && &run.Items[0] != origPtr {
-					if _, err := tx.Exec("UPDATE runs SET data=? WHERE id=?", JSON(run), run.ID); err != nil {
-						return err
-					}
-				}
-			}
-			return nil
-		}); err != nil {
+	for _, id := range ids {
+		run, err := Get[model.Run](ctx, tx, "SELECT data FROM runs WHERE id=?", id)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
 			return err
+		}
+		if len(run.Items) == 0 {
+			continue
+		}
+		origPtr := &run.Items[0]
+		if err := offloadRunToolOutputs(tx, &run); err != nil {
+			return err
+		}
+		if len(run.Items) > 0 && &run.Items[0] != origPtr {
+			if _, err := tx.ExecContext(ctx, "UPDATE runs SET data=? WHERE id=?", JSON(run), run.ID); err != nil {
+				return err
+			}
 		}
 	}
-	return s.finishToolExtraction(ctx)
+	return finishToolExtractionTx(ctx, tx)
 }
 
-func (s *Store) finishToolExtraction(ctx context.Context) error {
-	return s.Write(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.Exec(`DELETE FROM run_tool_outputs WHERE (run_id,item_id) IN (
+func finishToolExtractionTx(ctx context.Context, tx *sql.Tx) error {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM run_tool_outputs WHERE (run_id,item_id) IN (
 SELECT run_id,item_id FROM run_tool_outputs EXCEPT
 SELECT r.id,item.value->>'$.id' FROM (SELECT DISTINCT run_id FROM run_tool_outputs) AS owner
-JOIN runs r ON r.id=owner.run_id, json_each(r.data,'$.items') AS item WHERE ` + storedToolReference + " )"); err != nil {
-			return err
-		}
-		_, err := tx.Exec("INSERT INTO settings(key,value) VALUES(?,'2') ON CONFLICT(key) DO UPDATE SET value=excluded.value", toolOutputsExtractedFlag)
+JOIN runs r ON r.id=owner.run_id, json_each(r.data,'$.items') AS item WHERE `+storedToolReference+" )"); err != nil {
 		return err
-	})
+	}
+	_, err := tx.ExecContext(ctx, "INSERT INTO settings(key,value) VALUES(?,'2') ON CONFLICT(key) DO UPDATE SET value=excluded.value", toolOutputsExtractedFlag)
+	return err
 }

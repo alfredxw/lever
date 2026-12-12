@@ -51,6 +51,7 @@ CREATE TABLE IF NOT EXISTS issues(
   accepted INTEGER NOT NULL DEFAULT 0,
   archived INTEGER NOT NULL DEFAULT 0,
   deleted INTEGER NOT NULL DEFAULT 0,
+  delete_reason TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   UNIQUE(source_id, external_id),
@@ -83,29 +84,19 @@ CREATE INDEX IF NOT EXISTS issues_due ON issues(due_at) WHERE due_at>0 AND delet
 	return err
 }
 
-// upgradeTaskSourcesForIssues widens v0.2.x task_sources.intake_mode CHECK
+// upgradeTaskSourcesForIssuesTx widens v0.2.x task_sources.intake_mode CHECK
 // constraint to allow 'auto_assign' while preserving every row and foreign key.
-func (s *Store) upgradeTaskSourcesForIssues() error {
+// Callers must run this inside a DisableForeignKeys migration transaction.
+func upgradeTaskSourcesForIssuesTx(ctx context.Context, tx *sql.Tx) error {
 	var ddl string
-	err := s.DB.QueryRow("SELECT sql FROM sqlite_master WHERE type='table' AND name='task_sources'").Scan(&ddl)
+	err := tx.QueryRowContext(ctx, "SELECT sql FROM sqlite_master WHERE type='table' AND name='task_sources'").Scan(&ddl)
 	if errors.Is(err, sql.ErrNoRows) || (err == nil && strings.Contains(ddl, "auto_assign")) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	if _, err := s.DB.Exec("PRAGMA foreign_keys=OFF"); err != nil {
-		return err
-	}
-	defer func() { _, _ = s.DB.Exec("PRAGMA foreign_keys=ON") }()
-
-	tx, err := s.DB.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-
-	if _, err := tx.Exec(`
+	_, err = tx.ExecContext(ctx, `
 CREATE TABLE task_sources_v2(
   id TEXT PRIMARY KEY,
   plugin_id TEXT NOT NULL REFERENCES plugins(id),
@@ -145,10 +136,8 @@ SELECT
 FROM task_sources;
 DROP TABLE task_sources;
 ALTER TABLE task_sources_v2 RENAME TO task_sources;
-`); err != nil {
-		return err
-	}
-	return tx.Commit()
+`)
+	return err
 }
 
 func TableExists(q Queryer, name string) (bool, error) {
@@ -157,35 +146,38 @@ func TableExists(q Queryer, name string) (bool, error) {
 	return exists, err
 }
 
+func dropLegacyWorksTablesTx(ctx context.Context, tx *sql.Tx) error {
+	for _, stmt := range []string{
+		"DROP TABLE IF EXISTS work_items",
+		"DROP TABLE IF EXISTS external_tasks",
+		"DROP TABLE IF EXISTS task_triage",
+		"DROP TABLE IF EXISTS task_deadlines",
+		"DROP TABLE IF EXISTS task_queue",
+	} {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // DropLegacyWorksTables removes the 5 superseded v0.3.x Works tables once
 // migration to unified issues/issue_queue has completed.
 func (s *Store) DropLegacyWorksTables(ctx context.Context) error {
 	return s.Write(ctx, func(tx *sql.Tx) error {
-		for _, stmt := range []string{
-			"DROP TABLE IF EXISTS work_items",
-			"DROP TABLE IF EXISTS external_tasks",
-			"DROP TABLE IF EXISTS task_triage",
-			"DROP TABLE IF EXISTS task_deadlines",
-			"DROP TABLE IF EXISTS task_queue",
-		} {
-			if _, err := tx.ExecContext(ctx, stmt); err != nil {
-				return err
-			}
-		}
-		return nil
+		return dropLegacyWorksTablesTx(ctx, tx)
 	})
 }
 
-// migrateWorksToUnifiedIssues migrates legacy v0.3.x Works tables (when present
-// on disk) into unified issues and issue_queue. Fresh databases skip directly
-// to marking the migration complete without creating any legacy tables.
-func (s *Store) migrateWorksToUnifiedIssues() error {
+// migrateWorksToUnifiedIssuesTx migrates legacy v0.3.x Works tables (when present
+// on disk) into unified issues and issue_queue inside a migration transaction.
+func migrateWorksToUnifiedIssuesTx(ctx context.Context, tx *sql.Tx) error {
 	var migrated string
-	err := s.DB.QueryRow("SELECT value FROM settings WHERE key=?", WorksIssuesMigratedKey).Scan(&migrated)
+	err := tx.QueryRowContext(ctx, "SELECT value FROM settings WHERE key=?", WorksIssuesMigratedKey).Scan(&migrated)
 	if err == nil && migrated == "1" {
 		var noteMigrated string
-		if s.DB.QueryRow("SELECT value FROM settings WHERE key=?", WorksNoteIssuesMigratedKey).Scan(&noteMigrated) == nil && noteMigrated == "1" {
-			return s.DropLegacyWorksTables(context.Background())
+		if tx.QueryRowContext(ctx, "SELECT value FROM settings WHERE key=?", WorksNoteIssuesMigratedKey).Scan(&noteMigrated) == nil && noteMigrated == "1" {
+			return dropLegacyWorksTablesTx(ctx, tx)
 		}
 		return nil
 	}
@@ -193,8 +185,7 @@ func (s *Store) migrateWorksToUnifiedIssues() error {
 		return err
 	}
 	nowISO := time.Now().UTC().Format(time.RFC3339Nano)
-	return s.Write(context.Background(), func(tx *sql.Tx) error {
-		hasWorkItems, err := TableExists(tx, "work_items")
+	hasWorkItems, err := TableExists(tx, "work_items")
 		if err != nil {
 			return err
 		}
@@ -461,10 +452,9 @@ ON CONFLICT(id) DO NOTHING
 			}
 		}
 
-		if _, err := tx.Exec("DROP TABLE IF EXISTS work_items; DROP TABLE IF EXISTS external_tasks;"); err != nil {
-			return err
-		}
-		_, err = tx.Exec("INSERT OR REPLACE INTO settings(key,value) VALUES(?, '1')", WorksIssuesMigratedKey)
+	if _, err := tx.Exec("DROP TABLE IF EXISTS work_items; DROP TABLE IF EXISTS external_tasks;"); err != nil {
 		return err
-	})
+	}
+	_, err = tx.Exec("INSERT OR REPLACE INTO settings(key,value) VALUES(?, '1')", WorksIssuesMigratedKey)
+	return err
 }

@@ -264,75 +264,78 @@ func updateWaitingActivity(tx *sql.Tx, run model.Run) error {
 	return nil
 }
 
-// Backfill sessions that predate the projection, then upgrade any existing
-// titles. Subsequent starts do not scan those transcripts again.
 func (s *Store) backfillActivity() error {
 	ctx := context.Background()
 	return s.Write(ctx, func(tx *sql.Tx) error {
-		var hasActivity bool
-		if err := tx.QueryRow("SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name='activity'").Scan(&hasActivity); err != nil {
+		return backfillActivityTx(ctx, tx)
+	})
+}
+
+// backfillActivityTx populates sessions.activity for sessions predating the projection.
+func backfillActivityTx(ctx context.Context, tx *sql.Tx) error {
+	var hasActivity bool
+	if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name='activity'").Scan(&hasActivity); err != nil {
+		return err
+	}
+	if !hasActivity {
+		if _, err := tx.ExecContext(ctx, "ALTER TABLE sessions ADD COLUMN activity TEXT"); err != nil {
 			return err
 		}
-		if !hasActivity {
-			if _, err := tx.Exec("ALTER TABLE sessions ADD COLUMN activity TEXT"); err != nil {
-				return err
-			}
-		}
-		sessions, err := List[model.Session](ctx, tx, "SELECT json_set(s.data,'$.id',s.id,'$.chatId',s.chat_id,'$.kind',s.kind,'$.agentId',c.agent_id) FROM sessions s JOIN chats c ON c.id=s.chat_id WHERE s.activity IS NULL")
+	}
+	sessions, err := List[model.Session](ctx, tx, "SELECT json_set(s.data,'$.id',s.id,'$.chatId',s.chat_id,'$.kind',s.kind,'$.agentId',c.agent_id) FROM sessions s JOIN chats c ON c.id=s.chat_id WHERE s.activity IS NULL")
+	if err != nil {
+		return err
+	}
+	var cursor int64
+	if err := tx.QueryRowContext(ctx, "SELECT COALESCE(MAX(sequence),0) FROM events").Scan(&cursor); err != nil {
+		return err
+	}
+	for _, session := range sessions {
+		runs, err := List[model.Run](ctx, tx, "SELECT data FROM runs WHERE session_id=? AND position IS NOT NULL AND status NOT IN ('queued','steering','steered','cancelled') ORDER BY position", session.ID)
 		if err != nil {
 			return err
 		}
-		var cursor int64
-		if err := tx.QueryRow("SELECT COALESCE(MAX(sequence),0) FROM events").Scan(&cursor); err != nil {
+		activity := model.Conversation{ID: session.ID, ChatID: session.ChatID, AgentID: session.AgentID, Kind: session.Kind, Title: session.Title}
+		// The old Chat cursor is the best available historical read boundary.
+		// Preserve it rather than making every old Topic newly unread.
+		var legacyCursor int64
+		if err := tx.QueryRowContext(ctx, "SELECT COALESCE(json_extract(data,'$.activity.finishedSequence'),?) FROM chats WHERE id=?", cursor, session.ChatID).Scan(&legacyCursor); err != nil {
 			return err
 		}
-		for _, session := range sessions {
-			runs, err := List[model.Run](ctx, tx, "SELECT data FROM runs WHERE session_id=? AND position IS NOT NULL AND status NOT IN ('queued','steering','steered','cancelled') ORDER BY position", session.ID)
+		for _, run := range runs {
+			if activity.Title == "" {
+				activity.Title = messagePreview(promptTitle(run))
+			}
+			stamp := run.CreatedAt
+			message := lastMessage(run)
+			failedWithoutReply := run.Status == "failed" && run.Error != "" && !strings.HasPrefix(message.key, "assistant:")
+			if failedWithoutReply {
+				message.preview = messagePreview(run.Error)
+			}
+			if (message.key != "user" || failedWithoutReply) && run.FinishedAt != "" {
+				stamp = run.FinishedAt
+			}
+			parsed, err := time.Parse(time.RFC3339Nano, stamp)
 			if err != nil {
 				return err
 			}
-			activity := model.Conversation{ID: session.ID, ChatID: session.ChatID, AgentID: session.AgentID, Kind: session.Kind, Title: session.Title}
-			// The old Chat cursor is the best available historical read boundary.
-			// Preserve it rather than making every old Topic newly unread.
-			var legacyCursor int64
-			if err := tx.QueryRow("SELECT COALESCE(json_extract(data,'$.activity.finishedSequence'),?) FROM chats WHERE id=?", cursor, session.ChatID).Scan(&legacyCursor); err != nil {
-				return err
+			stamp = parsed.UTC().Format(activityTime)
+			if stamp >= activity.MessageAt {
+				activity.Preview = message.preview
+				activity.MessageAt = stamp
 			}
-			for _, run := range runs {
-				if activity.Title == "" {
-					activity.Title = messagePreview(promptTitle(run))
-				}
-				stamp := run.CreatedAt
-				message := lastMessage(run)
-				failedWithoutReply := run.Status == "failed" && run.Error != "" && !strings.HasPrefix(message.key, "assistant:")
-				if failedWithoutReply {
-					message.preview = messagePreview(run.Error)
-				}
-				if (message.key != "user" || failedWithoutReply) && run.FinishedAt != "" {
-					stamp = run.FinishedAt
-				}
-				parsed, err := time.Parse(time.RFC3339Nano, stamp)
-				if err != nil {
-					return err
-				}
-				stamp = parsed.UTC().Format(activityTime)
-				if stamp >= activity.MessageAt {
-					activity.Preview = message.preview
-					activity.MessageAt = stamp
-				}
-				if !model.Active(run.Status) || run.Status == "unknown" {
-					activity.UnreadSequence = legacyCursor
-				}
-				if !model.Active(run.Status) && run.FinishedAt != "" {
-					activity.FinishedAt = run.FinishedAt
-				}
+			if !model.Active(run.Status) || run.Status == "unknown" {
+				activity.UnreadSequence = legacyCursor
 			}
-			if err := saveActivity(tx, activity); err != nil {
-				return err
+			if !model.Active(run.Status) && run.FinishedAt != "" {
+				activity.FinishedAt = run.FinishedAt
 			}
 		}
-		return backfillMessageTitles(tx)
-	})
+		if err := saveActivity(tx, activity); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func requestActivity(tx *sql.Tx, request model.Request) error {

@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -17,7 +16,7 @@ import (
 
 	"lever/internal/model"
 	"lever/internal/plugin"
-	_ "modernc.org/sqlite"
+	"lever/internal/sqlitedb"
 )
 
 const (
@@ -60,16 +59,13 @@ func openArchiveReadOnly(ctx context.Context, archiveDir string) (*sql.DB, error
 	if info.IsDir() {
 		return nil, os.ErrNotExist
 	}
-	uri := url.URL{
-		Scheme:   "file",
-		Path:     filepath.ToSlash(dbPath),
-		RawQuery: "mode=ro&_pragma=busy_timeout(2000)&_pragma=query_only(1)",
-	}
-	db, err := sql.Open("sqlite", uri.String())
+	db, err := sqlitedb.OpenReader(dbPath, sqlitedb.OpenOptions{
+		BusyTimeout: 2 * time.Second,
+		ReadMaxOpen: 1,
+	})
 	if err != nil {
 		return nil, err
 	}
-	db.SetMaxOpenConns(1)
 	if err := db.PingContext(ctx); err != nil {
 		_ = db.Close()
 		return nil, err

@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/url"
-	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -14,7 +13,7 @@ import (
 	"unicode/utf8"
 
 	"lever/internal/model"
-	_ "modernc.org/sqlite"
+	"lever/internal/sqlitedb"
 )
 
 // Offline fallback mapping for Antigravity model enum IDs (cross-checked with t3code/ccusage).
@@ -316,31 +315,7 @@ func decodeAgyMetadata(raw []byte, isStep bool) (agyMetadata, error) {
 }
 
 func openReadOnlySQLite(path string) (*sql.DB, error) {
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return nil, err
-	}
-	slash := filepath.ToSlash(abs)
-	if !strings.HasPrefix(slash, "/") {
-		slash = "/" + slash
-	}
-	// If no non-empty WAL file exists, open with immutable=1 to avoid WAL/shm
-	// locking overhead and allow reading WAL-mode DBs whose -shm was cleaned up.
-	query := "mode=ro&_pragma=busy_timeout(100)&_pragma=query_only(1)"
-	if wfi, err := os.Stat(abs + "-wal"); err != nil || wfi.Size() == 0 {
-		query = "mode=ro&immutable=1&_pragma=query_only(1)"
-	}
-	uri := url.URL{
-		Scheme:   "file",
-		Path:     slash,
-		RawQuery: query,
-	}
-	db, err := sql.Open("sqlite", uri.String())
-	if err != nil {
-		return nil, err
-	}
-	db.SetMaxOpenConns(1)
-	return db, nil
+	return sqlitedb.OpenExternalReadOnly(path, 100*time.Millisecond)
 }
 
 type agySummaryMeta struct {

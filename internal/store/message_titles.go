@@ -245,10 +245,6 @@ WHERE id=? AND kind='main' AND activity IS NOT NULL`, title, run.SessionID); err
 
 // The original full input is needed to resolve markup that crossed the old title limit.
 func backfillMessageTitles(tx *sql.Tx) error {
-	var version int
-	if err := tx.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version >= 6 {
-		return err
-	}
 	rows, err := tx.Query(`
 WITH titles(kind, id, title, root) AS (
   SELECT 'chat', c.id, json_extract(c.data,'$.title'), (
@@ -310,6 +306,5 @@ SELECT t.kind,t.id,t.title,json_object(
 			return err
 		}
 	}
-	_, err = tx.Exec("PRAGMA user_version=6")
-	return err
+	return nil
 }

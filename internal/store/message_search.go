@@ -149,10 +149,7 @@ CREATE TRIGGER IF NOT EXISTS runs_bd_messages BEFORE DELETE ON runs BEGIN
   DELETE FROM run_messages WHERE run_id = old.id;
 END;`
 
-func (s *Store) initMessageSearch() error {
-	ctx := context.Background()
-	return s.Write(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.Exec(`
+const messageSearchDDL = `
 CREATE TABLE IF NOT EXISTS run_messages (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
@@ -180,105 +177,107 @@ CREATE VIRTUAL TABLE IF NOT EXISTS run_messages_fts USING fts5(
   content='run_messages',
   content_rowid='id',
   tokenize='trigram'
-);`); err != nil {
-			return err
-		}
-		var done string
-		if err := tx.QueryRow("SELECT value FROM settings WHERE key=?", messageSearchIndexedFlag).Scan(&done); err == nil && done == "1" {
-			_, err := tx.Exec(messageSearchTriggersSQL)
-			return err
-		} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return err
-		}
-		// Drop triggers before bulk backfill so FTS5 is built in a single compact
-		// rebuild pass instead of per-row segment merges.
-		if _, err := tx.Exec(`
+);`
+
+func initMessageSearchTx(ctx context.Context, tx *sql.Tx) error {
+	if _, err := tx.ExecContext(ctx, messageSearchDDL); err != nil {
+		return err
+	}
+	var done string
+	if err := tx.QueryRowContext(ctx, "SELECT value FROM settings WHERE key=?", messageSearchIndexedFlag).Scan(&done); err == nil && done == "1" {
+		_, err := tx.ExecContext(ctx, messageSearchTriggersSQL)
+		return err
+	} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	// Drop triggers before bulk backfill so FTS5 is built in a single compact
+	// rebuild pass instead of per-row segment merges.
+	if _, err := tx.ExecContext(ctx, `
 DROP TRIGGER IF EXISTS run_messages_ai;
 DROP TRIGGER IF EXISTS run_messages_ad;
 DROP TRIGGER IF EXISTS run_messages_au;
 DROP TRIGGER IF EXISTS runs_bd_messages;
 DELETE FROM run_messages;`); err != nil {
-			return err
-		}
-		stmt, err := tx.Prepare(`INSERT INTO run_messages(
+		return err
+	}
+	stmt, err := tx.PrepareContext(ctx, `INSERT INTO run_messages(
   run_id, session_id, chat_id, agent_id, position, ordinal, item_id, role, status, created_at, comparison_id, text
 ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`)
-		if err != nil {
-			return err
-		}
-		defer stmt.Close()
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
 
-		type rawRow struct {
-			sequence  int64
-			position  int64
-			runID     string
-			sessionID string
-			chatID    string
-			agentID   string
-			status    string
-			data      string
-		}
-		const batchSize = 200
-		var lastSeq int64
-		for {
-			rows, err := tx.QueryContext(ctx, `SELECT sequence, position, id, session_id, chat_id, agent_id, status, data
+	type rawRow struct {
+		sequence  int64
+		position  int64
+		runID     string
+		sessionID string
+		chatID    string
+		agentID   string
+		status    string
+		data      string
+	}
+	const batchSize = 200
+	var lastSeq int64
+	for {
+		rows, err := tx.QueryContext(ctx, `SELECT sequence, position, id, session_id, chat_id, agent_id, status, data
 FROM runs
 WHERE sequence > ? AND position IS NOT NULL AND status NOT IN ('queued','steering','steered','cancelled')
 ORDER BY sequence ASC
 LIMIT ?`, lastSeq, batchSize)
-			if err != nil {
-				return err
-			}
-			var batch []rawRow
-			for rows.Next() {
-				var r rawRow
-				if err := rows.Scan(&r.sequence, &r.position, &r.runID, &r.sessionID, &r.chatID, &r.agentID, &r.status, &r.data); err != nil {
-					rows.Close()
-					return err
-				}
-				batch = append(batch, r)
-			}
-			if err := rows.Err(); err != nil {
+		if err != nil {
+			return err
+		}
+		var batch []rawRow
+		for rows.Next() {
+			var r rawRow
+			if err := rows.Scan(&r.sequence, &r.position, &r.runID, &r.sessionID, &r.chatID, &r.agentID, &r.status, &r.data); err != nil {
 				rows.Close()
 				return err
 			}
-			if err := rows.Close(); err != nil {
+			batch = append(batch, r)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		if len(batch) == 0 {
+			break
+		}
+		for _, row := range batch {
+			lastSeq = row.sequence
+			var payload runSearchPayload
+			if err := json.Unmarshal([]byte(row.data), &payload); err != nil {
 				return err
 			}
-			if len(batch) == 0 {
-				break
+			if payload.Superseded || !searchableRunStatus(row.status) {
+				continue
 			}
-			for _, row := range batch {
-				lastSeq = row.sequence
-				var payload runSearchPayload
-				if err := json.Unmarshal([]byte(row.data), &payload); err != nil {
+			for _, msg := range extractPayloadMessages(payload) {
+				if _, err := stmt.Exec(
+					row.runID, row.sessionID, row.chatID, row.agentID, row.position,
+					msg.ordinal, msg.itemID, msg.role, row.status, msg.createdAt, payload.ComparisonID, msg.text,
+				); err != nil {
 					return err
 				}
-				if payload.Superseded || !searchableRunStatus(row.status) {
-					continue
-				}
-				for _, msg := range extractPayloadMessages(payload) {
-					if _, err := stmt.Exec(
-						row.runID, row.sessionID, row.chatID, row.agentID, row.position,
-						msg.ordinal, msg.itemID, msg.role, row.status, msg.createdAt, payload.ComparisonID, msg.text,
-					); err != nil {
-						return err
-					}
-				}
-			}
-			if len(batch) < batchSize {
-				break
 			}
 		}
-		if _, err := tx.Exec(`INSERT INTO run_messages_fts(run_messages_fts) VALUES('rebuild')`); err != nil {
-			return err
+		if len(batch) < batchSize {
+			break
 		}
-		if _, err := tx.Exec(messageSearchTriggersSQL); err != nil {
-			return err
-		}
-		_, err = tx.Exec("INSERT INTO settings(key,value) VALUES(?,'1') ON CONFLICT(key) DO UPDATE SET value='1'", messageSearchIndexedFlag)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO run_messages_fts(run_messages_fts) VALUES('rebuild')`); err != nil {
 		return err
-	})
+	}
+	if _, err := tx.ExecContext(ctx, messageSearchTriggersSQL); err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, "INSERT INTO settings(key,value) VALUES(?,'1') ON CONFLICT(key) DO UPDATE SET value='1'", messageSearchIndexedFlag)
+	return err
 }
 
 func insertRunMessages(tx *sql.Tx, run model.Run, position int64, msgs []runMessageRow) error {

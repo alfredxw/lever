@@ -258,7 +258,7 @@ func TestMessageSearchBackfillOnUpgradeAndConcurrentReadDB(t *testing.T) {
 	}
 
 	// Simulate an existing pre-index database: clear run_messages and the indexed flag.
-	if _, err := s.DB.Exec(`DELETE FROM run_messages; DELETE FROM settings WHERE key=?`, messageSearchIndexedFlag); err != nil {
+	if _, err := s.DB.Exec(`DELETE FROM run_messages; DELETE FROM settings WHERE key=?; PRAGMA user_version=6;`, messageSearchIndexedFlag); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Close(); err != nil {

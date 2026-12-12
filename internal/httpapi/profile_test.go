@@ -430,6 +430,10 @@ func TestLegacyProfilesUpgradeWithoutChangingSessionSettings(t *testing.T) {
 			if _, err := f.a.Store.DB.Exec(`UPDATE agents SET data=json_set(data,'$.revision',3) WHERE id=?`, agent.ID); err != nil {
 				t.Fatal(err)
 			}
+			// Simulate a pre-v0.5 database schema version so legacy profile upgrade runs on reopen.
+			if _, err := f.a.Store.DB.Exec(`DELETE FROM schema_migrations; PRAGMA user_version=0;`); err != nil {
+				t.Fatal(err)
+			}
 			other := "claude"
 			if runtime == "claude" {
 				other = "codex"

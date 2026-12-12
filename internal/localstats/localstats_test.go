@@ -14,7 +14,7 @@ import (
 	"lever/internal/model"
 	"lever/internal/store"
 
-	_ "modernc.org/sqlite"
+	_ "lever/internal/sqlitedb"
 )
 
 func TestPricingAndSavings(t *testing.T) {

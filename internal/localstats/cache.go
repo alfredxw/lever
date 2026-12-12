@@ -4,14 +4,13 @@ import (
 	"bytes"
 	"database/sql"
 	"encoding/gob"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
-	_ "modernc.org/sqlite"
+	"lever/internal/sqlitedb"
 )
 
 const cacheSchemaVersion = 2
@@ -42,25 +41,16 @@ func openDiskCache(stateDir string) (*diskCache, error) {
 	if err := os.MkdirAll(stateDir, 0o700); err != nil {
 		return nil, err
 	}
-	abs, err := filepath.Abs(filepath.Join(stateDir, "local_stats_cache.db"))
-	if err != nil {
-		return nil, err
-	}
-	slash := filepath.ToSlash(abs)
-	if !strings.HasPrefix(slash, "/") {
-		slash = "/" + slash
-	}
-	uri := url.URL{
-		Scheme:   "file",
-		Path:     slash,
-		RawQuery: "_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(2000)",
-	}
-	db, err := sql.Open("sqlite", uri.String())
-	if err != nil {
-		return nil, err
-	}
-	db.SetMaxOpenConns(1)
-	_, err = db.Exec(`
+	dbPath := filepath.Join(stateDir, "local_stats_cache.db")
+	open := func() (*sql.DB, error) {
+		db, err := sqlitedb.OpenWriter(dbPath, sqlitedb.OpenOptions{
+			BusyTimeout:        2 * time.Second,
+			DisableForeignKeys: true,
+		})
+		if err != nil {
+			return nil, err
+		}
+		_, err = db.Exec(`
 		CREATE TABLE IF NOT EXISTS file_cache (
 			path TEXT PRIMARY KEY,
 			schema_ver INTEGER NOT NULL,
@@ -80,8 +70,21 @@ func openDiskCache(stateDir string) (*diskCache, error) {
 			payload BLOB NOT NULL
 		);
 	`)
+		if err != nil {
+			_ = db.Close()
+			return nil, err
+		}
+		return db, nil
+	}
+	db, err := open()
+	if err != nil && sqlitedb.IsCorruptionError(err) {
+		// local_stats_cache.db is a purely rebuildable cache; recreate it cleanly if damaged.
+		for _, suffix := range []string{"", "-wal", "-shm"} {
+			_ = os.Remove(dbPath + suffix)
+		}
+		db, err = open()
+	}
 	if err != nil {
-		_ = db.Close()
 		return nil, err
 	}
 	return &diskCache{db: db}, nil
@@ -98,6 +101,7 @@ func (c *diskCache) close() {
 	}
 	c.closed = true
 	if c.db != nil {
+		sqlitedb.Optimize(c.db)
 		_ = c.db.Close()
 		c.db = nil
 	}

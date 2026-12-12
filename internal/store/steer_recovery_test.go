@@ -59,6 +59,7 @@ func TestOpenDropsLegacyRuntimeHostTables(t *testing.T) {
 		INSERT INTO runtime_hosts(run_id, input) VALUES('legacy-run', '{}');
 		INSERT INTO runtime_events(run_id, kind, data) VALUES('legacy-run', 'item', '{}');
 		INSERT INTO runtime_commands(run_id, id, kind, data) VALUES('legacy-run', 'cmd-1', 'steer', '{}');
+		PRAGMA user_version=5;
 	`); err != nil {
 		_ = s.Close()
 		t.Fatal(err)

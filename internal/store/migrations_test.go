@@ -1,0 +1,72 @@
+package store
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"lever/internal/sqlitedb"
+)
+
+func TestStoreSchemaVersionUpgradeAndDowngradeGuard(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ver int
+	if err := s.DB.QueryRow("PRAGMA user_version").Scan(&ver); err != nil || ver != CurrentSchemaVersion {
+		t.Fatalf("fresh user_version = %d (%v), want %d", ver, err, CurrentSchemaVersion)
+	}
+
+	// Simulate a v0.5.0 database (user_version=6) with legacy peer_clock and
+	// without provider_catalogs.updated_at.
+	if _, err := s.DB.Exec(`
+CREATE TABLE peer_clock(hub TEXT, space TEXT, seq INTEGER);
+DROP TABLE provider_catalogs;
+CREATE TABLE provider_catalogs(
+  provider_id TEXT NOT NULL REFERENCES providers(id) ON DELETE CASCADE,
+  config_dir TEXT NOT NULL, cwd TEXT NOT NULL, data TEXT NOT NULL,
+  PRIMARY KEY(provider_id,config_dir,cwd)
+);
+DELETE FROM schema_migrations;
+PRAGMA user_version=6;`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	var steps []sqlitedb.MigrationProgress
+	upgraded, err := OpenWithOptions(dir, OpenOptions{
+		OnMigrationProgress: func(p sqlitedb.MigrationProgress) { steps = append(steps, p) },
+	})
+	if err != nil {
+		t.Fatalf("upgrade from v6: %v", err)
+	}
+	if len(steps) != 1 || steps[0].Version != CurrentSchemaVersion {
+		t.Fatalf("unexpected migration progress: %+v", steps)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "lever.db.pre-v7.bak")); err != nil {
+		t.Fatalf("expected pre-migration backup snapshot: %v", err)
+	}
+	if hasPeerClock, err := TableExists(upgraded.DB, "peer_clock"); err != nil || hasPeerClock {
+		t.Fatalf("expected peer_clock dropped: exists=%v err=%v", hasPeerClock, err)
+	}
+	var hasUpdatedAt bool
+	if err := upgraded.DB.QueryRow("SELECT EXISTS(SELECT 1 FROM pragma_table_info('provider_catalogs') WHERE name='updated_at')").Scan(&hasUpdatedAt); err != nil || !hasUpdatedAt {
+		t.Fatalf("expected provider_catalogs.updated_at column: exists=%v err=%v", hasUpdatedAt, err)
+	}
+
+	// Simulate downgrade: bump schema version above binary support and verify fail-closed.
+	if _, err := upgraded.DB.Exec("PRAGMA user_version=99"); err != nil {
+		t.Fatal(err)
+	}
+	if err := upgraded.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(dir); !errors.Is(err, sqlitedb.ErrSchemaTooNew) {
+		t.Fatalf("expected ErrSchemaTooNew on future DB, got %v", err)
+	}
+}

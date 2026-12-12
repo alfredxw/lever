@@ -192,7 +192,7 @@ func TestActivityBackfillsExistingHistoryOnce(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := s.DB.Exec("UPDATE sessions SET activity=NULL"); err != nil {
+	if _, err := s.DB.Exec("UPDATE sessions SET activity=NULL; PRAGMA user_version=5;"); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Close(); err != nil {

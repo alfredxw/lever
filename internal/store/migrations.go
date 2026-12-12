@@ -1,0 +1,723 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+
+	"lever/internal/sqlitedb"
+)
+
+// CurrentSchemaVersion is the current lever.db schema version.
+// Version 6 was previously stamped by legacy message-title backfill; version 7
+// is the first unified numbered migration managed by internal/sqlitedb.
+const CurrentSchemaVersion = 7
+
+// OpenOptions customizes Store.OpenWithOptions behavior.
+type OpenOptions struct {
+	OnMigrationProgress func(sqlitedb.MigrationProgress)
+}
+
+func storeMigrateOptions(dbPath string, onProgress func(sqlitedb.MigrationProgress)) sqlitedb.MigrateOptions {
+	return sqlitedb.MigrateOptions{
+		Label:        "Lever",
+		DBPath:       dbPath,
+		FreshVersion: CurrentSchemaVersion,
+		FreshName:    "init_v7",
+		InitFresh:    initFreshStore,
+		Migrations: []sqlitedb.Migration{
+			{
+				Version:            6,
+				Name:               "legacy_v0_5_baseline",
+				DisableForeignKeys: true,
+				Up:                 migrateLegacyV05Baseline,
+			},
+			{
+				Version: 7,
+				Name:    "v0_6_unified_storage",
+				Up:      migrateV06UnifiedStorage,
+			},
+		},
+		OnProgress: onProgress,
+	}
+}
+
+func initFreshStore(ctx context.Context, tx *sql.Tx) error {
+	if _, err := tx.ExecContext(ctx, freshStoreDDL); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, remoteCoreSchema); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, remoteViewsDDL); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, messageSearchDDL); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, messageSearchTriggersSQL); err != nil {
+		return err
+	}
+	return nil
+}
+
+// migrateLegacyV05Baseline upgrades pre-v0.5 databases (user_version < 6) up
+// through the v0.5 schema baseline, including note_handovers nullability,
+// task_sources CHECK widening, runs.position, activity backfill, and title repair.
+func migrateLegacyV05Baseline(ctx context.Context, tx *sql.Tx) error {
+	if err := applyLegacyCoreSchema(ctx, tx); err != nil {
+		return err
+	}
+	if err := upgradeTaskSourcesForIssuesTx(ctx, tx); err != nil {
+		return err
+	}
+	if err := backfillActivityTx(ctx, tx); err != nil {
+		return err
+	}
+	return backfillMessageTitles(tx)
+}
+
+// migrateV06UnifiedStorage upgrades v0.5.x (user_version = 6) and older
+// databases to the unified v0.6 schema: late additive columns, unified issues,
+// remote schema & legacy peer checkpoint cleanup, tool output offload, and
+// message FTS5 indexing.
+func migrateV06UnifiedStorage(ctx context.Context, tx *sql.Tx) error {
+	if err := addStoreColumns(tx); err != nil {
+		return err
+	}
+	if err := createWorksIssuesIndexes(tx); err != nil {
+		return err
+	}
+	if err := migrateWorksToUnifiedIssuesTx(ctx, tx); err != nil {
+		return err
+	}
+	if err := initRemoteSchemaTx(ctx, tx); err != nil {
+		return err
+	}
+	if err := extractToolOutputsTx(ctx, tx); err != nil {
+		return err
+	}
+	return initMessageSearchTx(ctx, tx)
+}
+
+func applyLegacyCoreSchema(ctx context.Context, tx *sql.Tx) error {
+	if _, err := tx.ExecContext(ctx, legacyCoreSchemaDDL); err != nil {
+		return err
+	}
+	if err := addStoreColumns(tx); err != nil {
+		return err
+	}
+	if err := createWorksIssuesIndexes(tx); err != nil {
+		return err
+	}
+	var requiresAgent bool
+	if err := tx.QueryRowContext(ctx, `SELECT "notnull" FROM pragma_table_info('note_handovers') WHERE name='agent_id'`).Scan(&requiresAgent); err != nil {
+		return err
+	}
+	if requiresAgent {
+		if _, err := tx.ExecContext(ctx, "ALTER TABLE note_handovers ALTER COLUMN agent_id DROP NOT NULL"); err != nil {
+			return err
+		}
+	}
+	var hasSyncKind bool
+	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('task_sources') WHERE name='sync_kind')").Scan(&hasSyncKind); err != nil {
+		return err
+	}
+	if !hasSyncKind {
+		if _, err := tx.ExecContext(ctx, "ALTER TABLE task_sources ADD COLUMN "+taskSourceSyncKindColumn); err != nil {
+			return err
+		}
+	}
+	var hasPosition bool
+	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pragma_table_xinfo('runs') WHERE name='position')").Scan(&hasPosition); err != nil {
+		return err
+	}
+	if !hasPosition {
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE runs ADD COLUMN position INTEGER GENERATED ALWAYS AS (
+  CASE WHEN json_extract(data,'$.superseded') THEN NULL
+  ELSE COALESCE(NULLIF(json_extract(data,'$.sequence'),0),sequence) END
+) VIRTUAL`); err != nil {
+			return err
+		}
+	}
+	_, err := tx.ExecContext(ctx, corePositionIndexesDDL)
+	return err
+}
+
+const corePositionIndexesDDL = `DROP INDEX IF EXISTS automation_slot;
+CREATE UNIQUE INDEX IF NOT EXISTS automation_slot_target ON automation_runs(automation_id, target_id, planned_at)
+  WHERE trigger='schedule';
+CREATE INDEX IF NOT EXISTS session_run_positions ON runs(session_id, position);
+CREATE UNIQUE INDEX IF NOT EXISTS chat_run_positions ON runs(chat_id, position);
+CREATE INDEX IF NOT EXISTS agent_run_positions ON runs(agent_id, position);
+CREATE INDEX IF NOT EXISTS chat_title_runs ON chats(title_run_id) WHERE title_run_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS comparison_runs ON runs(session_id, sequence) WHERE json_type(data,'$.comparisonId') = 'text';`
+
+const freshStoreDDL = `
+CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+INSERT INTO settings(key,value) VALUES
+  ('` + StarterAgentPending + `','1'),
+  ('` + PermissionSetupPending + `','1'),
+  ('` + WorksIssuesMigratedKey + `','1'),
+  ('` + toolOutputsExtractedFlag + `','2'),
+  ('` + messageSearchIndexedFlag + `','1');
+CREATE TABLE agents(id TEXT PRIMARY KEY, data TEXT NOT NULL);
+CREATE TABLE projects(id TEXT PRIMARY KEY, data TEXT NOT NULL);
+CREATE TABLE skill_directories(path TEXT PRIMARY KEY);
+CREATE TABLE removed_skill_directories(path TEXT PRIMARY KEY);
+CREATE TABLE skill_subscriptions(id TEXT PRIMARY KEY, data TEXT NOT NULL);
+CREATE TABLE working_copies(id TEXT PRIMARY KEY, agent_id TEXT NOT NULL REFERENCES agents(id), data TEXT NOT NULL);
+CREATE INDEX agent_working_copies ON working_copies(agent_id);
+CREATE TABLE project_working_copies(id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, data TEXT NOT NULL);
+CREATE INDEX project_working_copies_project ON project_working_copies(project_id);
+CREATE TABLE worktrees(
+  id TEXT PRIMARY KEY, agent_id TEXT NOT NULL REFERENCES agents(id),
+  source TEXT NOT NULL, path TEXT NOT NULL, data TEXT NOT NULL,
+  UNIQUE(agent_id,source,path)
+);
+CREATE TABLE project_worktrees(
+  id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  source TEXT NOT NULL, path TEXT NOT NULL, data TEXT NOT NULL,
+  UNIQUE(project_id,source,path)
+);
+CREATE TABLE providers(id TEXT PRIMARY KEY, data TEXT NOT NULL);
+CREATE TABLE provider_catalogs(
+  provider_id TEXT NOT NULL REFERENCES providers(id) ON DELETE CASCADE,
+  config_dir TEXT NOT NULL, cwd TEXT NOT NULL, data TEXT NOT NULL,
+  updated_at INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(provider_id,config_dir,cwd)
+);
+CREATE TABLE provider_usage(
+  provider_id TEXT NOT NULL REFERENCES providers(id) ON DELETE CASCADE,
+  config_dir TEXT NOT NULL, data TEXT NOT NULL,
+  PRIMARY KEY(provider_id,config_dir)
+);
+CREATE TABLE plugins(id TEXT PRIMARY KEY, data TEXT NOT NULL);
+CREATE TABLE mcp_servers(id TEXT PRIMARY KEY, data TEXT NOT NULL);
+CREATE TABLE text_generators(id TEXT PRIMARY KEY, data TEXT NOT NULL);
+CREATE TABLE plugin_kv(
+  plugin_id TEXT NOT NULL REFERENCES plugins(id) ON DELETE CASCADE,
+  key TEXT NOT NULL,
+  value TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY(plugin_id,key)
+);
+CREATE TABLE chats(
+  id TEXT PRIMARY KEY,
+  agent_id TEXT NOT NULL REFERENCES agents(id),
+  data TEXT NOT NULL,
+  title_run_id TEXT
+);
+CREATE UNIQUE INDEX chat_task ON chats(json_extract(data,'$.taskId')) WHERE json_type(data,'$.taskId') = 'text';
+CREATE UNIQUE INDEX note_chat ON chats(agent_id,json_extract(data,'$.noteId')) WHERE json_type(data,'$.noteId')='text';
+CREATE UNIQUE INDEX task_source_chat ON chats(agent_id,json_extract(data,'$.taskSourceId')) WHERE json_type(data,'$.taskSourceId')='text';
+CREATE UNIQUE INDEX work_item_chat ON chats(agent_id) WHERE json_extract(data,'$.source')='workItem';
+CREATE UNIQUE INDEX works_chat ON chats(agent_id) WHERE json_extract(data,'$.source')='works';
+CREATE UNIQUE INDEX delegation_group_chat ON chats(agent_id,json_extract(data,'$.delegationGroup'),COALESCE(json_extract(data,'$.sharedScope.hubId'),''),COALESCE(json_extract(data,'$.sharedScope.spaceId'),'')) WHERE json_type(data,'$.delegationGroup')='text' AND json_extract(data,'$.delegationGroup')<>'';
+CREATE INDEX chat_title_runs ON chats(title_run_id) WHERE title_run_id IS NOT NULL;
+CREATE TABLE note_handovers(
+  note_id TEXT PRIMARY KEY,
+  agent_id TEXT REFERENCES agents(id) ON DELETE CASCADE,
+  chat_id TEXT REFERENCES chats(id) ON DELETE SET NULL,
+  one_click INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE task_views(id TEXT PRIMARY KEY, data TEXT NOT NULL);
+CREATE TABLE task_sources(
+  id TEXT PRIMARY KEY,
+  plugin_id TEXT NOT NULL REFERENCES plugins(id),
+  contribution_id TEXT NOT NULL,
+  target_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  summary TEXT NOT NULL DEFAULT '',
+  ` + taskSourceSyncKindColumn + `,
+  intake_mode TEXT NOT NULL DEFAULT 'triage' CHECK(intake_mode IN ('triage','todo','auto_assign')),
+  default_agent_id TEXT REFERENCES agents(id) ON DELETE SET NULL,
+  auto_queue INTEGER NOT NULL DEFAULT 0,
+  safe_plan_only INTEGER NOT NULL DEFAULT 1,
+  config_json TEXT NOT NULL DEFAULT 'null',
+  status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','paused','removed')),
+  cursor TEXT NOT NULL DEFAULT '',
+  last_synced_at INTEGER NOT NULL DEFAULT 0,
+  next_sync_at INTEGER NOT NULL DEFAULT 0,
+  error TEXT NOT NULL DEFAULT '',
+  lark_section_ids TEXT NOT NULL DEFAULT '[]',
+  lark_excluded_task_ids TEXT NOT NULL DEFAULT '[]',
+  lark_filters TEXT NOT NULL DEFAULT 'null',
+  UNIQUE(plugin_id, contribution_id, target_id)
+);
+CREATE TABLE sessions(
+  id TEXT PRIMARY KEY,
+  chat_id TEXT NOT NULL REFERENCES chats(id),
+  kind TEXT NOT NULL CHECK(kind IN ('main','topic')),
+  data TEXT NOT NULL,
+  title_run_id TEXT,
+  activity TEXT
+);
+CREATE INDEX sessions_chat ON sessions(chat_id);
+CREATE UNIQUE INDEX one_main ON sessions(chat_id) WHERE kind='main';
+CREATE INDEX chat_topics ON sessions(chat_id) WHERE kind='topic';
+CREATE UNIQUE INDEX topic_task ON sessions(json_extract(data,'$.taskId'))
+  WHERE kind='topic' AND json_type(data,'$.taskId')='text';
+CREATE UNIQUE INDEX one_topic_per_source ON sessions(json_extract(data,'$.sourceRunId'))
+  WHERE kind='topic' AND json_extract(data,'$.sourceRunId') IS NOT NULL;
+CREATE TABLE runs(
+  sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  session_id TEXT NOT NULL REFERENCES sessions(id),
+  chat_id TEXT NOT NULL REFERENCES chats(id),
+  agent_id TEXT NOT NULL REFERENCES agents(id),
+  command_id TEXT NOT NULL UNIQUE,
+  input_hash TEXT NOT NULL,
+  status TEXT NOT NULL,
+  data TEXT NOT NULL,
+  position INTEGER GENERATED ALWAYS AS (
+    CASE WHEN json_extract(data,'$.superseded') THEN NULL
+    ELSE COALESCE(NULLIF(json_extract(data,'$.sequence'),0),sequence) END
+  ) VIRTUAL
+);
+CREATE TABLE run_turn_diffs(run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE, patch TEXT NOT NULL);
+CREATE TABLE run_tool_outputs(
+  run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  item_id TEXT NOT NULL,
+  text TEXT NOT NULL,
+  PRIMARY KEY(run_id, item_id)
+);
+CREATE INDEX session_runs ON runs(session_id, sequence);
+CREATE INDEX chat_runs ON runs(chat_id, sequence);
+CREATE INDEX session_run_positions ON runs(session_id, position);
+CREATE UNIQUE INDEX chat_run_positions ON runs(chat_id, position);
+CREATE INDEX agent_run_positions ON runs(agent_id, position);
+CREATE INDEX comparison_runs ON runs(session_id, sequence) WHERE json_type(data,'$.comparisonId') = 'text';
+CREATE INDEX active_runs ON runs(sequence)
+  WHERE status IN ('starting','running','waiting_user','cancelling','unknown','queued');
+CREATE UNIQUE INDEX paused_runs ON runs(session_id) WHERE status='paused';
+CREATE INDEX runs_status_finished ON runs(status,coalesce(json_extract(data,'$.finishedAt'),''));
+` + worksIssuesDDL + `
+CREATE INDEX issues_status ON issues(status) WHERE deleted=0;
+CREATE INDEX issues_due ON issues(due_at) WHERE due_at>0 AND deleted=0;
+CREATE TABLE comparisons(id TEXT PRIMARY KEY, chat_id TEXT NOT NULL REFERENCES chats(id), position INTEGER NOT NULL, command_id TEXT NOT NULL UNIQUE, input_hash TEXT NOT NULL, data TEXT NOT NULL, UNIQUE(chat_id,position));
+CREATE TABLE run_dependencies(
+  run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  after_run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  PRIMARY KEY(run_id, after_run_id)
+);
+CREATE INDEX run_dependencies_after ON run_dependencies(after_run_id);
+CREATE TABLE automations(
+  id TEXT PRIMARY KEY, data TEXT NOT NULL,
+  state TEXT NOT NULL CHECK(state IN ('active','paused','archived')),
+  next_at INTEGER, event_token TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '',
+  bound_chat_id TEXT REFERENCES chats(id),
+  bound_chats TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX automation_due ON automations(next_at) WHERE state='active';
+CREATE TABLE automation_runs(
+  id TEXT PRIMARY KEY, automation_id TEXT NOT NULL REFERENCES automations(id), name TEXT NOT NULL,
+  trigger TEXT NOT NULL CHECK(trigger IN ('schedule','event','manual')),
+  planned_at INTEGER, created_at TEXT NOT NULL, event_count INTEGER NOT NULL DEFAULT 0,
+  run_id TEXT UNIQUE REFERENCES runs(id) ON DELETE SET NULL,
+  status TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '', done INTEGER NOT NULL DEFAULT 0,
+  work_item INTEGER NOT NULL DEFAULT 1,
+  target_id TEXT NOT NULL DEFAULT '',
+  agent_id TEXT NOT NULL DEFAULT '',
+  event_payload TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX automation_history ON automation_runs(automation_id);
+CREATE UNIQUE INDEX automation_slot_target ON automation_runs(automation_id, target_id, planned_at)
+  WHERE trigger='schedule';
+CREATE TABLE automation_events(
+  id INTEGER PRIMARY KEY, automation_id TEXT NOT NULL REFERENCES automations(id),
+  event_key TEXT, payload TEXT, UNIQUE(automation_id, event_key)
+);
+CREATE INDEX automation_pending_events ON automation_events(automation_id, id)
+  WHERE payload IS NOT NULL;
+CREATE TABLE automation_event_sources(
+  automation_id TEXT PRIMARY KEY REFERENCES automations(id),
+  secret_id TEXT NOT NULL DEFAULT '', secret_fields TEXT NOT NULL DEFAULT '[]',
+  cursor TEXT NOT NULL DEFAULT '', poll_at INTEGER NOT NULL DEFAULT 0,
+  error TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE channel_connections(kind TEXT PRIMARY KEY, data TEXT NOT NULL);
+CREATE TABLE channel_routes(
+  channel TEXT NOT NULL,
+  bot_id TEXT NOT NULL,
+  route_kind TEXT NOT NULL CHECK(route_kind IN ('chat','session')),
+  route_key TEXT NOT NULL,
+  chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+  session_id TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY(channel, bot_id, route_kind, route_key)
+);
+CREATE INDEX channel_routes_session ON channel_routes(session_id) WHERE session_id<>'';
+CREATE TABLE channel_deliveries(
+  run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  binding_id TEXT NOT NULL, message_id TEXT NOT NULL,
+  part TEXT NOT NULL CHECK(part IN ('answer','request')),
+  status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','sending','sent','failed','unknown','cancelled')),
+  attempts INTEGER NOT NULL DEFAULT 0,
+  next_retry_at INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(run_id, part)
+);
+CREATE INDEX pending_channel_deliveries ON channel_deliveries(binding_id, part) WHERE status='pending';
+CREATE TABLE feishu_delivery_meta(
+  run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+  data TEXT NOT NULL
+);
+CREATE TABLE personal_channel_turns(
+  run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE, binding TEXT NOT NULL, chat TEXT NOT NULL,
+  conversation TEXT NOT NULL, thread TEXT NOT NULL, command TEXT NOT NULL, signature TEXT NOT NULL,
+  answer_id TEXT NOT NULL DEFAULT '', context_ready INTEGER NOT NULL,
+  reaction TEXT NOT NULL DEFAULT '', reaction_status TEXT NOT NULL DEFAULT '',
+  chat_name TEXT NOT NULL DEFAULT '',
+  reply_mode TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX personal_channel_conversation ON personal_channel_turns(binding,chat,conversation);
+CREATE INDEX personal_channel_answer ON personal_channel_turns(binding,chat,answer_id) WHERE answer_id<>'';
+CREATE TABLE personal_channel_chats(
+  binding TEXT NOT NULL,
+  agent_id TEXT NOT NULL REFERENCES agents(id),
+  scope TEXT NOT NULL,
+  chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+  PRIMARY KEY(binding, agent_id, scope)
+);
+CREATE TABLE attachments(id TEXT PRIMARY KEY, chat_id TEXT NOT NULL REFERENCES chats(id), data TEXT NOT NULL);
+CREATE TABLE draft_attachments(id TEXT PRIMARY KEY, agent_id TEXT NOT NULL REFERENCES agents(id), data TEXT NOT NULL);
+CREATE TABLE run_attachments(run_id TEXT NOT NULL REFERENCES runs(id), attachment_id TEXT NOT NULL REFERENCES attachments(id), PRIMARY KEY(run_id, attachment_id));
+CREATE TABLE requests(id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), chat_id TEXT NOT NULL REFERENCES chats(id), status TEXT NOT NULL, data TEXT NOT NULL);
+CREATE INDEX requests_run_status ON requests(run_id,status);
+CREATE INDEX requests_pending_chat ON requests(chat_id) WHERE status='pending';
+CREATE TABLE delegations(id TEXT PRIMARY KEY, parent_run_id TEXT NOT NULL REFERENCES runs(id), request_key TEXT NOT NULL, input_hash TEXT NOT NULL, data TEXT NOT NULL, UNIQUE(parent_run_id, request_key));
+CREATE TABLE delegation_runs(
+  id TEXT PRIMARY KEY,
+  delegation_id TEXT NOT NULL REFERENCES delegations(id) ON DELETE CASCADE,
+  parent_session_id TEXT NOT NULL,
+  parent_run_id TEXT NOT NULL REFERENCES runs(id),
+  child_run_id TEXT NOT NULL UNIQUE REFERENCES runs(id),
+  request_key TEXT NOT NULL,
+  input_hash TEXT NOT NULL,
+  turn INTEGER NOT NULL,
+  auto_wake INTEGER NOT NULL DEFAULT 1,
+  receipt_consumed INTEGER NOT NULL DEFAULT 0,
+  wake_run_id TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  UNIQUE(parent_run_id, request_key)
+);
+CREATE INDEX delegation_runs_parent_session ON delegation_runs(parent_session_id, created_at);
+CREATE INDEX delegation_runs_delegation ON delegation_runs(delegation_id, turn);
+CREATE TABLE remote_delegation_runs(
+  id TEXT PRIMARY KEY,
+  delegation_id TEXT NOT NULL REFERENCES delegations(id) ON DELETE CASCADE,
+  parent_session_id TEXT NOT NULL,
+  parent_run_id TEXT NOT NULL REFERENCES runs(id),
+  command_id TEXT NOT NULL UNIQUE,
+  request_key TEXT NOT NULL,
+  input_hash TEXT NOT NULL,
+  turn INTEGER NOT NULL,
+  hub_id TEXT NOT NULL,
+  space_id TEXT NOT NULL,
+  device_id TEXT NOT NULL,
+  device_name TEXT NOT NULL DEFAULT '',
+  agent_id TEXT NOT NULL,
+  agent_name TEXT NOT NULL DEFAULT '',
+  title TEXT NOT NULL DEFAULT '',
+  chat_id TEXT NOT NULL DEFAULT '',
+  session_id TEXT NOT NULL DEFAULT '',
+  run_id TEXT NOT NULL DEFAULT '',
+  provider TEXT NOT NULL DEFAULT '',
+  model TEXT NOT NULL DEFAULT '',
+  working_copy_id TEXT NOT NULL DEFAULT '',
+  working_copy_name TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'starting',
+  output TEXT NOT NULL DEFAULT '',
+  summary TEXT NOT NULL DEFAULT '',
+  error TEXT NOT NULL DEFAULT '',
+  requests TEXT NOT NULL DEFAULT '[]',
+  auto_wake INTEGER NOT NULL DEFAULT 1,
+  receipt_consumed INTEGER NOT NULL DEFAULT 0,
+  wake_run_id TEXT NOT NULL DEFAULT '',
+  pending_cancel INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(parent_run_id, request_key)
+);
+CREATE INDEX remote_delegation_runs_parent_session ON remote_delegation_runs(parent_session_id, created_at);
+CREATE INDEX remote_delegation_runs_delegation ON remote_delegation_runs(delegation_id, turn);
+CREATE INDEX remote_delegation_runs_active ON remote_delegation_runs(status, pending_cancel);
+CREATE TABLE events(sequence INTEGER PRIMARY KEY AUTOINCREMENT, data TEXT NOT NULL);
+CREATE TABLE script_decisions(
+  id TEXT PRIMARY KEY,
+  ref TEXT UNIQUE,
+  status TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  data TEXT NOT NULL
+);
+CREATE INDEX script_decisions_status ON script_decisions(status, created_at);
+`
+
+const legacyCoreSchemaDDL = `
+CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+INSERT OR IGNORE INTO settings(key,value) SELECT '` + StarterAgentPending + `','1'
+WHERE NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='agents');
+INSERT OR IGNORE INTO settings(key,value) SELECT '` + PermissionSetupPending + `','1'
+WHERE NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='agents');
+CREATE TABLE IF NOT EXISTS agents(id TEXT PRIMARY KEY, data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY, data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS skill_directories(path TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS removed_skill_directories(path TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS skill_subscriptions(id TEXT PRIMARY KEY, data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS working_copies(id TEXT PRIMARY KEY, agent_id TEXT NOT NULL REFERENCES agents(id), data TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS agent_working_copies ON working_copies(agent_id);
+CREATE TABLE IF NOT EXISTS project_working_copies(id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, data TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS project_working_copies_project ON project_working_copies(project_id);
+CREATE TABLE IF NOT EXISTS worktrees(
+  id TEXT PRIMARY KEY, agent_id TEXT NOT NULL REFERENCES agents(id),
+  source TEXT NOT NULL, path TEXT NOT NULL, data TEXT NOT NULL,
+  UNIQUE(agent_id,source,path)
+);
+CREATE TABLE IF NOT EXISTS project_worktrees(
+  id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  source TEXT NOT NULL, path TEXT NOT NULL, data TEXT NOT NULL,
+  UNIQUE(project_id,source,path)
+);
+CREATE TABLE IF NOT EXISTS providers(id TEXT PRIMARY KEY, data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS provider_catalogs(
+  provider_id TEXT NOT NULL REFERENCES providers(id) ON DELETE CASCADE,
+  config_dir TEXT NOT NULL, cwd TEXT NOT NULL, data TEXT NOT NULL,
+  updated_at INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(provider_id,config_dir,cwd)
+);
+CREATE TABLE IF NOT EXISTS provider_usage(
+  provider_id TEXT NOT NULL REFERENCES providers(id) ON DELETE CASCADE,
+  config_dir TEXT NOT NULL, data TEXT NOT NULL,
+  PRIMARY KEY(provider_id,config_dir)
+);
+CREATE TABLE IF NOT EXISTS plugins(id TEXT PRIMARY KEY, data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS mcp_servers(id TEXT PRIMARY KEY, data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS text_generators(id TEXT PRIMARY KEY, data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS plugin_kv(
+  plugin_id TEXT NOT NULL REFERENCES plugins(id) ON DELETE CASCADE,
+  key TEXT NOT NULL,
+  value TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY(plugin_id,key)
+);
+CREATE TABLE IF NOT EXISTS chats(id TEXT PRIMARY KEY, agent_id TEXT NOT NULL REFERENCES agents(id), data TEXT NOT NULL);
+CREATE UNIQUE INDEX IF NOT EXISTS chat_task ON chats(json_extract(data,'$.taskId')) WHERE json_type(data,'$.taskId') = 'text';
+CREATE UNIQUE INDEX IF NOT EXISTS note_chat ON chats(agent_id,json_extract(data,'$.noteId')) WHERE json_type(data,'$.noteId')='text';
+CREATE UNIQUE INDEX IF NOT EXISTS task_source_chat ON chats(agent_id,json_extract(data,'$.taskSourceId')) WHERE json_type(data,'$.taskSourceId')='text';
+CREATE UNIQUE INDEX IF NOT EXISTS work_item_chat ON chats(agent_id) WHERE json_extract(data,'$.source')='workItem';
+CREATE UNIQUE INDEX IF NOT EXISTS works_chat ON chats(agent_id) WHERE json_extract(data,'$.source')='works';
+CREATE UNIQUE INDEX IF NOT EXISTS delegation_group_chat ON chats(agent_id,json_extract(data,'$.delegationGroup'),COALESCE(json_extract(data,'$.sharedScope.hubId'),''),COALESCE(json_extract(data,'$.sharedScope.spaceId'),'')) WHERE json_type(data,'$.delegationGroup')='text' AND json_extract(data,'$.delegationGroup')<>'';
+CREATE TABLE IF NOT EXISTS note_handovers(
+  note_id TEXT PRIMARY KEY, agent_id TEXT REFERENCES agents(id) ON DELETE CASCADE, chat_id TEXT REFERENCES chats(id) ON DELETE SET NULL
+);
+CREATE TABLE IF NOT EXISTS task_views(id TEXT PRIMARY KEY, data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS task_sources(
+  id TEXT PRIMARY KEY, plugin_id TEXT NOT NULL REFERENCES plugins(id), contribution_id TEXT NOT NULL,
+  target_id TEXT NOT NULL, name TEXT NOT NULL, ` + taskSourceSyncKindColumn + `,
+  status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','paused','removed')),
+  cursor TEXT NOT NULL DEFAULT '', last_synced_at INTEGER NOT NULL DEFAULT 0,
+  next_sync_at INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '',
+  UNIQUE(plugin_id, contribution_id, target_id)
+);
+CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, chat_id TEXT NOT NULL REFERENCES chats(id), kind TEXT NOT NULL CHECK(kind IN ('main','topic')), data TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS sessions_chat ON sessions(chat_id);
+CREATE UNIQUE INDEX IF NOT EXISTS one_main ON sessions(chat_id) WHERE kind='main';
+CREATE INDEX IF NOT EXISTS chat_topics ON sessions(chat_id) WHERE kind='topic';
+CREATE UNIQUE INDEX IF NOT EXISTS topic_task ON sessions(json_extract(data,'$.taskId'))
+WHERE kind='topic' AND json_type(data,'$.taskId')='text';
+CREATE UNIQUE INDEX IF NOT EXISTS one_topic_per_source ON sessions(json_extract(data,'$.sourceRunId'))
+WHERE kind='topic' AND json_extract(data,'$.sourceRunId') IS NOT NULL;
+CREATE TABLE IF NOT EXISTS runs(sequence INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, session_id TEXT NOT NULL REFERENCES sessions(id), chat_id TEXT NOT NULL REFERENCES chats(id), agent_id TEXT NOT NULL REFERENCES agents(id), command_id TEXT NOT NULL UNIQUE, input_hash TEXT NOT NULL, status TEXT NOT NULL, data TEXT NOT NULL);
+DROP TABLE IF EXISTS runtime_events;
+DROP TABLE IF EXISTS runtime_commands;
+DROP TABLE IF EXISTS runtime_hosts;
+CREATE TABLE IF NOT EXISTS run_turn_diffs(run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE, patch TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS run_tool_outputs(
+  run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  item_id TEXT NOT NULL,
+  text TEXT NOT NULL,
+  PRIMARY KEY(run_id, item_id)
+);
+CREATE INDEX IF NOT EXISTS session_runs ON runs(session_id, sequence);
+CREATE INDEX IF NOT EXISTS chat_runs ON runs(chat_id, sequence);
+` + worksIssuesDDL + `
+CREATE TABLE IF NOT EXISTS comparisons(id TEXT PRIMARY KEY, chat_id TEXT NOT NULL REFERENCES chats(id), position INTEGER NOT NULL, command_id TEXT NOT NULL UNIQUE, input_hash TEXT NOT NULL, data TEXT NOT NULL, UNIQUE(chat_id,position));
+CREATE TABLE IF NOT EXISTS run_dependencies(
+  run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  after_run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  PRIMARY KEY(run_id, after_run_id)
+);
+CREATE INDEX IF NOT EXISTS run_dependencies_after ON run_dependencies(after_run_id);
+CREATE INDEX IF NOT EXISTS active_runs ON runs(sequence)
+  WHERE status IN ('starting','running','waiting_user','cancelling','unknown','queued');
+CREATE UNIQUE INDEX IF NOT EXISTS paused_runs ON runs(session_id) WHERE status='paused';
+CREATE TABLE IF NOT EXISTS automations(
+  id TEXT PRIMARY KEY, data TEXT NOT NULL,
+  state TEXT NOT NULL CHECK(state IN ('active','paused','archived')),
+  next_at INTEGER, event_token TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '',
+  bound_chat_id TEXT REFERENCES chats(id),
+  bound_chats TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS automation_due ON automations(next_at) WHERE state='active';
+CREATE TABLE IF NOT EXISTS automation_runs(
+  id TEXT PRIMARY KEY, automation_id TEXT NOT NULL REFERENCES automations(id), name TEXT NOT NULL,
+  trigger TEXT NOT NULL CHECK(trigger IN ('schedule','event','manual')),
+  planned_at INTEGER, created_at TEXT NOT NULL, event_count INTEGER NOT NULL DEFAULT 0,
+  run_id TEXT UNIQUE REFERENCES runs(id) ON DELETE SET NULL,
+  status TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '', done INTEGER NOT NULL DEFAULT 0,
+  work_item INTEGER NOT NULL DEFAULT 1,
+  target_id TEXT NOT NULL DEFAULT '',
+  agent_id TEXT NOT NULL DEFAULT '',
+  event_payload TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS automation_history ON automation_runs(automation_id);
+CREATE TABLE IF NOT EXISTS automation_events(
+  id INTEGER PRIMARY KEY, automation_id TEXT NOT NULL REFERENCES automations(id),
+  event_key TEXT, payload TEXT, UNIQUE(automation_id, event_key)
+);
+CREATE INDEX IF NOT EXISTS automation_pending_events ON automation_events(automation_id, id)
+  WHERE payload IS NOT NULL;
+CREATE TABLE IF NOT EXISTS automation_event_sources(
+  automation_id TEXT PRIMARY KEY REFERENCES automations(id),
+  secret_id TEXT NOT NULL DEFAULT '', secret_fields TEXT NOT NULL DEFAULT '[]',
+  cursor TEXT NOT NULL DEFAULT '', poll_at INTEGER NOT NULL DEFAULT 0,
+  error TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS channel_connections(
+  kind TEXT PRIMARY KEY, data TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS channel_routes(
+  channel TEXT NOT NULL,
+  bot_id TEXT NOT NULL,
+  route_kind TEXT NOT NULL CHECK(route_kind IN ('chat','session')),
+  route_key TEXT NOT NULL,
+  chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+  session_id TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY(channel, bot_id, route_kind, route_key)
+);
+CREATE INDEX IF NOT EXISTS channel_routes_session ON channel_routes(session_id) WHERE session_id<>'';
+CREATE TABLE IF NOT EXISTS channel_deliveries(
+  run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  binding_id TEXT NOT NULL, message_id TEXT NOT NULL,
+  part TEXT NOT NULL CHECK(part IN ('answer','request')),
+  status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','sending','sent','failed','unknown','cancelled')),
+  attempts INTEGER NOT NULL DEFAULT 0,
+  next_retry_at INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(run_id, part)
+);
+CREATE INDEX IF NOT EXISTS pending_channel_deliveries ON channel_deliveries(binding_id, part) WHERE status='pending';
+CREATE TABLE IF NOT EXISTS feishu_delivery_meta(
+  run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+  data TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS personal_channel_turns(
+  run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE, binding TEXT NOT NULL, chat TEXT NOT NULL,
+  conversation TEXT NOT NULL, thread TEXT NOT NULL, command TEXT NOT NULL, signature TEXT NOT NULL,
+  answer_id TEXT NOT NULL DEFAULT '', context_ready INTEGER NOT NULL,
+  reaction TEXT NOT NULL DEFAULT '', reaction_status TEXT NOT NULL DEFAULT '',
+  chat_name TEXT NOT NULL DEFAULT '',
+  reply_mode TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS personal_channel_conversation ON personal_channel_turns(binding,chat,conversation);
+CREATE INDEX IF NOT EXISTS personal_channel_answer ON personal_channel_turns(binding,chat,answer_id) WHERE answer_id<>'';
+CREATE TABLE IF NOT EXISTS personal_channel_chats(
+  binding TEXT NOT NULL,
+  agent_id TEXT NOT NULL REFERENCES agents(id),
+  scope TEXT NOT NULL,
+  chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+  PRIMARY KEY(binding, agent_id, scope)
+);
+CREATE TABLE IF NOT EXISTS attachments(id TEXT PRIMARY KEY, chat_id TEXT NOT NULL REFERENCES chats(id), data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS draft_attachments(id TEXT PRIMARY KEY, agent_id TEXT NOT NULL REFERENCES agents(id), data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS run_attachments(run_id TEXT NOT NULL REFERENCES runs(id), attachment_id TEXT NOT NULL REFERENCES attachments(id), PRIMARY KEY(run_id, attachment_id));
+CREATE TABLE IF NOT EXISTS requests(id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), chat_id TEXT NOT NULL REFERENCES chats(id), status TEXT NOT NULL, data TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS requests_run_status ON requests(run_id,status);
+CREATE INDEX IF NOT EXISTS requests_pending_chat ON requests(chat_id) WHERE status='pending';
+CREATE INDEX IF NOT EXISTS runs_status_finished ON runs(status,coalesce(json_extract(data,'$.finishedAt'),''));
+CREATE TABLE IF NOT EXISTS delegations(id TEXT PRIMARY KEY, parent_run_id TEXT NOT NULL REFERENCES runs(id), request_key TEXT NOT NULL, input_hash TEXT NOT NULL, data TEXT NOT NULL, UNIQUE(parent_run_id, request_key));
+CREATE TABLE IF NOT EXISTS delegation_runs(
+  id TEXT PRIMARY KEY,
+  delegation_id TEXT NOT NULL REFERENCES delegations(id) ON DELETE CASCADE,
+  parent_session_id TEXT NOT NULL,
+  parent_run_id TEXT NOT NULL REFERENCES runs(id),
+  child_run_id TEXT NOT NULL UNIQUE REFERENCES runs(id),
+  request_key TEXT NOT NULL,
+  input_hash TEXT NOT NULL,
+  turn INTEGER NOT NULL,
+  auto_wake INTEGER NOT NULL DEFAULT 1,
+  receipt_consumed INTEGER NOT NULL DEFAULT 0,
+  wake_run_id TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  UNIQUE(parent_run_id, request_key)
+);
+CREATE INDEX IF NOT EXISTS delegation_runs_parent_session ON delegation_runs(parent_session_id, created_at);
+CREATE INDEX IF NOT EXISTS delegation_runs_delegation ON delegation_runs(delegation_id, turn);
+CREATE TABLE IF NOT EXISTS remote_delegation_runs(
+  id TEXT PRIMARY KEY,
+  delegation_id TEXT NOT NULL REFERENCES delegations(id) ON DELETE CASCADE,
+  parent_session_id TEXT NOT NULL,
+  parent_run_id TEXT NOT NULL REFERENCES runs(id),
+  command_id TEXT NOT NULL UNIQUE,
+  request_key TEXT NOT NULL,
+  input_hash TEXT NOT NULL,
+  turn INTEGER NOT NULL,
+  hub_id TEXT NOT NULL,
+  space_id TEXT NOT NULL,
+  device_id TEXT NOT NULL,
+  device_name TEXT NOT NULL DEFAULT '',
+  agent_id TEXT NOT NULL,
+  agent_name TEXT NOT NULL DEFAULT '',
+  title TEXT NOT NULL DEFAULT '',
+  chat_id TEXT NOT NULL DEFAULT '',
+  session_id TEXT NOT NULL DEFAULT '',
+  run_id TEXT NOT NULL DEFAULT '',
+  provider TEXT NOT NULL DEFAULT '',
+  model TEXT NOT NULL DEFAULT '',
+  working_copy_id TEXT NOT NULL DEFAULT '',
+  working_copy_name TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'starting',
+  output TEXT NOT NULL DEFAULT '',
+  summary TEXT NOT NULL DEFAULT '',
+  error TEXT NOT NULL DEFAULT '',
+  requests TEXT NOT NULL DEFAULT '[]',
+  auto_wake INTEGER NOT NULL DEFAULT 1,
+  receipt_consumed INTEGER NOT NULL DEFAULT 0,
+  wake_run_id TEXT NOT NULL DEFAULT '',
+  pending_cancel INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(parent_run_id, request_key)
+);
+CREATE INDEX IF NOT EXISTS remote_delegation_runs_parent_session ON remote_delegation_runs(parent_session_id, created_at);
+CREATE INDEX IF NOT EXISTS remote_delegation_runs_delegation ON remote_delegation_runs(delegation_id, turn);
+CREATE INDEX IF NOT EXISTS remote_delegation_runs_active ON remote_delegation_runs(status, pending_cancel);
+CREATE TABLE IF NOT EXISTS events(sequence INTEGER PRIMARY KEY AUTOINCREMENT, data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS script_decisions(
+  id TEXT PRIMARY KEY,
+  ref TEXT UNIQUE,
+  status TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  data TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS script_decisions_status ON script_decisions(status, created_at);
+UPDATE agents SET data = CASE
+  WHEN json_extract(data, '$.avatar') = '' THEN json_remove(data, '$.avatar')
+  ELSE json_set(data, '$.avatar', json_object('kind', 'emoji', 'value', json_extract(data, '$.avatar')))
+END WHERE json_type(data, '$.avatar') = 'text';
+UPDATE sessions SET data = json_remove(json_set(data,
+  '$.roots', json_extract(data, '$.profile.roots'),
+  '$.primaryRootId', json_extract(data, '$.profile.primaryRootId'),
+  '$.selection', CASE WHEN COALESCE(json_extract(data, '$.selection.provider'), '') = ''
+    THEN json_object(
+      'provider', json_extract(data, '$.profile.provider'),
+      'model', json_extract(data, '$.profile.model'),
+      'permission', json_extract(data, '$.profile.permission'),
+      'effort', '', 'fast', json('false'))
+    ELSE json_set(json_extract(data, '$.selection'), '$.permission', COALESCE(
+      NULLIF(json_extract(data, '$.selection.permission'), ''),
+      CASE WHEN json_extract(data, '$.selection.provider') = json_extract(data, '$.profile.provider')
+        THEN json_extract(data, '$.profile.permission') ELSE 'ask' END))
+    END), '$.profile', '$.revision')
+WHERE json_type(data, '$.profile') = 'object';
+UPDATE agents SET data = json_remove(data, '$.revision') WHERE json_type(data, '$.revision') IS NOT NULL;
+`

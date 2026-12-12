@@ -9,7 +9,6 @@ import (
 	"errors"
 	"io"
 	"net"
-	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -18,8 +17,7 @@ import (
 	"time"
 
 	"lever/internal/model"
-
-	_ "modernc.org/sqlite"
+	"lever/internal/sqlitedb"
 )
 
 type sharedCodexThread struct {
@@ -183,20 +181,7 @@ func openSharedCodexDB(dir, prefix string) (*sql.DB, error) {
 		return nil, os.ErrNotExist
 	}
 	path := filepath.Join(dir, name)
-	uri := url.URL{Scheme: "file", Path: filepath.ToSlash(path)}
-	if !strings.HasPrefix(uri.Path, "/") {
-		uri.Path = "/" + uri.Path
-	}
-	query := url.Values{"mode": {"ro"}, "_pragma": {"busy_timeout(1500)"}}
-	// SQLite needs the WAL index in read-only mode. Closing the desktop app
-	// can remove it. An absent or empty WAL has no commit that could be lost.
-	if _, err := os.Stat(path + "-shm"); errors.Is(err, os.ErrNotExist) {
-		if wal, walErr := os.Stat(path + "-wal"); errors.Is(walErr, os.ErrNotExist) || walErr == nil && wal.Size() <= 32 {
-			query.Set("immutable", "1")
-		}
-	}
-	uri.RawQuery = query.Encode()
-	return sql.Open("sqlite", uri.String())
+	return sqlitedb.OpenExternalReadOnly(path, 1500*time.Millisecond)
 }
 
 func readSharedCodex(ctx context.Context, config model.Provider, id string, limit int) (model.SharedHistory, error) {
