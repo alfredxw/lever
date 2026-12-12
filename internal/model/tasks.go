@@ -28,6 +28,9 @@ type TaskNote struct {
 	// Merged reports whether the saved response differs from the submitted note
 	// because concurrent changes on the Host were merged into it.
 	Merged bool `json:"merged,omitempty"`
+	// Force bypasses optimistic version conflict checking when explicitly
+	// chosen by a client resolving a conflict.
+	Force bool `json:"force,omitempty"`
 }
 
 type TaskNoteBase struct {

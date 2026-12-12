@@ -259,6 +259,7 @@ func scanIssueRow(scanner interface{ Scan(...any) error }, includeBody bool) (mo
 }
 
 func (a *App) Issues(ctx context.Context) ([]model.Issue, error) {
+	a.reconcileNoteIssues(ctx)
 	rows, err := a.Store.ReadDB().QueryContext(ctx,
 		issueProjectionCTE+`SELECT `+issueSelectColumns+issueFromJoins+`WHERE `+issueVisibleWhere+` ORDER BY i.rowid DESC`)
 	if err != nil {
@@ -277,6 +278,10 @@ func (a *App) Issues(ctx context.Context) ([]model.Issue, error) {
 }
 
 func (a *App) Issue(ctx context.Context, id string) (model.Issue, error) {
+	var sourceKind string
+	if err := a.Store.ReadDB().QueryRowContext(ctx, "SELECT source_kind FROM issues WHERE id=? AND deleted=0", id).Scan(&sourceKind); err == nil && sourceKind == string(model.IssueSourceNote) {
+		a.reconcileNoteIssues(ctx)
+	}
 	return getIssue(ctx, a.Store.DB, id, true)
 }
 
@@ -569,9 +574,13 @@ INSERT INTO issues(
 ) VALUES(?, 'note', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
   deleted = 0,
+  delete_reason = '',
   note_id = excluded.note_id,
   note_task_id = excluded.note_task_id,
   title = excluded.title,
+  body = excluded.body,
+  summary = excluded.summary,
+  project = excluded.project,
   updated_at = excluded.updated_at`,
 		taskID, note.ID, taskID, title, body, summaryOf(body), project, status, assignee, ts, ts,
 	); err != nil {
@@ -903,12 +912,9 @@ WHERE r.id = ?`, runID).Scan(&loc.ChatID, &loc.SessionID, &loc.RunID, &kind)
 
 func (a *App) UpdateIssue(ctx context.Context, id string, patch model.IssueUpdate) (model.Issue, error) {
 	var (
-		out          model.Issue
-		syncNoteID   string
-		syncNoteTask string
-		syncNoteDone bool
-		wakeRemind   bool
-		wakeQueue    bool
+		out        model.Issue
+		wakeRemind bool
+		wakeQueue  bool
 	)
 	switch patch.Action {
 	case "", "accept", "unaccept", "withdraw", "return_to_todo":
@@ -920,6 +926,16 @@ func (a *App) UpdateIssue(ctx context.Context, id string, patch model.IssueUpdat
 		patch.AssigneeAgentID == nil && patch.Done == nil && patch.Archived == nil &&
 		patch.SnoozedUntil == nil && patch.Deadline == nil && !patch.ClearDeadline {
 		return model.Issue{}, invalid("Specify at least one field to update")
+	}
+
+	var lockedNotes bool
+	if patch.Done != nil || patch.Status != nil || patch.Action == "return_to_todo" {
+		var sourceKind string
+		if qErr := a.Store.ReadDB().QueryRowContext(ctx, "SELECT source_kind FROM issues WHERE id=? AND deleted=0", id).Scan(&sourceKind); qErr == nil && sourceKind == string(model.IssueSourceNote) {
+			a.notesMu.Lock()
+			defer a.notesMu.Unlock()
+			lockedNotes = true
+		}
 	}
 
 	err := a.Store.Write(ctx, func(tx *sql.Tx) error {
@@ -964,6 +980,9 @@ WHERE id=? AND status='in_progress' AND session_id IS NULL
 			if current.SourceKind == model.IssueSourceExternal || current.SourceKind == model.IssueSourceAutomation {
 				return invalid("Synced issue titles are managed by their source")
 			}
+			if current.SourceKind == model.IssueSourceNote {
+				return invalid("Note-backed issue titles are managed in the source note")
+			}
 			clean := strings.TrimSpace(*patch.Title)
 			if err := validateWorkItemTitle(clean); err != nil {
 				return err
@@ -974,6 +993,9 @@ WHERE id=? AND status='in_progress' AND session_id IS NULL
 		if patch.Body != nil {
 			if current.SourceKind == model.IssueSourceExternal || current.SourceKind == model.IssueSourceAutomation {
 				return invalid("Use localNote to annotate synced issues without overwriting remote content")
+			}
+			if current.SourceKind == model.IssueSourceNote {
+				return invalid("Note-backed issue content is managed in the source note; use localNote for board annotations")
 			}
 			clean := strings.TrimSpace(*patch.Body)
 			if err := validateWorkItemBody(clean); err != nil {
@@ -991,6 +1013,9 @@ WHERE id=? AND status='in_progress' AND session_id IS NULL
 		}
 		project := current.Project
 		if patch.Project != nil {
+			if current.SourceKind == model.IssueSourceNote {
+				return invalid("Note-backed issue project is managed in the source note")
+			}
 			clean := strings.TrimSpace(*patch.Project)
 			if clean != "" && !validTaskLabel(clean) {
 				return invalid("Enter a project name up to 100 characters")
@@ -1238,9 +1263,19 @@ UPDATE issues SET
 			_ = store.Event(tx, model.Event{Type: "automation-runs"})
 		}
 		if current.SourceKind == model.IssueSourceNote && current.NoteID != "" && ((status == model.IssueStatusDone) != current.Done || patch.Action == "return_to_todo") {
-			syncNoteID = current.NoteID
-			syncNoteTask = cmp.Or(current.NoteTaskID, current.ID)
-			syncNoteDone = status == model.IssueStatusDone
+			if !lockedNotes {
+				return conflict("Retry updating this note-backed issue")
+			}
+			noteTaskID := cmp.Or(current.NoteTaskID, current.ID)
+			noteVersion, err := a.writeNoteTaskCheckLocked(ctx, current.NoteID, noteTaskID, status == model.IssueStatusDone)
+			if err != nil {
+				return err
+			}
+			if noteVersion != "" {
+				if err := store.Event(tx, model.Event{Type: "task-note", TaskNoteID: current.NoteID, TaskNoteVersion: noteVersion}); err != nil {
+					return err
+				}
+			}
 		}
 		if err := store.Event(tx, model.Event{Type: "issues"}); err != nil {
 			return err
@@ -1248,9 +1283,6 @@ UPDATE issues SET
 		out, err = getIssue(ctx, tx, id, true)
 		return err
 	})
-	if err == nil && syncNoteID != "" {
-		_ = a.setNoteTaskCheck(ctx, syncNoteID, syncNoteTask, nil, syncNoteDone)
-	}
 	if err == nil && wakeQueue {
 		a.wakeTaskQueue()
 	}
@@ -1275,7 +1307,7 @@ func (a *App) DeleteIssue(ctx context.Context, id string) error {
 		if _, err := tx.ExecContext(ctx, "UPDATE issue_queue SET state='withdrawn', dispatch_json='{}' WHERE issue_id=? AND state='queued'", id); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, "UPDATE issues SET archived=1, deleted=1, snoozed_until=0, updated_at=? WHERE id=?", now(), id); err != nil {
+		if _, err := tx.ExecContext(ctx, "UPDATE issues SET archived=1, deleted=1, delete_reason='user', snoozed_until=0, updated_at=? WHERE id=?", now(), id); err != nil {
 			return err
 		}
 		return store.Event(tx, model.Event{Type: "issues"})

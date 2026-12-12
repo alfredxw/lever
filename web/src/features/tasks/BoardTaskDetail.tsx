@@ -300,7 +300,8 @@ export function BoardTaskDetail({
   const snoozeEnded = !!status && isTaskSnoozeEnded({ status, snoozedUntil }, nowMs);
   const canEditIssue =
     record !== "automation" && !!issue && !execution && !queue;
-  const canEditProject = canEditIssue && issue.sourceKind !== "external";
+  const canEditProject =
+    canEditIssue && issue.sourceKind !== "external" && issue.sourceKind !== "note";
   const canHaveDeadline = record !== "automation";
   const canEditDeadline =
     canHaveDeadline && status !== "done" && status !== "closed";

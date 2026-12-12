@@ -1,6 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  markdownToNoteDoc,
+  noteDocToMarkdown,
+} from "../src/features/tasks/noteMarkdownCodec.ts";
+import {
   appendBlocksToDoc,
   appendConversationBlock,
   clipEntryBlocks,
@@ -455,4 +459,20 @@ test("clipEntryBlocks, prepend/append, and removeBlocksFromDoc handle plain and 
   assert.equal(item?.type, "listItem");
   assert.equal(item?.content?.[0].attrs?.taskId, taskId);
   assert.equal(item?.content?.[1].type, "blockquote");
+
+  // Removal MUST still succeed after full Markdown serialize -> parse round-trip
+  // where ephemeral conversationLink attrs (chatId, agentId, quote, kind) are stripped.
+  const savedDoc = prependBlocksToDoc({ type: "doc", content: older }, entry);
+  const savedMd = noteDocToMarkdown(savedDoc);
+  const reloadedDoc = markdownToNoteDoc(savedMd);
+  const removedAfterMarkdown = removeBlocksFromDoc(reloadedDoc, entry);
+  assert.equal(removedAfterMarkdown.removed, true);
+  assert.equal(noteDocToMarkdown(removedAfterMarkdown.doc), "old");
+
+  // Same for task-mode clips after Markdown round-trip.
+  const savedTaskDoc = appendBlocksToDoc({ type: "doc", content: older }, taskEntry);
+  const reloadedTaskDoc = markdownToNoteDoc(noteDocToMarkdown(savedTaskDoc));
+  const removedTaskAfterMarkdown = removeBlocksFromDoc(reloadedTaskDoc, taskEntry);
+  assert.equal(removedTaskAfterMarkdown.removed, true);
+  assert.equal(noteDocToMarkdown(removedTaskAfterMarkdown.doc), "old");
 });

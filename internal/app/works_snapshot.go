@@ -14,6 +14,9 @@ func (a *App) WorksSnapshot(ctx context.Context) (model.WorksSnapshot, error) {
 	var out model.WorksSnapshot
 	a.notesMu.Lock()
 	catalog, err := a.readNotes(ctx)
+	if err == nil && (len(catalog.changedNoteIDs) > 0 || len(catalog.removedNoteIDs) > 0) {
+		a.reconcileCatalogNoteIssuesLocked(ctx, catalog)
+	}
 	a.notesMu.Unlock()
 	if err != nil {
 		out.NotesError = err.Error()

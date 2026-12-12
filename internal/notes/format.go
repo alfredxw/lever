@@ -21,10 +21,11 @@ var IDPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f
 
 // Document is the canonical in-memory representation of a Lever note.
 type Document struct {
-	ID       string
-	Title    string
-	Project  string
-	Markdown string
+	ID             string
+	Title          string
+	Project        string
+	Markdown       string
+	RawFrontmatter string
 }
 
 type frontmatter struct {
@@ -93,23 +94,13 @@ func Encode(doc Document) (string, error) {
 	if _, err := Markers(body); err != nil {
 		return "", err
 	}
-	fm := frontmatter{
-		ID:      doc.ID,
-		Title:   doc.Title,
-		Project: doc.Project,
-	}
-	var yamlBuf bytes.Buffer
-	enc := yaml.NewEncoder(&yamlBuf)
-	enc.SetIndent(2)
-	if err := enc.Encode(fm); err != nil {
-		return "", err
-	}
-	if err := enc.Close(); err != nil {
+	yamlBytes, err := encodeFrontmatter(doc)
+	if err != nil {
 		return "", err
 	}
 	var out strings.Builder
 	out.WriteString("---\n")
-	out.Write(yamlBuf.Bytes())
+	out.Write(yamlBytes)
 	out.WriteString("---\n")
 	if body != "" {
 		out.WriteByte('\n')
@@ -121,6 +112,72 @@ func Encode(doc Document) (string, error) {
 	return out.String(), nil
 }
 
+func encodeFrontmatter(doc Document) ([]byte, error) {
+	if strings.TrimSpace(doc.RawFrontmatter) != "" {
+		var root yaml.Node
+		if err := yaml.Unmarshal([]byte(doc.RawFrontmatter), &root); err == nil &&
+			root.Kind == yaml.DocumentNode && len(root.Content) == 1 && root.Content[0].Kind == yaml.MappingNode {
+			mapping := root.Content[0]
+			setYAMLMappingString(mapping, "id", doc.ID, false)
+			setYAMLMappingString(mapping, "title", doc.Title, true)
+			setYAMLMappingString(mapping, "project", doc.Project, true)
+			var yamlBuf bytes.Buffer
+			enc := yaml.NewEncoder(&yamlBuf)
+			enc.SetIndent(2)
+			if err := enc.Encode(&root); err != nil {
+				return nil, err
+			}
+			if err := enc.Close(); err != nil {
+				return nil, err
+			}
+			return yamlBuf.Bytes(), nil
+		}
+	}
+	fm := frontmatter{
+		ID:      doc.ID,
+		Title:   doc.Title,
+		Project: doc.Project,
+	}
+	var yamlBuf bytes.Buffer
+	enc := yaml.NewEncoder(&yamlBuf)
+	enc.SetIndent(2)
+	if err := enc.Encode(fm); err != nil {
+		return nil, err
+	}
+	if err := enc.Close(); err != nil {
+		return nil, err
+	}
+	return yamlBuf.Bytes(), nil
+}
+
+func setYAMLMappingString(mapping *yaml.Node, key, value string, omitEmpty bool) {
+	for i := 0; i+1 < len(mapping.Content); i += 2 {
+		if mapping.Content[i].Kind == yaml.ScalarNode && mapping.Content[i].Value == key {
+			if omitEmpty && value == "" {
+				mapping.Content = append(mapping.Content[:i], mapping.Content[i+2:]...)
+				return
+			}
+			valNode := mapping.Content[i+1]
+			if valNode.Kind == yaml.ScalarNode && valNode.Value == value && valNode.Tag == "!!str" {
+				return
+			}
+			valNode.Kind = yaml.ScalarNode
+			valNode.Tag = "!!str"
+			valNode.Value = value
+			valNode.Style = 0
+			valNode.Content = nil
+			return
+		}
+	}
+	if omitEmpty && value == "" {
+		return
+	}
+	mapping.Content = append(mapping.Content,
+		&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key},
+		&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: value},
+	)
+}
+
 // Decode parses a Markdown file (with or without YAML frontmatter) into a Document.
 func Decode(relPath, source string) (Document, error) {
 	source = strings.TrimPrefix(source, "\xef\xbb\xbf")
@@ -128,7 +185,7 @@ func Decode(relPath, source string) (Document, error) {
 	if !validText(source) {
 		return Document{}, errors.New("note contains invalid characters")
 	}
-	fm, body, hasFM, err := splitFrontmatter(source)
+	fm, rawFM, body, hasFM, err := splitFrontmatter(source)
 	if err != nil {
 		return Document{}, err
 	}
@@ -136,10 +193,11 @@ func Decode(relPath, source string) (Document, error) {
 		return Document{}, errors.New("note content exceeds 1 MiB")
 	}
 	doc := Document{
-		ID:       strings.TrimSpace(fm.ID),
-		Title:    strings.TrimSpace(fm.Title),
-		Project:  strings.TrimSpace(fm.Project),
-		Markdown: body,
+		ID:             strings.TrimSpace(fm.ID),
+		Title:          strings.TrimSpace(fm.Title),
+		Project:        strings.TrimSpace(fm.Project),
+		Markdown:       body,
+		RawFrontmatter: rawFM,
 	}
 	if hasFM && doc.ID != "" && !IDPattern.MatchString(doc.ID) {
 		return Document{}, errors.New("invalid note ID in frontmatter")
@@ -158,10 +216,10 @@ func Decode(relPath, source string) (Document, error) {
 	return doc, nil
 }
 
-func splitFrontmatter(source string) (frontmatter, string, bool, error) {
+func splitFrontmatter(source string) (frontmatter, string, string, bool, error) {
 	var fm frontmatter
 	if !strings.HasPrefix(source, "---\n") {
-		return fm, strings.TrimSuffix(source, "\n"), false, nil
+		return fm, "", strings.TrimSuffix(source, "\n"), false, nil
 	}
 	rest := source[len("---\n"):]
 	idx := -1
@@ -189,13 +247,13 @@ func splitFrontmatter(source string) (frontmatter, string, bool, error) {
 	}
 	if idx < 0 {
 		// Not a valid frontmatter fence; treat entire document as Markdown body.
-		return fm, strings.TrimSuffix(source, "\n"), false, nil
+		return fm, "", strings.TrimSuffix(source, "\n"), false, nil
 	}
 	yamlBlock := source[len("---\n") : len("---\n")+idx]
 	if strings.TrimSpace(yamlBlock) != "" {
 		if err := yaml.Unmarshal([]byte(yamlBlock), &fm); err != nil {
 			// External Markdown file with non-YAML horizontal rule at top: fall back to plain body.
-			return frontmatter{}, strings.TrimSuffix(source, "\n"), false, nil
+			return frontmatter{}, "", strings.TrimSuffix(source, "\n"), false, nil
 		}
 	}
 	body := rest
@@ -204,5 +262,5 @@ func splitFrontmatter(source string) (frontmatter, string, bool, error) {
 		body = body[1:]
 	}
 	body = strings.TrimSuffix(body, "\n")
-	return fm, body, true, nil
+	return fm, yamlBlock, body, true, nil
 }

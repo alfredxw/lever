@@ -101,7 +101,7 @@ func (a *App) SetTaskNoteState(ctx context.Context, id string, state model.TaskN
 		if state == model.TaskNoteDeleted {
 			_ = a.Store.Write(ctx, func(tx *sql.Tx) error {
 				_, _ = tx.ExecContext(ctx, "UPDATE issue_queue SET state='withdrawn', dispatch_json='{}' WHERE state='queued' AND issue_id IN (SELECT id FROM issues WHERE source_kind='note' AND note_id=?)", id)
-				res, err := tx.ExecContext(ctx, "UPDATE issues SET deleted=1, snoozed_until=0, updated_at=? WHERE source_kind='note' AND note_id=? AND deleted=0", now(), id)
+				res, err := tx.ExecContext(ctx, "UPDATE issues SET deleted=1, delete_reason='note_trashed', snoozed_until=0, updated_at=? WHERE source_kind='note' AND note_id=? AND deleted=0", now(), id)
 				if err != nil {
 					return err
 				}
@@ -117,7 +117,7 @@ func (a *App) SetTaskNoteState(ctx context.Context, id string, state model.TaskN
 					changed := false
 					ts := now()
 					for _, task := range extracted {
-						res, err := tx.ExecContext(ctx, "UPDATE issues SET deleted=0, updated_at=? WHERE id=? AND source_kind='note' AND note_id=? AND deleted=1", ts, task.ID, id)
+						res, err := tx.ExecContext(ctx, "UPDATE issues SET deleted=0, delete_reason='', updated_at=? WHERE id=? AND source_kind='note' AND note_id=? AND deleted=1 AND delete_reason='note_trashed'", ts, task.ID, id)
 						if err == nil {
 							if n, _ := res.RowsAffected(); n > 0 {
 								changed = true

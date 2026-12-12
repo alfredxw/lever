@@ -2,6 +2,7 @@ import type { JSONContent } from "@tiptap/core";
 import type {
   AlignType,
   BlockContent,
+  Definition,
   Heading,
   ListItem,
   Paragraph,
@@ -39,6 +40,7 @@ const taskCommentExactPattern =
   /^<!--\s*lever:task=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\s*-->$/i;
 const taskCommentInlinePattern =
   /\s*<!--\s*lever:task=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\s*-->/i;
+const htmlCommentSplitPattern = /(<!--[\s\S]*?-->)/g;
 const brHtmlPattern = /^<br\s*\/?>$/i;
 const alertTagStartPattern =
   /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\](?:[ \t]*\n|[ \t]*$)/i;
@@ -205,12 +207,17 @@ function plainTextFromPhrasing(nodes: readonly PhrasingContent[]): string {
         out += " ";
         break;
       case "image":
+      case "imageReference":
         out += node.alt ?? "";
+        break;
+      case "footnoteReference":
+        out += `[^${node.label || node.identifier}]`;
         break;
       case "strong":
       case "emphasis":
       case "delete":
       case "link":
+      case "linkReference":
         out += plainTextFromPhrasing(node.children);
         break;
       default:
@@ -220,15 +227,126 @@ function plainTextFromPhrasing(nodes: readonly PhrasingContent[]): string {
   return out;
 }
 
+interface DefinitionContext {
+  definitions: Map<string, Definition>;
+  usedDefinitions: Set<string>;
+}
+
+function collectDefinitions(
+  nodes: readonly RootContent[],
+  definitions = new Map<string, Definition>(),
+): Map<string, Definition> {
+  for (const node of nodes) {
+    if (node.type === "definition") {
+      const id = node.identifier.toLowerCase();
+      if (!definitions.has(id)) {
+        definitions.set(id, node);
+      }
+      continue;
+    }
+    if ("children" in node && Array.isArray(node.children)) {
+      collectDefinitions(node.children as readonly RootContent[], definitions);
+    }
+  }
+  return definitions;
+}
+
+function formatReferenceLinkFallback(
+  labelText: string,
+  refLabel: string,
+  referenceType: "shortcut" | "collapsed" | "full",
+): string {
+  if (referenceType === "shortcut") return `[${labelText}]`;
+  if (referenceType === "collapsed") return `[${labelText}][]`;
+  return `[${labelText}][${refLabel}]`;
+}
+
+function mdastLinkToTipTap(
+  href: string,
+  title: string | null | undefined,
+  children: readonly PhrasingContent[],
+  marks: TipTapMark[],
+  ctx?: DefinitionContext,
+): { content: JSONContent[]; taskId?: string } {
+  if (href.startsWith("lever-agent:")) {
+    const agentId = href.slice("lever-agent:".length).trim();
+    const label = plainTextFromPhrasing(children).replace(/^@/, "").trim();
+    if (agentId && label) {
+      return {
+        content: [{ type: "agentMention", attrs: { agentId, label } }],
+      };
+    }
+  }
+  if (href.startsWith("lever-note:")) {
+    const id = href.slice("lever-note:".length).trim();
+    const label = plainTextFromPhrasing(children).replace(/^@/, "").trim();
+    if (uuidPattern.test(id)) {
+      return {
+        content: [
+          {
+            type: "noteLink",
+            attrs: { id: id.toLowerCase(), label: label || id },
+          },
+        ],
+      };
+    }
+  }
+  const parsedSession = parseConversationSessionHref(href);
+  if (parsedSession) {
+    const label = plainTextFromPhrasing(children).replace(/^@/, "").trim();
+    return {
+      content: [
+        {
+          type: "conversationLink",
+          attrs: {
+            id: parsedSession.id.toLowerCase(),
+            chatId: "",
+            kind: "topic",
+            label,
+            agentId: "",
+            ...(parsedSession.runId ? { runId: parsedSession.runId } : {}),
+            ...(parsedSession.role ? { role: parsedSession.role } : {}),
+          },
+        },
+      ],
+    };
+  }
+  const linkMarks = appendMark(marks, {
+    type: "link",
+    attrs: {
+      href,
+      ...(title ? { title } : {}),
+    },
+  });
+  return mdastPhrasingToTipTap(children, linkMarks, ctx);
+}
+
+function sameMarks(
+  a: readonly TipTapMark[] | undefined,
+  b: readonly TipTapMark[] | undefined,
+): boolean {
+  const lenA = a?.length ?? 0;
+  const lenB = b?.length ?? 0;
+  if (lenA !== lenB) return false;
+  if (lenA === 0) return true;
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
 function mdastPhrasingToTipTap(
   nodes: readonly PhrasingContent[],
   marks: TipTapMark[] = [],
+  ctx?: DefinitionContext,
 ): { content: JSONContent[]; taskId?: string } {
   const content: JSONContent[] = [];
   let taskId: string | undefined;
 
   const pushText = (text: string, nodeMarks: TipTapMark[]) => {
     if (!text) return;
+    const last = content.at(-1);
+    if (last?.type === "text" && sameMarks(last.marks, nodeMarks)) {
+      last.text = `${last.text ?? ""}${text}`;
+      return;
+    }
     content.push({
       type: "text",
       text,
@@ -290,6 +408,7 @@ function mdastPhrasingToTipTap(
         const inner = mdastPhrasingToTipTap(
           node.children,
           appendMark(marks, { type: "bold" }),
+          ctx,
         );
         content.push(...inner.content);
         if (!taskId && inner.taskId) taskId = inner.taskId;
@@ -299,6 +418,7 @@ function mdastPhrasingToTipTap(
         const inner = mdastPhrasingToTipTap(
           node.children,
           appendMark(marks, { type: "italic" }),
+          ctx,
         );
         content.push(...inner.content);
         if (!taskId && inner.taskId) taskId = inner.taskId;
@@ -308,6 +428,7 @@ function mdastPhrasingToTipTap(
         const inner = mdastPhrasingToTipTap(
           node.children,
           appendMark(marks, { type: "strike" }),
+          ctx,
         );
         content.push(...inner.content);
         if (!taskId && inner.taskId) taskId = inner.taskId;
@@ -324,65 +445,73 @@ function mdastPhrasingToTipTap(
           ...(marks.length ? { marks } : {}),
         });
         break;
-      case "link": {
-        const href = node.url || "";
-        if (href.startsWith("lever-agent:")) {
-          const agentId = href.slice("lever-agent:".length).trim();
-          const label = plainTextFromPhrasing(node.children)
-            .replace(/^@/, "")
-            .trim();
-          if (agentId && label) {
-            content.push({
-              type: "agentMention",
-              attrs: { agentId, label },
-            });
-            break;
-          }
-        }
-        if (href.startsWith("lever-note:")) {
-          const id = href.slice("lever-note:".length).trim();
-          const label = plainTextFromPhrasing(node.children)
-            .replace(/^@/, "")
-            .trim();
-          if (uuidPattern.test(id)) {
-            content.push({
-              type: "noteLink",
-              attrs: { id: id.toLowerCase(), label: label || id },
-            });
-            break;
-          }
-        }
-        const parsedSession = parseConversationSessionHref(href);
-        if (parsedSession) {
-          const label = plainTextFromPhrasing(node.children)
-            .replace(/^@/, "")
-            .trim();
+      case "imageReference": {
+        const id = node.identifier.toLowerCase();
+        const def = ctx?.definitions.get(id);
+        if (def) {
+          ctx?.usedDefinitions.add(id);
           content.push({
-            type: "conversationLink",
+            type: "markdownImage",
             attrs: {
-              id: parsedSession.id.toLowerCase(),
-              chatId: "",
-              kind: "topic",
-              label,
-              agentId: "",
-              ...(parsedSession.runId ? { runId: parsedSession.runId } : {}),
-              ...(parsedSession.role ? { role: parsedSession.role } : {}),
+              src: def.url || "",
+              alt: node.alt ?? "",
+              title: def.title ?? null,
             },
+            ...(marks.length ? { marks } : {}),
           });
-          break;
+        } else {
+          const refLabel = node.label || node.identifier;
+          pushText(
+            "!" +
+              formatReferenceLinkFallback(
+                node.alt ?? "",
+                refLabel,
+                node.referenceType,
+              ),
+            marks,
+          );
         }
-        const linkMarks = appendMark(marks, {
-          type: "link",
-          attrs: {
-            href,
-            ...(node.title ? { title: node.title } : {}),
-          },
-        });
-        const inner = mdastPhrasingToTipTap(node.children, linkMarks);
+        break;
+      }
+      case "link": {
+        const inner = mdastLinkToTipTap(
+          node.url || "",
+          node.title,
+          node.children,
+          marks,
+          ctx,
+        );
         content.push(...inner.content);
         if (!taskId && inner.taskId) taskId = inner.taskId;
         break;
       }
+      case "linkReference": {
+        const id = node.identifier.toLowerCase();
+        const def = ctx?.definitions.get(id);
+        if (def) {
+          ctx?.usedDefinitions.add(id);
+          const inner = mdastLinkToTipTap(
+            def.url || "",
+            def.title,
+            node.children,
+            marks,
+            ctx,
+          );
+          content.push(...inner.content);
+          if (!taskId && inner.taskId) taskId = inner.taskId;
+        } else {
+          const labelText = plainTextFromPhrasing(node.children);
+          const refLabel = node.label || node.identifier;
+          pushText(
+            formatReferenceLinkFallback(labelText, refLabel, node.referenceType),
+            marks,
+          );
+        }
+        break;
+      }
+      case "footnoteReference":
+        pushText(`[^${node.label || node.identifier}]`, marks);
+        break;
       default:
         break;
     }
@@ -391,7 +520,10 @@ function mdastPhrasingToTipTap(
   return { content, taskId };
 }
 
-function tryParagraphAsSpecialBlock(paragraph: Paragraph): JSONContent | null {
+function tryParagraphAsSpecialBlock(
+  paragraph: Paragraph,
+  ctx?: DefinitionContext,
+): JSONContent | null {
   if (paragraph.children.length !== 1) return null;
   const only = paragraph.children[0];
 
@@ -408,6 +540,26 @@ function tryParagraphAsSpecialBlock(paragraph: Paragraph): JSONContent | null {
         caption: only.title ?? "",
       },
     };
+  }
+
+  if (only.type === "imageReference") {
+    const id = only.identifier.toLowerCase();
+    const def = ctx?.definitions.get(id);
+    if (def && assetPathPattern.test(def.url)) {
+      ctx?.usedDefinitions.add(id);
+      const { name, width, align } = parseImageAltLayout(only.alt ?? "");
+      return {
+        type: "noteAsset",
+        attrs: {
+          path: def.url,
+          name: name || "image.png",
+          image: true,
+          width,
+          align,
+          caption: def.title ?? "",
+        },
+      };
+    }
   }
 
   if (only.type === "link" && assetPathPattern.test(only.url)) {
@@ -488,18 +640,25 @@ function parseAlertPrefix(
   return null;
 }
 
-function mdastBlocksToTipTap(nodes: readonly RootContent[]): JSONContent[] {
+function mdastBlocksToTipTap(
+  nodes: readonly RootContent[],
+  ctx?: DefinitionContext,
+): JSONContent[] {
   const out: JSONContent[] = [];
 
   for (const node of nodes) {
     switch (node.type) {
       case "paragraph": {
-        const special = tryParagraphAsSpecialBlock(node);
+        const special = tryParagraphAsSpecialBlock(node, ctx);
         if (special) {
           out.push(special);
           break;
         }
-        const { content, taskId } = mdastPhrasingToTipTap(node.children);
+        const { content, taskId } = mdastPhrasingToTipTap(
+          node.children,
+          [],
+          ctx,
+        );
         const attrs = taskId
           ? { isTask: true, taskId, done: false }
           : undefined;
@@ -511,7 +670,7 @@ function mdastBlocksToTipTap(nodes: readonly RootContent[]): JSONContent[] {
         break;
       }
       case "heading": {
-        const { content } = mdastPhrasingToTipTap(node.children);
+        const { content } = mdastPhrasingToTipTap(node.children, [], ctx);
         out.push({
           type: "heading",
           attrs: { level: Math.min(6, Math.max(1, node.depth)) },
@@ -527,7 +686,7 @@ function mdastBlocksToTipTap(nodes: readonly RootContent[]): JSONContent[] {
             restNodes.push(alert.remainingFirstParagraph);
           }
           restNodes.push(...node.children.slice(1));
-          const inner = mdastBlocksToTipTap(restNodes);
+          const inner = mdastBlocksToTipTap(restNodes, ctx);
           out.push({
             type: "callout",
             attrs: { kind: alert.kind },
@@ -535,7 +694,7 @@ function mdastBlocksToTipTap(nodes: readonly RootContent[]): JSONContent[] {
           });
           break;
         }
-        const inner = mdastBlocksToTipTap(node.children);
+        const inner = mdastBlocksToTipTap(node.children, ctx);
         out.push({
           type: "blockquote",
           content: inner.length ? inner : [{ type: "paragraph" }],
@@ -560,7 +719,7 @@ function mdastBlocksToTipTap(nodes: readonly RootContent[]): JSONContent[] {
         break;
       case "list": {
         const items: JSONContent[] = node.children.map((item) => {
-          const itemBlocks = mdastBlocksToTipTap(item.children);
+          const itemBlocks = mdastBlocksToTipTap(item.children, ctx);
           if (!itemBlocks.length) {
             itemBlocks.push({ type: "paragraph" });
           }
@@ -600,7 +759,7 @@ function mdastBlocksToTipTap(nodes: readonly RootContent[]): JSONContent[] {
         const rows: JSONContent[] = node.children.map((row, rowIndex) => {
           const cellType = rowIndex === 0 ? "tableHeader" : "tableCell";
           const cells: JSONContent[] = row.children.map((cell, colIndex) => {
-            const { content } = mdastPhrasingToTipTap(cell.children);
+            const { content } = mdastPhrasingToTipTap(cell.children, [], ctx);
             const align = aligns[colIndex] ?? null;
             return {
               type: cellType,
@@ -634,8 +793,48 @@ function mdastBlocksToTipTap(nodes: readonly RootContent[]): JSONContent[] {
         });
         break;
       }
+      case "footnoteDefinition": {
+        const label = `[^${node.label || node.identifier}]:`;
+        const inner = mdastBlocksToTipTap(node.children, ctx);
+        if (!inner.length) {
+          out.push({
+            type: "paragraph",
+            content: [{ type: "text", text: label }],
+          });
+        } else if (inner[0].type === "paragraph") {
+          const first = inner[0];
+          const existing = [...(first.content ?? [])];
+          if (
+            existing[0]?.type === "text" &&
+            !(existing[0].marks && existing[0].marks.length > 0)
+          ) {
+            existing[0] = {
+              ...existing[0],
+              text: `${label} ${existing[0].text ?? ""}`,
+            };
+          } else {
+            existing.unshift({
+              type: "text",
+              text: existing.length ? `${label} ` : label,
+            });
+          }
+          out.push({
+            ...first,
+            content: existing,
+          });
+          out.push(...inner.slice(1));
+        } else {
+          out.push({
+            type: "paragraph",
+            content: [{ type: "text", text: label }],
+          });
+          out.push(...inner);
+        }
+        break;
+      }
       case "definition":
-        // Link reference definitions are resolved by remark/not represented directly.
+        // Resolved references are inlined into links/images; unreferenced definitions
+        // are appended below after full tree traversal so none are silently dropped.
         break;
       default:
         break;
@@ -645,13 +844,55 @@ function mdastBlocksToTipTap(nodes: readonly RootContent[]): JSONContent[] {
   return out;
 }
 
+function appendUnreferencedDefinitions(
+  blocks: JSONContent[],
+  ctx: DefinitionContext,
+) {
+  for (const [id, def] of ctx.definitions) {
+    if (ctx.usedDefinitions.has(id)) continue;
+    const label = def.label || def.identifier;
+    if (/^https?:\/\//i.test(def.url)) {
+      blocks.push({
+        type: "paragraph",
+        content: [
+          { type: "text", text: `[${label}]: ` },
+          {
+            type: "text",
+            text: def.url,
+            marks: [
+              {
+                type: "link",
+                attrs: {
+                  href: def.url,
+                  ...(def.title ? { title: def.title } : {}),
+                },
+              },
+            ],
+          },
+        ],
+      });
+    } else {
+      const title = def.title ? ` "${def.title}"` : "";
+      blocks.push({
+        type: "paragraph",
+        content: [{ type: "text", text: `[${label}]: ${def.url}${title}` }],
+      });
+    }
+  }
+}
+
 export function markdownToNoteDoc(source: string): JSONContent {
   const normalized = normalizeLineEndings(source);
   if (!normalized.trim()) {
     return { type: "doc", content: [{ type: "paragraph" }] };
   }
   const tree = mdParser.parse(normalized) as Root;
-  const content = mdastBlocksToTipTap(tree.children);
+  const ctx: DefinitionContext = {
+    definitions: collectDefinitions(tree.children),
+    usedDefinitions: new Set<string>(),
+  };
+  const content = mdastBlocksToTipTap(tree.children, ctx);
+  appendUnreferencedDefinitions(content, ctx);
   return {
     type: "doc",
     content: content.length ? content : [{ type: "paragraph" }],
@@ -722,6 +963,22 @@ function tipTapInlineToMdast(
         const marks = node.marks ?? [];
         const hasCode = marks.some((m) => m.type === "code");
         const restMarks = marks.filter((m) => m.type !== "code");
+        if (!hasCode && restMarks.length === 0 && text.includes("<!--")) {
+          const parts = text.split(htmlCommentSplitPattern);
+          for (const part of parts) {
+            if (!part) continue;
+            if (
+              part.startsWith("<!--") &&
+              part.endsWith("-->") &&
+              !taskCommentExactPattern.test(part.trim())
+            ) {
+              out.push({ type: "html", value: part });
+            } else {
+              out.push({ type: "text", value: part });
+            }
+          }
+          break;
+        }
         const leaf: PhrasingContent = hasCode
           ? { type: "inlineCode", value: text }
           : { type: "text", value: text };
@@ -1140,7 +1397,12 @@ export function parseMarkdownFragment(
   if (!allowImages && hasUnsupportedPasteNode(tree)) {
     return null;
   }
-  const content = mdastBlocksToTipTap(tree.children);
+  const ctx: DefinitionContext = {
+    definitions: collectDefinitions(tree.children),
+    usedDefinitions: new Set<string>(),
+  };
+  const content = mdastBlocksToTipTap(tree.children, ctx);
+  appendUnreferencedDefinitions(content, ctx);
   return {
     type: "doc",
     content: content.length ? content : [{ type: "paragraph" }],

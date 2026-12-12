@@ -295,4 +295,52 @@ describe("noteMarkdownCodec", () => {
       `- [ ] First\n- [x] Second <!-- lever:task=${taskUUID} -->`,
     );
   });
+
+  it("resolves reference links and image references without dropping content", () => {
+    const source = [
+      "Read the [Architecture Spec][spec] and see ![Diagram][img].",
+      "",
+      "[spec]: https://example.com/spec \"Spec Title\"",
+      "[img]: https://example.com/diagram.png \"Diagram\"",
+      "[unused]: https://example.com/unused",
+    ].join("\n");
+    const { doc, md } = assertIdempotent(source);
+    assert.ok(md.includes('[Architecture Spec](https://example.com/spec "Spec Title")'));
+    assert.ok(md.includes('![Diagram](https://example.com/diagram.png "Diagram")'));
+    assert.ok(md.includes("https://example.com/unused"));
+    const firstPara = doc.content?.[0]?.content ?? [];
+    assert.ok(
+      firstPara.some(
+        (n) =>
+          n.text === "Architecture Spec" &&
+          n.marks?.some(
+            (m) => m.type === "link" && m.attrs?.href === "https://example.com/spec",
+          ),
+      ),
+    );
+    assert.ok(
+      firstPara.some(
+        (n) =>
+          n.type === "markdownImage" &&
+          n.attrs?.src === "https://example.com/diagram.png",
+      ),
+    );
+  });
+
+  it("preserves footnotes and standard HTML comments losslessly across round-trips", () => {
+    const source = [
+      "<!-- block author comment -->",
+      "",
+      "Statement with footnote[^1] and <!-- inline note --> text.",
+      "",
+      "[^1]: Footnote explanation with **emphasis**.",
+    ].join("\n");
+    const { md } = assertIdempotent(source);
+    assert.ok(md.includes("<!-- block author comment -->"));
+    assert.ok(!md.includes("\\<!-- block author comment -->"));
+    assert.ok(md.includes("<!-- inline note -->"));
+    assert.ok(!md.includes("\\<!-- inline note -->"));
+    assert.ok(md.includes("[^1]"));
+    assert.ok(md.includes("Footnote explanation with **emphasis**."));
+  });
 });

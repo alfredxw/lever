@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -29,22 +30,25 @@ func markdownPath(path string) bool {
 }
 
 type noteCatalog struct {
-	summaries   []model.TaskNoteSummary
-	noteTasks   map[string][]notes.Task
-	notes       map[string]model.TaskNote
-	tasks       map[string]noteTask
-	broken      map[string]error
-	conflicts   map[string]error
-	unavailable error
+	summaries      []model.TaskNoteSummary
+	noteTasks      map[string][]notes.Task
+	notes          map[string]model.TaskNote
+	tasks          map[string]noteTask
+	broken         map[string]error
+	conflicts      map[string]error
+	unavailable    error
+	changedNoteIDs []string
+	removedNoteIDs []string
 }
 
 type parsedNote struct {
-	info         fs.FileInfo
-	links        []string
-	sessionLinks []string
-	note         model.TaskNote
-	markers      map[string]notes.Marker
-	tasks        []notes.Task
+	info           fs.FileInfo
+	links          []string
+	sessionLinks   []string
+	note           model.TaskNote
+	rawFrontmatter string
+	markers        map[string]notes.Marker
+	tasks          []notes.Task
 }
 
 func (p parsedNote) matches(info fs.FileInfo) bool {
@@ -70,6 +74,13 @@ func (a *App) readNotes(ctx context.Context) (noteCatalog, error) {
 		noteTasks: map[string][]notes.Task{},
 	}
 	root := a.notesDir
+	prevNoteIDs := make(map[string]struct{}, len(a.noteFiles))
+	for _, prev := range a.noteFiles {
+		if prev.note.ID != "" {
+			prevNoteIDs[prev.note.ID] = struct{}{}
+		}
+	}
+	changedSet := make(map[string]struct{})
 	files := make(map[string]parsedNote)
 	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
@@ -109,7 +120,9 @@ func (a *App) readNotes(ctx context.Context) (noteCatalog, error) {
 		rel = filepath.ToSlash(rel)
 		info, err := entry.Info()
 		parsed := a.noteFiles[rel]
+		reloaded := false
 		if err == nil && !parsed.matches(info) {
+			reloaded = true
 			var file model.FileContent
 			file, err = workspace.Read(root, rel)
 			if errors.Is(err, workspace.ErrUnsupportedPreview) {
@@ -134,6 +147,9 @@ func (a *App) readNotes(ctx context.Context) (noteCatalog, error) {
 		}
 		files[rel] = parsed
 		note := parsed.note
+		if reloaded {
+			changedSet[note.ID] = struct{}{}
+		}
 		note.Path = rel
 		note.Directory = root
 		note.State = taskNoteState(rel)
@@ -168,6 +184,18 @@ func (a *App) readNotes(ctx context.Context) (noteCatalog, error) {
 		return nil
 	})
 	if err == nil {
+		for id := range changedSet {
+			if catalog.conflicts[id] == nil {
+				catalog.changedNoteIDs = append(catalog.changedNoteIDs, id)
+			}
+		}
+		if catalog.unavailable == nil && len(catalog.broken) == 0 {
+			for id := range prevNoteIDs {
+				if _, ok := catalog.notes[id]; !ok && catalog.conflicts[id] == nil {
+					catalog.removedNoteIDs = append(catalog.removedNoteIDs, id)
+				}
+			}
+		}
 		a.noteFiles = files
 	}
 	for i := range catalog.summaries {
@@ -206,11 +234,12 @@ func decodeTaskNote(file model.FileContent) (parsedNote, error) {
 		return parsedNote{}, err
 	}
 	return parsedNote{
-		note:         model.TaskNote{ID: doc.ID, Title: doc.Title, Project: doc.Project, Version: file.Version, Markdown: doc.Markdown},
-		markers:      markers,
-		links:        notes.Links(doc.Markdown),
-		sessionLinks: notes.SessionLinks(doc.Markdown),
-		tasks:        notes.Tasks(doc.Markdown),
+		note:           model.TaskNote{ID: doc.ID, Title: doc.Title, Project: doc.Project, Version: file.Version, Markdown: doc.Markdown},
+		rawFrontmatter: doc.RawFrontmatter,
+		markers:        markers,
+		links:          notes.Links(doc.Markdown),
+		sessionLinks:   notes.SessionLinks(doc.Markdown),
+		tasks:          notes.Tasks(doc.Markdown),
 	}, nil
 }
 
@@ -218,6 +247,9 @@ func (a *App) TaskNotes(ctx context.Context) ([]model.TaskNoteSummary, error) {
 	a.notesMu.Lock()
 	defer a.notesMu.Unlock()
 	catalog, err := a.readNotes(ctx)
+	if err == nil && (len(catalog.changedNoteIDs) > 0 || len(catalog.removedNoteIDs) > 0) {
+		a.reconcileCatalogNoteIssuesLocked(ctx, catalog)
+	}
 	if err == nil && len(catalog.summaries) == 0 {
 		err = catalog.unavailable
 	}
@@ -227,7 +259,18 @@ func (a *App) TaskNotes(ctx context.Context) ([]model.TaskNoteSummary, error) {
 func (a *App) TaskNote(ctx context.Context, id string) (model.TaskNote, error) {
 	a.notesMu.Lock()
 	defer a.notesMu.Unlock()
-	return a.taskNote(ctx, id)
+	catalog, err := a.readNotes(ctx)
+	if err != nil {
+		return model.TaskNote{}, err
+	}
+	if len(catalog.changedNoteIDs) > 0 || len(catalog.removedNoteIDs) > 0 {
+		a.reconcileCatalogNoteIssuesLocked(ctx, catalog)
+	}
+	note, err := catalog.lookupNote(id)
+	if note.State == model.TaskNoteDeleted {
+		return model.TaskNote{}, os.ErrNotExist
+	}
+	return note, err
 }
 
 // The caller holds notesMu for the complete operation on this directory.
@@ -335,8 +378,13 @@ func (a *App) recordNoteMutationLocked(mutationID, noteID string, result model.T
 func (a *App) writeTaskNote(ctx context.Context, id string, input model.TaskNote, create bool) (model.TaskNote, error) {
 	var result model.TaskNote
 	mutationID := strings.TrimSpace(input.MutationID)
+	force := input.Force
 	input.MutationID = ""
 	input.Merged = false
+	input.Force = false
+	if !create && input.ID == "" {
+		input.ID = id
+	}
 	if input.ID != id || !notes.IDPattern.MatchString(id) || !validTaskLabel(input.Title) || !validTaskLabel(input.Project) {
 		return result, invalid("Enter a valid note ID, title and project name")
 	}
@@ -387,7 +435,7 @@ func (a *App) writeTaskNote(ctx context.Context, id string, input model.TaskNote
 		a.recordNoteMutationLocked(mutationID, id, current)
 		return current, nil
 	}
-	if !create && exists && input.Version != current.Version {
+	if !create && exists && input.Version != current.Version && !force {
 		if input.Base == nil {
 			return result, ErrTaskNoteVersion
 		}
@@ -412,7 +460,17 @@ func (a *App) writeTaskNote(ctx context.Context, id string, input model.TaskNote
 		}
 		return result, os.ErrNotExist
 	}
-	source, err := notes.Encode(notes.Document{ID: id, Title: input.Title, Project: input.Project, Markdown: input.Markdown})
+	var rawFrontmatter string
+	if !create {
+		rawFrontmatter = a.noteFiles[current.Path].rawFrontmatter
+	}
+	source, err := notes.Encode(notes.Document{
+		ID:             id,
+		Title:          input.Title,
+		Project:        input.Project,
+		Markdown:       input.Markdown,
+		RawFrontmatter: rawFrontmatter,
+	})
 	if err != nil {
 		return result, invalid(err.Error())
 	}
@@ -473,36 +531,155 @@ func (a *App) writeTaskNote(ctx context.Context, id string, input model.TaskNote
 	}
 	a.recordNoteMutationLocked(mutationID, id, input)
 	if !create {
-		a.syncPromotedNoteIssues(ctx, id, input.Project, notes.Tasks(input.Markdown))
+		if err := a.syncPromotedNoteIssues(ctx, id, input.Project, input.Markdown, notes.Tasks(input.Markdown)); err != nil {
+			slog.Warn("sync promoted note issues failed", "noteId", id, "err", err)
+		}
 	}
 	a.notifyTaskNote(ctx, id, input.Version)
 	return input, nil
 }
 
-func (a *App) syncPromotedNoteIssues(ctx context.Context, noteID, noteProject string, noteTasks []notes.Task) {
+// writeNoteTaskCheckLocked updates a single task checkbox in its source .md
+// file. The caller must hold a.notesMu; it does not touch SQLite so it is safe
+// to call inside a.Store.Write while maintaining notesMu -> SQLite lock order.
+func (a *App) writeNoteTaskCheckLocked(ctx context.Context, noteID, taskID string, done bool) (string, error) {
+	note, err := a.taskNote(ctx, noteID)
+	if err != nil {
+		return "", err
+	}
+	markers, err := notes.ValidateMarkdown(note.Markdown)
+	if err != nil {
+		return "", err
+	}
+	if _, ok := markers[taskID]; !ok {
+		return "", conflict("The task is no longer in this note")
+	}
+	if markers[taskID].Done == done {
+		return "", nil
+	}
+	updated, ok := notes.SetTaskDone(note.Markdown, taskID, done)
+	if !ok {
+		return "", conflict("The task is no longer in this note")
+	}
+	source, err := notes.Encode(notes.Document{
+		ID:             note.ID,
+		Title:          note.Title,
+		Project:        strings.TrimSpace(note.Project),
+		Markdown:       updated,
+		RawFrontmatter: a.noteFiles[note.Path].rawFrontmatter,
+	})
+	if err != nil {
+		return "", invalid(err.Error())
+	}
+	if len(source) > workspace.MaxFileBytes {
+		return "", invalid("The serialized note exceeds 2 MiB")
+	}
+	written, err := workspace.Write(a.notesDir, note.Path, source, note.Version)
+	if errors.Is(err, workspace.ErrFileConflict) {
+		delete(a.noteFiles, note.Path)
+		return "", ErrTaskNoteVersion
+	}
+	if err != nil {
+		return "", err
+	}
+	return written.Version, nil
+}
+
+func (a *App) reconcileNoteIssues(ctx context.Context) {
+	var hasNoteIssues bool
+	if err := a.Store.ReadDB().QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM issues WHERE source_kind='note' AND (deleted=0 OR delete_reason='note_trashed'))").Scan(&hasNoteIssues); err != nil || !hasNoteIssues {
+		return
+	}
+	a.notesMu.Lock()
+	defer a.notesMu.Unlock()
+	catalog, err := a.readNotes(ctx)
+	if err == nil && (len(catalog.changedNoteIDs) > 0 || len(catalog.removedNoteIDs) > 0) {
+		a.reconcileCatalogNoteIssuesLocked(ctx, catalog)
+	}
+}
+
+// reconcileCatalogNoteIssuesLocked propagates external .md edits, moves, and
+// deletions into promoted source_kind='note' issues. Caller holds a.notesMu.
+func (a *App) reconcileCatalogNoteIssuesLocked(ctx context.Context, catalog noteCatalog) {
+	var hasNoteIssues bool
+	if err := a.Store.ReadDB().QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM issues WHERE source_kind='note' AND (deleted=0 OR delete_reason='note_trashed'))").Scan(&hasNoteIssues); err != nil || !hasNoteIssues {
+		return
+	}
+	for _, noteID := range catalog.changedNoteIDs {
+		note, ok := catalog.notes[noteID]
+		if !ok || catalog.conflicts[noteID] != nil {
+			continue
+		}
+		if note.State == model.TaskNoteDeleted {
+			if err := a.softDeleteNoteIssues(ctx, noteID, "note_trashed"); err != nil {
+				slog.Warn("soft-delete trashed note issues failed", "noteId", noteID, "err", err)
+			}
+			continue
+		}
+		if err := a.syncPromotedNoteIssues(ctx, noteID, note.Project, note.Markdown, catalog.noteTasks[noteID]); err != nil {
+			slog.Warn("reconcile promoted note issues failed", "noteId", noteID, "err", err)
+		}
+	}
+	for _, noteID := range catalog.removedNoteIDs {
+		if catalog.conflicts[noteID] != nil {
+			continue
+		}
+		if err := a.softDeleteNoteIssues(ctx, noteID, "note_deleted"); err != nil {
+			slog.Warn("soft-delete removed note issues failed", "noteId", noteID, "err", err)
+		}
+	}
+}
+
+func (a *App) softDeleteNoteIssues(ctx context.Context, noteID, reason string) error {
+	var hasActive bool
+	if err := a.Store.ReadDB().QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM issues WHERE source_kind='note' AND note_id=? AND deleted=0)", noteID).Scan(&hasActive); err != nil || !hasActive {
+		return err
+	}
+	return a.Store.Write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, "UPDATE issue_queue SET state='withdrawn', dispatch_json='{}' WHERE state='queued' AND issue_id IN (SELECT id FROM issues WHERE source_kind='note' AND note_id=? AND deleted=0)", noteID); err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(ctx, "UPDATE issues SET deleted=1, delete_reason=?, snoozed_until=0, updated_at=? WHERE source_kind='note' AND note_id=? AND deleted=0", reason, now(), noteID)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			return store.Event(tx, model.Event{Type: "issues"})
+		}
+		return nil
+	})
+}
+
+func (a *App) syncPromotedNoteIssues(ctx context.Context, noteID, noteProject, noteMarkdown string, noteTasks []notes.Task) error {
 	byID := make(map[string]notes.Task, len(noteTasks))
 	for _, item := range noteTasks {
 		byID[item.ID] = item
 	}
-	_ = a.Store.Write(ctx, func(tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx, "SELECT id, status FROM issues WHERE source_kind='note' AND note_id=? AND deleted=0", noteID)
+	return a.Store.Write(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, "SELECT id, title, body, project, status FROM issues WHERE source_kind='note' AND note_id=? AND deleted=0", noteID)
 		if err != nil {
 			return err
 		}
 		type existingNoteIssue struct {
-			id     string
-			status string
+			id      string
+			title   string
+			body    string
+			project string
+			status  string
 		}
 		var existing []existingNoteIssue
 		for rows.Next() {
 			var row existingNoteIssue
-			if err := rows.Scan(&row.id, &row.status); err != nil {
+			if err := rows.Scan(&row.id, &row.title, &row.body, &row.project, &row.status); err != nil {
 				rows.Close()
 				return err
 			}
 			existing = append(existing, row)
 		}
 		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
 		if len(existing) == 0 {
 			return nil
 		}
@@ -514,7 +691,7 @@ func (a *App) syncPromotedNoteIssues(ctx context.Context, noteID, noteProject st
 				if _, err := tx.ExecContext(ctx, "UPDATE issue_queue SET state='withdrawn', dispatch_json='{}' WHERE issue_id=? AND state='queued'", item.id); err != nil {
 					return err
 				}
-				if _, err := tx.ExecContext(ctx, "UPDATE issues SET deleted=1, snoozed_until=0, updated_at=? WHERE id=?", ts, item.id); err != nil {
+				if _, err := tx.ExecContext(ctx, "UPDATE issues SET deleted=1, delete_reason='task_removed', snoozed_until=0, updated_at=? WHERE id=?", ts, item.id); err != nil {
 					return err
 				}
 				changed = true
@@ -528,16 +705,21 @@ func (a *App) syncPromotedNoteIssues(ctx context.Context, noteID, noteProject st
 			} else if !marker.Done && item.status == string(model.IssueStatusDone) {
 				nextStatus = string(model.IssueStatusTodo)
 			}
-			project := noteProject
+			nextTitle := clipIssueTitle(marker.Title)
+			nextBody := strings.TrimSpace(notes.Text(noteMarkdown, item.id))
+			nextProject := noteProject
 			if marker.Repository != "" {
-				project = marker.Repository
+				nextProject = marker.Repository
 			}
-			query := "UPDATE issues SET title=?, project=?, status=?, updated_at=?"
+			if item.title == nextTitle && item.body == nextBody && item.project == nextProject && item.status == nextStatus {
+				continue
+			}
+			query := "UPDATE issues SET title=?, body=?, summary=?, project=?, status=?, updated_at=?"
 			if clearSnooze {
 				query += ", snoozed_until=0"
 			}
 			query += " WHERE id=?"
-			if _, err := tx.ExecContext(ctx, query, clipIssueTitle(marker.Title), project, nextStatus, ts, item.id); err != nil {
+			if _, err := tx.ExecContext(ctx, query, nextTitle, nextBody, summaryOf(nextBody), nextProject, nextStatus, ts, item.id); err != nil {
 				return err
 			}
 			changed = true

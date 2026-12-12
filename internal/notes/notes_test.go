@@ -28,7 +28,7 @@ func TestEncodeDecodeRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Decode: %v", err)
 	}
-	if decoded != doc {
+	if decoded.ID != doc.ID || decoded.Title != doc.Title || decoded.Project != doc.Project || decoded.Markdown != doc.Markdown {
 		t.Fatalf("round-trip mismatch:\ngot:  %+v\nwant: %+v", decoded, doc)
 	}
 	// Re-encoding must be byte-for-byte idempotent.
@@ -279,5 +279,81 @@ func TestMigrateLegacyXMLDir(t *testing.T) {
 	count2, err := MigrateLegacyXMLDir(dir)
 	if err != nil || count2 != 0 {
 		t.Fatalf("second migration count=%d err=%v", count2, err)
+	}
+}
+
+func TestEncodePreservesUnknownFrontmatterKeysAndComments(t *testing.T) {
+	raw := strings.Join([]string{
+		"---",
+		"# Obsidian frontmatter",
+		"tags:",
+		"  - roadmap",
+		"  - q4",
+		"aliases:",
+		"  - Quarter Plan",
+		"title: Old Title",
+		"author: Alice # keep inline comment",
+		"meta:",
+		"  published: true",
+		"  priority: 1",
+		"---",
+		"",
+		"# Body",
+		"",
+		"Hello world",
+		"",
+	}, "\n")
+
+	doc, err := Decode("notes/q4.md", raw)
+	if err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	if doc.Title != "Old Title" {
+		t.Fatalf("Title = %q, want Old Title", doc.Title)
+	}
+	if doc.RawFrontmatter == "" {
+		t.Fatalf("expected RawFrontmatter to be captured")
+	}
+
+	doc.Title = "Updated Title"
+	doc.Project = "lever"
+	encoded, err := Encode(doc)
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	for _, want := range []string{
+		"# Obsidian frontmatter",
+		"tags:\n  - roadmap\n  - q4",
+		"aliases:\n  - Quarter Plan",
+		"title: Updated Title",
+		"author: Alice # keep inline comment",
+		"published: true",
+		"priority: 1",
+		"id: " + doc.ID,
+		"project: lever",
+	} {
+		if !strings.Contains(encoded, want) {
+			t.Errorf("encoded missing %q:\n%s", want, encoded)
+		}
+	}
+	if strings.Count(encoded, "---\n") != 2 {
+		t.Fatalf("expected exactly 2 frontmatter delimiters, got:\n%s", encoded)
+	}
+
+	// Clearing project removes project while keeping all custom keys.
+	doc2, err := Decode("notes/q4.md", encoded)
+	if err != nil {
+		t.Fatalf("Decode 2: %v", err)
+	}
+	doc2.Project = ""
+	encoded2, err := Encode(doc2)
+	if err != nil {
+		t.Fatalf("Encode 2: %v", err)
+	}
+	if strings.Contains(encoded2, "project:") {
+		t.Fatalf("expected cleared project to be omitted:\n%s", encoded2)
+	}
+	if !strings.Contains(encoded2, "tags:\n  - roadmap\n  - q4") || !strings.Contains(encoded2, "author: Alice # keep inline comment") {
+		t.Fatalf("custom frontmatter lost on second encode:\n%s", encoded2)
 	}
 }

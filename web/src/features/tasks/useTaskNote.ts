@@ -383,9 +383,15 @@ export async function moveClipBetweenNotes(
         });
   let removed = false;
   if (result.note.id !== fromNoteId && previousBlocks.length > 0) {
+    const normalizedPreviousBlocks = markdownToNoteDoc(
+      noteDocToMarkdown({ type: "doc", content: [...previousBlocks] }),
+    ).content ?? [];
     try {
       const updated = await mutateTaskNoteMarkdown(fromNoteId, (doc) => {
-        const next = removeBlocksFromDoc(doc, previousBlocks);
+        let next = removeBlocksFromDoc(doc, previousBlocks);
+        if (!next.removed && normalizedPreviousBlocks.length > 0) {
+          next = removeBlocksFromDoc(doc, normalizedPreviousBlocks);
+        }
         if (!next.removed) return null;
         removed = true;
         return next.doc;

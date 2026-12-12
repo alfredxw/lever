@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -295,6 +298,151 @@ VALUES('src-gh','lever.github','github','example/repo','example/repo','triage',?
 	runCLI([]string{"issues", "list"}, &afterCLIDel)
 	if len(afterCLIDel) != 2 {
 		t.Fatalf("expected 2 issues after CLI delete, got %d", len(afterCLIDel))
+	}
+}
+
+func TestNoteIssuesSingleSourceBoundaryDeleteReasonAndExternalEdit(t *testing.T) {
+	f := newFixture(t)
+	notesDir := f.a.TaskNotesDirectory().Path
+
+	// Seed a note with custom Obsidian YAML frontmatter and two tasks.
+	noteID := app.ID()
+	taskKeepID := app.ID()
+	taskDeleteID := app.ID()
+	rawFile := strings.Join([]string{
+		"---",
+		"# custom header comment",
+		"tags:",
+		"  - roadmap",
+		"author: Alice",
+		"id: " + noteID,
+		"title: Roadmap",
+		"project: core",
+		"---",
+		"",
+		"- [ ] Keep task <!-- lever:task=" + taskKeepID + " -->",
+		"  Initial detail paragraph",
+		"- [ ] Remove from board task <!-- lever:task=" + taskDeleteID + " -->",
+		"",
+	}, "\n")
+	notePath := filepath.Join(notesDir, "Roadmap.md")
+	if err := os.WriteFile(notePath, []byte(rawFile), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Promote both tasks to Board.
+	var keepIssue, delIssue model.Issue
+	f.request("POST", "/tasks/issues", model.IssueCreate{
+		SourceKind: model.IssueSourceNote,
+		NoteID:     noteID,
+		NoteTaskID: taskKeepID,
+	}, 200, &keepIssue)
+	f.request("POST", "/tasks/issues", model.IssueCreate{
+		SourceKind: model.IssueSourceNote,
+		NoteID:     noteID,
+		NoteTaskID: taskDeleteID,
+	}, 200, &delIssue)
+	if !strings.Contains(keepIssue.Body, "Initial detail paragraph") {
+		t.Fatalf("expected initial body from note, got %q", keepIssue.Body)
+	}
+
+	// Board must reject editing note-owned fields (title, body, project) while allowing localNote/priority.
+	newTitle := "Board override title"
+	newBody := "Board override body"
+	newProject := "other"
+	f.request("PATCH", "/tasks/issues/"+keepIssue.ID, model.IssueUpdate{Title: &newTitle}, 400, nil)
+	f.request("PATCH", "/tasks/issues/"+keepIssue.ID, model.IssueUpdate{Body: &newBody}, 400, nil)
+	f.request("PATCH", "/tasks/issues/"+keepIssue.ID, model.IssueUpdate{Project: &newProject}, 400, nil)
+	boardNote := "Board-side note"
+	high := model.WorkItemPriorityHigh
+	f.request("PATCH", "/tasks/issues/"+keepIssue.ID, model.IssueUpdate{
+		LocalNote: &boardNote,
+		Priority:  &high,
+	}, 200, &keepIssue)
+	if keepIssue.LocalNote != boardNote || keepIssue.Priority != high {
+		t.Fatalf("expected board workflow fields editable on note issue: %+v", keepIssue)
+	}
+
+	// PUT /tasks/notes/{id} accepts omitted id and force=true, and preserves custom YAML frontmatter.
+	var loaded model.TaskNote
+	f.request("GET", "/tasks/notes/"+noteID, nil, 200, &loaded)
+	updatedMD := strings.Replace(loaded.Markdown, "Initial detail paragraph", "Updated via note save", 1)
+	var saved model.TaskNote
+	f.request("PUT", "/tasks/notes/"+noteID, map[string]any{
+		"title":    loaded.Title,
+		"project":  "platform",
+		"markdown": updatedMD,
+		"version":  "stale-version",
+		"force":    true,
+	}, 200, &saved)
+	diskAfterSave, err := os.ReadFile(notePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"# custom header comment", "tags:\n  - roadmap", "author: Alice", "project: platform"} {
+		if !strings.Contains(string(diskAfterSave), want) {
+			t.Fatalf("custom frontmatter lost after save, missing %q:\n%s", want, string(diskAfterSave))
+		}
+	}
+	// Promoted issue body, summary, and project stayed synced while preserving localNote & priority.
+	f.request("GET", "/tasks/issues/"+keepIssue.ID, nil, 200, &keepIssue)
+	if !strings.Contains(keepIssue.Body, "Updated via note save") || !strings.Contains(keepIssue.Summary, "Updated via note save") || keepIssue.Project != "platform" {
+		t.Fatalf("expected body/summary/project synced from note save, got %+v", keepIssue)
+	}
+	if keepIssue.LocalNote != boardNote || keepIssue.Priority != high {
+		t.Fatalf("expected board workflow fields preserved after note sync, got %+v", keepIssue)
+	}
+
+	// External .md edit (simulating Obsidian/VSCode) reconciles into Board issues on read.
+	extDisk := strings.Replace(string(diskAfterSave), "Keep task", "Keep task edited externally", 1)
+	extDisk = strings.Replace(extDisk, "Updated via note save", "External body detail", 1)
+	if err := os.WriteFile(notePath, []byte(extDisk), 0600); err != nil {
+		t.Fatal(err)
+	}
+	futureTime := time.Now().Add(2 * time.Second)
+	_ = os.Chtimes(notePath, futureTime, futureTime)
+	f.request("GET", "/tasks/issues/"+keepIssue.ID, nil, 200, &keepIssue)
+	if keepIssue.Title != "Keep task edited externally" || !strings.Contains(keepIssue.Body, "External body detail") {
+		t.Fatalf("expected external .md edit reconciled into issue, got %+v", keepIssue)
+	}
+
+	// Delete delIssue from Board (delete_reason='user'), then trash and restore the Note:
+	// keepIssue must come back, while delIssue must NOT be resurrected!
+	f.request("DELETE", "/tasks/issues/"+delIssue.ID, nil, 200, nil)
+	f.request("PATCH", "/tasks/notes/"+noteID, map[string]any{"state": "deleted"}, 200, nil)
+	var afterTrash []model.Issue
+	f.request("GET", "/tasks/issues", nil, 200, &afterTrash)
+	if len(afterTrash) != 0 {
+		t.Fatalf("expected 0 active issues after trashing note, got %+v", afterTrash)
+	}
+	f.request("PATCH", "/tasks/notes/"+noteID, map[string]any{"state": "active"}, 200, nil)
+	var afterRestore []model.Issue
+	f.request("GET", "/tasks/issues", nil, 200, &afterRestore)
+	if len(afterRestore) != 1 || afterRestore[0].ID != keepIssue.ID {
+		t.Fatalf("expected only keepIssue restored (user-deleted issue must stay deleted), got %+v", afterRestore)
+	}
+
+	// Toggling done on Board preserves custom frontmatter and rolls back SQLite if .md is read-only.
+	doneTrue := true
+	f.request("PATCH", "/tasks/issues/"+keepIssue.ID, model.IssueUpdate{Done: &doneTrue}, 200, &keepIssue)
+	diskAfterCheck, err := os.ReadFile(notePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(diskAfterCheck), "author: Alice") || !strings.Contains(string(diskAfterCheck), "- [x] Keep task edited externally") {
+		t.Fatalf("expected checkbox toggle to preserve frontmatter:\n%s", string(diskAfterCheck))
+	}
+	// Make notesDir read-only so atomic temp-file write fails; verify SQLite rolls back done=true.
+	if err := os.Chmod(notesDir, 0500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(notesDir, 0700) })
+	doneFalse := false
+	f.request("PATCH", "/tasks/issues/"+keepIssue.ID, model.IssueUpdate{Done: &doneFalse}, 500, nil)
+	_ = os.Chmod(notesDir, 0700)
+	f.request("GET", "/tasks/issues/"+keepIssue.ID, nil, 200, &keepIssue)
+	if !keepIssue.Done {
+		t.Fatalf("expected SQLite done=true to roll back when .md write fails, got %+v", keepIssue)
 	}
 }
 

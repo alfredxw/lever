@@ -460,14 +460,39 @@ export function prependBlocksToDoc(
   };
 }
 
+function normalizeConversationLinkForKey(
+  record: Record<string, unknown>,
+): Record<string, unknown> {
+  const attrs =
+    record.attrs && typeof record.attrs === "object"
+      ? (record.attrs as Record<string, unknown>)
+      : {};
+  const persistedAttrs: Record<string, unknown> = {
+    id: typeof attrs.id === "string" ? attrs.id.trim().toLowerCase() : "",
+    label: typeof attrs.label === "string" ? attrs.label.trim() : "",
+    ...(typeof attrs.runId === "string" && attrs.runId.trim()
+      ? { runId: attrs.runId.trim().toLowerCase() }
+      : {}),
+    ...(typeof attrs.role === "string" && attrs.role.trim()
+      ? { role: attrs.role.trim() }
+      : {}),
+  };
+  return { type: "conversationLink", attrs: persistedAttrs };
+}
+
 function stableNodeKey(node: unknown): string {
   if (node === null || typeof node !== "object") return JSON.stringify(node);
   if (Array.isArray(node)) {
     return "[" + node.map((item) => stableNodeKey(item)).join(",") + "]";
   }
+  const rawRecord = node as Record<string, unknown>;
+  const record =
+    rawRecord.type === "conversationLink"
+      ? normalizeConversationLinkForKey(rawRecord)
+      : rawRecord;
   const serializedEntries: string[] = [];
-  const entries = Object.entries(node as Record<string, unknown>).sort(
-    ([a], [b]) => (a < b ? -1 : a > b ? 1 : 0),
+  const entries = Object.entries(record).sort(([a], [b]) =>
+    a < b ? -1 : a > b ? 1 : 0,
   );
   for (const [key, value] of entries) {
     if (value === undefined || value === null || value === "") continue;
