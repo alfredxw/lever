@@ -124,18 +124,15 @@ func (a *App) InvokePluginViewAction(ctx context.Context, installID, viewID, act
 	}
 	defer release()
 
-	sb := a.currentSandboxSettings(ctx)
 	runner := plugin.StdioViewAction{
-		Directory:      p.Directory,
-		PluginID:       p.Manifest.ID,
-		InstallID:      p.ID,
-		ViewID:         view.ID,
-		Command:        view.Backend.Command,
-		DataDir:        a.pluginDataDir(p.ID),
-		CacheDir:       a.pluginViewCacheDir(p.ID),
-		SandboxEnabled: sb.PluginSandbox,
-		LeverDataDir:   a.Store.Dir,
-		ConnectOrigins: view.ConnectOrigins,
+		Directory: p.Directory,
+		PluginID:  p.Manifest.ID,
+		InstallID: p.ID,
+		ViewID:    view.ID,
+		Command:   view.Backend.Command,
+		DataDir:   a.pluginDataDir(p.ID),
+		CacheDir:  a.pluginViewCacheDir(p.ID),
+		Timeout:   time.Duration(view.Backend.TimeoutSeconds) * time.Second,
 	}
 	return runner.Invoke(ctx, action, req)
 }

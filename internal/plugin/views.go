@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -22,13 +23,14 @@ import (
 )
 
 const (
-	ViewBackendActionDriver = "action-stdio-v1"
-	ViewSurfacePrimary      = "primary"
-	ViewSurfaceWorkspaceTab = "workspaceTab"
+	ViewBackendActionDriver     = "action-stdio-v1"
+	ViewSurfacePrimary          = "primary"
+	ViewSurfaceWorkspaceTab     = "workspaceTab"
+	MaxViewActionTimeoutSeconds = 600
 
 	maxViewIconBytes         = 32 << 10
 	maxViewActionOutputBytes = 4 << 20
-	defaultViewActionTimeout = 30 * time.Second
+	defaultViewActionTimeout = 60 * time.Second
 )
 
 var lucideIconName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,63}$`)
@@ -68,15 +70,39 @@ func ValidateViewIcon(icon string) (isFile bool, err error) {
 }
 
 func ValidateConnectOrigin(raw string) error {
-	if raw == "" || len(raw) > 256 || strings.ContainsAny(raw, " \t\r\n;,'\"*") {
+	if raw == "" || len(raw) > 256 || strings.ContainsAny(raw, " \t\r\n;,'\"") {
 		return fmt.Errorf("Invalid connect origin: %s", raw)
 	}
-	u, err := url.Parse(raw)
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
-		return fmt.Errorf("Connect origin must be an explicit http(s) origin without path or wildcard: %s", raw)
+	var scheme, hostPart string
+	switch {
+	case strings.HasPrefix(raw, "https://"):
+		scheme, hostPart = "https", strings.TrimPrefix(raw, "https://")
+	case strings.HasPrefix(raw, "http://"):
+		scheme, hostPart = "http", strings.TrimPrefix(raw, "http://")
+	default:
+		return fmt.Errorf("Connect origin must be an http(s) origin: %s", raw)
 	}
-	if raw != u.Scheme+"://"+u.Host {
-		return fmt.Errorf("Connect origin must be in canonical scheme://host[:port] form: %s", raw)
+	wildcard := strings.HasPrefix(hostPart, "*.")
+	if wildcard {
+		hostPart = strings.TrimPrefix(hostPart, "*.")
+	}
+	if hostPart == "" || strings.Contains(hostPart, "*") {
+		return fmt.Errorf("Connect origin must be an http(s) origin (optional leading *. subdomain wildcard): %s", raw)
+	}
+	u, err := url.Parse(scheme + "://" + hostPart)
+	if err != nil || u.Host == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("Connect origin must be an explicit http(s) origin without path or credentials: %s", raw)
+	}
+	hostname := u.Hostname()
+	if hostname == "" || strings.HasPrefix(hostname, ".") || strings.HasSuffix(hostname, ".") || (wildcard && net.ParseIP(hostname) != nil) {
+		return fmt.Errorf("Invalid connect origin host: %s", raw)
+	}
+	expected := scheme + "://" + u.Host
+	if wildcard {
+		expected = scheme + "://*." + u.Host
+	}
+	if raw != expected {
+		return fmt.Errorf("Connect origin must be in canonical scheme://[*.]host[:port] form: %s", raw)
 	}
 	return nil
 }
@@ -299,16 +325,14 @@ func (e *ViewActionError) Error() string { return e.Message }
 // StdioViewAction invokes a package-relative executable for action-stdio-v1.
 // Request JSON is delivered over stdin; a single JSON response arrives on stdout.
 type StdioViewAction struct {
-	Directory      string
-	PluginID       string
-	InstallID      string
-	ViewID         string
-	Command        string
-	DataDir        string
-	CacheDir       string
-	SandboxEnabled bool
-	LeverDataDir   string
-	ConnectOrigins []string
+	Directory string
+	PluginID  string
+	InstallID string
+	ViewID    string
+	Command   string
+	DataDir   string
+	CacheDir  string
+	Timeout   time.Duration
 }
 
 type viewActionStdioRequest struct {
@@ -358,7 +382,14 @@ func (s StdioViewAction) Invoke(ctx context.Context, action string, req model.Pl
 	timeoutCtx := ctx
 	var cancelTimeout context.CancelFunc
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		timeoutCtx, cancelTimeout = context.WithTimeout(ctx, defaultViewActionTimeout)
+		timeout := defaultViewActionTimeout
+		if s.Timeout > 0 {
+			timeout = s.Timeout
+			if maxTimeout := time.Duration(MaxViewActionTimeoutSeconds) * time.Second; timeout > maxTimeout {
+				timeout = maxTimeout
+			}
+		}
+		timeoutCtx, cancelTimeout = context.WithTimeout(ctx, timeout)
 		defer cancelTimeout()
 	}
 	runCtx, cancel := context.WithCancel(timeoutCtx)
@@ -367,7 +398,7 @@ func (s StdioViewAction) Invoke(ctx context.Context, action string, req model.Pl
 	cmd := device.Command(path)
 	cmd.Dir = s.Directory
 	cmd.Stdin = bytes.NewReader(input)
-	cmd.Env = append(cmd.Env, "LEVER_PLUGIN_DIR="+s.Directory)
+	cmd.Env = append(SanitizeEnv(cmd.Env), "LEVER_PLUGIN_DIR="+s.Directory)
 	if s.DataDir != "" {
 		if err := os.MkdirAll(s.DataDir, 0700); err != nil {
 			return zero, err
@@ -379,21 +410,6 @@ func (s StdioViewAction) Invoke(ctx context.Context, action string, req model.Pl
 			return zero, err
 		}
 		cmd.Env = append(cmd.Env, "LEVER_PLUGIN_CACHE_DIR="+s.CacheDir)
-	}
-	if s.SandboxEnabled {
-		cleanupSandbox, _, sbErr := device.WrapPluginCommand(cmd, device.PluginSandboxPolicy{
-			Enabled:        true,
-			LeverDataDir:   s.LeverDataDir,
-			PluginDir:      s.Directory,
-			DataDir:        s.DataDir,
-			CacheDir:       s.CacheDir,
-			RestrictEgress: len(s.ConnectOrigins) > 0,
-			ConnectOrigins: s.ConnectOrigins,
-		})
-		if sbErr != nil {
-			return zero, &ViewActionError{Status: http.StatusBadGateway, Code: "sandbox", Message: sbErr.Error()}
-		}
-		defer cleanupSandbox()
 	}
 
 	out := &boundedBuffer{limit: maxViewActionOutputBytes, onOverflow: cancel}

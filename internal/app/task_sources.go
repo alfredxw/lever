@@ -86,15 +86,12 @@ func (a *App) resolveExternalTaskSource(ctx context.Context, q store.Queryer, pl
 	if item.Driver != plugin.TaskSourceStdioDriver || item.Command == "" {
 		return plugin.StdioTaskSource{}, item, p.Enabled && p.Installed, nil
 	}
-	sb := a.currentSandboxSettings(context.Background())
 	return plugin.StdioTaskSource{
 		Directory:      p.Directory,
 		ContributionID: item.ID,
 		Command:        item.Command,
 		CacheDir:       a.taskSourceCacheDir(p.ID),
 		SourceID:       sourceID,
-		SandboxEnabled: sb.PluginSandbox,
-		LeverDataDir:   a.Store.Dir,
 	}, item, p.Enabled && p.Installed, nil
 }
 

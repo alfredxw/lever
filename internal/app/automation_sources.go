@@ -55,15 +55,12 @@ func (a *App) eventSourceAdapter(p model.Plugin, contributionID, automationID st
 	if item.Driver != plugin.EventSourcePollDriver || item.Command == "" {
 		return nil
 	}
-	sb := a.currentSandboxSettings(context.Background())
 	return plugin.StdioPollEventSource{
 		Directory:      p.Directory,
 		ContributionID: item.ID,
 		Command:        item.Command,
 		CacheDir:       a.eventSourceCacheDir(p.ID),
 		AutomationID:   automationID,
-		SandboxEnabled: sb.PluginSandbox,
-		LeverDataDir:   a.Store.Dir,
 	}
 }
 

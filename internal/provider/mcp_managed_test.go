@@ -55,7 +55,9 @@ while IFS= read -r line; do
       printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"commands":[]}}}\n' "$req_id"
       ;;
     *'"type":"user"'*)
+      uid=$(printf '%s\n' "$line" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')
       printf '{"type":"system","subtype":"init","session_id":"claude-sess-1"}\n'
+      printf '{"type":"user","uuid":"%s","isReplay":true,"message":{"role":"user","content":"open safari"}}\n' "$uid"
       printf '{"type":"control_request","request_id":"el-1","request":{"subtype":"elicitation","mode":"form","server_name":"cua-driver","message":"Allow control of Safari?","requested_schema":{"type":"object","properties":{}}}}\n'
       ;;
     *'"request_id":"el-1"'*)

@@ -56,9 +56,11 @@ func TestValidateTaskSourceManifest(t *testing.T) {
 		{"duplicate id", func(m *model.PluginManifest) {
 			m.Contributes.TaskSources = append(m.Contributes.TaskSources, m.Contributes.TaskSources[0])
 		}},
-		{"mixed channel", func(m *model.PluginManifest) {
-			m.Contributes.Channels = []model.ChannelContribution{{ID: "ch", Name: "Channel", Driver: PersonalChannelDriver, Command: "bin/ch"}}
-		}},
+	}
+	withChannel := base()
+	withChannel.Contributes.Channels = []model.ChannelContribution{{ID: "ch", Name: "Channel", Driver: PersonalChannelDriver, Command: "bin/ch"}}
+	if err := Validate(withChannel); err != nil {
+		t.Fatalf("task source + personal channel manifest rejected: %v", err)
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

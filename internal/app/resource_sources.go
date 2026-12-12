@@ -97,7 +97,6 @@ func (a *App) resourceSourceAdapter(p model.Plugin, contributionID string) (plug
 	if p.Directory == "" || item.Driver != plugin.ResourceSourceStdioDriver || item.Command == "" {
 		return nil, item, false
 	}
-	sb := a.currentSandboxSettings(context.Background())
 	return plugin.StdioResourceSource{
 		PluginID:       p.ID,
 		Directory:      p.Directory,
@@ -105,8 +104,6 @@ func (a *App) resourceSourceAdapter(p model.Plugin, contributionID string) (plug
 		Command:        item.Command,
 		DataDir:        a.pluginDataDir(p.ID),
 		CacheDir:       a.resourceSourceCacheDir(p.ID),
-		SandboxEnabled: sb.PluginSandbox,
-		LeverDataDir:   a.Store.Dir,
 	}, item, true
 }
 

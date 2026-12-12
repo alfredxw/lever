@@ -75,6 +75,12 @@ function entries(t: TFunction, manifest?: PluginManifest) {
       [item.name, item.driver, item.command].filter(Boolean).join(" · "),
     );
   }
+  for (const item of manifest?.contributes.resourceSources ?? []) {
+    items.set(
+      t("plugins.kind.resourceSources") + " / " + item.id,
+      [item.name, item.driver, item.command].filter(Boolean).join(" · "),
+    );
+  }
   for (const item of manifest?.contributes.views ?? []) {
     items.set(
       t("plugins.kind.views") + " / " + item.id,
@@ -97,6 +103,19 @@ function entries(t: TFunction, manifest?: PluginManifest) {
   return items;
 }
 
+function hasLocalExecutable(manifest?: PluginManifest) {
+  const c = manifest?.contributes;
+  if (!c) return false;
+  return Boolean(
+    c.providers?.some((item) => Boolean(item.command)) ||
+      c.channels?.length ||
+      c.eventSources?.length ||
+      c.taskSources?.length ||
+      c.resourceSources?.length ||
+      c.views?.some((item) => Boolean(item.backend?.command)),
+  );
+}
+
 function PackageReview({
   preview,
   installed,
@@ -109,6 +128,7 @@ function PackageReview({
   const after = entries(t, preview.manifest);
   const keys = [...new Set([...before.keys(), ...after.keys()])];
   const changes = keys.filter((key) => before.get(key) !== after.get(key));
+  const runsLocalCommands = hasLocalExecutable(preview.manifest);
   const { source } = preview.release;
   return (
     <div className="grid gap-3 text-sm">
@@ -157,6 +177,11 @@ function PackageReview({
         </ul>
       ) : (
         <p className="text-muted-foreground">{t("plugins.sameEntries")}</p>
+      )}
+      {runsLocalCommands && (
+        <p className="rounded-md border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
+          {t("plugins.localExecutableNotice")}
+        </p>
       )}
       {preview.blockers.length > 0 && (
         <ErrorNotice

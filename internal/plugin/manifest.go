@@ -1,5 +1,5 @@
 // Package plugin defines the package boundary. Contribution contracts grow here
-// as the host implements them; unknown fields are rejected instead of ignored.
+// as the host implements them; unknown fields are ignored for forward compatibility.
 package plugin
 
 import (
@@ -54,7 +54,6 @@ func readDirectory(directory string, managed bool) (model.PluginManifest, string
 		return manifest, "", errors.New("Plugin manifest exceeds 256 KiB")
 	}
 	decoder := json.NewDecoder(io.LimitReader(file, 256<<10))
-	decoder.DisallowUnknownFields()
 	if err = decoder.Decode(&manifest); err != nil {
 		return manifest, "", err
 	}
@@ -193,12 +192,14 @@ func Validate(manifest model.PluginManifest) error {
 	resourceSources := manifest.Contributes.ResourceSources
 	taskSources := manifest.Contributes.TaskSources
 	views := manifest.Contributes.Views
-	if len(channels) != 0 {
-		if len(channels) != 1 || len(providers) != 0 || len(taskSources) != 0 || len(views) != 0 ||
-			channels[0].Driver != PersonalChannelDriver ||
+	if len(channels) > 1 {
+		return errors.New("Declare at most one local personal channel")
+	}
+	if len(channels) == 1 {
+		if channels[0].Driver != PersonalChannelDriver ||
 			!identifier.MatchString(channels[0].ID) || strings.TrimSpace(channels[0].Name) == "" || len(channels[0].Name) > 100 ||
-			!filepath.IsLocal(channels[0].Command) {
-			return errors.New("Declare one personal-stdio-v1 channel (optionally paired with event or resource sources)")
+			strings.TrimSpace(channels[0].Command) == "" || !filepath.IsLocal(channels[0].Command) {
+			return errors.New("Personal channels require driver personal-stdio-v1, valid ID, name, and package-relative command")
 		}
 	}
 	if (len(channels) == 0 && len(providers) == 0 && len(eventSources) == 0 && len(resourceSources) == 0 && len(taskSources) == 0 && len(views) == 0) ||
@@ -315,6 +316,9 @@ func Validate(manifest model.PluginManifest) error {
 			if strings.TrimSpace(item.Backend.Command) == "" || !filepath.IsLocal(item.Backend.Command) {
 				return errors.New("View backends require a package-relative executable command")
 			}
+			if item.Backend.TimeoutSeconds < 0 || item.Backend.TimeoutSeconds > MaxViewActionTimeoutSeconds {
+				return fmt.Errorf("View backend timeoutSeconds must be between 0 and %d", MaxViewActionTimeoutSeconds)
+			}
 		}
 		if len(item.Permissions) > 16 {
 			return errors.New("Views can declare up to 16 permissions")
@@ -329,8 +333,8 @@ func Validate(manifest model.PluginManifest) error {
 			}
 			seenPerms[perm] = true
 		}
-		if len(item.ConnectOrigins) > 16 {
-			return errors.New("Views can declare up to 16 connect origins")
+		if len(item.ConnectOrigins) > 32 {
+			return errors.New("Views can declare up to 32 connect origins")
 		}
 		seenOrigins := map[string]bool{}
 		for _, origin := range item.ConnectOrigins {

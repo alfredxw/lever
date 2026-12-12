@@ -146,7 +146,6 @@ func (a *App) runClarification(
 		defer os.RemoveAll(tmpAssets)
 	}
 
-	sb := a.currentSandboxSettings(ctx)
 	sink := &clarifySink{}
 	in := provider.Input{
 		Provider:     config,
@@ -156,7 +155,6 @@ func (a *App) runClarification(
 		RunID:        "clarify-" + clarID,
 		Text:         prompt,
 		Assets:       tmpAssets,
-		AgentSandbox: sb.AgentSandbox,
 		LeverDataDir: a.Store.Dir,
 	}
 	runErr := provider.Run(ctx, in, sink)

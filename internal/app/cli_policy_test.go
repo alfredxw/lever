@@ -281,3 +281,63 @@ func TestOperatorCLIInteractiveApprovalOnceSessionAndDowngrade(t *testing.T) {
 		t.Fatalf("expected no approval requests for full_access watch, got %+v err=%v", reqs, err)
 	}
 }
+
+func TestCrossTargetReadAccessAndAutoUpdateManifestGuard(t *testing.T) {
+	a, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	ctx := t.Context()
+
+	roExec, _ := seedCLIExecution(t, a, "ro-read", "tok-ro-read", model.Provider{ID: "codex", Type: "codex"}, "read_only", false, false, "")
+	if !a.hasOperatorCLICrossTargetAccess(ctx, roExec) {
+		t.Fatal("expected read_only active execution to allow cross-target read-only CLI queries")
+	}
+	reviewExec, _ := seedCLIExecution(t, a, "mem-review", "tok-mem-review", model.Provider{ID: "codex", Type: "codex"}, "full_access", true, false, "review")
+	if a.hasOperatorCLICrossTargetAccess(ctx, reviewExec) {
+		t.Fatal("expected automated memory review run to remain scoped")
+	}
+
+	base := model.PluginManifest{
+		ManifestVersion: 1,
+		ID:              "example.desk",
+		Name:            "Desk",
+		Version:         "1.0.0",
+		Contributes: model.PluginContributions{
+			ResourceSources: []model.ResourceSourceContribution{
+				{ID: "docs", Name: "Docs", Driver: "resource-stdio-v1", Command: "bin/docs"},
+			},
+			Views: []model.ViewContribution{
+				{ID: "main", Title: "Desk", Surface: "primary", Entry: "ui/index.html", Permissions: []string{"agents:read"}, ConnectOrigins: []string{"https://api.example.com"}},
+			},
+		},
+	}
+	safeUpdate := base
+	safeUpdate.Version = "1.0.1"
+	if !manifestsSafeForAutoUpdate(base, safeUpdate) {
+		t.Fatal("expected metadata-only update to remain auto-update safe")
+	}
+
+	addBackend := base
+	addBackend.Contributes.Views = []model.ViewContribution{base.Contributes.Views[0]}
+	addBackend.Contributes.Views[0].Backend = &model.ViewBackend{Driver: "action-stdio-v1", Command: "bin/handler"}
+	if manifestsSafeForAutoUpdate(base, addBackend) {
+		t.Fatal("expected adding a view backend command to require manual review")
+	}
+
+	expandPerms := base
+	expandPerms.Contributes.Views = []model.ViewContribution{base.Contributes.Views[0]}
+	expandPerms.Contributes.Views[0].Permissions = []string{"agents:read", "chat:send"}
+	if manifestsSafeForAutoUpdate(base, expandPerms) {
+		t.Fatal("expected expanding view permissions to require manual review")
+	}
+
+	changeResourceCmd := base
+	changeResourceCmd.Contributes.ResourceSources = []model.ResourceSourceContribution{
+		{ID: "docs", Name: "Docs", Driver: "resource-stdio-v1", Command: "bin/other"},
+	}
+	if manifestsSafeForAutoUpdate(base, changeResourceCmd) {
+		t.Fatal("expected changing resource source command to require manual review")
+	}
+}

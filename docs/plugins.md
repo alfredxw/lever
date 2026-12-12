@@ -51,14 +51,14 @@ example-agent/
 | `description` | 可选说明，最多 1000 字符 |
 | `contributes.providers` | 最多 32 个 Provider 贡献，贡献 ID 在同一插件内唯一 |
 | `contributes.taskSources` | 任务来源。内置来源包含 `id` 和 `name`；外部任务来源（最多 32 个）须从包目录安装，指定 `driver: "task-stdio-v1"`、包内相对可执行文件 `command`，可选声明 `multiInstance`（允许同一插件添加多个实例）与 `customName`（允许自定义名称） |
-| `contributes.channels` | 渠道使用 `id` 和 `name`。个人渠道还须指定 `driver: "personal-stdio-v1"` 和包内相对可执行文件 `command`，同一清单只能声明这一项贡献 |
+| `contributes.channels` | 渠道使用 `id` 和 `name`。个人渠道还须指定 `driver: "personal-stdio-v1"` 和包内相对可执行文件 `command`（每个插件最多声明 1 个个人渠道，可与视图、事件源、资源源、任务源或 Provider 同包共存） |
 | `contributes.eventSources` | 内置事件源使用 `id`、`name`、`fields`；外部事件源（最多 32 个）须从包目录安装，指定 `driver: "poll-stdio-v1"`、包内相对可执行文件 `command` 与最多 32 个字段（`kind` 为 `text` 或 `secret`，`secret` 不能设 `default`） |
-| `contributes.views` | 自定义视图（最多 16 个），须从包目录安装。指定 `id`、`title`、`surface`（`primary` 一级菜单或 `workspaceTab` 工作区标签页）、包内相对 HTML `entry`，可选 `icon`（Lucide 图标名或包内单色 `.svg`）、`backend`（`driver: "action-stdio-v1"` 与包内相对可执行 `command`）、`permissions`（最多 16 项）与 `connectOrigins`（最多 16 个显式 `http(s)` origin，不含路径或通配符） |
+| `contributes.views` | 自定义视图（最多 16 个），须从包目录安装。指定 `id`、`title`、`surface`（`primary` 一级菜单或 `workspaceTab` 工作区标签页）、包内相对 HTML `entry`，可选 `icon`（Lucide 图标名或包内单色 `.svg`）、`backend`（`driver: "action-stdio-v1"`、包内相对可执行 `command` 及可选 `timeoutSeconds` 1–600 秒）、`permissions`（最多 16 项）与 `connectOrigins`（最多 32 个 `http(s)` origin，支持前缀子域通配符如 `https://*.example.com`，不含路径或凭据） |
 | Provider 的 `driver` | `codex`、`claude`、`pi`、`antigravity` 或 `acp` |
 | Provider 的 `command` | 可执行程序。ACP 必填；其他适配器留空时查找托管安装或本机对应 CLI |
 | Provider 的 `args` | ACP 的启动参数数组；原生适配器自行构造协议参数 |
 
-清单最多 256 KiB。未知字段、未知贡献类型和未知 driver 均被拒绝。安装只登记贡献，不执行安装脚本或自动登录。
+清单最多 256 KiB。未知扩展字段会被向后兼容地忽略（不会授予未识别能力）；未知 driver 或不合法贡献项会被拒绝。安装只登记贡献，不执行安装脚本或自动登录。
 
 ## 安装与会话身份
 
@@ -246,9 +246,9 @@ Lever 使用 ACP v1 和 `github.com/coder/acp-go-sdk`。支持 `session/resume` 
 ### 安全隔离与 Host Bridge
 
 - **独立本地端口隔离**：Go 后端在 loopback 随机端口托管插件静态资源，与 Lever 主服务异源；主窗口 Cookie、存储与桌面原生桥不会暴露给插件。静态资源根限定在 `entry` 所在目录，拒绝访问隐藏文件与 `lever-plugin.json`，停用、卸载或重载时立即吊销会话 Token。
-- **CSP 与直连域名**：默认 `connect-src 'self'`；如需前端直连特定接口，可在 `connectOrigins` 显式列出标准 `http(s)://host[:port]` origin（禁止路径与通配符 `*`），并在安装与更新预览页展示。
+- **CSP 与直连域名**：默认 `connect-src 'self'`；如需前端直连特定接口，可在 `connectOrigins` 列出标准 `http(s)://[*.]host[:port]` origin（支持前缀子域通配符如 `https://*.example.com`，禁止路径、凭据和裸通配符），并在安装与更新预览页展示。iframe 默认支持文件下载与外链打开。
 - **内置样式与桥接 SDK**：页面引入 `/__lever/theme.css` 和 `/__lever/bridge.js` 后，宿主通过 `MessageChannel` 自动同步深浅主题 CSS 变量、语言与上下文，并按 `permissions` 白名单提供 `window.lever` API（`storage`、`agents`、`chat.compose` / `chat.send`、`tasks`、`notes`、`ui`、`backend.invoke`）。
-- **本机后端（`action-stdio-v1`）**：前端调用 `window.lever.backend.invoke(action, params)` 时，宿主在插件目录启动 `command`，通过 stdin 传入单条 JSON 请求并设置 `LEVER_PLUGIN_DIR`、`LEVER_PLUGIN_DATA_DIR` 和 `LEVER_PLUGIN_CACHE_DIR`；程序在 30 秒内向 stdout 返回 `{ "data": ... }` 或 `{ "error": { "code", "message", "status" } }`（上限 4 MiB，单插件最大并发 4 路）。
+- **本机后端（`action-stdio-v1`）**：前端调用 `window.lever.backend.invoke(action, params)` 时，宿主在插件目录启动 `command`，剥离 Lever 自身控制面环境变量后通过 stdin 传入单条 JSON 请求并设置 `LEVER_PLUGIN_DIR`、`LEVER_PLUGIN_DATA_DIR` 和 `LEVER_PLUGIN_CACHE_DIR`；程序默认在 60 秒内（可在清单 `backend.timeoutSeconds` 放宽至最高 600 秒）向 stdout 返回 `{ "data": ... }` 或 `{ "error": { "code", "message", "status" } }`（上限 4 MiB，单插件最大并发 4 路）。本机后端及其他本地可执行插件命令以当前操作系统用户权限运行（不套自研 OS 沙箱），仅安装你信任的插件包；详见根目录 [SECURITY.md](../SECURITY.md)。
 
 完整参考插件见 [examples/plugins/workbench-desk/](../examples/plugins/workbench-desk/)，Agent 生成模板见 [.agents/skills/lever-plugin-view/SKILL.md](../.agents/skills/lever-plugin-view/SKILL.md)。
 

@@ -63,8 +63,6 @@ type StdioResourceSource struct {
 	Command        string
 	DataDir        string
 	CacheDir       string
-	SandboxEnabled bool
-	LeverDataDir   string
 }
 
 type resourceStdioRequest struct {
@@ -92,7 +90,7 @@ func (s StdioResourceSource) invoke(ctx context.Context, req resourceStdioReques
 	cmd := device.Command(path)
 	cmd.Dir = s.Directory
 	cmd.Stdin = bytes.NewReader(input)
-	cmd.Env = append(cmd.Env, "LEVER_PLUGIN_DIR="+s.Directory)
+	cmd.Env = append(SanitizeEnv(cmd.Env), "LEVER_PLUGIN_DIR="+s.Directory)
 	if s.DataDir != "" {
 		if err := os.MkdirAll(s.DataDir, 0700); err != nil {
 			return err
@@ -104,20 +102,6 @@ func (s StdioResourceSource) invoke(ctx context.Context, req resourceStdioReques
 			return err
 		}
 		cmd.Env = append(cmd.Env, "LEVER_PLUGIN_CACHE_DIR="+s.CacheDir)
-	}
-	if s.SandboxEnabled {
-		cleanupSandbox, _, sbErr := device.WrapPluginCommand(cmd, device.PluginSandboxPolicy{
-			Enabled:        true,
-			LeverDataDir:   s.LeverDataDir,
-			PluginDir:      s.Directory,
-			DataDir:        s.DataDir,
-			CacheDir:       s.CacheDir,
-			RestrictEgress: true,
-		})
-		if sbErr != nil {
-			return sbErr
-		}
-		defer cleanupSandbox()
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()

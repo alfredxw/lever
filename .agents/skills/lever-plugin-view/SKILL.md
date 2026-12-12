@@ -70,7 +70,8 @@ my-plugin/
   - `notes:read` / `notes:write`：`lever.notes.list/get/create/update`
   - `ui:navigate`：`lever.ui.navigate({ target: "agent" | "chat" | "topic" | "task" | "file" | "view", ... })`
   - `events:subscribe`：`lever.on("agent.activity", fn)`
-- `connectOrigins`（可选，最多 16 项）：允许前端直连的显式 `http(s)://host[:port]` origin，不能包含路径或通配符 `*`。需要绕过 CORS 或使用本机凭据/CLI 时，优先使用 `backend: action-stdio-v1`。
+- `connectOrigins`（可选，最多 32 项）：允许前端直连的 `http(s)://[*.]host[:port]` origin（支持前缀子域通配符如 `https://*.example.com`，不能包含路径、凭据或裸通配符）。需要绕过 CORS 或使用本机凭据/CLI 时，优先使用 `backend: action-stdio-v1`。
+- `backend.timeoutSeconds`（可选）：单次 `action-stdio-v1` 调用超时秒数，默认 60 秒，最高可设 600 秒。
 
 ## 前端页面接入
 
@@ -102,7 +103,7 @@ my-plugin/
 }
 ```
 
-环境变量提供 `LEVER_PLUGIN_DIR`、`LEVER_PLUGIN_DATA_DIR`（持久化数据目录）和 `LEVER_PLUGIN_CACHE_DIR`。程序在 30 秒内向 stdout 输出单条 JSON（上限 4 MiB）：
+环境变量提供 `LEVER_PLUGIN_DIR`、`LEVER_PLUGIN_DATA_DIR`（持久化数据目录）和 `LEVER_PLUGIN_CACHE_DIR`。程序默认在 60 秒内（可在清单 `backend.timeoutSeconds` 配置最高 600 秒）向 stdout 输出单条 JSON（上限 4 MiB）：
 
 - 成功：`{ "data": ... }`
 - 错误：`{ "error": { "code": "bad_request", "message": "说明", "status": 400 } }`

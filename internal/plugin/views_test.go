@@ -63,9 +63,9 @@ func TestValidateViewsManifest(t *testing.T) {
 					Surface:        ViewSurfacePrimary,
 					Icon:           "book-open",
 					Entry:          "ui/index.html",
-					Backend:        &model.ViewBackend{Driver: ViewBackendActionDriver, Command: "bin/handler"},
+					Backend:        &model.ViewBackend{Driver: ViewBackendActionDriver, Command: "bin/handler", TimeoutSeconds: 300},
 					Permissions:    []string{"storage:plugin", "agents:read", "chat:compose"},
-					ConnectOrigins: []string{"https://api.example.com", "http://127.0.0.1:8080"},
+					ConnectOrigins: []string{"https://api.example.com", "https://*.example.com", "http://127.0.0.1:8080", "http://*.localhost:8080"},
 				},
 			},
 		},
@@ -86,9 +86,17 @@ func TestValidateViewsManifest(t *testing.T) {
 		{"duplicate permission", func(m *model.PluginManifest) {
 			m.Contributes.Views[0].Permissions = []string{"agents:read", "agents:read"}
 		}},
-		{"wildcard origin", func(m *model.PluginManifest) { m.Contributes.Views[0].ConnectOrigins = []string{"https://*.example.com"} }},
+		{"bare wildcard origin", func(m *model.PluginManifest) { m.Contributes.Views[0].ConnectOrigins = []string{"https://*"} }},
+		{"double wildcard origin", func(m *model.PluginManifest) { m.Contributes.Views[0].ConnectOrigins = []string{"https://*.*.example.com"} }},
+		{"mid wildcard origin", func(m *model.PluginManifest) { m.Contributes.Views[0].ConnectOrigins = []string{"https://api.*.example.com"} }},
+		{"ip wildcard origin", func(m *model.PluginManifest) { m.Contributes.Views[0].ConnectOrigins = []string{"https://*.127.0.0.1"} }},
+		{"csp injection origin", func(m *model.PluginManifest) { m.Contributes.Views[0].ConnectOrigins = []string{"https://api.example.com; script-src *"} }},
 		{"origin with path", func(m *model.PluginManifest) {
 			m.Contributes.Views[0].ConnectOrigins = []string{"https://api.example.com/v1"}
+		}},
+		{"negative timeout", func(m *model.PluginManifest) { m.Contributes.Views[0].Backend.TimeoutSeconds = -1 }},
+		{"excessive timeout", func(m *model.PluginManifest) {
+			m.Contributes.Views[0].Backend.TimeoutSeconds = MaxViewActionTimeoutSeconds + 1
 		}},
 		{"bad icon name", func(m *model.PluginManifest) { m.Contributes.Views[0].Icon = "Bad Icon!" }},
 	}
@@ -190,6 +198,65 @@ esac
 	defer cancel()
 	if _, err := runner.Invoke(ctx, "sleep", model.PluginViewActionRequest{}); err == nil {
 		t.Fatal("expected timeout error")
+	}
+
+	shortRunner := runner
+	shortRunner.Timeout = 100 * time.Millisecond
+	if _, err := shortRunner.Invoke(context.Background(), "sleep", model.PluginViewActionRequest{}); err == nil {
+		t.Fatal("expected per-backend timeout error")
+	}
+}
+
+func TestManifestForwardCompatAndCombinedContributions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("executable bit check")
+	}
+	dir, err := workspace.Canonical(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rel := range []string{"bin/channel", "bin/view-handler", "ui/index.html"} {
+		full := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		mode := os.FileMode(0o600)
+		content := "<!doctype html><h1>ok</h1>"
+		if strings.HasPrefix(rel, "bin/") {
+			mode = 0o700
+			content = "#!/bin/sh\nexit 0\n"
+		}
+		if err := os.WriteFile(full, []byte(content), mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	raw := `{
+		"manifestVersion": 1,
+		"id": "example.combo",
+		"name": "Combo Plugin",
+		"version": "1.0.0",
+		"futureMetadata": {"homepage": "https://example.com"},
+		"contributes": {
+			"channels": [{"id": "chat", "name": "Chat", "driver": "personal-stdio-v1", "command": "bin/channel"}],
+			"views": [{"id": "panel", "title": "Panel", "surface": "primary", "entry": "ui/index.html", "backend": {"driver": "action-stdio-v1", "command": "bin/view-handler", "timeoutSeconds": 120}}],
+			"futureContribution": [{"id": "ignored"}]
+		}
+	}`
+	if err := os.WriteFile(filepath.Join(dir, ManifestFile), []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m, _, err := ReadPackage(dir)
+	if err != nil {
+		t.Fatalf("expected combined channel+view manifest with unknown fields to load, got: %v", err)
+	}
+	if len(m.Contributes.Channels) != 1 || len(m.Contributes.Views) != 1 || m.Contributes.Views[0].Backend.TimeoutSeconds != 120 {
+		t.Fatalf("unexpected parsed manifest: %+v", m.Contributes)
+	}
+
+	// Declaring more than one personal channel is still rejected.
+	m.Contributes.Channels = append(m.Contributes.Channels, m.Contributes.Channels[0])
+	if err := Validate(m); err == nil {
+		t.Fatal("expected multiple personal channels to be rejected")
 	}
 }
 

@@ -357,7 +357,6 @@ type commonLaunchSpec struct {
 	MCPServers          []ManagedMCPServer
 	DelegationEnabled   bool
 	DelegationAllowWait bool
-	AgentSandbox        bool
 	SkillDisabled       []string
 }
 
@@ -373,7 +372,6 @@ func newCommonLaunchSpec(in Input, executablePath, cwd string) commonLaunchSpec 
 		MCPServers:          normalizeManagedMCPServers(in.MCPServers),
 		DelegationEnabled:   in.DelegationEnabled,
 		DelegationAllowWait: in.DelegationAllowWait,
-		AgentSandbox:        in.AgentSandbox,
 		SkillDisabled:       sortedStrings(in.Skills.Disabled),
 	}
 }
@@ -480,11 +478,10 @@ type codexResident struct {
 	roots          []string
 	threadID       string
 	spec           codexLaunchSpec
-	mcpRelay       *claudeMCPRelay
-	cliRelay       *agentCLIRelay
-	cleanupSandbox func()
-	reqSeq         atomic.Int64
-	closeOnce      sync.Once
+	mcpRelay  *claudeMCPRelay
+	cliRelay  *agentCLIRelay
+	reqSeq    atomic.Int64
+	closeOnce sync.Once
 }
 
 func (r *codexResident) kind() string          { return "codex" }
@@ -579,9 +576,6 @@ func (r *codexResident) closeProcess() {
 		}
 		if r.cliRelay != nil {
 			r.cliRelay.close()
-		}
-		if r.cleanupSandbox != nil {
-			r.cleanupSandbox()
 		}
 	})
 }

@@ -131,7 +131,7 @@ func (a *App) launchPersonal(p model.Plugin, config personalConfig, directory, a
 	prunePersonalMedia(filepath.Join(home, "media"), 5*time.Minute)
 	cmd := device.Command(path, action, config.Region)
 	cmd.Dir, cmd.Stderr = directory, io.Discard
-	cmd.Env = append(cmd.Env, "LEVER_CHANNEL_HOME="+home, "LEVER_CHANNEL_CACHE="+filepath.Join(filepath.Dir(home), "runtime"))
+	cmd.Env = append(plugin.SanitizeEnv(cmd.Env), "LEVER_CHANNEL_HOME="+home, "LEVER_CHANNEL_CACHE="+filepath.Join(filepath.Dir(home), "runtime"))
 	if isBuiltinLarkx(p) {
 		archiveDir, err := filepath.Abs(a.personalArchiveDir(p.ID, config.Session))
 		if err != nil {

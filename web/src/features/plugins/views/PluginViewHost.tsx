@@ -525,7 +525,7 @@ export function PluginViewHost({
       src={sessionQuery.data.url}
       title={descriptor.view.title}
       className="plugin-view-frame"
-      sandbox="allow-scripts allow-forms allow-same-origin"
+      sandbox="allow-scripts allow-forms allow-same-origin allow-downloads allow-popups allow-popups-to-escape-sandbox"
       referrerPolicy="no-referrer"
     />
   );

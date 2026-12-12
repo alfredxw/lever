@@ -83,19 +83,6 @@ func isDefaultClaudeConfigDir(dir string) bool {
 	return err1 == nil && err2 == nil && rDir == rDef
 }
 
-func claudeSandboxEnabled(config model.Provider) bool {
-	dir := ConfigurationDirectory(config)
-	if dir == "" {
-		return false
-	}
-	var settings struct {
-		Sandbox struct {
-			Enabled bool `json:"enabled"`
-		} `json:"sandbox"`
-	}
-	return readSharedJSON(filepath.Join(dir, "settings.json"), &settings) == nil && settings.Sandbox.Enabled
-}
-
 // parseClaudeAuthStatusJSON strips ANSI escapes and extracts the last JSON
 // object containing a boolean loggedIn field (ignoring any shell banners).
 func parseClaudeAuthStatusJSON(data []byte) (loggedIn bool, ok bool) {

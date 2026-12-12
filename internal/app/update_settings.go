@@ -157,7 +157,9 @@ func manifestsSafeForAutoUpdate(before, after model.PluginManifest) bool {
 	if len(before.Contributes.Providers) != len(after.Contributes.Providers) ||
 		len(before.Contributes.Channels) != len(after.Contributes.Channels) ||
 		len(before.Contributes.EventSources) != len(after.Contributes.EventSources) ||
-		len(before.Contributes.TaskSources) != len(after.Contributes.TaskSources) {
+		len(before.Contributes.ResourceSources) != len(after.Contributes.ResourceSources) ||
+		len(before.Contributes.TaskSources) != len(after.Contributes.TaskSources) ||
+		len(before.Contributes.Views) != len(after.Contributes.Views) {
 		return false
 	}
 	for i := range before.Contributes.Providers {
@@ -178,9 +180,28 @@ func manifestsSafeForAutoUpdate(before, after model.PluginManifest) bool {
 			return false
 		}
 	}
+	for i := range before.Contributes.ResourceSources {
+		b, a := before.Contributes.ResourceSources[i], after.Contributes.ResourceSources[i]
+		if b.ID != a.ID || b.Driver != a.Driver || b.Command != a.Command || b.Skill != a.Skill {
+			return false
+		}
+	}
 	for i := range before.Contributes.TaskSources {
 		b, a := before.Contributes.TaskSources[i], after.Contributes.TaskSources[i]
 		if b.ID != a.ID || b.Driver != a.Driver || b.Command != a.Command || b.MultiInstance != a.MultiInstance || b.CustomName != a.CustomName {
+			return false
+		}
+	}
+	for i := range before.Contributes.Views {
+		b, a := before.Contributes.Views[i], after.Contributes.Views[i]
+		if b.ID != a.ID || b.Surface != a.Surface || b.Entry != a.Entry ||
+			!slices.Equal(b.Permissions, a.Permissions) || !slices.Equal(b.ConnectOrigins, a.ConnectOrigins) {
+			return false
+		}
+		if (b.Backend == nil) != (a.Backend == nil) {
+			return false
+		}
+		if b.Backend != nil && (b.Backend.Driver != a.Backend.Driver || b.Backend.Command != a.Backend.Command) {
 			return false
 		}
 	}

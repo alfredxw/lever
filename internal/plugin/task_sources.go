@@ -79,8 +79,6 @@ type StdioTaskSource struct {
 	Command        string
 	CacheDir       string
 	SourceID       string
-	SandboxEnabled bool
-	LeverDataDir   string
 }
 
 type taskStdioRequest struct {
@@ -126,25 +124,12 @@ func (s StdioTaskSource) run(ctx context.Context, req taskStdioRequest, into any
 	cmd := device.Command(path)
 	cmd.Dir = s.Directory
 	cmd.Stdin = bytes.NewReader(input)
-	cmd.Env = append(cmd.Env, "LEVER_PLUGIN_DIR="+s.Directory)
+	cmd.Env = append(SanitizeEnv(cmd.Env), "LEVER_PLUGIN_DIR="+s.Directory)
 	if s.CacheDir != "" {
 		if err := os.MkdirAll(s.CacheDir, 0700); err != nil {
 			return err
 		}
 		cmd.Env = append(cmd.Env, "LEVER_TASK_SOURCE_CACHE="+s.CacheDir)
-	}
-	if s.SandboxEnabled {
-		cleanupSandbox, _, sbErr := device.WrapPluginCommand(cmd, device.PluginSandboxPolicy{
-			Enabled:        true,
-			LeverDataDir:   s.LeverDataDir,
-			PluginDir:      s.Directory,
-			CacheDir:       s.CacheDir,
-			RestrictEgress: false,
-		})
-		if sbErr != nil {
-			return &TaskSourceError{Status: http.StatusBadGateway, Code: "sandbox", Message: sbErr.Error()}
-		}
-		defer cleanupSandbox()
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()

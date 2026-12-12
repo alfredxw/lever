@@ -41,8 +41,6 @@ type StdioPollEventSource struct {
 	Command        string
 	CacheDir       string
 	AutomationID   string
-	SandboxEnabled bool
-	LeverDataDir   string
 }
 
 type eventPollRequest struct {
@@ -76,25 +74,12 @@ func (s StdioPollEventSource) Poll(ctx context.Context, config map[string]string
 	cmd := device.Command(path)
 	cmd.Dir = s.Directory
 	cmd.Stdin = bytes.NewReader(input)
-	cmd.Env = append(cmd.Env, "LEVER_PLUGIN_DIR="+s.Directory)
+	cmd.Env = append(SanitizeEnv(cmd.Env), "LEVER_PLUGIN_DIR="+s.Directory)
 	if s.CacheDir != "" {
 		if err := os.MkdirAll(s.CacheDir, 0700); err != nil {
 			return EventBatch{}, err
 		}
 		cmd.Env = append(cmd.Env, "LEVER_EVENT_SOURCE_CACHE="+s.CacheDir)
-	}
-	if s.SandboxEnabled {
-		cleanupSandbox, _, sbErr := device.WrapPluginCommand(cmd, device.PluginSandboxPolicy{
-			Enabled:        true,
-			LeverDataDir:   s.LeverDataDir,
-			PluginDir:      s.Directory,
-			CacheDir:       s.CacheDir,
-			RestrictEgress: false,
-		})
-		if sbErr != nil {
-			return EventBatch{}, sbErr
-		}
-		defer cleanupSandbox()
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()

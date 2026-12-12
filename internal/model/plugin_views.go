@@ -14,8 +14,9 @@ type ViewContribution struct {
 }
 
 type ViewBackend struct {
-	Driver  string `json:"driver" tstype:"'action-stdio-v1'"`
-	Command string `json:"command"`
+	Driver         string `json:"driver" tstype:"'action-stdio-v1'"`
+	Command        string `json:"command"`
+	TimeoutSeconds int    `json:"timeoutSeconds,omitempty"`
 }
 
 type PluginViewSession struct {

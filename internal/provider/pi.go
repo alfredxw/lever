@@ -20,7 +20,7 @@ const piSetupTimeout = 30 * time.Second
 
 var piThinkingLevels = []string{"off", "minimal", "low", "medium", "high", "xhigh", "max"}
 
-func startPi(path string, config model.Provider, cwd string, extraEnv []string, sandbox *Input, args ...string) (*device.Process, error) {
+func startPi(path string, config model.Provider, cwd string, extraEnv []string, cliInput *Input, args ...string) (*device.Process, error) {
 	cmd := device.Command(path, "--mode", "rpc")
 	cmd.Args = append(cmd.Args, config.Args...)
 	cmd.Args = append(cmd.Args, args...)
@@ -31,13 +31,10 @@ func startPi(path string, config model.Provider, cwd string, extraEnv []string, 
 	if len(extraEnv) > 0 {
 		cmd.Env = replaceEnv(cmd.Env, extraEnv)
 	}
-	if sandbox != nil {
-		if cliURL, cliToken := directAgentCLIEndpoint(sandbox.MCPURL, sandbox.ContextToken); cliURL != "" {
-			dataDir := sandbox.LeverDataDir
-			applyAgentCLIEnv(cmd, agentCLIEnvSpec{dataDir: dataDir, url: cliURL, token: cliToken})
+	if cliInput != nil {
+		if cliURL, cliToken := directAgentCLIEndpoint(cliInput.MCPURL, cliInput.ContextToken); cliURL != "" {
+			applyAgentCLIEnv(cmd, agentCLIEnvSpec{dataDir: cliInput.LeverDataDir, url: cliURL, token: cliToken})
 		}
-		cleanup := wrapProviderCommand(cmd, *sandbox)
-		defer cleanup()
 	}
 	return device.Start(cmd)
 }

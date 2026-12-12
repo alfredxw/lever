@@ -87,23 +87,18 @@ func (a *App) IsFullAccessExecution(ctx context.Context, authHeader string) bool
 }
 
 // hasOperatorCLICrossTargetAccess reports whether an active execution can pass
-// explicit cross-target selectors (--chat, --agent, --session) on scoped CLI
-// read endpoints without a separate approval prompt.
-func (a *App) hasOperatorCLICrossTargetAccess(ctx context.Context, owner *execution) bool {
+// explicit cross-target selectors (--chat, --agent, --session) on read-only CLI
+// endpoints. Aligned with AuthorizeOperatorCLIRead, any active run outside
+// automated memory review may inspect Lever workspace state across targets.
+func (a *App) hasOperatorCLICrossTargetAccess(_ context.Context, owner *execution) bool {
 	if owner == nil {
 		return false
 	}
 	owner.mu.Lock()
 	changing := owner.permissionChange != nil
-	run, prov, scope, sessionID, unattended := owner.run, owner.provider, owner.session.Scope, owner.session.ID, owner.unattended
+	memoryReview := owner.run.MemoryReview != ""
 	owner.mu.Unlock()
-	if changing || run.DisableWriteTools || run.MemoryReview != "" {
-		return false
-	}
-	if a.isFullAccessRun(ctx, prov, scope, run) {
-		return true
-	}
-	return !unattended && !a.isReadOnlyRun(ctx, prov, scope, run) && a.hasCLISessionGrant(sessionID)
+	return !changing && !memoryReview
 }
 
 // AuthorizeOperatorCLIRead authorizes read-only operator CLI queries for any
