@@ -109,6 +109,9 @@ func rankFile(path, query string) (tier, cost int) {
 // Both filename suggestions and content search use the same ignore and scope
 // rules. File reads stay inside os.Root, even if the filesystem changes.
 func visitFiles(ctx context.Context, scope string, filter func(string) bool, visit func(*os.Root, string, fs.FileInfo) error) error {
+	if info, err := os.Lstat(scope); err == nil && isCloudOnlyInfo(info) {
+		return ErrCloudOnly
+	}
 	root, err := os.OpenRoot(scope)
 	if err != nil {
 		return err
@@ -157,6 +160,9 @@ func visitFiles(ctx context.Context, scope string, filter func(string) bool, vis
 		if entry.IsDir() {
 			switch entry.Name() {
 			case ".git", "node_modules", ".venv":
+				return fs.SkipDir
+			}
+			if info, err := entry.Info(); err == nil && isCloudOnlyInfo(info) {
 				return fs.SkipDir
 			}
 			return nil

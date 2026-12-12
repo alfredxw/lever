@@ -116,7 +116,11 @@ func (m *fileMatcher) matchString(s string) bool {
 }
 
 func readSearchableBytes(root *os.Root, path string) ([]byte, bool) {
-	f, err := root.Open(filepath.FromSlash(path))
+	rel := filepath.FromSlash(path)
+	if info, err := root.Lstat(rel); err != nil || !info.Mode().IsRegular() || isCloudOnlyInfo(info) || info.Size() > MaxFileBytes {
+		return nil, false
+	}
+	f, err := root.Open(rel)
 	if err != nil {
 		return nil, false
 	}
@@ -321,7 +325,7 @@ func searchFiles(ctx context.Context, profile model.Scope, query string, content
 				}
 				return nil
 			}
-			if info.Size() > MaxFileBytes {
+			if info.Size() > MaxFileBytes || isCloudOnlyInfo(info) {
 				return nil
 			}
 			bytesRead += info.Size()

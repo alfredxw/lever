@@ -19,6 +19,7 @@ import (
 	"lever/internal/app"
 	"lever/internal/model"
 	p "lever/internal/remoteproto"
+	"lever/internal/workspace"
 )
 
 func (q *peerRequest) transferRead(w http.ResponseWriter, r *http.Request) (any, error) {
@@ -111,7 +112,7 @@ func serveTransferRead(w http.ResponseWriter, resolvedPath, leverDataDir string)
 			return nil // Never follow symlinks inside transferred directories.
 		}
 		if d.IsDir() {
-			if blockedReadDirNames[strings.ToLower(d.Name())] {
+			if workspace.IsSensitiveCredentialDir(d.Name()) {
 				return filepath.SkipDir
 			}
 			return nil
@@ -584,7 +585,7 @@ func buildTransferZip(dirPath, outZipPath, leverDataDir string) error {
 			return nil
 		}
 		if d.IsDir() {
-			if blockedReadDirNames[strings.ToLower(d.Name())] {
+			if workspace.IsSensitiveCredentialDir(d.Name()) {
 				return filepath.SkipDir
 			}
 			return nil

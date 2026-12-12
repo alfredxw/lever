@@ -270,6 +270,9 @@ func (q *peerRequest) hostFile(w http.ResponseWriter, r *http.Request) (any, err
 	if err != nil {
 		return nil, err
 	}
+	if workspace.IsCloudOnly(info) {
+		return nil, workspace.ErrCloudOnly
+	}
 	if info.IsDir() {
 		return nil, workspace.ErrDirectory
 	}
@@ -325,15 +328,23 @@ func (q *peerRequest) hostFilePreviewAsset(w http.ResponseWriter, r *http.Reques
 	if err != nil {
 		return nil, err
 	}
-	if info, statErr := os.Stat(resolved); statErr == nil && info.IsDir() {
-		if !strings.HasSuffix(r.URL.Path, "/") {
-			redirectPeerPreview(w, url.PathEscape(path.Base(asset))+"/")
-			return nil, nil
+	if info, statErr := os.Lstat(resolved); statErr == nil {
+		if workspace.IsCloudOnly(info) {
+			return nil, workspace.ErrCloudOnly
 		}
-		asset = path.Join(asset, "index.html")
-		resolved, err = q.host.App.ResolvePeerHostFile(r.Context(), filepath.Join(hostDir, filepath.FromSlash(asset)))
-		if err != nil {
-			return nil, err
+		if info.IsDir() {
+			if !strings.HasSuffix(r.URL.Path, "/") {
+				redirectPeerPreview(w, url.PathEscape(path.Base(asset))+"/")
+				return nil, nil
+			}
+			asset = path.Join(asset, "index.html")
+			resolved, err = q.host.App.ResolvePeerHostFile(r.Context(), filepath.Join(hostDir, filepath.FromSlash(asset)))
+			if err != nil {
+				return nil, err
+			}
+			if idxInfo, idxErr := os.Lstat(resolved); idxErr == nil && workspace.IsCloudOnly(idxInfo) {
+				return nil, workspace.ErrCloudOnly
+			}
 		}
 	}
 	rel, err := filepath.Rel(hostDir, resolved)
@@ -393,6 +404,12 @@ func (q *peerRequest) serveChatPreview(w http.ResponseWriter, r *http.Request, r
 		full := filepath.Join(found.Dir, filepath.FromSlash(rel))
 		if a.IsBlockedPeerHostPath(r.Context(), full) {
 			return nil, os.ErrNotExist
+		}
+		if dirInfo, statErr := os.Lstat(found.Dir); statErr == nil && workspace.IsCloudOnly(dirInfo) {
+			return nil, workspace.ErrCloudOnly
+		}
+		if info, statErr := os.Lstat(full); statErr == nil && workspace.IsCloudOnly(info) {
+			return nil, workspace.ErrCloudOnly
 		}
 		assetDataDir = ""
 		checkHostBlock = true

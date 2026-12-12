@@ -43,36 +43,8 @@ type FileTransferOutput struct {
 	Result *model.FileTransferResult   `json:"result,omitempty"`
 }
 
-func isPathWithinWorkspaceRoots(candidate string, scope model.Scope) bool {
-	if len(scope.Roots) == 0 {
-		return false
-	}
-	absCandidate, err := filepath.Abs(candidate)
-	if err != nil {
-		return false
-	}
-	if resolved, err := filepath.EvalSymlinks(absCandidate); err == nil {
-		absCandidate = resolved
-	} else if resolvedParent, err := filepath.EvalSymlinks(filepath.Dir(absCandidate)); err == nil {
-		absCandidate = filepath.Join(resolvedParent, filepath.Base(absCandidate))
-	}
-	for _, root := range scope.Roots {
-		if strings.TrimSpace(root.Path) == "" {
-			continue
-		}
-		absRoot, err := filepath.Abs(root.Path)
-		if err != nil {
-			continue
-		}
-		if resolvedRoot, err := filepath.EvalSymlinks(absRoot); err == nil {
-			absRoot = resolvedRoot
-		}
-		rel, err := filepath.Rel(absRoot, absCandidate)
-		if err == nil && (rel == "." || (!strings.HasPrefix(rel, ".."+string(filepath.Separator)) && rel != "..")) {
-			return true
-		}
-	}
-	return false
+func isHomePrefixedPath(p string) bool {
+	return p == "~" || strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`)
 }
 
 func primaryScopeRootPath(scope model.Scope) string {
@@ -150,13 +122,12 @@ func (a *App) FileTransferCLI(ctx context.Context, authHeader string, in FileTra
 		owner.mu.Lock()
 		scope := owner.session.Scope
 		owner.mu.Unlock()
-		if !filepath.IsAbs(src) {
-			if root := primaryScopeRootPath(scope); root != "" {
-				src = filepath.Join(root, src)
+		if !filepath.IsAbs(src) && !isHomePrefixedPath(src) {
+			root := primaryScopeRootPath(scope)
+			if root == "" {
+				return FileTransferOutput{}, invalid("relative sourcePath requires an Agent workspace directory")
 			}
-		}
-		if !isPathWithinWorkspaceRoots(src, scope) {
-			return FileTransferOutput{}, invalid("sourcePath must reside within this Agent's workspace directories")
+			src = filepath.Join(root, src)
 		}
 		if err := a.authorizeFileTransferTool(
 			ctx,
@@ -186,18 +157,19 @@ func (a *App) FileTransferCLI(ctx context.Context, authHeader string, in FileTra
 		owner.mu.Lock()
 		scope := owner.session.Scope
 		owner.mu.Unlock()
-		root := primaryScopeRootPath(scope)
-		if root == "" {
-			return FileTransferOutput{}, invalid("Agent has no writable workspace directory")
-		}
 		dest := strings.TrimSpace(in.DestPath)
 		if dest == "" {
+			root := primaryScopeRootPath(scope)
+			if root == "" {
+				return FileTransferOutput{}, invalid("fetch without destPath requires an Agent workspace directory")
+			}
 			dest = filepath.Join(root, filepath.Base(src))
-		} else if !filepath.IsAbs(dest) {
+		} else if !filepath.IsAbs(dest) && !isHomePrefixedPath(dest) {
+			root := primaryScopeRootPath(scope)
+			if root == "" {
+				return FileTransferOutput{}, invalid("relative destPath requires an Agent workspace directory")
+			}
 			dest = filepath.Join(root, dest)
-		}
-		if !isPathWithinWorkspaceRoots(dest, scope) {
-			return FileTransferOutput{}, invalid("destPath must reside within this Agent's workspace directories")
 		}
 		if err := a.authorizeFileTransferTool(
 			ctx,

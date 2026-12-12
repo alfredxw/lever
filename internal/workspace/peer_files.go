@@ -42,6 +42,10 @@ func peerDirectory(root, relative, dataDir string, write bool) (*os.Root, error)
 			dir.Close()
 			return nil, err
 		}
+		if isCloudOnlyInfo(info) {
+			dir.Close()
+			return nil, ErrCloudOnly
+		}
 		if !info.IsDir() {
 			dir.Close()
 			return nil, os.ErrPermission
@@ -90,8 +94,11 @@ func peerPathAllowed(path, dataDir string, write bool) bool {
 		if i == 1 && strings.HasPrefix(trimmed, "/") && (part == "proc" || part == "sys" || part == "dev") {
 			return false
 		}
+		if IsSensitiveCredentialDir(part) || IsSensitiveCredentialFile(part) {
+			return false
+		}
 		switch part {
-		case ".ssh", ".gnupg", ".aws", ".configstore", ".netrc", ".npmrc", ".pypirc", ".pgpass", ".git-credentials", ".password-store", ".terraform.d", ".vault-token", ".azure", ".kube", ".docker", ".git", ".lever", "keychains", "credentials.json", "application_default_credentials.json", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "id_ecdsa_sk", "id_ed25519_sk":
+		case ".configstore", ".password-store", ".terraform.d", ".docker", ".git", ".lever", "keychains":
 			return false
 		case "gcloud", "gh", "op":
 			if i > 0 && parts[i-1] == ".config" {
@@ -101,24 +108,13 @@ func peerPathAllowed(path, dataDir string, write bool) bool {
 			if i >= 2 && parts[i-2] == ".local" && parts[i-1] == "share" {
 				return false
 			}
-		case "mobile documents":
-			if i > 0 && parts[i-1] == "library" {
-				return false
-			}
 		case "credentials":
 			if i > 0 && (parts[i-1] == ".aws" || parts[i-1] == ".config" || parts[i-1] == ".cargo") {
 				return false
 			}
 		}
-		switch filepath.Ext(part) {
-		case ".key", ".pem", ".p12", ".p8", ".pfx":
+		if write && (IsSensitiveWriteFile(part) || IsSensitiveWriteDir(part)) {
 			return false
-		}
-		if write {
-			switch part {
-			case ".bashrc", ".bash_profile", ".bash_login", ".zshrc", ".zshenv", ".zprofile", ".zlogin", ".profile", ".gitconfig", "launchagents", "launchdaemons", "autostart", "startup", "systemd", "powershell", "crontab", "cron.d", "authorized_keys":
-				return false
-			}
 		}
 	}
 	return true
@@ -147,12 +143,8 @@ func PeerList(ctx context.Context, root, path, dataDir string) ([]model.FileEntr
 		if !peerPathAllowed(filepath.Join(dir.Name(), row.Name), dataDir, false) {
 			continue
 		}
-		if !row.Directory {
-			f, _, err := openPeerFile(dir, row.Name)
-			if err != nil {
-				continue
-			}
-			f.Close()
+		if !row.Directory && !peerListFileAllowed(dir, row.Name) {
+			continue
 		}
 		out = append(out, row)
 	}
@@ -167,6 +159,9 @@ func PeerListHost(ctx context.Context, canonical string, allow func(string) bool
 	info, err := os.Lstat(canonical)
 	if err != nil {
 		return nil, err
+	}
+	if isCloudOnlyInfo(info) {
+		return nil, ErrCloudOnly
 	}
 	if !info.IsDir() {
 		return nil, fmt.Errorf("%w: expected a directory", ErrInvalidFile)
@@ -191,12 +186,8 @@ func PeerListHost(ctx context.Context, canonical string, allow func(string) bool
 		if !peerPathAllowed(full, "", false) || (allow != nil && !allow(full)) {
 			continue
 		}
-		if !row.Directory {
-			rf, _, err := openPeerFile(dir, row.Name)
-			if err != nil {
-				continue
-			}
-			rf.Close()
+		if !row.Directory && !peerListFileAllowed(dir, row.Name) {
+			continue
 		}
 		out = append(out, row)
 	}
@@ -209,8 +200,13 @@ func PeerReadHost(canonical string) (model.FileContent, error) {
 	if !filepath.IsAbs(canonical) {
 		return model.FileContent{}, fmt.Errorf("%w: expected an absolute file path", ErrInvalidFile)
 	}
-	if info, err := os.Lstat(canonical); err == nil && info.IsDir() {
-		return model.FileContent{}, ErrDirectory
+	if info, err := os.Lstat(canonical); err == nil {
+		if isCloudOnlyInfo(info) {
+			return model.FileContent{}, ErrCloudOnly
+		}
+		if info.IsDir() {
+			return model.FileContent{}, ErrDirectory
+		}
 	}
 	file, err := PeerFile(filepath.Dir(canonical), filepath.Base(canonical), "", nil)
 	if err != nil {
@@ -227,8 +223,13 @@ func OpenPeerAsset(root, path, dataDir string) (*os.File, string, error) {
 	}
 	defer parent.Close()
 	name := filepath.Base(path)
-	if info, err := parent.Lstat(name); err == nil && info.IsDir() {
-		return nil, "", ErrDirectory
+	if info, err := parent.Lstat(name); err == nil {
+		if isCloudOnlyInfo(info) {
+			return nil, "", ErrCloudOnly
+		}
+		if info.IsDir() {
+			return nil, "", ErrDirectory
+		}
 	}
 	file, _, err := openPeerFile(parent, name)
 	if err != nil {
@@ -253,8 +254,11 @@ func PeerFile(root, path, dataDir string, write *model.FileWrite) (model.FileCon
 	}
 	defer parent.Close()
 	name := filepath.Base(path)
-	if write == nil {
-		if info, err := parent.Lstat(name); err == nil && info.IsDir() {
+	if info, err := parent.Lstat(name); err == nil {
+		if isCloudOnlyInfo(info) {
+			return empty, ErrCloudOnly
+		}
+		if write == nil && info.IsDir() {
 			return empty, ErrDirectory
 		}
 	}
@@ -316,6 +320,9 @@ func PeerChange(root, path, dataDir, op, destination string) (model.FileEntry, e
 	info, err := parent.Lstat(name)
 	if err != nil {
 		return entry, err
+	}
+	if isCloudOnlyInfo(info) {
+		return entry, ErrCloudOnly
 	}
 	var src *os.File
 	if !info.IsDir() {
@@ -530,10 +537,29 @@ func PeerAllowsPath(root, path, dataDir string) bool {
 	return true
 }
 
+func peerListFileAllowed(dir *os.Root, name string) bool {
+	info, err := dir.Lstat(name)
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	if isCloudOnlyInfo(info) {
+		return peerLstatSingleLink(info)
+	}
+	f, _, err := openPeerFile(dir, name)
+	if err != nil {
+		return false
+	}
+	f.Close()
+	return true
+}
+
 func openPeerFile(parent *os.Root, name string) (*os.File, os.FileInfo, error) {
 	info, err := parent.Lstat(name)
 	if err != nil {
 		return nil, nil, err
+	}
+	if isCloudOnlyInfo(info) {
+		return nil, nil, ErrCloudOnly
 	}
 	if !info.Mode().IsRegular() {
 		return nil, nil, os.ErrPermission

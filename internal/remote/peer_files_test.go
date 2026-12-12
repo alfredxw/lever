@@ -280,6 +280,7 @@ func TestPeerHostFileReadOnlyAndBoundaries(t *testing.T) {
 	claudePlan := writeFile(filepath.Join(home, ".claude", "plans", "plan.md"), []byte("# Claude Plan\n"))
 	managedACP := writeFile(filepath.Join(storeDir, "providers", "antigravity", "p1", "antigravity-acp", "brain", "c1", "design.md"), []byte("# ACP\n"))
 	managedCLI := writeFile(filepath.Join(storeDir, "providers", "antigravity", "p1", "antigravity-cli", "brain", "c2", "design.md"), []byte("# CLI\n"))
+	icloudNote := writeFile(filepath.Join(home, "Library", "Mobile Documents", "com~apple~CloudDocs", "note.md"), []byte("# iCloud Note\n"))
 
 	blocked := []string{
 		writeFile(filepath.Join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token"), []byte("tok")),
@@ -296,7 +297,7 @@ func TestPeerHostFileReadOnlyAndBoundaries(t *testing.T) {
 		writeFile(filepath.Join(customGemini, "antigravity-cli", "settings.json"), []byte(`{}`)),
 		writeFile(filepath.Join(dbProviderDir, ".credentials.json"), []byte(`{}`)),
 		writeFile(filepath.Join(home, ".ssh", "id_rsa"), []byte("key")),
-		writeFile(filepath.Join(home, "Library", "Mobile Documents", "com~apple~CloudDocs", "note.md"), []byte("icloud")),
+		writeFile(filepath.Join(home, "Library", "Mobile Documents", "com~apple~CloudDocs", "secret.p8"), []byte("key")),
 		filepath.Join(storeDir, "lever.db"),
 		writeFile(filepath.Join(storeDir, "providers", "antigravity", "p1", "antigravity-acp", "settings.json"), []byte(`{}`)),
 	}
@@ -341,6 +342,7 @@ func TestPeerHostFileReadOnlyAndBoundaries(t *testing.T) {
 		{claudePlan, "# Claude Plan"},
 		{managedACP, "# ACP"},
 		{managedCLI, "# CLI"},
+		{icloudNote, "# iCloud Note"},
 	} {
 		w := doReq(http.MethodGet, "/peer/v1/host-file?path="+url.QueryEscape(tc.raw))
 		if w.Code != http.StatusOK {
@@ -433,5 +435,114 @@ func TestPeerHostFileReadOnlyAndBoundaries(t *testing.T) {
 	}
 	if w := doReq(http.MethodGet, "/peer/v1/host-files?path="+url.QueryEscape(brainDir)); w.Code != http.StatusForbidden {
 		t.Fatalf("AccessChat host-files = %d, want 403", w.Code)
+	}
+}
+
+func TestPeerWorkspaceICloudAndCloudOnlyStatus(t *testing.T) {
+	storeDir := t.TempDir()
+	a, err := app.Open(storeDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+
+	base, err := workspace.Canonical(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	notesRoot := filepath.Join(base, "Library", "Mobile Documents", "iCloud~md~obsidian", "Documents", "Notes")
+	if err := os.MkdirAll(notesRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	todayFile := filepath.Join(notesRoot, "2026-12-12-investment-trend-daily.md")
+	evictedFile := filepath.Join(notesRoot, "2026-12-11-investment-trend-daily.md")
+	if err := os.WriteFile(todayFile, []byte("# Daily Report\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(evictedFile, []byte("# Evicted Report\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	evictedInfo, err := os.Lstat(evictedFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restore := workspace.SetCloudOnlyCheckForTest(func(info os.FileInfo) bool {
+		return info != nil && os.SameFile(info, evictedInfo)
+	})
+	defer restore()
+
+	agent := model.Agent{
+		ID:   "notes-agent",
+		Name: "Notes",
+		Profile: model.Profile{
+			Scope: model.Scope{
+				PrimaryRootID: "notes-root",
+				Roots:         []model.Root{{ID: "notes-root", Path: notesRoot}},
+			},
+		},
+	}
+	if err := a.Store.Write(t.Context(), func(tx *sql.Tx) error {
+		if _, err := tx.Exec("INSERT INTO agents(id,data) VALUES(?,?)", agent.ID, store.JSON(agent)); err != nil {
+			return err
+		}
+		cred := p.Membership{
+			Hub:       p.Identity{ID: "hub-1"},
+			SpaceID:   "space-1",
+			SpaceKind: "personal",
+			UserID:    "u1",
+			DeviceID:  "host-1",
+			Role:      p.Workstation,
+		}
+		if _, err := tx.Exec("INSERT INTO remote_memberships(hub,space,origin,credential,lan,expose_all,allow_delegation,policy,epoch) VALUES('hub-1','space-1','',?,1,1,0,1,'e1')", store.JSON(cred)); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("INSERT INTO remote_trusted_controllers(hub,space,controller,pub,name) VALUES('hub-1','space-1','phone-1',?,'iPhone')", []byte("01234567890123456789012345678901")); err != nil {
+			return err
+		}
+		_, err := tx.Exec("INSERT INTO remote_access(hub,space,level,read_only,confirm) VALUES('hub-1','space-1','admin',0,0)")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	host := &Host{App: a}
+	mux := host.peerRoutes()
+	actor := peerActor{scope: model.SharedScope{HubID: "hub-1", SpaceID: "space-1"}, user: "u1", device: "phone-1"}
+	doReq := func(target string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, target, nil)
+		req = req.WithContext(context.WithValue(req.Context(), actorContextKey{}, actor))
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, req)
+		return w
+	}
+
+	// Materialized file in iCloud workspace is readable and listable.
+	listW := doReq("/peer/v1/agents/notes-agent/files?root=notes-root&path=.")
+	if listW.Code != http.StatusOK {
+		t.Fatalf("GET notes files = %d %s, want 200", listW.Code, listW.Body.String())
+	}
+	var entries []model.FileEntry
+	if err := json.Unmarshal(listW.Body.Bytes(), &entries); err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("expected 2 entries in notes root, got %+v", entries)
+	}
+
+	fileW := doReq("/peer/v1/agents/notes-agent/file?root=notes-root&path=2026-12-12-investment-trend-daily.md")
+	if fileW.Code != http.StatusOK || !strings.Contains(fileW.Body.String(), "# Daily Report") {
+		t.Fatalf("GET notes materialized file = %d %s, want 200", fileW.Code, fileW.Body.String())
+	}
+
+	// Evicted cloud-only file returns HTTP 409 with a clear cloud-only message, never 403.
+	evictedW := doReq("/peer/v1/agents/notes-agent/file?root=notes-root&path=2026-12-11-investment-trend-daily.md")
+	if evictedW.Code != http.StatusConflict || !strings.Contains(evictedW.Body.String(), "stored only in the cloud") {
+		t.Fatalf("GET notes cloud-only file = %d %s, want 409 cloud-only", evictedW.Code, evictedW.Body.String())
+	}
+	evictedHostW := doReq("/peer/v1/host-file?path=" + url.QueryEscape(evictedFile))
+	if evictedHostW.Code != http.StatusConflict || !strings.Contains(evictedHostW.Body.String(), "stored only in the cloud") {
+		t.Fatalf("GET host cloud-only file = %d %s, want 409 cloud-only", evictedHostW.Code, evictedHostW.Body.String())
 	}
 }

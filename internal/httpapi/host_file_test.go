@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"lever/internal/model"
+	"lever/internal/workspace"
 )
 
 func TestHostFilePreview(t *testing.T) {
@@ -323,6 +324,43 @@ func TestHostFilePreview(t *testing.T) {
 		secretRes, _ := doGet(f.s.URL+"/api/runs/"+run.ID+"/preview?kind=image&path="+url.QueryEscape(filepath.ToSlash(secretImg)), true, "")
 		if secretRes.StatusCode != http.StatusNotFound {
 			t.Fatalf("blocked secret image status = %d, want 404", secretRes.StatusCode)
+		}
+	})
+
+	t.Run("allows materialized iCloud host files and rejects cloud-only placeholders with 409", func(t *testing.T) {
+		icloudDir := filepath.Join(hostDir, "Library", "Mobile Documents", "iCloud~md~obsidian", "Documents", "Notes")
+		if err := os.MkdirAll(icloudDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		localNote := filepath.Join(icloudDir, "today.md")
+		evictedNote := filepath.Join(icloudDir, "yesterday.md")
+		if err := os.WriteFile(localNote, []byte("# Today\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(evictedNote, []byte("# Yesterday\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		evictedInfo, err := os.Lstat(evictedNote)
+		if err != nil {
+			t.Fatal(err)
+		}
+		restore := workspace.SetCloudOnlyCheckForTest(func(info os.FileInfo) bool {
+			return info != nil && os.SameFile(info, evictedInfo)
+		})
+		defer restore()
+
+		res, body := doGet(f.s.URL+"/api/host-file?path="+url.QueryEscape(localNote), true, "")
+		if res.StatusCode != http.StatusOK || !strings.Contains(string(body), "# Today") {
+			t.Fatalf("local iCloud host-file = %d %s, want 200", res.StatusCode, body)
+		}
+		listRes, listBody := doGet(f.s.URL+"/api/host-files?path="+url.QueryEscape(icloudDir), true, "")
+		if listRes.StatusCode != http.StatusOK || !strings.Contains(string(listBody), "today.md") {
+			t.Fatalf("iCloud host-files = %d %s, want 200", listRes.StatusCode, listBody)
+		}
+		evictedRes, evictedBody := doGet(f.s.URL+"/api/host-file?path="+url.QueryEscape(evictedNote), true, "")
+		var failure map[string]string
+		if err := json.Unmarshal(evictedBody, &failure); err != nil || evictedRes.StatusCode != http.StatusConflict || failure["code"] != "file_cloud_only" {
+			t.Fatalf("cloud-only host-file = %d %s, want 409 file_cloud_only", evictedRes.StatusCode, evictedBody)
 		}
 	})
 }

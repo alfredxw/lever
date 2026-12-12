@@ -361,16 +361,26 @@ func hostFileRoute(mux *http.ServeMux, a *app.App) {
 			writePreviewUnavailable(w, r, asset, http.StatusNotFound)
 			return
 		}
-		if info, statErr := os.Stat(resolved); statErr == nil && info.IsDir() {
-			if !strings.HasSuffix(r.URL.Path, "/") {
-				redirectPreviewLocation(w, url.PathEscape(path.Base(asset))+"/")
+		if info, statErr := os.Lstat(resolved); statErr == nil {
+			if workspace.IsCloudOnly(info) {
+				writePreviewUnavailable(w, r, asset, http.StatusConflict)
 				return
 			}
-			asset = path.Join(asset, "index.html")
-			resolved, err = a.ResolveHostFile(filepath.Join(hostDir, filepath.FromSlash(asset)))
-			if err != nil {
-				writePreviewUnavailable(w, r, asset, http.StatusNotFound)
-				return
+			if info.IsDir() {
+				if !strings.HasSuffix(r.URL.Path, "/") {
+					redirectPreviewLocation(w, url.PathEscape(path.Base(asset))+"/")
+					return
+				}
+				asset = path.Join(asset, "index.html")
+				resolved, err = a.ResolveHostFile(filepath.Join(hostDir, filepath.FromSlash(asset)))
+				if err != nil {
+					writePreviewUnavailable(w, r, asset, http.StatusNotFound)
+					return
+				}
+				if idxInfo, idxErr := os.Lstat(resolved); idxErr == nil && workspace.IsCloudOnly(idxInfo) {
+					writePreviewUnavailable(w, r, asset, http.StatusConflict)
+					return
+				}
 			}
 		}
 		rel, err := filepath.Rel(hostDir, resolved)

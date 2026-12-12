@@ -40,20 +40,12 @@ func expandHostFilePath(raw string) (string, bool) {
 	return path, true
 }
 
-// isICloudPath reports whether path lies inside macOS iCloud Drive, whose
-// evicted items can block stat/open calls when the Mac is locked.
-func isICloudPath(path string) bool {
-	folded := strings.ToLower(filepath.ToSlash(filepath.Clean(path)))
-	return strings.HasSuffix(folded, "/library/mobile documents") ||
-		strings.Contains(folded, "/library/mobile documents/")
-}
-
 // ResolveHostFile validates and canonicalizes an absolute or home-relative host
 // file path for read-only preview. Lever's own internal state/secret files and
 // dangerous host paths are rejected as not found.
 func (a *App) ResolveHostFile(raw string) (string, error) {
 	path, ok := expandHostFilePath(raw)
-	if !ok || isICloudPath(path) {
+	if !ok {
 		return "", os.ErrNotExist
 	}
 	canonical, err := filepath.EvalSymlinks(path)
@@ -76,7 +68,7 @@ func (a *App) ResolveHostFile(raw string) (string, error) {
 func (a *App) ResolvePeerHostFile(ctx context.Context, raw string) (string, error) {
 	expanded, ok := expandHostFilePath(raw)
 	cleaned := filepath.Clean(expanded)
-	if !ok || isICloudPath(expanded) || !workspace.PeerHostPathAllowed(cleaned) || a.isBlockedAgentCredential(ctx, cleaned) {
+	if !ok || !workspace.PeerHostPathAllowed(cleaned) || a.isBlockedAgentCredential(ctx, cleaned) {
 		return "", os.ErrNotExist
 	}
 	canonical, err := a.ResolveHostFile(raw)
@@ -104,9 +96,6 @@ func isNetworkHostPath(path string) bool {
 // IsBlockedHostPath reports whether canonical points to a host or Lever-internal
 // location that must never be listed or previewed.
 func (a *App) IsBlockedHostPath(canonical string) bool {
-	if isICloudPath(canonical) {
-		return true
-	}
 	if runtime.GOOS != "windows" {
 		for _, blocked := range []string{"/dev/fd", "/proc/self/fd"} {
 			if _, ok := hostPathWithin(blocked, canonical); ok {

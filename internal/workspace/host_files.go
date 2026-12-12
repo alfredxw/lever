@@ -17,11 +17,21 @@ func openHostFile(canonical string) (*os.File, error) {
 	if !filepath.IsLocal(name) || name == "." {
 		return nil, fmt.Errorf("%w: invalid file name", ErrInvalidFile)
 	}
+	if dirInfo, err := os.Lstat(filepath.Dir(canonical)); err != nil {
+		return nil, err
+	} else if isCloudOnlyInfo(dirInfo) {
+		return nil, ErrCloudOnly
+	}
 	root, err := os.OpenRoot(filepath.Dir(canonical))
 	if err != nil {
 		return nil, err
 	}
 	defer root.Close()
+	if info, err := root.Lstat(name); err != nil {
+		return nil, err
+	} else if isCloudOnlyInfo(info) {
+		return nil, ErrCloudOnly
+	}
 	return root.OpenFile(name, hostOpenFlags, 0)
 }
 
@@ -64,6 +74,9 @@ func ListHost(ctx context.Context, canonical string, allow func(string) bool) ([
 	info, err := os.Lstat(canonical)
 	if err != nil {
 		return nil, err
+	}
+	if isCloudOnlyInfo(info) {
+		return nil, ErrCloudOnly
 	}
 	if !info.IsDir() {
 		return nil, fmt.Errorf("%w: expected a directory", ErrInvalidFile)

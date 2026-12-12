@@ -18,9 +18,6 @@ import (
 var (
 	ErrNotRepository  = errors.New("scope is not a Git repository")
 	ErrCloudOnlyIndex = errors.New("Git index is stored only in the cloud")
-
-	isCloudOnlyInfo           = platformIsCloudOnly
-	repoMayHaveCloudOnlyFiles = platformMayHaveCloudOnlyFiles
 )
 
 type DiffOptions struct {

@@ -22,6 +22,10 @@ func TestTransferSecurityGuards(t *testing.T) {
 	if err := os.WriteFile(okFile, []byte("hello-transfer"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	envExample := filepath.Join(workDir, ".env.example")
+	if err := os.WriteFile(envExample, []byte("API_KEY=\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	envFile := filepath.Join(workDir, ".env.production")
 	if err := os.WriteFile(envFile, []byte("SECRET=1"), 0o600); err != nil {
 		t.Fatal(err)
@@ -39,9 +43,11 @@ func TestTransferSecurityGuards(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Valid read passes.
-	if _, err := ValidateTransferReadPath(okFile, dataDir); err != nil {
-		t.Fatalf("expected valid read path, got err: %v", err)
+	// Valid read passes (including non-secret .env templates).
+	for _, allowed := range []string{okFile, envExample} {
+		if _, err := ValidateTransferReadPath(allowed, dataDir); err != nil {
+			t.Fatalf("expected valid read path %q, got err: %v", allowed, err)
+		}
 	}
 	// Secret files & symlink into Lever dataDir are blocked.
 	for _, blocked := range []string{envFile, keyFile, leverDB, symlinkToDB} {

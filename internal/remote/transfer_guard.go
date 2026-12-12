@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"lever/internal/workspace"
 )
 
 // maxTransferBytes aligns with remoteproto.MaxPeerBody (21 MiB) so single-shot
@@ -12,47 +14,10 @@ import (
 // without excessive heap allocation.
 const maxTransferBytes = 20 << 20
 
-var blockedReadDirNames = map[string]bool{
-	".ssh":    true,
-	".gnupg":  true,
-	".aws":    true,
-	".kube":   true,
-	".azure":  true,
-	".gcloud": true,
-}
-
-var blockedReadFileNames = map[string]bool{
-	"id_rsa":           true,
-	"id_dsa":           true,
-	"id_ecdsa":         true,
-	"id_ed25519":       true,
-	"authorized_keys":  true,
-	".netrc":           true,
-	".npmrc":           true,
-	".pypirc":          true,
-	".env":             true,
-	"shadow":           true,
-	"sudoers":          true,
-	"credentials":      true,
-	"credentials.json": true,
-}
-
-var blockedWriteFileNames = map[string]bool{
-	".bashrc":          true,
-	".bash_profile":    true,
-	".bash_login":      true,
-	".zshrc":           true,
-	".zprofile":        true,
-	".zshenv":          true,
-	".profile":         true,
-	".gitconfig":       true,
-	".ssh":             true,
-	"authorized_keys":  true,
-	".npmrc":           true,
-	".netrc":           true,
-	".pypirc":          true,
-	"credentials":      true,
-	"credentials.json": true,
+var transferExtraBlockedReadFiles = map[string]bool{
+	"shadow":      true,
+	"sudoers":     true,
+	"credentials": true,
 }
 
 func expandHomePath(raw string) (string, error) {
@@ -114,19 +79,9 @@ func isWithinDir(target, base string) bool {
 }
 
 func isSecretFilename(name string) bool {
-	lower := strings.ToLower(name)
-	if blockedReadFileNames[lower] {
-		return true
-	}
-	if strings.HasPrefix(lower, ".env.") {
-		return true
-	}
-	for _, ext := range []string{".key", ".pem", ".p12", ".pfx", ".jks", ".kdbx"} {
-		if strings.HasSuffix(lower, ext) {
-			return true
-		}
-	}
-	return false
+	return workspace.IsSensitiveCredentialFile(name) ||
+		workspace.IsSensitiveEnvFile(name) ||
+		transferExtraBlockedReadFiles[strings.ToLower(name)]
 }
 
 // ValidateTransferReadPath resolves symlinks and rejects reads of sensitive
@@ -145,7 +100,7 @@ func ValidateTransferReadPath(rawPath, leverDataDir string) (string, error) {
 	}
 	parts := strings.Split(filepath.ToSlash(resolved), "/")
 	for _, part := range parts {
-		if blockedReadDirNames[strings.ToLower(part)] {
+		if workspace.IsSensitiveCredentialDir(part) {
 			return "", errors.New("reading protected credential directory is forbidden")
 		}
 	}
@@ -234,7 +189,7 @@ func checkForbiddenWriteTarget(cleaned string) error {
 			return errors.New("writing to system directory is forbidden")
 		}
 	}
-	if blockedWriteFileNames[strings.ToLower(filepath.Base(cleaned))] {
+	if workspace.IsSensitiveWriteFile(filepath.Base(cleaned)) {
 		return errors.New("writing shell startup or credential config files is forbidden")
 	}
 	return nil
