@@ -2,10 +2,12 @@ package hub
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -118,8 +120,18 @@ func (h *Hub) allowRealtimeRecovery(ctx context.Context, channel string) bool {
 	if !ok || nodeID == "" {
 		return false
 	}
+	h.mu.Lock()
+	for k, l := range h.links {
+		if k.device == nodeID && l != nil && l.requireApproval.Load() {
+			h.mu.Unlock()
+			return false
+		}
+	}
+	h.mu.Unlock()
 	var raw string
-	if err := h.rdb().QueryRowContext(ctx, "SELECT node FROM devices WHERE id=? AND revoked=0 LIMIT 1", nodeID).Scan(&raw); err != nil || raw == "" {
+	if err := h.rdb().QueryRowContext(ctx, `SELECT d.node FROM devices d
+		JOIN spaces s ON s.id=d.space_id
+		WHERE d.id=? AND s.kind='personal' AND d.revoked=0 LIMIT 1`, nodeID).Scan(&raw); err != nil || raw == "" {
 		return true
 	}
 	var desc p.NodeDescriptor
@@ -127,15 +139,6 @@ func (h *Hub) allowRealtimeRecovery(ctx context.Context, channel string) bool {
 		return true
 	}
 	return !desc.RequireApproval
-}
-
-func (h *Hub) nodeRequiresApproval(ctx context.Context, k deviceKey) bool {
-	var raw string
-	if err := h.rdb().QueryRowContext(ctx, "SELECT node FROM devices WHERE space_id=? AND id=? AND revoked=0", k.space, k.device).Scan(&raw); err != nil || raw == "" {
-		return false
-	}
-	var desc p.NodeDescriptor
-	return json.Unmarshal([]byte(raw), &desc) == nil && desc.RequireApproval
 }
 
 func (h *Hub) clearApprovalCache(space, node, controller string) {
@@ -269,15 +272,25 @@ func (h *Hub) authorizeRealtime(ctx context.Context, userID, channel string) boo
 		if !hasSuffix || nodeID == "" {
 			return false
 		}
+		validSuffix := suffix == "overview" || suffix == "works"
+		if !validSuffix {
+			if chatID, ok := strings.CutPrefix(suffix, "chat:"); ok && chatID != "" {
+				validSuffix = true
+			} else if chatID, ok := strings.CutPrefix(suffix, "live:"); ok && chatID != "" {
+				validSuffix = true
+			}
+		}
+		if !validSuffix {
+			return false
+		}
 		var nodeSpace, rawNode string
 		err := h.rdb().QueryRowContext(ctx, `SELECT d.space_id, d.node
 			FROM devices d
 			JOIN spaces s ON s.id=d.space_id
 			JOIN memberships m ON m.space_id=s.id AND m.user_id=?
-			WHERE d.id=? AND d.revoked=0 AND d.role IN ('workstation','executor')
+			WHERE d.id=? AND d.user_id=? AND s.kind='personal' AND d.revoked=0 AND d.role IN ('workstation','executor')
 			AND (?='' OR d.space_id=?)
-			AND (s.kind<>'personal' OR d.user_id=?)
-			LIMIT 1`, user, nodeID, space, space, user).Scan(&nodeSpace, &rawNode)
+			LIMIT 1`, user, nodeID, user, space, space).Scan(&nodeSpace, &rawNode)
 		if err != nil {
 			return false
 		}
@@ -360,13 +373,42 @@ func (h *Hub) saveNodeCursor(k deviceKey, cur model.SyncCursor) {
 	h.mu.Unlock()
 }
 
+var maxBridgeSSELineBytes = 32 << 20
+
+var errBridgeLineTooLong = errors.New("sse line exceeds limit")
+
+func readBridgeSSELine(r *bufio.Reader, maxBytes int) (string, error) {
+	var buf bytes.Buffer
+	for {
+		chunk, err := r.ReadSlice('\n')
+		if buf.Len()+len(chunk) > maxBytes {
+			return "", errBridgeLineTooLong
+		}
+		buf.Write(chunk)
+		if err == nil {
+			line := buf.Bytes()
+			line = bytes.TrimSuffix(line, []byte("\n"))
+			line = bytes.TrimSuffix(line, []byte("\r"))
+			return string(line), nil
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if errors.Is(err, io.EOF) && buf.Len() > 0 {
+			line := bytes.TrimSuffix(buf.Bytes(), []byte("\r"))
+			return string(line), nil
+		}
+		return "", err
+	}
+}
+
 // bridgeNodeRealtime maintains a SINGLE upstream event stream over the Host's
 // unified tunnel and fans out every event to Hub's embedded Centrifuge channels
 // (node:<id>:overview, node:<id>:chat:<chatId>, node:<id>:live:<chatId>, node:<id>:works).
 // It persists the last (epoch, sequence) per node in memory so brief tunnel
 // reconnects resume cleanly without losing intermediate events, while epoch
 // mismatches or event-window overflows deterministically propagate `reset`.
-func (h *Hub) bridgeNodeRealtime(ctx context.Context, k deviceKey, user string, session tunnelmux.Session) {
+func (h *Hub) bridgeNodeRealtime(ctx context.Context, k deviceKey, user string, l *link, session tunnelmux.Session) {
 	if h.realtime == nil || session == nil {
 		return
 	}
@@ -422,14 +464,24 @@ func (h *Hub) bridgeNodeRealtime(ctx context.Context, k deviceKey, user string, 
 			}
 		}
 
-		scanner := bufio.NewScanner(resp.Body)
-		scanner.Buffer(make([]byte, 0, 64<<10), 4<<20)
+		reader := bufio.NewReaderSize(resp.Body, 64<<10)
 		var eventType string
-		var lastID string
-		for scanner.Scan() {
-			line := scanner.Text()
+		var pendingID string
+		for {
+			line, readErr := readBridgeSSELine(reader, maxBridgeSSELineBytes)
+			if readErr != nil {
+				if errors.Is(readErr, errBridgeLineTooLong) {
+					after = "latest"
+					epoch = ""
+					h.saveNodeCursor(k, model.SyncCursor{})
+					retainHistory := l == nil || !l.requireApproval.Load()
+					realtime.RouteRemoteEventWithOptions(h.realtime, k.device, model.Event{Type: "reset", NodeID: k.device}, retainHistory)
+				}
+				break
+			}
 			if line == "" {
 				eventType = ""
+				pendingID = ""
 				continue
 			}
 			if strings.HasPrefix(line, ":") {
@@ -440,23 +492,20 @@ func (h *Hub) bridgeNodeRealtime(ctx context.Context, k deviceKey, user string, 
 				continue
 			}
 			if v, ok := strings.CutPrefix(line, "id:"); ok {
-				lastID = strings.TrimSpace(v)
-				if lastID != "" {
-					after = lastID
-					if seq, err := strconv.ParseInt(lastID, 10, 64); err == nil && seq > 0 {
-						h.saveNodeCursor(k, model.SyncCursor{Epoch: epoch, Sequence: seq})
-					}
-				}
+				pendingID = strings.TrimSpace(v)
 				continue
 			}
 			if data, ok := strings.CutPrefix(line, "data:"); ok {
 				payload := strings.TrimSpace(data)
+				retainHistory := l == nil || !l.requireApproval.Load()
 				if eventType == "reset" {
 					epoch = ""
-					if seq, err := strconv.ParseInt(lastID, 10, 64); err == nil && seq >= 0 {
-						h.saveNodeCursor(k, model.SyncCursor{Epoch: "", Sequence: seq})
+					if pendingID != "" {
+						after = pendingID
+						if seq, err := strconv.ParseInt(pendingID, 10, 64); err == nil && seq >= 0 {
+							h.saveNodeCursor(k, model.SyncCursor{Epoch: "", Sequence: seq})
+						}
 					}
-					retainHistory := !h.nodeRequiresApproval(ctx, k)
 					realtime.RouteRemoteEventWithOptions(h.realtime, k.device, model.Event{Type: "reset", NodeID: k.device}, retainHistory)
 					continue
 				}
@@ -471,8 +520,12 @@ func (h *Hub) bridgeNodeRealtime(ctx context.Context, k deviceKey, user string, 
 					if ev.Sequence > 0 {
 						after = strconv.FormatInt(ev.Sequence, 10)
 						h.saveNodeCursor(k, model.SyncCursor{Epoch: epoch, Sequence: ev.Sequence})
+					} else if pendingID != "" {
+						if seq, err := strconv.ParseInt(pendingID, 10, 64); err == nil && seq > 0 {
+							after = pendingID
+							h.saveNodeCursor(k, model.SyncCursor{Epoch: epoch, Sequence: seq})
+						}
 					}
-					retainHistory := !h.nodeRequiresApproval(ctx, k)
 					realtime.RouteRemoteEventWithOptions(h.realtime, k.device, ev, retainHistory)
 				}
 			}

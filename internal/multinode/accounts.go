@@ -1,18 +1,15 @@
 package multinode
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"net/url"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -118,6 +115,40 @@ func (a *Accounts) PairWithDiscover(ctx context.Context, link, name, platform st
 	case a.Membership.DeviceID == "":
 		a.ClientState = st
 	default:
+		a.Peers = append(a.Peers, st)
+	}
+	return nil
+}
+
+// UpsertDirectPeer saves or refreshes a direct (LAN or Blind Relay) Host
+// credential while preserving Ed25519 public-key pinning and remembered LAN
+// addresses.
+func (a *Accounts) UpsertDirectPeer(st p.ClientState) error {
+	targetID := st.Membership.Hub.ID
+	if targetID == "" {
+		return errors.New("missing target host ID")
+	}
+	if a.IsDirect() && a.Membership.Hub.ID == targetID {
+		if len(a.Membership.Hub.PublicKey) > 0 && !bytes.Equal(a.Membership.Hub.PublicKey, st.Membership.Hub.PublicKey) {
+			return errors.New("该设备公钥已变更，请先解除旧配对")
+		}
+		st.MergeLANAddrs(a.ClientState.SavedLANAddrs())
+		a.ClientState = st
+		return nil
+	}
+	for i, saved := range a.Peers {
+		if saved.Membership.Hub.ID == targetID {
+			if len(saved.Membership.Hub.PublicKey) > 0 && !bytes.Equal(saved.Membership.Hub.PublicKey, st.Membership.Hub.PublicKey) {
+				return errors.New("该设备公钥已变更，请先解除旧配对")
+			}
+			st.MergeLANAddrs(saved.SavedLANAddrs())
+			a.Peers[i] = st
+			return nil
+		}
+	}
+	if a.Membership.DeviceID == "" {
+		a.ClientState = st
+	} else {
 		a.Peers = append(a.Peers, st)
 	}
 	return nil
@@ -331,180 +362,4 @@ func (a Accounts) Devices(ctx context.Context, lan *lanclient.Client, base []p.D
 		}
 	}
 	return base
-}
-
-// WatchNodes keeps native views current on both personal transports. Each
-// stream has an independent cursor and stops when the account changes.
-func (a Accounts) WatchNodes(ctx context.Context, lan *lanclient.Client, onSignal func(data string), onReconnect func(), onRevoked func(p.ClientState)) {
-	var wg sync.WaitGroup
-	watch := func(defaultNodeID string, open func(string) (*http.Response, error)) {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			var cursor string
-			wasDisconnected := true
-			for delay := time.Second; ctx.Err() == nil; delay = min(delay*2, 30*time.Second) {
-				response, err := open(cursor)
-				if errors.Is(err, context.Canceled) {
-					return
-				}
-				if err == nil {
-					if response.StatusCode == http.StatusOK {
-						delay = time.Second
-						if wasDisconnected {
-							wasDisconnected = false
-							if onReconnect != nil {
-								onReconnect()
-							}
-						}
-						readSignalEvents(response.Body, &cursor, defaultNodeID, onSignal)
-					}
-					response.Body.Close()
-				}
-				wasDisconnected = true
-				select {
-				case <-ctx.Done():
-					return
-				case <-time.After(delay):
-				}
-			}
-		}()
-	}
-	if !a.IsDirect() && a.Origin != "" {
-		client := a.ClientState.StreamingClient()
-		watch("", func(cursor string) (*http.Response, error) {
-			path := a.SpacePath() + "/node-events?scope=all&mode=signal&toolOutput=lazy"
-			if cursor == "" {
-				path += "&after=latest"
-			}
-			req, err := a.Request(ctx, http.MethodGet, path, nil)
-			if err != nil {
-				return nil, err
-			}
-			if cursor != "" {
-				req.Header.Set("Last-Event-ID", cursor)
-			}
-			resp, err := client.Do(req)
-			if err == nil && resp.StatusCode == http.StatusNotFound {
-				resp.Body.Close()
-				return nil, context.Canceled
-			}
-			return resp, err
-		})
-	}
-	for _, peer := range a.direct() {
-		st := peer
-		watch(st.Membership.Hub.ID, func(cursor string) (*http.Response, error) {
-			probe, cancel := context.WithTimeout(ctx, 3500*time.Millisecond)
-			info, err := lan.HostInfo(probe, st, st.Membership.Hub.ID)
-			cancel()
-			if err != nil {
-				var he *p.HTTPError
-				if errors.As(err, &he) && he.Revoked {
-					if onRevoked != nil {
-						onRevoked(st)
-					}
-					return nil, context.Canceled
-				}
-				return nil, err
-			}
-			if info.Node == nil || !info.Node.Supports(p.FeaturePeer) {
-				return nil, errors.New("peer events unavailable")
-			}
-			after := cursor
-			if after == "" {
-				after = "latest"
-			}
-			resp, err := lan.OpenPeer(ctx, st, info.ID, http.MethodGet, "/peer/v1/events?scope=all&mode=signal&toolOutput=lazy&after="+url.QueryEscape(after), nil, nil)
-			if err == nil && resp.Header.Get(p.HeaderRevoked) == "1" {
-				resp.Body.Close()
-				if onRevoked != nil {
-					onRevoked(st)
-				}
-				return nil, context.Canceled
-			}
-			return resp, err
-		})
-	}
-	wg.Wait()
-}
-
-// sseIdleTimeout exceeds both eventstream.Serve (15s) and eventstream.Merge (5s)
-// heartbeat intervals so half-open TCP streams recover after silent Wi-Fi drops.
-const sseIdleTimeout = 40 * time.Second
-
-func stampSignalNodeID(payload, nodeID string) string {
-	if nodeID == "" {
-		return payload
-	}
-	trimmed := strings.TrimSpace(payload)
-	if !strings.HasPrefix(trimmed, "{") || strings.Contains(trimmed, `"nodeId"`) {
-		return payload
-	}
-	if trimmed == "{}" {
-		return `{"nodeId":` + strconv.Quote(nodeID) + `}`
-	}
-	return `{"nodeId":` + strconv.Quote(nodeID) + `,` + trimmed[1:]
-}
-
-// readSignalEvents reads lightweight mode=signal frames and forwards their JSON
-// payload alongside cursor tracking while capping payload size against abuse.
-func readSignalEvents(body io.ReadCloser, cursor *string, defaultNodeID string, onSignal func(data string)) {
-	watchdog := time.AfterFunc(sseIdleTimeout, func() { _ = body.Close() })
-	defer watchdog.Stop()
-	reader := bufio.NewReader(body)
-	var id string
-	var eventType string
-	var dataBuf bytes.Buffer
-	const maxSignalBytes = 16 << 10
-	for {
-		line, prefix, err := reader.ReadLine()
-		if err != nil {
-			return
-		}
-		watchdog.Reset(sseIdleTimeout)
-		if !prefix && len(line) == 0 {
-			if id != "" {
-				*cursor = id
-			}
-			if id != "" || dataBuf.Len() > 0 {
-				payload := dataBuf.String()
-				if eventType == "reset" && (payload == "" || payload == "{}") {
-					payload = `{"type":"reset"}`
-				}
-				payload = stampSignalNodeID(payload, defaultNodeID)
-				if onSignal != nil {
-					onSignal(payload)
-				}
-			}
-			id = ""
-			eventType = ""
-			dataBuf.Reset()
-			continue
-		}
-		switch {
-		case bytes.HasPrefix(line, []byte("id:")):
-			id = strings.TrimSpace(string(line[3:]))
-		case bytes.HasPrefix(line, []byte("event:")):
-			eventType = strings.TrimSpace(string(line[6:]))
-		case bytes.HasPrefix(line, []byte("data:")):
-			chunk := bytes.TrimPrefix(line[5:], []byte(" "))
-			if dataBuf.Len() > 0 && dataBuf.Len() < maxSignalBytes {
-				dataBuf.WriteByte('\n')
-			}
-			if remain := maxSignalBytes - dataBuf.Len(); remain > 0 {
-				if len(chunk) > remain {
-					chunk = chunk[:remain]
-				}
-				dataBuf.Write(chunk)
-			}
-		}
-		for prefix {
-			_, prefix, err = reader.ReadLine()
-			if err != nil {
-				return
-			}
-			watchdog.Reset(sseIdleTimeout)
-		}
-	}
 }

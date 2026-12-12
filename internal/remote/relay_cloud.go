@@ -1,0 +1,1472 @@
+package remote
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/tls"
+	"database/sql"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"lever/internal/cloudclient"
+	"lever/internal/relay"
+	p "lever/internal/remoteproto"
+	"lever/internal/store"
+)
+
+const (
+	relayConfigSettingKey = "remote_relay_config"
+	cloudConfigSettingKey = "remote_cloud_config"
+
+	defaultCloudControlPlaneURL = "https://api.lever.wang"
+)
+
+// RelayConfig persists standalone zero-knowledge lever-relay settings.
+type RelayConfig struct {
+	Enabled  bool   `json:"enabled"`
+	Endpoint string `json:"endpoint"`
+	QUICPort int    `json:"quicPort,omitempty"`
+	Secret   string `json:"secret"`
+	TLSPin   string `json:"tlsPin,omitempty"`
+}
+
+// RelayStatus reports runtime state of the standalone relay connection.
+type RelayStatus struct {
+	Enabled   bool   `json:"enabled"`
+	Endpoint  string `json:"endpoint,omitempty"`
+	QUICPort  int    `json:"quicPort,omitempty"`
+	TLSPin    string `json:"tlsPin,omitempty"`
+	HasSecret bool   `json:"hasSecret"`
+	Online    bool   `json:"online"`
+	Transport string `json:"transport,omitempty"`
+	Error     string `json:"error,omitempty"`
+	DeviceID  string `json:"deviceId"`
+}
+
+// CloudConfig persists Lever Cloud account, session, and cryptographic root pin.
+type CloudConfig struct {
+	Enabled          bool      `json:"enabled"`
+	ControlPlaneURL  string    `json:"controlPlaneUrl"`
+	Email            string    `json:"email,omitempty"`
+	AccountID        string    `json:"accountId,omitempty"`
+	AccessToken      string    `json:"accessToken,omitempty"`
+	RefreshToken     string    `json:"refreshToken,omitempty"`
+	AccessExpiresAt  time.Time `json:"accessExpiresAt,omitempty"`
+	RefreshExpiresAt time.Time `json:"refreshExpiresAt,omitempty"`
+	Registered       bool      `json:"registered"`
+	IsRoot           bool      `json:"isRoot"`
+	Endorsed         bool      `json:"endorsed"`
+	PinnedRootPub    []byte    `json:"pinnedRootPub,omitempty"`
+	PreferredRegion  string    `json:"preferredRegion,omitempty"`
+	CustomRelayURL   string    `json:"customRelayUrl,omitempty"`
+	RelayTLSPin      string    `json:"relayTlsPin,omitempty"`
+	PolicyVersion    int64     `json:"policyVersion,omitempty"`
+}
+
+// CloudStatus reports live Lever Cloud state to Settings UI and CLI.
+type CloudStatus struct {
+	Enabled         bool                      `json:"enabled"`
+	SignedIn        bool                      `json:"signedIn"`
+	ControlPlaneURL string                    `json:"controlPlaneUrl"`
+	Email           string                    `json:"email,omitempty"`
+	AccountID       string                    `json:"accountId,omitempty"`
+	DeviceID        string                    `json:"deviceId"`
+	Registered      bool                      `json:"registered"`
+	IsRoot          bool                      `json:"isRoot"`
+	Endorsed        bool                      `json:"endorsed"`
+	Online          bool                      `json:"online"`
+	Transport       string                    `json:"transport,omitempty"`
+	RelayID         string                    `json:"relayId,omitempty"`
+	RelayEndpoint   string                    `json:"relayEndpoint,omitempty"`
+	Error           string                    `json:"error,omitempty"`
+	PolicyVersion   int64                     `json:"policyVersion,omitempty"`
+	Entitlements    *cloudclient.Entitlements `json:"entitlements,omitempty"`
+	Devices         []CloudDeviceView         `json:"devices,omitempty"`
+}
+
+// CloudDeviceView augments a cloud device record with local endorsement verification.
+type CloudDeviceView struct {
+	cloudclient.Device
+	VerifiedEndorsed bool `json:"verifiedEndorsed"`
+	Current          bool `json:"current"`
+}
+
+// CloudHandshakeInput is sent over TLS 1.3 (pinned to Host's Ed25519 cert) by a
+// Cloud-endorsed controller to obtain a standard revocable DirectPairReceipt
+// without requiring a one-time pairing code.
+type CloudHandshakeInput struct {
+	AccountID string `json:"accountId"`
+	DeviceID  string `json:"deviceId"`
+	Name      string `json:"name"`
+	PublicKey []byte `json:"publicKey"`
+	Timestamp int64  `json:"timestamp"`
+	Signature []byte `json:"signature"`
+}
+
+func cloudHandshakeMessage(accountID, hostID, deviceID string, pub ed25519.PublicKey, ts int64) []byte {
+	return []byte(strings.Join([]string{
+		"lever-cloud-handshake-v1",
+		accountID,
+		hostID,
+		deviceID,
+		base64.RawURLEncoding.EncodeToString(pub),
+		strconv.FormatInt(ts, 10),
+	}, "\n"))
+}
+
+// DropboxEnvelope is the plaintext structure sealed end-to-end with
+// cloudclient.SealDropboxPayload before uploading to /relay/v1/dropbox.
+type DropboxEnvelope struct {
+	Kind       string          `json:"kind"` // "mailbox" | "cursor"
+	Method     string          `json:"method,omitempty"`
+	Path       string          `json:"path,omitempty"`
+	Body       json.RawMessage `json:"body,omitempty"`
+	ReadMarks  []p.ReadMark    `json:"readMarks,omitempty"`
+	ClearMarks []p.ClearMark   `json:"clearMarks,omitempty"`
+	Timestamp  int64           `json:"ts"`
+}
+
+type relayCloudManager struct {
+	host       *Host
+	wakeCh     chan struct{}
+	httpClient *http.Client
+
+	mu               sync.RWMutex
+	standaloneOnline bool
+	standaloneTrans  string
+	standaloneErr    string
+
+	cloudOnline        bool
+	cloudTrans         string
+	cloudRelayID       string
+	cloudRelayEndpoint string
+	cloudErr           string
+	verifiedDevices    map[string]cloudclient.Device
+	cloudHostIDs       map[string]bool
+	lastEntitlements *cloudclient.Entitlements
+}
+
+func newRelayCloudManager(h *Host) *relayCloudManager {
+	return &relayCloudManager{
+		host:            h,
+		wakeCh:          make(chan struct{}, 1),
+		httpClient:      &http.Client{Timeout: 15 * time.Second},
+		verifiedDevices: map[string]cloudclient.Device{},
+		cloudHostIDs:    map[string]bool{},
+	}
+}
+
+func (m *relayCloudManager) wake() {
+	select {
+	case m.wakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (m *relayCloudManager) hostIdentity(ctx context.Context) (string, ed25519.PrivateKey, ed25519.PublicKey, error) {
+	var raw []byte
+	if err := m.host.App.Store.DB.QueryRowContext(ctx, "SELECT key FROM remote_identity WHERE singleton=1").Scan(&raw); err != nil {
+		return "", nil, nil, err
+	}
+	if len(raw) != ed25519.PrivateKeySize {
+		return "", nil, nil, errors.New("invalid host Ed25519 identity")
+	}
+	priv := ed25519.PrivateKey(raw)
+	return m.host.App.Store.DeviceID, priv, priv.Public().(ed25519.PublicKey), nil
+}
+
+func (m *relayCloudManager) loadRelayConfig(ctx context.Context) RelayConfig {
+	var raw string
+	var cfg RelayConfig
+	if err := m.host.App.Store.DB.QueryRowContext(ctx, "SELECT value FROM settings WHERE key=?", relayConfigSettingKey).Scan(&raw); err == nil && raw != "" {
+		_ = json.Unmarshal([]byte(raw), &cfg)
+	}
+	return cfg
+}
+
+func (m *relayCloudManager) saveRelayConfig(ctx context.Context, cfg RelayConfig) error {
+	cfg.Endpoint = strings.TrimRight(strings.TrimSpace(cfg.Endpoint), "/")
+	cfg.Secret = strings.TrimSpace(cfg.Secret)
+	cfg.TLSPin = strings.TrimSpace(cfg.TLSPin)
+	if cfg.Enabled {
+		if cfg.Endpoint == "" || cfg.Secret == "" {
+			return errors.New("standalone relay requires endpoint and secret")
+		}
+		if cfg.TLSPin != "" && !p.ValidTLSPin(cfg.TLSPin) {
+			return errors.New("invalid relay TLS SPKI pin")
+		}
+	}
+	err := m.host.App.Store.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.Exec("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+			relayConfigSettingKey, store.JSON(cfg))
+		return err
+	})
+	if err == nil {
+		m.wake()
+		m.host.wakeDirectPush()
+		m.host.reload()
+	}
+	return err
+}
+
+func (m *relayCloudManager) loadCloudConfig(ctx context.Context) CloudConfig {
+	var raw string
+	cfg := CloudConfig{ControlPlaneURL: defaultCloudControlPlaneURL}
+	if err := m.host.App.Store.DB.QueryRowContext(ctx, "SELECT value FROM settings WHERE key=?", cloudConfigSettingKey).Scan(&raw); err == nil && raw != "" {
+		_ = json.Unmarshal([]byte(raw), &cfg)
+	}
+	if strings.TrimSpace(cfg.ControlPlaneURL) == "" {
+		cfg.ControlPlaneURL = defaultCloudControlPlaneURL
+	}
+	return cfg
+}
+
+func (m *relayCloudManager) saveCloudConfig(ctx context.Context, cfg CloudConfig) error {
+	cfg.ControlPlaneURL = strings.TrimRight(strings.TrimSpace(cfg.ControlPlaneURL), "/")
+	if cfg.ControlPlaneURL == "" {
+		cfg.ControlPlaneURL = defaultCloudControlPlaneURL
+	}
+	err := m.host.App.Store.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.Exec("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+			cloudConfigSettingKey, store.JSON(cfg))
+		return err
+	})
+	if err == nil {
+		m.wake()
+		m.host.wakeDirectPush()
+		m.host.reload()
+	}
+	return err
+}
+
+func (m *relayCloudManager) cloudClientFor(ctx context.Context, cfg CloudConfig) (*cloudclient.Client, error) {
+	devID, priv, _, err := m.hostIdentity(ctx)
+	if err != nil {
+		return nil, err
+	}
+	cli := &cloudclient.Client{
+		BaseURL:      cfg.ControlPlaneURL,
+		HTTPClient:   m.httpClient,
+		DeviceID:     devID,
+		DevicePriv:   priv,
+		AccessToken:  cfg.AccessToken,
+		RefreshToken: cfg.RefreshToken,
+		OnTokensRefreshed: func(acc cloudclient.Account, toks cloudclient.SessionTokens) {
+			cur := m.loadCloudConfig(m.host.ctx)
+			cur.AccessToken = toks.AccessToken
+			cur.RefreshToken = toks.RefreshToken
+			cur.AccessExpiresAt = toks.AccessExpiresAt
+			cur.RefreshExpiresAt = toks.RefreshExpiresAt
+			if acc.ID != "" {
+				cur.AccountID = acc.ID
+			}
+			_ = m.saveCloudConfig(m.host.ctx, cur)
+		},
+	}
+	return cli, nil
+}
+
+// --- Background Supervisor Loops (Standalone + Cloud) ---
+
+func (m *relayCloudManager) run() {
+	defer m.host.wg.Done()
+
+	var (
+		standaloneRunning bool
+		standaloneCfg     RelayConfig
+		standaloneCancel  context.CancelFunc
+		standaloneDone    chan struct{}
+
+		cloudRunning bool
+		cloudCfgJSON string
+		cloudCancel  context.CancelFunc
+		cloudDone    chan struct{}
+	)
+	stopStandalone := func() {
+		if !standaloneRunning {
+			return
+		}
+		standaloneCancel()
+		<-standaloneDone
+		standaloneRunning = false
+		standaloneCancel = nil
+		standaloneDone = nil
+		standaloneCfg = RelayConfig{}
+		m.setStandaloneStatus(false, "", "")
+	}
+	stopCloud := func() {
+		if !cloudRunning {
+			return
+		}
+		cloudCancel()
+		<-cloudDone
+		cloudRunning = false
+		cloudCancel = nil
+		cloudDone = nil
+		cloudCfgJSON = ""
+		m.setCloudStatus(false, "", "", "", "")
+	}
+	defer func() {
+		stopStandalone()
+		stopCloud()
+	}()
+
+	for {
+		if m.host.ctx.Err() != nil {
+			return
+		}
+		rcfg := m.loadRelayConfig(m.host.ctx)
+		ccfg := m.loadCloudConfig(m.host.ctx)
+
+		wantStandalone := rcfg.Enabled
+		if standaloneRunning && (!wantStandalone || standaloneCfg != rcfg) {
+			stopStandalone()
+		}
+		if wantStandalone && !standaloneRunning {
+			ctx, cancel := context.WithCancel(m.host.ctx)
+			done := make(chan struct{})
+			standaloneRunning = true
+			standaloneCfg = rcfg
+			standaloneCancel = cancel
+			standaloneDone = done
+			go func(cfg RelayConfig) {
+				defer close(done)
+				m.runStandaloneLoop(ctx, cfg)
+			}(rcfg)
+		} else if !wantStandalone {
+			m.setStandaloneStatus(false, "", "")
+		}
+
+		wantCloud := ccfg.Enabled && ccfg.AccessToken != "" && ccfg.Registered
+		nextCloudJSON := store.JSON(ccfg)
+		if cloudRunning && (!wantCloud || cloudCfgJSON != nextCloudJSON) {
+			stopCloud()
+		}
+		if wantCloud && !cloudRunning {
+			ctx, cancel := context.WithCancel(m.host.ctx)
+			done := make(chan struct{})
+			cloudRunning = true
+			cloudCfgJSON = nextCloudJSON
+			cloudCancel = cancel
+			cloudDone = done
+			go func(cfg CloudConfig) {
+				defer close(done)
+				m.runCloudLoop(ctx, cfg)
+			}(ccfg)
+		} else if !wantCloud {
+			m.setCloudStatus(false, "", "", "", "")
+		}
+
+		select {
+		case <-m.host.ctx.Done():
+			return
+		case <-m.wakeCh:
+		}
+	}
+}
+
+func (m *relayCloudManager) runStandaloneLoop(ctx context.Context, cfg RelayConfig) {
+	backoff := time.Second
+	for {
+		if ctx.Err() != nil {
+			m.setStandaloneStatus(false, "", "")
+			return
+		}
+		err := m.connectStandaloneOnce(ctx, cfg)
+		if ctx.Err() != nil {
+			m.setStandaloneStatus(false, "", "")
+			return
+		}
+		if err != nil {
+			m.setStandaloneStatus(false, "", err.Error())
+		}
+		select {
+		case <-ctx.Done():
+			m.setStandaloneStatus(false, "", "")
+			return
+		case <-time.After(backoff):
+			if backoff < 30*time.Second {
+				backoff = min(30*time.Second, backoff*2)
+			}
+		}
+	}
+}
+
+func (m *relayCloudManager) connectStandaloneOnce(ctx context.Context, cfg RelayConfig) error {
+	devID, _, _, err := m.hostIdentity(ctx)
+	if err != nil {
+		return err
+	}
+	if _, _, err := m.host.ensureDirectScope(ctx, true); err != nil {
+		return err
+	}
+	var tlsCfg *tls.Config
+	if cfg.TLSPin != "" {
+		tlsCfg = p.PinnedTLSConfig(cfg.TLSPin)
+	}
+	hc, err := relay.DialHost(ctx, relay.DialOptions{
+		Endpoint:  cfg.Endpoint,
+		QUICPort:  cfg.QUICPort,
+		Ticket:    cfg.Secret,
+		DeviceID:  devID,
+		TLSConfig: tlsCfg,
+	})
+	if err != nil {
+		return err
+	}
+	defer hc.Close()
+	m.setStandaloneStatus(true, hc.Transport, "")
+
+	drainFn := func() {
+		dCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		m.drainDropbox(dCtx, cfg.Endpoint, cfg.TLSPin, cfg.Secret, devID)
+	}
+	if hc.Hello.DropboxEnabled && hc.Hello.PendingDropbox > 0 {
+		go drainFn()
+	}
+
+	return m.serveHostConnOverLAN(ctx, hc, func(f relay.ControlFrame) {
+		if f.Type == "dropbox_notify" {
+			go drainFn()
+		}
+	})
+}
+
+func (m *relayCloudManager) runCloudLoop(ctx context.Context, cfg CloudConfig) {
+	backoff := time.Second
+	for {
+		if ctx.Err() != nil {
+			m.setCloudStatus(false, "", "", "", "")
+			return
+		}
+		err := m.connectCloudOnce(ctx, cfg)
+		if ctx.Err() != nil {
+			m.setCloudStatus(false, "", "", "", "")
+			return
+		}
+		if err != nil {
+			m.setCloudStatus(false, "", "", "", err.Error())
+		}
+		select {
+		case <-ctx.Done():
+			m.setCloudStatus(false, "", "", "", "")
+			return
+		case <-time.After(backoff):
+			if backoff < 30*time.Second {
+				backoff = min(30*time.Second, backoff*2)
+			}
+		}
+	}
+}
+
+func (m *relayCloudManager) connectCloudOnce(ctx context.Context, cfg CloudConfig) error {
+	cli, err := m.cloudClientFor(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	if _, _, err := m.host.ensureDirectScope(ctx, true); err != nil {
+		return err
+	}
+	// Sync and cryptographically verify account devices before accepting tunnels.
+	_, _ = m.SyncCloudDevices(ctx)
+
+	ticket, err := cli.MintHostTicket(ctx, cfg.PreferredRegion, "")
+	if err != nil {
+		return err
+	}
+	endpoint := strings.TrimRight(ticket.Relay.Endpoint, "/")
+	if cfg.CustomRelayURL != "" {
+		endpoint = strings.TrimRight(cfg.CustomRelayURL, "/")
+	}
+	var tlsCfg *tls.Config
+	if cfg.RelayTLSPin != "" {
+		tlsCfg = p.PinnedTLSConfig(cfg.RelayTLSPin)
+	}
+	hc, err := relay.DialHost(ctx, relay.DialOptions{
+		Endpoint:  endpoint,
+		QUICPort:  ticket.Relay.QUICPort,
+		Ticket:    ticket.Ticket,
+		DeviceID:  cli.DeviceID,
+		TLSConfig: tlsCfg,
+	})
+	if err != nil {
+		return err
+	}
+	defer hc.Close()
+
+	m.setCloudStatus(true, hc.Transport, ticket.Relay.ID, endpoint, "")
+	m.host.wakeDirectPush()
+
+	// Publish presence + live LAN hints so same-Wi-Fi devices upgrade directly.
+	pubPresence := func(online bool) {
+		pCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		m.host.mu.Lock()
+		hints := append([]string(nil), m.host.lanAddrs...)
+		m.host.mu.Unlock()
+		_ = cli.UpdatePresence(pCtx, online, ticket.Relay.Region, ticket.Relay.ID, cfg.CustomRelayURL, hints)
+	}
+	pubPresence(true)
+	defer func() {
+		offCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = cli.UpdatePresence(offCtx, false, ticket.Relay.Region, ticket.Relay.ID, cfg.CustomRelayURL, nil)
+	}()
+
+	drainFn := func() {
+		dCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		fresh, err := cli.MintHostTicket(dCtx, ticket.Relay.Region, ticket.Relay.ID)
+		if err != nil {
+			return
+		}
+		m.drainDropbox(dCtx, endpoint, cfg.RelayTLSPin, fresh.Ticket, cli.DeviceID)
+	}
+	if hc.Hello.DropboxEnabled && hc.Hello.PendingDropbox > 0 {
+		go drainFn()
+	}
+
+	// Event-driven pure-count Live Activity reporting (<400ms latency, 90s
+	// completion dwell, 45s keepalive while active) + periodic presence refresh.
+	hbCtx, hbCancel := context.WithCancel(ctx)
+	defer hbCancel()
+	go func() {
+		presenceTicker := time.NewTicker(2 * time.Minute)
+		keepaliveTicker := time.NewTicker(45 * time.Second)
+		defer presenceTicker.Stop()
+		defer keepaliveTicker.Stop()
+
+		storeChanged, unsubStore := m.host.App.Store.Subscribe()
+		defer unsubStore()
+
+		var debounce *time.Timer
+		var debounceCh <-chan time.Time
+		stopDebounce := func() {
+			if debounce != nil {
+				debounce.Stop()
+				debounce = nil
+				debounceCh = nil
+			}
+		}
+		defer stopDebounce()
+
+		lastLiveDigest := ""
+		var lastSentAt time.Time
+		// Initial snapshot right on connect so existing active runs sync immediately.
+		m.reportLiveRunsIfChanged(hbCtx, cli, &lastLiveDigest, &lastSentAt, false)
+
+		for {
+			select {
+			case <-hbCtx.Done():
+				return
+			case <-presenceTicker.C:
+				pubPresence(true)
+				_, _ = m.SyncCloudDevices(hbCtx)
+			case <-storeChanged:
+				if debounce == nil {
+					debounce = time.NewTimer(350 * time.Millisecond)
+					debounceCh = debounce.C
+				}
+			case <-debounceCh:
+				stopDebounce()
+				m.reportLiveRunsIfChanged(hbCtx, cli, &lastLiveDigest, &lastSentAt, false)
+			case <-keepaliveTicker.C:
+				m.reportLiveRunsIfChanged(hbCtx, cli, &lastLiveDigest, &lastSentAt, true)
+			}
+		}
+	}()
+
+	return m.serveHostConnOverLAN(ctx, hc, func(f relay.ControlFrame) {
+		switch f.Type {
+		case "dropbox_notify":
+			go drainFn()
+		case "revoke":
+			slog.Warn("Lever Relay severed host tunnel", "reason", f.Reason)
+		}
+	})
+}
+
+func (m *relayCloudManager) reportLiveRunsIfChanged(ctx context.Context, cli *cloudclient.Client, lastDigest *string, lastSentAt *time.Time, keepalive bool) {
+	scopeID := m.host.directScopeID()
+	if scopeID == "" {
+		return
+	}
+	items, err := liveRunsSnapshot(ctx, m.host.App.Store.ReadDB(), scopeID, scopeID)
+	if err != nil {
+		return
+	}
+	// Preserve terminal completed/failed counts for 90s dwell matching Hub/Direct Live Activity UX.
+	st := aggregateLiveRunItems(items, time.Now().Unix()-90)
+	active := m.host.App.DesktopActive()
+	digest := fmt.Sprintf("%d:%d:%d:%d:%d:%v", st.RunningCount, st.WaitingCount, st.CompletedCount, st.FailedCount, st.StartedAt, active)
+	isRunning := st.RunningCount > 0 || st.WaitingCount > 0
+	if digest == *lastDigest {
+		// Refresh heartbeat every ~45s only while runs are active so cloud's 90s window stays fresh.
+		if !keepalive || !isRunning || time.Since(*lastSentAt) < 40*time.Second {
+			return
+		}
+	}
+	// Skip sending initial all-zero idle report on fresh connect if we never reported active runs.
+	if *lastDigest == "" && !isRunning && st.CompletedCount == 0 && st.FailedCount == 0 {
+		*lastDigest = digest
+		return
+	}
+	if err := cli.ReportHostLiveRuns(ctx, st.RunningCount, st.WaitingCount, st.CompletedCount, st.FailedCount, st.StartedAt, active); err == nil {
+		*lastDigest = digest
+		*lastSentAt = time.Now()
+	}
+}
+
+// --- Zero-Knowledge Host Stream Listener -> Ed25519 TLS 1.3 (mtls-v1) & WebCrypto E2EE (web-e2ee-v1) ---
+
+type relayStreamListener struct {
+	hc     *relay.HostConn
+	conns  chan net.Conn
+	closed chan struct{}
+	once   sync.Once
+}
+
+func newRelayStreamListener(hc *relay.HostConn) *relayStreamListener {
+	return &relayStreamListener{
+		hc:     hc,
+		conns:  make(chan net.Conn, 32),
+		closed: make(chan struct{}),
+	}
+}
+
+func (l *relayStreamListener) enqueue(c net.Conn) bool {
+	select {
+	case l.conns <- c:
+		return true
+	case <-l.closed:
+		_ = c.Close()
+		return false
+	}
+}
+
+func (l *relayStreamListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.conns:
+		return c, nil
+	case <-l.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *relayStreamListener) Close() error {
+	l.once.Do(func() {
+		close(l.closed)
+		for {
+			select {
+			case c := <-l.conns:
+				_ = c.Close()
+			default:
+				return
+			}
+		}
+	})
+	return l.hc.Close()
+}
+
+func (l *relayStreamListener) Addr() net.Addr {
+	return relayDummyAddr("lever-relay")
+}
+
+type relayDummyAddr string
+
+func (a relayDummyAddr) Network() string { return "relay" }
+func (a relayDummyAddr) String() string  { return string(a) }
+
+func (m *relayCloudManager) serveHostConnOverLAN(ctx context.Context, hc *relay.HostConn, onFrame func(relay.ControlFrame)) error {
+	tlsCfg, err := m.host.hostTLSConfig()
+	if err != nil {
+		return err
+	}
+	ln := newRelayStreamListener(hc)
+	tlsLn := tls.NewListener(ln, tlsCfg)
+	httpSrv := &http.Server{
+		Handler:           http.HandlerFunc(m.host.ServeLAN),
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       180 * time.Second,
+		MaxHeaderBytes:    16 << 10,
+	}
+	serveErr := make(chan error, 1)
+	go func() {
+		serveErr <- httpSrv.Serve(tlsLn)
+	}()
+
+	// Demultiplex incoming Relay streams by protocol preamble:
+	//   - "web-e2ee-v1" -> native WebCrypto / CryptoKit E2EE handler (Browser + iOS NSE)
+	//   - "mtls-v1" (or default) -> existing pinned Ed25519 TLS 1.3 ServeLAN server
+	demuxCtx, demuxCancel := context.WithCancel(ctx)
+	defer demuxCancel()
+	webSem := make(chan struct{}, 64)
+	go func() {
+		for {
+			inc, err := hc.AcceptStream()
+			if err != nil {
+				_ = ln.Close()
+				return
+			}
+			if inc.Preamble.Protocol == relay.ProtocolWebE2EE {
+				select {
+				case webSem <- struct{}{}:
+					go func(stream relay.IncomingStream) {
+						defer func() { <-webSem }()
+						m.host.handleWebE2EEStream(demuxCtx, &stream)
+					}(inc)
+				default:
+					_ = inc.Conn.Close()
+				}
+				continue
+			}
+			ln.enqueue(inc.Conn)
+		}
+	}()
+
+	ctrlErr := hc.RunControlLoop(ctx, onFrame)
+	demuxCancel()
+	_ = httpSrv.Close()
+	_ = ln.Close()
+	<-serveErr
+	return ctrlErr
+}
+
+// --- Client-Side Relay Dialing & LAN-First Automatic Fallback ---
+
+func (h *Host) canDialRelayPeer(hostID string) bool {
+	if h.relayCloud == nil || hostID == "" {
+		return false
+	}
+	rcfg := h.relayCloud.loadRelayConfig(h.ctx)
+	if rcfg.Enabled && rcfg.Endpoint != "" && rcfg.Secret != "" {
+		return true
+	}
+	ccfg := h.relayCloud.loadCloudConfig(h.ctx)
+	if ccfg.Enabled && ccfg.AccessToken != "" && ccfg.Registered {
+		return true
+	}
+	return false
+}
+
+func (h *Host) dialCustomPeer(ctx context.Context, hostID, addr string) (net.Conn, error) {
+	if p.IsSSHAddr(addr) {
+		if h.sshPool == nil {
+			return nil, errors.New("SSH transport is not configured")
+		}
+		return h.sshPool.Dial(ctx, hostID, addr)
+	}
+	if p.IsRelayAddr(addr) {
+		target := p.RelayHostFromAddr(addr)
+		if target == "" {
+			target = hostID
+		}
+		return h.relayCloud.dialPeerViaRelay(ctx, target)
+	}
+	return nil, fmt.Errorf("unsupported custom peer address %q", addr)
+}
+
+func (m *relayCloudManager) dialPeerViaRelay(ctx context.Context, targetHostID string) (net.Conn, error) {
+	ccfg := m.loadCloudConfig(ctx)
+	if ccfg.Enabled && ccfg.AccessToken != "" && ccfg.Registered {
+		cli, err := m.cloudClientFor(ctx, ccfg)
+		if err == nil {
+			ct, err := cli.MintConnectTicket(ctx, targetHostID, relay.ProtocolMTLS)
+			if err == nil {
+				endpoint := strings.TrimRight(ct.Relay.Endpoint, "/")
+				if ct.CustomRelayURL != "" {
+					endpoint = strings.TrimRight(ct.CustomRelayURL, "/")
+				}
+				var tlsCfg *tls.Config
+				if ccfg.RelayTLSPin != "" {
+					tlsCfg = p.PinnedTLSConfig(ccfg.RelayTLSPin)
+				}
+				return relay.DialConnect(ctx, relay.DialOptions{
+					Endpoint:     endpoint,
+					QUICPort:     ct.Relay.QUICPort,
+					Ticket:       ct.Ticket,
+					DeviceID:     cli.DeviceID,
+					TargetHostID: targetHostID,
+					Protocol:     relay.ProtocolMTLS,
+					TLSConfig:    tlsCfg,
+				})
+			}
+			// If cloud ticket minting failed because target is not a cloud host, fall through to standalone.
+			var apiErr *cloudclient.APIError
+			if !errors.As(err, &apiErr) || apiErr.Status != http.StatusNotFound {
+				if !m.loadRelayConfig(ctx).Enabled {
+					return nil, err
+				}
+			}
+		}
+	}
+
+	rcfg := m.loadRelayConfig(ctx)
+	if rcfg.Enabled && rcfg.Endpoint != "" && rcfg.Secret != "" {
+		devID, _, _, err := m.hostIdentity(ctx)
+		if err != nil {
+			return nil, err
+		}
+		var tlsCfg *tls.Config
+		if rcfg.TLSPin != "" {
+			tlsCfg = p.PinnedTLSConfig(rcfg.TLSPin)
+		}
+		return relay.DialConnect(ctx, relay.DialOptions{
+			Endpoint:     rcfg.Endpoint,
+			QUICPort:     rcfg.QUICPort,
+			Ticket:       rcfg.Secret,
+			DeviceID:     devID,
+			TargetHostID: targetHostID,
+			Protocol:     relay.ProtocolMTLS,
+			TLSConfig:    tlsCfg,
+		})
+	}
+	return nil, errors.New("no cloud or standalone relay is configured")
+}
+
+// --- Zero-Code Cloud Device Sync, Local Chain Verification & Auto-Handshake ---
+
+func (m *relayCloudManager) isVerifiedCloudDevice(ctx context.Context, accountID, deviceID string, pub ed25519.PublicKey) (cloudclient.Device, bool) {
+	cfg := m.loadCloudConfig(ctx)
+	if !cfg.Enabled || cfg.AccountID == "" || cfg.AccountID != accountID {
+		return cloudclient.Device{}, false
+	}
+	m.mu.RLock()
+	dev, ok := m.verifiedDevices[deviceID]
+	m.mu.RUnlock()
+	if ok && bytes.Equal(dev.PublicKey, pub) {
+		return dev, true
+	}
+	// Refresh once on cache miss in case the peer was just endorsed.
+	if _, err := m.SyncCloudDevices(ctx); err == nil {
+		m.mu.RLock()
+		dev, ok = m.verifiedDevices[deviceID]
+		m.mu.RUnlock()
+		if ok && bytes.Equal(dev.PublicKey, pub) {
+			return dev, true
+		}
+	}
+	return cloudclient.Device{}, false
+}
+
+// SyncCloudDevices fetches the account device list from lever-cloud, verifies
+// every Ed25519 endorsement chain locally against the pinned root key, updates
+// local trusted controllers, and hands off verified remote hosts to remote_peers.
+func (m *relayCloudManager) SyncCloudDevices(ctx context.Context) ([]CloudDeviceView, error) {
+	cfg := m.loadCloudConfig(ctx)
+	if !cfg.Enabled || cfg.AccessToken == "" {
+		return nil, errors.New("not signed in to Lever Cloud")
+	}
+	cli, err := m.cloudClientFor(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	res, err := cli.ListDevices(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	pinnedRoot := ed25519.PublicKey(cfg.PinnedRootPub)
+	verified := cloudclient.VerifyEndorsementChain(cfg.AccountID, res.Devices, pinnedRoot, time.Now().UTC())
+
+	// Pin root public key on first verified sync so cloud DB compromise cannot swap root.
+	cfgDirty := false
+	if len(cfg.PinnedRootPub) != ed25519.PublicKeySize {
+		for _, d := range verified {
+			if d.IsRoot && len(d.PublicKey) == ed25519.PublicKeySize {
+				cfg.PinnedRootPub = append([]byte(nil), d.PublicKey...)
+				cfgDirty = true
+				break
+			}
+		}
+	}
+	if me, ok := verified[cli.DeviceID]; ok {
+		if !cfg.Endorsed || cfg.IsRoot != me.IsRoot {
+			cfg.Endorsed = true
+			cfg.IsRoot = me.IsRoot
+			cfgDirty = true
+		}
+	}
+	if res.PolicyVersion > cfg.PolicyVersion {
+		cfg.PolicyVersion = res.PolicyVersion
+		cfgDirty = true
+	}
+	if cfgDirty {
+		_ = m.saveCloudConfig(ctx, cfg)
+	}
+
+	hostIDs := map[string]bool{}
+	views := make([]CloudDeviceView, 0, len(res.Devices))
+	for _, d := range res.Devices {
+		_, isVer := verified[d.ID]
+		if isVer && d.ID != cli.DeviceID && (d.Role == "workstation" || d.Role == "executor") {
+			hostIDs[d.ID] = true
+		}
+		views = append(views, CloudDeviceView{
+			Device:           d,
+			VerifiedEndorsed: isVer,
+			Current:          d.ID == cli.DeviceID,
+		})
+	}
+
+	m.mu.Lock()
+	m.verifiedDevices = verified
+	m.cloudHostIDs = hostIDs
+	m.mu.Unlock()
+
+	// Sync locally verified cloud controllers into direct scope trusted controllers.
+	if scope, _, err := m.host.ensureDirectScope(ctx, true); err == nil {
+		_ = m.host.App.Store.Write(ctx, func(tx *sql.Tx) error {
+			for _, d := range verified {
+				if d.ID == cli.DeviceID {
+					continue
+				}
+				if err := saveLANController(tx, scope, p.Identity{ID: d.ID, PublicKey: d.PublicKey}, d.Name, false); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+	}
+
+	// Attempt zero-code handshake with verified online cloud hosts so they appear in remote_peers.
+	if cfg.Endorsed {
+		for _, d := range verified {
+			if d.ID == cli.DeviceID || (d.Role != "workstation" && d.Role != "executor") {
+				continue
+			}
+			go m.ensureCloudPeerPaired(m.host.ctx, cfg.AccountID, d)
+		}
+	}
+	return views, nil
+}
+
+func (m *relayCloudManager) ensureCloudPeerPaired(parent context.Context, accountID string, target cloudclient.Device) {
+	ctx, cancel := context.WithTimeout(parent, 12*time.Second)
+	defer cancel()
+
+	// Skip if already paired in remote_peers with matching public key.
+	var existingGrant string
+	if err := m.host.App.Store.DB.QueryRowContext(ctx, "SELECT grant FROM remote_peers WHERE node_id=?", target.ID).Scan(&existingGrant); err == nil && existingGrant != "" {
+		return
+	}
+	devID, priv, pub, err := m.hostIdentity(ctx)
+	if err != nil {
+		return
+	}
+	name, _ := os.Hostname()
+	if name == "" {
+		name = "Lever"
+	}
+	ts := time.Now().UTC().Unix()
+	in := CloudHandshakeInput{
+		AccountID: accountID,
+		DeviceID:  devID,
+		Name:      name,
+		PublicKey: pub,
+		Timestamp: ts,
+		Signature: ed25519.Sign(priv, cloudHandshakeMessage(accountID, target.ID, devID, pub, ts)),
+	}
+	raw, _ := json.Marshal(in)
+
+	// Dial target Host over Blind Relay using TLS 1.3 pinned to target.PublicKey.
+	tr := &http.Transport{
+		DialContext: func(dCtx context.Context, _, _ string) (net.Conn, error) {
+			return m.dialPeerViaRelay(dCtx, target.ID)
+		},
+		DisableKeepAlives: true,
+		TLSClientConfig:   p.LANTLSConfig(target.PublicKey),
+	}
+	httpCli := &http.Client{Timeout: 10 * time.Second, Transport: tr}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://relay-peer.invalid/cloud-handshake", bytes.NewReader(raw))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := httpCli.Do(req)
+	if err != nil {
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return
+	}
+	var receipt p.DirectPairReceipt
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&receipt); err != nil {
+		return
+	}
+	if receipt.LANAddr == "" {
+		if len(target.LANHints) > 0 {
+			receipt.LANAddr = target.LANHints[0]
+		} else {
+			receipt.LANAddr = p.RelayAddrPrefix + target.ID
+		}
+	}
+	_ = m.host.App.Store.Write(ctx, func(tx *sql.Tx) error {
+		return savePeer(tx, receipt)
+	})
+	m.host.reload()
+}
+
+// handleCloudHandshake is served inside Host.ServeLAN on POST /cloud-handshake.
+// It verifies that the calling device belongs to our Cloud account with a
+// locally verified Ed25519 endorsement chain, and issues a standard revocable
+// DirectPairReceipt without needing a one-time pairing code.
+func (h *Host) handleCloudHandshake(w http.ResponseWriter, r *http.Request, body []byte) {
+	var in CloudHandshakeInput
+	if err := p.Decode(body, &in); err != nil {
+		http.Error(w, "invalid cloud handshake", http.StatusBadRequest)
+		return
+	}
+	now := time.Now().UTC()
+	if in.Timestamp < now.Unix()-300 || in.Timestamp > now.Unix()+300 || len(in.PublicKey) != ed25519.PublicKeySize || len(in.Signature) != ed25519.SignatureSize {
+		http.Error(w, "invalid cloud handshake signature or clock skew", http.StatusUnauthorized)
+		return
+	}
+	msg := cloudHandshakeMessage(in.AccountID, h.App.Store.DeviceID, in.DeviceID, ed25519.PublicKey(in.PublicKey), in.Timestamp)
+	if !ed25519.Verify(ed25519.PublicKey(in.PublicKey), msg, in.Signature) {
+		http.Error(w, "invalid cloud handshake signature", http.StatusUnauthorized)
+		return
+	}
+	if h.relayCloud == nil {
+		http.Error(w, "cloud handshake unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	dev, ok := h.relayCloud.isVerifiedCloudDevice(r.Context(), in.AccountID, in.DeviceID, ed25519.PublicKey(in.PublicKey))
+	if !ok {
+		http.Error(w, "device is not cryptographically endorsed in this cloud account", http.StatusForbidden)
+		return
+	}
+	_, priv, pub, err := h.relayCloud.hostIdentity(r.Context())
+	if err != nil {
+		http.Error(w, "host identity unavailable", http.StatusInternalServerError)
+		return
+	}
+	scope, _, err := h.ensureDirectScope(r.Context(), true)
+	if err != nil {
+		http.Error(w, "failed to prepare direct scope", http.StatusInternalServerError)
+		return
+	}
+	name := strings.TrimSpace(in.Name)
+	if name == "" {
+		name = dev.Name
+	}
+	if name == "" {
+		name = "Lever"
+	}
+	var policy int64
+	if err := h.App.Store.Write(r.Context(), func(tx *sql.Tx) error {
+		if err := tx.QueryRow("SELECT policy FROM remote_memberships WHERE hub=? AND space=?", scope.HubID, scope.SpaceID).Scan(&policy); err != nil {
+			return err
+		}
+		return saveLANController(tx, scope, p.Identity{ID: in.DeviceID, PublicKey: in.PublicKey}, name, false)
+	}); err != nil {
+		http.Error(w, "failed to save cloud controller trust", http.StatusInternalServerError)
+		return
+	}
+	hostID := p.Identity{ID: h.App.Store.DeviceID, PublicKey: pub}
+	grant := p.IssueGrant(p.Grant{
+		HubID:      scope.HubID,
+		SpaceID:    scope.SpaceID,
+		UserID:     "local",
+		Controller: p.Identity{ID: in.DeviceID, PublicKey: in.PublicKey},
+		Host:       hostID,
+		Policy:     policy,
+		Expires:    time.Now().Unix() - 1,
+	}, priv)
+	hostName, _ := os.Hostname()
+	if hostName == "" {
+		hostName = "Lever"
+	}
+	h.mu.Lock()
+	lanAddr := h.lanAddr
+	h.mu.Unlock()
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(p.DirectPairReceipt{
+		Membership: p.Membership{
+			Hub:      hostID,
+			SpaceID:  scope.SpaceID,
+			UserID:   "local",
+			DeviceID: in.DeviceID,
+			Role:     p.Controller,
+		},
+		Grant: grant,
+		Host: p.Device{
+			Identity: hostID,
+			SpaceID:  scope.SpaceID,
+			Name:     hostName,
+			Role:     p.Workstation,
+			Platform: runtime.GOOS,
+			Online:   true,
+		},
+		LANAddr: lanAddr,
+	})
+}
+
+// --- Zero-Knowledge Encrypted Offline Dropbox (Pull on Host / Push from Client) ---
+
+func (m *relayCloudManager) httpClientForRelay(tlsPin string) *http.Client {
+	if tlsPin != "" {
+		return p.PinnedClient(tlsPin)
+	}
+	return m.httpClient
+}
+
+func (m *relayCloudManager) lookupSenderPublicKey(ctx context.Context, senderDeviceID string) (ed25519.PublicKey, bool) {
+	m.mu.RLock()
+	if dev, ok := m.verifiedDevices[senderDeviceID]; ok && len(dev.PublicKey) == ed25519.PublicKeySize {
+		m.mu.RUnlock()
+		return ed25519.PublicKey(dev.PublicKey), true
+	}
+	m.mu.RUnlock()
+	var pub []byte
+	if err := m.host.App.Store.DB.QueryRowContext(ctx, "SELECT pub FROM remote_trusted_controllers WHERE controller=? LIMIT 1", senderDeviceID).Scan(&pub); err == nil && len(pub) == ed25519.PublicKeySize {
+		return ed25519.PublicKey(pub), true
+	}
+	return nil, false
+}
+
+func (m *relayCloudManager) drainDropbox(ctx context.Context, endpoint, tlsPin, ticket, deviceID string) {
+	_, priv, _, err := m.hostIdentity(ctx)
+	if err != nil {
+		return
+	}
+	cli := m.httpClientForRelay(tlsPin)
+	listReq, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(endpoint, "/")+"/relay/v1/dropbox", nil)
+	if err != nil {
+		return
+	}
+	listReq.Header.Set("Authorization", "Bearer "+ticket)
+	listReq.Header.Set("X-Lever-Device-ID", deviceID)
+	listResp, err := cli.Do(listReq)
+	if err != nil || listResp.StatusCode != http.StatusOK {
+		if listResp != nil {
+			_ = listResp.Body.Close()
+		}
+		return
+	}
+	var listed struct {
+		Items []relay.DropboxItem `json:"items"`
+	}
+	_ = json.NewDecoder(listResp.Body).Decode(&listed)
+	_ = listResp.Body.Close()
+
+	for _, item := range listed.Items {
+		senderPub, ok := m.lookupSenderPublicKey(ctx, item.SenderDeviceID)
+		if !ok {
+			continue
+		}
+		getReq, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(endpoint, "/")+"/relay/v1/dropbox/"+url.PathEscape(item.ID), nil)
+		if err != nil {
+			continue
+		}
+		getReq.Header.Set("Authorization", "Bearer "+ticket)
+		getReq.Header.Set("X-Lever-Device-ID", deviceID)
+		getResp, err := cli.Do(getReq)
+		if err != nil || getResp.StatusCode != http.StatusOK {
+			if getResp != nil {
+				_ = getResp.Body.Close()
+			}
+			continue
+		}
+		ciphertext, err := io.ReadAll(io.LimitReader(getResp.Body, 21<<20))
+		_ = getResp.Body.Close()
+		if err != nil {
+			continue
+		}
+		aad := []byte(item.SenderDeviceID + "->" + deviceID + ":" + item.Kind)
+		plain, err := cloudclient.OpenDropboxPayload(priv, senderPub, aad, ciphertext)
+		if err != nil {
+			continue
+		}
+		var env DropboxEnvelope
+		if err := json.Unmarshal(plain, &env); err != nil {
+			continue
+		}
+		m.applyDropboxEnvelope(ctx, item.SenderDeviceID, env)
+
+		delReq, err := http.NewRequestWithContext(ctx, http.MethodDelete, strings.TrimRight(endpoint, "/")+"/relay/v1/dropbox/"+url.PathEscape(item.ID), nil)
+		if err == nil {
+			delReq.Header.Set("Authorization", "Bearer "+ticket)
+			delReq.Header.Set("X-Lever-Device-ID", deviceID)
+			if delResp, derr := cli.Do(delReq); derr == nil {
+				_ = delResp.Body.Close()
+			}
+		}
+	}
+}
+
+func (m *relayCloudManager) applyDropboxEnvelope(ctx context.Context, senderDeviceID string, env DropboxEnvelope) {
+	scopeID := m.host.directScopeID()
+	switch env.Kind {
+	case "cursor":
+		if len(env.ReadMarks) > 0 && len(env.ReadMarks) <= 500 {
+			_ = m.host.markScopeSessionsRead(ctx, scopeID, scopeID, senderDeviceID, env.ReadMarks)
+		}
+		if len(env.ClearMarks) > 0 && len(env.ClearMarks) <= 500 {
+			_ = m.host.markScopeSessionsCleared(ctx, scopeID, scopeID, senderDeviceID, env.ClearMarks)
+		}
+	case "mailbox":
+		if !p.MailboxAllows(env.Method, env.Path) || m.host.works == nil {
+			return
+		}
+		req, err := http.NewRequestWithContext(ctx, env.Method, "http://localhost"+env.Path, bytes.NewReader(env.Body))
+		if err != nil {
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		m.host.works.ServeHTTP(rec, req)
+	}
+}
+
+// EnqueueDropbox encrypts env end-to-end with ECDH (localPriv + targetHostPub)
+// and stores the opaque ciphertext in the target Host's Relay dropbox.
+func (m *relayCloudManager) EnqueueDropbox(ctx context.Context, targetHostID string, targetHostPub ed25519.PublicKey, env DropboxEnvelope) error {
+	devID, priv, _, err := m.hostIdentity(ctx)
+	if err != nil {
+		return err
+	}
+	if env.Kind == "" {
+		env.Kind = "mailbox"
+	}
+	if env.Timestamp == 0 {
+		env.Timestamp = time.Now().UTC().Unix()
+	}
+	plain, err := json.Marshal(env)
+	if err != nil {
+		return err
+	}
+	aad := []byte(devID + "->" + targetHostID + ":" + env.Kind)
+	ciphertext, err := cloudclient.SealDropboxPayload(priv, targetHostPub, aad, plain)
+	if err != nil {
+		return err
+	}
+
+	var endpoint, tlsPin, ticket string
+	ccfg := m.loadCloudConfig(ctx)
+	if ccfg.Enabled && ccfg.AccessToken != "" && ccfg.Registered {
+		if cli, cerr := m.cloudClientFor(ctx, ccfg); cerr == nil {
+			if ct, terr := cli.MintConnectTicket(ctx, targetHostID, relay.ProtocolMTLS); terr == nil {
+				endpoint = strings.TrimRight(ct.Relay.Endpoint, "/")
+				if ct.CustomRelayURL != "" {
+					endpoint = strings.TrimRight(ct.CustomRelayURL, "/")
+				}
+				tlsPin = ccfg.RelayTLSPin
+				ticket = ct.Ticket
+			}
+		}
+	}
+	if endpoint == "" {
+		rcfg := m.loadRelayConfig(ctx)
+		if !rcfg.Enabled || rcfg.Endpoint == "" || rcfg.Secret == "" {
+			return errors.New("no relay configured for encrypted dropbox")
+		}
+		endpoint, tlsPin, ticket = rcfg.Endpoint, rcfg.TLSPin, rcfg.Secret
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(endpoint, "/")+"/relay/v1/dropbox/"+url.PathEscape(targetHostID), bytes.NewReader(ciphertext))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+ticket)
+	req.Header.Set("X-Lever-Device-ID", devID)
+	req.Header.Set("X-Lever-Dropbox-Kind", env.Kind)
+	req.Header.Set("Content-Type", "application/octet-stream")
+	resp, err := m.httpClientForRelay(tlsPin).Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
+		return fmt.Errorf("dropbox upload HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+	}
+	return nil
+}
+
+// tryEnqueueOfflineDropbox automatically seals and uploads offline-safe writes
+// (read/cleared session cursors and MailboxAllows Works/Notes mutations) to the
+// target Host's encrypted Relay dropbox when a direct/relay peer is offline.
+func (m *relayCloudManager) tryEnqueueOfflineDropbox(ctx context.Context, targetHostID string, targetHostPub ed25519.PublicKey, method, routePath string, body []byte) bool {
+	if targetHostID == "" || len(targetHostPub) != ed25519.PublicKeySize || !m.host.canDialRelayPeer(targetHostID) {
+		return false
+	}
+	cleanPath := routePath
+	if idx := strings.IndexByte(cleanPath, '?'); idx >= 0 {
+		cleanPath = cleanPath[:idx]
+	}
+	if !strings.HasPrefix(cleanPath, "/") {
+		cleanPath = "/" + cleanPath
+	}
+	var env DropboxEnvelope
+	switch {
+	case method == http.MethodPost && cleanPath == "/sessions/read":
+		var in struct {
+			Items []p.ReadMark `json:"items"`
+		}
+		if err := json.Unmarshal(body, &in); err != nil || len(in.Items) == 0 {
+			return false
+		}
+		env = DropboxEnvelope{Kind: "cursor", ReadMarks: in.Items}
+	case method == http.MethodPost && cleanPath == "/sessions/cleared":
+		var in struct {
+			Items []p.ClearMark `json:"items"`
+		}
+		if err := json.Unmarshal(body, &in); err != nil || len(in.Items) == 0 {
+			return false
+		}
+		env = DropboxEnvelope{Kind: "cursor", ClearMarks: in.Items}
+	case p.MailboxAllows(method, cleanPath):
+		env = DropboxEnvelope{Kind: "mailbox", Method: method, Path: routePath, Body: append([]byte(nil), body...)}
+	default:
+		return false
+	}
+	dbCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	return m.EnqueueDropbox(dbCtx, targetHostID, targetHostPub, env) == nil
+}
+
+// --- Status & Management Actions ---
+
+func (m *relayCloudManager) setStandaloneStatus(online bool, transport, errMsg string) {
+	m.mu.Lock()
+	m.standaloneOnline = online
+	m.standaloneTrans = transport
+	m.standaloneErr = errMsg
+	m.mu.Unlock()
+}
+
+func (m *relayCloudManager) setCloudStatus(online bool, transport, relayID, relayEndpoint, errMsg string) {
+	m.mu.Lock()
+	m.cloudOnline = online
+	m.cloudTrans = transport
+	m.cloudRelayID = relayID
+	m.cloudRelayEndpoint = relayEndpoint
+	m.cloudErr = errMsg
+	m.mu.Unlock()
+}
+
+func (m *relayCloudManager) RelayStatus(ctx context.Context) RelayStatus {
+	cfg := m.loadRelayConfig(ctx)
+	m.mu.RLock()
+	online, trans, errMsg := m.standaloneOnline, m.standaloneTrans, m.standaloneErr
+	m.mu.RUnlock()
+	return RelayStatus{
+		Enabled:   cfg.Enabled,
+		Endpoint:  cfg.Endpoint,
+		QUICPort:  cfg.QUICPort,
+		TLSPin:    cfg.TLSPin,
+		HasSecret: cfg.Secret != "",
+		Online:    online,
+		Transport: trans,
+		Error:     errMsg,
+		DeviceID:  m.host.App.Store.DeviceID,
+	}
+}
+
+func (m *relayCloudManager) CloudStatus(ctx context.Context) CloudStatus {
+	cfg := m.loadCloudConfig(ctx)
+	m.mu.RLock()
+	online, trans, rid, rep, errMsg := m.cloudOnline, m.cloudTrans, m.cloudRelayID, m.cloudRelayEndpoint, m.cloudErr
+	ent := m.lastEntitlements
+	m.mu.RUnlock()
+	st := CloudStatus{
+		Enabled:         cfg.Enabled,
+		SignedIn:        cfg.AccessToken != "",
+		ControlPlaneURL: cfg.ControlPlaneURL,
+		Email:           cfg.Email,
+		AccountID:       cfg.AccountID,
+		DeviceID:        m.host.App.Store.DeviceID,
+		Registered:      cfg.Registered,
+		IsRoot:          cfg.IsRoot,
+		Endorsed:        cfg.Endorsed,
+		Online:          online,
+		Transport:       trans,
+		RelayID:         rid,
+		RelayEndpoint:   rep,
+		Error:           errMsg,
+		PolicyVersion:   cfg.PolicyVersion,
+		Entitlements:    ent,
+	}
+	if cfg.Enabled && cfg.AccessToken != "" {
+		if cli, err := m.cloudClientFor(ctx, cfg); err == nil {
+			if _, freshEnt, err := cli.Me(ctx); err == nil {
+				st.Entitlements = &freshEnt
+				m.mu.Lock()
+				m.lastEntitlements = &freshEnt
+				m.mu.Unlock()
+			}
+			if views, err := m.SyncCloudDevices(ctx); err == nil {
+				st.Devices = views
+				cfg = m.loadCloudConfig(ctx)
+				st.Endorsed = cfg.Endorsed
+				st.IsRoot = cfg.IsRoot
+				st.PolicyVersion = cfg.PolicyVersion
+			}
+		}
+	}
+	return st
+}
+
+// PairViaStandaloneRelay pairs with a remote Host over the configured standalone
+// relay using a Host-issued one-time pairing code (no same-LAN requirement).
+func (m *relayCloudManager) PairViaStandaloneRelay(ctx context.Context, targetHostID string, targetHostPub ed25519.PublicKey, code, hostName string) (p.DirectPairReceipt, error) {
+	var zero p.DirectPairReceipt
+	devID, priv, pub, err := m.hostIdentity(ctx)
+	if err != nil {
+		return zero, err
+	}
+	myName, _ := os.Hostname()
+	if myName == "" {
+		myName = "Lever"
+	}
+	pi := p.PairInput{
+		Code:     code,
+		Name:     myName,
+		Platform: runtime.GOOS,
+		Role:     p.Controller,
+		Identity: p.Identity{ID: devID, PublicKey: pub},
+	}
+	params := p.DirectPairParams{
+		LANAddr:  "relay-peer.invalid:443",
+		HostID:   targetHostID,
+		HostPub:  targetHostPub,
+		Code:     code,
+		HostName: hostName,
+		DialContext: func(dCtx context.Context, _, _ string) (net.Conn, error) {
+			return m.dialPeerViaRelay(dCtx, targetHostID)
+		},
+	}
+	_, receipt, err := p.PairDirect(ctx, params, pi, priv)
+	if err != nil {
+		return zero, err
+	}
+	if receipt.LANAddr == "" || receipt.LANAddr == "relay-peer.invalid:443" {
+		receipt.LANAddr = p.RelayAddrPrefix + targetHostID
+	}
+	if err := m.host.App.Store.Write(ctx, func(tx *sql.Tx) error {
+		return savePeer(tx, receipt)
+	}); err != nil {
+		return zero, err
+	}
+	m.host.reload()
+	return receipt, nil
+}

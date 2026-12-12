@@ -21,7 +21,10 @@ import (
 	p "lever/internal/remoteproto"
 )
 
-const lanDialTimeout = 1500 * time.Millisecond
+const (
+	lanDialTimeout                = 1500 * time.Millisecond
+	defaultLANFastFallbackTimeout = 450 * time.Millisecond
+)
 
 type route struct {
 	address, token string
@@ -46,6 +49,12 @@ type Client struct {
 	SaveGrant         func(key, token string)
 	OnAddressResolved func(st p.ClientState, host, addr string)
 	DialCustom        func(ctx context.Context, host, addr string) (net.Conn, error)
+	// CanDialRelay reports whether a blind relay fallback route is available for host
+	// when direct LAN addresses are unreachable or LAN is disabled (e.g. cellular).
+	CanDialRelay func(host string) bool
+	// LANFastFallbackTimeout bounds how long direct LAN probing waits before
+	// failing over to Blind Relay on foreign Wi-Fi networks (default 450ms).
+	LANFastFallbackTimeout time.Duration
 	mu                sync.Mutex
 	lanDisabled       bool
 	routes            map[string]route
@@ -221,13 +230,13 @@ func (c *Client) clearRouteAddress(key string, r route) {
 }
 
 func (c *Client) dialFuncFor(r route) func(context.Context, string, string) (net.Conn, error) {
-	if p.IsSSHAddr(r.address) {
+	if p.IsSSHAddr(r.address) || p.IsRelayAddr(r.address) {
 		custom := c.DialCustom
 		hostID := r.grant.Grant.Host.ID
 		addr := r.address
 		return func(ctx context.Context, _, _ string) (net.Conn, error) {
 			if custom == nil {
-				return nil, errors.New("SSH transport is not configured")
+				return nil, errors.New("custom peer transport is not configured")
 			}
 			return custom(ctx, hostID, addr)
 		}
@@ -242,11 +251,17 @@ func (c *Client) pooledTransport(r route) *http.Transport {
 		c.mu.Unlock()
 		return tr
 	}
+	idleTimeout := 60 * time.Second
+	if p.IsRelayAddr(r.address) {
+		// Keep E2EE Relay HTTP/1.1 Keep-Alive streams warm across brief background
+		// pauses to avoid re-minting connect tickets on every burst.
+		idleTimeout = 180 * time.Second
+	}
 	tr := &http.Transport{
 		DialContext:           c.dialFuncFor(r),
 		MaxIdleConns:          12,
 		MaxIdleConnsPerHost:   6,
-		IdleConnTimeout:       60 * time.Second,
+		IdleConnTimeout:       idleTimeout,
 		ResponseHeaderTimeout: 20 * time.Second,
 		TLSClientConfig:       tlsConfig(r.grant.Grant.Host.PublicKey),
 	}
@@ -623,19 +638,56 @@ func (c *Client) readRoute(ctx context.Context, st p.ClientState, host string, r
 		discovered = true
 		if st.IsDirect() && p.IsSSHAddr(st.LANAddr) {
 			if c.DialCustom == nil {
-				return route{}, discovered, errors.New("SSH transport is not configured")
+				return route{}, discovered, errors.New("custom peer transport is not configured")
 			}
 			r.address, r.ifaceIndex = strings.TrimSpace(st.LANAddr), 0
 		} else if st.IsDirect() {
 			var saved []string
 			if host == st.Membership.Hub.ID {
-				saved = st.SavedLANAddrs()
+				for _, a := range st.SavedLANAddrs() {
+					if !p.IsRelayAddr(a) && !p.IsSSHAddr(a) {
+						saved = append(saved, a)
+					}
+				}
 			}
-			address, ifaceIndex, err := c.resolveAddr(ctx, key, host, r.grant.Grant.Host.PublicKey, saved, forceDiscover, staleSaved, skipAddr, skipIface)
+			for _, a := range hintAddrs {
+				if !p.IsRelayAddr(a) && !p.IsSSHAddr(a) && !slices.Contains(saved, a) {
+					saved = append(saved, a)
+				}
+			}
+			relayAllowed := c.DialCustom != nil && !p.IsRelayAddr(skipAddr) && ((c.CanDialRelay != nil && c.CanDialRelay(host)) || p.IsRelayAddr(st.LANAddr))
+			var address string
+			var ifaceIndex int
+			var err error
+			if !c.LANAvailable() {
+				err = errors.New("LAN unavailable")
+			} else if relayAllowed {
+				// Happy Eyeballs fast LAN headstart: same-Wi-Fi LAN connects in ~10-80ms;
+				// foreign Wi-Fi fails over to Blind Relay in <=450ms instead of blocking 2-3s.
+				fastTimeout := c.LANFastFallbackTimeout
+				if fastTimeout <= 0 {
+					fastTimeout = defaultLANFastFallbackTimeout
+				}
+				fastCtx, fastCancel := context.WithTimeout(ctx, fastTimeout)
+				address, ifaceIndex, err = c.resolveAddr(fastCtx, key, host, r.grant.Grant.Host.PublicKey, saved, forceDiscover, staleSaved, skipAddr, skipIface)
+				fastCancel()
+			} else {
+				address, ifaceIndex, err = c.resolveAddr(ctx, key, host, r.grant.Grant.Host.PublicKey, saved, forceDiscover, staleSaved, skipAddr, skipIface)
+			}
 			if err != nil {
-				return route{}, discovered, err
+				// Automatic LAN-first -> E2EE blind relay fallback when direct LAN is unreachable.
+				if relayAllowed {
+					if p.IsRelayAddr(st.LANAddr) {
+						r.address, r.ifaceIndex = strings.TrimSpace(st.LANAddr), 0
+					} else {
+						r.address, r.ifaceIndex = p.RelayAddrPrefix+host, 0
+					}
+				} else {
+					return route{}, discovered, err
+				}
+			} else {
+				r.address, r.ifaceIndex = address, ifaceIndex
 			}
-			r.address, r.ifaceIndex = address, ifaceIndex
 		} else {
 			useCooldown := !forceDiscover && c.Discover == nil && c.DiscoverAddrs == nil
 			if useCooldown {
@@ -705,7 +757,7 @@ func (c *Client) readRoute(ctx context.Context, st p.ClientState, host string, r
 	}
 	c.routes[key] = r
 	c.mu.Unlock()
-	if discovered && st.IsDirect() && !p.IsSSHAddr(r.address) && host == st.Membership.Hub.ID && r.address != "" && r.address != st.LANAddr && c.OnAddressResolved != nil {
+	if discovered && st.IsDirect() && !p.IsSSHAddr(r.address) && !p.IsRelayAddr(r.address) && host == st.Membership.Hub.ID && r.address != "" && r.address != st.LANAddr && c.OnAddressResolved != nil {
 		c.OnAddressResolved(st, host, r.address)
 	}
 	return r, discovered, nil
@@ -781,6 +833,8 @@ func (c *Client) DirectRealtimeTarget(ctx context.Context, st p.ClientState, hos
 	wsHost := r.address
 	if p.IsSSHAddr(wsHost) {
 		wsHost = "ssh-peer.invalid"
+	} else if p.IsRelayAddr(wsHost) {
+		wsHost = "relay-peer.invalid"
 	}
 	wsURL := "wss://" + wsHost + "/peer/v1/realtime"
 	if encoded := q.Encode(); encoded != "" {
@@ -816,6 +870,12 @@ func isStreamingPeerRequest(path string, headers http.Header) bool {
 	cleanPath := path
 	if err == nil {
 		cleanPath = u.Path
+		if strings.HasSuffix(cleanPath, "/composer") || strings.HasSuffix(cleanPath, "/models") {
+			ref := u.Query().Get("refresh")
+			if ref == "true" || ref == "1" {
+				return true
+			}
+		}
 	}
 	return cleanPath == "/peer/v1/events" || strings.HasSuffix(cleanPath, "/events")
 }
@@ -889,6 +949,8 @@ func (c *Client) signedLANRequest(ctx context.Context, st p.ClientState, r route
 	u.Host = r.address
 	if p.IsSSHAddr(r.address) {
 		u.Host = "ssh-peer.invalid"
+	} else if p.IsRelayAddr(r.address) {
+		u.Host = "relay-peer.invalid"
 	}
 	req, err := http.NewRequestWithContext(ctx, method, u.String(), bytes.NewReader(body))
 	if err != nil {

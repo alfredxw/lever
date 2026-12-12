@@ -2,15 +2,12 @@ package hub
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
-	"strconv"
 	"sync"
 	"time"
 
-	"lever/internal/eventstream"
 	"lever/internal/model"
 	p "lever/internal/remoteproto"
 	"lever/internal/tunnelmux"
@@ -56,7 +53,11 @@ func (h *Hub) visibleOwners(ctx context.Context, a principal, space string) ([]o
 }
 
 func ownerTransport(tunnel tunnelmux.Session) *http.Transport {
-	return &http.Transport{DisableKeepAlives: true, ResponseHeaderTimeout: 30 * time.Second, DialContext: tunnelmux.SessionDialer(tunnel)}
+	return ownerTransportWithTimeout(tunnel, 30*time.Second)
+}
+
+func ownerTransportWithTimeout(tunnel tunnelmux.Session, headerTimeout time.Duration) *http.Transport {
+	return &http.Transport{DisableKeepAlives: true, ResponseHeaderTimeout: headerTimeout, DialContext: tunnelmux.SessionDialer(tunnel)}
 }
 func ownerRequest(ctx context.Context, a principal, route string) (*http.Request, error) {
 	req, err := http.NewRequestWithContext(ctx, "GET", "http://owner/peer/v1/"+route, nil)
@@ -77,14 +78,6 @@ func (h *Hub) ownerView(ctx context.Context, a principal, owner ownerNode) (p.No
 		}
 		client := http.Client{Transport: ownerTransport(owner.tunnel), CheckRedirect: p.Client.CheckRedirect, Timeout: 5 * time.Second}
 		err = p.Exchange(&client, req, &view)
-	} else if owner.node.CacheEpoch != "" {
-		var raw []byte
-		err = h.rdb().QueryRowContext(ctx, "SELECT data FROM node_hot_pages WHERE space_id=? AND device_id=? AND epoch=? AND path='overview'", owner.key.space, owner.key.device, owner.node.CacheEpoch).Scan(&raw)
-		if err == nil {
-			err = json.Unmarshal(raw, &view)
-		} else if errors.Is(err, sql.ErrNoRows) {
-			err = nil
-		}
 	}
 	view.Node = owner.node
 	return view, err
@@ -155,55 +148,4 @@ func (h *Hub) aggregate(w http.ResponseWriter, r *http.Request, a principal) err
 		model.Overview
 		Nodes []p.NodeDescriptor `json:"nodes"`
 	}{out, nodes})
-}
-func (h *Hub) nodeEvents(w http.ResponseWriter, r *http.Request, a principal) error {
-	ctx, cancel := context.WithCancel(r.Context())
-	defer cancel()
-	go h.watchPeerIdentity(ctx, cancel, a)
-	eventstream.Merge(w, r.WithContext(ctx), "", h.watchNodes, func(ctx context.Context) map[string]eventstream.Source {
-		out := map[string]eventstream.Source{}
-		owners, _ := h.visibleOwners(ctx, a, r.PathValue("space"))
-		for _, owner := range owners {
-			if owner.tunnel == nil {
-				continue
-			}
-			key := owner.key
-			out[key.device] = func(ctx context.Context, after int64, emit func(eventstream.Record) error) error {
-				h.mu.Lock()
-				var tunnel tunnelmux.Session
-				if l := h.links[key]; l != nil {
-					tunnel = l.session
-				}
-				h.mu.Unlock()
-				if tunnel == nil {
-					return errors.New("owner tunnel offline")
-				}
-				afterParam := strconv.FormatInt(after, 10)
-				if after < 0 {
-					afterParam = "latest"
-				}
-				route := "events?after=" + afterParam + eventstream.StreamOptions(r.URL.Query()).PeerQuery()
-				if r.URL.Query().Get("scope") == "all" {
-					route += "&scope=all"
-				}
-				req, err := ownerRequest(ctx, a, route)
-				if err != nil {
-					return err
-				}
-				transport := ownerTransport(tunnel)
-				defer transport.CloseIdleConnections()
-				response, err := transport.RoundTrip(req)
-				if err != nil {
-					return err
-				}
-				defer response.Body.Close()
-				if response.StatusCode != 200 {
-					return errors.New(response.Status)
-				}
-				return eventstream.Consume(ctx, response.Body, emit)
-			}
-		}
-		return out
-	})
-	return nil
 }

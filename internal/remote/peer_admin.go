@@ -206,7 +206,7 @@ func (q *peerRequest) uploadAvatar(w http.ResponseWriter, r *http.Request) (any,
 	return q.host.App.SaveAvatarImage(raw)
 }
 
-func (q *peerRequest) adminInfo(_ http.ResponseWriter, r *http.Request) (any, error) {
+func (q *peerRequest) adminInfo(w http.ResponseWriter, r *http.Request) (any, error) {
 	ctx := r.Context()
 	a := q.host.App
 	switch r.Pattern {
@@ -228,9 +228,27 @@ func (q *peerRequest) adminInfo(_ http.ResponseWriter, r *http.Request) (any, er
 		}
 		return out, nil
 	case "GET /peer/v1/providers/{id}/models":
-		c, err := a.Catalog(ctx, r.PathValue("id"), "", false)
-		if err != nil {
-			return nil, err
+		refreshParam := r.URL.Query().Get("refresh")
+		refresh := refreshParam == "true" || refreshParam == "1"
+		var (
+			c   *model.Catalog
+			err error
+		)
+		if refresh {
+			_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
+			c, err = a.RefreshCatalog(ctx, r.PathValue("id"), "")
+			if err != nil {
+				prov, _ := store.Get[model.Provider](ctx, a.Store.ReadDB(), "SELECT data FROM providers WHERE id=?", r.PathValue("id"))
+				if prov.ID == "" {
+					prov = model.Provider{ID: r.PathValue("id")}
+				}
+				return nil, peerCatalogRefreshError(prov, err)
+			}
+		} else {
+			c, err = a.Catalog(ctx, r.PathValue("id"), "", false)
+			if err != nil {
+				return nil, err
+			}
 		}
 		if c == nil {
 			return []model.ModelInfo{}, nil

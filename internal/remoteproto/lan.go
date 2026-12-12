@@ -26,6 +26,8 @@ const (
 	MaxSavedLANAddrs = 8
 	// SSHAddrPrefix identifies a peer address routed through an SSH SMUX tunnel.
 	SSHAddrPrefix = "ssh://"
+	// RelayAddrPrefix identifies a peer address routed through a Lever Blind Relay.
+	RelayAddrPrefix = "relay://"
 )
 
 // IsSSHAddr reports whether addr identifies an SSH-tunneled remote peer.
@@ -36,6 +38,16 @@ func IsSSHAddr(addr string) bool {
 // SSHHostFromAddr extracts the SSH host/alias from an ssh:// peer address.
 func SSHHostFromAddr(addr string) string {
 	return strings.TrimPrefix(strings.TrimSpace(addr), SSHAddrPrefix)
+}
+
+// IsRelayAddr reports whether addr identifies a peer routed via Lever Blind Relay.
+func IsRelayAddr(addr string) bool {
+	return strings.HasPrefix(strings.TrimSpace(addr), RelayAddrPrefix)
+}
+
+// RelayHostFromAddr extracts the target host ID from a relay:// peer address.
+func RelayHostFromAddr(addr string) string {
+	return strings.TrimPrefix(strings.TrimSpace(addr), RelayAddrPrefix)
 }
 
 type Grant struct {

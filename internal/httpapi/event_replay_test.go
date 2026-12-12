@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strconv"
 	"strings"
@@ -146,9 +147,27 @@ func TestBackgroundReplayNeverLoadsTranscripts(t *testing.T) {
 	}
 	for _, signals := range []bool{false, true} {
 		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			eventstream.Serve(w, r, f.a.Store, nil, eventstream.View{Visible: func(e *model.Event) (bool, error) { return signals || e.ChatID == "visible", nil }})
+		}))
+		q := "?after=" + strconv.FormatInt(cursor, 10)
+		if signals {
+			q += "&mode=signal"
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+q, nil)
+		if err != nil {
+			srv.Close()
+			cancel()
+			t.Fatal(err)
+		}
+		res, err := srv.Client().Do(req)
+		if err != nil {
+			srv.Close()
+			cancel()
+			t.Fatal(err)
+		}
 		var seen []model.Event
-		source := eventstream.Local(f.a.Store, eventstream.Options{Signal: signals}, eventstream.View{Visible: func(e *model.Event) (bool, error) { return signals || e.ChatID == "visible", nil }})
-		err := source(ctx, cursor, func(record eventstream.Record) error {
+		err = eventstream.Consume(ctx, res.Body, func(record eventstream.Record) error {
 			var e model.Event
 			if err := json.Unmarshal(record.Data, &e); err != nil {
 				return err
@@ -159,7 +178,9 @@ func TestBackgroundReplayNeverLoadsTranscripts(t *testing.T) {
 			}
 			return nil
 		})
+		res.Body.Close()
 		cancel()
+		srv.Close()
 		if !errors.Is(err, io.EOF) || len(seen) == 0 {
 			t.Fatal(signals, seen, err)
 		}

@@ -7,7 +7,6 @@ import (
 	"encoding/base32"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"io/fs"
 	"log/slog"
@@ -129,11 +128,8 @@ func (h *Hub) Handler(assets fs.FS) http.Handler {
 	m.HandleFunc("DELETE /api/spaces/{space}/devices/{id}", h.handler("any", h.revoke))
 	m.HandleFunc("GET /api/nodes", h.handler("controller", h.aggregate))
 	m.HandleFunc("GET /api/overview", h.handler("controller", h.aggregate))
-	m.HandleFunc("GET /api/events", h.handler("controller", h.nodeEvents))
 	m.HandleFunc("GET /api/realtime", h.handler("public", h.serveRealtime))
 	m.HandleFunc("GET /api/spaces/{space}/realtime", h.handler("public", h.serveRealtime))
-	m.HandleFunc("GET /api/spaces/{space}/node-events", h.handler("controller", h.nodeEvents))
-	m.HandleFunc("GET /api/spaces/{space}/events", h.handler("controller", h.events))
 	m.HandleFunc("GET /api/spaces/{space}/push", h.handler("controller", h.pushDevice))
 	m.HandleFunc("PUT /api/spaces/{space}/push/live-activity", h.handler("controller", h.liveActivity))
 	m.HandleFunc("DELETE /api/spaces/{space}/push/live-activity", h.handler("controller", h.liveActivity))
@@ -701,53 +697,4 @@ func (h *Hub) revoke(w http.ResponseWriter, r *http.Request, a principal) error 
 	h.notifyAuth()
 	h.notify(space)
 	return send(w, true)
-}
-func (h *Hub) events(w http.ResponseWriter, r *http.Request, a principal) error {
-	space := r.PathValue("space")
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("X-Accel-Buffering", "no")
-	rc := http.NewResponseController(w)
-	writeLine := func(line string) bool {
-		_ = rc.SetWriteDeadline(time.Now().Add(15 * time.Second))
-		_, err := fmt.Fprint(w, line)
-		if err == nil {
-			err = rc.Flush()
-		}
-		_ = rc.SetWriteDeadline(time.Time{})
-		return err == nil
-	}
-	checkAllowed := func() bool {
-		var allowed bool
-		err := h.rdb().QueryRowContext(r.Context(), `SELECT EXISTS(SELECT 1 FROM memberships WHERE user_id=? AND space_id=?) AND
-(EXISTS(SELECT 1 FROM sessions WHERE id=? AND expires>?) OR EXISTS(SELECT 1 FROM devices WHERE space_id=? AND token=? AND revoked=0 AND role IN ('workstation','controller')))`, a.user, space, a.session, time.Now().Unix(), space, a.token).Scan(&allowed)
-		return err == nil && allowed
-	}
-	if !checkAllowed() {
-		return nil
-	}
-	if !writeLine("data: refresh\n\n") {
-		return nil
-	}
-	heartbeat := time.NewTicker(25 * time.Second)
-	defer heartbeat.Stop()
-	for {
-		wake := h.watch(space)
-		authWake := h.watchAuth()
-		select {
-		case <-wake:
-			if !checkAllowed() || !writeLine("data: refresh\n\n") {
-				return nil
-			}
-		case <-authWake:
-			if !checkAllowed() {
-				return nil
-			}
-		case <-heartbeat.C:
-			if !checkAllowed() || !writeLine(": heartbeat\n\n") {
-				return nil
-			}
-		case <-r.Context().Done():
-			return nil
-		}
-	}
 }

@@ -21,7 +21,22 @@ import (
 	"github.com/gofrs/flock"
 	"lever/internal/device"
 	"lever/internal/localipc"
+	"lever/internal/sqlitedb"
 )
+
+type migrationProgressCtxKey struct{}
+
+func withMigrationProgress(ctx context.Context, fn func(sqlitedb.MigrationProgress)) context.Context {
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, migrationProgressCtxKey{}, fn)
+}
+
+func migrationProgressFromContext(ctx context.Context) func(sqlitedb.MigrationProgress) {
+	fn, _ := ctx.Value(migrationProgressCtxKey{}).(func(sqlitedb.MigrationProgress))
+	return fn
+}
 
 type Desktop struct {
 	URL      string
@@ -44,6 +59,12 @@ var (
 // Packaged builds also hand off automatically when the attached desktop backend
 // belongs to a different version (for example after an auto-update).
 func ConnectDesktop(dir, address, devOrigin string, fresh bool) (*Desktop, error) {
+	return ConnectDesktopWithProgress(dir, address, devOrigin, fresh, nil)
+}
+
+// ConnectDesktopWithProgress attaches to (or launches) the desktop backend and
+// forwards database migration progress events while extending the startup wait.
+func ConnectDesktopWithProgress(dir, address, devOrigin string, fresh bool, onMigration func(sqlitedb.MigrationProgress)) (*Desktop, error) {
 	dir, err := filepath.Abs(dir)
 	if err != nil {
 		return nil, err
@@ -51,10 +72,10 @@ func ConnectDesktop(dir, address, devOrigin string, fresh bool) (*Desktop, error
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), desktopStartupTimeout)
-	defer cancel()
+	lockCtx, cancelLock := context.WithTimeout(context.Background(), desktopStartupTimeout)
+	defer cancelLock()
 	startupLock := flock.New(filepath.Join(dir, "desktop-start.lock"))
-	locked, err := startupLock.TryLockContext(ctx, 100*time.Millisecond)
+	locked, err := startupLock.TryLockContext(lockCtx, 100*time.Millisecond)
 	if err != nil {
 		return nil, err
 	}
@@ -62,6 +83,8 @@ func ConnectDesktop(dir, address, devOrigin string, fresh bool) (*Desktop, error
 		return nil, errors.New("another desktop is starting the Lever backend")
 	}
 	defer startupLock.Unlock()
+
+	ctx := withMigrationProgress(lockCtx, onMigration)
 
 	client := &http.Client{
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
@@ -227,22 +250,67 @@ func launchDesktopServer(ctx context.Context, dir, address, devOrigin string, pr
 	_ = write.Close()
 	go func() { _ = cmd.Wait() }()
 
-	ready := make(chan error, 1)
+	if err := waitDesktopStartup(read, desktopStartupTimeout, migrationProgressFromContext(ctx)); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return fmt.Errorf("waiting for Lever backend (see %s): %w", logPath, err)
+		}
+		return fmt.Errorf("start Lever backend (see %s): %w", logPath, err)
+	}
+	return nil
+}
+
+// waitDesktopStartup decodes startup NDJSON messages from the detached backend,
+// resetting the readiness timeout whenever a database migration step reports progress.
+func waitDesktopStartup(read io.Reader, timeout time.Duration, onMigration func(sqlitedb.MigrationProgress)) error {
+	type frame struct {
+		msg desktopStartup
+		err error
+	}
+	frames := make(chan frame, 4)
 	go func() {
-		var result desktopStartup
-		err := json.NewDecoder(read).Decode(&result)
-		if err == nil && result.Error != "" {
-			err = errors.New(result.Error)
+		dec := json.NewDecoder(read)
+		for {
+			var msg desktopStartup
+			err := dec.Decode(&msg)
+			frames <- frame{msg: msg, err: err}
+			if err != nil || !msg.Migrating {
+				return
+			}
 		}
-		ready <- err
 	}()
-	select {
-	case err := <-ready:
-		if err != nil {
-			return fmt.Errorf("start Lever backend (see %s): %w", logPath, err)
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for {
+		select {
+		case f := <-frames:
+			if f.err != nil {
+				return f.err
+			}
+			if f.msg.Migrating {
+				if onMigration != nil {
+					onMigration(sqlitedb.MigrationProgress{
+						Step:    f.msg.Step,
+						Total:   f.msg.Total,
+						Version: f.msg.Version,
+						Name:    f.msg.Name,
+					})
+				}
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				timer.Reset(timeout)
+				continue
+			}
+			if f.msg.Error != "" {
+				return errors.New(f.msg.Error)
+			}
+			return nil
+		case <-timer.C:
+			return context.DeadlineExceeded
 		}
-		return nil
-	case <-ctx.Done():
-		return fmt.Errorf("waiting for Lever backend (see %s): %w", logPath, ctx.Err())
 	}
 }

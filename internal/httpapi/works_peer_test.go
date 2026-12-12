@@ -2,15 +2,12 @@ package httpapi_test
 
 import (
 	"bytes"
-	"database/sql"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
-	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -112,24 +109,12 @@ func TestWorksThroughHub(t *testing.T) {
 		}
 	})
 
-	cache, err := sql.Open("sqlite", "file:"+filepath.Join(hubDir, "hub.db")+"?mode=ro")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer cache.Close()
-	waitFor("the Hub never cached the board", func() bool {
-		var count int
-		err := cache.QueryRow(`SELECT count(*) FROM node_hot_pages WHERE (path='tasks/snapshot' OR path=?) AND instr(data,?)>0`, "tasks/notes/"+note.ID, note.Version).Scan(&count)
-		return err == nil && count == 2
-	})
 	f.s.Remote.Close()
 	waitFor("the owner stayed online", func() bool {
 		return call("POST", base+"tasks/issues", map[string]string{"title": "probe"}, nil) == 503
 	})
-	var cached model.WorksSnapshot
-	expect("GET", base+"tasks/snapshot", nil, &cached)
-	if !slices.ContainsFunc(cached.Notes, func(n model.TaskNoteSummary) bool { return n.ID == note.ID && n.Version == note.Version }) {
-		t.Fatalf("offline board %+v", cached.Notes)
+	if status := call("GET", base+"tasks/snapshot", nil, nil); status != 503 {
+		t.Fatalf("offline tasks/snapshot = %d, want 503", status)
 	}
 
 	// The phone edits the note and adds a task while the Owner is offline;

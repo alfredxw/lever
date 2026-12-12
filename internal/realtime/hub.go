@@ -84,6 +84,7 @@ type Broker struct {
 	authenticateToken func(ctx context.Context, token string) (string, error)
 	histMu            sync.Mutex
 	histChannels      map[string]struct{}
+	gapMarked         map[string]struct{}
 	closeOnce         sync.Once
 }
 
@@ -110,6 +111,7 @@ func New(cfg Config) (*Broker, error) {
 		historyTTL:        histTTL,
 		authenticateToken: cfg.AuthenticateToken,
 		histChannels:      map[string]struct{}{},
+		gapMarked:         map[string]struct{}{},
 	}
 
 	replyFor := func(cred *centrifuge.Credentials) centrifuge.ConnectReply {
@@ -143,6 +145,12 @@ func New(cfg Config) (*Broker, error) {
 			recoverable := !IsEphemeralChannel(e.Channel)
 			if recoverable && cfg.AllowRecovery != nil {
 				recoverable = cfg.AllowRecovery(client.Context(), e.Channel)
+			}
+			if recoverable {
+				b.histMu.Lock()
+				b.histChannels[e.Channel] = struct{}{}
+				delete(b.gapMarked, e.Channel)
+				b.histMu.Unlock()
 			}
 			cb(centrifuge.SubscribeReply{
 				Options: centrifuge.SubscribeOptions{
@@ -243,6 +251,7 @@ func (b *Broker) publishRaw(channel string, data []byte, retainHistory bool) (ce
 	}
 	b.histMu.Lock()
 	b.histChannels[channel] = struct{}{}
+	delete(b.gapMarked, channel)
 	b.histMu.Unlock()
 	historySize := b.historySize
 	if historySize == DefaultHistorySize && (strings.HasSuffix(channel, ":overview") || strings.HasSuffix(channel, ":works")) {
@@ -263,6 +272,7 @@ func (b *Broker) ClearHistoryPrefix(prefix string) {
 		if strings.HasPrefix(ch, prefix) {
 			seen[ch] = struct{}{}
 			delete(b.histChannels, ch)
+			delete(b.gapMarked, ch)
 		}
 	}
 	b.histMu.Unlock()
@@ -273,6 +283,41 @@ func (b *Broker) ClearHistoryPrefix(prefix string) {
 	}
 	for ch := range seen {
 		_ = b.node.RemoveHistory(ch)
+	}
+}
+
+// MarkRecoveryGapPrefix invalidates in-memory recovery for every tracked
+// recoverable channel matching prefix when committed events were skipped
+// (for example, while zero clients were connected). Because Centrifuge's
+// RemoveHistory retains the stream's top offset and epoch, advancing the
+// stream past a 1-item history window once per idle gap guarantees that any
+// returning client attempting offset recovery receives WasRecovering=true,
+// Recovered=false instead of a false-positive Recovered=true.
+func (b *Broker) MarkRecoveryGapPrefix(prefix string) {
+	if b == nil || b.node == nil || prefix == "" {
+		return
+	}
+	var targets []string
+	b.histMu.Lock()
+	for ch := range b.histChannels {
+		if !strings.HasPrefix(ch, prefix) || IsEphemeralChannel(ch) {
+			continue
+		}
+		if _, already := b.gapMarked[ch]; already {
+			continue
+		}
+		b.gapMarked[ch] = struct{}{}
+		targets = append(targets, ch)
+	}
+	b.histMu.Unlock()
+	if len(targets) == 0 {
+		return
+	}
+	marker := []byte(`{"type":"reset"}`)
+	for _, ch := range targets {
+		_ = b.node.RemoveHistory(ch)
+		_, _ = b.node.Publish(ch, marker, centrifuge.WithHistory(1, b.historyTTL))
+		_, _ = b.node.Publish(ch, marker, centrifuge.WithHistory(1, b.historyTTL))
 	}
 }
 

@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"lever/internal/app"
@@ -39,11 +40,14 @@ type Host struct {
 	rtMu                      sync.Mutex
 	rtByScope                 map[model.SharedScope]*realtime.Broker
 	rtCancel                  context.CancelFunc
+	webE2EEMu                 sync.Mutex
+	webE2EESessions           map[*webE2EESession]struct{}
 	localBrokerMu             sync.RWMutex
 	localBroker               *realtime.Broker
 	works                     http.Handler
 	lanClient                 lanclient.Client
 	sshPool                   *sshTunnelPool
+	relayCloud                *relayCloudManager
 	lanMu                     sync.Mutex
 	listenAddr, advertiseAddr string
 	lan                       *lanServer
@@ -57,6 +61,7 @@ type Host struct {
 	pushMu                    sync.RWMutex
 	push                      *pushclient.Providers
 	pushWake                  chan struct{}
+	directNoticeSeq           atomic.Int64
 	App                       *app.App
 	ctx                       context.Context
 	cancel                    context.CancelFunc
@@ -139,7 +144,9 @@ func Start(a *app.App, works http.Handler) *Host {
 	ctx, cancel := context.WithCancel(a.Context())
 	h := &Host{works: works, nodes: map[string]*connectedNode{}, nodesChanged: make(chan struct{}, 1), pushWake: make(chan struct{}, 1), App: a, ctx: ctx, cancel: cancel, configChanged: make(chan struct{}, 1), clients: map[model.SharedScope]*connection{}, lanTickets: map[string]int64{}}
 	h.sshPool = newSSHTunnelPool(h.recordSSHPeerError)
-	h.lanClient.DialCustom = h.sshPool.Dial
+	h.relayCloud = newRelayCloudManager(h)
+	h.lanClient.DialCustom = h.dialCustomPeer
+	h.lanClient.CanDialRelay = h.canDialRelayPeer
 	h.loadInitialPushConfig()
 	h.lanClient.OnAddressResolved = func(_ p.ClientState, host, addr string) {
 		if host == "" || addr == "" {
@@ -151,10 +158,15 @@ func Start(a *app.App, works http.Handler) *Host {
 			_, _ = h.App.Store.DB.ExecContext(wctx, "UPDATE remote_peers SET address=? WHERE node_id=? AND address<>?", addr, host, addr)
 		}()
 	}
-	h.wg.Add(3)
+	a.SetVisibilityChangeHook(func() {
+		h.invalidateAllPeerRealtime(false)
+		h.notifyHubPolicyAll("")
+	})
+	h.wg.Add(4)
 	go h.pollNodes()
 	go h.manage()
 	go h.runDirectPush()
+	go h.relayCloud.run()
 	return h
 }
 // SetLocalRealtimeBroker attaches Desktop's embedded Centrifuge broker so
@@ -229,6 +241,7 @@ func (h *Host) reload() {
 	case h.configChanged <- struct{}{}:
 	default:
 	}
+	h.App.WakeKeepAwake()
 }
 func stateFor(ctx context.Context, s *store.Store, scope model.SharedScope) (p.ClientState, error) {
 	var st p.ClientState
@@ -582,7 +595,10 @@ func (h *Host) sync(ctx context.Context, c *connection) error {
 		}()
 	}
 
-	tick := time.NewTicker(650 * time.Millisecond)
+	storeChanged, unsubStore := h.App.Store.Subscribe()
+	defer unsubStore()
+
+	tick := time.NewTicker(2 * time.Second)
 	defer tick.Stop()
 	send := func(f p.Frame) error {
 		f.SpaceID = m.SpaceID
@@ -592,25 +608,42 @@ func (h *Host) sync(ctx context.Context, c *connection) error {
 	lastPresenceSent := false
 	lastPresenceAt := time.Time{}
 	lastDescriptor := ""
+	var lastNode p.NodeDescriptor
 	var checkedDescriptorAt time.Time
 	supportsLiveRuns := slices.Contains(hello.Features, p.FeatureLiveRuns)
 	supportsClearSync := slices.Contains(hello.Features, p.FeatureClearSync)
+	supportsPushNotices := slices.Contains(hello.Features, p.FeaturePushNotices)
 	clearSyncReady := false
 	var lastClearEventSeq int64
-	var lastLiveRunsRev int64 = -1
 	lastLiveRunsDigest := ""
 	lastLiveRunsEmpty := true
 	var checkedLiveRunsAt time.Time
+	var lastNoticeSeq int64
+	var inFlightNoticeSeq int64
+	var inFlightSentAt time.Time
+	if supportsPushNotices && m.Role.Executes() {
+		_ = h.App.Store.ReadDB().QueryRowContext(ctx, "SELECT last_notice_seq FROM remote_memberships WHERE hub=? AND space=?", m.Hub.ID, m.SpaceID).Scan(&lastNoticeSeq)
+	}
+	saveNoticeSeq := func(seq int64) {
+		if seq <= lastNoticeSeq {
+			return
+		}
+		lastNoticeSeq = seq
+		_, _ = h.App.Store.DB.ExecContext(ctx, "UPDATE remote_memberships SET last_notice_seq=? WHERE hub=? AND space=? AND last_notice_seq<?", seq, m.Hub.ID, m.SpaceID, seq)
+	}
+	storeDirty := true
 	sendPresence := func(force bool) error {
 		if !m.Role.Executes() {
 			return nil
 		}
+		dirty := force || storeDirty
 		if force || time.Since(checkedDescriptorAt) >= 2*time.Second {
 			checkedDescriptorAt = time.Now()
 			node, err := h.descriptor(ctx, m)
 			if err != nil {
 				return err
 			}
+			lastNode = node
 			if data := store.JSON(node); node.Supports(p.FeaturePeer) && data != lastDescriptor {
 				if err = send(p.Frame{Type: "node", Node: &node}); err != nil {
 					return err
@@ -618,13 +651,34 @@ func (h *Host) sync(ctx context.Context, c *connection) error {
 				lastDescriptor = data
 			}
 		}
+		if supportsPushNotices {
+			if inFlightNoticeSeq > 0 && time.Since(inFlightSentAt) > 30*time.Second {
+				inFlightNoticeSeq = 0
+				dirty = true
+			}
+			if inFlightNoticeSeq == 0 && dirty {
+				canEmit := m.SpaceKind == "personal" && lastNode.AccessLevel.Allows(p.AccessChat) && !lastNode.RequireApproval
+				if !canEmit {
+					if latest, err := h.App.Store.LatestEventSequence(ctx); err == nil && latest > lastNoticeSeq {
+						saveNoticeSeq(latest)
+					}
+				} else if notices, nextSeq, err := collectPushNoticesSince(ctx, h.App.Store.ReadDB(), m.Hub.ID, m.SpaceID, lastNoticeSeq); err == nil {
+					if len(notices) > 0 {
+						if err = send(p.Frame{Type: "push_notices", PushNotices: notices, Version: nextSeq}); err != nil {
+							return err
+						}
+						inFlightNoticeSeq = nextSeq
+						inFlightSentAt = time.Now()
+					} else if nextSeq > lastNoticeSeq {
+						saveNoticeSeq(nextSeq)
+					}
+				}
+			}
+		}
 		if supportsLiveRuns {
-			var rev int64
-			_ = h.App.Store.ReadDB().QueryRowContext(ctx, "SELECT revision FROM peer_clock WHERE singleton=1").Scan(&rev)
-			if force || rev != lastLiveRunsRev || (!lastLiveRunsEmpty && time.Since(checkedLiveRunsAt) >= 5*time.Second) {
+			if dirty || (!lastLiveRunsEmpty && time.Since(checkedLiveRunsAt) >= 5*time.Second) {
 				checkedLiveRunsAt = time.Now()
 				if items, err := liveRunsSnapshot(ctx, h.App.Store.ReadDB(), m.Hub.ID, m.SpaceID); err == nil {
-					lastLiveRunsRev = rev
 					digest := store.JSON(items)
 					if force || digest != lastLiveRunsDigest {
 						if err = send(p.Frame{Type: "live_runs", LiveRuns: items}); err != nil {
@@ -636,7 +690,7 @@ func (h *Host) sync(ctx context.Context, c *connection) error {
 				}
 			}
 		}
-		if supportsClearSync && clearSyncReady {
+		if supportsClearSync && clearSyncReady && dirty {
 			marks, nextSeq, err := h.scopeClearedEventsSince(ctx, m.Hub.ID, m.SpaceID, lastClearEventSeq)
 			if err != nil {
 				return err
@@ -648,6 +702,7 @@ func (h *Host) sync(ctx context.Context, c *connection) error {
 				}
 			}
 		}
+		storeDirty = false
 		active := h.App.DesktopActive()
 		if !force && active == lastPresenceSent && (!active || time.Since(lastPresenceAt) < 20*time.Second) {
 			return nil
@@ -668,10 +723,13 @@ func (h *Host) sync(ctx context.Context, c *connection) error {
 			return ctx.Err()
 		case <-session.CloseChan():
 			return errors.New("Hub tunnel closed")
+		case <-storeChanged:
+			storeDirty = true
 		case <-tick.C:
 		case pf := <-c.policyCh:
 			if m.Role.Executes() {
 				if node, err := h.descriptor(ctx, m); err == nil && node.Supports(p.FeaturePeer) {
+					lastNode = node
 					pf.Node = &node
 					lastDescriptor = store.JSON(node)
 					checkedDescriptorAt = time.Now()
@@ -691,6 +749,14 @@ func (h *Host) sync(ctx context.Context, c *connection) error {
 			case "ping":
 				if err = send(p.Frame{Type: "pong"}); err != nil {
 					return err
+				}
+			case "push_notices_ack":
+				if f.AckSeq > lastNoticeSeq {
+					saveNoticeSeq(f.AckSeq)
+				}
+				if inFlightNoticeSeq > 0 && f.AckSeq >= inFlightNoticeSeq {
+					inFlightNoticeSeq = 0
+					storeDirty = true
 				}
 			case "mailbox":
 				select {
@@ -851,7 +917,7 @@ func PairStore(ctx context.Context, s *store.Store, in PairConfig) (model.Shared
 			expose = *in.ExposeAll && m.Role.Executes()
 		}
 		allowDelegation := personalExec && existing.AllowDelegation
-		result, err := tx.Exec(`INSERT INTO remote_memberships(hub,space,origin,credential,epoch,expose_all,allow_delegation,lan) VALUES(?,?,?,?,?,?,?,?)
+		result, err := tx.Exec(`INSERT INTO remote_memberships(hub,space,origin,credential,epoch,expose_all,allow_delegation,lan,last_notice_seq) VALUES(?,?,?,?,?,?,?,?,COALESCE((SELECT MAX(sequence) FROM events),0))
 			ON CONFLICT(hub,space) DO UPDATE SET origin=excluded.origin,credential=excluded.credential,epoch=excluded.epoch
 			WHERE json_extract(remote_memberships.credential,'$.hub.publicKey')=json_extract(excluded.credential,'$.hub.publicKey') AND json_extract(remote_memberships.credential,'$.userId')=json_extract(excluded.credential,'$.userId')`, scope.HubID, scope.SpaceID, state.Origin, store.JSON(m), p.NewID(), expose, allowDelegation, personalExec && existing.LAN)
 		if err != nil {

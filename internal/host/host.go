@@ -13,6 +13,7 @@ import (
 	"lever/internal/analytics"
 	"lever/internal/app"
 	"lever/internal/httpapi"
+	"lever/internal/store"
 	"lever/web"
 )
 
@@ -39,7 +40,11 @@ func Start(dir, address, devOrigin string) (*httpapi.Server, error) {
 }
 
 func start(dir, address, devOrigin string, control *desktopControl) (*httpapi.Server, error) {
-	a, err := app.Open(dir)
+	return startWithOptions(dir, address, devOrigin, control, store.OpenOptions{})
+}
+
+func startWithOptions(dir, address, devOrigin string, control *desktopControl, storeOpts store.OpenOptions) (*httpapi.Server, error) {
+	a, err := app.OpenWithOptions(dir, storeOpts)
 	if err != nil {
 		return nil, err
 	}

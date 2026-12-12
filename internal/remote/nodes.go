@@ -39,19 +39,7 @@ type connectedNode struct {
 	customName    string
 	lastHubOnline bool
 	lastLANAddr   string
-	consumers     atomic.Int32
-	watchMu       sync.Mutex
-	stopWatch     context.CancelFunc
 	watchWake     chan struct{}
-}
-
-func (n *connectedNode) cancelBackgroundWatch() {
-	n.watchMu.Lock()
-	stop := n.stopWatch
-	n.watchMu.Unlock()
-	if stop != nil {
-		stop()
-	}
 }
 
 func (n *connectedNode) wakeWatch() {
@@ -146,7 +134,6 @@ func (h *Host) forgetRevokedDirectPeer(ctx context.Context, nodeID string, pub [
 		_, err := tx.Exec("DELETE FROM remote_pending_controllers WHERE hub=? AND space=? AND controller=? AND pub=?", h.App.Store.DeviceID, h.App.Store.DeviceID, nodeID, pub)
 		return err
 	})
-	h.clearPeerCache(ctx, nodeID)
 	h.nodesMu.Lock()
 	if n := h.nodes[nodeID]; n != nil {
 		n.cancel()
@@ -306,17 +293,9 @@ func (h *Host) refreshNodes(ctx context.Context) (bool, bool) {
 			continue
 		}
 		child, cancel := context.WithCancel(ctx)
-		var cached NodeOverview
-		if t.LAN != nil {
-			cached, _ = store.Get[NodeOverview](ctx, h.App.Store.DB, "SELECT data FROM peer_local_index WHERE node_id=?", id)
-			if t.Info.Node == nil && cached.Node.NodeID == id && bytes.Equal(cached.Node.PublicKey, t.Info.PublicKey) {
-				t.Info.Node = &cached.Node
-			}
-		}
 		n := &connectedNode{
 			router:        multinode.New(t, &h.lanClient),
 			cancel:        cancel,
-			view:          cached,
 			customName:    customNames[id],
 			lastHubOnline: t.Info.Online,
 			lastLANAddr:   lanAddr,
@@ -335,9 +314,6 @@ func (h *Host) followNode(ctx context.Context, n *connectedNode) {
 	var watchDone chan struct{}
 	stopCurrentWatch := func() {
 		if stop != nil {
-			n.watchMu.Lock()
-			n.stopWatch = nil
-			n.watchMu.Unlock()
 			stop()
 			<-watchDone
 			stop = nil
@@ -345,13 +321,16 @@ func (h *Host) followNode(ctx context.Context, n *connectedNode) {
 		}
 	}
 	defer stopCurrentWatch()
-	var revision int64
-	var epoch, previousRoute string
+	var previousRoute string
 	var previousLevel p.AccessLevel
+	var overviewDirty atomic.Bool
+	overviewDirty.Store(true)
+	var lastOverviewAt time.Time
 	var watchCursorMu sync.Mutex
 	var watchCursor int64
 	var watchEpoch string
 	var offlineBackoff time.Duration
+	const minOverviewRefreshGap = 500 * time.Millisecond
 	for ctx.Err() == nil {
 		n.router.Probe(ctx)
 		status := n.router.Status()
@@ -360,25 +339,73 @@ func (h *Host) followNode(ctx context.Context, n *connectedNode) {
 			return
 		}
 		if status.Denied {
-			h.clearPeerCache(ctx, status.NodeID)
 			h.nodesMu.Lock()
 			n.view = NodeOverview{}
 			h.nodesMu.Unlock()
-			revision, epoch, previousRoute = 0, "", ""
+			previousRoute = ""
+			previousLevel = ""
+			overviewDirty.Store(true)
 			watchCursorMu.Lock()
 			watchCursor, watchEpoch = 0, ""
 			watchCursorMu.Unlock()
+		} else if status.Route == "" {
+			previousRoute = ""
+			overviewDirty.Store(true)
+		}
+		routeOrLevelChanged := previousRoute != status.Route || previousLevel != status.AccessLevel
+		wantOverview := !status.Denied && status.Route != "" && (routeOrLevelChanged || overviewDirty.Load())
+		var overviewCooldown time.Duration
+		if wantOverview && !routeOrLevelChanged && !lastOverviewAt.IsZero() {
+			if gap := minOverviewRefreshGap - time.Since(lastOverviewAt); gap > 0 {
+				wantOverview = false
+				overviewCooldown = gap
+			}
+		}
+		if wantOverview {
+			timeout, cancel := context.WithTimeout(ctx, 5*time.Second)
+			resp, err := n.router.Open(timeout, "GET", "/overview", nil, nil)
+			var view NodeOverview
+			discard := false
+			if err == nil {
+				if resp.StatusCode == 200 {
+					err = json.NewDecoder(resp.Body).Decode(&view)
+				} else {
+					discard = resp.StatusCode == 401 || resp.StatusCode == 403
+					err = errors.New(resp.Status)
+				}
+				resp.Body.Close()
+			}
+			cancel()
+			lastOverviewAt = time.Now()
+			h.nodesMu.Lock()
+			if discard {
+				n.view = NodeOverview{}
+				overviewDirty.Store(true)
+			} else if err == nil && view.Node.NodeID == status.NodeID && bytes.Equal(view.Node.PublicKey, status.PublicKey) {
+				n.view = view
+				previousRoute, previousLevel = status.Route, status.AccessLevel
+				overviewDirty.Store(false)
+				watchCursorMu.Lock()
+				if watchCursor == 0 {
+					watchCursor = view.Cursor
+					if view.SyncCursor != nil {
+						watchEpoch = view.SyncCursor.Epoch
+						if view.SyncCursor.Sequence > watchCursor {
+							watchCursor = view.SyncCursor.Sequence
+						}
+					}
+				}
+				watchCursorMu.Unlock()
+			}
+			h.nodesMu.Unlock()
 		}
 		wantRoute := status.Route
 		if watched != wantRoute || (watchDone != nil && closed(watchDone)) {
 			stopCurrentWatch()
 			watched = wantRoute
 			if watched != "" {
-				var child context.Context
-				child, stop = context.WithCancel(ctx)
-				n.watchMu.Lock()
-				n.stopWatch = stop
-				n.watchMu.Unlock()
+				child, cancel := context.WithCancel(ctx)
+				stop = cancel
 				watchDone = make(chan struct{})
 				watchCursorMu.Lock()
 				cursor, cursorEpoch := watchCursor, watchEpoch
@@ -396,6 +423,7 @@ func (h *Host) followNode(ctx context.Context, n *connectedNode) {
 				}
 				nodeID := status.NodeID
 				go func(done chan struct{}, after int64, ep string) {
+					defer cancel()
 					defer close(done)
 					q := "scope=all&live=1&toolOutput=lazy&after=" + strconv.FormatInt(after, 10)
 					if ep != "" {
@@ -413,26 +441,34 @@ func (h *Host) followNode(ctx context.Context, n *connectedNode) {
 								watchCursorMu.Lock()
 								watchCursor, watchEpoch = 0, ""
 								watchCursorMu.Unlock()
-							}
-							if broker := h.getLocalRealtimeBroker(); broker != nil && nodeID != "" {
-								if rec.Type == "reset" {
+								overviewDirty.Store(true)
+								n.wakeWatch()
+								if broker := h.getLocalRealtimeBroker(); broker != nil && nodeID != "" {
 									realtime.RouteRemoteEvent(broker, nodeID, model.Event{Type: "reset", NodeID: nodeID})
-								} else if len(rec.Data) > 0 {
-									var ev model.Event
-									if json.Unmarshal(rec.Data, &ev) == nil {
-										if rec.Type == "run-progress" && ev.Type == "" {
-											ev.Type = "run-progress"
+								}
+								return child.Err()
+							}
+							if len(rec.Data) > 0 {
+								var ev model.Event
+								if json.Unmarshal(rec.Data, &ev) == nil {
+									if rec.Type == "run-progress" && ev.Type == "" {
+										ev.Type = "run-progress"
+									}
+									if ev.Sequence > 0 {
+										watchCursorMu.Lock()
+										if ev.Epoch != "" && ev.Epoch != watchEpoch {
+											watchEpoch = ev.Epoch
+											watchCursor = ev.Sequence
+										} else if ev.Sequence > watchCursor {
+											watchCursor = ev.Sequence
 										}
-										if ev.Sequence > 0 {
-											watchCursorMu.Lock()
-											if ev.Epoch != "" && ev.Epoch != watchEpoch {
-												watchEpoch = ev.Epoch
-												watchCursor = ev.Sequence
-											} else if ev.Sequence > watchCursor {
-												watchCursor = ev.Sequence
-											}
-											watchCursorMu.Unlock()
-										}
+										watchCursorMu.Unlock()
+									}
+									if rec.Type != "run-progress" && ev.Type != "run-progress" {
+										overviewDirty.Store(true)
+										n.wakeWatch()
+									}
+									if broker := h.getLocalRealtimeBroker(); broker != nil && nodeID != "" {
 										realtime.RouteRemoteEvent(broker, nodeID, ev)
 									}
 								}
@@ -443,40 +479,12 @@ func (h *Host) followNode(ctx context.Context, n *connectedNode) {
 				}(watchDone, cursor, cursorEpoch)
 			}
 		}
-		if !status.Denied && (status.Route != "" || status.CacheEpoch != "") && (revision == 0 || revision != status.CacheRevision || epoch != status.CacheEpoch || previousRoute != status.Route || previousLevel != status.AccessLevel) {
-			timeout, cancel := context.WithTimeout(ctx, 5*time.Second)
-			resp, err := n.router.Open(timeout, "GET", "/overview", nil, nil)
-			var view NodeOverview
-			discard := false
-			if err == nil {
-				if resp.StatusCode == 200 {
-					err = json.NewDecoder(resp.Body).Decode(&view)
-				} else {
-					discard = resp.StatusCode == 401 || resp.StatusCode == 403
-					err = errors.New(resp.Status)
-				}
-				resp.Body.Close()
-			}
-			cancel()
-			isDirectRoute := status.Route == "lan" || status.Route == "ssh"
-			if discard || (isDirectRoute && status.CacheEpoch == "") {
-				h.clearPeerCache(ctx, status.NodeID)
-			}
-			if err == nil && isDirectRoute && status.CacheEpoch != "" && view.Node.NodeID == status.NodeID && bytes.Equal(view.Node.PublicKey, status.PublicKey) {
-				h.savePeerIndex(ctx, view, n.router.DirectGrant())
-			}
-			h.nodesMu.Lock()
-			if discard {
-				n.view = NodeOverview{}
-			} else if err == nil && view.Node.NodeID == status.NodeID && bytes.Equal(view.Node.PublicKey, status.PublicKey) {
-				n.view = view
-				revision, epoch, previousRoute, previousLevel = status.CacheRevision, status.CacheEpoch, status.Route, status.AccessLevel
-			}
-			h.nodesMu.Unlock()
-		}
 		wait := nodeOnlineProbeInterval
 		if status.Online && status.Route != "" && !status.Denied {
 			offlineBackoff = 0
+			if overviewCooldown > 0 && overviewCooldown < wait {
+				wait = overviewCooldown
+			}
 		} else {
 			if offlineBackoff <= 0 {
 				offlineBackoff = nodeOfflineBackoffInitial
@@ -552,46 +560,32 @@ func (h *Host) RouteNode(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "request too large", 413)
 		return
 	}
+	nodeID := r.PathValue("node")
 	p.ProxyPeer(w, r, r.PathValue("route"), func(out *http.Request) (*http.Response, error) {
-		return h.openNodeResource(out, n, path, body)
+		resp, err := n.router.Open(out.Context(), out.Method, path, body, out.Header)
+		if err != nil && h.relayCloud != nil {
+			var he *p.HTTPError
+			if !errors.As(err, &he) || he.Status >= 500 {
+				var targetPub []byte
+				if st, ok := n.router.DirectState(); ok {
+					targetPub = st.Membership.Hub.PublicKey
+				} else {
+					targetPub = n.router.Status().PublicKey
+				}
+				if h.relayCloud.tryEnqueueOfflineDropbox(out.Context(), nodeID, targetPub, out.Method, path, body) {
+					hdr := make(http.Header)
+					hdr.Set("Content-Type", "application/json")
+					hdr.Set("X-Lever-Dropbox-Queued", "1")
+					return &http.Response{
+						StatusCode: http.StatusAccepted,
+						Status:     "202 Accepted",
+						Header:     hdr,
+						Body:       io.NopCloser(strings.NewReader(`{"queued":true,"via":"dropbox"}`)),
+					}, nil
+				}
+			}
+		}
+		return resp, err
 	})
 
-}
-
-func (h *Host) EventSources(ctx context.Context, options eventstream.Options) map[string]eventstream.Source {
-	sources := map[string]eventstream.Source{}
-	h.nodesMu.RLock()
-	defer h.nodesMu.RUnlock()
-	for id, node := range h.nodes {
-		status := node.router.Status()
-		if status.Route == "" || !status.Online {
-			continue
-		}
-		sources[id] = func(ctx context.Context, after int64, emit func(eventstream.Record) error) error {
-			node.consumers.Add(1)
-			node.cancelBackgroundWatch()
-			defer func() {
-				if node.consumers.Add(-1) == 0 {
-					node.wakeWatch()
-				}
-			}()
-			afterParam := strconv.FormatInt(after, 10)
-			if after < 0 {
-				afterParam = "latest"
-			}
-			resp, err := node.router.Open(ctx, "GET", "/events?after="+afterParam+options.PeerQuery(), nil, nil)
-			if err != nil {
-				return err
-			}
-			defer resp.Body.Close()
-			if resp.StatusCode != 200 {
-				return errors.New(resp.Status)
-			}
-			return eventstream.Consume(ctx, resp.Body, func(rec eventstream.Record) error {
-				h.App.RemoteNodeChanged()
-				return emit(rec)
-			})
-		}
-	}
-	return sources
 }

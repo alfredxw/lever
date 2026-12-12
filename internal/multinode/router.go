@@ -167,6 +167,9 @@ func (n *Node) Open(ctx context.Context, method, path string, body []byte, heade
 	n.mu.RLock()
 	t, status := n.target, n.status
 	n.mu.RUnlock()
+	if status.Route == "" {
+		return nil, &p.HTTPError{Status: 503, Message: "target device is offline"}
+	}
 	if !status.Supports(p.FeaturePeer) {
 		return nil, &p.HTTPError{Status: 426, Message: "target device needs a Lever upgrade"}
 	}
@@ -197,7 +200,7 @@ func (n *Node) Open(ctx context.Context, method, path string, body []byte, heade
 				return nil, err
 			}
 		}
-	} else if status.Route != "hub" && !(method == http.MethodGet && t.Hub != nil && status.CacheEpoch != "" && (u.Path == "/overview" || strings.HasPrefix(u.Path, "/chats/") || strings.HasPrefix(u.Path, "/sessions/") || strings.HasPrefix(u.Path, "/tasks/"))) {
+	} else if status.Route != "hub" {
 		return nil, &p.HTTPError{Status: 503, Message: "target device is offline"}
 	}
 	if t.Hub == nil {

@@ -3,7 +3,6 @@ package httpapi_test
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -379,46 +378,24 @@ func TestPersonalNodeTunnel(t *testing.T) {
 	if _, err = f.s.Remote.Manage(t.Context(), remote.Management{Scope: scope, Action: "access", RequireApproval: &manual}); err != nil {
 		t.Fatal(err)
 	}
-	// Read back the independently committed native hot window before removing the owner.
-	cache, err := sql.Open("sqlite", "file:"+filepath.Join(hubDir, "hub.db")+"?mode=ro")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer cache.Close()
-	until := time.Now().Add(12 * time.Second)
-	for {
-		var count int
-		err = cache.QueryRow(`SELECT count(*) FROM node_hot_pages p JOIN devices d ON p.space_id=d.space_id AND p.device_id=d.id WHERE p.epoch=json_extract(d.node,'$.cacheEpoch') AND ((p.path=? AND instr(p.data,?)>0) OR p.path='overview')`, "chats/"+older.ID, first.RunID).Scan(&count)
-		if err == nil && count == 2 {
-			break
-		}
-		if time.Now().After(until) {
-			t.Fatalf("hot window not ready: %v", err)
-		}
-		time.Sleep(50 * time.Millisecond)
+	// Removed ConnectRPC surface must return 404 while online.
+	if status, _ := call("POST", base+"rpc/lever.sync.v1.NodeSyncService/GetOverview", map[string]any{}); status != 404 {
+		t.Fatalf("removed rpc route returned %d, want 404", status)
 	}
 	f.s.Remote.Close()
-	until = time.Now().Add(5 * time.Second)
+	until := time.Now().Add(5 * time.Second)
 	for {
-		var off struct{ Node p.NodeDescriptor }
-		status, raw := call("GET", base+"overview", nil)
-		if status == 200 && json.Unmarshal(raw, &off) == nil && !off.Node.Online {
+		status, _ := call("GET", base+"overview", nil)
+		if status == 503 {
 			break
 		}
 		if time.Now().After(until) {
-			t.Fatalf("offline directory %d %s", status, raw)
+			t.Fatalf("offline overview returned %d, want 503", status)
 		}
 		time.Sleep(35 * time.Millisecond)
 	}
-	expect("GET", base+"chats/"+older.ID, nil, &view)
-	found := false
-	for _, r := range view.Runs {
-		if r.ID == first.RunID {
-			found = true
-		}
-	}
-	if !found {
-		t.Fatal("offline cache lost the accepted run")
+	if status, _ := call("GET", base+"chats/"+older.ID, nil); status != 503 {
+		t.Fatalf("offline chat returned %d, want 503", status)
 	}
 	if status, _ := call("POST", base+"messages", send); status != 503 {
 		t.Fatalf("offline write returned %d", status)
@@ -520,45 +497,31 @@ func TestTwoWorkstationsWithoutHub(t *testing.T) {
 	controller.request("GET", "/nodes/"+owner.a.Store.DeviceID+"/chats/"+chat.ID, nil, 404, nil)
 
 	recent := owner.chat(agent)
-	final := owner.send(recent.ID, "main", "", "available offline")
+	final := owner.send(recent.ID, "main", "", "available online")
 	owner.wait(final.ID, "completed")
 	resource := "/nodes/" + owner.a.Store.DeviceID + "/chats/" + recent.ID
-	deadline = time.Now().Add(12 * time.Second)
-	for {
-		controller.request("GET", resource, nil, 200, &view)
-		var warmed bool
-		if err := controller.a.Store.DB.QueryRow("SELECT EXISTS(SELECT 1 FROM peer_local_pages p JOIN peer_local_index i USING(node_id,epoch) WHERE path=? AND node_id=? AND json_extract(i.data,'$.node.cacheEpoch')=epoch AND NOT EXISTS (SELECT 1 FROM json_each(i.data,'$.chats') WHERE json_extract(value,'$.id')=?))", "chats/"+recent.ID, owner.a.Store.DeviceID, chat.ID).Scan(&warmed); err != nil {
-			t.Fatal(err)
-		}
-		if warmed {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("no authorized recent LAN page was cached")
-		}
-		time.Sleep(100 * time.Millisecond)
+	controller.request("GET", resource, nil, 200, &view)
+	if len(view.Runs) != 1 || view.Runs[0].ID != final.ID || view.Runs[0].Status != "completed" {
+		t.Fatalf("unexpected online chat history: %+v", view.Runs)
 	}
 	owner.s.Remote.Close()
-	// Reopen the controller with the same paired database and no live Owner.
+	// Reopen the controller with the same paired database and no live Owner:
+	// offline requests return 503 cleanly without stale peer_local_pages.
 	controller.s.Remote.Close()
 	controller.s.Remote = remote.Start(controller.a, controller.s.Works)
 	defer controller.s.Remote.Close()
 	deadline = time.Now().Add(10 * time.Second)
 	for {
 		views := controller.s.Remote.Nodes()
-		if len(views) == 1 && len(views[0].Chats) > 0 && views[0].Route == "" {
+		if len(views) == 1 && views[0].Route == "" && !views[0].Node.Online {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("controller did not recover its offline directory")
+			t.Fatal("controller did not reflect offline peer status")
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	view = model.ChatView{}
-	controller.request("GET", resource+"?limit=1", nil, 200, &view)
-	if len(view.Runs) != 1 || view.Runs[0].ID != final.ID || view.Runs[0].Status != "completed" {
-		t.Fatal("lost native offline history")
-	}
+	controller.request("GET", resource+"?limit=1", nil, 503, nil)
 	controller.request("GET", "/nodes/"+owner.a.Store.DeviceID+"/chats/"+chat.ID, nil, 503, nil)
 	controller.request("POST", "/nodes/"+owner.a.Store.DeviceID+"/messages", map[string]string{"chatId": recent.ID, "commandId": p.NewID(), "operation": "main", "text": "must not queue"}, 503, nil)
 
@@ -699,7 +662,7 @@ func TestDirectLANQRPairAutoTrusts(t *testing.T) {
 	}
 	var lan lanclient.Client
 	host, err := lan.HostInfo(t.Context(), phone.ClientState, candidate.ID)
-	if err != nil || !host.Online || host.Node == nil || host.Node.CacheEpoch == "" {
+	if err != nil || !host.Online || host.Node == nil || !host.Node.AccessLevel.Allows(p.AccessChat) || !host.Node.Supports(p.FeaturePushNotices) {
 		t.Fatalf("QR paired controller should be immediately trusted without host approval: %+v %v", host.Node, err)
 	}
 }
@@ -727,22 +690,6 @@ func TestDirectLANBidirectionalDisconnect(t *testing.T) {
 			t.Fatalf("expected online direct host before revoke: %+v", devs)
 		}
 
-		// Start WatchNodes and confirm host untrust triggers immediate revocation detection.
-		watchCtx, cancelWatch := context.WithCancel(ctx)
-		watchDone := make(chan struct{})
-		watchRevoked := make(chan p.ClientState, 1)
-		go func() {
-			defer close(watchDone)
-			phone.WatchNodes(watchCtx, &lan, func(string) {}, nil, func(st p.ClientState) {
-				select {
-				case watchRevoked <- st:
-				default:
-				}
-			})
-		}()
-		// Give WatchNodes a brief moment to attach to /peer/v1/events.
-		time.Sleep(150 * time.Millisecond)
-
 		if _, err = f.s.Remote.Manage(ctx, remote.Management{Action: "untrust", Scope: ticket.Scope, ControllerID: phone.Membership.DeviceID}); err != nil {
 			t.Fatal(err)
 		}
@@ -753,18 +700,6 @@ func TestDirectLANBidirectionalDisconnect(t *testing.T) {
 		if !errors.As(err, &he) || he.Status != 403 || !he.Revoked {
 			t.Fatalf("expected revoked 403 from HostInfo, got %v", err)
 		}
-
-		// WatchNodes must detect revocation and invoke onRevoked.
-		select {
-		case st := <-watchRevoked:
-			if st.Membership.Hub.ID != hostID {
-				t.Fatalf("unexpected revoked host id: %s", st.Membership.Hub.ID)
-			}
-		case <-time.After(5 * time.Second):
-			t.Fatal("WatchNodes did not detect host-side disconnect")
-		}
-		cancelWatch()
-		<-watchDone
 
 		// MobileDirectory.Refresh must also drop the revoked host and notify OnRevoked.
 		devs = dir.Refresh(ctx, phone, &lan, nil)
@@ -1226,5 +1161,122 @@ func TestMobileTerminalSession(t *testing.T) {
 	got, _, err := directory.Attachment(t.Context(), args.Node, attachment.ID)
 	if err != nil || !bytes.Equal(got, raw) {
 		t.Fatalf("attachment round trip: %v", err)
+	}
+}
+
+func TestPeerPushNoticesAndAccessChatCapabilities(t *testing.T) {
+	hubDir := t.TempDir()
+	h, err := hub.Open(hubDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	if err = h.Setup("owner", "personal fixture password"); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(h.Handler(nil))
+	defer server.Close()
+
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar, Timeout: 5 * time.Second}
+	expect := func(method, path string, body, out any) {
+		t.Helper()
+		raw, _ := json.Marshal(body)
+		req, _ := http.NewRequestWithContext(t.Context(), method, server.URL+path, bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		data, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != 200 {
+			t.Fatalf("%s %s: %d %s", method, path, resp.StatusCode, data)
+		}
+		if out != nil {
+			if err := json.Unmarshal(data, out); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	expect("POST", "/api/login", map[string]string{"name": "owner", "password": "personal fixture password"}, nil)
+	var account struct{ Spaces []p.Space }
+	expect("GET", "/api/me", nil, &account)
+	spaceID := account.Spaces[0].ID
+
+	var ticket struct{ Code string }
+	expect("POST", "/api/spaces/"+spaceID+"/tickets", map[string]string{"role": "workstation"}, &ticket)
+
+	f := newFixture(t)
+	agent := f.agent("codex")
+	exposeAll := true
+	scope, err := remote.PairStore(t.Context(), f.a.Store, remote.PairConfig{
+		Hub:       server.URL,
+		Code:      ticket.Code,
+		Role:      p.Workstation,
+		Access:    p.AccessChat,
+		ExposeAll: &exposeAll,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.s.Remote = remote.Start(f.a, f.s.Works)
+	defer f.s.Remote.Close()
+
+	// 1. AccessChat Host must advertise FeaturePushNotices and MUST NOT advertise FeatureWorks / FeatureAutomations.
+	waitDescriptor := func(check func(p.NodeDescriptor) bool) p.NodeDescriptor {
+		t.Helper()
+		deadline := time.Now().Add(8 * time.Second)
+		for {
+			var devs []p.Device
+			expect("GET", "/api/spaces/"+spaceID+"/devices", nil, &devs)
+			for _, d := range devs {
+				if d.ID == f.a.Store.DeviceID && d.Online && d.Node != nil && check(*d.Node) {
+					return *d.Node
+				}
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("descriptor condition not met for %s", f.a.Store.DeviceID)
+			}
+			time.Sleep(40 * time.Millisecond)
+		}
+	}
+	chatDesc := waitDescriptor(func(n p.NodeDescriptor) bool { return n.AccessLevel == p.AccessChat })
+	if !chatDesc.Supports(p.FeaturePushNotices) {
+		t.Fatalf("expected FeaturePushNotices on descriptor: %+v", chatDesc.Features)
+	}
+	if chatDesc.Supports(p.FeatureWorks) || chatDesc.Supports(p.FeatureAutomations) {
+		t.Fatalf("AccessChat node must not advertise Works/Automations features: %+v", chatDesc.Features)
+	}
+
+	// Upgrading to AccessWorkspace enables Works & Automations feature advertisement.
+	if _, err := f.s.Remote.Manage(t.Context(), remote.Management{Scope: scope, Action: "access", AccessLevel: p.AccessWorkspace}); err != nil {
+		t.Fatal(err)
+	}
+	wsDesc := waitDescriptor(func(n p.NodeDescriptor) bool { return n.AccessLevel == p.AccessWorkspace })
+	if !wsDesc.Supports(p.FeatureWorks) || !wsDesc.Supports(p.FeatureAutomations) {
+		t.Fatalf("AccessWorkspace node should advertise Works/Automations: %+v", wsDesc.Features)
+	}
+
+	// 2. Completing a run on Host pushes push_notices directly over Stream #1 and advances last_notice_seq via ACK.
+	var seqBefore int64
+	if err := f.a.Store.DB.QueryRow("SELECT last_notice_seq FROM remote_memberships WHERE hub=? AND space=?", scope.HubID, scope.SpaceID).Scan(&seqBefore); err != nil {
+		t.Fatal(err)
+	}
+	chat := f.chat(agent)
+	run := f.send(chat.ID, "main", "", "finish and notify")
+	f.wait(run.ID, "completed")
+
+	deadline := time.Now().Add(8 * time.Second)
+	for {
+		var seqAfter int64
+		if err := f.a.Store.DB.QueryRow("SELECT last_notice_seq FROM remote_memberships WHERE hub=? AND space=?", scope.HubID, scope.SpaceID).Scan(&seqAfter); err == nil && seqAfter > seqBefore {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("Host never received push_notices_ack to advance last_notice_seq beyond %d", seqBefore)
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 }

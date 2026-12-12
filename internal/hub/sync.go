@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	p "lever/internal/remoteproto"
@@ -14,11 +15,11 @@ import (
 )
 
 type link struct {
-	checkpoint chan struct{}
-	ended      chan struct{}
-	session    tunnelmux.Session
-	ctrl       *tunnelmux.ControlConn
-	generation int64
+	ended           chan struct{}
+	session         tunnelmux.Session
+	ctrl            *tunnelmux.ControlConn
+	generation      int64
+	requireApproval atomic.Bool
 }
 
 func (l *link) send(f p.Frame) error {
@@ -67,16 +68,23 @@ func (h *Hub) disconnect(k deviceKey) {
 func (h *Hub) serveLink(parent context.Context, a principal, session tunnelmux.Session, ctrl *tunnelmux.ControlConn) {
 	k := deviceKey{a.space, a.device}
 	l := &link{
-		checkpoint: make(chan struct{}, 1),
-		ended:      make(chan struct{}),
-		session:    session,
-		ctrl:       ctrl,
+		ended:   make(chan struct{}),
+		session: session,
+		ctrl:    ctrl,
 	}
 	defer close(l.ended)
 	defer l.close()
 
+	var initialNodeRaw string
+	if h.rdb().QueryRowContext(parent, "SELECT node FROM devices WHERE space_id=? AND id=? AND revoked=0", k.space, k.device).Scan(&initialNodeRaw) == nil && initialNodeRaw != "" {
+		var initialNode p.NodeDescriptor
+		if json.Unmarshal([]byte(initialNodeRaw), &initialNode) == nil {
+			l.requireApproval.Store(initialNode.RequireApproval)
+		}
+	}
+
 	hello := p.Frame{
-		Features: []string{p.FeatureTunnel, p.FeatureHotCache, p.FeatureMailbox, p.FeatureLiveRuns, p.FeatureClearSync},
+		Features: []string{p.FeatureTunnel, p.FeatureMailbox, p.FeatureLiveRuns, p.FeaturePushNotices, p.FeatureClearSync},
 		Type:     "hello",
 		Protocol: p.Version,
 		SpaceID:  a.space,
@@ -124,7 +132,8 @@ func (h *Hub) serveLink(parent context.Context, a principal, session tunnelmux.S
 		h.notify(a.space)
 	}()
 
-	if err = h.db.QueryRow("SELECT policy FROM spaces WHERE id=?", a.space).Scan(&hello.Policy); err != nil {
+	var spaceKind string
+	if err = h.db.QueryRow("SELECT policy, kind FROM spaces WHERE id=?", a.space).Scan(&hello.Policy, &spaceKind); err != nil {
 		return
 	}
 	if l.send(hello) != nil {
@@ -138,15 +147,13 @@ func (h *Hub) serveLink(parent context.Context, a principal, session tunnelmux.S
 	if a.role.Executes() {
 		h.syncReadCursorsToHost(ctx, a, l)
 		h.syncClearedCursorsToHost(ctx, a, l)
-		wg.Add(2)
-		go func() {
-			defer wg.Done()
-			h.warmNode(ctx, k, a.user, l, session)
-		}()
-		go func() {
-			defer wg.Done()
-			h.bridgeNodeRealtime(ctx, k, a.user, session)
-		}()
+		if spaceKind == "personal" {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				h.bridgeNodeRealtime(ctx, k, a.user, l, session)
+			}()
+		}
 	}
 	wg.Add(1)
 	go func() {
@@ -198,7 +205,7 @@ func (h *Hub) serveLink(parent context.Context, a principal, session tunnelmux.S
 				if !policyChanged && prevRaw != "" {
 					var prev p.NodeDescriptor
 					if json.Unmarshal([]byte(prevRaw), &prev) == nil &&
-						(prev.AccessLevel != f.Node.AccessLevel || prev.RequireApproval != f.Node.RequireApproval || prev.CacheEpoch != f.Node.CacheEpoch) {
+						(prev.AccessLevel != f.Node.AccessLevel || prev.RequireApproval != f.Node.RequireApproval) {
 						policyChanged = true
 					}
 				}
@@ -210,13 +217,7 @@ func (h *Hub) serveLink(parent context.Context, a principal, session tunnelmux.S
 				if n, _ := result.RowsAffected(); n != 1 {
 					return
 				}
-				if _, err = h.db.ExecContext(ctx, "DELETE FROM node_hot_pages WHERE space_id=? AND device_id=? AND epoch<>?", k.space, k.device, f.Node.CacheEpoch); err != nil {
-					return
-				}
-				select {
-				case l.checkpoint <- struct{}{}:
-				default:
-				}
+				l.requireApproval.Store(f.Node.RequireApproval)
 			} else if f.Type == "node" {
 				return
 			}
@@ -225,6 +226,20 @@ func (h *Hub) serveLink(parent context.Context, a principal, session tunnelmux.S
 			}
 			h.notifyNodes()
 			h.notify(a.space)
+		case "push_notices":
+			if len(f.PushNotices) > 64 {
+				return
+			}
+			if len(f.PushNotices) > 0 {
+				if err := h.ingestPushNotices(ctx, a, f.PushNotices); err != nil {
+					return
+				}
+			}
+			if f.Version > 0 {
+				if err := l.send(p.Frame{Type: "push_notices_ack", SpaceID: k.space, DeviceID: k.device, AckSeq: f.Version}); err != nil {
+					return
+				}
+			}
 		case "live_runs":
 			if len(f.LiveRuns) > 128 {
 				return

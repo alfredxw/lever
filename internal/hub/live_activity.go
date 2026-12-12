@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"time"
 
-	"lever/internal/model"
 	"lever/internal/pushclient"
 	p "lever/internal/remoteproto"
 )
@@ -124,7 +123,6 @@ func (h *Hub) liveActivity(w http.ResponseWriter, r *http.Request, a principal) 
 	if err != nil {
 		return err
 	}
-	h.wakeUserHosts(a.space, a.user)
 	return send(w, true)
 }
 
@@ -187,31 +185,6 @@ func (h *Hub) liveActivityStart(w http.ResponseWriter, r *http.Request, a princi
 		return err
 	}
 	return send(w, true)
-}
-
-func (h *Hub) wakeUserHosts(space, user string) {
-	rows, err := h.db.Query("SELECT id FROM devices WHERE space_id=? AND user_id=? AND role!='controller' AND revoked=0", space, user)
-	if err != nil {
-		return
-	}
-	defer rows.Close()
-	var ids []string
-	for rows.Next() {
-		var id string
-		if rows.Scan(&id) == nil {
-			ids = append(ids, id)
-		}
-	}
-	h.mu.Lock()
-	for _, id := range ids {
-		if l := h.links[deviceKey{space, id}]; l != nil {
-			select {
-			case l.checkpoint <- struct{}{}:
-			default:
-			}
-		}
-	}
-	h.mu.Unlock()
 }
 
 func (h *Hub) cancelHostDisconnectTimer(k deviceKey) {
@@ -668,38 +641,6 @@ func queueLiveActivity(tx *sql.Tx, space, host, _ string, r p.Record) error {
 		return err
 	}
 	return syncUserLiveActivities(tx, space, user)
-}
-
-// Extract progress while the verified Owner page is live, before HotRun masks
-// active state for later offline reads.
-func liveRunRecords(runs []model.Run, requests []model.Request) []p.Record {
-	pending := make(map[string]int)
-	for _, q := range requests {
-		if q.Status == "pending" {
-			pending[q.RunID]++
-		}
-	}
-	out := make([]p.Record, 0, len(runs))
-	for _, r := range runs {
-		steps := 0
-		for _, it := range r.Items {
-			if it.Kind != "text" && it.Kind != "user" && it.Kind != "question" {
-				steps++
-			}
-		}
-		out = append(out, p.Record{
-			Kind:         "run",
-			ID:           r.ID,
-			SessionID:    r.SessionID,
-			ChatID:       r.ChatID,
-			CreatedAt:    r.CreatedAt,
-			Status:       r.Status,
-			StepCount:    max(r.StepCount, steps),
-			PendingCount: pending[r.ID],
-			Superseded:   r.Superseded,
-		})
-	}
-	return out
 }
 
 func (h *Hub) deliverLiveActivity(ctx context.Context) (bool, error) {

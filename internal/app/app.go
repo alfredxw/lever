@@ -65,12 +65,14 @@ type App struct {
 	scopeUsers               map[string]int
 	initializing             map[string]bool // Physical checkouts leased for setup.
 	catalogs                 map[catalogKey]*catalogEntry
+	catalogWarmCooldown      map[catalogWarmKey]time.Time
 	usages                   map[usageKey]*usageEntry
 	usageVersions            map[string]string
 	localStats               *localstats.Service
 	setups                   map[string]*providerSetup
 	cuaSetup                 *cuaDriverSetup
 	cuaInstaller             *cuaInstallerConfig
+	chromePreflight          *chromeDevToolsPreflightConfig
 	agyLogin                 terminal.Key
 	sharedSending            sync.Map
 	notesMu                  sync.Mutex
@@ -88,7 +90,11 @@ type App struct {
 	taskReminderWake         chan struct{}
 	keepAwakeWake            chan struct{}
 	preventIdleSleep         func(context.Context) (func(), error)
+	checkACPower             func(context.Context) (bool, bool)
 	keepAwakeGrace           time.Duration
+	keepAwakeRunGrace        time.Duration
+	keepAwakeStatusMu        sync.RWMutex
+	keepAwakeStatus          keepAwakeRuntimeStatus
 	preRunActive             map[string]bool
 	sessionNotifyKeys        map[string]map[string]time.Time
 	taskSync                 *taskSourceSync
@@ -125,11 +131,36 @@ type App struct {
 	runAnalytics             map[string]runAnalyticsMeta
 	cliGrantsMu              sync.Mutex
 	cliSessionGrants         map[string]bool
+	visibilityHookMu         sync.RWMutex
+	onVisibilityChanged      func()
+}
+
+// SetVisibilityChangeHook registers a callback notified when an Agent's remote
+// visibility (Archived or LocalOnly) changes so remote realtime streams and Hub
+// policy frames can invalidate promptly.
+func (a *App) SetVisibilityChangeHook(fn func()) {
+	a.visibilityHookMu.Lock()
+	a.onVisibilityChanged = fn
+	a.visibilityHookMu.Unlock()
+}
+
+func (a *App) notifyVisibilityChanged() {
+	a.visibilityHookMu.RLock()
+	fn := a.onVisibilityChanged
+	a.visibilityHookMu.RUnlock()
+	if fn != nil {
+		fn()
+	}
 }
 
 // Open opens the application state directory and manages provider executions in-process.
 func Open(dir string) (*App, error) {
-	s, err := store.Open(dir)
+	return OpenWithOptions(dir, store.OpenOptions{})
+}
+
+// OpenWithOptions opens the application state directory with store open options.
+func OpenWithOptions(dir string, storeOpts store.OpenOptions) (*App, error) {
+	s, err := store.OpenWithOptions(dir, storeOpts)
 	if err != nil {
 		return nil, err
 	}
@@ -138,7 +169,7 @@ func Open(dir string) (*App, error) {
 	ctx = provider.WithStateDir(ctx, dir)
 	a := &App{
 		Store: s, ctx: ctx, cancel: cancel, active: map[string]*execution{},
-		localStats:   localstats.NewService(s.DB, dir),
+		localStats:   localstats.NewService(s.ReadDB(), dir),
 		taskAdapters: builtin.TaskSourceAdapters(), taskSyncWake: make(chan struct{}, 1), taskQueueWake: make(chan struct{}, 1), taskReminderWake: make(chan struct{}, 1),
 		keepAwakeWake: make(chan struct{}, 1), preRunActive: map[string]bool{}, sessionNotifyKeys: map[string]map[string]time.Time{},
 		eventAdapters: builtin.EventSourceAdapters(), resourceAdapters: map[[2]string]plugin.ResourceSourceAdapter{}, personal: make(map[string]*personalWorker), pluginPreviews: make(map[string]*packagePreview), viewActionSem: make(map[string]chan struct{}),
@@ -348,6 +379,7 @@ ORDER BY r.sequence`)
 	if err != nil {
 		return o, err
 	}
+	o.KeepAwakeSettings = a.enrichKeepAwakeStatus(o.KeepAwakeSettings)
 	o.ChangeActionSettings, err = changeActionSettings(ctx, tx)
 	if err != nil {
 		return o, err
@@ -534,6 +566,7 @@ func (a *App) saveAgentLocked(ctx context.Context, agent model.Agent, afterSave 
 		p.Skills[i] = canonical
 	}
 	var profileChanged bool
+	var visibilityChanged bool
 	err = a.Store.Write(ctx, func(tx *sql.Tx) error {
 		checkAvatarImage := agent.Avatar != nil && agent.Avatar.Kind == "image"
 		if !creating {
@@ -545,6 +578,7 @@ func (a *App) saveAgentLocked(ctx context.Context, agent model.Agent, afterSave 
 				return conflict("Profile changed elsewhere. Reload before saving.")
 			}
 			profileChanged = store.JSON(old.Profile) != store.JSON(agent.Profile) || old.Archived != agent.Archived
+			visibilityChanged = old.Archived != agent.Archived || old.LocalOnly != agent.LocalOnly
 			if !available && old.Profile.Provider != p.Provider {
 				return invalid("Runtime is disabled")
 			}
@@ -613,6 +647,9 @@ func (a *App) saveAgentLocked(ctx context.Context, agent model.Agent, afterSave 
 	if err == nil {
 		if profileChanged {
 			a.evictRuntimeSessions(provider.EvictFilter{AgentID: agent.ID})
+		}
+		if visibilityChanged {
+			a.notifyVisibilityChanged()
 		}
 		a.wakeTaskQueue()
 		if creating {
@@ -1694,6 +1731,9 @@ EXISTS(SELECT 1 FROM runs WHERE session_id=? AND status='queued')`, session.ID, 
 		switch {
 		case sourceRun != nil && (editing.ID == "" || editing.SessionID == session.ID):
 			run.AutomationID, run.Quiet = sourceRun.AutomationID, sourceRun.Quiet
+			run.QuietFailure = sourceRun.QuietFailure
+			run.LocalDelegation = sourceRun.LocalDelegation
+			run.DisableWriteTools = sourceRun.DisableWriteTools
 			run.MemoryReview, run.MemoryReviewCeiling = sourceRun.MemoryReview, sourceRun.MemoryReviewCeiling
 			run.Task, err = taskForReplay(ctx, tx, sourceRun, chat.TaskID, session.Kind)
 			if err != nil {
@@ -1775,7 +1815,7 @@ EXISTS(SELECT 1 FROM runs WHERE session_id=? AND status='queued')`, session.ID, 
 				if err := replaceRunDependencyTarget(ctx, tx, origin.retry.ID, run.ID); err != nil {
 					return err
 				}
-				if _, err := tx.ExecContext(ctx, "UPDATE delegation_runs SET child_run_id=? WHERE child_run_id=?", run.ID, origin.retry.ID); err != nil {
+				if err := replaceDelegationRunID(ctx, tx, origin.retry.ID, run.ID); err != nil {
 					return err
 				}
 			}
@@ -2141,15 +2181,26 @@ func (a *App) stopInactiveLocked(ctx context.Context, runID string, pause bool) 
 	}
 	if !pause && run.Status == "failed" && run.AutoRetryAt != "" {
 		a.cancelAutoRetryTimerLocked(runID)
-		return a.Store.Write(ctx, func(tx *sql.Tx) error {
-			latest, err := store.Get[model.Run](ctx, tx, "SELECT data FROM runs WHERE id=?", runID)
+		var latest model.Run
+		cleared := false
+		err := a.Store.Write(ctx, func(tx *sql.Tx) error {
+			var err error
+			latest, err = store.Get[model.Run](ctx, tx, "SELECT data FROM runs WHERE id=?", runID)
 			if err != nil {
 				return err
 			}
+			if latest.AutoRetryAt == "" && latest.AutoRetryReason == "" {
+				return nil
+			}
 			latest.AutoRetryAt = ""
 			latest.AutoRetryReason = ""
+			cleared = true
 			return store.SaveRun(tx, latest)
 		})
+		if err == nil && cleared && latest.Status == "failed" {
+			a.onDelegatedChildFinishedLocked(latest)
+		}
+		return err
 	}
 	if !pause && model.Active(run.Status) {
 		return a.reconcileOrphanedRunLocked(ctx, runID)

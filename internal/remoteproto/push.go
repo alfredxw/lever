@@ -11,6 +11,7 @@ import (
 type PushRegistration struct {
 	Token                    string  `json:"token"`
 	Key                      []byte  `json:"key"`
+	Platform                 string  `json:"platform,omitempty"`
 	Environment              string  `json:"environment,omitempty"`
 	Locale                   string  `json:"locale,omitempty"`
 	SilenceWhenDesktopActive *bool   `json:"silenceWhenDesktopActive,omitempty"`

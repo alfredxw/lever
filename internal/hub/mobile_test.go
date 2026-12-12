@@ -13,7 +13,6 @@ import (
 	"testing"
 
 	"github.com/sideshow/apns2"
-	"lever/internal/model"
 	"lever/internal/pushclient"
 	p "lever/internal/remoteproto"
 )
@@ -64,45 +63,10 @@ func TestMobileArchiveAndPush(t *testing.T) {
 		t.Fatal(err)
 	}
 	a := principal{device: host.Membership.DeviceID, user: user, space: space, token: p.Digest([]byte(host.Membership.Token))}
-	epoch := p.NewID()
-	if _, err := h.db.Exec("UPDATE devices SET node=json_object('cacheEpoch',?) WHERE space_id=? AND id=?", epoch, space, a.device); err != nil {
-		t.Fatal(err)
-	}
 	chatID := p.NewID()
 	topicID := p.NewID()
 	runID := p.NewID()
 	reqID := p.NewID()
-	source := "chats/" + chatID
-	saveHot := func(chat model.ChatView, notice *p.Record) {
-		t.Helper()
-		raw, err := json.Marshal(chat)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := write(h.db, func(tx *sql.Tx) error {
-			if _, err := tx.Exec("INSERT OR REPLACE INTO node_hot_pages(space_id,device_id,path,epoch,revision,data) VALUES(?,?,?,?,1,?)",
-				space, a.device, source, epoch, string(raw)); err != nil {
-				return err
-			}
-			if notice != nil {
-				return h.queuePagePush(tx, a, *notice, source)
-			}
-			return nil
-		}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	overviewRaw, _ := json.Marshal(model.Overview{
-		Chats:         []model.Chat{{ID: chatID, Title: "private fixture title"}},
-		Conversations: []model.Conversation{{ID: topicID, ChatID: chatID, Kind: "topic"}},
-	})
-	if _, err := h.db.Exec("INSERT OR REPLACE INTO node_hot_pages(space_id,device_id,path,epoch,revision,data) VALUES(?,?,?,?,1,?)",
-		space, a.device, "overview", epoch, string(overviewRaw)); err != nil {
-		t.Fatal(err)
-	}
-	run := model.Run{ID: runID, ChatID: chatID, SessionID: topicID, Status: "running"}
-	request := model.Request{ID: reqID, ChatID: chatID, SessionID: topicID, RunID: runID, Status: "pending", Detail: "secret command and local path"}
-	saveHot(model.ChatView{Runs: []model.Run{run}}, nil)
 	if err := write(h.db, func(tx *sql.Tx) error {
 		if err := recordLiveRun(tx, space, a.device, p.Record{Kind: "run", ID: runID, ChatID: chatID, SessionID: topicID, Status: "running"}); err != nil {
 			return err
@@ -114,16 +78,16 @@ func TestMobileArchiveAndPush(t *testing.T) {
 	t.Run("live activity token progress and privacy", func(t *testing.T) {
 		testLiveActivityDelivery(t, h, device(p.Controller, "ios"), a, p.Record{Kind: "run", ID: runID, ChatID: chatID, SessionID: topicID, Status: "running"})
 	})
-	topicSource := "sessions/" + topicID + "/runs"
-	reqRec := p.Record{Kind: "request", ID: reqID, ChatID: chatID, SessionID: topicID, RunID: runID, Status: "pending"}
-	topicPageRaw, _ := json.Marshal(model.ChatView{Runs: []model.Run{run}, Requests: []model.Request{request}})
-	if err := write(h.db, func(tx *sql.Tx) error {
-		if _, err := tx.Exec("INSERT OR REPLACE INTO node_hot_pages(space_id,device_id,path,epoch,revision,data) VALUES(?,?,?,?,1,?)",
-			space, a.device, topicSource, epoch, string(topicPageRaw)); err != nil {
-			return err
-		}
-		return h.queuePagePush(tx, a, reqRec, topicSource)
-	}); err != nil {
+	if err := h.ingestPushNotices(t.Context(), a, []p.PushNoticeEvent{{
+		EventID:      "req:" + reqID,
+		Kind:         "request",
+		SubKind:      "approval",
+		ChatID:       chatID,
+		SessionID:    topicID,
+		RunID:        runID,
+		RequestID:    reqID,
+		SessionTitle: "private fixture title",
+	}}); err != nil {
 		t.Fatal(err)
 	}
 	next := func(want bool) {
@@ -155,7 +119,7 @@ func TestMobileArchiveAndPush(t *testing.T) {
 	if err != nil || n.ChatID != chatID || n.SessionID != topicID || n.RequestID != reqID || n.RunID != runID || n.HubID != h.identity.ID || n.SpaceID != space || msg.Message.Token != sub.Token || msg.Message.Notification["body"] == "" {
 		t.Fatal(n, err)
 	}
-	for _, s := range []string{reqID, request.Detail, "private fixture title", chatID} {
+	for _, s := range []string{reqID, "private fixture title", chatID} {
 		if bytes.Contains(posted, []byte(s)) {
 			t.Fatal("private routing or content in push")
 		}
@@ -163,28 +127,21 @@ func TestMobileArchiveAndPush(t *testing.T) {
 	if _, err := p.OpenPush(msg.Message.Data.Lever, make([]byte, 32)); err == nil {
 		t.Fatal("different phone opened alert")
 	}
-	t.Run("native hot page and revoked visibility", func(t *testing.T) {
-		native := model.Run{ID: p.NewID(), ChatID: p.NewID(), SessionID: p.NewID(), Status: "completed"}
-		nativeSource := "chats/" + native.ChatID
-		data, err := json.Marshal(model.ChatView{Runs: []model.Run{native}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err = h.db.Exec("UPDATE devices SET node=json_object('cacheEpoch',?) WHERE space_id=? AND id=?", epoch, space, a.device); err != nil {
-			t.Fatal(err)
-		}
-		if _, err = h.db.Exec("INSERT INTO node_hot_pages(space_id,device_id,path,epoch,revision,data) VALUES(?,?,?,?,1,?)", space, a.device, nativeSource, epoch, string(data)); err != nil {
-			t.Fatal(err)
-		}
-		enqueue := func() {
+	t.Run("direct push notice and revoked host suppression", func(t *testing.T) {
+		nativeRunID, nativeChatID := p.NewID(), p.NewID()
+		enqueue := func(eventID string) {
 			t.Helper()
-			if err := write(h.db, func(tx *sql.Tx) error {
-				return h.queuePagePush(tx, a, p.Record{Kind: "run", ID: native.ID, ChatID: native.ChatID, Status: native.Status}, nativeSource)
-			}); err != nil {
+			if err := h.ingestPushNotices(t.Context(), a, []p.PushNoticeEvent{{
+				EventID: eventID,
+				Kind:    "result",
+				SubKind: "completed",
+				ChatID:  nativeChatID,
+				RunID:   nativeRunID,
+			}}); err != nil {
 				t.Fatal(err)
 			}
 		}
-		enqueue()
+		enqueue("run:" + nativeRunID + ":1")
 		posted = nil
 		if more, err := h.deliverNext(t.Context()); err != nil || !more {
 			t.Fatal(more, err)
@@ -193,11 +150,11 @@ func TestMobileArchiveAndPush(t *testing.T) {
 			t.Fatal(err)
 		}
 		notice, err := p.OpenPush(msg.Message.Data.Lever, sub.Key)
-		if err != nil || notice.RunID != native.ID || notice.ChatID != native.ChatID {
+		if err != nil || notice.RunID != nativeRunID || notice.ChatID != nativeChatID {
 			t.Fatal(notice, err)
 		}
-		enqueue()
-		if _, err := h.db.Exec("UPDATE devices SET node='' WHERE space_id=? AND id=?", space, a.device); err != nil {
+		enqueue("run:" + nativeRunID + ":2")
+		if _, err := h.db.Exec("UPDATE devices SET revoked=1 WHERE space_id=? AND id=?", space, a.device); err != nil {
 			t.Fatal(err)
 		}
 		posted = nil
@@ -205,26 +162,22 @@ func TestMobileArchiveAndPush(t *testing.T) {
 			t.Fatal(more, err)
 		}
 		if len(posted) != 0 {
-			t.Fatal("delivered after Owner revoked access")
+			t.Fatal("delivered after Host was revoked")
 		}
-		// Restore cacheEpoch for subsequent sub-checks.
-		if _, err = h.db.Exec("UPDATE devices SET node=json_object('cacheEpoch',?) WHERE space_id=? AND id=?", epoch, space, a.device); err != nil {
+		if _, err := h.db.Exec("UPDATE devices SET revoked=0 WHERE space_id=? AND id=?", space, a.device); err != nil {
 			t.Fatal(err)
 		}
 	})
-	// Answered request should not be delivered.
-	saveHot(model.ChatView{Runs: []model.Run{run}, Requests: []model.Request{request}}, &reqRec)
-	request.Status = "answered"
-	saveHot(model.ChatView{Runs: []model.Run{run}, Requests: []model.Request{request}}, nil)
-	posted = nil
-	next(true)
-	next(false)
-	if len(posted) != 0 {
-		t.Fatal("answered card was delivered")
+	if err := h.ingestPushNotices(t.Context(), a, []p.PushNoticeEvent{{
+		EventID:   "run:" + runID + ":completed",
+		Kind:      "result",
+		SubKind:   "completed",
+		ChatID:    chatID,
+		SessionID: topicID,
+		RunID:     runID,
+	}}); err != nil {
+		t.Fatal(err)
 	}
-	run.Status = "completed"
-	doneRec := p.Record{Kind: "run", ID: runID, ChatID: chatID, SessionID: topicID, Status: "completed"}
-	saveHot(model.ChatView{Runs: []model.Run{run}}, &doneRec)
 	status = 404
 	next(true)
 	next(false)

@@ -275,8 +275,21 @@ type GuardrailSettings struct {
 	Enabled bool `json:"enabled"`
 }
 
+type KeepAwakeMode string
+
+const (
+	KeepAwakeOff      KeepAwakeMode = "off"
+	KeepAwakeActive   KeepAwakeMode = "active"
+	KeepAwakeRemoteAC KeepAwakeMode = "remote_ac"
+	KeepAwakeAlways   KeepAwakeMode = "always"
+)
+
 type KeepAwakeSettings struct {
-	Enabled bool `json:"enabled"`
+	Enabled   bool          `json:"enabled"`
+	Mode      KeepAwakeMode `json:"mode,omitempty" tstype:"'off' | 'active' | 'remote_ac' | 'always'"`
+	Active    bool          `json:"active,omitempty"`
+	Reason    string        `json:"reason,omitempty"`
+	OnACPower *bool         `json:"onAcPower,omitempty"`
 }
 
 // RunGuardrail records why Lever's runtime watchdog stopped or paused a run.
@@ -653,6 +666,7 @@ type MCPProbeResult struct {
 	OK              bool             `json:"ok"`
 	ProbedAt        string           `json:"probedAt"`
 	Error           string           `json:"error,omitempty"`
+	ErrorCode       string           `json:"errorCode,omitempty" tstype:"'chrome_macos_permission' | 'chrome_remote_debugging_off' | ''"`
 	ToolCount       int              `json:"toolCount"`
 	EstimatedTokens int              `json:"estimatedTokens"`
 	Tools           []MCPToolSummary `json:"tools,omitempty"`
@@ -742,6 +756,7 @@ type AutomationEnvironment struct {
 	OS                     string `json:"os"`
 	Arch                   string `json:"arch,omitempty"`
 	NpxAvailable           bool   `json:"npxAvailable"`
+	MacHostApp             string `json:"macHostApp,omitempty"`
 	CuaDriverAvailable     bool   `json:"cuaDriverAvailable"`
 	CuaDriverInstallable   bool   `json:"cuaDriverInstallable,omitempty"`
 	CuaDriverInstallReason string `json:"cuaDriverInstallReason,omitempty" tstype:"'unsupported_platform' | 'applications_not_writable' | 'missing_shell_tools' | ''"`
@@ -1078,6 +1093,7 @@ type Run struct {
 	MemoryReviewCeiling     int64          `json:"memoryReviewCeiling,omitempty"`
 	Quiet                   bool           `json:"quiet,omitempty"`
 	QuietFailure            bool           `json:"quietFailure,omitempty"`
+	CustomNotified          bool           `json:"customNotified,omitempty"` // Run emitted a custom lever run notify alert; skip redundant generic completion alert.
 	LocalDelegation         bool           `json:"localDelegation,omitempty"`
 	DisableWriteTools       bool           `json:"disableWriteTools,omitempty"`
 	Task                    *RunTask       `json:"task,omitempty"`
@@ -1784,18 +1800,6 @@ type ScreenShareStatus struct {
 	Port      int    `json:"port"`
 	Banner    string `json:"banner,omitempty"`
 	OS        string `json:"os"`
-}
-
-type SandboxSettings struct {
-	AgentSandbox  bool `json:"agentSandbox"`
-	PluginSandbox bool `json:"pluginSandbox"`
-}
-
-type SandboxStatus struct {
-	Supported bool            `json:"supported"`
-	Backend   string          `json:"backend"`
-	Detail    string          `json:"detail,omitempty"`
-	Settings  SandboxSettings `json:"settings"`
 }
 
 type ScriptDecisionOption struct {

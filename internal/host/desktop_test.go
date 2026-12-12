@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"lever/internal/sqlitedb"
 )
 
 func TestServeDesktopDetachesStdout(t *testing.T) {
@@ -319,5 +321,40 @@ func TestConnectDesktopPreservesResidentBackendOnVersionMismatch(t *testing.T) {
 	defer desktop.Close()
 	if !desktop.resident {
 		t.Fatal("expected resident flag on desktop pairing")
+	}
+}
+
+func TestWaitDesktopStartupExtendsTimeoutDuringMigrations(t *testing.T) {
+	read, write := io.Pipe()
+	defer read.Close()
+
+	go func() {
+		defer write.Close()
+		enc := json.NewEncoder(write)
+		for step := 1; step <= 3; step++ {
+			time.Sleep(35 * time.Millisecond)
+			_ = enc.Encode(desktopStartup{
+				Migrating: true,
+				Step:      step,
+				Total:     3,
+				Version:   step + 5,
+				Name:      fmt.Sprintf("step_%d", step),
+			})
+		}
+		time.Sleep(35 * time.Millisecond)
+		_ = enc.Encode(desktopStartup{})
+	}()
+
+	// Total elapsed (~140ms) exceeds the per-step timeout (80ms), so success
+	// proves each migrating frame resets the readiness watchdog.
+	var seen []sqlitedb.MigrationProgress
+	err := waitDesktopStartup(read, 80*time.Millisecond, func(p sqlitedb.MigrationProgress) {
+		seen = append(seen, p)
+	})
+	if err != nil {
+		t.Fatalf("waitDesktopStartup failed despite migration progress: %v", err)
+	}
+	if len(seen) != 3 || seen[0].Step != 1 || seen[2].Step != 3 || seen[2].Total != 3 {
+		t.Fatalf("unexpected migration progress callbacks: %+v", seen)
 	}
 }

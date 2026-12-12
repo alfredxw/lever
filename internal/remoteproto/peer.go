@@ -92,11 +92,6 @@ type NodeOverview struct {
 	Cursor               int64                       `json:"cursor"`
 	SyncCursor           *model.SyncCursor           `json:"syncCursor,omitempty"`
 }
-type CacheIndex struct {
-	NodeOverview
-	Revisions        map[string]int64 `json:"revisions"`
-	SessionRevisions map[string]int64 `json:"sessionRevisions,omitempty"`
-}
 
 func (v *NodeOverview) TagResources() {
 	for i := range v.Agents {

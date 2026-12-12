@@ -311,6 +311,9 @@ func respond(w http.ResponseWriter, v any, err error) {
 		} else if errors.Is(err, workspace.ErrFileConflict) {
 			status = http.StatusConflict
 			body["code"] = "file_conflict"
+		} else if errors.Is(err, workspace.ErrCloudOnly) {
+			status = http.StatusConflict
+			body["code"] = "file_cloud_only"
 		} else if errors.Is(err, workspace.ErrDirectory) {
 			status = http.StatusBadRequest
 			body["code"] = "file_is_directory"
@@ -864,19 +867,6 @@ func (s *Server) routes(mux *http.ServeMux) {
 			return
 		}
 		v, err := a.SaveChangeActionSettings(r.Context(), in)
-		respond(w, v, err)
-	})
-	mux.HandleFunc("GET /api/settings/sandbox", func(w http.ResponseWriter, r *http.Request) {
-		v, err := a.SandboxStatus(r.Context())
-		respond(w, v, err)
-	})
-	mux.HandleFunc("PUT /api/settings/sandbox", func(w http.ResponseWriter, r *http.Request) {
-		var in model.SandboxSettings
-		if err := read(w, r, &in); err != nil {
-			respond(w, nil, err)
-			return
-		}
-		v, err := a.SaveSandboxSettings(r.Context(), in)
 		respond(w, v, err)
 	})
 	mux.HandleFunc("GET /api/settings/starred-models", func(w http.ResponseWriter, r *http.Request) {
@@ -1453,17 +1443,7 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 			e.Run = &run
 		}
 	}}
-	if r.URL.Query().Get("scope") == "local" {
-		eventstream.Serve(w, r, s.App.Store, nil, view)
-		return
-	}
-	eventstream.Merge(w, r, id, nil, func(ctx context.Context) map[string]eventstream.Source {
-		sources := s.Remote.EventSources(ctx, options)
-		if r.URL.Query().Get("scope") != "remote" {
-			sources[id] = eventstream.Local(s.App.Store, options, view)
-		}
-		return sources
-	})
+	eventstream.Serve(w, r, s.App.Store, nil, view)
 }
 
 func readUploadChunk(w http.ResponseWriter, r *http.Request) ([]byte, error) {

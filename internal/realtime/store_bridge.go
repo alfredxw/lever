@@ -45,6 +45,7 @@ func WatchStore(
 	ctx context.Context,
 	st *store.Store,
 	hasListeners func() bool,
+	onSkipped func(),
 	onLive func(model.Event),
 	onBatch func(events []model.Event, reset bool, cursor int64),
 ) {
@@ -88,6 +89,9 @@ func WatchStore(
 			}
 		}
 		if hasListeners != nil && !hasListeners() {
+			if (page.Reset || len(page.Events) > 0) && onSkipped != nil {
+				onSkipped()
+			}
 			cursor = page.Cursor
 			hydrateFailures = 0
 			if page.Full {
@@ -146,6 +150,18 @@ func WatchStore(
 	}
 }
 
+func clipOverviewRunes(s string, maxLen int) string {
+	s = strings.TrimSpace(s)
+	if maxLen <= 0 || s == "" {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= maxLen {
+		return s
+	}
+	return string(runes[:maxLen-1]) + "…"
+}
+
 func overviewSignal(e model.Event) model.Event {
 	out := model.Event{
 		Type:            e.Type,
@@ -161,6 +177,12 @@ func overviewSignal(e model.Event) model.Event {
 		Conversation:    e.Conversation,
 		TaskNoteID:      e.TaskNoteID,
 		TaskNoteVersion: e.TaskNoteVersion,
+	}
+	if e.ScriptNotification != nil {
+		n := *e.ScriptNotification
+		n.Title = clipOverviewRunes(n.Title, 240)
+		n.Body = clipOverviewRunes(n.Body, 400)
+		out.ScriptNotification = &n
 	}
 	if e.Run != nil && !e.Run.Superseded {
 		out.RunStatus = e.Run.Status
@@ -238,13 +260,45 @@ func BridgeStore(ctx context.Context, st *store.Store, broker *Broker, opts Brid
 		}
 	}
 
-	WatchStore(ctx, st, nil, onLive, onBatch)
+	WatchStore(ctx, st, nil, nil, onLive, onBatch)
 }
 
 // RouteRemoteEvent routes an already-hydrated, policy-filtered remote node event
 // onto Centrifuge channels for nodeID with bounded recovery history.
 func RouteRemoteEvent(broker *Broker, nodeID string, e model.Event) {
 	RouteRemoteEventWithOptions(broker, nodeID, e, true)
+}
+
+// RouteRemoteEventTo invokes emit for each channel that a remote node event
+// should be published to, preserving identical routing across Centrifuge and
+// web-e2ee-v1 sessions.
+func RouteRemoteEventTo(nodeID string, e model.Event, emit func(channel string, ev model.Event, retainHistory bool)) {
+	if nodeID == "" || emit == nil {
+		return
+	}
+	e.NodeID = nodeID
+	if e.Type == "run-progress" {
+		if e.ChatID != "" {
+			emit(NodeLiveChannel(nodeID, e.ChatID), e, false)
+		}
+		return
+	}
+	if e.Type == "reset" {
+		emit(NodeOverviewChannel(nodeID), e, true)
+		emit(NodeWorksChannel(nodeID), e, true)
+		return
+	}
+	if e.ChatID != "" {
+		emit(NodeChatChannel(nodeID, e.ChatID), e, true)
+		emit(NodeOverviewChannel(nodeID), overviewSignal(e), true)
+		if worksEventSet[e.Type] {
+			emit(NodeWorksChannel(nodeID), e, true)
+		}
+		return
+	}
+	if worksEventSet[e.Type] {
+		emit(NodeWorksChannel(nodeID), e, true)
+	}
 }
 
 // RouteRemoteEventWithOptions routes a remote node event onto Centrifuge channels.
@@ -255,31 +309,11 @@ func RouteRemoteEventWithOptions(broker *Broker, nodeID string, e model.Event, r
 	if broker == nil || nodeID == "" {
 		return
 	}
-	pub := broker.Publish
-	if !retainHistory {
-		pub = broker.PublishNoHistory
-	}
-	e.NodeID = nodeID
-	if e.Type == "run-progress" {
-		if e.ChatID != "" {
-			_, _ = broker.PublishNoHistory(NodeLiveChannel(nodeID, e.ChatID), e)
+	RouteRemoteEventTo(nodeID, e, func(channel string, ev model.Event, retain bool) {
+		if retainHistory && retain {
+			_, _ = broker.Publish(channel, ev)
+		} else {
+			_, _ = broker.PublishNoHistory(channel, ev)
 		}
-		return
-	}
-	if e.Type == "reset" {
-		_, _ = pub(NodeOverviewChannel(nodeID), e)
-		_, _ = pub(NodeWorksChannel(nodeID), e)
-		return
-	}
-	if e.ChatID != "" {
-		_, _ = pub(NodeChatChannel(nodeID, e.ChatID), e)
-		_, _ = pub(NodeOverviewChannel(nodeID), overviewSignal(e))
-		if worksEventSet[e.Type] {
-			_, _ = pub(NodeWorksChannel(nodeID), e)
-		}
-		return
-	}
-	if worksEventSet[e.Type] {
-		_, _ = pub(NodeWorksChannel(nodeID), e)
-	}
+	})
 }

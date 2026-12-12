@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -15,9 +16,9 @@ import (
 
 	cgo "github.com/centrifugal/centrifuge-go"
 	"lever/internal/model"
+	"lever/internal/pushclient"
 	"lever/internal/realtime"
 	p "lever/internal/remoteproto"
-	"lever/internal/syncrpc"
 	"lever/internal/tunnelmux"
 )
 
@@ -217,7 +218,7 @@ func TestHubCentrifugeFanOutAndDeviceTokenAuth(t *testing.T) {
 	defer bridgeCancel()
 	var ownerUser string
 	_ = h.db.QueryRow("SELECT user_id FROM devices WHERE space_id=? AND id=?", key.space, key.device).Scan(&ownerUser)
-	go h.bridgeNodeRealtime(bridgeCtx, key, ownerUser, tunnel)
+	go h.bridgeNodeRealtime(bridgeCtx, key, ownerUser, &link{}, tunnel)
 	close(streamReady)
 
 	select {
@@ -264,7 +265,7 @@ func TestHubCentrifugeFanOutAndDeviceTokenAuth(t *testing.T) {
 
 	bridgeCtx2, bridgeCancel2 := context.WithCancel(t.Context())
 	defer bridgeCancel2()
-	go h.bridgeNodeRealtime(bridgeCtx2, key, ownerUser, tunnel2)
+	go h.bridgeNodeRealtime(bridgeCtx2, key, ownerUser, &link{}, tunnel2)
 
 	select {
 	case q := <-gotQueryCh:
@@ -284,124 +285,110 @@ func TestHubCentrifugeFanOutAndDeviceTokenAuth(t *testing.T) {
 	}
 }
 
-type signedHubHTTPClient struct {
-	st   p.ClientState
-	base *http.Client
-}
+func TestHubOfflineNodeReturns503WithoutHotCache(t *testing.T) {
+	_, _, phone, key, _ := setupHubParityFixture(t)
 
-func (c signedHubHTTPClient) Do(req *http.Request) (*http.Response, error) {
-	var body []byte
-	if req.Body != nil {
-		body, _ = io.ReadAll(req.Body)
-		req.Body.Close()
-		req.Body = io.NopCloser(strings.NewReader(string(body)))
+	for _, target := range []struct {
+		method string
+		path   string
+		body   any
+	}{
+		{http.MethodGet, phone.SpacePath() + "/nodes/" + key.device + "/overview", nil},
+		{http.MethodGet, phone.SpacePath() + "/nodes/" + key.device + "/chats/chat-off", nil},
+		{http.MethodPost, phone.SpacePath() + "/nodes/" + key.device + "/messages", map[string]string{"commandId": "cmd-offline"}},
+	} {
+		err := phone.Do(t.Context(), target.method, target.path, target.body, nil)
+		var he *p.HTTPError
+		if !errors.As(err, &he) || he.Status != http.StatusServiceUnavailable {
+			t.Fatalf("%s %s offline = %v, want 503", target.method, target.path, err)
+		}
 	}
-	p.Sign(req, c.st.Membership.Token, c.st.Key, body)
-	return c.base.Do(req)
 }
 
-func TestHubOfflineConnectRPCHotCacheParity(t *testing.T) {
+func TestHubDirectPushNoticesSubKindsAndGuardrailDelivery(t *testing.T) {
+	h, _, phone, key, _ := setupHubParityFixture(t)
+	var user string
+	if err := h.db.QueryRow("SELECT user_id FROM devices WHERE space_id=? AND id=?", key.space, key.device).Scan(&user); err != nil {
+		t.Fatal(err)
+	}
+	var delivered []p.PushNotice
+	sealKey := make([]byte, 32)
+	_, _ = rand.Read(sealKey)
+	fcm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Message struct {
+				Data struct{ Lever string } `json:"data"`
+			} `json:"message"`
+		}
+		if json.NewDecoder(r.Body).Decode(&body) == nil {
+			if n, err := p.OpenPush(body.Message.Data.Lever, sealKey); err == nil {
+				delivered = append(delivered, n)
+			}
+		}
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte(`{"name":"ok"}`))
+	}))
+	defer fcm.Close()
+	h.push = &pushclient.Providers{Android: fcm.Client(), FCMURL: fcm.URL, Firebase: &p.FirebaseClient{ProjectID: "test"}}
+
+	// Flip phone platform to android so FCM provider accepts it.
+	if _, err := h.db.Exec("UPDATE devices SET platform='android' WHERE space_id=? AND id=?", key.space, phone.Membership.DeviceID); err != nil {
+		t.Fatal(err)
+	}
+	if err := phone.Do(t.Context(), "PUT", phone.SpacePath()+"/push", p.PushRegistration{
+		Token:  p.Token(),
+		Key:    sealKey,
+		Locale: "zh-CN",
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	hostPrincipal := principal{space: key.space, device: key.device, user: user, role: p.Workstation}
+	if err := h.ingestPushNotices(t.Context(), hostPrincipal, []p.PushNoticeEvent{
+		{
+			EventID:      "run:r-loop:paused",
+			Kind:         "failure",
+			SubKind:      "guardrail_loop_paused",
+			ChatID:       "chat-1",
+			RunID:        "r-loop",
+			AgentName:    "Coder",
+			SessionTitle: "Debug Loop",
+		},
+		{
+			EventID:      "notice:n-watch-1",
+			Kind:         "result",
+			SubKind:      "script_notice",
+			ChatID:       "chat-1",
+			SessionID:    "topic-1",
+			Title:        "CI Passed · all green",
+			AgentName:    "Coder",
+			SessionTitle: "Release",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		more, err := h.deliverNext(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !more {
+			break
+		}
+	}
+	if len(delivered) != 2 {
+		t.Fatalf("expected 2 delivered push notices, got %d (%+v)", len(delivered), delivered)
+	}
+	if delivered[0].Kind != "failure" || !strings.Contains(delivered[0].Summary, "自动暂停") {
+		t.Fatalf("unexpected guardrail pause notice: %+v", delivered[0])
+	}
+	if delivered[1].Kind != "result" || delivered[1].SubKind != "script_notice" || delivered[1].NoticeID != "n-watch-1" || delivered[1].Summary != "CI Passed · all green" || delivered[1].SessionID != "topic-1" {
+		t.Fatalf("unexpected script notice: %+v", delivered[1])
+	}
+}
+
+func TestHubClearedCursorBidirectionalSync(t *testing.T) {
 	h, api, phone, key, _ := setupHubParityFixture(t)
-
-	// Mark node as having hot cache epoch and seed offline hot pages without an active tunnel.
-	desc := p.NodeDescriptor{
-		NodeID:                key.device,
-		Name:                  "Offline Mac",
-		ProtocolVersion:       p.Version,
-		MinCompatibleProtocol: p.Version,
-		Features:              []string{p.FeaturePeer, p.FeatureHotCache},
-		CacheEpoch:            "ep-offline-1",
-		AccessLevel:           p.AccessWorkspace,
-	}
-	rawDesc, _ := json.Marshal(desc)
-	if _, err := h.db.Exec("UPDATE devices SET node=? WHERE space_id=? AND id=?", string(rawDesc), key.space, key.device); err != nil {
-		t.Fatal(err)
-	}
-	ov := p.NodeOverview{
-		Node:       desc,
-		Cursor:     42,
-		SyncCursor: &model.SyncCursor{Epoch: "ep-offline-1", Sequence: 42},
-		Chats:      []model.Chat{{ID: "chat-off", Title: "Offline Cached Chat"}},
-	}
-	rawOv, _ := json.Marshal(ov)
-	chatView := model.ChatView{
-		Chat:       model.Chat{ID: "chat-off", Title: "Offline Cached Chat"},
-		Cursor:     42,
-		SyncCursor: &model.SyncCursor{Epoch: "ep-offline-1", Sequence: 42},
-		Entries: []model.TimelineEntry{
-			{Kind: "run", RunID: "r1", Sequence: 10},
-			{Kind: "run", RunID: "r2", Sequence: 11},
-		},
-		Runs: []model.Run{
-			{ID: "r1", ChatID: "chat-off", Sequence: 10, Status: "completed"},
-			{ID: "r2", ChatID: "chat-off", Sequence: 11, Status: "completed"},
-		},
-	}
-	rawChat, _ := json.Marshal(chatView)
-	if _, err := h.db.Exec("INSERT INTO node_hot_pages(space_id,device_id,path,epoch,revision,data) VALUES(?,?,?,?,?,?)",
-		key.space, key.device, "overview", "ep-offline-1", 1, rawOv); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := h.db.Exec("INSERT INTO node_hot_pages(space_id,device_id,path,epoch,revision,data) VALUES(?,?,?,?,?,?)",
-		key.space, key.device, "chats/chat-off", "ep-offline-1", 1, rawChat); err != nil {
-		t.Fatal(err)
-	}
-
-	rpcBase := api.URL + "/api/spaces/" + key.space + "/nodes/" + key.device + "/rpc"
-	client := syncrpc.NewClient(signedHubHTTPClient{st: phone, base: api.Client()}, rpcBase)
-
-	gotOv, err := client.GetOverview(t.Context(), &syncrpc.GetOverviewRequest{})
-	if err != nil {
-		t.Fatalf("offline ConnectRPC GetOverview failed: %v", err)
-	}
-	if !gotOv.FromCache || gotOv.SyncCursor.Epoch != "ep-offline-1" || gotOv.SyncCursor.Sequence != 42 || len(gotOv.Overview.Chats) != 1 {
-		t.Fatalf("unexpected cached overview response: %+v", gotOv)
-	}
-
-	gotChat, err := client.GetChatPage(t.Context(), &syncrpc.GetChatPageRequest{ChatID: "chat-off", Limit: 10})
-	if err != nil {
-		t.Fatalf("offline ConnectRPC GetChatPage failed: %v", err)
-	}
-	if !gotChat.FromCache || gotChat.WindowMinSequence != 10 || len(gotChat.WindowRunIDs) != 2 {
-		t.Fatalf("unexpected cached chat page response: %+v", gotChat)
-	}
-
-	if _, err := client.SendMessage(t.Context(), &syncrpc.SendMessageRequest{Input: model.SendInput{CommandID: "cmd-offline"}}); err == nil {
-		t.Fatal("expected offline ConnectRPC SendMessage to fail with unavailable")
-	}
-}
-
-func TestHubClearedCursorBidirectionalSyncAndOfflineOverlay(t *testing.T) {
-	h, api, phone, key, _ := setupHubParityFixture(t)
-
-	// Seed offline hot cache overview containing two sessions: s1 (active) and s2 (previously cleared on Host).
-	desc := p.NodeDescriptor{
-		NodeID:                key.device,
-		Name:                  "Offline Mac",
-		ProtocolVersion:       p.Version,
-		MinCompatibleProtocol: p.Version,
-		Features:              []string{p.FeaturePeer, p.FeatureHotCache},
-		CacheEpoch:            "ep-clear-1",
-		AccessLevel:           p.AccessWorkspace,
-	}
-	rawDesc, _ := json.Marshal(desc)
-	if _, err := h.db.Exec("UPDATE devices SET node=? WHERE space_id=? AND id=?", string(rawDesc), key.space, key.device); err != nil {
-		t.Fatal(err)
-	}
-	ov := p.NodeOverview{
-		Node:       desc,
-		Cursor:     20,
-		SyncCursor: &model.SyncCursor{Epoch: "ep-clear-1", Sequence: 20},
-		Conversations: []model.Conversation{
-			{ID: "s1", ChatID: "c1", AgentID: "a1", Kind: "topic", UnreadSequence: 10},
-			{ID: "s2", ChatID: "c1", AgentID: "a1", Kind: "topic", UnreadSequence: 10, ClearedSequence: 10},
-		},
-	}
-	rawOv, _ := json.Marshal(ov)
-	if _, err := h.db.Exec("INSERT INTO node_hot_pages(space_id,device_id,path,epoch,revision,data) VALUES(?,?,?,?,?,?)",
-		key.space, key.device, "overview", "ep-clear-1", 1, rawOv); err != nil {
-		t.Fatal(err)
-	}
 
 	// 1. While Host is offline, Mobile clears s1 and restores s2.
 	if err := phone.Do(t.Context(), "POST", phone.SpacePath()+"/cleared", p.ClearSync{
@@ -426,17 +413,9 @@ func TestHubClearedCursorBidirectionalSyncAndOfflineOverlay(t *testing.T) {
 		t.Fatalf("restore tombstone s2 must not appear in GET /cleared, got %+v", hubCleared)
 	}
 
-	// Offline cached GET /overview must overlay s1 cleared=10 and s2 cleared=0.
-	var cachedOv p.NodeOverview
-	if err := phone.Do(t.Context(), "GET", phone.SpacePath()+"/nodes/"+key.device+"/overview", nil, &cachedOv); err != nil {
-		t.Fatal(err)
-	}
-	byID := map[string]model.Conversation{}
-	for _, c := range cachedOv.Conversations {
-		byID[c.ID] = c
-	}
-	if byID["s1"].ClearedSequence != 10 || byID["s2"].ClearedSequence != 0 {
-		t.Fatalf("unexpected offline cached overview overlay: s1=%+v s2=%+v", byID["s1"], byID["s2"])
+	// Offline GET /overview returns 503 cleanly (clients use their local cache).
+	if err := phone.Do(t.Context(), "GET", phone.SpacePath()+"/nodes/"+key.device+"/overview", nil, nil); err == nil {
+		t.Fatal("expected offline GET /overview to fail with 503")
 	}
 
 	// 2. Host connects: Hub replays BOTH pending clear (s1=10) and pending restore (s2=0), followed by cleared_sync_done.
@@ -556,4 +535,124 @@ func TestHubClearedCursorBidirectionalSyncAndOfflineOverlay(t *testing.T) {
 		t.Fatalf("expected Desktop restore to remove s1 from Hub cleared_cursors, got %+v", hubCleared)
 	}
 	_ = api
+}
+
+func TestHubBridgeLargeSSELineAndOverflowReset(t *testing.T) {
+	h, api, phone, key, _ := setupHubParityFixture(t)
+	var ownerUser string
+	if err := h.db.QueryRow("SELECT user_id FROM devices WHERE space_id=? AND id=?", key.space, key.device).Scan(&ownerUser); err != nil {
+		t.Fatal(err)
+	}
+
+	wsOrigin := "ws" + strings.TrimPrefix(api.URL, "http")
+	client := cgo.NewJsonClient(wsOrigin+phone.SpacePath()+"/realtime", cgo.Config{
+		MinReconnectDelay: 50 * time.Millisecond,
+		MaxReconnectDelay: 100 * time.Millisecond,
+		GetToken: func(_ cgo.ConnectionTokenEvent) (string, error) {
+			return realtime.SignDeviceToken(phone.Membership.Token, phone.Membership.SpaceID, phone.Key)
+		},
+	})
+	if err := client.Connect(); err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	ovCh := make(chan model.Event, 8)
+	subReady := make(chan struct{}, 1)
+	ovSub, err := client.NewSubscription(realtime.NodeOverviewChannel(key.device))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ovSub.OnSubscribed(func(_ cgo.SubscribedEvent) { subReady <- struct{}{} })
+	ovSub.OnPublication(func(e cgo.PublicationEvent) {
+		var ev model.Event
+		if json.Unmarshal(e.Data, &ev) == nil {
+			ovCh <- ev
+		}
+	})
+	_ = ovSub.Subscribe()
+	select {
+	case <-subReady:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for overview subscription")
+	}
+
+	// 1. Verify a >4 MiB run SSE event (which broke the old bufio.NewScanner) is delivered intact.
+	bigPayload := strings.Repeat("x", 4500*1024)
+	tunnel1, close1 := mountTunnelOwner(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		ev := model.Event{Type: "run", Sequence: 11, Epoch: "ep-big", ChatID: "chat-big", RunID: "r-big", Run: &model.Run{ID: "r-big", ChatID: "chat-big", Status: "completed", Input: bigPayload}}
+		raw, _ := json.Marshal(ev)
+		_, _ = io.WriteString(w, "id: 11\ndata: "+string(raw)+"\n\n")
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+		<-r.Context().Done()
+	}))
+	defer close1()
+
+	ctx1, cancel1 := context.WithCancel(t.Context())
+	done1 := make(chan struct{})
+	go func() {
+		defer close(done1)
+		h.bridgeNodeRealtime(ctx1, key, ownerUser, &link{}, tunnel1)
+	}()
+	select {
+	case ev := <-ovCh:
+		if ev.Sequence != 11 || ev.RunID != "r-big" {
+			t.Fatalf("unexpected large SSE event: %+v", ev)
+		}
+	case <-time.After(5 * time.Second):
+		cancel1()
+		close1()
+		<-done1
+		t.Fatal("timed out waiting for >4MiB SSE event")
+	}
+	cancel1()
+	close1()
+	<-done1
+
+	// 2. Verify a line exceeding maxBridgeSSELineBytes emits reset and clears cursor
+	// without advancing to the dropped record's id.
+	prevLimit := maxBridgeSSELineBytes
+	maxBridgeSSELineBytes = 4096
+
+	tunnel2, close2 := mountTunnelOwner(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "id: 99\ndata: {\"type\":\"chats\",\"preview\":\""+strings.Repeat("y", 8192)+"\"}\n\n")
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+		<-r.Context().Done()
+	}))
+
+	ctx2, cancel2 := context.WithCancel(t.Context())
+	done2 := make(chan struct{})
+	go func() {
+		defer close(done2)
+		h.bridgeNodeRealtime(ctx2, key, ownerUser, &link{}, tunnel2)
+	}()
+	defer func() {
+		cancel2()
+		close2()
+		<-done2
+		maxBridgeSSELineBytes = prevLimit
+	}()
+
+	deadline := time.After(4 * time.Second)
+	for {
+		select {
+		case ev := <-ovCh:
+			if ev.Type == "reset" {
+				if cur := h.loadNodeCursor(key); cur.Sequence != 0 {
+					t.Fatalf("expected overflow reset to clear node cursor, got %+v", cur)
+				}
+				return
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for overflow reset event")
+		}
+	}
 }

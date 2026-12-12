@@ -151,10 +151,18 @@ func (h *Host) readDirectPushSettings(ctx context.Context, controller string, st
 	return foundPush, nil
 }
 
-func (h *Host) defaultDirectPushSettings() p.PushSettings {
+func (h *Host) hasCloudPush(ctx context.Context) bool {
+	return h.relayCloud != nil && h.relayCloud.canDeliverCloudPush(ctx)
+}
+
+func (h *Host) directPushAvailable(ctx context.Context) bool {
 	prov := h.pushProviders()
+	return prov.Available("ios") || prov.Available("android") || h.hasCloudPush(ctx)
+}
+
+func (h *Host) defaultDirectPushSettings(ctx context.Context) p.PushSettings {
 	return p.PushSettings{
-		Available:                prov.Available("ios"),
+		Available:                h.directPushAvailable(ctx),
 		Enabled:                  false,
 		SilenceWhenDesktopActive: true,
 		NotifyRequests:           true,
@@ -167,11 +175,11 @@ func (h *Host) defaultDirectPushSettings() p.PushSettings {
 
 func (q *peerRequest) getPush(_ http.ResponseWriter, r *http.Request) (any, error) {
 	if !q.isDirectScope() {
-		out := q.host.defaultDirectPushSettings()
+		out := q.host.defaultDirectPushSettings(r.Context())
 		out.Available = false
 		return out, nil
 	}
-	state := q.host.defaultDirectPushSettings()
+	state := q.host.defaultDirectPushSettings(r.Context())
 	if _, err := q.host.readDirectPushSettings(r.Context(), q.actor.device, &state); err != nil {
 		return nil, err
 	}
@@ -198,8 +206,9 @@ func (q *peerRequest) putPush(_ http.ResponseWriter, r *http.Request) (any, erro
 	}
 	reqLoc := directPushReqLocale(r)
 	prov := q.host.pushProviders()
-	if !prov.Available("ios") {
-		return nil, &app.Error{Status: 503, Message: directPushTr(reqLoc, "当前电脑尚未配置 APNs / Push Relay 推送服务", "APNs / Push Relay is not configured on this computer")}
+	cloudPush := q.host.hasCloudPush(r.Context())
+	if !prov.Available("ios") && !prov.Available("android") && !cloudPush {
+		return nil, &app.Error{Status: 503, Message: directPushTr(reqLoc, "当前电脑尚未配置 APNs / Push Relay 或 Lever Cloud 推送服务", "Push notifications are not configured on this computer")}
 	}
 	var in p.PushRegistration
 	if err := decodePeerJSON(r, &in); err != nil {
@@ -208,8 +217,23 @@ func (q *peerRequest) putPush(_ http.ResponseWriter, r *http.Request) (any, erro
 	if len(in.Key) != 32 || len(in.Token) < 16 || len(in.Token) > 4096 || strings.ContainsAny(in.Token, " \t\n\r") {
 		return nil, &app.Error{Status: 400, Message: "invalid device push token"}
 	}
-	if _, err := hex.DecodeString(in.Token); err != nil {
+	platform := strings.ToLower(strings.TrimSpace(in.Platform))
+	_, isHexToken := hex.DecodeString(in.Token)
+	if platform == "" {
+		if isHexToken == nil {
+			platform = "ios"
+		} else {
+			platform = "android"
+		}
+	}
+	if platform != "ios" && platform != "android" {
+		return nil, &app.Error{Status: 400, Message: "unsupported push platform"}
+	}
+	if platform == "ios" && isHexToken != nil {
 		return nil, &app.Error{Status: 400, Message: "invalid APNs token"}
+	}
+	if !cloudPush && !prov.Available(platform) {
+		return nil, &app.Error{Status: 503, Message: directPushTr(reqLoc, "当前电脑尚未配置该平台的推送服务", "Push notifications are not configured on this computer for this platform")}
 	}
 	if in.LiveActivityMode != nil && !validLiveActivityMode(*in.LiveActivityMode) {
 		return nil, &app.Error{Status: 400, Message: "invalid liveActivityMode"}
@@ -241,15 +265,16 @@ func (q *peerRequest) putPush(_ http.ResponseWriter, r *http.Request) (any, erro
 			nFail = boolToInt(*in.NotifyFailures)
 		}
 		res, err := tx.Exec(`INSERT INTO remote_push_devices(hub,space,controller,platform,token,apns_env,locale,seal_key,silence_when_desktop_active,notify_requests,notify_results,notify_failures)
-			SELECT hub,space,controller,'ios',?,?,?,?,?,?,?,? FROM remote_trusted_controllers WHERE hub=? AND space=? AND controller=?
+			SELECT hub,space,controller,?,?,?,?,?,?,?,?,? FROM remote_trusted_controllers WHERE hub=? AND space=? AND controller=?
 			ON CONFLICT(hub,space,controller) DO UPDATE SET
+			platform=excluded.platform,
 			token=excluded.token,
 			apns_env=CASE WHEN excluded.apns_env<>'' THEN excluded.apns_env WHEN remote_push_devices.token=excluded.token THEN remote_push_devices.apns_env ELSE '' END,
 			locale=CASE WHEN excluded.locale<>'' THEN excluded.locale ELSE remote_push_devices.locale END,
 			seal_key=excluded.seal_key,
 			silence_when_desktop_active=excluded.silence_when_desktop_active,
 			notify_requests=excluded.notify_requests,notify_results=excluded.notify_results,notify_failures=excluded.notify_failures`,
-			in.Token, apnsEnv, devLocale, in.Key, sil, nReq, nRes, nFail, id, id, ctrl)
+			platform, in.Token, apnsEnv, devLocale, in.Key, sil, nReq, nRes, nFail, id, id, ctrl)
 		if err != nil {
 			return err
 		}
@@ -277,7 +302,7 @@ func (q *peerRequest) putPush(_ http.ResponseWriter, r *http.Request) (any, erro
 		return nil, err
 	}
 	q.host.wakeDirectPush()
-	state := q.host.defaultDirectPushSettings()
+	state := q.host.defaultDirectPushSettings(r.Context())
 	_, err = q.host.readDirectPushSettings(r.Context(), ctrl, &state)
 	return state, err
 }
@@ -361,7 +386,7 @@ func (q *peerRequest) patchPush(_ http.ResponseWriter, r *http.Request) (any, er
 		return nil, err
 	}
 	q.host.wakeDirectPush()
-	state := q.host.defaultDirectPushSettings()
+	state := q.host.defaultDirectPushSettings(r.Context())
 	found, err := q.host.readDirectPushSettings(r.Context(), ctrl, &state)
 	if err != nil {
 		return nil, err
@@ -394,7 +419,7 @@ func (q *peerRequest) deletePush(_ http.ResponseWriter, r *http.Request) (any, e
 	}); err != nil {
 		return nil, err
 	}
-	state := q.host.defaultDirectPushSettings()
+	state := q.host.defaultDirectPushSettings(r.Context())
 	_, err := q.host.readDirectPushSettings(r.Context(), q.actor.device, &state)
 	return state, err
 }
@@ -405,8 +430,9 @@ func (q *peerRequest) testPush(_ http.ResponseWriter, r *http.Request) (any, err
 	}
 	reqLoc := directPushReqLocale(r)
 	prov := q.host.pushProviders()
-	if !prov.Available("ios") {
-		return nil, &app.Error{Status: 503, Message: directPushTr(reqLoc, "当前电脑尚未配置 APNs / Push Relay 推送服务", "APNs / Push Relay is not configured on this computer")}
+	useCloudPush := prov == nil && q.host.hasCloudPush(r.Context())
+	if !prov.Available("ios") && !prov.Available("android") && !useCloudPush {
+		return nil, &app.Error{Status: 503, Message: directPushTr(reqLoc, "当前电脑尚未配置 APNs / Push Relay 或 Lever Cloud 推送服务", "Push notifications are not configured on this computer")}
 	}
 	id := q.host.directScopeID()
 	var platform, tok, apnsEnv, devLoc string
@@ -418,6 +444,13 @@ func (q *peerRequest) testPush(_ http.ResponseWriter, r *http.Request) (any, err
 	}
 	if err != nil {
 		return nil, err
+	}
+	if !useCloudPush && !prov.Available(platform) {
+		if q.host.hasCloudPush(r.Context()) {
+			useCloudPush = true
+		} else {
+			return nil, &app.Error{Status: 503, Message: directPushTr(reqLoc, "当前电脑尚未配置该平台的推送服务", "Push notifications are not configured for this platform")}
+		}
 	}
 	loc := devLoc
 	if loc == "" {
@@ -431,7 +464,7 @@ func (q *peerRequest) testPush(_ http.ResponseWriter, r *http.Request) (any, err
 		DeviceName: clipPushRunes(hostName, 24),
 		RunID:      p.NewID(),
 		Kind:       "test",
-		Summary:    directPushTr(loc, "局域网直连 APNs 推送链路工作正常", "Direct LAN APNs push delivery is working"),
+		Summary:    directPushTr(loc, "端到端加密锁屏推送链路工作正常", "End-to-end encrypted push delivery is working"),
 	}
 	env, err := p.SealPush(notice, sealKey)
 	if err != nil {
@@ -439,7 +472,12 @@ func (q *peerRequest) testPush(_ http.ResponseWriter, r *http.Request) (any, err
 	}
 	timeout, cancel := context.WithTimeout(r.Context(), 12*time.Second)
 	defer cancel()
-	resolvedEnv, err := prov.SendNoticeWithLocale(timeout, platform, tok, apnsEnv, loc, env)
+	var resolvedEnv string
+	if useCloudPush {
+		err = q.host.relayCloud.deliverCloudBlindPush(timeout, q.actor.device, loc, env)
+	} else {
+		resolvedEnv, err = prov.SendNoticeWithLocale(timeout, platform, tok, apnsEnv, loc, env)
+	}
 	if err != nil {
 		if errors.Is(err, pushclient.ErrInvalidPushToken) {
 			_ = q.host.App.Store.Write(r.Context(), func(tx *sql.Tx) error {
@@ -673,7 +711,10 @@ func (h *Host) runDirectPush() {
 		seeded = true
 	}
 
-	var lastRev int64 = -1
+	storeChanged, unsubStore := h.App.Store.Subscribe()
+	defer unsubStore()
+
+	dirty := true
 	var tick *time.Ticker
 	defer func() {
 		if tick != nil {
@@ -681,7 +722,9 @@ func (h *Host) runDirectPush() {
 		}
 	}()
 	for h.ctx.Err() == nil {
-		if h.pushProviders() == nil {
+		hasLocalProv := h.pushProviders() != nil
+		hasCloud := h.hasCloudPush(h.ctx)
+		if !hasLocalProv && !hasCloud {
 			if tick != nil {
 				tick.Stop()
 				tick = nil
@@ -690,31 +733,38 @@ func (h *Host) runDirectPush() {
 			case <-h.ctx.Done():
 				return
 			case <-h.pushWake:
-				lastRev = -1
+				dirty = true
 			}
 			continue
 		}
 		if tick == nil {
-			tick = time.NewTicker(650 * time.Millisecond)
+			tick = time.NewTicker(2 * time.Second)
 		}
 		if !seeded {
 			seedWatermarks()
+			if latest, err := h.App.Store.LatestEventSequence(h.ctx); err == nil {
+				h.directNoticeSeq.Store(latest)
+			}
 		}
-		var rev int64
-		_ = h.App.Store.ReadDB().QueryRowContext(h.ctx, "SELECT revision FROM peer_clock WHERE singleton=1").Scan(&rev)
-		if rev != lastRev {
-			lastRev = rev
+		if dirty {
+			dirty = false
 			_ = h.scanDirectPushEvents(h.ctx, seenPendingReqs, seenTerminalRuns)
-			_ = h.reconcileDirectLiveActivities(h.ctx)
+			if hasLocalProv {
+				_ = h.reconcileDirectLiveActivities(h.ctx)
+			}
 		}
 		for h.ctx.Err() == nil {
 			sentNotice, err1 := h.deliverDirectPushNext(h.ctx)
 			if err1 != nil && h.ctx.Err() == nil {
-				slog.Warn("Direct LAN push delivery", "error", err1)
+				slog.Warn("Direct/Cloud push delivery", "error", err1)
 			}
-			sentLive, err2 := h.deliverDirectLiveActivity(h.ctx)
-			if err2 != nil && h.ctx.Err() == nil {
-				slog.Warn("Direct LAN live activity delivery", "error", err2)
+			var sentLive bool
+			var err2 error
+			if hasLocalProv {
+				sentLive, err2 = h.deliverDirectLiveActivity(h.ctx)
+				if err2 != nil && h.ctx.Err() == nil {
+					slog.Warn("Direct LAN live activity delivery", "error", err2)
+				}
 			}
 			if !(sentNotice || sentLive) || err1 != nil || err2 != nil {
 				break
@@ -723,8 +773,10 @@ func (h *Host) runDirectPush() {
 		select {
 		case <-h.ctx.Done():
 			return
+		case <-storeChanged:
+			dirty = true
 		case <-h.pushWake:
-			lastRev = -1
+			dirty = true
 		case <-tick.C:
 		}
 	}
@@ -771,7 +823,7 @@ func (h *Host) scanDirectPushEvents(ctx context.Context, seenPendingReqs map[str
 		WHERE coalesce(json_extract(r.data,'$.superseded'),0)=0
 		AND (
 			(r.status IN ('completed','failed','interrupted')
-			 AND NOT (r.status='completed' AND coalesce(json_extract(r.data,'$.quiet'),0)=1)
+			 AND NOT (r.status='completed' AND (coalesce(json_extract(r.data,'$.quiet'),0)=1 OR coalesce(json_extract(r.data,'$.customNotified'),0)=1))
 			 AND NOT (r.status='failed' AND coalesce(json_extract(r.data,'$.guardrail.kind'),'')='stall' AND coalesce(json_extract(r.data,'$.autoRetryAt'),'')<>'')
 			 AND coalesce(json_extract(r.data,'$.finishedAt'),'') >= ?)
 			OR (r.status='paused' AND coalesce(json_extract(r.data,'$.guardrail.triggeredAt'),'') >= ?)
@@ -802,20 +854,31 @@ func (h *Host) scanDirectPushEvents(ctx context.Context, seenPendingReqs map[str
 		}
 	}
 
-	// Recent session-scoped watch / mid-run notifications (within 2 minutes).
+	// Recent session-scoped watch / mid-run notifications (incremental by sequence).
+	sinceNoticeSeq := h.directNoticeSeq.Load()
 	noticeRows, err := h.App.Store.ReadDB().QueryContext(ctx, `SELECT
+		e.sequence,
 		coalesce(json_extract(e.data,'$.scriptNotification.id'),''),
 		coalesce(json_extract(e.data,'$.scriptNotification.severity'),'info'),
 		coalesce(json_extract(e.data,'$.scriptNotification.createdAt'),'')
 		FROM events e
 		JOIN peer_chats v ON v.chat_id=coalesce(json_extract(e.data,'$.chatId'),'') AND v.hub=? AND v.space=?
-		WHERE json_extract(e.data,'$.type')='script-notification'
+		WHERE e.sequence > ?
+		  AND json_extract(e.data,'$.type')='script-notification'
 		  AND coalesce(json_extract(e.data,'$.scriptNotification.createdAt'),'') >= ?
-		ORDER BY e.sequence DESC LIMIT 32`, id, id, cutoffISO)
+		ORDER BY e.sequence ASC LIMIT 32`, id, id, sinceNoticeSeq, cutoffISO)
 	if err == nil {
+		maxSeq := sinceNoticeSeq
 		for noticeRows.Next() {
+			var seq int64
 			var nid, sev, createdAt string
-			if noticeRows.Scan(&nid, &sev, &createdAt) == nil && nid != "" {
+			if noticeRows.Scan(&seq, &nid, &sev, &createdAt) == nil {
+				if seq > maxSeq {
+					maxSeq = seq
+				}
+				if nid == "" {
+					continue
+				}
 				if ts := parseISOUnix(createdAt); ts == 0 || nowUnix-ts > 120 {
 					continue
 				}
@@ -832,6 +895,11 @@ func (h *Host) scanDirectPushEvents(ctx context.Context, seenPendingReqs map[str
 			}
 		}
 		noticeRows.Close()
+		if maxSeq > sinceNoticeSeq {
+			h.directNoticeSeq.Store(maxSeq)
+		} else if latest, lerr := h.App.Store.LatestEventSequence(ctx); lerr == nil && latest > sinceNoticeSeq {
+			h.directNoticeSeq.Store(latest)
+		}
 	}
 
 	if len(queue) == 0 {
@@ -853,7 +921,8 @@ func (h *Host) scanDirectPushEvents(ctx context.Context, seenPendingReqs map[str
 
 func (h *Host) deliverDirectPushNext(ctx context.Context) (bool, error) {
 	prov := h.pushProviders()
-	if prov == nil {
+	hasCloud := h.hasCloudPush(ctx)
+	if prov == nil && !hasCloud {
 		return false, nil
 	}
 	id := h.directScopeID()
@@ -930,14 +999,16 @@ func (h *Host) deliverDirectPushNext(ctx context.Context) (bool, error) {
 			}
 		} else if kind == "run" {
 			var guardrailKind string
-			err = h.App.Store.DB.QueryRowContext(ctx, `SELECT r.chat_id,r.session_id,r.agent_id,r.status,coalesce(json_extract(r.data,'$.guardrail.kind'),'')
+			var customNotified int
+			err = h.App.Store.DB.QueryRowContext(ctx, `SELECT r.chat_id,r.session_id,r.agent_id,r.status,coalesce(json_extract(r.data,'$.guardrail.kind'),''),coalesce(json_extract(r.data,'$.customNotified'),0)
 				FROM runs r JOIN peer_chats v ON v.chat_id=r.chat_id AND v.hub=? AND v.space=?
-				WHERE r.id=? AND coalesce(json_extract(r.data,'$.superseded'),0)=0`, id, id, object).Scan(&chatID, &sessionID, &agentID, &curStatus, &guardrailKind)
+				WHERE r.id=? AND coalesce(json_extract(r.data,'$.superseded'),0)=0`, id, id, object).Scan(&chatID, &sessionID, &agentID, &curStatus, &guardrailKind, &customNotified)
 			if err == nil && curStatus == status {
 				switch curStatus {
 				case "completed":
-					if nRes != 0 {
+					if nRes != 0 && customNotified == 0 {
 						notice.Kind = "result"
+						notice.SubKind = "completed"
 						notice.RunID = object
 						notice.Summary = directPushTr(devLoc, "任务已完成，点击查看结果", "Task completed. Tap to view result")
 						valid = true
@@ -983,6 +1054,8 @@ func (h *Host) deliverDirectPushNext(ctx context.Context) (bool, error) {
 					} else {
 						notice.Kind = "result"
 					}
+					notice.SubKind = "script_notice"
+					notice.NoticeID = object
 					notice.RunID = nRunID
 					summary := strings.TrimSpace(nTitle)
 					if b := strings.TrimSpace(nBody); b != "" {
@@ -1019,13 +1092,19 @@ func (h *Host) deliverDirectPushNext(ctx context.Context) (bool, error) {
 		}
 	}
 
-	if valid && prov.Available(platform) {
+	useCloudPush := (prov == nil || !prov.Available(platform)) && hasCloud
+	if valid && (useCloudPush || (prov != nil && prov.Available(platform))) {
 		env, err := p.SealPush(notice, sealKey)
 		if err != nil {
 			return false, err
 		}
 		timeout, cancel := context.WithTimeout(ctx, 12*time.Second)
-		resolvedEnv, err := prov.SendNoticeWithLocale(timeout, platform, tok, apnsEnv, devLoc, env)
+		var resolvedEnv string
+		if useCloudPush {
+			err = h.relayCloud.deliverCloudBlindPush(timeout, controller, devLoc, env)
+		} else {
+			resolvedEnv, err = prov.SendNoticeWithLocale(timeout, platform, tok, apnsEnv, devLoc, env)
+		}
 		cancel()
 		if errors.Is(err, pushclient.ErrInvalidPushToken) {
 			_ = h.App.Store.Write(ctx, func(tx *sql.Tx) error {

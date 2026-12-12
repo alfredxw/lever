@@ -2,16 +2,57 @@
 package eventstream
 
 import (
+	"bufio"
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
 	"lever/internal/model"
 	"lever/internal/store"
 )
+
+type Record struct {
+	ID   int64
+	Type string
+	Data []byte
+}
+
+// Consume reads complete SSE records, including multi-megabyte native turns.
+func Consume(ctx context.Context, body io.Reader, emit func(Record) error) error {
+	reader := bufio.NewReader(body)
+	var rec Record
+	for ctx.Err() == nil {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			return err
+		}
+		line = strings.TrimRight(line, "\r\n")
+		switch {
+		case line == "":
+			if len(rec.Data) > 0 {
+				if err = emit(rec); err != nil {
+					return err
+				}
+			}
+			rec = Record{}
+		case strings.HasPrefix(line, "id:"):
+			rec.ID, _ = strconv.ParseInt(strings.TrimSpace(line[3:]), 10, 64)
+		case strings.HasPrefix(line, "event:"):
+			rec.Type = strings.TrimSpace(line[6:])
+		case strings.HasPrefix(line, "data:"):
+			if len(rec.Data) > 0 {
+				rec.Data = append(rec.Data, '\n')
+			}
+			rec.Data = append(rec.Data, strings.TrimPrefix(line[5:], " ")...)
+		}
+	}
+	return ctx.Err()
+}
 
 type View struct {
 	Visible func(*model.Event) (bool, error)
@@ -24,21 +65,6 @@ type Options struct {
 
 func StreamOptions(query url.Values) Options {
 	return Options{Signal: query.Get("mode") == "signal", Lazy: query.Get("toolOutput") == "lazy", Live: query.Get("live") == "1"}
-}
-
-func (o Options) PeerQuery() string {
-	var q string
-	if o.Signal {
-		q = "&mode=signal&toolOutput=lazy"
-	} else {
-		if o.Live {
-			q += "&live=1"
-		}
-		if o.Lazy {
-			q += "&toolOutput=lazy"
-		}
-	}
-	return q
 }
 
 func signal(e model.Event) model.Event {
@@ -93,24 +119,6 @@ func Serve(w http.ResponseWriter, r *http.Request, st *store.Store, authorize fu
 		_ = rc.SetWriteDeadline(time.Time{})
 		return err
 	})
-}
-
-func Local(st *store.Store, options Options, view View) Source {
-	return func(ctx context.Context, cursor int64, emit func(Record) error) error {
-		if cursor < 0 {
-			var err error
-			cursor, err = st.LatestEventSequence(ctx)
-			if err != nil {
-				return err
-			}
-		}
-		return fromStore(ctx, st, "", cursor, options, nil, view, nil, func(rec Record) error {
-			if rec.Type == "heartbeat" {
-				return nil
-			}
-			return emit(rec)
-		})
-	}
 }
 
 func fromStore(ctx context.Context, st *store.Store, epoch string, cursor int64, options Options, authorize func() bool, view View, live <-chan model.Event, emit func(Record) error) error {

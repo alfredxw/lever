@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"lever/internal/httpapi"
+	"lever/internal/sqlitedb"
 	"lever/internal/store"
 )
 
@@ -30,7 +31,12 @@ var (
 )
 
 type desktopStartup struct {
-	Error string `json:"error,omitempty"`
+	Migrating bool   `json:"migrating,omitempty"`
+	Step      int    `json:"step,omitempty"`
+	Total     int    `json:"total,omitempty"`
+	Version   int    `json:"version,omitempty"`
+	Name      string `json:"name,omitempty"`
+	Error     string `json:"error,omitempty"`
 }
 
 type desktopPairing struct {
@@ -56,19 +62,38 @@ func ServeDesktop(ctx context.Context, dir, address, devOrigin string, ready io.
 	}
 	startup, cancelStartup := context.WithTimeout(ctx, desktopStartupTimeout)
 	defer cancelStartup()
+	var readyMu sync.Mutex
+	encodeReady := func(msg desktopStartup) {
+		readyMu.Lock()
+		_ = json.NewEncoder(ready).Encode(msg)
+		readyMu.Unlock()
+	}
+	storeOpts := store.OpenOptions{
+		OnMigrationProgress: func(p sqlitedb.MigrationProgress) {
+			control.extendAttachDeadline(desktopStartupTimeout)
+			encodeReady(desktopStartup{
+				Migrating: true,
+				Step:      p.Step,
+				Total:     p.Total,
+				Version:   p.Version,
+				Name:      p.Name,
+			})
+		},
+	}
 	var server *httpapi.Server
 	var err error
 	for {
-		server, err = start(dir, address, devOrigin, control)
+		server, err = startWithOptions(dir, address, devOrigin, control, storeOpts)
 		if !errors.Is(err, store.ErrInUse) || waitForDesktopStartup(startup) != nil {
 			break
 		}
 	}
+	control.extendAttachDeadline(desktopStartupTimeout)
 	result := desktopStartup{}
 	if err != nil {
 		result.Error = err.Error()
 	}
-	_ = json.NewEncoder(ready).Encode(result)
+	encodeReady(result)
 	closeReady()
 	if err != nil {
 		return err
@@ -97,6 +122,14 @@ type desktopControl struct {
 	mu       sync.Mutex
 	clients  int
 	attachBy time.Time
+}
+
+func (c *desktopControl) extendAttachDeadline(d time.Duration) {
+	c.mu.Lock()
+	if !c.attachBy.IsZero() {
+		c.attachBy = time.Now().Add(d)
+	}
+	c.mu.Unlock()
 }
 
 func (c *desktopControl) attach(w http.ResponseWriter, r *http.Request) {

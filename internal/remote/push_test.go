@@ -337,3 +337,152 @@ func TestDirectLANDualAPNsEnvFallbackAndLearning(t *testing.T) {
 		t.Fatalf("expected learned direct dev hit, got prod=%d dev=%d", prodHits, devHits)
 	}
 }
+
+func TestPushNoticesScriptNoticeAndCustomNotifiedSuppression(t *testing.T) {
+	a, err := app.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { a.Close() })
+
+	var delivered []p.PushNotice
+	sealKey := make([]byte, 32)
+	_, _ = rand.Read(sealKey)
+	apns := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Lever string `json:"lever"`
+		}
+		if json.NewDecoder(r.Body).Decode(&body) == nil && body.Lever != "" {
+			if n, err := p.OpenPush(body.Lever, sealKey); err == nil {
+				delivered = append(delivered, n)
+			}
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer apns.Close()
+
+	h := &Host{App: a, ctx: t.Context(), pushWake: make(chan struct{}, 1)}
+	h.SetPushProviders(&pushclient.Providers{
+		Topic: "app.lever.mobile",
+		Apple: &apns2.Client{Host: apns.URL, HTTPClient: apns.Client()},
+	})
+
+	id := a.Store.DeviceID
+	ctrlID := "ios-phone-watch"
+	cred := p.Membership{Hub: p.Identity{ID: id}, SpaceID: id, SpaceKind: "personal", UserID: "local", DeviceID: id, Role: p.Workstation}
+	nowISO := time.Now().UTC().Format(time.RFC3339Nano)
+	var startSeq int64
+	if err := a.Store.Write(t.Context(), func(tx *sql.Tx) error {
+		if _, err := tx.Exec(`INSERT INTO remote_memberships(hub,space,origin,credential,expose_all,lan,policy,epoch) VALUES(?,?,?,?,1,1,1,'e1')`,
+			id, id, "", store.JSON(cred)); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO remote_access(hub,space,level,read_only,confirm) VALUES(?,?,?,0,0)`, id, id, p.AccessChat); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO remote_trusted_controllers(hub,space,controller,pub,name) VALUES(?,?,?,?,'iPhone')`,
+			id, id, ctrlID, []byte("01234567890123456789012345678901")); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO remote_push_devices(hub,space,controller,platform,token,apns_env,locale,seal_key,silence_when_desktop_active,notify_requests,notify_results,notify_failures)
+			VALUES(?,?,?,'ios',?,'production','zh-CN',?,0,1,1,1)`, id, id, ctrlID, strings.Repeat("ab", 32), sealKey); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO agents(id,data) VALUES('agent-1',?)`, store.JSON(model.Agent{ID: "agent-1", Name: "Watcher"})); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO chats(id,agent_id,data) VALUES('chat-1','agent-1',?)`, store.JSON(model.Chat{ID: "chat-1", AgentID: "agent-1", Title: "Deploy"})); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO sessions(id,chat_id,kind,data) VALUES('topic-1','chat-1','topic',?)`, store.JSON(model.Session{ID: "topic-1", ChatID: "chat-1", AgentID: "agent-1", Kind: "topic", Title: "Release #42"})); err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	startSeq, _ = a.Store.LatestEventSequence(t.Context())
+	h.directNoticeSeq.Store(startSeq)
+
+	// Emit a custom script-notification, a completed run with CustomNotified=true (suppressed),
+	// and a failed run with CustomNotified=true (still delivered).
+	if err := a.Store.Write(t.Context(), func(tx *sql.Tx) error {
+		if err := store.Event(tx, model.Event{
+			Type:      "script-notification",
+			ChatID:    "chat-1",
+			SessionID: "topic-1",
+			RunID:     "run-custom-ok",
+			ScriptNotification: &model.ScriptNotification{
+				ID:        "notice-42",
+				Title:     "Approval gate",
+				Body:      "Canary waiting",
+				Severity:  "info",
+				CreatedAt: nowISO,
+			},
+		}); err != nil {
+			return err
+		}
+		okRun := model.Run{
+			ID: "run-custom-ok", SessionID: "topic-1", ChatID: "chat-1", AgentID: "agent-1",
+			Status: "completed", CustomNotified: true, CreatedAt: nowISO, FinishedAt: nowISO,
+		}
+		if err := store.InsertRun(tx, &okRun, "cmd-ok", "hash-ok"); err != nil {
+			return err
+		}
+		failRun := model.Run{
+			ID: "run-custom-fail", SessionID: "topic-1", ChatID: "chat-1", AgentID: "agent-1",
+			Status: "failed", CustomNotified: true, CreatedAt: nowISO, FinishedAt: nowISO,
+		}
+		return store.InsertRun(tx, &failRun, "cmd-fail", "hash-fail")
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Hub control-stream collector should emit notice-42 + run-custom-fail, NOT run-custom-ok.
+	notices, _, err := collectPushNoticesSince(t.Context(), a.Store.ReadDB(), id, id, startSeq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(notices) != 2 {
+		t.Fatalf("expected 2 hub push notices (script_notice + failed), got %d: %+v", len(notices), notices)
+	}
+	if notices[0].EventID != "notice:notice-42" || notices[0].SubKind != "script_notice" || notices[0].SessionID != "topic-1" {
+		t.Fatalf("unexpected first notice: %+v", notices[0])
+	}
+	if notices[1].EventID != "run:run-custom-fail:failed" || notices[1].Kind != "failure" {
+		t.Fatalf("unexpected second notice: %+v", notices[1])
+	}
+
+	// 2. Direct LAN push should also deliver script_notice (with SubKind+NoticeID) + failed, NOT run-custom-ok.
+	if err := h.scanDirectPushEvents(t.Context(), map[string]bool{}, map[string]int64{}); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		more, err := h.deliverDirectPushNext(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !more {
+			break
+		}
+	}
+	if len(delivered) != 2 {
+		t.Fatalf("expected 2 direct APNs deliveries, got %d: %+v", len(delivered), delivered)
+	}
+	var gotScript, gotFail bool
+	for _, n := range delivered {
+		if n.SubKind == "script_notice" {
+			gotScript = true
+			if n.NoticeID != "notice-42" || n.Summary != "Approval gate · Canary waiting" || n.SessionID != "topic-1" {
+				t.Fatalf("unexpected direct script_notice payload: %+v", n)
+			}
+		} else if n.Kind == "failure" && n.RunID == "run-custom-fail" {
+			gotFail = true
+		} else {
+			t.Fatalf("unexpected extra direct push delivery: %+v", n)
+		}
+	}
+	if !gotScript || !gotFail {
+		t.Fatalf("expected both script_notice and failure deliveries, got %+v", delivered)
+	}
+}

@@ -153,9 +153,10 @@ type ProviderCatalog struct {
 	PolicyPermissions map[string]string     `json:"policyPermissions,omitempty"`
 }
 type ComposerMeta struct {
-	Providers     []ProviderCatalog   `json:"providers"`
-	StarredModels map[string][]string `json:"starredModels"`
-	Skills        []Reference         `json:"skills"`
+	Providers      []ProviderCatalog   `json:"providers"`
+	StarredModels  map[string][]string `json:"starredModels"`
+	Skills         []Reference         `json:"skills"`
+	ProviderErrors map[string]string   `json:"providerErrors,omitempty"`
 }
 type Group struct {
 	ID    string `json:"id"`
@@ -307,6 +308,8 @@ type PushNotice struct {
 	AllowOptionID string `json:"allowOptionId,omitempty"`
 	DenyOptionID  string `json:"denyOptionId,omitempty"`
 	Kind          string `json:"kind"`
+	SubKind       string `json:"subKind,omitempty"`
+	NoticeID      string `json:"noticeId,omitempty"`
 	DeviceName    string `json:"deviceName,omitempty"`
 	AgentID       string `json:"agentId,omitempty"`
 	AgentName     string `json:"agentName,omitempty"`
@@ -363,33 +366,56 @@ type LiveRunItem struct {
 	StartedAt  int64  `json:"startedAt,omitempty"`
 	FinishedAt int64  `json:"finishedAt,omitempty"`
 }
+
+// PushNoticeEvent is a lightweight, privacy-filtered notification emitted by a
+// Host over the tunnel control stream when a push-worthy event occurs.
+type PushNoticeEvent struct {
+	EventID       string `json:"eventId"`
+	EventSeq      int64  `json:"eventSeq,omitempty"`
+	Kind          string `json:"kind"`              // "request" | "result" | "failure"
+	SubKind       string `json:"subKind,omitempty"` // "approval" | "question" | "completed" | "failed" | "interrupted" | "guardrail_loop_paused" | "guardrail_loop_stopped" | "guardrail_stall" | "script_notice"
+	ChatID        string `json:"chatId"`
+	SessionID     string `json:"sessionId,omitempty"`
+	RunID         string `json:"runId,omitempty"`
+	RequestID     string `json:"requestId,omitempty"`
+	AgentID       string `json:"agentId,omitempty"`
+	AgentName     string `json:"agentName,omitempty"`
+	SessionTitle  string `json:"sessionTitle,omitempty"`
+	Title         string `json:"title,omitempty"`
+	AllowOptionID string `json:"allowOptionId,omitempty"`
+	DenyOptionID  string `json:"denyOptionId,omitempty"`
+	CreatedAt     int64  `json:"createdAt,omitempty"`
+}
+
 type Frame struct {
-	Features      []string        `json:"features,omitempty"`
-	TunnelID      string          `json:"tunnelId,omitempty"`
-	Node          *NodeDescriptor `json:"node,omitempty"`
-	ControllerID  string          `json:"controllerId,omitempty"`
-	Delegation    bool            `json:"delegation,omitempty"`
-	Digest        string          `json:"digest,omitempty"`
-	Receipt       *Receipt        `json:"receipt,omitempty"`
-	Completed     bool            `json:"completed,omitempty"`
-	Policy        int64           `json:"policy,omitempty"`
-	RPCID         string          `json:"rpcId,omitempty"`
-	SessionID     string          `json:"sessionId,omitempty"`
-	RunID         string          `json:"runId,omitempty"`
-	Idle          bool            `json:"idle,omitempty"`
-	DesktopActive bool            `json:"desktopActive,omitempty"`
-	Type          string          `json:"type"`
-	Protocol      int             `json:"protocol,omitempty"`
-	SpaceID       string          `json:"spaceId"`
-	DeviceID      string          `json:"deviceId"`
-	Epoch         string          `json:"epoch,omitempty"`
-	Base          int64           `json:"base,omitempty"`
-	Version       int64           `json:"version,omitempty"`
-	Full          bool            `json:"full,omitempty"`
-	Changes       []Change        `json:"changes,omitempty"`
-	ReadMarks     []ReadMark      `json:"readMarks,omitempty"`
-	ClearMarks    []ClearMark     `json:"clearMarks,omitempty"`
-	LiveRuns      []LiveRunItem   `json:"liveRuns,omitempty"`
+	Features      []string          `json:"features,omitempty"`
+	TunnelID      string            `json:"tunnelId,omitempty"`
+	Node          *NodeDescriptor   `json:"node,omitempty"`
+	ControllerID  string            `json:"controllerId,omitempty"`
+	Delegation    bool              `json:"delegation,omitempty"`
+	Digest        string            `json:"digest,omitempty"`
+	Receipt       *Receipt          `json:"receipt,omitempty"`
+	Completed     bool              `json:"completed,omitempty"`
+	Policy        int64             `json:"policy,omitempty"`
+	RPCID         string            `json:"rpcId,omitempty"`
+	SessionID     string            `json:"sessionId,omitempty"`
+	RunID         string            `json:"runId,omitempty"`
+	Idle          bool              `json:"idle,omitempty"`
+	DesktopActive bool              `json:"desktopActive,omitempty"`
+	Type          string            `json:"type"`
+	Protocol      int               `json:"protocol,omitempty"`
+	SpaceID       string            `json:"spaceId"`
+	DeviceID      string            `json:"deviceId"`
+	Epoch         string            `json:"epoch,omitempty"`
+	Base          int64             `json:"base,omitempty"`
+	Version       int64             `json:"version,omitempty"`
+	AckSeq        int64             `json:"ackSeq,omitempty"`
+	Full          bool              `json:"full,omitempty"`
+	Changes       []Change          `json:"changes,omitempty"`
+	ReadMarks     []ReadMark        `json:"readMarks,omitempty"`
+	ClearMarks    []ClearMark       `json:"clearMarks,omitempty"`
+	LiveRuns      []LiveRunItem     `json:"liveRuns,omitempty"`
+	PushNotices   []PushNoticeEvent `json:"pushNotices,omitempty"`
 }
 type ChatRef struct {
 	DeviceID  string `json:"deviceId"`
@@ -431,6 +457,7 @@ type Intent struct {
 	SteerRunID      string            `json:"steerRunId,omitempty"`
 	AfterRunIDs     []string          `json:"afterRunIds,omitempty"`
 	EditRunID            string            `json:"editRunId,omitempty"`
+	ReplaceRunID         string            `json:"replaceRunId,omitempty"`
 	HandoffFromSessionID string            `json:"handoffFromSessionId,omitempty"`
 	ReferenceSource      bool              `json:"referenceSource,omitempty"`
 	Quiet           bool              `json:"quiet,omitempty"`
@@ -480,7 +507,6 @@ const (
 	FeatureDelegate          = "delegation_v1"
 	FeatureManage            = "agent_manage_v1"
 	FeatureGit               = "git_v1"
-	FeatureHotCache          = "hot_cache_v1"
 	FeaturePeer              = "peer_v1"
 	FeatureTunnel            = "tunnel_v1"
 	FeatureFiles             = "fs_v1"
@@ -489,8 +515,10 @@ const (
 	FeatureAutomations       = "automations_v1"
 	FeatureMailbox           = "mailbox_v1"
 	FeatureLiveRuns          = "live_runs_v1"
+	FeaturePushNotices       = "push_notices_v1"
 	FeatureClearSync         = "clear_sync_v1"
 	FeatureUsage             = "usage_v1"
+	FeatureModelRefresh      = "model_refresh_v1"
 )
 
 type BrowseRootInfo struct {
@@ -503,9 +531,6 @@ type NodeDescriptor struct {
 	LANAddrs              []string         `json:"lanAddrs,omitempty"`
 	LeverVersion          string           `json:"leverVersion,omitempty"`
 	DelegationEnabled     *bool            `json:"delegationEnabled,omitempty"`
-	CacheEpoch            string           `json:"cacheEpoch,omitempty"`
-	CacheRevision         int64            `json:"cacheRevision,omitempty"`
-	WorksRevision         int64            `json:"worksRevision,omitempty"`
 	NodeID                string           `json:"nodeId"`
 	PublicKey             []byte           `json:"publicKey"`
 	Name                  string           `json:"name"`

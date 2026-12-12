@@ -68,7 +68,8 @@ func (h *Host) peerPolicy(ctx context.Context, a peerActor) (peerPolicy, error) 
 }
 
 func (h *Host) descriptor(ctx context.Context, m p.Membership) (p.NodeDescriptor, error) {
-	n := p.NodeDescriptor{NodeID: h.App.Store.DeviceID, Platform: runtime.GOOS, Online: true, CanControl: m.Role.Controls(), ProtocolVersion: p.Version, MinCompatibleProtocol: p.Version, Features: []string{p.FeaturePeer, p.FeatureFiles, p.FeatureHostFiles, p.FeatureWorkspaceAssets, p.FeatureManage, p.FeatureTerminal, p.FeatureTerminalV2, p.FeatureDelegate, p.FeatureGit, p.FeatureHotCache, p.FeatureChatControls, p.FeatureHealth, p.FeatureAgentSkills, p.FeatureDelegationTargets, p.FeatureWorks, p.FeatureAutomations, p.FeatureMailbox, p.FeatureLiveRuns, p.FeatureUsage}}
+	features := []string{p.FeaturePeer, p.FeatureFiles, p.FeatureHostFiles, p.FeatureWorkspaceAssets, p.FeatureManage, p.FeatureTerminal, p.FeatureTerminalV2, p.FeatureDelegate, p.FeatureGit, p.FeaturePushNotices, p.FeatureChatControls, p.FeatureHealth, p.FeatureAgentSkills, p.FeatureDelegationTargets, p.FeatureMailbox, p.FeatureLiveRuns, p.FeatureUsage, p.FeatureModelRefresh}
+	n := p.NodeDescriptor{NodeID: h.App.Store.DeviceID, Platform: runtime.GOOS, Online: true, CanControl: m.Role.Controls(), ProtocolVersion: p.Version, MinCompatibleProtocol: p.Version}
 	n.Name, _ = os.Hostname()
 	n.LeverVersion = h.App.Version
 	if n.LeverVersion == "" {
@@ -79,7 +80,7 @@ func (h *Host) descriptor(ctx context.Context, m p.Membership) (p.NodeDescriptor
 	var confirm bool
 	var direct bool
 	var lanEnabled bool
-	err := h.App.Store.ReadDB().QueryRowContext(ctx, `SELECT substr(key,33,32),coalesce(x.level,'none'),coalesce(x.read_only,0),coalesce(x.confirm,0),m.origin='',m.lan,CASE WHEN x.hub IS NOT NULL AND (m.origin='' OR (x.confirm=0 AND json_extract(m.credential,'$.spaceKind')='personal')) THEN m.epoch||':'||clock.visibility ELSE '' END,clock.revision,clock.works FROM remote_identity,peer_clock clock,remote_memberships m LEFT JOIN remote_access x USING(hub,space) WHERE m.hub=? AND m.space=?`, m.Hub.ID, m.SpaceID).Scan(&n.PublicKey, &n.AccessLevel, &n.ReadOnlyFS, &confirm, &direct, &lanEnabled, &n.CacheEpoch, &n.CacheRevision, &n.WorksRevision)
+	err := h.App.Store.ReadDB().QueryRowContext(ctx, `SELECT substr(key,33,32),coalesce(x.level,'none'),coalesce(x.read_only,0),coalesce(x.confirm,0),m.origin='',m.lan FROM remote_identity,remote_memberships m LEFT JOIN remote_access x USING(hub,space) WHERE m.hub=? AND m.space=?`, m.Hub.ID, m.SpaceID).Scan(&n.PublicKey, &n.AccessLevel, &n.ReadOnlyFS, &confirm, &direct, &lanEnabled)
 	if err == nil && lanEnabled {
 		h.mu.Lock()
 		n.LANAddrs = slices.Clone(h.lanAddrs)
@@ -88,13 +89,13 @@ func (h *Host) descriptor(ctx context.Context, m p.Membership) (p.NodeDescriptor
 	if !direct && confirm {
 		n.RequireApproval = true
 	}
-	if n.CacheEpoch == "" {
-		n.CacheRevision = 0
-		n.WorksRevision = 0
-	}
 	if !m.Role.Executes() {
 		n.AccessLevel = p.AccessNone
 	}
+	if m.Role.Executes() && n.AccessLevel.Allows(p.AccessWorkspace) {
+		features = append(features, p.FeatureWorks, p.FeatureAutomations)
+	}
+	n.Features = features
 	var delegation bool
 	if err == nil && m.Role.Executes() {
 		err = h.App.Store.DB.QueryRowContext(ctx, "SELECT allow_delegation FROM remote_memberships WHERE hub=? AND space=?", m.Hub.ID, m.SpaceID).Scan(&delegation)
@@ -165,14 +166,10 @@ func (h *Host) peerRoutes() http.Handler {
 	handle("PUT /peer/v1/settings/keep-awake", p.AccessAdmin, "", (*peerRequest).saveKeepAwakeSettings)
 	handle("GET /peer/v1/settings/change-actions", p.AccessChat, "", (*peerRequest).changeActionSettings)
 	handle("PUT /peer/v1/settings/change-actions", p.AccessAdmin, "", (*peerRequest).saveChangeActionSettings)
-	handle("GET /peer/v1/settings/sandbox", p.AccessChat, "", (*peerRequest).sandboxStatus)
-	handle("PUT /peer/v1/settings/sandbox", p.AccessAdmin, "", (*peerRequest).saveSandboxSettings)
 	handle("GET /peer/v1/settings/text-generation", p.AccessChat, "", (*peerRequest).textGenerationSettings)
 	handle("PUT /peer/v1/settings/text-generation", p.AccessAdmin, "", (*peerRequest).saveTextGenerationSettings)
-	handle("GET /peer/v1/cache/index", p.AccessChat, "", (*peerRequest).cacheIndex)
 	handle("GET /peer/v1/health", p.AccessChat, "", func(*peerRequest, http.ResponseWriter, *http.Request) (any, error) { return true, nil })
 	handle("GET /peer/v1/realtime", p.AccessChat, "", (*peerRequest).serveRealtime)
-	handle("/peer/v1/rpc/", p.AccessChat, "", (*peerRequest).serveSyncRPC)
 	handle("GET /peer/v1/push", p.AccessChat, "", (*peerRequest).getPush)
 	handle("PUT /peer/v1/push", p.AccessChat, "", (*peerRequest).putPush)
 	handle("PATCH /peer/v1/push", p.AccessChat, "", (*peerRequest).patchPush)
@@ -185,6 +182,7 @@ func (h *Host) peerRoutes() http.Handler {
 	handle("GET /peer/v1/overview", p.AccessChat, "", (*peerRequest).overview)
 	handle("GET /peer/v1/agents/{id}/topics", p.AccessChat, "agent", (*peerRequest).agentTopics)
 	handle("GET /peer/v1/chats/{id}", p.AccessChat, "chat", (*peerRequest).chat)
+	handle("PUT /peer/v1/chats/{id}/title", p.AccessChat, "chat", (*peerRequest).renameChat)
 	handle("GET /peer/v1/chats/{id}/delegations", p.AccessChat, "chat", (*peerRequest).chatDelegations)
 	handle("GET /peer/v1/chats/{id}/topics/page", p.AccessChat, "chat", (*peerRequest).topics)
 	handle("GET /peer/v1/sessions/{id}/context", p.AccessChat, "session", (*peerRequest).sessionContext)
@@ -308,6 +306,8 @@ func peerError(w http.ResponseWriter, err error) {
 			"error": err.Error(),
 			"code":  "file_is_directory",
 		})
+	case errors.Is(err, workspace.ErrCloudOnly):
+		http.Error(w, err.Error(), http.StatusConflict)
 	case errors.As(err, &ae):
 		http.Error(w, ae.Message, ae.Status)
 	case errors.Is(err, sql.ErrNoRows), errors.Is(err, os.ErrNotExist):
@@ -466,50 +466,6 @@ func (q *peerRequest) overview(_ http.ResponseWriter, r *http.Request) (any, err
 	out.SyncCursor = &cursor
 	out.TagResources()
 	return out, err
-}
-
-func (q *peerRequest) cacheIndex(w http.ResponseWriter, r *http.Request) (any, error) {
-	value, err := q.overview(w, r)
-	if err != nil {
-		return nil, err
-	}
-	view := value.(NodeOverview)
-	if view.Node.CacheEpoch == "" {
-		return nil, os.ErrPermission
-	}
-	for i := range view.Agents {
-		a := &view.Agents[i]
-		a.Profile = model.Profile{
-			Description:       a.Profile.Description,
-			Provider:          a.Profile.Provider,
-			Model:             a.Profile.Model,
-			Effort:            a.Profile.Effort,
-			Fast:              a.Profile.Fast,
-			Speed:             a.Profile.Speed,
-			AcceptDelegations: a.Profile.AcceptDelegations,
-		}
-	}
-	index := p.CacheIndex{NodeOverview: view, Revisions: map[string]int64{}, SessionRevisions: map[string]int64{}}
-	rows, err := q.host.App.Store.ReadDB().QueryContext(r.Context(), `SELECT v.chat_id,coalesce(g.revision,1),coalesce(s.id,''),coalesce(t.revision,1)
-		FROM peer_chats v LEFT JOIN peer_chat_revisions g ON g.chat_id=v.chat_id
-		LEFT JOIN sessions s ON s.chat_id=v.chat_id AND s.kind='topic'
-		LEFT JOIN peer_session_revisions t ON t.session_id=s.id WHERE v.hub=? AND v.space=?`, q.actor.scope.HubID, q.actor.scope.SpaceID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var id, session string
-		var seq, sessionRev int64
-		if err = rows.Scan(&id, &seq, &session, &sessionRev); err != nil {
-			return nil, err
-		}
-		index.Revisions[id] = seq
-		if session != "" {
-			index.SessionRevisions[session] = sessionRev
-		}
-	}
-	return index, rows.Err()
 }
 
 func peerPage(r *http.Request) (int64, int, error) {
@@ -814,6 +770,11 @@ func (q *peerRequest) apply(r *http.Request, i p.Intent) (p.Receipt, error) {
 			return p.Receipt{}, err
 		}
 	}
+	if i.ReplaceRunID != "" {
+		if _, err := q.target(r.Context(), "run", i.ReplaceRunID); err != nil {
+			return p.Receipt{}, err
+		}
+	}
 	for _, depID := range i.AfterRunIDs {
 		if _, err := q.target(r.Context(), "run", depID); err != nil {
 			return p.Receipt{}, err
@@ -904,6 +865,7 @@ func (q *peerRequest) message(w http.ResponseWriter, r *http.Request) (any, erro
 		SteerRunID:      in.SteerRunID,
 		AfterRunIDs:     in.AfterRunIDs,
 		EditRunID:            in.EditRunID,
+		ReplaceRunID:         in.ReplaceRunID,
 		HandoffFromSessionID: in.HandoffFromSessionID,
 		ReferenceSource:      in.ReferenceSource,
 		Quiet:           in.Quiet,
@@ -1103,19 +1065,6 @@ func (q *peerRequest) saveKeepAwakeSettings(w http.ResponseWriter, r *http.Reque
 	}
 	return q.host.App.SaveKeepAwakeSettings(r.Context(), in)
 }
-func (q *peerRequest) sandboxStatus(_ http.ResponseWriter, r *http.Request) (any, error) {
-	return q.host.App.SandboxStatus(r.Context())
-}
-func (q *peerRequest) saveSandboxSettings(w http.ResponseWriter, r *http.Request) (any, error) {
-	if q.policy.readOnly {
-		return nil, os.ErrPermission
-	}
-	var in model.SandboxSettings
-	if err := peerBody(w, r, &in); err != nil {
-		return nil, err
-	}
-	return q.host.App.SaveSandboxSettings(r.Context(), in)
-}
 func (q *peerRequest) listScriptDecisions(_ http.ResponseWriter, r *http.Request) (any, error) {
 	return q.host.App.ListScriptDecisions(r.Context(), r.URL.Query().Get("status"))
 }
@@ -1178,6 +1127,27 @@ func (q *peerRequest) removeSessionEvidence(w http.ResponseWriter, r *http.Reque
 		return nil, os.ErrPermission
 	}
 	return q.host.App.RemoveSessionEvidence(r.Context(), r.PathValue("id"), r.URL.Query().Get("key"))
+}
+func (q *peerRequest) renameChat(w http.ResponseWriter, r *http.Request) (any, error) {
+	if q.policy.readOnly {
+		return nil, os.ErrPermission
+	}
+	var in struct {
+		Title   string `json:"title"`
+		TopicID string `json:"topicId,omitempty"`
+	}
+	if err := peerBody(w, r, &in); err != nil {
+		return nil, err
+	}
+	if in.TopicID != "" {
+		if _, err := q.target(r.Context(), "session", in.TopicID); err != nil {
+			return nil, err
+		}
+	}
+	if err := q.host.App.RenameConversation(r.Context(), r.PathValue("id"), in.TopicID, in.Title); err != nil {
+		return nil, err
+	}
+	return true, nil
 }
 func (q *peerRequest) read(w http.ResponseWriter, r *http.Request) (any, error) {
 	var in struct {
@@ -1316,7 +1286,12 @@ func (q *peerRequest) events(w http.ResponseWriter, r *http.Request) (any, error
 
 // Chat exposes the scoped model choices needed by the composer. Provider
 // configuration and credentials are available only to local management.
-func (q *peerRequest) composer(_ http.ResponseWriter, r *http.Request) (any, error) {
+func (q *peerRequest) composer(w http.ResponseWriter, r *http.Request) (any, error) {
+	refreshParam := r.URL.Query().Get("refresh")
+	refresh := refreshParam == "true" || refreshParam == "1"
+	if refresh {
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
+	}
 	return q.host.composerMeta(
 		r.Context(),
 		p.Grant{HubID: q.actor.scope.HubID, SpaceID: q.actor.scope.SpaceID, Controller: p.Identity{ID: q.actor.device}},
@@ -1324,6 +1299,7 @@ func (q *peerRequest) composer(_ http.ResponseWriter, r *http.Request) (any, err
 		"",
 		"",
 		r.URL.Query().Get("provider"),
+		refresh,
 	)
 }
 

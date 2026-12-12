@@ -197,7 +197,7 @@ func (h *Host) openLANListener() (net.Listener, int, error) {
 	return nil, savedPort, err
 }
 
-func (h *Host) listenLAN() (*lanServer, error) {
+func (h *Host) hostTLSConfig() (*tls.Config, error) {
 	var key []byte
 	if err := h.App.Store.DB.QueryRow("SELECT key FROM remote_identity").Scan(&key); err != nil {
 		return nil, err
@@ -223,6 +223,14 @@ func (h *Host) listenLAN() (*lanServer, error) {
 			}
 		}
 		return cachedCert, nil
+	}
+	return &tls.Config{MinVersion: tls.VersionTLS13, GetCertificate: getCert}, nil
+}
+
+func (h *Host) listenLAN() (*lanServer, error) {
+	tlsCfg, err := h.hostTLSConfig()
+	if err != nil {
+		return nil, err
 	}
 	l, savedPort, err := h.openLANListener()
 	if err != nil {
@@ -261,7 +269,7 @@ func (h *Host) listenLAN() (*lanServer, error) {
 		ad, _ = bonjour.Advertise(h.App.Store.DeviceID, actual.Port, ips)
 	}
 	s := &http.Server{Handler: http.HandlerFunc(h.ServeLAN), ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 8 * time.Second, WriteTimeout: 20 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10}
-	go s.Serve(tls.NewListener(l, &tls.Config{MinVersion: tls.VersionTLS13, GetCertificate: getCert}))
+	go s.Serve(tls.NewListener(l, tlsCfg))
 	return &lanServer{
 		ln:                l,
 		http:              s,
@@ -544,7 +552,7 @@ func (h *Host) ServeLAN(w http.ResponseWriter, r *http.Request) {
 	}
 	peer := strings.HasPrefix(r.URL.Path, "/peer/v1/")
 	if !peer && !(r.Method == http.MethodGet && r.URL.Path == "/host" ||
-		r.Method == http.MethodPost && (r.URL.Path == "/pair" || r.URL.Path == "/unpair")) {
+		r.Method == http.MethodPost && (r.URL.Path == "/pair" || r.URL.Path == "/unpair" || r.URL.Path == "/cloud-handshake")) {
 		http.NotFound(w, r)
 		return
 	}
@@ -563,6 +571,10 @@ func (h *Host) ServeLAN(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Method == http.MethodPost && r.URL.Path == "/pair" {
 		h.handleDirectPair(w, r, body)
+		return
+	}
+	if r.Method == http.MethodPost && r.URL.Path == "/cloud-handshake" {
+		h.handleCloudHandshake(w, r, body)
 		return
 	}
 	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")

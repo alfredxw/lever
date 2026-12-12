@@ -6,14 +6,19 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"os"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
+	"lever/internal/app"
 	"lever/internal/model"
 	"lever/internal/provider"
 	p "lever/internal/remoteproto"
 	"lever/internal/store"
+	"lever/internal/workspace"
 )
 
 func clipped(s string, max int) (string, bool) {
@@ -230,11 +235,64 @@ func (h *Host) saveStarredModels(ctx context.Context, in map[string][]string) (m
 	return cleaned, err
 }
 
-func (h *Host) composerMeta(ctx context.Context, g p.Grant, agentID, chatID, sessionID, runtimeOverride string) (p.ComposerMeta, error) {
+func peerCatalogRefreshError(prov model.Provider, err error) *app.Error {
+	if err == nil {
+		return nil
+	}
+	var ae *app.Error
+	if errors.As(err, &ae) {
+		return ae
+	}
+	if errors.Is(err, provider.ErrAntigravityCLIAuthRequired) {
+		return &app.Error{Status: http.StatusUnauthorized, Message: err.Error()}
+	}
+	name := strings.TrimSpace(prov.Name)
+	if name == "" {
+		name = prov.ID
+	}
+	if name == "" {
+		name = "runtime"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return &app.Error{Status: http.StatusGatewayTimeout, Message: fmt.Sprintf("%s timed out while loading models. Check your network or proxy connection and try again.", name)}
+	}
+	if errors.Is(err, context.Canceled) {
+		return &app.Error{Status: http.StatusRequestTimeout, Message: "Model refresh canceled"}
+	}
+	return &app.Error{Status: http.StatusBadGateway, Message: fmt.Sprintf("Could not refresh models for %s", name)}
+}
+
+func (h *Host) composerMeta(ctx context.Context, g p.Grant, agentID, chatID, sessionID, runtimeOverride string, refresh bool) (p.ComposerMeta, error) {
 	meta := p.ComposerMeta{
 		Providers:     []p.ProviderCatalog{},
 		StarredModels: h.loadStarredModels(ctx),
 		Skills:        []p.Reference{},
+	}
+
+	// Resolve Agent visibility & working directory up front so catalog refresh
+	// and cached lookup use the agent's workspace context when available.
+	resolvedAgent := agentID
+	agentVisible := false
+	agentCWD := ""
+	if resolvedAgent != "" {
+		if err := h.App.Store.DB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM peer_agents WHERE hub=?1 AND space=?2 AND agent_id=?3)`,
+			g.HubID, g.SpaceID, resolvedAgent).Scan(&agentVisible); err == nil && agentVisible {
+			if ag, err := store.Get[model.Agent](ctx, h.App.Store.ReadDB(), "SELECT data FROM agents WHERE id=?", resolvedAgent); err == nil {
+				if rawCWD := workspace.CWD(ag.Profile.Scope); rawCWD != "" {
+					if canonical, err := workspace.Canonical(rawCWD); err == nil {
+						agentCWD = canonical
+					}
+				}
+			}
+		}
+	}
+	preferredCWD := agentCWD
+	if preferredCWD == "" {
+		if home, err := os.UserHomeDir(); err == nil {
+			if canonical, err := workspace.Canonical(home); err == nil {
+				preferredCWD = canonical
+			}
+		}
 	}
 
 	permSettings, _ := h.App.PermissionSettings(ctx)
@@ -242,6 +300,64 @@ func (h *Host) composerMeta(ctx context.Context, g p.Grant, agentID, chatID, ses
 	if err != nil {
 		return meta, err
 	}
+
+	var refreshedCatalogs map[string]*model.Catalog
+	if refresh {
+		refreshedCatalogs = map[string]*model.Catalog{}
+		targetID := strings.TrimSpace(runtimeOverride)
+		if targetID != "" {
+			var targetProv *model.Provider
+			for i := range providers {
+				if providers[i].Enabled && providers[i].ID == targetID {
+					targetProv = &providers[i]
+					break
+				}
+			}
+			if targetProv == nil {
+				return meta, &app.Error{Status: http.StatusNotFound, Message: "Runtime not found"}
+			}
+			cat, refreshErr := h.App.RefreshCatalog(ctx, targetProv.ID, agentCWD)
+			if refreshErr != nil {
+				return meta, peerCatalogRefreshError(*targetProv, refreshErr)
+			}
+			refreshedCatalogs[targetProv.ID] = cat
+		} else {
+			enabled := make([]model.Provider, 0, len(providers))
+			for _, prov := range providers {
+				if prov.Enabled && prov.ID != "" {
+					enabled = append(enabled, prov)
+				}
+			}
+			var mu sync.Mutex
+			var wg sync.WaitGroup
+			providerErrors := map[string]string{}
+			for _, prov := range enabled {
+				wg.Add(1)
+				go func(prov model.Provider) {
+					defer wg.Done()
+					cat, refreshErr := h.App.RefreshCatalog(ctx, prov.ID, agentCWD)
+					mu.Lock()
+					defer mu.Unlock()
+					if refreshErr != nil {
+						var ae *app.Error
+						if !(errors.As(refreshErr, &ae) && ae.Status == http.StatusBadRequest) {
+							providerErrors[prov.ID] = peerCatalogRefreshError(prov, refreshErr).Message
+						}
+						if cat != nil {
+							refreshedCatalogs[prov.ID] = cat
+						}
+						return
+					}
+					refreshedCatalogs[prov.ID] = cat
+				}(prov)
+			}
+			wg.Wait()
+			if len(providerErrors) > 0 {
+				meta.ProviderErrors = providerErrors
+			}
+		}
+	}
+
 	mapPermissions := func(items []model.PermissionInfo) []p.PermissionOption {
 		if len(items) == 0 {
 			return nil
@@ -283,7 +399,32 @@ func (h *Host) composerMeta(ctx context.Context, g p.Grant, agentID, chatID, ses
 		if pc.Name == "" {
 			pc.Name = prov.ID
 		}
-		cat, catErr := store.Get[model.Catalog](ctx, h.App.Store.DB, "SELECT data FROM provider_catalogs WHERE provider_id=? ORDER BY length(data) DESC LIMIT 1", prov.ID)
+		var (
+			cat    model.Catalog
+			catErr error
+		)
+		if refreshedCat, wasRefreshed := refreshedCatalogs[prov.ID]; wasRefreshed {
+			if refreshedCat != nil {
+				cat = *refreshedCat
+			} else {
+				catErr = sql.ErrNoRows
+			}
+		} else {
+			cfgDir := provider.ConfigurationDirectory(prov)
+			cat, catErr = store.Get[model.Catalog](
+				ctx,
+				h.App.Store.DB,
+				`SELECT data FROM provider_catalogs
+WHERE provider_id=?
+ORDER BY
+  CASE WHEN config_dir=? THEN 0 ELSE 1 END,
+  updated_at DESC,
+  CASE WHEN cwd=? THEN 0 ELSE 1 END,
+  length(data) DESC
+LIMIT 1`,
+				prov.ID, cfgDir, preferredCWD,
+			)
+		}
 		if catErr != nil {
 			cat = model.Catalog{}
 		}
@@ -337,16 +478,14 @@ func (h *Host) composerMeta(ctx context.Context, g p.Grant, agentID, chatID, ses
 			}
 		}
 		meta.Providers = append(meta.Providers, pc)
+		if !refresh {
+			h.App.WarmCatalogIfStale(prov.ID, agentCWD)
+		}
 	}
 
 	// Resolve Agent skills when a visible agent is supplied
-	resolvedAgent := agentID
-	if resolvedAgent != "" {
-		var visible bool
-		if err := h.App.Store.DB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM peer_agents WHERE hub=?1 AND space=?2 AND agent_id=?3)`,
-			g.HubID, g.SpaceID, resolvedAgent).Scan(&visible); err != nil || !visible {
-			return meta, nil
-		}
+	if resolvedAgent != "" && !agentVisible {
+		return meta, nil
 	}
 
 	if resolvedAgent != "" {

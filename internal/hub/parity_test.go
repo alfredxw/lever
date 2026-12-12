@@ -1,9 +1,7 @@
 package hub
 
 import (
-	"bufio"
 	"bytes"
-	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
@@ -12,9 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
-	"time"
 
 	"lever/internal/lanclient"
 	"lever/internal/model"
@@ -98,7 +94,7 @@ func setupHubParityFixture(t *testing.T) (*Hub, *httptest.Server, p.ClientState,
 		Online:                true,
 		ProtocolVersion:       p.Version,
 		MinCompatibleProtocol: p.Version,
-		Features:              []string{p.FeaturePeer, p.FeatureHotCache},
+		Features:              []string{p.FeaturePeer, p.FeaturePushNotices},
 		AccessLevel:           p.AccessWorkspace,
 	}
 	host, hostPub := insertDevice(p.Workstation, "darwin", nodeDesc)
@@ -112,109 +108,6 @@ func setupHubParityFixture(t *testing.T) (*Hub, *httptest.Server, p.ClientState,
 		Node:     nodeDesc,
 	}
 	return h, api, phone, deviceKey{space: space, device: host.Membership.DeviceID}, dev
-}
-
-func TestHubNodeEventsSurvivesRapidTunnelReconnect(t *testing.T) {
-	h, _, phone, key, _ := setupHubParityFixture(t)
-
-	ev1Sent := make(chan struct{})
-	ev1Release := make(chan struct{})
-	tunnel1, close1 := mountTunnelOwner(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/peer/v1/events" {
-			http.NotFound(w, r)
-			return
-		}
-		w.Header().Set("Content-Type", "text/event-stream")
-		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, "data: {\"type\":\"run\",\"sequence\":1}\n\n")
-		if fl, ok := w.(http.Flusher); ok {
-			fl.Flush()
-		}
-		select {
-		case <-ev1Sent:
-		default:
-			close(ev1Sent)
-		}
-		<-ev1Release
-	}))
-	defer close1()
-
-	tunnel2, close2 := mountTunnelOwner(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/peer/v1/events" {
-			http.NotFound(w, r)
-			return
-		}
-		w.Header().Set("Content-Type", "text/event-stream")
-		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, "data: {\"type\":\"run\",\"sequence\":2}\n\n")
-		if fl, ok := w.(http.Flusher); ok {
-			fl.Flush()
-		}
-		<-r.Context().Done()
-	}))
-	defer close2()
-
-	h.mu.Lock()
-	h.links[key] = &link{session: tunnel1, ended: make(chan struct{}), generation: 1}
-	h.mu.Unlock()
-	t.Cleanup(func() {
-		h.mu.Lock()
-		delete(h.links, key)
-		h.mu.Unlock()
-	})
-
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	req, err := phone.Request(ctx, http.MethodGet, phone.SpacePath()+"/node-events", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp, err := phone.StreamingClient().Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("node-events status = %d", resp.StatusCode)
-	}
-
-	lines := make(chan string, 16)
-	go func() {
-		sc := bufio.NewScanner(resp.Body)
-		for sc.Scan() {
-			line := sc.Text()
-			if strings.HasPrefix(line, "data: ") {
-				lines <- line
-			}
-		}
-		close(lines)
-	}()
-
-	select {
-	case line := <-lines:
-		if !strings.Contains(line, `"sequence":1`) {
-			t.Fatalf("unexpected first event: %q", line)
-		}
-	case <-ctx.Done():
-		t.Fatal("timed out waiting for first SSE event")
-	}
-
-	// Simulate rapid desktop reconnect (<1s, faster than eventstream.Merge's 5s refresh):
-	// swap in tunnel2 and drop tunnel1 immediately.
-	h.mu.Lock()
-	h.links[key].session = tunnel2
-	h.mu.Unlock()
-	close(ev1Release)
-	close1()
-
-	select {
-	case line := <-lines:
-		if !strings.Contains(line, `"sequence":2`) {
-			t.Fatalf("unexpected second event after tunnel swap: %q", line)
-		}
-	case <-ctx.Done():
-		t.Fatal("timed out waiting for SSE event after rapid tunnel reconnect")
-	}
 }
 
 func TestHubMobileAttachmentUploadOverTunnel(t *testing.T) {

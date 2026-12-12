@@ -46,6 +46,29 @@ type Management struct {
 	AddDefaultRoots bool              `json:"addDefaultRoots,omitempty"`
 	IssueTicket     bool              `json:"issueTicket,omitempty"`
 	ExposeAll       *bool             `json:"exposeAll,omitempty"`
+	Relay           *RelayConfig      `json:"relay,omitempty"`
+	Cloud           *CloudManageInput `json:"cloud,omitempty"`
+}
+
+// CloudManageInput carries parameters for Lever Cloud and standalone Relay management actions.
+type CloudManageInput struct {
+	ControlPlaneURL string `json:"controlPlaneUrl,omitempty"`
+	Email           string `json:"email,omitempty"`
+	Code            string `json:"code,omitempty"`
+	DeviceName      string `json:"deviceName,omitempty"`
+	Role            string `json:"role,omitempty"`
+	RecoveryKey     string `json:"recoveryKey,omitempty"`
+	TargetDeviceID  string `json:"targetDeviceId,omitempty"`
+	TargetHostPub   []byte `json:"targetHostPub,omitempty"`
+	QRLink          string `json:"qrLink,omitempty"`
+	ExpiresAt       int64  `json:"expiresAt,omitempty"`
+	PreferredRegion string `json:"preferredRegion,omitempty"`
+	CustomRelayURL  string `json:"customRelayUrl,omitempty"`
+	RelayTLSPin     string `json:"relayTlsPin,omitempty"`
+	Plan            string `json:"plan,omitempty"`
+	SuccessURL      string `json:"successUrl,omitempty"`
+	CancelURL       string `json:"cancelUrl,omitempty"`
+	ReturnURL       string `json:"returnUrl,omitempty"`
 }
 
 func (h *Host) Paired() bool {
@@ -165,6 +188,11 @@ func (h *Host) Manage(ctx context.Context, in Management) (any, error) {
 		h.wakeNode(in.ID)
 		h.reload()
 		return true, nil
+	case "relay_status", "relay_save", "relay_disconnect", "relay_pair",
+		"cloud_status", "cloud_email_start", "cloud_email_verify", "cloud_register",
+		"cloud_recover_root", "cloud_devices", "cloud_endorse", "cloud_approve_web_qr", "cloud_revoke_device",
+		"cloud_sync", "cloud_logout", "cloud_delete_account", "cloud_checkout", "cloud_portal":
+		return h.manageRelayCloud(ctx, in)
 	case "bootstrap":
 		return h.bootstrapLocalNode(ctx, in)
 	case "peers":

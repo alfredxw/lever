@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -24,6 +25,7 @@ import (
 
 func setupPeerTestHost(t *testing.T, level p.AccessLevel) (*Host, peerActor, string) {
 	t.Helper()
+	t.Setenv("LEVER_CODEX_PATH", filepath.Join(t.TempDir(), "missing-codex"))
 	a, err := app.Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -275,9 +277,9 @@ func TestPeerQueueAfterAndComparisons(t *testing.T) {
 		t.Fatalf("expected run-queued to be cancelled, got %+v err=%v", removed, err)
 	}
 
-	// 7. Cancel question timeout via peer/v1/requests/{id}/cancel-timeout and advance peer revision.
-	var revBefore int64
-	if err := a.Store.DB.QueryRow("SELECT revision FROM peer_clock WHERE singleton=1").Scan(&revBefore); err != nil {
+	// 7. Cancel question timeout via peer/v1/requests/{id}/cancel-timeout and emit a store event.
+	seqBefore, err := a.Store.LatestEventSequence(t.Context())
+	if err != nil {
 		t.Fatal(err)
 	}
 	callPeer(t, h, actor, http.MethodPost, "/peer/v1/requests/req-1/cancel-timeout", map[string]any{
@@ -287,12 +289,12 @@ func TestPeerQueueAfterAndComparisons(t *testing.T) {
 	if err != nil || reqAfter.ExpiresAt != "" {
 		t.Fatalf("expected expiresAt cleared, got %+v err=%v", reqAfter, err)
 	}
-	var revAfter int64
-	if err := a.Store.DB.QueryRow("SELECT revision FROM peer_clock WHERE singleton=1").Scan(&revAfter); err != nil {
+	seqAfter, err := a.Store.LatestEventSequence(t.Context())
+	if err != nil {
 		t.Fatal(err)
 	}
-	if revAfter <= revBefore {
-		t.Fatalf("expected peer_clock revision to advance after cancel-timeout: before=%d after=%d", revBefore, revAfter)
+	if seqAfter <= seqBefore {
+		t.Fatalf("expected event sequence to advance after cancel-timeout: before=%d after=%d", seqBefore, seqAfter)
 	}
 
 	// 8. Comparison rejects unexposed agent.
@@ -656,6 +658,123 @@ func TestPeerMessageQuoteForwarding(t *testing.T) {
 			"role":  "assistant",
 		},
 	}, http.StatusBadRequest)
+}
+
+func TestPeerRenameConversationAndReplaceRun(t *testing.T) {
+	h, actor, rootDir := setupPeerTestHost(t, p.AccessChat)
+	a := h.App
+
+	err := a.Store.Write(t.Context(), func(tx *sql.Tx) error {
+		scope := model.Scope{PrimaryRootID: "root-1", Roots: []model.Root{{ID: "root-1", Path: rootDir}}}
+		sel := model.Selection{Provider: "codex", Model: "gpt-5.4", Permission: "ask"}
+		chats := []model.Chat{
+			{ID: "chat-a", AgentID: "agent-a", Title: "Original Chat", Source: "user"},
+			{ID: "chat-hidden", AgentID: "agent-hidden", Title: "Secret Chat", Source: "user"},
+		}
+		for _, c := range chats {
+			if _, err := tx.Exec("INSERT INTO chats(id,agent_id,data) VALUES(?,?,?)", c.ID, c.AgentID, store.JSON(c)); err != nil {
+				return err
+			}
+		}
+		sessions := []model.Session{
+			{ID: "sess-a", ChatID: "chat-a", AgentID: "agent-a", Kind: "main", Scope: scope, Selection: sel},
+			{ID: "topic-a", ChatID: "chat-a", AgentID: "agent-a", Kind: "topic", Title: "Original Topic", Scope: scope, Selection: sel},
+			{ID: "topic-hidden", ChatID: "chat-hidden", AgentID: "agent-hidden", Kind: "topic", Title: "Hidden Topic", Scope: scope, Selection: sel},
+		}
+		for _, s := range sessions {
+			act := model.Conversation{ID: s.ID, ChatID: s.ChatID, AgentID: s.AgentID, Kind: s.Kind, Title: s.Title}
+			if _, err := tx.Exec("INSERT INTO sessions(id,chat_id,kind,data,activity) VALUES(?,?,?,?,?)", s.ID, s.ChatID, s.Kind, store.JSON(s), store.JSON(act)); err != nil {
+				return err
+			}
+		}
+		runs := []model.Run{
+			{
+				ID: "run-orig", SessionID: "sess-a", ChatID: "chat-a", AgentID: "agent-a",
+				Sequence: 1, Input: "Old prompt", Selection: sel, Status: "completed",
+			},
+			{
+				ID: "run-hidden", SessionID: "topic-hidden", ChatID: "chat-hidden", AgentID: "agent-hidden",
+				Sequence: 1, Input: "Secret prompt", Selection: sel, Status: "completed",
+			},
+		}
+		for _, r := range runs {
+			if _, err := tx.Exec("INSERT INTO runs(id,session_id,chat_id,agent_id,command_id,input_hash,status,data) VALUES(?,?,?,?,?,?,?,?)",
+				r.ID, r.SessionID, r.ChatID, r.AgentID, "cmd-"+r.ID, "h-"+r.ID, r.Status, store.JSON(r)); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Rename visible chat title.
+	callPeer(t, h, actor, http.MethodPut, "/peer/v1/chats/chat-a/title", map[string]any{
+		"title": "Renamed Chat",
+	}, http.StatusOK)
+	chatA, err := store.Get[model.Chat](t.Context(), a.Store.DB, "SELECT data FROM chats WHERE id='chat-a'")
+	if err != nil || chatA.Title != "Renamed Chat" {
+		t.Fatalf("expected Renamed Chat, got %+v err=%v", chatA, err)
+	}
+
+	// 2. Rename visible topic title.
+	callPeer(t, h, actor, http.MethodPut, "/peer/v1/chats/chat-a/title", map[string]any{
+		"topicId": "topic-a",
+		"title":   "Renamed Topic",
+	}, http.StatusOK)
+	topicA, err := store.Get[model.Session](t.Context(), a.Store.DB, "SELECT data FROM sessions WHERE id='topic-a'")
+	if err != nil || topicA.Title != "Renamed Topic" {
+		t.Fatalf("expected Renamed Topic, got %+v err=%v", topicA, err)
+	}
+
+	// 3. Reject renaming hidden chat or cross-chat hidden topic.
+	callPeer(t, h, actor, http.MethodPut, "/peer/v1/chats/chat-hidden/title", map[string]any{
+		"title": "Nope",
+	}, http.StatusNotFound)
+	callPeer(t, h, actor, http.MethodPut, "/peer/v1/chats/chat-a/title", map[string]any{
+		"topicId": "topic-hidden",
+		"title":   "Nope",
+	}, http.StatusNotFound)
+
+	// 4. Forward replaceRunId on /peer/v1/messages to supersede the original run.
+	var receipt p.Receipt
+	raw := callPeer(t, h, actor, http.MethodPost, "/peer/v1/messages", map[string]any{
+		"commandId":    uuid.NewString(),
+		"chatId":       "chat-a",
+		"sessionId":    "sess-a",
+		"operation":    "main",
+		"replaceRunId": "run-orig",
+		"text":         "Updated prompt",
+	}, http.StatusOK)
+	if err := json.Unmarshal(raw, &receipt); err != nil {
+		t.Fatal(err)
+	}
+	if receipt.RunID == "" || receipt.RunID == "run-orig" {
+		t.Fatalf("expected replacement run id, got %+v", receipt)
+	}
+	origRun, err := store.Get[model.Run](t.Context(), a.Store.DB, "SELECT data FROM runs WHERE id='run-orig'")
+	if err != nil || !origRun.Superseded {
+		t.Fatalf("expected run-orig to be marked superseded, got %+v err=%v", origRun, err)
+	}
+
+	// 5. Reject replaceRunId targeting an unexposed run.
+	callPeer(t, h, actor, http.MethodPost, "/peer/v1/messages", map[string]any{
+		"commandId":    uuid.NewString(),
+		"chatId":       "chat-a",
+		"sessionId":    "sess-a",
+		"operation":    "main",
+		"replaceRunId": "run-hidden",
+		"text":         "Leak replace",
+	}, http.StatusNotFound)
+
+	// 6. Reject rename when readOnly is enabled.
+	if _, err := a.Store.DB.ExecContext(t.Context(), "UPDATE remote_access SET read_only=1"); err != nil {
+		t.Fatal(err)
+	}
+	callPeer(t, h, actor, http.MethodPut, "/peer/v1/chats/chat-a/title", map[string]any{
+		"title": "Blocked",
+	}, http.StatusForbidden)
 }
 
 type pipeResponseWriter struct {

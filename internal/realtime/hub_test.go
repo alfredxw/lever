@@ -289,3 +289,152 @@ func TestHydrateEventsSkipsDeletedRunAndKeepsSibling(t *testing.T) {
 		t.Fatalf("unexpected hydrated events: %+v", got)
 	}
 }
+
+func TestOverviewSignalPreservesScriptNotificationAndHydratesConversation(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := t.Context()
+
+	if err := st.Write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.Exec("INSERT INTO agents(id,data) VALUES('a1',?)", store.JSON(model.Agent{ID: "a1", Name: "Ops"})); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("INSERT INTO chats(id,agent_id,data) VALUES('c1','a1',?)", store.JSON(model.Chat{ID: "c1", AgentID: "a1", Title: "Deploy"})); err != nil {
+			return err
+		}
+		_, err := tx.Exec("INSERT INTO sessions(id,chat_id,kind,data,activity) VALUES('t1','c1','topic',?,?)",
+			store.JSON(model.Session{ID: "t1", ChatID: "c1", AgentID: "a1", Kind: "topic", Title: "Canary"}),
+			store.JSON(model.Conversation{ID: "t1", ChatID: "c1", AgentID: "a1", Kind: "topic", Title: "Canary"}))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	longBody := strings.Repeat("x", 500)
+	hydrated, err := st.HydrateEvents(ctx, []model.Event{{
+		Type:      "script-notification",
+		Sequence:  7,
+		ChatID:    "c1",
+		SessionID: "t1",
+		ScriptNotification: &model.ScriptNotification{
+			ID:       "n-1",
+			Title:    "Canary stalled",
+			Body:     longBody,
+			Severity: "error",
+		},
+	}}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hydrated) != 1 || hydrated[0].Conversation == nil || hydrated[0].Conversation.Kind != "topic" {
+		t.Fatalf("expected hydrated topic conversation on script-notification, got %+v", hydrated)
+	}
+
+	sig := overviewSignal(hydrated[0])
+	if sig.ScriptNotification == nil || sig.ScriptNotification.ID != "n-1" || sig.ScriptNotification.Title != "Canary stalled" || sig.ScriptNotification.Severity != "error" {
+		t.Fatalf("expected overviewSignal to preserve ScriptNotification, got %+v", sig.ScriptNotification)
+	}
+	if len([]rune(sig.ScriptNotification.Body)) != 400 || !strings.HasSuffix(sig.ScriptNotification.Body, "…") {
+		t.Fatalf("expected overviewSignal body clipped to 400 runes, got len=%d", len([]rune(sig.ScriptNotification.Body)))
+	}
+	if len([]rune(hydrated[0].ScriptNotification.Body)) != 500 {
+		t.Fatalf("expected original event body untouched, got len=%d", len([]rune(hydrated[0].ScriptNotification.Body)))
+	}
+}
+
+func TestClearHistoryPrefixForcesUnrecoveredResyncAfterZeroClientSkip(t *testing.T) {
+	broker, err := New(Config{
+		HistorySize: 16,
+		HistoryTTL:  time.Minute,
+		CheckOrigin: func(*http.Request) bool { return true },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer broker.Close(context.Background())
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		broker.ServeClient(w, r, "user-1")
+	}))
+	defer srv.Close()
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+	client := cgo.NewJsonClient(wsURL, cgo.Config{
+		MinReconnectDelay: 20 * time.Millisecond,
+		MaxReconnectDelay: 100 * time.Millisecond,
+	})
+	defer client.Close()
+	if err := client.Connect(); err != nil {
+		t.Fatal(err)
+	}
+
+	ch := NodeChatChannel("node-1", "chat-1")
+	sub, err := client.NewSubscription(ch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	subEvents := make(chan cgo.SubscribedEvent, 8)
+	pubNotify := make(chan model.Event, 8)
+	sub.OnSubscribed(func(e cgo.SubscribedEvent) { subEvents <- e })
+	sub.OnPublication(func(e cgo.PublicationEvent) {
+		var ev model.Event
+		if json.Unmarshal(e.Data, &ev) == nil {
+			pubNotify <- ev
+		}
+	})
+	if err := sub.Subscribe(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-subEvents:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for initial subscribe")
+	}
+
+	if _, err := broker.Publish(ch, model.Event{Type: "run", Sequence: 1, ChatID: "chat-1", RunID: "r1"}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-pubNotify:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for initial publication")
+	}
+
+	// Simulate sole client disconnecting, then WatchStore skipping committed events
+	// while NumClients()==0 and invoking ClearHistoryPrefix.
+	if err := client.Disconnect(); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline) && broker.NumClients() > 0; {
+		time.Sleep(10 * time.Millisecond)
+	}
+	broker.MarkRecoveryGapPrefix("node:node-1:")
+
+	if err := client.Connect(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case rec := <-subEvents:
+		if !rec.WasRecovering || rec.Recovered {
+			t.Fatalf("expected WasRecovering=true, Recovered=false after recovery gap, got %+v", rec)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for reconnect subscribe")
+	}
+
+	// Subsequent publications after reconnect must still deliver and recover normally.
+	if _, err := broker.Publish(ch, model.Event{Type: "run", Sequence: 2, ChatID: "chat-1", RunID: "r2"}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case ev := <-pubNotify:
+		if ev.Sequence != 2 || ev.RunID != "r2" {
+			t.Fatalf("unexpected post-gap publication: %+v", ev)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for post-gap publication")
+	}
+}

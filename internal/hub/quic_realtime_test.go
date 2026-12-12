@@ -381,7 +381,7 @@ func TestHubRealtimeWorksScopeAccessLevelAndRequireApproval(t *testing.T) {
 
 	bridgeCtx, bridgeCancel := context.WithCancel(t.Context())
 	defer bridgeCancel()
-	go h.bridgeNodeRealtime(bridgeCtx, key, ownerUser, tunnel)
+	go h.bridgeNodeRealtime(bridgeCtx, key, ownerUser, &link{}, tunnel)
 
 	select {
 	case q := <-gotQuery:
@@ -420,5 +420,16 @@ func TestHubRealtimeWorksScopeAccessLevelAndRequireApproval(t *testing.T) {
 	}
 	if h.authorizeRealtime(t.Context(), devUID, realtime.NodeOverviewChannel(key.device)) {
 		t.Fatal("expected approval cache to be cleared after invalidateNodeRealtime")
+	}
+
+	// Non-personal (team) spaces and unknown channel suffixes must never be authorized on node:* channels.
+	if h.authorizeRealtime(t.Context(), devUID, "node:"+key.device+":unknown") {
+		t.Fatal("expected unknown node channel suffix to be denied")
+	}
+	if _, err := h.db.Exec("UPDATE spaces SET kind='team' WHERE id=?", key.space); err != nil {
+		t.Fatal(err)
+	}
+	if h.authorizeRealtime(t.Context(), devUID, realtime.NodeOverviewChannel(key.device)) {
+		t.Fatal("expected team-space node:* subscription to be denied")
 	}
 }

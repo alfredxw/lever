@@ -12,7 +12,6 @@ import (
 	"strings"
 	"time"
 
-	"lever/internal/model"
 	"lever/internal/pushclient"
 	p "lever/internal/remoteproto"
 )
@@ -408,84 +407,196 @@ func (h *Hub) registerPush(ctx context.Context, a principal, platform string, in
 	return tx.Commit()
 }
 
-func noticeKind(r p.Record) string {
-	if r.Private || r.Superseded || r.ChatID == "" {
-		return ""
+func (h *Hub) wakePush() {
+	if h == nil || h.pushWake == nil {
+		return
 	}
-	if r.Kind == "request" && r.Status == "pending" {
-		return "request"
+	select {
+	case h.pushWake <- struct{}{}:
+	default:
 	}
-	if r.Kind == "run" {
-		switch r.Status {
-		case "failed", "interrupted":
-			return "failure"
-		case "completed":
-			return "result"
+}
+
+func validPushNoticeKind(kind string) bool {
+	return kind == "request" || kind == "result" || kind == "failure"
+}
+
+func sanitizePushNoticeEvent(ev p.PushNoticeEvent) (p.PushNoticeEvent, bool) {
+	ev.EventID = strings.TrimSpace(ev.EventID)
+	ev.Kind = strings.TrimSpace(ev.Kind)
+	ev.SubKind = strings.TrimSpace(ev.SubKind)
+	ev.ChatID = strings.TrimSpace(ev.ChatID)
+	if ev.EventID == "" || ev.ChatID == "" || !validPushNoticeKind(ev.Kind) {
+		return p.PushNoticeEvent{}, false
+	}
+	ev.AgentName = clipRunes(ev.AgentName, 32)
+	ev.SessionTitle = clipRunes(ev.SessionTitle, 48)
+	ev.Title = clipRunes(ev.Title, 140)
+	return ev, true
+}
+
+func buildPushNotice(ev p.PushNoticeEvent, hubID, spaceID, deviceID, hostName, locale string) p.PushNotice {
+	notice := p.PushNotice{
+		HubID:        hubID,
+		SpaceID:      spaceID,
+		DeviceID:     deviceID,
+		DeviceName:   clipRunes(hostName, 24),
+		ChatID:       ev.ChatID,
+		SessionID:    ev.SessionID,
+		RunID:        ev.RunID,
+		RequestID:    ev.RequestID,
+		Kind:         ev.Kind,
+		SubKind:      ev.SubKind,
+		AgentID:      ev.AgentID,
+		AgentName:    clipRunes(ev.AgentName, 32),
+		SessionTitle: clipRunes(ev.SessionTitle, 48),
+	}
+	if ev.SubKind == "script_notice" {
+		notice.NoticeID = strings.TrimPrefix(ev.EventID, "notice:")
+	}
+	switch ev.Kind {
+	case "request":
+		if ev.SubKind == "question" {
+			notice.RequestKind = "question"
+			notice.Summary = trLocale(locale, "等待你回答，点击处理", "Waiting for your answer. Tap to respond")
+		} else {
+			notice.RequestKind = "approval"
+			if title := strings.TrimSpace(ev.Title); title != "" {
+				notice.Summary = clipRunes(title, 80)
+			} else {
+				notice.Summary = trLocale(locale, "等待你审批，点击处理", "Waiting for your approval. Tap to review")
+			}
+			notice.AllowOptionID = ev.AllowOptionID
+			notice.DenyOptionID = ev.DenyOptionID
+		}
+	case "failure":
+		switch ev.SubKind {
+		case "script_notice":
+			if title := strings.TrimSpace(ev.Title); title != "" {
+				notice.Summary = clipRunes(title, 140)
+			} else {
+				notice.Summary = trLocale(locale, "收到会话告警，点击查看", "Session alert received. Tap to view")
+			}
+		case "guardrail_loop_paused":
+			notice.Summary = trLocale(locale, "检测到重复工具调用，已自动暂停，点击查看", "Repeated tool call detected; auto-paused. Tap to view")
+		case "guardrail_loop_stopped":
+			notice.Summary = trLocale(locale, "检测到重复工具调用，已自动停止，点击查看", "Repeated tool call detected; auto-stopped. Tap to view")
+		case "guardrail_stall":
+			notice.Summary = trLocale(locale, "长时间无响应，已自动停止，点击查看", "Unresponsive for too long; auto-stopped. Tap to view")
+		case "interrupted":
+			notice.Summary = trLocale(locale, "执行已中断，点击查看", "Run interrupted. Tap to view")
+		default:
+			notice.Summary = trLocale(locale, "执行失败，点击查看", "Run failed. Tap to view")
+		}
+	case "result":
+		if ev.SubKind == "script_notice" {
+			if title := strings.TrimSpace(ev.Title); title != "" {
+				notice.Summary = clipRunes(title, 140)
+			} else {
+				notice.Summary = trLocale(locale, "收到会话提醒，点击查看", "Session alert received. Tap to view")
+			}
+		} else {
+			notice.Summary = trLocale(locale, "任务已完成，点击查看结果", "Task completed. Tap to view result")
 		}
 	}
-	return ""
+	return notice
 }
 
-func (h *Hub) queuePush(tx *sql.Tx, a principal, r p.Record) error {
-	return h.queuePagePush(tx, a, r, "")
+func (h *Hub) ingestPushNotices(ctx context.Context, a principal, events []p.PushNoticeEvent) error {
+	if len(events) == 0 {
+		return nil
+	}
+	enqueued := false
+	err := write(h.db, func(tx *sql.Tx) error {
+		for _, raw := range events {
+			ev, ok := sanitizePushNoticeEvent(raw)
+			if !ok {
+				continue
+			}
+			if err := h.queuePushNotice(tx, a, ev); err != nil {
+				return err
+			}
+			enqueued = true
+		}
+		return nil
+	})
+	if err == nil && enqueued {
+		h.wakePush()
+	}
+	return err
 }
 
-func (h *Hub) queuePagePush(tx *sql.Tx, a principal, r p.Record, path string) error {
-	kind := noticeKind(r)
-	if kind == "" {
+func (h *Hub) queuePushNotice(tx *sql.Tx, a principal, ev p.PushNoticeEvent) error {
+	ev, ok := sanitizePushNoticeEvent(ev)
+	if !ok {
 		return nil
 	}
 	filterCol := "p.notify_results"
-	switch kind {
+	switch ev.Kind {
 	case "request":
 		filterCol = "p.notify_requests"
 	case "failure":
 		filterCol = "p.notify_failures"
 	}
+	payloadRaw, err := json.Marshal(ev)
+	if err != nil {
+		return err
+	}
 	now := time.Now()
-	_, err := tx.Exec(`INSERT INTO push_outbox(space_id,recipient,host,kind,object,status,due,expires,source_page)
-		SELECT p.space_id,p.device_id,?,?,?,?,?,?,? FROM push_devices p JOIN devices d ON d.space_id=p.space_id AND d.id=p.device_id
+	_, err = tx.Exec(`INSERT INTO push_outbox(space_id,recipient,host,event_id,kind,payload,due,expires)
+		SELECT p.space_id,p.device_id,?,?,?,?,?,? FROM push_devices p JOIN devices d ON d.space_id=p.space_id AND d.id=p.device_id
 		WHERE p.space_id=? AND d.user_id=? AND d.revoked=0 AND d.role='controller' AND `+filterCol+`=1
-		ON CONFLICT(space_id,recipient,host,kind,object) DO UPDATE SET status=excluded.status,due=excluded.due,expires=excluded.expires,source_page=excluded.source_page,attempts=0`,
-		a.device, r.Kind, r.ID, r.Status, now.Unix(), now.Add(24*time.Hour).Unix(), path, a.space, a.user)
+		ON CONFLICT(space_id,recipient,host,event_id) DO NOTHING`,
+		a.device, ev.EventID, ev.Kind, string(payloadRaw), now.Unix(), now.Add(24*time.Hour).Unix(), a.space, a.user)
 	if err == nil {
 		// Suppress browser Web Push while the host desktop is actively in use,
-		// and deduplicate per (user, host, kind, object, status) so hot-cache
-		// page revisions never re-fire old notifications.
+		// and deduplicate per (user, host, kind, event_id, subkind) so reconnect
+		// retries never re-fire delivered notifications.
 		var desktopActiveUntil int64
 		_ = tx.QueryRow("SELECT desktop_active_until FROM devices WHERE space_id=? AND id=?", a.space, a.device).Scan(&desktopActiveUntil)
 		if desktopActiveUntil <= now.Unix() {
 			_, _ = tx.Exec("DELETE FROM webpush_sent WHERE sent_at < ?", now.Add(-7*24*time.Hour).Unix())
 			res, sentErr := tx.Exec(`INSERT OR IGNORE INTO webpush_sent(user_id,host,kind,object,status,sent_at) VALUES(?,?,?,?,?,?)`,
-				a.user, a.device, r.Kind, r.ID, r.Status, now.Unix())
+				a.user, a.device, ev.Kind, ev.EventID, ev.SubKind, now.Unix())
 			if sentErr == nil {
 				if inserted, _ := res.RowsAffected(); inserted > 0 {
-					customTitle := strings.TrimSpace(r.Title)
-					reqType := r.Type
-					tag := fmt.Sprintf("lever:%s:%s", kind, r.ID)
-					h.DispatchWebPushUserLocalized(a.user, kind, func(locale string) WebPushPayload {
+					tag := fmt.Sprintf("lever:%s:%s", ev.Kind, ev.EventID)
+					h.DispatchWebPushUserLocalized(a.user, ev.Kind, func(locale string) WebPushPayload {
 						title := "Lever"
 						body := trLocale(locale, "任务有新状态", "Task status updated")
-						switch kind {
+						switch ev.Kind {
 						case "request":
 							title = trLocale(locale, "Lever 待处理", "Lever Action Required")
-							if reqType == "question" {
+							if ev.SubKind == "question" {
 								body = trLocale(locale, "有 Agent 提问等待你回答", "An Agent has a question waiting for your answer")
 							} else {
 								body = trLocale(locale, "有 Agent 审批请求等待你确认", "An Agent approval request is waiting for your review")
 							}
 						case "failure":
 							title = trLocale(locale, "Lever 执行异常", "Lever Run Failed")
-							body = trLocale(locale, "有任务执行失败或中断，点击查看", "A run failed or was interrupted. Tap to view")
+							switch ev.SubKind {
+							case "guardrail_loop_paused":
+								body = trLocale(locale, "检测到重复工具调用，已自动暂停", "Repeated tool call detected; auto-paused")
+							case "guardrail_loop_stopped":
+								body = trLocale(locale, "检测到重复工具调用，已自动停止", "Repeated tool call detected; auto-stopped")
+							case "guardrail_stall":
+								body = trLocale(locale, "长时间无响应，已自动停止", "Unresponsive for too long; auto-stopped")
+							default:
+								body = trLocale(locale, "有任务执行失败或中断，点击查看", "A run failed or was interrupted. Tap to view")
+							}
 						case "result":
 							title = trLocale(locale, "Lever 任务完成", "Lever Run Completed")
 							body = trLocale(locale, "有任务已完成，点击查看结果", "A run finished. Tap to view results")
 						}
-						if customTitle != "" {
-							body = clipRunes(customTitle, 80)
+						if ev.SubKind == "script_notice" && ev.Title != "" {
+							body = clipRunes(ev.Title, 80)
+						} else if ev.Title != "" && ev.Kind == "request" && ev.SubKind != "question" {
+							body = clipRunes(ev.Title, 80)
+						} else if ev.SessionTitle != "" {
+							body = clipRunes(ev.SessionTitle, 80)
 						}
 						return WebPushPayload{
-							Kind:  kind,
+							Kind:  ev.Kind,
 							Title: title,
 							Body:  body,
 							Tag:   tag,
@@ -499,162 +610,45 @@ func (h *Hub) queuePagePush(tx *sql.Tx, a principal, r p.Record, path string) er
 	return err
 }
 
-func (h *Hub) enrichPushNotice(ctx context.Context, notice *p.PushNotice, sourcePage string, r p.Record, hostName, locale string) {
-	notice.DeviceName = clipRunes(hostName, 24)
-	switch notice.Kind {
-	case "request":
-		if r.Type == "question" {
-			notice.RequestKind = "question"
-			notice.Summary = trLocale(locale, "等待你回答，点击处理", "Waiting for your answer. Tap to respond")
-		} else {
-			notice.RequestKind = "approval"
-			if strings.TrimSpace(r.Title) != "" {
-				notice.Summary = clipRunes(r.Title, 80)
-			} else {
-				notice.Summary = trLocale(locale, "等待你审批，点击处理", "Waiting for your approval. Tap to review")
-			}
-			if r.AllowOnce != nil && r.AllowOnce.OptionID != "" {
-				notice.AllowOptionID = r.AllowOnce.OptionID
-			}
-			for _, opt := range r.Options {
-				if opt.Allow && notice.AllowOptionID == "" {
-					notice.AllowOptionID = opt.ID
-				}
-				if !opt.Allow && notice.DenyOptionID == "" {
-					notice.DenyOptionID = opt.ID
-				}
-			}
-		}
-	case "failure":
-		if r.Status == "interrupted" {
-			notice.Summary = trLocale(locale, "执行已中断，点击查看", "Run interrupted. Tap to view")
-		} else {
-			notice.Summary = trLocale(locale, "执行失败，点击查看", "Run failed. Tap to view")
-		}
-	case "result":
-		notice.Summary = trLocale(locale, "任务已完成，点击查看结果", "Task completed. Tap to view result")
-	}
-
-	var agentID, agentName, sessionTitle string
-	if sourcePage != "" {
-		var overviewRaw []byte
-		err := h.rdb().QueryRowContext(ctx, `SELECT hp.data FROM node_hot_pages hp JOIN devices host ON (host.space_id,host.id)=(hp.space_id,hp.device_id)
-			WHERE hp.space_id=? AND hp.device_id=? AND hp.path='overview' AND hp.epoch=json_extract(nullif(host.node,''),'$.cacheEpoch') AND host.revoked=0`,
-			notice.SpaceID, notice.DeviceID).Scan(&overviewRaw)
-		if err == nil && len(overviewRaw) > 0 {
-			var ov struct {
-				Agents        []model.Agent        `json:"agents"`
-				Chats         []model.Chat         `json:"chats"`
-				Conversations []model.Conversation `json:"conversations"`
-			}
-			if json.Unmarshal(overviewRaw, &ov) == nil {
-				for _, c := range ov.Conversations {
-					if r.SessionID != "" && c.ID == r.SessionID {
-						if c.AgentID != "" {
-							agentID = c.AgentID
-						}
-						if c.Title != "" {
-							sessionTitle = c.Title
-						}
-						break
-					}
-				}
-				for _, c := range ov.Chats {
-					if c.ID == r.ChatID {
-						if agentID == "" {
-							agentID = c.AgentID
-						}
-						if sessionTitle == "" && c.Title != "" {
-							sessionTitle = c.Title
-						}
-						break
-					}
-				}
-				for _, ag := range ov.Agents {
-					if ag.ID == agentID {
-						agentName = ag.Name
-						break
-					}
-				}
-			}
-		}
-	}
-	notice.AgentID = agentID
-	notice.AgentName = clipRunes(agentName, 32)
-	notice.SessionTitle = clipRunes(sessionTitle, 48)
-}
-
 type delivery struct {
-	id                                                  int64
-	attempts                                            int
-	status, platform, token, apnsEnv, locale, recipient string
-	notice                                              p.PushNotice
+	id                                           int64
+	attempts                                     int
+	platform, token, apnsEnv, locale, recipient string
+	notice                                       p.PushNotice
 }
 
 func (h *Hub) deliverNext(ctx context.Context) (bool, error) {
 	var d delivery
-	var sourcePage, kind, object, hostName string
-	var raw sql.NullString
+	var kind, payloadRaw, hostName string
 	var expires int64
 	var active bool
 	var silenceWhenDesktopActive, notifyRequests, notifyResults, notifyFailures bool
 	var desktopActiveUntil int64
 	var sealKey []byte
 	nowUnix := time.Now().Unix()
-	err := h.db.QueryRowContext(ctx, `SELECT q.id,q.attempts,q.status,q.expires,p.platform,p.token,p.apns_env,p.locale,p.seal_key,
+	err := h.db.QueryRowContext(ctx, `SELECT q.id,q.attempts,q.expires,q.kind,q.payload,p.platform,p.token,p.apns_env,p.locale,p.seal_key,
 		p.silence_when_desktop_active,p.notify_requests,p.notify_results,p.notify_failures,
-		host.desktop_active_until,host.name,q.recipient,q.space_id,q.host,q.source_page,q.kind,q.object,(host.revoked=0 AND dest.revoked=0)
+		host.desktop_active_until,host.name,q.recipient,q.space_id,q.host,(host.revoked=0 AND dest.revoked=0)
 		FROM push_outbox q JOIN push_devices p ON p.space_id=q.space_id AND p.device_id=q.recipient
 		JOIN devices host ON host.space_id=q.space_id AND host.id=q.host JOIN devices dest ON dest.space_id=q.space_id AND dest.id=q.recipient
 		WHERE q.due<=? ORDER BY q.due,q.id LIMIT 1`, nowUnix).Scan(
-		&d.id, &d.attempts, &d.status, &expires, &d.platform, &d.token, &d.apnsEnv, &d.locale, &sealKey,
+		&d.id, &d.attempts, &expires, &kind, &payloadRaw, &d.platform, &d.token, &d.apnsEnv, &d.locale, &sealKey,
 		&silenceWhenDesktopActive, &notifyRequests, &notifyResults, &notifyFailures,
-		&desktopActiveUntil, &hostName, &d.recipient, &d.notice.SpaceID, &d.notice.DeviceID, &sourcePage, &kind, &object, &active)
+		&desktopActiveUntil, &hostName, &d.recipient, &d.notice.SpaceID, &d.notice.DeviceID, &active)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
 	}
-	var r p.Record
-	if sourcePage != "" {
-		field := "$.runs"
-		if kind == "request" {
-			field = "$.requests"
-		}
-		err = h.rdb().QueryRowContext(ctx, `SELECT item.value FROM node_hot_pages hp JOIN devices host ON (host.space_id,host.id)=(hp.space_id,hp.device_id),json_each(hp.data,?) item
-			WHERE hp.space_id=? AND hp.device_id=? AND hp.path=? AND hp.epoch=json_extract(nullif(host.node,''),'$.cacheEpoch') AND host.revoked=0 AND json_extract(item.value,'$.id')=?`, field, d.notice.SpaceID, d.notice.DeviceID, sourcePage, object).Scan(&raw)
-		if errors.Is(err, sql.ErrNoRows) {
-			raw = sql.NullString{}
-		} else if err != nil {
-			return false, err
-		}
-	}
-	if raw.Valid {
-		if err = json.Unmarshal([]byte(raw.String), &r); err != nil {
-			return false, err
-		}
-	}
-	if sourcePage != "" && raw.Valid {
-		r.Kind = kind
-	}
-	d.notice.Kind = noticeKind(r)
-	allowed := (d.notice.Kind == "request" && notifyRequests) ||
-		(d.notice.Kind == "result" && notifyResults) ||
-		(d.notice.Kind == "failure" && notifyFailures)
+	var ev p.PushNoticeEvent
+	validPayload := json.Unmarshal([]byte(payloadRaw), &ev) == nil && validPushNoticeKind(ev.Kind)
+	allowed := (kind == "request" && notifyRequests) ||
+		(kind == "result" && notifyResults) ||
+		(kind == "failure" && notifyFailures)
 	silenced := silenceWhenDesktopActive && desktopActiveUntil > nowUnix
-	if active && allowed && !silenced && expires > nowUnix && d.notice.Kind != "" && r.Status == d.status {
-		d.notice.HubID = h.identity.ID
-		d.notice.ChatID, d.notice.SessionID, d.notice.RunID = r.ChatID, r.SessionID, r.RunID
-		if r.Kind == "request" {
-			d.notice.RequestID = r.ID
-		} else {
-			d.notice.RunID = r.ID
-		}
-		h.enrichPushNotice(ctx, &d.notice, sourcePage, r, hostName, d.locale)
-		if d.notice.SessionID != "" && strings.HasPrefix(sourcePage, "chats/") {
-			d.notice.SessionID = ""
-		}
+	if active && validPayload && allowed && !silenced && expires > nowUnix {
+		d.notice = buildPushNotice(ev, h.identity.ID, d.notice.SpaceID, d.notice.DeviceID, hostName, d.locale)
 		envelope, err := p.SealPush(d.notice, sealKey)
 		if err != nil {
 			return false, err
@@ -673,7 +667,7 @@ func (h *Hub) deliverNext(ctx context.Context) (bool, error) {
 			}
 			slog.Warn("Mobile push deferred", "platform", d.platform, "attempt", d.attempts+1, "error", err)
 			delay := min(3600, 5<<min(d.attempts, 10))
-			_, err = h.db.ExecContext(ctx, "UPDATE push_outbox SET attempts=attempts+1,due=? WHERE id=? AND status=?", time.Now().Unix()+int64(delay), d.id, d.status)
+			_, err = h.db.ExecContext(ctx, "UPDATE push_outbox SET attempts=attempts+1,due=? WHERE id=?", time.Now().Unix()+int64(delay), d.id)
 			return true, err
 		}
 		if d.platform == "ios" && resolvedEnv != "" && resolvedEnv != d.apnsEnv {
@@ -681,12 +675,11 @@ func (h *Hub) deliverNext(ctx context.Context) (bool, error) {
 			_, _ = h.db.ExecContext(ctx, "UPDATE live_activity_devices SET apns_env=? WHERE space_id=? AND device_id=? AND apns_env=''", resolvedEnv, d.notice.SpaceID, d.recipient)
 		}
 	}
-	_, err = h.db.ExecContext(ctx, "DELETE FROM push_outbox WHERE id=? AND status=?", d.id, d.status)
+	_, err = h.db.ExecContext(ctx, "DELETE FROM push_outbox WHERE id=?", d.id)
 	return true, err
 }
 
-// RunPush owns delivery for the lifetime of the single Hub process. The
-// outbox and the archive change that created it commit together.
+// RunPush owns delivery for the lifetime of the single Hub process.
 func (h *Hub) RunPush(ctx context.Context) {
 	if h.push == nil {
 		return
@@ -709,6 +702,7 @@ func (h *Hub) RunPush(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-h.pushWake:
 		case <-tick.C:
 		}
 	}

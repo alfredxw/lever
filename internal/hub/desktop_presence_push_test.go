@@ -3,7 +3,6 @@ package hub
 import (
 	"crypto/ed25519"
 	"crypto/rand"
-	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -11,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"lever/internal/model"
 	"lever/internal/pushclient"
 	p "lever/internal/remoteproto"
 )
@@ -65,33 +63,19 @@ func TestDesktopActiveSilencesPushAndClearedSync(t *testing.T) {
 	}
 
 	a := principal{device: host.Membership.DeviceID, user: user, space: space, token: p.Digest([]byte(host.Membership.Token))}
-	epoch := p.NewID()
-	if _, err := h.db.Exec("UPDATE devices SET node=json_object('cacheEpoch',?) WHERE space_id=? AND id=?", epoch, space, a.device); err != nil {
-		t.Fatal(err)
-	}
 	chatID := p.NewID()
 	topicID := p.NewID()
-	overviewRaw, _ := json.Marshal(model.Overview{
-		Chats:         []model.Chat{{ID: chatID, Title: "c1"}},
-		Conversations: []model.Conversation{{ID: topicID, ChatID: chatID, Kind: "topic"}},
-	})
-	if _, err := h.db.Exec("INSERT OR REPLACE INTO node_hot_pages(space_id,device_id,path,epoch,revision,data) VALUES(?,?,?,?,1,?)",
-		space, a.device, "overview", epoch, string(overviewRaw)); err != nil {
-		t.Fatal(err)
-	}
 	queueRun := func(runID string) {
 		t.Helper()
-		source := "chats/" + chatID
-		chatRaw, _ := json.Marshal(model.ChatView{
-			Runs: []model.Run{{ID: runID, ChatID: chatID, SessionID: topicID, Status: "completed"}},
-		})
-		if err := write(h.db, func(tx *sql.Tx) error {
-			if _, err := tx.Exec("INSERT OR REPLACE INTO node_hot_pages(space_id,device_id,path,epoch,revision,data) VALUES(?,?,?,?,1,?)",
-				space, a.device, source, epoch, string(chatRaw)); err != nil {
-				return err
-			}
-			return h.queuePagePush(tx, a, p.Record{Kind: "run", ID: runID, ChatID: chatID, SessionID: topicID, Status: "completed"}, source)
-		}); err != nil {
+		if err := h.ingestPushNotices(t.Context(), a, []p.PushNoticeEvent{{
+			EventID:      "run:" + runID + ":completed",
+			Kind:         "result",
+			SubKind:      "completed",
+			ChatID:       chatID,
+			SessionID:    topicID,
+			RunID:        runID,
+			SessionTitle: "c1",
+		}}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -241,37 +225,32 @@ func TestPushEventFiltersEnrichedSealAndTestEndpoint(t *testing.T) {
 	}
 
 	a := principal{device: host.Membership.DeviceID, user: user, space: space, token: p.Digest([]byte(host.Membership.Token))}
-	epoch := p.NewID()
-	if _, err := h.db.Exec("UPDATE devices SET node=json_object('cacheEpoch',?) WHERE space_id=? AND id=?", epoch, space, a.device); err != nil {
-		t.Fatal(err)
-	}
-
 	agentID, chatID, topicID := p.NewID(), p.NewID(), p.NewID()
-	overviewRaw, _ := json.Marshal(model.Overview{
-		Agents:        []model.Agent{{ID: agentID, Name: "Claude Architect"}},
-		Chats:         []model.Chat{{ID: chatID, AgentID: agentID, Title: "主对话"}},
-		Conversations: []model.Conversation{{ID: topicID, ChatID: chatID, AgentID: agentID, Kind: "topic", Title: "优化通知体验"}},
-	})
-	if _, err := h.db.Exec("INSERT OR REPLACE INTO node_hot_pages(space_id,device_id,path,epoch,revision,data) VALUES(?,?,?,?,1,?)",
-		space, a.device, "overview", epoch, string(overviewRaw)); err != nil {
-		t.Fatal(err)
-	}
-	source := "chats/" + chatID
 	reqID, failRunID := p.NewID(), p.NewID()
-	chatRaw, _ := json.Marshal(model.ChatView{
-		Runs:     []model.Run{{ID: failRunID, ChatID: chatID, SessionID: topicID, Status: "failed"}},
-		Requests: []model.Request{{ID: reqID, ChatID: chatID, SessionID: topicID, Status: "pending", Detail: "rm -rf /secret"}},
-	})
 	// Pending request & failure should be filtered out by user preference.
-	if err := write(h.db, func(tx *sql.Tx) error {
-		if _, err := tx.Exec("INSERT OR REPLACE INTO node_hot_pages(space_id,device_id,path,epoch,revision,data) VALUES(?,?,?,?,1,?)",
-			space, a.device, source, epoch, string(chatRaw)); err != nil {
-			return err
-		}
-		if err := h.queuePagePush(tx, a, p.Record{Kind: "request", ID: reqID, ChatID: chatID, SessionID: topicID, Status: "pending"}, source); err != nil {
-			return err
-		}
-		return h.queuePagePush(tx, a, p.Record{Kind: "run", ID: failRunID, ChatID: chatID, SessionID: topicID, Status: "failed"}, source)
+	if err := h.ingestPushNotices(t.Context(), a, []p.PushNoticeEvent{
+		{
+			EventID:      "req:" + reqID,
+			Kind:         "request",
+			SubKind:      "approval",
+			ChatID:       chatID,
+			SessionID:    topicID,
+			RequestID:    reqID,
+			AgentID:      agentID,
+			AgentName:    "Claude Architect",
+			SessionTitle: "优化通知体验",
+		},
+		{
+			EventID:      "run:" + failRunID + ":failed",
+			Kind:         "failure",
+			SubKind:      "failed",
+			ChatID:       chatID,
+			SessionID:    topicID,
+			RunID:        failRunID,
+			AgentID:      agentID,
+			AgentName:    "Claude Architect",
+			SessionTitle: "优化通知体验",
+		},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -290,16 +269,17 @@ func TestPushEventFiltersEnrichedSealAndTestEndpoint(t *testing.T) {
 
 	// Completed run should deliver with enriched sealed metadata and generic plaintext.
 	doneRunID := p.NewID()
-	doneChatRaw, _ := json.Marshal(model.ChatView{
-		Runs: []model.Run{{ID: doneRunID, ChatID: chatID, SessionID: topicID, Status: "completed"}},
-	})
-	if err := write(h.db, func(tx *sql.Tx) error {
-		if _, err := tx.Exec("INSERT OR REPLACE INTO node_hot_pages(space_id,device_id,path,epoch,revision,data) VALUES(?,?,?,?,2,?)",
-			space, a.device, source, epoch, string(doneChatRaw)); err != nil {
-			return err
-		}
-		return h.queuePagePush(tx, a, p.Record{Kind: "run", ID: doneRunID, ChatID: chatID, SessionID: topicID, Status: "completed"}, source)
-	}); err != nil {
+	if err := h.ingestPushNotices(t.Context(), a, []p.PushNoticeEvent{{
+		EventID:      "run:" + doneRunID + ":completed",
+		Kind:         "result",
+		SubKind:      "completed",
+		ChatID:       chatID,
+		SessionID:    topicID,
+		RunID:        doneRunID,
+		AgentID:      agentID,
+		AgentName:    "Claude Architect",
+		SessionTitle: "优化通知体验",
+	}}); err != nil {
 		t.Fatal(err)
 	}
 	if more, err := h.deliverNext(t.Context()); err != nil || !more {

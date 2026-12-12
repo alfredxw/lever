@@ -175,17 +175,13 @@ func (h *Hub) peer(w http.ResponseWriter, r *http.Request, a principal) error {
 	}
 	route := r.PathValue("route")
 	if session == nil {
-		if n.Supports(p.FeatureHotCache) && n.CacheEpoch != "" {
-			if r.Method == http.MethodGet {
-				return h.cachedNode(w, r, k, n, a.user)
-			}
-			if r.Method == http.MethodPost && strings.HasPrefix(route, "rpc/") {
-				return h.cachedNodeRPC(w, r, k, n, a.user, route)
-			}
-		}
 		return problem{503, "target device is offline"}
 	}
-	transport := ownerTransport(session)
+	headerTimeout := 30 * time.Second
+	if isLongRunningPeerRoute(route, r.URL.RawQuery) {
+		headerTimeout = 100 * time.Second
+	}
+	transport := ownerTransportWithTimeout(session, headerTimeout)
 	defer transport.CloseIdleConnections()
 	// Cut long-lived responses when their source session or device is revoked.
 	ctx, cancel := context.WithCancel(r.Context())
@@ -202,6 +198,21 @@ func (h *Hub) peer(w http.ResponseWriter, r *http.Request, a principal) error {
 		return transport.RoundTrip(out)
 	})
 	return nil
+}
+
+func isLongRunningPeerRoute(route, rawQuery string) bool {
+	if rawQuery == "" {
+		return false
+	}
+	if !strings.HasSuffix(route, "/composer") && !strings.HasSuffix(route, "/models") {
+		return false
+	}
+	q, err := url.ParseQuery(rawQuery)
+	if err != nil {
+		return false
+	}
+	ref := q.Get("refresh")
+	return ref == "true" || ref == "1"
 }
 
 func (h *Hub) watchPeerIdentity(ctx context.Context, cancel context.CancelFunc, a principal) {
