@@ -1,0 +1,382 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"io"
+	"math/big"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"lever/internal/cloudclient"
+	"lever/internal/multinode"
+	"lever/internal/relay"
+	p "lever/internal/remoteproto"
+)
+
+type testRelayListener struct {
+	hc *relay.HostConn
+}
+
+func (l *testRelayListener) Accept() (net.Conn, error) {
+	inc, err := l.hc.AcceptStream()
+	if err != nil {
+		return nil, err
+	}
+	return inc.Conn, nil
+}
+func (l *testRelayListener) Close() error   { return l.hc.Close() }
+func (l *testRelayListener) Addr() net.Addr { return testRelayAddr("relay") }
+
+type testRelayAddr string
+
+func (a testRelayAddr) Network() string { return "relay" }
+func (a testRelayAddr) String() string  { return string(a) }
+
+func TestMobileCoreStandaloneRelayFallbackAndDropbox(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	// 1. Start a real standalone lever-relay with SPKI-pinned TLS + on-disk Dropbox.
+	dropboxDir := filepath.Join(t.TempDir(), "dropbox")
+	const secret = "mobile-e2ee-relay-secret-0123456789"
+	r, err := relay.New(relay.Config{
+		Mode:       relay.ModeStandalone,
+		Secret:     secret,
+		DropboxDir: dropboxDir,
+	})
+	if err != nil {
+		t.Fatalf("relay.New: %v", err)
+	}
+	if err := r.Start(ctx); err != nil {
+		t.Fatalf("relay.Start: %v", err)
+	}
+	defer r.Shutdown(context.Background())
+
+	getCert, pin, err := relay.SelfSignedTLS(filepath.Join(t.TempDir(), "relay.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tlsLn := tls.NewListener(ln, &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: getCert})
+	httpSrv := &http.Server{Handler: r.Handler()}
+	go func() { _ = httpSrv.Serve(tlsLn) }()
+	defer httpSrv.Close()
+	relayEndpoint := "https://" + ln.Addr().String()
+
+	// 2. Connect a simulated Lever Host over the Blind Relay serving Ed25519 TLS 1.3.
+	hostID := p.NewID()
+	hostPub, hostPriv, _ := ed25519.GenerateKey(rand.Reader)
+	hc, err := relay.DialHost(ctx, relay.DialOptions{
+		Endpoint:  relayEndpoint,
+		Ticket:    secret,
+		DeviceID:  hostID,
+		TLSConfig: p.PinnedTLSConfig(pin),
+	})
+	if err != nil {
+		t.Fatalf("relay.DialHost: %v", err)
+	}
+	defer hc.Close()
+	go func() { _ = hc.RunControlLoop(ctx, nil) }()
+
+	sn, _ := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	now := time.Now()
+	leaf := x509.Certificate{
+		SerialNumber: sn,
+		NotBefore:    now.Add(-time.Minute),
+		NotAfter:     now.Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, &leaf, &leaf, hostPub, hostPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostSrv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch req.URL.Path {
+		case "/host":
+			_ = json.NewEncoder(w).Encode(p.Device{
+				Identity: p.Identity{ID: hostID, PublicKey: hostPub},
+				Name:     "Relay MacBook",
+				Platform: "darwin",
+				Role:     p.Workstation,
+				Online:   true,
+			})
+		case "/peer/v1/overview":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"chats":[{"id":"c-mob","title":"Mobile Relay E2EE"}]}`))
+		default:
+			http.NotFound(w, req)
+		}
+	})}
+	hostTLSLn := tls.NewListener(&testRelayListener{hc: hc}, &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: hostPriv}},
+	})
+	go func() { _ = hostSrv.Serve(hostTLSLn) }()
+	defer hostSrv.Close()
+
+	// 3. Configure Mobile Go Core with a paired peer whose LAN address is dead (192.0.2.99),
+	// plus standalone relay settings via /native/relay/config.
+	c := newCore()
+	ctrlPub, ctrlPriv, _ := ed25519.GenerateKey(rand.Reader)
+	ctrlID := p.NewID()
+	grant := p.IssueGrant(p.Grant{
+		HubID:      hostID,
+		SpaceID:    hostID,
+		UserID:     "local",
+		Controller: p.Identity{ID: ctrlID, PublicKey: ctrlPub},
+		Host:       p.Identity{ID: hostID, PublicKey: hostPub},
+		Policy:     1,
+		Expires:    time.Now().Unix() - 1,
+	}, hostPriv)
+	acc := multinode.Accounts{
+		ClientState: p.ClientState{
+			Direct:       true,
+			LANAddr:      "192.0.2.99:4779",
+			LANAddrs:     []string{"192.0.2.99:4779"},
+			DirectGrant:  grant,
+			HostName:     "Relay MacBook",
+			HostPlatform: "darwin",
+			Key:          ctrlPriv,
+			Membership: p.Membership{
+				Hub:      p.Identity{ID: hostID, PublicKey: hostPub},
+				SpaceID:  hostID,
+				UserID:   "local",
+				DeviceID: ctrlID,
+				Role:     p.Controller,
+			},
+		},
+	}
+	rawAcc, _ := json.Marshal(acc)
+	if err := c.secretSet(accountKey, rawAcc); err != nil {
+		t.Fatal(err)
+	}
+
+	cfgBody, _ := json.Marshal(map[string]any{
+		"enabled":  true,
+		"endpoint": relayEndpoint,
+		"secret":   secret,
+		"tlsPin":   pin,
+	})
+	if _, _, err := c.request(0, http.MethodPut, "/native/relay/config", string(cfgBody)); err != nil {
+		t.Fatalf("PUT /native/relay/config failed: %v", err)
+	}
+	getCfgRaw, _, err := c.request(0, http.MethodGet, "/native/relay/config", "")
+	if err != nil {
+		t.Fatalf("GET /native/relay/config failed: %v", err)
+	}
+	if !strings.Contains(string(getCfgRaw), `"enabled":true`) || !strings.Contains(string(getCfgRaw), `"hasSecret":true`) {
+		t.Fatalf("unexpected relay config response: %s", string(getCfgRaw))
+	}
+
+	// 4. Disable LAN and verify Mobile Core falls back transparently to Blind Relay E2EE!
+	c.lan.SetLANAvailable(false)
+	devInfo, err := c.lan.HostInfo(ctx, acc.ClientState, hostID)
+	if err != nil {
+		t.Fatalf("mobile lanclient HostInfo over Blind Relay failed: %v", err)
+	}
+	if devInfo.ID != hostID || devInfo.Name != "Relay MacBook" {
+		t.Fatalf("unexpected HostInfo: %+v", devInfo)
+	}
+	resp, err := c.lan.OpenPeer(ctx, acc.ClientState, hostID, http.MethodGet, "/peer/v1/overview", nil, nil)
+	if err != nil {
+		t.Fatalf("mobile lanclient OpenPeer over Blind Relay failed: %v", err)
+	}
+	bodyBytes, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if !bytes.Contains(bodyBytes, []byte("Mobile Relay E2EE")) {
+		t.Fatalf("expected Mobile Relay E2EE payload, got: %s", string(bodyBytes))
+	}
+
+	// 5. Upload an E2EE encrypted dropbox item from Mobile Core -> Host and verify Host can decrypt it!
+	dropboxReqBody, _ := json.Marshal(map[string]any{
+		"targetHostPub": []byte(hostPub),
+		"kind":          "cursor",
+		"payload":       json.RawMessage(`{"kind":"cursor","readMarks":[{"sessionId":"s-mob","sequence":9}]}`),
+	})
+	if _, _, err := c.request(0, http.MethodPost, "/native/relay/dropbox/"+hostID, string(dropboxReqBody)); err != nil {
+		t.Fatalf("POST /native/relay/dropbox failed: %v", err)
+	}
+
+	// Pull from Relay as Host and decrypt using Host's Ed25519 private key + Controller's public key!
+	httpCli := p.PinnedClient(pin)
+	listReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, relayEndpoint+"/relay/v1/dropbox", nil)
+	listReq.Header.Set("Authorization", "Bearer "+secret)
+	listReq.Header.Set("X-Lever-Device-ID", hostID)
+	listResp, err := httpCli.Do(listReq)
+	if err != nil {
+		t.Fatalf("list dropbox: %v", err)
+	}
+	var listed struct {
+		Items []relay.DropboxItem `json:"items"`
+	}
+	_ = json.NewDecoder(listResp.Body).Decode(&listed)
+	listResp.Body.Close()
+	if len(listed.Items) != 1 {
+		t.Fatalf("expected 1 dropbox item, got %d", len(listed.Items))
+	}
+
+	getReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, relayEndpoint+"/relay/v1/dropbox/"+listed.Items[0].ID, nil)
+	getReq.Header.Set("Authorization", "Bearer "+secret)
+	getReq.Header.Set("X-Lever-Device-ID", hostID)
+	getResp, err := httpCli.Do(getReq)
+	if err != nil {
+		t.Fatalf("get dropbox item: %v", err)
+	}
+	ciphertext, _ := io.ReadAll(getResp.Body)
+	getResp.Body.Close()
+	if bytes.Contains(ciphertext, []byte("s-mob")) {
+		t.Fatalf("mobile dropbox ciphertext leaked plaintext")
+	}
+
+	aad := []byte(ctrlID + "->" + hostID + ":cursor")
+	plain, err := cloudclient.OpenDropboxPayload(hostPriv, ctrlPub, aad, ciphertext)
+	if err != nil {
+		t.Fatalf("Host failed to decrypt mobile dropbox payload: %v", err)
+	}
+	if !bytes.Contains(plain, []byte(`"s-mob"`)) {
+		t.Fatalf("unexpected decrypted dropbox payload: %s", string(plain))
+	}
+
+	// 6. Disconnect Host so it is offline, then send a normal POST {space}/read request through Mobile Core:
+	// Mobile Core must automatically seal and queue it into the Relay encrypted dropbox!
+	_ = hostSrv.Close()
+	_ = hc.Close()
+	time.Sleep(100 * time.Millisecond)
+
+	readBody, _ := json.Marshal(map[string]any{
+		"deviceId": hostID,
+		"items":    []p.ReadMark{{SessionID: "s-offline-auto", Sequence: 19}},
+	})
+	autoRes, _, err := c.request(0, http.MethodPost, acc.SpacePath()+"/read", string(readBody))
+	if err != nil {
+		t.Fatalf("expected automatic offline dropbox fallback on POST /read, got err=%v", err)
+	}
+	if !strings.Contains(string(autoRes), `"via":"dropbox"`) {
+		t.Fatalf("expected dropbox queued response, got: %s", string(autoRes))
+	}
+}
+
+func TestMobileCoreCloudEmailLoginAndLogout(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		now := time.Now().UTC()
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/auth/email/start":
+			_ = json.NewEncoder(w).Encode(map[string]any{"challengeId": "ch-mob", "expiresIn": 300})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/auth/email/verify":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"account":      cloudclient.Account{ID: "acc-mob", Email: "bob@example.com", Status: "active"},
+				"session":      cloudclient.SessionTokens{SessionID: "s1", AccessToken: "at-mob", RefreshToken: "rt-mob", AccessExpiresAt: now.Add(time.Hour), RefreshExpiresAt: now.Add(24 * time.Hour)},
+				"entitlements": cloudclient.Entitlements{AccountID: "acc-mob", Plan: "free", Status: "active"},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/devices":
+			var in struct {
+				ID        string `json:"id"`
+				Name      string `json:"name"`
+				Platform  string `json:"platform"`
+				Role      string `json:"role"`
+				PublicKey []byte `json:"publicKey"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"device":      cloudclient.Device{ID: in.ID, AccountID: "acc-mob", Name: in.Name, Platform: in.Platform, Role: in.Role, PublicKey: in.PublicKey, IsRoot: true},
+				"endorsed":    true,
+				"recoveryKey": "lvrec_mobile_root_key",
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/me":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"account":      cloudclient.Account{ID: "acc-mob", Email: "bob@example.com", Status: "active"},
+				"entitlements": cloudclient.Entitlements{AccountID: "acc-mob", Plan: "free", Status: "active"},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/devices":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"devices": []cloudclient.Device{
+					{ID: "peer-mac-1", AccountID: "acc-mob", Name: "MacBook", Platform: "darwin", Role: "workstation", PublicKey: bytes.Repeat([]byte{7}, 32)},
+				},
+				"policyVersion": 1,
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/devices/peer-mac-1/endorse":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"device": cloudclient.Device{ID: "peer-mac-1", AccountID: "acc-mob", Name: "MacBook", Platform: "darwin", Role: "workstation"},
+			})
+		case r.Method == http.MethodDelete && r.URL.Path == "/v1/devices/peer-mac-1":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/account/recover-root":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"device":      cloudclient.Device{ID: "recovered-mob", AccountID: "acc-mob", Name: "Bob iPhone", Platform: "ios", Role: "controller", PublicKey: bytes.Repeat([]byte{9}, 32), IsRoot: true},
+				"endorsed":    true,
+				"recoveryKey": "lvrec_mobile_rotated_key",
+			})
+		case r.Method == http.MethodDelete && (r.URL.Path == "/v1/push/live-activity-start" || r.URL.Path == "/v1/push/live-activity"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/auth/logout":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		default:
+			http.Error(w, `{"error":"not found"}`, http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	c := newCore()
+	startBody, _ := json.Marshal(map[string]any{"email": "bob@example.com", "controlPlaneUrl": srv.URL})
+	if _, _, err := c.request(0, http.MethodPost, "/native/cloud/email/start", string(startBody)); err != nil {
+		t.Fatalf("cloud email start: %v", err)
+	}
+	verifyBody, _ := json.Marshal(map[string]any{"email": "bob@example.com", "code": "654321", "controlPlaneUrl": srv.URL, "deviceName": "Bob iPhone"})
+	verifyRaw, _, err := c.request(0, http.MethodPost, "/native/cloud/email/verify", string(verifyBody))
+	if err != nil {
+		t.Fatalf("cloud email verify: %v", err)
+	}
+	if !strings.Contains(string(verifyRaw), "lvrec_mobile_root_key") {
+		t.Fatalf("expected recoveryKey in verify response, got: %s", string(verifyRaw))
+	}
+	statusRaw, _, err := c.request(0, http.MethodGet, "/native/cloud/status", "")
+	if err != nil {
+		t.Fatalf("cloud status: %v", err)
+	}
+	if !strings.Contains(string(statusRaw), `"signedIn":true`) || !strings.Contains(string(statusRaw), `"isRoot":true`) {
+		t.Fatalf("unexpected cloud status: %s", string(statusRaw))
+	}
+	if _, _, err := c.request(0, http.MethodPost, "/native/cloud/endorse", `{"targetDeviceId":"peer-mac-1"}`); err != nil {
+		t.Fatalf("cloud endorse: %v", err)
+	}
+	if _, _, err := c.request(0, http.MethodDelete, "/native/cloud/devices/peer-mac-1", ""); err != nil {
+		t.Fatalf("cloud revoke: %v", err)
+	}
+	recRaw, _, err := c.request(0, http.MethodPost, "/native/cloud/recover-root", `{"recoveryKey":"lvrec_mobile_root_key"}`)
+	if err != nil || !strings.Contains(string(recRaw), "lvrec_mobile_rotated_key") {
+		t.Fatalf("cloud recover-root failed: raw=%s err=%v", string(recRaw), err)
+	}
+	if _, _, err := c.request(0, http.MethodDelete, "/native/cloud/push/live-activity-start", ""); err != nil {
+		t.Fatalf("delete live-activity-start: %v", err)
+	}
+	if _, _, err := c.request(0, http.MethodDelete, "/native/cloud/push/live-activity", `{"activityId":"a1"}`); err != nil {
+		t.Fatalf("delete live-activity: %v", err)
+	}
+	if _, _, err := c.request(0, http.MethodPost, "/native/cloud/logout", ""); err != nil {
+		t.Fatalf("cloud logout: %v", err)
+	}
+	statusAfter, _, err := c.request(0, http.MethodGet, "/native/cloud/status", "")
+	if err != nil {
+		t.Fatalf("cloud status after logout: %v", err)
+	}
+	if !strings.Contains(string(statusAfter), `"signedIn":false`) {
+		t.Fatalf("expected signedIn=false after logout, got: %s", string(statusAfter))
+	}
+}

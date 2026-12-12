@@ -994,7 +994,7 @@ func demoFeatures() []string {
 		p.FeatureWorkspaceAssets,
 		p.FeatureManage,
 		p.FeatureGit,
-		p.FeatureHotCache,
+		p.FeaturePushNotices,
 		p.FeatureChatControls,
 		p.FeatureHealth,
 		p.FeatureAgentSkills,
@@ -1003,6 +1003,7 @@ func demoFeatures() []string {
 		p.FeatureLiveRuns,
 		p.FeatureClearSync,
 		p.FeatureUsage,
+		p.FeatureModelRefresh,
 		"demo_v1",
 	}
 }
@@ -1022,9 +1023,6 @@ func demoNodeDescriptor() p.NodeDescriptor {
 		AccessLevel:           p.AccessAdmin,
 		ReadOnlyFS:            false,
 		DelegationEnabled:     &delegationEnabled,
-		CacheEpoch:            demoEpoch,
-		CacheRevision:         1,
-		WorksRevision:         1,
 		BrowseRoots:           []p.BrowseRootInfo{{ID: demoRootID, Name: "lever-app"}},
 	}
 }
@@ -2072,6 +2070,34 @@ func (c *core) demoNodeRequest(d *demoState, method, sub string, q url.Values, b
 		}
 		return marshal(view)
 
+	case method == http.MethodPut && strings.HasPrefix(sub, "/chats/") && strings.HasSuffix(sub, "/title"):
+		chatID := strings.TrimSuffix(strings.TrimPrefix(sub, "/chats/"), "/title")
+		var in struct {
+			Title   string `json:"title"`
+			TopicID string `json:"topicId"`
+		}
+		_ = json.Unmarshal([]byte(body), &in)
+		title := strings.TrimSpace(in.Title)
+		if title == "" {
+			return nil, "", &p.HTTPError{Status: 400, Message: "title is required"}
+		}
+		d.mu.Lock()
+		if in.TopicID != "" {
+			for i := range d.sessions {
+				if d.sessions[i].ID == in.TopicID && d.sessions[i].ChatID == chatID {
+					d.sessions[i].Title = title
+				}
+			}
+		} else {
+			for i := range d.chats {
+				if d.chats[i].ID == chatID {
+					d.chats[i].Title = title
+				}
+			}
+		}
+		d.mu.Unlock()
+		return json.RawMessage("true"), "", nil
+
 	case method == http.MethodGet && strings.HasPrefix(sub, "/sessions/") && strings.HasSuffix(sub, "/runs"):
 		sessionID := strings.TrimSuffix(strings.TrimPrefix(sub, "/sessions/"), "/runs")
 		lazy := q.Get("steps") == "lazy" || q.Get("steps") == "collapsed"
@@ -2179,6 +2205,33 @@ func (c *core) demoNodeRequest(d *demoState, method, sub string, q url.Values, b
 		}
 		_ = json.Unmarshal([]byte(body), &in)
 		return marshal(p.Receipt{ID: in.CommandID, Status: "applied"})
+
+	case method == http.MethodPost && strings.HasPrefix(sub, "/requests/") && strings.HasSuffix(sub, "/clarify"):
+		reqID := strings.TrimSuffix(strings.TrimPrefix(sub, "/requests/"), "/clarify")
+		var in struct {
+			Question string `json:"question"`
+		}
+		_ = json.Unmarshal([]byte(body), &in)
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		for i := range d.requests {
+			if d.requests[i].ID == reqID {
+				nowISO := time.Now().UTC().Format(time.RFC3339)
+				d.requests[i].Clarifications = append(d.requests[i].Clarifications, model.RequestClarification{
+					ID:         "clarify-" + fmt.Sprintf("%d", len(d.requests[i].Clarifications)+1),
+					Question:   strings.TrimSpace(in.Question),
+					Answer:     "Demo mode: this request only touches files inside the demo workspace.",
+					Status:     "answered",
+					CreatedAt:  nowISO,
+					AnsweredAt: nowISO,
+				})
+				return marshal(d.requests[i])
+			}
+		}
+		return nil, "", &p.HTTPError{Status: 404, Message: "request not found"}
+
+	case method == http.MethodGet && sub == "/script/decisions":
+		return json.RawMessage("[]"), "", nil
 
 	case method == http.MethodPost && strings.HasPrefix(sub, "/runs/"):
 		rest := strings.TrimPrefix(sub, "/runs/")

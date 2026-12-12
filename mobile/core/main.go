@@ -204,6 +204,8 @@ func newCore() *core {
 	c.lan.LoadGrant = c.loadGrant
 	c.lan.SaveGrant = c.saveGrant
 	c.lan.OnAddressResolved = c.rememberDirectAddr
+	c.lan.DialCustom = c.dialRelayPeer
+	c.lan.CanDialRelay = c.canDialRelayPeer
 	c.directory.OnRevoked = c.handleDirectRevoked
 	return c
 }
@@ -744,6 +746,16 @@ func (c *core) requestDirect(ctx context.Context, st p.ClientState, method, path
 			var he *p.HTTPError
 			if errors.As(err, &he) && he.Revoked {
 				c.handleDirectRevoked(st)
+				return nil, err
+			}
+			if isOfflineTransportError(err) {
+				cursorRoute := "/sessions/read"
+				if path == spacePath+"/cleared" {
+					cursorRoute = "/sessions/cleared"
+				}
+				if c.tryEnqueueMobileDropboxForRequest(ctx, envelope.DeviceID, st.Membership.Hub.PublicKey, http.MethodPost, cursorRoute, payload) {
+					return json.RawMessage(`{"queued":true,"via":"dropbox"}`), nil
+				}
 			}
 			return nil, err
 		}
@@ -828,6 +840,16 @@ func (c *core) requestDirect(ctx context.Context, st p.ClientState, method, path
 }
 
 func requestTimeout(method, path string) time.Duration {
+	if method == http.MethodGet {
+		if u, err := url.ParseRequestURI(path); err == nil {
+			if strings.HasSuffix(u.Path, "/composer") || strings.HasSuffix(u.Path, "/models") {
+				ref := u.Query().Get("refresh")
+				if ref == "true" || ref == "1" {
+					return 100 * time.Second
+				}
+			}
+		}
+	}
 	if method == http.MethodPost || method == http.MethodPut {
 		clean := path
 		if idx := strings.IndexByte(clean, '?'); idx >= 0 {
@@ -879,6 +901,9 @@ func (c *core) request(reqID uint64, method, path, body string) (json.RawMessage
 	}
 	if c.isDemoMode() {
 		return c.demoRequest(method, path, body)
+	}
+	if raw, ok, rerr := c.handleRelayCloudRequest(reqID, method, path, body); ok {
+		return raw, "", rerr
 	}
 	accounts, err := c.accounts()
 	if err != nil {
@@ -1071,6 +1096,21 @@ func (c *core) request(reqID uint64, method, path, body string) (json.RawMessage
 		return raw, "", e
 	}
 	if raw, source, ok, e := c.directory.Request(ctx, accounts.SpacePath(), method, path, body); ok {
+		if e != nil && isOfflineTransportError(e) {
+			suffix, matched := strings.CutPrefix(path, accounts.SpacePath()+"/nodes/")
+			if !matched {
+				suffix, matched = strings.CutPrefix(path, "/api/nodes/")
+			}
+			if matched {
+				if nodeID, route, okSplit := strings.Cut(suffix, "/"); okSplit && nodeID != "" && route != "" {
+					if peer, okPeer := accounts.DirectPeer(nodeID); okPeer {
+						if c.tryEnqueueMobileDropboxForRequest(ctx, nodeID, peer.Membership.Hub.PublicKey, method, "/"+route, []byte(body)) {
+							return json.RawMessage(`{"queued":true,"via":"dropbox"}`), "dropbox", nil
+						}
+					}
+				}
+			}
+		}
 		return raw, source, e
 	}
 	st, path, _ := accounts.Resolve(method, path, body)
@@ -1487,11 +1527,27 @@ func (c *core) handlePushRequest(ctx context.Context, accounts multinode.Account
 		}
 		type targetsResp struct {
 			Hub           bool     `json:"hub"`
+			Cloud         bool     `json:"cloud,omitempty"`
 			DirectHostIDs []string `json:"directHostIds"`
 		}
 		res := targetsResp{DirectHostIDs: []string{}}
 		var mu sync.Mutex
 		var wg sync.WaitGroup
+		if ccfg := c.loadMobileCloudConfig(); ccfg.Enabled && ccfg.AccessToken != "" && ccfg.Registered {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				tctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+				defer cancel()
+				if cli, err := c.mobileCloudClient(ccfg); err == nil {
+					if pc, err := cli.GetPushConfig(tctx); err == nil && pc.Available {
+						mu.Lock()
+						res.Cloud = true
+						mu.Unlock()
+					}
+				}
+			}()
+		}
 		if !accounts.IsDirect() {
 			wg.Add(1)
 			go func() {
@@ -1561,6 +1617,21 @@ func (c *core) handlePushRequest(ctx context.Context, accounts multinode.Account
 					merged.Available = merged.Available || s.Available
 					merged.Enabled = merged.Enabled || s.Enabled
 				}
+			}
+			if ccfg := c.loadMobileCloudConfig(); ccfg.Enabled && ccfg.AccessToken != "" && ccfg.Registered {
+				tctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+				if cli, err := c.mobileCloudClient(ccfg); err == nil {
+					if pc, err := cli.GetPushConfig(tctx); err == nil && pc.Available {
+						plat := c.clientPlatform()
+						if (plat == "android" && pc.Android) || (plat != "android" && pc.IOS) {
+							merged.Available = true
+							if merged.Firebase == nil && pc.Firebase != nil {
+								merged.Firebase = pc.Firebase
+							}
+						}
+					}
+				}
+				cancel()
 			}
 			raw, err := json.Marshal(merged)
 			return raw, true, err
@@ -1663,6 +1734,29 @@ func (c *core) handlePushRequest(ctx context.Context, accounts multinode.Account
 		}
 		var reg p.LiveActivityRegistration
 		_ = json.Unmarshal([]byte(body), &reg)
+		// Sync Live Activity update token with Lever Cloud when signed in & endorsed.
+		cloudSynced := false
+		if ccfg := c.loadMobileCloudConfig(); ccfg.Enabled && ccfg.AccessToken != "" && ccfg.Registered && ccfg.Endorsed {
+			if cli, cerr := c.mobileCloudClient(ccfg); cerr == nil {
+				tctx, tcancel := context.WithTimeout(ctx, 5*time.Second)
+				if method == http.MethodDelete {
+					if cli.DeleteLiveActivityToken(tctx, reg.ActivityID) == nil {
+						cloudSynced = true
+					}
+				} else if reg.ActivityID != "" && reg.Token != "" {
+					if cli.UpsertLiveActivityToken(tctx, reg.ActivityID, reg.Token, reg.Environment, c.currentLocale()) == nil {
+						cloudSynced = true
+					}
+				}
+				tcancel()
+			}
+		}
+		if strings.HasPrefix(reg.Scope, "cloud:") {
+			if cloudSynced || method == http.MethodDelete {
+				return json.RawMessage("true"), true, nil
+			}
+			return nil, true, errors.New("failed to sync Lever Cloud Live Activity token")
+		}
 		if hostID, isDirectScope := strings.CutPrefix(reg.Scope, "direct:"); isDirectScope && hostID != "" {
 			peer, ok := findDirect(hostID)
 			if !ok {
@@ -1711,7 +1805,12 @@ func (c *core) handlePushRequest(ctx context.Context, accounts multinode.Account
 			}
 		}
 		if firstErr == nil {
+			if cloudSynced {
+				return json.RawMessage("true"), true, nil
+			}
 			firstErr = errors.New(c.tr("当前没有已启用推送的主机", "No host currently has push notifications enabled"))
+		} else if cloudSynced {
+			return json.RawMessage("true"), true, nil
 		}
 		return nil, true, firstErr
 
@@ -1721,6 +1820,29 @@ func (c *core) handlePushRequest(ctx context.Context, accounts multinode.Account
 		}
 		succeeded := false
 		var firstErr error
+		if ccfg := c.loadMobileCloudConfig(); ccfg.Enabled && ccfg.AccessToken != "" && ccfg.Registered && ccfg.Endorsed {
+			if cli, cerr := c.mobileCloudClient(ccfg); cerr == nil {
+				tctx, tcancel := context.WithTimeout(ctx, 5*time.Second)
+				if method == http.MethodDelete {
+					if cli.DeleteLiveActivityStart(tctx) == nil {
+						succeeded = true
+					}
+				} else {
+					var in struct {
+						Token       string `json:"token"`
+						Environment string `json:"environment,omitempty"`
+					}
+					if json.Unmarshal([]byte(body), &in) == nil && strings.TrimSpace(in.Token) != "" {
+						if err := cli.UpsertLiveActivityStart(tctx, strings.TrimSpace(in.Token), strings.TrimSpace(in.Environment), "always", c.currentLocale(), false); err == nil {
+							succeeded = true
+						} else if firstErr == nil {
+							firstErr = err
+						}
+					}
+				}
+				tcancel()
+			}
+		}
 		if !accounts.IsDirect() {
 			req, err := accounts.ClientState.Request(ctx, method, accounts.SpacePath()+"/push/live-activity-start", []byte(body))
 			if err == nil {
@@ -1795,6 +1917,7 @@ func (c *core) registerPushToken(token, environment string) error {
 	payload := p.PushRegistration{
 		Token:       token,
 		Key:         pref.Key,
+		Platform:    c.clientPlatform(),
 		Environment: strings.TrimSpace(environment),
 		Locale:      c.currentLocale(),
 	}
@@ -1820,6 +1943,21 @@ func (c *core) registerPushToken(token, environment string) error {
 			if !(errors.As(err, &he) && he.Status == http.StatusServiceUnavailable) {
 				firstErr = err
 			}
+		}
+	}
+	if ccfg := c.loadMobileCloudConfig(); ccfg.Enabled && ccfg.AccessToken != "" && ccfg.Registered {
+		if cli, cerr := c.mobileCloudClient(ccfg); cerr == nil {
+			plat := c.clientPlatform()
+			if plat != "android" {
+				plat = "ios"
+			}
+			tctx, tcancel := context.WithTimeout(ctx, 6*time.Second)
+			if err := cli.UpsertPushEndpoint(tctx, plat, token, strings.TrimSpace(environment)); err == nil {
+				succeeded = true
+			} else if firstErr == nil {
+				firstErr = err
+			}
+			tcancel()
 		}
 	}
 	if succeeded {
@@ -1852,6 +1990,13 @@ func (c *core) disablePush() error {
 		tctx, tcancel := context.WithTimeout(ctx, 4*time.Second)
 		_ = c.directPeerPush(tctx, peer, http.MethodDelete, "/push", nil, nil)
 		tcancel()
+	}
+	if ccfg := c.loadMobileCloudConfig(); ccfg.Enabled && ccfg.AccessToken != "" && ccfg.Registered {
+		if cli, cerr := c.mobileCloudClient(ccfg); cerr == nil {
+			tctx, tcancel := context.WithTimeout(ctx, 4*time.Second)
+			_ = cli.DeleteLiveActivityStart(tctx)
+			tcancel()
+		}
 	}
 	return c.secretDelete(pushKey)
 }
