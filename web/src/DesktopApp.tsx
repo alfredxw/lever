@@ -29,31 +29,32 @@ function clearDesktopWorkbenchQueries() {
 export function DesktopApp() {
   const nodeDirectory = useNodeDirectory(true);
   const [nodeFilter, setNodeFilter] = useState("all");
-  const [activeNodeId, setActiveNodeId] = useState<string | null>(null);
-  const [activeNodeSnapshot, setActiveNodeSnapshot] =
-    useState<NodeDescriptor | null>(null);
-  const [initialLocalPage, setInitialLocalPage] = useState<
-    PrimaryPage | undefined
-  >(undefined);
+  const [page, setPage] = useState<PrimaryPage>("agents");
+  const [agentsNode, setAgentsNode] = useState<NodeDescriptor | null>(null);
   const [initialSettingsSection, setInitialSettingsSection] = useState<
     "usage" | undefined
   >(undefined);
   const navKeyRef = useRef(0);
-  const [navigateTarget, setNavigateTarget] = useState<
-    HubNavigateTarget | undefined
+  const [pendingNavigation, setPendingNavigation] = useState<
+    (HubNavigateTarget & { nodeId: string | null }) | undefined
   >(undefined);
 
   const liveNodeEntry = useMemo(
     () =>
-      activeNodeId
-        ? nodeDirectory.data?.find((e) => e.node.nodeId === activeNodeId)
+      page === "agents" && agentsNode
+        ? nodeDirectory.data?.find((e) => e.node.nodeId === agentsNode.nodeId)
         : undefined,
-    [activeNodeId, nodeDirectory.data],
+    [page, agentsNode, nodeDirectory.data],
   );
 
-  const activeNode: NodeDescriptor | null = activeNodeId
-    ? (liveNodeEntry?.node ?? activeNodeSnapshot)
-    : null;
+  // Local pages use the local API even when Agents will resume on a peer.
+  const activeNode =
+    page === "agents"
+      ? (liveNodeEntry?.node ?? (nodeDirectory.isSuccess ? null : agentsNode))
+      : null;
+  const activeNodeId = activeNode?.nodeId ?? null;
+  const navigateTarget =
+    pendingNavigation?.nodeId === activeNodeId ? pendingNavigation : undefined;
 
   // Keep a lightweight live copy of the local overview while operating on a
   // remote node so Local Agents stay visible & up-to-date in the unified sidebar.
@@ -154,22 +155,30 @@ export function DesktopApp() {
     prevOnlineRef.current = online;
   }, [activeNode?.nodeId, activeNode?.online]);
 
-  // Keep snapshot synced with live updates from nodeDirectory.
   useEffect(() => {
-    if (liveNodeEntry?.node) {
-      setActiveNodeSnapshot(liveNodeEntry.node);
-    }
-  }, [liveNodeEntry]);
+    if (!nodeDirectory.isSuccess) return;
+    const nodes = nodeDirectory.data;
+    setAgentsNode((current) =>
+      current
+        ? nodes.find(({ node }) => node.nodeId === current.nodeId)?.node ?? null
+        : null,
+    );
+    setNodeFilter((current) =>
+      current === "all" ||
+      current === "local" ||
+      nodes.some(({ node }) => node.nodeId === current)
+        ? current
+        : "all",
+    );
+  }, [nodeDirectory.isSuccess, nodeDirectory.data]);
 
   const handleSelectLocal = useCallback<DesktopRemoteHost["onSelectLocal"]>(
     (target) => {
-      setActiveNodeId(null);
-      setActiveNodeSnapshot(null);
+      setAgentsNode(null);
       setNodeFilter((prev) =>
         prev !== "all" && prev !== "local" ? "all" : prev,
       );
-      setInitialLocalPage(target?.page ?? "agents");
-      setInitialSettingsSection(target?.settingsSection);
+      setPage("agents");
       if (
         target?.agentId ||
         target?.chatId ||
@@ -178,7 +187,8 @@ export function DesktopApp() {
         target?.newChat ||
         target?.openCreate
       ) {
-        setNavigateTarget({
+        setPendingNavigation({
+          nodeId: null,
           agentId: target.agentId,
           chatId: target.chatId,
           topicId: target.topicId,
@@ -189,19 +199,38 @@ export function DesktopApp() {
           key: ++navKeyRef.current,
         });
       } else {
-        setNavigateTarget(undefined);
+        setPendingNavigation(undefined);
       }
     },
     [],
   );
 
+  const handlePageChange = useCallback<DesktopRemoteHost["onPageChange"]>(
+    (next, settingsSection) => {
+      if (activeNodeId !== prevNodeIdRef.current) return;
+      // A local page opening its own conversation selects the local workspace.
+      if (next === "agents" && page !== "agents") {
+        handleSelectLocal();
+        return;
+      }
+      if (next !== "agents") {
+        setInitialSettingsSection(settingsSection);
+        setPendingNavigation(undefined);
+      }
+      setPage(next);
+    },
+    [activeNodeId, handleSelectLocal, page],
+  );
+
+  const handleResumeAgents = useCallback(() => setPage("agents"), []);
+
   const handleSelectRemote = useCallback(
     (node: NodeDescriptor, target: RemoteOpenTarget) => {
-      setInitialLocalPage(undefined);
+      setPage("agents");
       setInitialSettingsSection(undefined);
-      setActiveNodeId(node.nodeId);
-      setActiveNodeSnapshot(node);
-      setNavigateTarget({
+      setAgentsNode(node);
+      setPendingNavigation({
+        nodeId: node.nodeId,
         agentId: target.agentId,
         chatId: target.chatId,
         topicId: target.topicId,
@@ -226,8 +255,10 @@ export function DesktopApp() {
     }
   }, []);
 
-  const handleNavigateHandled = useCallback(() => {
-    setNavigateTarget(undefined);
+  const handleNavigateHandled = useCallback((key: number) => {
+    setPendingNavigation((current) =>
+      current?.key === key ? undefined : current,
+    );
   }, []);
 
   const desktopRemote = useMemo<DesktopRemoteHost>(
@@ -239,8 +270,11 @@ export function DesktopApp() {
       nodeDirectory: nodeDirectory.data ?? [],
       nodeFilter,
       onNodeFilterChange: setNodeFilter,
-      initialPage: activeNode ? undefined : initialLocalPage,
-      initialSettingsSection: activeNode ? undefined : initialSettingsSection,
+      page,
+      initialSettingsSection:
+        page === "settings" ? initialSettingsSection : undefined,
+      onPageChange: handlePageChange,
+      onResumeAgents: handleResumeAgents,
       navigateTarget,
       onNavigateHandled: handleNavigateHandled,
       onSelectLocal: handleSelectLocal,
@@ -254,8 +288,10 @@ export function DesktopApp() {
       localOverview.data,
       nodeDirectory.data,
       nodeFilter,
-      initialLocalPage,
+      page,
       initialSettingsSection,
+      handlePageChange,
+      handleResumeAgents,
       navigateTarget,
       handleNavigateHandled,
       handleSelectLocal,

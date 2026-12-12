@@ -644,7 +644,7 @@ export type HubWorkbenchHost = {
   renderNavigation: (navigation: NavigationSizing) => ReactNode;
   renderPage: (page: Exclude<HubPrimaryPage, "agents" | "tasks">) => ReactNode;
   navigateTarget?: HubNavigateTarget;
-  onNavigateHandled?: () => void;
+  onNavigateHandled?: (key: number) => void;
 };
 
 export type DesktopRemoteHost = {
@@ -655,10 +655,12 @@ export type DesktopRemoteHost = {
   nodeDirectory: NodeOverview[];
   nodeFilter: string;
   onNodeFilterChange: (next: string) => void;
-  initialPage?: PrimaryPage;
+  page: PrimaryPage;
   initialSettingsSection?: "usage";
+  onPageChange: (page: PrimaryPage, settingsSection?: "usage") => void;
+  onResumeAgents: () => void;
   navigateTarget?: HubNavigateTarget;
-  onNavigateHandled?: () => void;
+  onNavigateHandled?: (key: number) => void;
   onSelectLocal: (target?: {
     agentId?: string;
     chatId?: string;
@@ -667,8 +669,6 @@ export type DesktopRemoteHost = {
     newChat?: boolean;
     openCreate?: boolean;
     createDraft?: CreateAgentDraftSeed;
-    page?: PrimaryPage;
-    settingsSection?: "usage";
   }) => void;
   onSelectRemote: (node: NodeDescriptor, target: RemoteOpenTarget) => void;
   onReconnectSSH?: (nodeId: string) => Promise<void>;
@@ -792,9 +792,7 @@ export default function App({
     source?: Agent;
   }>();
   const createDraftRef = useRef<CreateAgentDraftSeed | undefined>(undefined);
-  const [localPage, setLocalPage] = useState<PrimaryPage>(
-    () => desktopRemote?.initialPage ?? "agents",
-  );
+  const [localPage, setLocalPage] = useState<PrimaryPage>("agents");
   const page: PrimaryPage = hub
     ? hub.page === "agents"
       ? "agents"
@@ -803,7 +801,7 @@ export default function App({
         : hub.page === "settings"
           ? "settings"
           : ("plugin:hub:devices" as PrimaryPage)
-    : localPage;
+    : (desktopRemote?.page ?? localPage);
   const setPage = useCallback(
     (next: PrimaryPage) => {
       if (hub) {
@@ -812,14 +810,18 @@ export default function App({
         }
         return;
       }
-      if (desktopRemote?.activeNode && next !== "agents") {
-        desktopRemote.onSelectLocal({ page: next });
+      if (desktopRemote) {
+        desktopRemote.onPageChange(next);
         return;
       }
       setLocalPage(next);
     },
     [hub, desktopRemote],
   );
+  const resumeAgents = () => {
+    if (desktopRemote) desktopRemote.onResumeAgents();
+    else setPage("agents");
+  };
   const activePrimaryPlugin = useMemo(
     () => (isRemotePeer ? null : parsePluginPrimaryPage(page)),
     [isRemotePeer, page],
@@ -884,10 +886,7 @@ export default function App({
   }, [setPage]);
   const openUsageStats = useCallback(() => {
     if (desktopRemote?.activeNode) {
-      desktopRemote.onSelectLocal({
-        page: "settings",
-        settingsSection: "usage",
-      });
+      desktopRemote.onPageChange("settings", "usage");
       return;
     }
     setProviderTarget(undefined);
@@ -905,7 +904,7 @@ export default function App({
   });
   const [selectedAutomation, setSelectedAutomation] = useState<string>();
   const [tasksOpened, setTasksOpened] = useState(
-    () => desktopRemote?.initialPage === "tasks",
+    () => desktopRemote?.page === "tasks",
   );
   const [taskAlert, setTaskAlert] = useState(false);
   const [revealTask, setRevealTask] = useState<TaskDestination>();
@@ -2869,7 +2868,7 @@ export default function App({
         };
         window.setTimeout(scrollRecord, 100);
       }
-      (hub ?? desktopRemote)?.onNavigateHandled?.();
+      (hub ?? desktopRemote)?.onNavigateHandled?.(target.key);
     },
   );
   const lastHubNavigateKey = useRef<number | undefined>(undefined);
@@ -3734,7 +3733,7 @@ export default function App({
             openShortcutSettings();
             return true;
           case "goAgents":
-            setPage("agents");
+            resumeAgents();
             return true;
           case "goTasks":
             if (!isHub) {
@@ -4547,7 +4546,7 @@ export default function App({
           settingsAlert={desktopUpdates.hasActionableUpdate && page !== "settings"}
           onPreview={prefetchPrimaryPage}
           onAgents={() => {
-            setPage("agents");
+            resumeAgents();
             setSidebar(true);
           }}
           onPlugins={() => showPlugin()}
@@ -5686,6 +5685,10 @@ export default function App({
                 shortcutWhenOverrides: preferences.shortcutWhenOverrides,
                 actions: {
                   setPage: (nextPage) => {
+                    if (nextPage === "agents") {
+                      resumeAgents();
+                      return;
+                    }
                     if (nextPage === "tasks") setTasksOpened(true);
                     setPage(nextPage);
                   },

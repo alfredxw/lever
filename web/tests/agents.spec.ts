@@ -2543,6 +2543,145 @@ test("remote history loads steps and tool bodies only on expansion", async ({
     .toBe(40);
 });
 
+test("desktop returns from Plugins to the selected SSH device and Topic", async ({
+  page,
+}) => {
+  const node = {
+    nodeId: "ssh-workbench",
+    name: "测试工作机",
+    online: true,
+    accessLevel: "admin",
+    features: ["peer_v1"],
+  };
+  const agent = {
+    id: "ssh-agent",
+    name: "远端 Agent",
+    profile: { provider: "codex", model: "test", roots: [], primaryRootId: "" },
+  };
+  const chat = { id: "ssh-chat", agentId: agent.id, title: "远端对话" };
+  const selection = { provider: "codex", model: "test", effort: "", fast: false };
+  const topic = {
+    id: "ssh-topic",
+    kind: "topic",
+    chatId: chat.id,
+    agentId: agent.id,
+    title: "继续远端话题",
+    preview: "继续远端话题",
+    roots: [],
+    selection,
+  };
+  const run = {
+    id: "ssh-run",
+    chatId: chat.id,
+    sessionId: topic.id,
+    agentId: agent.id,
+    status: "completed",
+    sequence: 1,
+    input: topic.title,
+    createdAt: new Date().toISOString(),
+    selection,
+  };
+  const remote = {
+    node,
+    route: "ssh",
+    agents: [agent],
+    chats: [chat],
+    conversations: [topic],
+    cursor: 1,
+  };
+  const other = { node: { ...node, nodeId: "other-node", name: "另一台设备" } };
+  const provider = {
+    id: "codex",
+    name: "Codex",
+    type: "codex",
+    available: true,
+    models: [{ id: selection.model, name: "Test" }],
+  };
+  let devices = [remote, other];
+  await page.route("**/api/nodes", (route) =>
+    route.fulfill({ json: devices }),
+  );
+  await page.route(`**/api/nodes/${node.nodeId}/**`, (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path.endsWith("/overview")) return route.fulfill({ json: remote });
+    if (path.endsWith("/providers")) return route.fulfill({ json: [provider] });
+    if (path.endsWith("/composer")) {
+      return route.fulfill({
+        json: { providers: [provider], starredModels: {}, skills: [] },
+      });
+    }
+    if (path.endsWith("/messages")) {
+      return route.fulfill({ json: { ...run, id: "ssh-reply", sequence: 2 } });
+    }
+    if (path.endsWith(`/chats/${chat.id}`) || path.endsWith("/runs")) {
+      return route.fulfill({
+        json: { runs: [run], sessions: [topic], session: topic },
+      });
+    }
+    return route.fallback();
+  });
+  await page.goto(context().url);
+
+  const filter = page.getByRole("combobox", { name: "按设备筛选" });
+  const nav = page.getByRole("navigation", { name: "主导航" });
+  const agents = nav.getByRole("button", { name: "智能体", exact: true });
+  const openPlugins = async () => {
+    await nav.getByRole("button", { name: "插件", exact: true }).click();
+    await expect(page.getByRole("main", { name: "插件" })).toBeVisible();
+  };
+  await filter.click();
+  await page.getByRole("option", { name: /测试工作机/ }).click();
+  await openPlugins();
+  await agents.click();
+  await expect(filter).toContainText(node.name);
+  await expect(page.getByRole("button", { name: "切回本机" })).toHaveCount(0);
+
+  await page.getByRole("button", { name: "展开对话", exact: true }).click();
+  await page.getByRole("button", { name: `# ${topic.title}`, exact: true }).click();
+  const reply = page.getByRole("textbox", { name: "回复话题", exact: true });
+  await expect(reply).toBeVisible();
+  await openPlugins();
+  await agents.click();
+  await expect(filter).toContainText(node.name);
+  await expect(reply).toBeVisible();
+  await reply.fill("请接着处理");
+  const sent = page.waitForRequest(
+    (request) => request.method() === "POST" && request.url().endsWith("/messages"),
+  );
+  await page
+    .locator(".topic-composer-wrap:visible")
+    .getByRole("button", { name: "发送", exact: true })
+    .click();
+  const request = await sent;
+  expect(new URL(request.url()).pathname).toBe(
+    `/api/nodes/${node.nodeId}/messages`,
+  );
+  expect(request.postDataJSON()).toMatchObject({
+    chatId: chat.id,
+    sessionId: topic.id,
+  });
+
+  await openPlugins();
+  node.online = false;
+  await page.waitForResponse(async (response) =>
+    response.url().endsWith("/api/nodes") &&
+    (await response.json())[0]?.node.online === false,
+  );
+  await agents.click();
+  await expect(filter).toContainText(node.name);
+  await expect(page.getByText("节点离线，当前为只读缓存")).toBeVisible();
+
+  await openPlugins();
+  devices = [other];
+  await page.waitForResponse(async (response) =>
+    response.url().endsWith("/api/nodes") &&
+    (await response.json())[0]?.node.nodeId === other.node.nodeId,
+  );
+  await agents.click();
+  await expect(filter).toContainText("全部设备");
+  await expect(page.getByRole("button", { name: "切回本机" })).toHaveCount(0);
+});
+
 test("Git status follows the saved Chat scope after the Agent changes directory", async ({
   page,
 }) => {
