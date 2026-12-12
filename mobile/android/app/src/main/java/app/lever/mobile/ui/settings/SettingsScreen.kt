@@ -40,6 +40,8 @@ import app.lever.mobile.theme.LeverTheme
 import app.lever.mobile.theme.MonoCodeFamily
 import app.lever.mobile.theme.TabularNumberStyle
 import app.lever.mobile.theme.iosPressClickable
+import app.lever.mobile.ui.agents.AgentCollaborationSettingsSheet
+import app.lever.mobile.ui.agents.ArchivedAgentsSheet
 import kotlinx.coroutines.launch
 import java.util.Locale
 
@@ -48,6 +50,7 @@ import java.util.Locale
 fun SettingsScreen(
     store: LeverStore,
     state: LeverUiState,
+    onOpenAddPairing: (() -> Unit)? = null,
 ) {
     val colors = LeverTheme.colors
     val context = LocalContext.current
@@ -55,8 +58,23 @@ fun SettingsScreen(
     val scope = rememberCoroutineScope()
 
     var showUsageSheet by remember { mutableStateOf(false) }
+    var showCloudRelaySheet by remember { mutableStateOf(false) }
+    var showAgentCollabSheet by remember { mutableStateOf(false) }
+    var showArchivedAgentsSheet by remember { mutableStateOf(false) }
+    var cloudRelaySummary by remember { mutableStateOf("") }
     var showUnpairDialog by remember { mutableStateOf(false) }
+
+    LaunchedEffect(showCloudRelaySheet) {
+        val cloud = runCatching { app.lever.mobile.core.LeverBridge.request<CloudStatusResponse>("GET", "/native/cloud/status") }.getOrNull()
+        val relay = runCatching { app.lever.mobile.core.LeverBridge.request<RelayConfigStatus>("GET", "/native/relay/config") }.getOrNull()
+        cloudRelaySummary = when {
+            cloud?.signedIn == true -> if (cloud.endorsed) cloud.email.ifBlank { L("已登录 Lever Cloud", "Signed in") } else L("${cloud.email} · 待背书", "${cloud.email} · Pending")
+            relay?.enabled == true -> L("已启用独立盲中继", "Standalone Relay On")
+            else -> L("未配置", "Not configured")
+        }
+    }
     var reconnectPeer by remember { mutableStateOf<DirectPeerEndpoint?>(null) }
+    var removePeerTarget by remember { mutableStateOf<DirectPeerEndpoint?>(null) }
     var pushBusy by remember { mutableStateOf(false) }
 
     val notifPermLauncher = rememberLauncherForActivityResult(
@@ -83,6 +101,32 @@ fun SettingsScreen(
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         Text(L("设置", "Settings"), style = MaterialTheme.typography.headlineSmall, color = colors.inkPrimary)
+
+        // 0. Lever Cloud & Self-Hosted Blind Relay
+        SettingsSection(title = L("云端与盲中继", "Cloud & Blind Relay")) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .iosPressClickable {
+                        LeverHaptics.light(view)
+                        showCloudRelaySheet = true
+                    }
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.weight(1f)) {
+                    Icon(Icons.Outlined.Cloud, contentDescription = null, tint = colors.inkSecondary, modifier = Modifier.size(19.dp))
+                    Column {
+                        Text(L("Lever Cloud 与盲中继", "Lever Cloud & Relay"), style = MaterialTheme.typography.bodyMedium, color = colors.inkPrimary)
+                        if (cloudRelaySummary.isNotBlank()) {
+                            Text(cloudRelaySummary, style = MaterialTheme.typography.bodySmall, color = colors.inkTertiary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+                Icon(Icons.Outlined.ChevronRight, contentDescription = null, tint = colors.inkTertiary, modifier = Modifier.size(18.dp))
+            }
+        }
 
         // 1. Paired Devices & Connection
         SettingsSection(title = L("已连接设备", "Connected devices")) {
@@ -115,16 +159,28 @@ fun SettingsScreen(
                         }
                     }
                     if (directEp != null) {
-                        Text(
-                            text = L("重连", "Reconnect"),
-                            fontSize = 12.sp,
-                            color = colors.inkPrimary,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(colors.surfaceInset)
-                                .iosPressClickable { reconnectPeer = directEp }
-                                .padding(horizontal = 9.dp, vertical = 5.dp),
-                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = L("重连", "Reconnect"),
+                                fontSize = 12.sp,
+                                color = colors.inkPrimary,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(colors.surfaceInset)
+                                    .iosPressClickable { reconnectPeer = directEp }
+                                    .padding(horizontal = 9.dp, vertical = 5.dp),
+                            )
+                            Text(
+                                text = L("移除", "Remove"),
+                                fontSize = 12.sp,
+                                color = colors.unreadRed,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(colors.unreadRedSoft)
+                                    .iosPressClickable { removePeerTarget = directEp }
+                                    .padding(horizontal = 9.dp, vertical = 5.dp),
+                            )
+                        }
                     }
                 }
             }
@@ -142,6 +198,26 @@ fun SettingsScreen(
                     color = colors.inkSecondary,
                     modifier = Modifier.padding(14.dp),
                 )
+            }
+            if (onOpenAddPairing != null && !state.isDemoMode) {
+                HorizontalDivider(color = colors.hairline, thickness = 0.5.dp)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .iosPressClickable {
+                            LeverHaptics.light(view)
+                            onOpenAddPairing()
+                        }
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Icon(Icons.Outlined.Add, contentDescription = null, tint = colors.inkSecondary, modifier = Modifier.size(19.dp))
+                        Text(L("配对新设备", "Pair Another Device"), style = MaterialTheme.typography.bodyMedium, color = colors.inkPrimary)
+                    }
+                    Icon(Icons.Outlined.ChevronRight, contentDescription = null, tint = colors.inkTertiary, modifier = Modifier.size(18.dp))
+                }
             }
             HorizontalDivider(color = colors.hairline, thickness = 0.5.dp)
             Row(
@@ -161,6 +237,45 @@ fun SettingsScreen(
                     Text(L("设备用量与订阅额度", "Device usage & plan limits"), style = MaterialTheme.typography.bodyMedium, color = colors.inkPrimary)
                 }
                 Icon(Icons.Outlined.ChevronRight, contentDescription = null, tint = colors.inkTertiary, modifier = Modifier.size(18.dp))
+            }
+            val hasAdminHost = state.hostDevices.any { it.online && !it.draining && it.node?.accessLevel == "admin" }
+            if (hasAdminHost) {
+                HorizontalDivider(color = colors.hairline, thickness = 0.5.dp)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .iosPressClickable {
+                            LeverHaptics.light(view)
+                            showAgentCollabSheet = true
+                        }
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Icon(Icons.Outlined.AdminPanelSettings, contentDescription = null, tint = colors.inkSecondary, modifier = Modifier.size(18.dp))
+                        Text(L("Agent 权限与协作策略", "Agent permissions & collaboration"), style = MaterialTheme.typography.bodyMedium, color = colors.inkPrimary)
+                    }
+                    Icon(Icons.Outlined.ChevronRight, contentDescription = null, tint = colors.inkTertiary, modifier = Modifier.size(18.dp))
+                }
+                HorizontalDivider(color = colors.hairline, thickness = 0.5.dp)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .iosPressClickable {
+                            LeverHaptics.light(view)
+                            showArchivedAgentsSheet = true
+                        }
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Icon(Icons.Outlined.Archive, contentDescription = null, tint = colors.inkSecondary, modifier = Modifier.size(18.dp))
+                        Text(L("已归档 Agent", "Archived agents"), style = MaterialTheme.typography.bodyMedium, color = colors.inkPrimary)
+                    }
+                    Icon(Icons.Outlined.ChevronRight, contentDescription = null, tint = colors.inkTertiary, modifier = Modifier.size(18.dp))
+                }
             }
         }
 
@@ -352,6 +467,30 @@ fun SettingsScreen(
         )
     }
 
+    if (showCloudRelaySheet) {
+        CloudRelaySheet(
+            store = store,
+            onDismiss = { showCloudRelaySheet = false },
+        )
+    }
+
+    if (showAgentCollabSheet) {
+        AgentCollaborationSettingsSheet(
+            devices = state.hostDevices,
+            store = store,
+            onDismiss = { showAgentCollabSheet = false },
+        )
+    }
+
+    if (showArchivedAgentsSheet) {
+        ArchivedAgentsSheet(
+            devices = state.hostDevices,
+            spaceId = state.spaceId,
+            store = store,
+            onDismiss = { showArchivedAgentsSheet = false },
+        )
+    }
+
     if (showUnpairDialog) {
         AlertDialog(
             onDismissRequest = { showUnpairDialog = false },
@@ -421,6 +560,34 @@ fun SettingsScreen(
             },
             dismissButton = {
                 TextButton(onClick = { reconnectPeer = null }) { Text(L("取消", "Cancel"), color = colors.inkSecondary) }
+            },
+        )
+    }
+
+    removePeerTarget?.let { peer ->
+        AlertDialog(
+            onDismissRequest = { removePeerTarget = null },
+            containerColor = colors.surface,
+            title = { Text(L("移除直连设备", "Remove Direct Device"), color = colors.inkPrimary) },
+            text = {
+                Text(
+                    L("确定移除「${peer.hostName.ifBlank { peer.nodeId }}」吗？其他已连接设备不受影响。", "Remove \"${peer.hostName.ifBlank { peer.nodeId }}\"? Other paired devices remain connected."),
+                    color = colors.inkSecondary,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        removePeerTarget = null
+                        scope.launch {
+                            store.removeDirectPeer(peer.nodeId)
+                                .onFailure { store.showBanner(it.message ?: L("移除失败", "Failed to remove device")) }
+                        }
+                    },
+                ) { Text(L("移除", "Remove"), color = colors.unreadRed, fontWeight = FontWeight.SemiBold) }
+            },
+            dismissButton = {
+                TextButton(onClick = { removePeerTarget = null }) { Text(L("取消", "Cancel"), color = colors.inkSecondary) }
             },
         )
     }

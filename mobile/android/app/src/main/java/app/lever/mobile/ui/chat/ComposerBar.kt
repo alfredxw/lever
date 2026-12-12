@@ -13,6 +13,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
@@ -20,6 +21,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
@@ -62,10 +65,19 @@ fun ComposerBar(
     deviceId: String,
     agentId: String,
     chatId: String?,
+    isPrivate: Boolean = false,
     draftKey: String,
     isChatComposer: Boolean,
     initialDraft: ComposerDraft?,
     externalPrompt: Pair<Long, String>? = null,
+    quotedMessage: MessageQuote? = null,
+    onClearQuote: (() -> Unit)? = null,
+    editingSentRun: ArchiveRecord? = null,
+    onCancelEditSent: (() -> Unit)? = null,
+    isLaunchingNewTopic: Boolean = false,
+    hasOtherModeDraft: Boolean = false,
+    newTopicAgentName: String? = null,
+    onToggleNewTopic: (() -> Unit)? = null,
     providers: List<ProviderCatalog>,
     skills: List<MessageReference>,
     defaultProviderId: String?,
@@ -81,12 +93,21 @@ fun ComposerBar(
         attachments: List<AttachmentRef>,
         selection: ModelSelection?,
     ) -> Unit,
+    onSendWithDelivery: ((
+        text: String,
+        composeNewTopic: Boolean,
+        attachments: List<AttachmentRef>,
+        selection: ModelSelection?,
+        delivery: String?,
+        steerRunId: String?,
+    ) -> Unit)? = null,
     onStopActiveRun: (() -> Unit)? = null,
 ) {
     val colors = LeverTheme.colors
     val context = LocalContext.current
     val view = LocalView.current
     val scope = rememberCoroutineScope()
+    val focusRequester = remember { FocusRequester() }
 
     var text by remember(draftKey) { mutableStateOf(initialDraft?.text.orEmpty()) }
     LaunchedEffect(externalPrompt?.first) {
@@ -100,9 +121,31 @@ fun ComposerBar(
             ),
         )
     }
+    LaunchedEffect(isLaunchingNewTopic) {
+        if (isLaunchingNewTopic) {
+            runCatching { focusRequester.requestFocus() }
+        }
+    }
     var composeNewTopic by remember(draftKey) { mutableStateOf(initialDraft?.composeNewTopic ?: true) }
+    LaunchedEffect(editingSentRun?.id) {
+        val target = editingSentRun ?: return@LaunchedEffect
+        text = target.text.orEmpty()
+        composeNewTopic = false
+        runCatching { focusRequester.requestFocus() }
+    }
+    LaunchedEffect(quotedMessage) {
+        if (quotedMessage != null) {
+            runCatching { focusRequester.requestFocus() }
+        }
+    }
     var attachments by remember(draftKey) {
         mutableStateOf(initialDraft?.attachments.orEmpty().map { it.uploaded })
+    }
+    LaunchedEffect(draftKey, initialDraft?.updatedAt) {
+        if (text.isEmpty() && attachments.isEmpty() && initialDraft != null && initialDraft.hasInput) {
+            text = initialDraft.text
+            attachments = initialDraft.attachments.map { it.uploaded }
+        }
     }
     var pendingUploads by remember(draftKey) { mutableStateOf<List<PendingUploadItem>>(emptyList()) }
     val uploadJobs = remember(draftKey) { mutableMapOf<String, Job>() }
@@ -116,17 +159,26 @@ fun ComposerBar(
         }
     }
 
-    var selectedProviderId by remember(defaultProviderId, providers) {
+    var selectedProviderId by remember(draftKey, defaultProviderId) {
         mutableStateOf(defaultProviderId ?: providers.firstOrNull()?.id)
     }
-    var selectedModelId by remember(defaultModelId, selectedProviderId, providers) {
+    var selectedModelId by remember(draftKey, defaultModelId) {
         mutableStateOf(
             defaultModelId ?: providers.firstOrNull { it.id == selectedProviderId }?.models?.firstOrNull()?.id,
         )
     }
-    var selectedEffort by remember(defaultEffort) { mutableStateOf(defaultEffort) }
-    var selectedSpeed by remember(defaultSpeed) { mutableStateOf(defaultSpeed) }
-    var selectedPermission by remember(defaultPermission) { mutableStateOf(defaultPermission) }
+    LaunchedEffect(providers) {
+        if (selectedProviderId.isNullOrBlank()) {
+            selectedProviderId = providers.firstOrNull()?.id
+        }
+        if (selectedModelId.isNullOrBlank()) {
+            selectedModelId = providers.firstOrNull { it.id == selectedProviderId }?.models?.firstOrNull()?.id
+        }
+    }
+    var selectedEffort by remember(draftKey, defaultEffort) { mutableStateOf(defaultEffort) }
+    var selectedSpeed by remember(draftKey, defaultSpeed) { mutableStateOf(defaultSpeed) }
+    var selectedPermission by remember(draftKey, defaultPermission) { mutableStateOf(defaultPermission) }
+    var preferSteer by remember(draftKey, activeRun?.id) { mutableStateOf(activeRun?.canSteer == true) }
     var showModelSheet by remember { mutableStateOf(false) }
 
     fun persistDraftNow(nextText: String = text, nextNewTopic: Boolean = composeNewTopic, nextAtts: List<AttachmentRef> = attachments) {
@@ -486,10 +538,80 @@ fun ComposerBar(
                 .padding(horizontal = 12.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            if (!isChatComposer && isLaunchingNewTopic && onToggleNewTopic != null) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Forum,
+                            contentDescription = null,
+                            tint = colors.inkPrimary,
+                            modifier = Modifier.size(13.dp),
+                        )
+                        Text(
+                            text = L("新建话题", "New Topic"),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.inkPrimary,
+                        )
+                        val targetAgent = newTopicAgentName?.trim().orEmpty()
+                        if (targetAgent.isNotEmpty()) {
+                            Text(
+                                text = "· $targetAgent",
+                                fontSize = 12.sp,
+                                color = colors.inkSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    Text(
+                        text = L("取消", "Cancel"),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = colors.inkSecondary,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .iosPressClickable {
+                                LeverHaptics.light(view)
+                                onToggleNewTopic()
+                            }
+                            .padding(horizontal = 4.dp, vertical = 2.dp),
+                    )
+                }
+            }
+
+            if (editingSentRun != null && onCancelEditSent != null) {
+                EditingSentBanner(
+                    onCancel = {
+                        text = ""
+                        onCancelEditSent()
+                    },
+                )
+            }
+            if (quotedMessage != null && onClearQuote != null) {
+                QuotedMessageBanner(
+                    quote = quotedMessage,
+                    onRemove = onClearQuote,
+                )
+            }
+
             Box(modifier = Modifier.fillMaxWidth().heightIn(min = 24.dp, max = 140.dp)) {
                 if (text.isEmpty()) {
                     Text(
-                        text = if (isChatComposer && composeNewTopic) L("发起新话题，或输入 / 命令…", "Start a new topic, or type / for commands…") else L("输入消息…", "Type a message…"),
+                        text = when {
+                            isChatComposer && composeNewTopic -> L("发起新话题，或输入 / 命令…", "Start a new topic, or type / for commands…")
+                            !isChatComposer && isLaunchingNewTopic -> L("发起新话题，或输入 / 命令…", "Start a new topic, or type / for commands…")
+                            !isChatComposer -> L("继续回复此话题…", "Reply to this topic…")
+                            else -> L("输入消息…", "Type a message…")
+                        },
                         color = colors.inkTertiary,
                         fontSize = 15.sp,
                     )
@@ -503,7 +625,9 @@ fun ComposerBar(
                     textStyle = TextStyle(color = colors.inkPrimary, fontSize = 15.sp, lineHeight = 21.sp),
                     cursorBrush = SolidColor(colors.inkPrimary),
                     maxLines = 6,
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .focusRequester(focusRequester),
                 )
             }
 
@@ -566,6 +690,72 @@ fun ComposerBar(
                                 color = colors.inkPrimary,
                             )
                         }
+                    } else if (onToggleNewTopic != null) {
+                        // In-place New Topic Toggle inside TopicDetailScreen (Desktop & iOS parity)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(if (isLaunchingNewTopic) colors.userBubbleBg else colors.surfaceInset)
+                                .iosPressClickable {
+                                    LeverHaptics.light(view)
+                                    onToggleNewTopic()
+                                }
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Forum,
+                                contentDescription = null,
+                                tint = if (isLaunchingNewTopic) colors.userBubbleInk else colors.inkSecondary,
+                                modifier = Modifier.size(13.dp),
+                            )
+                            Text(
+                                text = L("新话题", "New Topic"),
+                                fontSize = 11.5.sp,
+                                fontWeight = if (isLaunchingNewTopic) FontWeight.SemiBold else FontWeight.Medium,
+                                color = if (isLaunchingNewTopic) colors.userBubbleInk else colors.inkPrimary,
+                            )
+                            if (hasOtherModeDraft) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(5.dp)
+                                        .clip(CircleShape)
+                                        .background(
+                                            if (isLaunchingNewTopic) colors.userBubbleInk.copy(alpha = 0.85f)
+                                            else colors.inkSecondary,
+                                        ),
+                                )
+                            }
+                        }
+                    }
+
+                    // Follow-up Steer vs Queue toggle when active run supports steering
+                    val showSteerToggle = activeRun != null &&
+                        activeRun.canSteer == true &&
+                        !(isChatComposer && composeNewTopic) &&
+                        !isLaunchingNewTopic &&
+                        editingSentRun == null
+                    if (showSteerToggle) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(if (preferSteer) colors.userBubbleBg else colors.surfaceInset)
+                                .iosPressClickable {
+                                    LeverHaptics.light(view)
+                                    preferSteer = !preferSteer
+                                }
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                        ) {
+                            Text(
+                                text = if (preferSteer) L("插话", "Steer") else L("排队", "Queue"),
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = if (preferSteer) colors.userBubbleInk else colors.inkPrimary,
+                            )
+                        }
                     }
 
                     // Model / Effort / Permission Pill
@@ -593,7 +783,7 @@ fun ComposerBar(
 
                 Spacer(Modifier.width(8.dp))
 
-                val canSend = (text.trim().isNotEmpty() || attachments.isNotEmpty()) && !hasActiveUpload
+                val canSend = (text.trim().isNotEmpty() || attachments.isNotEmpty() || quotedMessage != null) && !hasActiveUpload
                 if (!canSend && !hasActiveUpload && activeRun != null && onStopActiveRun != null) {
                     Box(
                         contentAlignment = Alignment.Center,
@@ -629,7 +819,21 @@ fun ComposerBar(
                                 text = ""
                                 attachments = emptyList()
                                 store.saveDraft(draftKey, ComposerDraft(composeNewTopic = composeNewTopic))
-                                onSend(payloadText, composeNewTopic, payloadAtts, sel)
+                                val useFollowUp = activeRun != null &&
+                                    !(isChatComposer && composeNewTopic) &&
+                                    !isLaunchingNewTopic &&
+                                    editingSentRun == null
+                                if (onSendWithDelivery != null) {
+                                    val delivery = when {
+                                        !useFollowUp -> null
+                                        activeRun?.canSteer == true && preferSteer -> "steer"
+                                        else -> "queue"
+                                    }
+                                    val steerId = if (delivery == "steer") activeRun?.id else null
+                                    onSendWithDelivery(payloadText, composeNewTopic, payloadAtts, sel, delivery, steerId)
+                                } else {
+                                    onSend(payloadText, composeNewTopic, payloadAtts, sel)
+                                }
                             },
                     ) {
                         Icon(
@@ -645,18 +849,109 @@ fun ComposerBar(
     }
 
     if (showModelSheet) {
+        var modelSearch by remember { mutableStateOf("") }
+        var refreshingModels by remember { mutableStateOf(false) }
+        var refreshError by remember { mutableStateOf<String?>(null) }
+
+        LaunchedEffect(showModelSheet) {
+            if (providers.isEmpty() && agentId.isNotBlank()) {
+                store.fetchComposerMeta(deviceId, agentId)
+            }
+        }
+
+        fun triggerRefresh() {
+            if (refreshingModels) return
+            val unavailable = store.modelRefreshUnavailableReason(deviceId)
+            if (unavailable != null) {
+                refreshError = unavailable
+                return
+            }
+            refreshingModels = true
+            refreshError = null
+            val targetProvider = activeProvider?.id
+            scope.launch {
+                store.refreshComposerModels(deviceId, agentId, targetProvider)
+                    .onSuccess { meta ->
+                        val errs = meta.providerErrors.orEmpty()
+                        if (errs.isNotEmpty()) {
+                            refreshError = errs.values.joinToString(" · ")
+                        } else {
+                            LeverHaptics.light(view)
+                            store.showBanner(L("已刷新模型列表", "Model list refreshed"))
+                        }
+                    }
+                    .onFailure { err ->
+                        refreshError = err.message ?: L("刷新模型列表失败", "Failed to refresh models")
+                    }
+                refreshingModels = false
+            }
+        }
+
+        val uiState by store.state.collectAsState()
+        val starredSet = remember(uiState.starredModelsByDevice, deviceId, selectedProviderId) {
+            uiState.starredModelsByDevice[deviceId]?.get(selectedProviderId.orEmpty()).orEmpty().toSet()
+        }
+        val query = modelSearch.trim().lowercase()
+        val allModels = activeProvider?.models.orEmpty()
+        val filteredModels = remember(allModels, query, starredSet) {
+            val matched = if (query.isEmpty()) {
+                allModels
+            } else {
+                allModels.filter { m ->
+                    m.displayName.lowercase().contains(query) ||
+                        m.id.lowercase().contains(query) ||
+                        (m.resolvedModel?.lowercase()?.contains(query) == true)
+                }
+            }
+            matched.sortedByDescending { it.id in starredSet }
+        }
+        val refreshUnavailable = store.modelRefreshUnavailableReason(deviceId) != null
+
         ModalBottomSheet(
             onDismissRequest = { showModelSheet = false },
             containerColor = colors.surface,
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp)
                     .padding(bottom = 28.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Text(L("模型与推理设置", "Model & Reasoning"), style = MaterialTheme.typography.titleMedium, color = colors.inkPrimary)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(L("模型与推理设置", "Model & Reasoning"), style = MaterialTheme.typography.titleMedium, color = colors.inkPrimary)
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(colors.surfaceInset)
+                            .iosPressClickable(enabled = !refreshingModels) {
+                                LeverHaptics.light(view)
+                                triggerRefresh()
+                            },
+                    ) {
+                        if (refreshingModels) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 1.8.dp,
+                                color = colors.inkSecondary,
+                            )
+                        } else {
+                            Icon(
+                                Icons.Outlined.Refresh,
+                                contentDescription = L("刷新模型列表", "Refresh model list"),
+                                tint = if (refreshUnavailable) colors.inkTertiary else colors.inkSecondary,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                }
 
                 if (providers.size > 1) {
                     Row(
@@ -676,6 +971,7 @@ fun ComposerBar(
                                     .iosPressClickable {
                                         selectedProviderId = p.id
                                         selectedModelId = p.models?.firstOrNull()?.id
+                                        refreshError = null
                                     }
                                     .padding(horizontal = 12.dp, vertical = 7.dp),
                             )
@@ -683,31 +979,155 @@ fun ComposerBar(
                     }
                 }
 
-                // Models list
-                activeProvider?.models.orEmpty().take(12).forEach { m ->
-                    val picked = m.id == selectedModelId
+                // Search bar
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(colors.surfaceInset)
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(Icons.Outlined.Search, contentDescription = null, tint = colors.inkTertiary, modifier = Modifier.size(16.dp))
+                    Box(modifier = Modifier.weight(1f)) {
+                        if (modelSearch.isEmpty()) {
+                            Text(L("搜索模型", "Search models"), fontSize = 14.sp, color = colors.inkTertiary)
+                        }
+                        BasicTextField(
+                            value = modelSearch,
+                            onValueChange = { modelSearch = it },
+                            singleLine = true,
+                            textStyle = TextStyle(color = colors.inkPrimary, fontSize = 14.sp),
+                            cursorBrush = SolidColor(colors.inkPrimary),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                    if (modelSearch.isNotEmpty()) {
+                        Icon(
+                            Icons.Outlined.Close,
+                            contentDescription = L("清空", "Clear"),
+                            tint = colors.inkTertiary,
+                            modifier = Modifier
+                                .size(16.dp)
+                                .iosPressClickable { modelSearch = "" },
+                        )
+                    }
+                }
+
+                refreshError?.let { err ->
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(10.dp))
-                            .background(if (picked) colors.surfacePill else colors.surfaceElevated)
-                            .iosPressClickable {
-                                selectedModelId = m.id
-                                selectedEffort = m.defaultEffort
-                                LeverHaptics.light(view)
-                            }
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                            .background(colors.surfaceElevated)
+                            .border(0.5.dp, colors.hairline, RoundedCornerShape(10.dp))
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(m.displayName, style = MaterialTheme.typography.titleSmall, color = colors.inkPrimary)
-                            m.subtitleText?.let { sub ->
-                                Text(sub, style = MaterialTheme.typography.bodySmall, color = colors.inkTertiary, maxLines = 1)
+                        Icon(Icons.Outlined.ErrorOutline, contentDescription = null, tint = colors.approvalAmber, modifier = Modifier.size(16.dp))
+                        Text(err, style = MaterialTheme.typography.bodySmall, color = colors.inkSecondary, modifier = Modifier.weight(1f))
+                        if (!refreshUnavailable && !refreshingModels) {
+                            Text(
+                                text = L("重试", "Retry"),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = colors.inkPrimary,
+                                modifier = Modifier.iosPressClickable { triggerRefresh() },
+                            )
+                        }
+                        Icon(
+                            Icons.Outlined.Close,
+                            contentDescription = L("关闭", "Dismiss"),
+                            tint = colors.inkTertiary,
+                            modifier = Modifier
+                                .size(15.dp)
+                                .iosPressClickable { refreshError = null },
+                        )
+                    }
+                }
+
+                // Scrollable complete models list (no truncation)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 300.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (filteredModels.isEmpty()) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 20.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = if (query.isEmpty()) L("暂未获取到模型列表", "No models available") else L("未找到匹配的模型", "No matching models"),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.inkTertiary,
+                            )
+                            if (query.isEmpty()) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(16.dp))
+                                        .background(colors.surfaceInset)
+                                        .iosPressClickable(enabled = !refreshingModels) {
+                                            LeverHaptics.light(view)
+                                            triggerRefresh()
+                                        }
+                                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                                ) {
+                                    Icon(Icons.Outlined.Refresh, contentDescription = null, tint = colors.inkPrimary, modifier = Modifier.size(14.dp))
+                                    Text(L("刷新模型列表", "Refresh model list"), fontSize = 12.5.sp, fontWeight = FontWeight.Medium, color = colors.inkPrimary)
+                                }
                             }
                         }
-                        if (picked) {
-                            Icon(Icons.Outlined.Check, contentDescription = null, tint = colors.inkPrimary, modifier = Modifier.size(18.dp))
+                    } else {
+                        filteredModels.forEach { m ->
+                            val picked = m.id == selectedModelId
+                            val isStarred = m.id in starredSet
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(if (picked) colors.surfacePill else colors.surfaceElevated)
+                                    .iosPressClickable {
+                                        selectedModelId = m.id
+                                        selectedEffort = m.defaultEffort
+                                        LeverHaptics.light(view)
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(m.displayName, style = MaterialTheme.typography.titleSmall, color = colors.inkPrimary)
+                                    m.subtitleText?.let { sub ->
+                                        Text(sub, style = MaterialTheme.typography.bodySmall, color = colors.inkTertiary, maxLines = 1)
+                                    }
+                                }
+                                Icon(
+                                    imageVector = if (isStarred) Icons.Outlined.Star else Icons.Outlined.StarBorder,
+                                    contentDescription = if (isStarred) L("取消星标", "Unstar model") else L("收藏模型", "Star model"),
+                                    tint = if (isStarred) colors.approvalAmber else colors.inkTertiary,
+                                    modifier = Modifier
+                                        .size(20.dp)
+                                        .iosPressClickable {
+                                            LeverHaptics.light(view)
+                                            selectedProviderId?.let { pid ->
+                                                store.toggleStarredModel(deviceId, pid, m.id)
+                                            }
+                                        },
+                                )
+                                if (picked) {
+                                    Icon(Icons.Outlined.Check, contentDescription = null, tint = colors.inkPrimary, modifier = Modifier.size(18.dp))
+                                }
+                            }
                         }
                     }
                 }
@@ -733,10 +1153,46 @@ fun ComposerBar(
                     }
                 }
 
-                // Permission options
+                // Speed options (Standard / Fast / Ultrafast)
+                val speeds = activeModel?.availableSpeeds.orEmpty()
+                if (speeds.isNotEmpty()) {
+                    val speedChoices = listOf("" to L("标准", "Standard")) + speeds.map { sp ->
+                        sp to when (sp) {
+                            "ultrafast" -> L("极速", "Ultrafast")
+                            "fast" -> L("快速", "Fast")
+                            else -> sp
+                        }
+                    }
+                    Text(L("速度档位", "Speed"), style = MaterialTheme.typography.labelMedium, color = colors.inkSecondary)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
+                        speedChoices.forEach { (spVal, spLabel) ->
+                            val picked = (selectedSpeed.orEmpty()) == spVal
+                            Text(
+                                text = spLabel,
+                                fontSize = 12.5.sp,
+                                color = if (picked) colors.userBubbleInk else colors.inkPrimary,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(9.dp))
+                                    .background(if (picked) colors.userBubbleBg else colors.surfaceInset)
+                                    .iosPressClickable {
+                                        LeverHaptics.light(view)
+                                        selectedSpeed = spVal.ifEmpty { null }
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                            )
+                        }
+                    }
+                }
+
+                // Permission options (live-mutable when activeRun.permissionMutable == true)
                 val perms = activeProvider?.permissions.orEmpty()
                 if (perms.isNotEmpty()) {
-                    Text(L("审批模式", "Approval Mode"), style = MaterialTheme.typography.labelMedium, color = colors.inkSecondary)
+                    val canLiveSwitch = activeRun != null && activeRun.permissionMutable == true && !chatId.isNullOrEmpty()
+                    Text(
+                        text = if (canLiveSwitch) L("审批模式（本轮实时生效）", "Approval Mode (applies live)") else L("审批模式", "Approval Mode"),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.inkSecondary,
+                    )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
                         perms.forEach { perm ->
                             val picked = perm.id == selectedPermission
@@ -747,7 +1203,13 @@ fun ComposerBar(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(9.dp))
                                     .background(if (picked) colors.userBubbleBg else colors.surfaceInset)
-                                    .iosPressClickable { selectedPermission = perm.id }
+                                    .iosPressClickable {
+                                        LeverHaptics.light(view)
+                                        selectedPermission = perm.id
+                                        if (canLiveSwitch && !chatId.isNullOrEmpty()) {
+                                            store.setRunPermission(deviceId, chatId, isPrivate, activeRun!!.id, perm.id)
+                                        }
+                                    }
                                     .padding(horizontal = 10.dp, vertical = 6.dp),
                             )
                         }

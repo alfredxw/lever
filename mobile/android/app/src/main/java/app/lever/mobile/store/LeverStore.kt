@@ -42,6 +42,16 @@ import java.net.URLEncoder
 import java.util.UUID
 
 @Immutable
+data class PendingScriptDecisionItem(
+    val deviceId: String,
+    val deviceName: String,
+    val readOnly: Boolean,
+    val decision: ScriptDecision,
+) {
+    val id: String get() = "$deviceId:${decision.id}"
+}
+
+@Immutable
 data class LeverUiState(
     val bootstrapped: Boolean = false,
     val coreStatus: CoreStatus = CoreStatus(),
@@ -89,13 +99,29 @@ data class LeverUiState(
     val manualAgentOrder: List<String> = emptyList(),
     val deadlineRemindersEnabled: Boolean = true,
     val lastSyncAtMs: Long = 0L,
+    val scriptDecisionsByDevice: Map<String, List<ScriptDecision>> = emptyMap(),
+    val busyScriptDecisionIds: Set<String> = emptySet(),
 ) {
     val isPaired: Boolean get() = coreStatus.paired
     val isDemoMode: Boolean get() = coreStatus.demo == true
     val isDirectMode: Boolean get() = coreStatus.direct == true
     val spaceId: String? get() = account?.spaces?.firstOrNull()?.id ?: coreStatus.spaceId
     val spacePath: String? get() = spaceId?.takeIf { it.isNotEmpty() }?.let { "/api/spaces/$it" }
-    val hostDevices: List<DeviceInfo> get() = devices.filter { it.role == "workstation" && !it.revoked }
+    val hostDevices: List<DeviceInfo>
+        get() = devices.filter { (it.role == "workstation" || it.role == "executor") && !it.revoked }
+    val pendingScriptDecisions: List<PendingScriptDecisionItem>
+        get() = buildList {
+            for (dev in devices) {
+                if (!dev.online) continue
+                val list = scriptDecisionsByDevice[dev.id].orEmpty()
+                val ro = dev.node?.readOnlyFs == true
+                for (d in list) {
+                    if (d.status == "pending") {
+                        add(PendingScriptDecisionItem(dev.id, dev.name.ifBlank { dev.id }, ro, d))
+                    }
+                }
+            }
+        }
 }
 
 /**
@@ -132,6 +158,7 @@ class LeverStore(context: Context) {
     private var refreshJob: Job? = null
     private var outboxJob: Job? = null
     private var bannerJob: Job? = null
+    private val seenScriptNotificationIds = LinkedHashSet<String>()
     private var workspaceRevision = 0
     private var lastEffectiveLocaleTag: String = AppLocale.effectiveLanguageTag
 
@@ -183,7 +210,7 @@ class LeverStore(context: Context) {
         hubClearedCursors.putAll(cachedCleared)
         localClearedCursors.putAll(cachedLocalCleared)
 
-        for (dev in cachedDevices.filter { it.role == "workstation" && !it.revoked }) {
+        for (dev in cachedDevices.filter { (it.role == "workstation" || it.role == "executor") && !it.revoked }) {
             val recs = db.loadAllRecords("index:${dev.id}")
             if (recs.isNotEmpty()) indexByDevice[dev.id] = recs
         }
@@ -218,28 +245,61 @@ class LeverStore(context: Context) {
             "refresh" -> {
                 refreshAll(silent = true)
             }
-            "peerSignal" -> {
-                val sig = runCatching { LeverJson.decodeFromString(PeerSignalEvent.serializer(), event.payload) }.getOrNull()
-                if (sig != null) {
-                    if (sig.type == "issues" || sig.type?.startsWith("task") == true || sig.type?.startsWith("work") == true || sig.type?.startsWith("automation") == true) {
-                        worksStore.refreshAll(silent = true)
-                    } else {
-                        refreshAll(silent = true)
-                    }
+            "node_event" -> {
+                val sig = if (event.payload.isNotBlank()) {
+                    runCatching { LeverJson.decodeFromString(PeerSignalEvent.serializer(), event.payload) }.getOrNull()
+                } else {
+                    null
+                }
+                if (sig == null) {
+                    refreshAll(silent = true)
+                    return
+                }
+                val evType = sig.type.orEmpty()
+                if (evType == "script-notification" && sig.scriptNotification != null) {
+                    handleScriptNotification(sig.scriptNotification)
+                } else if (evType == "issues" || evType.startsWith("task") || evType.startsWith("work") || evType.startsWith("automation")) {
+                    worksStore.refreshAll(silent = true)
+                } else if (evType == "conversation-read" && !sig.nodeId.isNullOrBlank() && !sig.sessionId.isNullOrBlank() && sig.readSequence != null) {
+                    applyRemoteReadCursor(sig.nodeId, sig.sessionId, sig.readSequence)
+                } else if (evType == "conversation-cleared" && !sig.nodeId.isNullOrBlank() && !sig.sessionId.isNullOrBlank() && sig.clearedSequence != null) {
+                    applyRemoteClearedCursor(sig.nodeId, sig.sessionId, sig.clearedSequence)
+                } else {
+                    refreshAll(silent = true)
                 }
             }
-            "peerLiveProgress" -> {
+            "run_progress" -> {
                 val env = runCatching {
                     LeverJson.decodeFromString(PeerLiveProgressEnvelope.serializer(), event.payload)
                 }.getOrNull() ?: return
                 applyLiveTextProgress(env)
             }
-            "peerChatStream" -> {
+            "chat_event" -> {
                 val env = runCatching {
                     LeverJson.decodeFromString(PeerChatStreamEnvelope.serializer(), event.payload)
                 }.getOrNull() ?: return
                 applyChatStreamEvent(env)
             }
+        }
+    }
+
+    private fun applyRemoteReadCursor(deviceId: String, sessionId: String, seq: Long) {
+        val key = "$deviceId:$sessionId"
+        val cur = localReadCursors[key] ?: 0L
+        if (seq > cur) {
+            localReadCursors[key] = seq
+            scope.launch { db.saveKV("local_read_cursors", localReadCursors.toMap()) }
+            rebuildProjections()
+        }
+    }
+
+    private fun applyRemoteClearedCursor(deviceId: String, sessionId: String, seq: Long) {
+        val key = "$deviceId:$sessionId"
+        val cur = localClearedCursors[key] ?: 0L
+        if (seq > cur) {
+            localClearedCursors[key] = seq
+            scope.launch { db.saveKV("local_cleared_cursors", localClearedCursors.toMap()) }
+            rebuildProjections()
         }
     }
 
@@ -257,8 +317,13 @@ class LeverStore(context: Context) {
         val nextText = when {
             progress.text != null -> progress.text
             progress.append != null -> {
-                val cur = if (itemIdx >= 0) items[itemIdx].text.orEmpty() else progress.base.orEmpty()
-                cur + progress.append
+                val base = progress.base
+                if (base != null) {
+                    base + progress.append
+                } else {
+                    val cur = if (itemIdx >= 0) items[itemIdx].text.orEmpty() else ""
+                    cur + progress.append
+                }
             }
             else -> return
         }
@@ -276,8 +341,30 @@ class LeverStore(context: Context) {
         val ev = env.event
         val key = chatKey(env.nodeId, env.chatId, false)
         val list = chatRecordsByKey[key]?.toMutableList() ?: mutableListOf()
+        val persisted = mutableListOf<ArchiveRecord>()
         var changed = false
 
+        if (ev.type == "reset") {
+            val activeTopic = _state.value.activeTopicRoute
+            if (activeTopic != null && activeTopic.deviceId == env.nodeId && activeTopic.chatId == env.chatId) {
+                refreshTopic(activeTopic.deviceId, activeTopic.chatId, activeTopic.isPrivate, activeTopic.topicId, showLoading = false)
+            } else {
+                refreshChat(env.nodeId, env.chatId, false, showLoading = false)
+            }
+            return
+        }
+        if (ev.type == "conversation-read" && !ev.sessionId.isNullOrBlank() && ev.readSequence != null) {
+            applyRemoteReadCursor(env.nodeId, ev.sessionId, ev.readSequence)
+            return
+        }
+        if (ev.type == "conversation-cleared" && !ev.sessionId.isNullOrBlank() && ev.clearedSequence != null) {
+            applyRemoteClearedCursor(env.nodeId, ev.sessionId, ev.clearedSequence)
+            return
+        }
+        if (ev.type == "script-notification" && ev.scriptNotification != null) {
+            handleScriptNotification(ev.scriptNotification)
+            return
+        }
         if (ev.type == "topic-created") {
             refreshAll(silent = true)
             refreshChat(env.nodeId, env.chatId, false, showLoading = false)
@@ -287,29 +374,32 @@ class LeverStore(context: Context) {
         ev.run?.toRecord()?.let { rec ->
             val i = list.indexOfFirst { it.kind == "run" && it.id == rec.id }
             if (i >= 0) list[i] = rec else list.add(rec)
+            persisted.add(rec)
             changed = true
         }
         ev.request?.toRecord()?.let { rec ->
             val i = list.indexOfFirst { it.kind == "request" && it.id == rec.id }
             if (i >= 0) list[i] = rec else list.add(rec)
+            persisted.add(rec)
             changed = true
         }
         ev.conversation?.toRecord()?.let { rec ->
             val i = list.indexOfFirst { it.kind == "session" && it.id == rec.id }
-            if (i >= 0) {
+            val updated = if (i >= 0) {
                 val merged = mergeSessionRecord(list[i], rec)
-                list[i] = if (ev.type == "session-evidences") merged.copy(evidences = rec.evidences) else merged
+                if (ev.type == "session-evidences") merged.copy(evidences = rec.evidences) else merged
             } else {
-                list.add(rec)
+                rec
             }
-            if (ev.type == "session-evidences") {
-                val idxList = indexByDevice[env.nodeId]?.toMutableList()
-                if (idxList != null) {
-                    val idxPos = idxList.indexOfFirst { it.kind == "session" && it.id == rec.id }
-                    if (idxPos >= 0) {
-                        idxList[idxPos] = idxList[idxPos].copy(evidences = rec.evidences)
-                        indexByDevice[env.nodeId] = idxList
-                    }
+            if (i >= 0) list[i] = updated else list.add(updated)
+            persisted.add(updated)
+            val idxList = indexByDevice[env.nodeId]?.toMutableList()
+            if (idxList != null) {
+                val idxPos = idxList.indexOfFirst { it.kind == "session" && it.id == rec.id }
+                if (idxPos >= 0) {
+                    val idxMerged = mergeSessionRecord(idxList[idxPos], rec)
+                    idxList[idxPos] = if (ev.type == "session-evidences") idxMerged.copy(evidences = rec.evidences) else idxMerged
+                    indexByDevice[env.nodeId] = idxList
                 }
             }
             changed = true
@@ -317,6 +407,10 @@ class LeverStore(context: Context) {
 
         if (changed) {
             chatRecordsByKey[key] = list
+            if (persisted.isNotEmpty()) {
+                val toPersist = persisted.toList()
+                scope.launch { db.upsertRecords("chat:$key", toPersist) }
+            }
             rebuildActiveTimeline()
         }
     }
@@ -421,6 +515,254 @@ class LeverStore(context: Context) {
         )
     }
 
+    private fun upsertRecordInCaches(
+        deviceId: String,
+        chatId: String,
+        isPrivate: Boolean,
+        record: ArchiveRecord,
+    ) {
+        val rec = if (isPrivate) record.copy(privateFlag = true) else record
+        val key = chatKey(deviceId, chatId, isPrivate)
+        chatRecordsByKey[key]?.let { existing ->
+            val next = existing.toMutableList()
+            val pos = next.indexOfFirst { it.kind == rec.kind && it.id == rec.id }
+            if (pos >= 0) next[pos] = rec else next.add(rec)
+            chatRecordsByKey[key] = next
+        }
+        indexByDevice[deviceId]?.let { existing ->
+            val pos = existing.indexOfFirst { it.kind == rec.kind && it.id == rec.id }
+            if (pos >= 0) {
+                val next = existing.toMutableList()
+                next[pos] = rec
+                indexByDevice[deviceId] = next
+            }
+        }
+        rebuildProjections()
+        rebuildActiveTimeline()
+    }
+
+    suspend fun clarifyRequest(
+        deviceId: String,
+        chatId: String,
+        isPrivate: Boolean,
+        requestId: String,
+        question: String,
+    ): Result<ArchiveRecord> = runCatching {
+        val space = _state.value.spacePath ?: error(L("当前未连接空间", "Not connected to a space"))
+        val trimmed = question.trim()
+        require(trimmed.isNotEmpty()) { L("请输入追问内容", "Enter a clarification question") }
+        val body = LeverJson.encodeToString(buildJsonObject { put("question", trimmed) })
+        val updated = LeverBridge.request<PeerHistory.Request>(
+            "POST",
+            "$space/nodes/${enc(deviceId)}/requests/${enc(requestId)}/clarify",
+            body,
+        )
+        val rec = updated.toRecord()
+        upsertRecordInCaches(deviceId, chatId, isPrivate, rec)
+        rec
+    }
+
+    suspend fun cancelAutoRetry(
+        deviceId: String,
+        chatId: String,
+        isPrivate: Boolean,
+        runId: String,
+    ): Result<Unit> = runCatching {
+        val space = _state.value.spacePath ?: error(L("当前未连接空间", "Not connected to a space"))
+        val updated = LeverBridge.request<PeerHistory.Run>(
+            "POST",
+            "$space/nodes/${enc(deviceId)}/runs/${enc(runId)}/cancel-retry",
+            "{}",
+        )
+        upsertRecordInCaches(deviceId, chatId, isPrivate, updated.toRecord())
+        refreshChat(deviceId, chatId, isPrivate)
+    }
+
+    suspend fun renameConversation(
+        deviceId: String,
+        chatId: String,
+        isPrivate: Boolean,
+        topicId: String?,
+        title: String,
+    ): Result<Unit> = runCatching {
+        val space = _state.value.spacePath ?: error(L("当前未连接空间", "Not connected to a space"))
+        val trimmed = title.trim()
+        require(trimmed.isNotEmpty() && trimmed.length <= 120) {
+            L("请输入 1~120 字的单行标题", "Enter a single-line title of 1-120 characters")
+        }
+        val normalizedTopic = topicId?.takeIf { it.isNotEmpty() }
+        val body = LeverJson.encodeToString(
+            buildJsonObject {
+                put("title", trimmed)
+                if (normalizedTopic != null) put("topicId", normalizedTopic)
+            },
+        )
+        LeverBridge.requestVoid(
+            "PUT",
+            "$space/nodes/${enc(deviceId)}/chats/${enc(chatId)}/title",
+            body,
+        )
+        val targetKind = if (normalizedTopic != null) "session" else "chat"
+        val targetId = normalizedTopic ?: chatId
+        indexByDevice[deviceId]?.let { list ->
+            val idx = list.indexOfFirst { it.kind == targetKind && it.id == targetId }
+            if (idx >= 0) {
+                val next = list.toMutableList()
+                next[idx] = next[idx].copy(title = trimmed)
+                indexByDevice[deviceId] = next
+            }
+        }
+        val key = chatKey(deviceId, chatId, isPrivate)
+        chatRecordsByKey[key]?.let { list ->
+            val idx = list.indexOfFirst { it.kind == targetKind && it.id == targetId }
+            if (idx >= 0) {
+                val next = list.toMutableList()
+                next[idx] = next[idx].copy(title = trimmed)
+                chatRecordsByKey[key] = next
+            }
+        }
+        rebuildProjections()
+        rebuildActiveTimeline()
+        refreshAll(silent = true)
+    }
+
+    suspend fun refreshScriptDecisions() {
+        val st = _state.value
+        val space = st.spacePath
+        if (!st.isPaired || space == null) {
+            if (st.scriptDecisionsByDevice.isNotEmpty()) {
+                _state.update { it.copy(scriptDecisionsByDevice = emptyMap()) }
+            }
+            return
+        }
+        val adminHosts = st.devices.filter { dev ->
+            dev.online && dev.node?.accessLevel == "admin" && hasNativeOwner(dev.id)
+        }
+        if (adminHosts.isEmpty()) {
+            if (st.scriptDecisionsByDevice.isNotEmpty()) {
+                _state.update { it.copy(scriptDecisionsByDevice = emptyMap()) }
+            }
+            return
+        }
+        val fetched = coroutineScope {
+            adminHosts.map { dev ->
+                async {
+                    val list = runCatching {
+                        LeverBridge.request<List<ScriptDecision>>(
+                            "GET",
+                            "$space/nodes/${enc(dev.id)}/script/decisions?status=pending",
+                        )
+                    }.getOrNull()
+                    dev.id to list
+                }
+            }.awaitAll()
+        }
+        val next = mutableMapOf<String, List<ScriptDecision>>()
+        for ((devId, list) in fetched) {
+            if (list != null) {
+                val pending = list.filter { it.status == "pending" }
+                if (pending.isNotEmpty()) next[devId] = pending
+            } else {
+                st.scriptDecisionsByDevice[devId]?.let { next[devId] = it }
+            }
+        }
+        if (next != st.scriptDecisionsByDevice) {
+            _state.update { it.copy(scriptDecisionsByDevice = next) }
+        }
+    }
+
+    suspend fun answerScriptDecision(
+        deviceId: String,
+        decisionId: String,
+        allow: Boolean,
+        selected: String? = null,
+    ): Result<Unit> = runCatching {
+        val space = _state.value.spacePath ?: error(L("当前未连接空间", "Not connected to a space"))
+        val busyKey = "$deviceId:$decisionId"
+        _state.update { it.copy(busyScriptDecisionIds = it.busyScriptDecisionIds + busyKey) }
+        try {
+            LeverBridge.requestTyped<ScriptDecisionAnswer, ScriptDecision>(
+                "POST",
+                "$space/nodes/${enc(deviceId)}/script/decisions/${enc(decisionId)}/answer",
+                ScriptDecisionAnswer(allow = allow, selected = selected),
+            )
+            _state.update { st ->
+                val remaining = st.scriptDecisionsByDevice[deviceId].orEmpty().filterNot { it.id == decisionId }
+                val nextMap = st.scriptDecisionsByDevice.toMutableMap()
+                if (remaining.isEmpty()) nextMap.remove(deviceId) else nextMap[deviceId] = remaining
+                st.copy(scriptDecisionsByDevice = nextMap)
+            }
+        } finally {
+            _state.update { it.copy(busyScriptDecisionIds = it.busyScriptDecisionIds - busyKey) }
+        }
+    }
+
+    suspend fun withdrawScriptDecision(
+        deviceId: String,
+        decisionId: String,
+    ): Result<Unit> = runCatching {
+        val space = _state.value.spacePath ?: error(L("当前未连接空间", "Not connected to a space"))
+        val busyKey = "$deviceId:$decisionId"
+        _state.update { it.copy(busyScriptDecisionIds = it.busyScriptDecisionIds + busyKey) }
+        try {
+            LeverBridge.request<ScriptDecision>(
+                "POST",
+                "$space/nodes/${enc(deviceId)}/script/decisions/${enc(decisionId)}/withdraw",
+                "{}",
+            )
+            _state.update { st ->
+                val remaining = st.scriptDecisionsByDevice[deviceId].orEmpty().filterNot { it.id == decisionId }
+                val nextMap = st.scriptDecisionsByDevice.toMutableMap()
+                if (remaining.isEmpty()) nextMap.remove(deviceId) else nextMap[deviceId] = remaining
+                st.copy(scriptDecisionsByDevice = nextMap)
+            }
+        } finally {
+            _state.update { it.copy(busyScriptDecisionIds = it.busyScriptDecisionIds - busyKey) }
+        }
+    }
+
+    fun onlineAgentsForForward(): List<Triple<DeviceInfo, ArchiveRecord, List<ArchiveRecord>>> {
+        val result = mutableListOf<Triple<DeviceInfo, ArchiveRecord, List<ArchiveRecord>>>()
+        for (dev in _state.value.devices) {
+            if (!dev.online || !hasNativeOwner(dev.id)) continue
+            val records = indexByDevice[dev.id].orEmpty()
+            val agents = records
+                .filter { it.kind == "agent" && it.archived != true }
+                .sortedBy { it.title.orEmpty().lowercase() }
+            for (agent in agents) {
+                val chats = records
+                    .filter { it.kind == "chat" && it.agentId == agent.id && it.channel.isNullOrEmpty() }
+                    .sortedByDescending { LeverDate.timestamp(it.updatedAt ?: it.createdAt) }
+                result.add(Triple(dev, agent, chats))
+            }
+        }
+        return result
+    }
+
+    fun openNoteConversation(
+        deviceId: String,
+        sessionId: String,
+        chatId: String?,
+        kind: String,
+    ): Boolean {
+        val records = indexByDevice[deviceId].orEmpty()
+        val session = records.firstOrNull { it.kind == "session" && it.id == sessionId }
+        val resolvedChatId = chatId?.takeIf { it.isNotEmpty() }
+            ?: session?.chatId?.takeIf { it.isNotEmpty() }
+            ?: if (kind == "chat") sessionId else null
+        val chat = resolvedChatId?.let { cid -> records.firstOrNull { it.kind == "chat" && it.id == cid } }
+        val resolvedAgentId = session?.agentId ?: chat?.agentId.orEmpty()
+        val isPrivate = session?.isPrivate ?: chat?.isPrivate ?: false
+        if (resolvedAgentId.isEmpty() || resolvedChatId.isNullOrEmpty()) return false
+        if (kind == "topic" || session?.type == "topic") {
+            val tid = session?.id ?: sessionId
+            openTopic(TopicRoute(deviceId, resolvedAgentId, resolvedChatId, isPrivate, tid))
+        } else {
+            openChat(ChatRoute(deviceId, resolvedAgentId, resolvedChatId, isPrivate))
+        }
+        return true
+    }
+
     // MARK: - Pairing & Lifecycle
 
     suspend fun pair(link: String, deviceName: String = android.os.Build.MODEL.orEmpty().ifBlank { "Android" }): Result<Unit> {
@@ -438,6 +780,24 @@ class LeverStore(context: Context) {
             loadPushSettings()
             worksStore.bootstrap()
             showBanner(if (status.demo == true) L("已进入离线演示模式", "Entered offline demo mode") else L("设备配对成功", "Device paired"))
+        }
+    }
+
+    suspend fun reloadAfterCloudOrRelayChange() {
+        runCatching {
+            val wasDemo = _state.value.isDemoMode
+            val status = LeverBridge.status()
+            if (wasDemo && status.demo != true && status.paired) {
+                resetAfterUnpair(null)
+            }
+            workspaceRevision++
+            _state.update { it.copy(coreStatus = status, errorMessage = null) }
+            if (status.paired) {
+                runCatching { LeverBridge.setWatch(true) }
+                refreshAll(silent = false)
+                loadPushSettings()
+                worksStore.bootstrap()
+            }
         }
     }
 
@@ -550,7 +910,7 @@ class LeverStore(context: Context) {
                     }
                 }
 
-                val hosts = fetchedDevices.filter { it.role == "workstation" && !it.revoked }
+                val hosts = fetchedDevices.filter { (it.role == "workstation" || it.role == "executor") && !it.revoked }
                 var anyHostOk = hosts.isEmpty()
                 coroutineScope {
                     hosts.map { host ->
@@ -809,17 +1169,81 @@ class LeverStore(context: Context) {
 
     // MARK: - Composer, Send, Approvals & Run Controls (with Durable Outbox)
 
-    suspend fun fetchComposerMeta(deviceId: String, agentId: String) {
+    fun modelRefreshUnavailableReason(deviceId: String): String? {
+        val dev = _state.value.devices.firstOrNull { it.id == deviceId }
+            ?: return L("该设备已不可用", "This device is no longer available")
+        if (!dev.online) {
+            return L("电脑当前离线，无法刷新模型列表", "Computer is offline and cannot refresh models")
+        }
+        val node = dev.node
+        if (!hasNativeOwner(deviceId) || node == null) {
+            return L("当前设备暂不支持远程刷新模型列表", "This device does not support remote model refresh yet")
+        }
+        if (!node.supportsModelRefresh) {
+            return L("请升级电脑端 Lever 以支持远程刷新模型列表", "Update Lever Desktop on this computer to refresh models remotely")
+        }
+        return null
+    }
+
+    suspend fun fetchComposerMeta(deviceId: String, agentId: String, providerId: String? = null) {
         val space = _state.value.spacePath ?: return
+        if (agentId.isBlank()) return
+        val q = if (!providerId.isNullOrBlank()) "?provider=${enc(providerId)}" else ""
         runCatching {
-            val meta = LeverBridge.request<ComposerMeta>("GET", "$space/nodes/$deviceId/composer?agent=${enc(agentId)}")
+            val meta = LeverBridge.request<ComposerMeta>(
+                "GET",
+                "$space/nodes/${enc(deviceId)}/agents/${enc(agentId)}/composer$q",
+            )
             _state.update {
                 it.copy(
-                    providersByDevice = it.providersByDevice + (deviceId to meta.providers),
+                    providersByDevice = if (meta.providers.isNotEmpty()) {
+                        it.providersByDevice + (deviceId to meta.providers)
+                    } else {
+                        it.providersByDevice
+                    },
                     starredModelsByDevice = it.starredModelsByDevice + (deviceId to meta.starredModels),
                     skillsByDevice = it.skillsByDevice + (deviceId to meta.skills),
                 )
             }
+        }
+    }
+
+    suspend fun refreshComposerModels(
+        deviceId: String,
+        agentId: String,
+        providerId: String? = null,
+    ): Result<ComposerMeta> {
+        val space = _state.value.spacePath
+            ?: return Result.failure(LeverCoreException.Message(L("尚未连接工作区", "Workspace not connected")))
+        modelRefreshUnavailableReason(deviceId)?.let { reason ->
+            return Result.failure(LeverCoreException.Message(reason))
+        }
+        if (agentId.isBlank()) {
+            return Result.failure(LeverCoreException.Message(L("未找到目标 Agent", "Target agent not found")))
+        }
+        val qs = buildString {
+            append("?refresh=true")
+            if (!providerId.isNullOrBlank()) {
+                append("&provider=").append(enc(providerId))
+            }
+        }
+        return runCatching {
+            val meta = LeverBridge.request<ComposerMeta>(
+                "GET",
+                "$space/nodes/${enc(deviceId)}/agents/${enc(agentId)}/composer$qs",
+            )
+            _state.update {
+                it.copy(
+                    providersByDevice = if (meta.providers.isNotEmpty()) {
+                        it.providersByDevice + (deviceId to meta.providers)
+                    } else {
+                        it.providersByDevice
+                    },
+                    starredModelsByDevice = it.starredModelsByDevice + (deviceId to meta.starredModels),
+                    skillsByDevice = it.skillsByDevice + (deviceId to meta.skills),
+                )
+            }
+            meta
         }
     }
 
@@ -959,8 +1383,13 @@ class LeverStore(context: Context) {
         text: String,
         attachments: List<AttachmentRef> = emptyList(),
         references: List<MessageReference> = emptyList(),
+        quote: MessageQuote? = null,
         selection: ModelSelection? = null,
         delivery: String? = null,
+        steerRunId: String? = null,
+        replaceRunId: String? = null,
+        onSent: ((chatId: String?, topicId: String?) -> Unit)? = null,
+        onError: (() -> Unit)? = null,
     ) {
         val space = _state.value.spacePath ?: return
         val cmdId = UUID.randomUUID().toString().lowercase()
@@ -986,26 +1415,28 @@ class LeverStore(context: Context) {
                 }
             }
         }
-        val pending = PendingSend(
-            localId = cmdId,
-            deviceId = deviceId,
-            agentId = agentId,
-            chatId = chatId,
-            isPrivate = isPrivate,
-            mode = mode,
-            text = text.trim(),
-            attachments = attachments,
-            selection = selection,
-            excludedRunIds = excludedRunIds,
-            excludedSessionIds = excludedSessionIds,
-        )
-        pendingSends.add(pending)
-        rebuildActiveTimeline()
+        if (replaceRunId == null) {
+            val pending = PendingSend(
+                localId = cmdId,
+                deviceId = deviceId,
+                agentId = agentId,
+                chatId = chatId,
+                isPrivate = isPrivate,
+                mode = mode,
+                text = text.trim(),
+                attachments = attachments,
+                selection = selection,
+                excludedRunIds = excludedRunIds,
+                excludedSessionIds = excludedSessionIds,
+            )
+            pendingSends.add(pending)
+            rebuildActiveTimeline()
+        }
 
         val operation = when (mode) {
-            SendTargetMode.Main -> "message"
-            SendTargetMode.NewTopic -> "new_topic"
-            is SendTargetMode.TopicReply -> "topic_reply"
+            SendTargetMode.Main -> "main"
+            SendTargetMode.NewTopic -> "topic"
+            is SendTargetMode.TopicReply -> "reply"
         }
         val sessionId = when (mode) {
             is SendTargetMode.TopicReply -> mode.topicId
@@ -1018,27 +1449,34 @@ class LeverStore(context: Context) {
             id = cmdId,
             kind = "send",
             deviceId = deviceId,
-            agentId = agentId,
+            agentId = if (chatId.isNullOrEmpty()) agentId else null,
             chatId = chatId,
             sessionId = sessionId,
             operation = operation,
             delivery = delivery,
+            steerRunId = steerRunId,
+            replaceRunId = replaceRunId,
             text = text,
             selection = selection,
             attachmentIds = attachments.map { it.id }.takeIf { it.isNotEmpty() },
             references = references.takeIf { it.isNotEmpty() },
+            quote = quote,
         )
 
         scope.launch {
             runCatching {
                 val item = enqueueDurableCommand(intent, space)
                 val resolvedChatId = item.receipt.chatId ?: chatId
+                val createdTopicId = item.receipt.sessionId?.takeIf { it.isNotEmpty() }
                 pendingSends.removeAll { it.localId == cmdId }
                 if (resolvedChatId != null && _state.value.activeChatRoute?.chatId == null) {
                     _state.update { st ->
                         st.copy(activeChatRoute = st.activeChatRoute?.copy(chatId = resolvedChatId))
                     }
                     syncActiveChatWatch()
+                }
+                if (mode == SendTargetMode.NewTopic || onSent != null) {
+                    onSent?.invoke(resolvedChatId, createdTopicId)
                 }
                 if (mode is SendTargetMode.TopicReply && resolvedChatId != null) {
                     refreshTopic(deviceId, resolvedChatId, isPrivate, mode.topicId)
@@ -1049,6 +1487,7 @@ class LeverStore(context: Context) {
             }.onFailure { err ->
                 pendingSends.removeAll { it.localId == cmdId }
                 rebuildActiveTimeline()
+                onError?.invoke()
                 showBanner(err.message ?: L("发送失败", "Failed to send"))
             }
         }
@@ -1108,6 +1547,92 @@ class LeverStore(context: Context) {
                 else refreshChat(deviceId, chatId, isPrivate)
                 refreshAll(silent = true)
             }.onFailure { showBanner(it.message ?: L("操作失败", "Action failed")) }
+        }
+    }
+
+    suspend fun fetchRunPendingRequests(
+        deviceId: String,
+        chatId: String,
+        sessionId: String?,
+        isTopic: Boolean,
+        runId: String,
+    ): List<ArchiveRecord> {
+        val space = _state.value.spacePath ?: return emptyList()
+        val path = if (isTopic && !sessionId.isNullOrBlank()) {
+            "$space/nodes/${enc(deviceId)}/sessions/${enc(sessionId)}/runs?limit=30&before=0&steps=lazy"
+        } else {
+            "$space/nodes/${enc(deviceId)}/chats/${enc(chatId)}?limit=30&before=0&steps=lazy"
+        }
+        return runCatching {
+            val resp = LeverBridge.request<PeerHistory>("GET", path)
+            resp.toRecords().filter {
+                it.kind == "request" &&
+                    it.status == "pending" &&
+                    (runId.isBlank() || it.runId == runId)
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    fun cancelRequestTimeout(deviceId: String, chatId: String, isPrivate: Boolean, request: ArchiveRecord) {
+        val space = _state.value.spacePath ?: return
+        val intent = CommandIntent(
+            privateFlag = if (isPrivate) true else null,
+            id = UUID.randomUUID().toString().lowercase(),
+            kind = "cancel_request_timeout",
+            deviceId = deviceId,
+            chatId = chatId,
+            sessionId = request.sessionId,
+            requestId = request.id,
+        )
+        scope.launch {
+            runCatching {
+                enqueueDurableCommand(intent, space)
+                showBanner(L("已取消自动超时", "Timeout paused"))
+                val tid = _state.value.activeTopicRoute?.topicId
+                if (tid != null && tid == request.sessionId) refreshTopic(deviceId, chatId, isPrivate, tid)
+                else refreshChat(deviceId, chatId, isPrivate)
+            }.onFailure { showBanner(it.message ?: L("取消超时失败", "Failed to cancel timeout")) }
+        }
+    }
+
+    fun setRunPermission(deviceId: String, chatId: String, isPrivate: Boolean, runId: String, permission: String) {
+        val space = _state.value.spacePath ?: return
+        val intent = CommandIntent(
+            privateFlag = if (isPrivate) true else null,
+            id = UUID.randomUUID().toString().lowercase(),
+            kind = "set_permission",
+            deviceId = deviceId,
+            chatId = chatId,
+            runId = runId,
+            permission = permission,
+        )
+        scope.launch {
+            runCatching {
+                enqueueDurableCommand(intent, space)
+                showBanner(L("已切换本轮审批模式", "Updated active run permission"))
+                val tid = _state.value.activeTopicRoute?.topicId
+                if (tid != null) refreshTopic(deviceId, chatId, isPrivate, tid)
+                else refreshChat(deviceId, chatId, isPrivate)
+            }.onFailure { showBanner(it.message ?: L("切换权限失败", "Failed to switch permission")) }
+        }
+    }
+
+    fun toggleStarredModel(deviceId: String, providerId: String, modelId: String) {
+        val space = _state.value.spacePath ?: return
+        if (providerId.isBlank() || modelId.isBlank()) return
+        val currentMap = _state.value.starredModelsByDevice[deviceId].orEmpty().toMutableMap()
+        val list = currentMap[providerId].orEmpty().toMutableList()
+        if (modelId in list) list.remove(modelId) else list.add(0, modelId)
+        if (list.isEmpty()) currentMap.remove(providerId) else currentMap[providerId] = list
+        val updated = currentMap.toMap()
+        _state.update { it.copy(starredModelsByDevice = it.starredModelsByDevice + (deviceId to updated)) }
+        scope.launch {
+            runCatching {
+                val body = LeverJson.encodeToString(updated)
+                LeverBridge.requestVoid("PUT", "$space/nodes/${enc(deviceId)}/settings/starred-models", body)
+            }.onFailure {
+                showBanner(it.message ?: L("更新星标模型失败", "Failed to save starred model"))
+            }
         }
     }
 
@@ -1479,8 +2004,14 @@ class LeverStore(context: Context) {
     }
 
     suspend fun reconnectDirectPeer(nodeId: String, address: String): Result<DirectReconnectResult> = runCatching {
-        val body = LeverJson.encodeToString(buildJsonObject { put("address", address.trim()) })
-        val res = LeverBridge.request<DirectReconnectResult>("POST", "/native/direct-peers/${enc(nodeId)}/reconnect", body)
+        val trimmed = address.trim()
+        val res = if (trimmed.startsWith("leverdevice://")) {
+            val body = LeverJson.encodeToString(buildJsonObject { put("link", trimmed) })
+            LeverBridge.request<DirectReconnectResult>("POST", "/native/direct-peers/reconnect-link", body)
+        } else {
+            val body = LeverJson.encodeToString(buildJsonObject { put("address", trimmed) })
+            LeverBridge.request<DirectReconnectResult>("POST", "/native/direct-peers/${enc(nodeId)}/reconnect", body)
+        }
         refreshAll(silent = false)
         showBanner(L("已重连到 ${res.device.name}", "Reconnected to ${res.device.name}"))
         res
@@ -1527,6 +2058,105 @@ class LeverStore(context: Context) {
         }
     }
 
+    suspend fun archiveAgent(
+        deviceId: String,
+        agentId: String,
+        archived: Boolean,
+        updatedAt: String? = null,
+    ): Result<Unit> {
+        val space = _state.value.spacePath ?: return Result.failure(LeverCoreException.Message(L("尚未连接", "Not connected")))
+        return runCatching {
+            LeverBridge.requestVoidTyped(
+                "PATCH",
+                "$space/nodes/${enc(deviceId)}/agents/${enc(agentId)}",
+                PeerAgentEditBody(updatedAt = updatedAt, archived = archived),
+            )
+            refreshAll(silent = true)
+            showBanner(if (archived) L("已归档 Agent", "Agent archived") else L("已恢复 Agent", "Agent restored"))
+        }
+    }
+
+    suspend fun fetchArchivedAgents(deviceId: String): Result<List<ArchiveRecord>> {
+        val space = _state.value.spacePath ?: return Result.failure(LeverCoreException.Message(L("尚未连接", "Not connected")))
+        return runCatching {
+            val raw = LeverBridge.requestWithSource<List<PeerIndex.Agent>>(
+                "GET",
+                "$space/nodes/${enc(deviceId)}/agents/archived",
+            ).value
+            raw.map { it.toRecord() }
+        }
+    }
+
+    suspend fun uploadAvatar(deviceId: String, bytes: ByteArray): Result<AvatarSpec> {
+        val space = _state.value.spacePath ?: return Result.failure(LeverCoreException.Message(L("尚未连接", "Not connected")))
+        return runCatching {
+            val encoded = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
+            val payload = LeverJson.encodeToString(buildJsonObject { put("data", encoded) })
+            LeverBridge.request<AvatarSpec>(
+                "POST",
+                "$space/nodes/${enc(deviceId)}/avatars",
+                payload,
+            )
+        }
+    }
+
+    suspend fun fetchInstalledSkills(deviceId: String, agentId: String? = null): Result<List<InstalledSkillInfo>> {
+        val space = _state.value.spacePath ?: return Result.failure(LeverCoreException.Message(L("尚未连接", "Not connected")))
+        val qs = agentId?.takeIf { it.isNotBlank() }?.let { "?agent=${enc(it)}" }.orEmpty()
+        return runCatching {
+            LeverBridge.requestWithSource<List<InstalledSkillInfo>>(
+                "GET",
+                "$space/nodes/${enc(deviceId)}/skills$qs",
+            ).value
+        }
+    }
+
+    suspend fun fetchPermissionSettings(deviceId: String): Result<PermissionSettingsSpec> {
+        val space = _state.value.spacePath ?: return Result.failure(LeverCoreException.Message(L("尚未连接", "Not connected")))
+        return runCatching {
+            LeverBridge.requestWithSource<PermissionSettingsSpec>(
+                "GET",
+                "$space/nodes/${enc(deviceId)}/settings/permissions",
+            ).value
+        }
+    }
+
+    suspend fun savePermissionSettings(deviceId: String, defaultMode: String): Result<PermissionSettingsSpec> {
+        val space = _state.value.spacePath ?: return Result.failure(LeverCoreException.Message(L("尚未连接", "Not connected")))
+        return runCatching {
+            val saved = LeverBridge.requestTyped<PermissionSettingsSpec, PermissionSettingsSpec>(
+                "PUT",
+                "$space/nodes/${enc(deviceId)}/settings/permissions",
+                PermissionSettingsSpec(defaultMode = defaultMode),
+            )
+            showBanner(L("已更新默认权限策略", "Default permission updated"))
+            saved
+        }
+    }
+
+    suspend fun fetchDelegationSettings(deviceId: String): Result<DelegationSettingsSpec> {
+        val space = _state.value.spacePath ?: return Result.failure(LeverCoreException.Message(L("尚未连接", "Not connected")))
+        return runCatching {
+            LeverBridge.requestWithSource<DelegationSettingsSpec>(
+                "GET",
+                "$space/nodes/${enc(deviceId)}/settings/delegation",
+            ).value
+        }
+    }
+
+    suspend fun saveDelegationSettings(deviceId: String, spec: DelegationSettingsSpec): Result<DelegationSettingsSpec> {
+        val space = _state.value.spacePath ?: return Result.failure(LeverCoreException.Message(L("尚未连接", "Not connected")))
+        return runCatching {
+            val saved = LeverBridge.requestTyped<DelegationSettingsSpec, DelegationSettingsSpec>(
+                "PUT",
+                "$space/nodes/${enc(deviceId)}/settings/delegation",
+                spec,
+            )
+            showBanner(L("已更新全局协作设置", "Delegation settings updated"))
+            saved
+        }
+    }
+
     suspend fun fetchAdminProviders(deviceId: String): Result<List<PeerAdminChoice>> {
         val space = _state.value.spacePath ?: return Result.failure(LeverCoreException.Message(L("尚未连接", "Not connected")))
         return runCatching {
@@ -1537,13 +2167,33 @@ class LeverStore(context: Context) {
         }
     }
 
-    suspend fun fetchAdminModels(deviceId: String, providerId: String): Result<List<PeerAdminModelInfo>> {
+    suspend fun fetchAdminModels(
+        deviceId: String,
+        providerId: String,
+        refresh: Boolean = false,
+    ): Result<List<PeerAdminModelInfo>> {
         val space = _state.value.spacePath ?: return Result.failure(LeverCoreException.Message(L("尚未连接", "Not connected")))
+        if (refresh) {
+            modelRefreshUnavailableReason(deviceId)?.let { reason ->
+                return Result.failure(LeverCoreException.Message(reason))
+            }
+        }
+        val qs = if (refresh) "?refresh=true" else ""
         return runCatching {
-            LeverBridge.requestWithSource<List<PeerAdminModelInfo>>(
+            val list = LeverBridge.requestWithSource<List<PeerAdminModelInfo>>(
                 "GET",
-                "$space/nodes/${enc(deviceId)}/providers/${enc(providerId)}/models",
+                "$space/nodes/${enc(deviceId)}/providers/${enc(providerId)}/models$qs",
             ).value
+            if (refresh) {
+                _state.update { cur ->
+                    val existing = cur.providersByDevice[deviceId] ?: return@update cur
+                    val updated = existing.map { pc ->
+                        if (pc.id == providerId) pc.copy(models = list.map { it.toModelOption() }) else pc
+                    }
+                    cur.copy(providersByDevice = cur.providersByDevice + (deviceId to updated))
+                }
+            }
+            list
         }
     }
 
@@ -1696,6 +2346,20 @@ class LeverStore(context: Context) {
 
     fun agentRecord(deviceId: String, agentId: String): ArchiveRecord? =
         indexByDevice[deviceId].orEmpty().firstOrNull { it.kind == "agent" && it.id == agentId }
+
+    fun resolveNewTopicDestination(
+        deviceId: String,
+        agentId: String,
+        currentChatId: String,
+        currentIsPrivate: Boolean,
+    ): Pair<String?, Boolean> = LeverStoreProjections.resolveNewTopicDestination(
+        deviceId = deviceId,
+        agentId = agentId,
+        currentChatId = currentChatId,
+        currentIsPrivate = currentIsPrivate,
+        records = indexByDevice[deviceId].orEmpty(),
+        composerDrafts = _state.value.composerDrafts,
+    )
 
     fun deviceById(deviceId: String): DeviceInfo? =
         _state.value.devices.firstOrNull { it.id == deviceId }
@@ -1912,6 +2576,30 @@ class LeverStore(context: Context) {
             primaryTitle = activeRow?.latestChat?.title ?: activeRow?.cleanPreview,
             deepLinkUri = deepLink,
         )
+    }
+
+    private fun handleScriptNotification(notice: PeerScriptNotification) {
+        val id = notice.id.trim()
+        if (id.isNotEmpty()) {
+            if (!seenScriptNotificationIds.add(id)) return
+            if (seenScriptNotificationIds.size > 256) {
+                seenScriptNotificationIds.iterator().let {
+                    if (it.hasNext()) {
+                        it.next()
+                        it.remove()
+                    }
+                }
+            }
+        }
+        val title = notice.title.trim()
+        val body = notice.body?.trim().orEmpty()
+        val message = when {
+            title.isNotEmpty() && body.isNotEmpty() -> "$title · $body"
+            title.isNotEmpty() -> title
+            body.isNotEmpty() -> body
+            else -> return
+        }
+        showBanner(message)
     }
 
     fun showBanner(message: String) {

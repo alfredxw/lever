@@ -2,6 +2,7 @@ package app.lever.mobile.ui.onboarding
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.util.Size
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -40,8 +41,13 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import app.lever.mobile.core.LeverBridge
+import app.lever.mobile.core.LeverJson
 import app.lever.mobile.i18n.L
 import app.lever.mobile.store.LeverStore
+import app.lever.mobile.ui.settings.CloudRelaySheet
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import app.lever.mobile.theme.LeverHaptics
 import app.lever.mobile.theme.LeverTheme
 import app.lever.mobile.theme.iosPressClickable
@@ -53,7 +59,10 @@ import kotlinx.coroutines.launch
 import java.util.concurrent.Executors
 
 @Composable
-fun PairingScreen(store: LeverStore) {
+fun PairingScreen(
+    store: LeverStore,
+    onClose: (() -> Unit)? = null,
+) {
     val colors = LeverTheme.colors
     val context = LocalContext.current
     val view = LocalView.current
@@ -64,7 +73,23 @@ fun PairingScreen(store: LeverStore) {
     var deviceName by remember { mutableStateOf(Build.MODEL.orEmpty().ifBlank { "Android" }) }
     var isPairing by remember { mutableStateOf(false) }
     var errorText by remember { mutableStateOf<String?>(null) }
+    var successText by remember { mutableStateOf<String?>(null) }
     var showScanner by remember { mutableStateOf(false) }
+    var showCloudRelay by remember { mutableStateOf(false) }
+    var pendingWebQrLink by remember { mutableStateOf<String?>(null) }
+    var pendingWebQrName by remember { mutableStateOf("") }
+
+    fun parseWebQrName(raw: String): String? {
+        val uri = runCatching { Uri.parse(raw.trim()) }.getOrNull() ?: return null
+        if (!uri.scheme.equals("leverdevice", ignoreCase = true) || !uri.host.equals("web-auth", ignoreCase = true)) {
+            return null
+        }
+        val id = uri.getQueryParameter("id").orEmpty()
+        val dev = uri.getQueryParameter("dev").orEmpty()
+        val pub = uri.getQueryParameter("pub").orEmpty()
+        if (id.isBlank() || dev.isBlank() || pub.isBlank()) return null
+        return uri.getQueryParameter("name")?.trim().orEmpty().ifBlank { "Web Browser" }
+    }
 
     val cameraPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -79,6 +104,14 @@ fun PairingScreen(store: LeverStore) {
             errorText = L("请输入或扫描配对链接", "Please enter or scan a pairing link")
             return
         }
+        val webName = parseWebQrName(trimmed)
+        if (webName != null) {
+            errorText = null
+            successText = null
+            pendingWebQrLink = trimmed
+            pendingWebQrName = webName
+            return
+        }
         if (!LeverBridge.isValidPairLink(trimmed)) {
             errorText = L("配对链接格式无效，请在电脑端「设置 → 远程与设备」重新生成", "Invalid pairing link. Generate a new one in Desktop Settings → Remote & Devices.")
             return
@@ -88,7 +121,10 @@ fun PairingScreen(store: LeverStore) {
         scope.launch {
             val res = store.pair(trimmed, deviceName.trim().ifEmpty { "Android" })
             isPairing = false
-            res.onSuccess { LeverHaptics.confirm(view) }
+            res.onSuccess {
+                LeverHaptics.confirm(view)
+                onClose?.invoke()
+            }
                 .onFailure {
                     LeverHaptics.reject(view)
                     errorText = it.message ?: L("配对失败，请确认手机与电脑在同一局域网或 Hub 可访问", "Pairing failed. Ensure your phone and computer are on the same LAN or Hub is reachable.")
@@ -124,7 +160,18 @@ fun PairingScreen(store: LeverStore) {
                 .padding(horizontal = 24.dp, vertical = 28.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            Spacer(Modifier.height(28.dp))
+            Spacer(Modifier.height(if (onClose != null) 4.dp else 28.dp))
+
+            if (onClose != null) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.Start,
+                ) {
+                    TextButton(onClick = onClose) {
+                        Text(L("返回", "Back"), color = colors.inkSecondary)
+                    }
+                }
+            }
 
             // Monochrome Brand Emblem
             Box(
@@ -294,6 +341,20 @@ fun PairingScreen(store: LeverStore) {
                 }
             }
 
+            if (!successText.isNullOrBlank()) {
+                Text(
+                    text = successText!!,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.runningEmerald,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 12.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(colors.runningEmerald.copy(alpha = 0.10f))
+                        .padding(horizontal = 12.dp, vertical = 9.dp),
+                )
+            }
+
             Spacer(Modifier.height(20.dp))
 
             // Quick Guide Steps
@@ -318,6 +379,37 @@ fun PairingScreen(store: LeverStore) {
             }
 
             Spacer(Modifier.height(14.dp))
+
+            // Lever Cloud / Standalone Blind Relay Entry
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(colors.surface)
+                    .border(0.5.dp, colors.hairline, RoundedCornerShape(14.dp))
+                    .iosPressClickable(enabled = !isPairing) {
+                        LeverHaptics.light(view)
+                        showCloudRelay = true
+                    }
+                    .padding(horizontal = 14.dp, vertical = 13.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Icon(Icons.Outlined.Cloud, contentDescription = null, tint = colors.inkPrimary, modifier = Modifier.size(20.dp))
+                    Column {
+                        Text(L("登录 Lever Cloud 或配置盲中继", "Sign in to Lever Cloud or Relay"), style = MaterialTheme.typography.titleSmall, color = colors.inkPrimary)
+                        Text(L("免扫码跨网自动发现名下电脑，支持自部署 lever-relay", "Zero-QR E2EE discovery across networks or self-hosted relay"), style = MaterialTheme.typography.bodySmall, color = colors.inkSecondary)
+                    }
+                }
+                Icon(Icons.Outlined.ChevronRight, contentDescription = null, tint = colors.inkTertiary, modifier = Modifier.size(18.dp))
+            }
+
+            Spacer(Modifier.height(10.dp))
 
             // Offline Demo Mode Entry
             Row(
@@ -365,6 +457,56 @@ fun PairingScreen(store: LeverStore) {
                     modifier = Modifier.size(18.dp),
                 )
             }
+        }
+        if (showCloudRelay) {
+            CloudRelaySheet(
+                store = store,
+                onDismiss = { showCloudRelay = false },
+                dismissOnPair = true,
+            )
+        }
+        val webQrLink = pendingWebQrLink
+        if (webQrLink != null) {
+            AlertDialog(
+                onDismissRequest = { pendingWebQrLink = null },
+                containerColor = colors.surface,
+                title = { Text(L("批准临时网页登录？", "Approve Temporary Web Login?"), color = colors.inkPrimary) },
+                text = {
+                    Text(
+                        L("将为「$pendingWebQrName」签发 7 天自动过期的临时端到端访问权限。", "Grants 7-day auto-expiring E2EE access to \"$pendingWebQrName\"."),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.inkSecondary,
+                    )
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            pendingWebQrLink = null
+                            val body = LeverJson.encodeToString(buildJsonObject { put("qrLink", webQrLink) })
+                            scope.launch {
+                                isPairing = true; errorText = null; successText = null
+                                runCatching { LeverBridge.requestVoid("POST", "/native/cloud/web-qr/approve", body) }
+                                    .onSuccess {
+                                        LeverHaptics.confirm(view)
+                                        successText = L("已批准「$pendingWebQrName」临时登录（7 天自动过期）", "Approved \"$pendingWebQrName\" (7 days)")
+                                    }
+                                    .onFailure {
+                                        LeverHaptics.reject(view)
+                                        errorText = it.message
+                                    }
+                                isPairing = false
+                            }
+                        },
+                    ) {
+                        Text(L("批准（7 天有效）", "Approve (7 days)"))
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { pendingWebQrLink = null }) {
+                        Text(L("取消", "Cancel"), color = colors.inkSecondary)
+                    }
+                },
+            )
         }
     }
 }

@@ -67,7 +67,7 @@ object LeverStoreProjections {
         pinnedAgentKeys: Set<String>,
         manualOrder: List<String>,
     ): List<AgentFeedRow> {
-        val hostDevices = devices.filter { it.role == "workstation" && !it.revoked }
+        val hostDevices = devices.filter { (it.role == "workstation" || it.role == "executor") && !it.revoked }
         val rows = mutableListOf<AgentFeedRow>()
 
         for (device in hostDevices) {
@@ -627,5 +627,31 @@ object LeverStoreProjections {
             clearableReadMarks = clearableReadMarks,
             hasActiveSessions = activeTopics.isNotEmpty() || activeChats.isNotEmpty(),
         )
+    }
+
+    fun resolveNewTopicDestination(
+        deviceId: String,
+        agentId: String,
+        currentChatId: String,
+        currentIsPrivate: Boolean,
+        records: List<ArchiveRecord>,
+        composerDrafts: Map<String, ComposerDraft>,
+    ): Pair<String?, Boolean> {
+        val currentChat = records.firstOrNull { it.kind == "chat" && it.id == currentChatId }
+        if (currentChat == null || currentChat.isNormalUserChat) {
+            return currentChatId to currentIsPrivate
+        }
+        val sessionsByChat = records.filter { it.kind == "session" }.groupBy { it.chatId.orEmpty() }
+        val userChats = records
+            .filter { it.kind == "chat" && it.agentId == agentId && it.isNormalUserChat }
+            .sortedWith(
+                compareByDescending<ArchiveRecord> { chat ->
+                    val sessTime = sessionsByChat[chat.id].orEmpty().maxOfOrNull { it.latestSessionActivity.second } ?: 0.0
+                    val draftTime = composerDrafts["$deviceId|chat|${chat.id}"]?.takeIf { it.hasInput }?.updatedAt ?: 0.0
+                    maxOf(sessTime, draftTime, LeverDate.timestamp(chat.updatedAt), LeverDate.timestamp(chat.createdAt))
+                }.thenBy { it.id },
+            )
+        val preferred = userChats.firstOrNull { !sessionsByChat[it.id].isNullOrEmpty() } ?: userChats.firstOrNull()
+        return if (preferred != null) preferred.id to preferred.isPrivate else null to false
     }
 }

@@ -209,6 +209,9 @@ class WorksStore(private val parent: LeverStore) {
     fun updateIssue(
         deviceId: String,
         issueId: String,
+        title: String? = null,
+        body: String? = null,
+        project: String? = null,
         priority: String? = null,
         assigneeAgentId: String? = null,
         localNote: String? = null,
@@ -217,6 +220,9 @@ class WorksStore(private val parent: LeverStore) {
         successBanner: String? = null,
     ) {
         val payload = WorksIssueApi.buildUpdateIssuePayload(
+            title = title,
+            body = body,
+            project = project,
             priority = priority,
             assigneeAgentId = assigneeAgentId,
             localNote = localNote,
@@ -228,6 +234,9 @@ class WorksStore(private val parent: LeverStore) {
             list.map { iss ->
                 if (iss.id != issueId) iss
                 else iss.copy(
+                    title = title?.trim()?.takeIf { it.isNotEmpty() } ?: iss.title,
+                    body = body ?: iss.body,
+                    project = project?.let { it.trim().ifEmpty { null } } ?: iss.project,
                     priority = priority?.let { WorksIssueApi.normalizePriority(it).ifEmpty { null } } ?: iss.priority,
                     assigneeAgentId = assigneeAgentId?.let { it.trim().ifEmpty { null } } ?: iss.assigneeAgentId,
                     localNote = localNote ?: iss.localNote,
@@ -321,6 +330,131 @@ class WorksStore(private val parent: LeverStore) {
         }
     }
 
+    fun batchUpdateIssues(deviceId: String, issueIds: List<String>, action: String) {
+        if (issueIds.isEmpty()) return
+        parent.scope.launch {
+            runCatching {
+                val payload = WorksIssueApi.buildBatchIssuesPayload(issueIds, action)
+                LeverBridge.requestVoid(
+                    "POST",
+                    "/api/nodes/${LeverStore.enc(deviceId)}/tasks/issues/batch",
+                    LeverJson.encodeToString(payload),
+                )
+                parent.showBanner(L("批量操作已完成（${issueIds.size} 项）", "Batch action completed (${issueIds.size})"))
+                refreshAll(silent = true)
+            }.onFailure { parent.showBanner(it.message ?: L("批量操作失败", "Batch update failed")) }
+        }
+    }
+
+    suspend fun updateAgentTaskQueue(
+        deviceId: String,
+        agentId: String,
+        concurrency: Int,
+        startIntervalMinutes: Int,
+        paused: Boolean,
+    ): Result<Unit> = runCatching {
+        val payload = WorksIssueApi.buildAgentTaskQueuePayload(concurrency, startIntervalMinutes, paused)
+        LeverBridge.requestVoid(
+            "PATCH",
+            "/api/nodes/${LeverStore.enc(deviceId)}/agents/${LeverStore.enc(agentId)}/task-queue",
+            LeverJson.encodeToString(payload),
+        )
+        parent.showBanner(L("已更新 Agent 队列设置", "Agent queue updated"))
+        refreshAll(silent = true)
+    }
+
+    suspend fun saveTaskView(deviceId: String, view: TaskView): Result<TaskView> = runCatching {
+        val saved = LeverBridge.request<TaskView>(
+            "PUT",
+            "/api/nodes/${LeverStore.enc(deviceId)}/tasks/views/${LeverStore.enc(view.id)}",
+            LeverJson.encodeToString(view),
+        )
+        parent.showBanner(L("已保存任务视图", "View saved"))
+        refreshAll(silent = true)
+        saved
+    }
+
+    suspend fun deleteTaskView(deviceId: String, viewId: String, revision: Long): Result<Unit> = runCatching {
+        val body = LeverJson.encodeToString(buildJsonObject { put("revision", revision) })
+        LeverBridge.requestVoid(
+            "DELETE",
+            "/api/nodes/${LeverStore.enc(deviceId)}/tasks/views/${LeverStore.enc(viewId)}",
+            body,
+        )
+        parent.showBanner(L("已删除任务视图", "View deleted"))
+        refreshAll(silent = true)
+    }
+
+    fun updateTaskSource(
+        deviceId: String,
+        sourceId: String,
+        enabled: Boolean? = null,
+        intakeMode: String? = null,
+        defaultAgentId: String? = null,
+    ) {
+        parent.scope.launch {
+            runCatching {
+                val payload = WorksIssueApi.buildTaskSourceUpdatePayload(enabled, intakeMode, defaultAgentId)
+                LeverBridge.requestVoid(
+                    "PUT",
+                    "/api/nodes/${LeverStore.enc(deviceId)}/tasks/sources/${LeverStore.enc(sourceId)}",
+                    LeverJson.encodeToString(payload),
+                )
+                parent.showBanner(L("已更新任务源配置", "Task source updated"))
+                refreshAll(silent = true)
+            }.onFailure { parent.showBanner(it.message ?: L("更新任务源失败（需要管理员权限）", "Failed to update task source (Admin required)")) }
+        }
+    }
+
+    fun syncTaskSource(deviceId: String, sourceId: String) {
+        parent.scope.launch {
+            runCatching {
+                LeverBridge.requestVoid(
+                    "POST",
+                    "/api/nodes/${LeverStore.enc(deviceId)}/tasks/sources/${LeverStore.enc(sourceId)}/sync",
+                )
+                parent.showBanner(L("已触发任务源同步", "Sync requested"))
+                refreshAll(silent = true)
+            }.onFailure { parent.showBanner(it.message ?: L("同步触发失败", "Failed to trigger sync")) }
+        }
+    }
+
+    fun removeTaskSource(deviceId: String, sourceId: String) {
+        parent.scope.launch {
+            runCatching {
+                LeverBridge.requestVoid(
+                    "DELETE",
+                    "/api/nodes/${LeverStore.enc(deviceId)}/tasks/sources/${LeverStore.enc(sourceId)}",
+                )
+                parent.showBanner(L("已移除任务源", "Task source removed"))
+                refreshAll(silent = true)
+            }.onFailure { parent.showBanner(it.message ?: L("移除任务源失败（需要管理员权限）", "Failed to remove task source (Admin required)")) }
+        }
+    }
+
+    fun setNoteState(deviceId: String, noteId: String, nextState: String) {
+        val current = _state.value.worksByDevice[deviceId]
+        if (current != null) {
+            val updatedNotes = current.notes.map { n ->
+                if (n.id == noteId) n.copy(state = nextState) else n
+            }
+            _state.update { st -> st.copy(worksByDevice = st.worksByDevice + (deviceId to current.copy(notes = updatedNotes))) }
+        }
+        val payload = WorksIssueApi.buildNoteStatePayload(nextState)
+        val banner = when (nextState) {
+            "archived" -> L("已归档笔记", "Note archived")
+            "deleted" -> L("已移入回收站", "Moved to trash")
+            else -> L("已恢复笔记", "Note restored")
+        }
+        queueOrSendChange(
+            deviceId,
+            "PATCH",
+            "/tasks/notes/${LeverStore.enc(noteId)}",
+            payload,
+            successBanner = banner,
+        )
+    }
+
     private fun mutateLocalIssues(deviceId: String, transform: (List<Issue>) -> List<Issue>) {
         val current = _state.value.worksByDevice[deviceId] ?: return
         val updated = current.copy(issues = transform(current.issues))
@@ -387,6 +521,7 @@ class WorksStore(private val parent: LeverStore) {
 
         val mutationId = UUID.randomUUID().toString().lowercase()
         val body = buildJsonObject {
+            put("id", baseNote.id)
             put("title", title)
             project?.let { put("project", it) }
             put("markdown", markdown)
@@ -423,6 +558,10 @@ class WorksStore(private val parent: LeverStore) {
                         it.copy(noteConflict = NoteConflictState(deviceId, baseNote.id, title, project, markdown, latest))
                     }
                 }
+                return Result.failure(err)
+            }
+            if (err is LeverCoreException.Http && WorksIssueApi.isPermanentClientError(err.status)) {
+                parent.showBanner(err.message ?: L("保存失败（HTTP ${err.status}）", "Save failed (HTTP ${err.status})"))
                 return Result.failure(err)
             }
             // Offline or transient failure: queue into durable WorkChange outbox + Hub mailbox
@@ -466,11 +605,26 @@ class WorksStore(private val parent: LeverStore) {
         return hash
     }
 
+    fun readCachedNoteAsset(hash: String): ByteArray? {
+        if (!NOTE_ASSET_HASH_REGEX.matches(hash)) return null
+        val file = File(noteAssetsDir, hash)
+        if (!file.exists() || !file.isFile) return null
+        return runCatching { file.readBytes() }.getOrNull()?.takeIf { it.isNotEmpty() }
+    }
+
+    fun cacheNoteAssetBytes(hash: String, bytes: ByteArray) {
+        if (!NOTE_ASSET_HASH_REGEX.matches(hash) || bytes.isEmpty()) return
+        val file = File(noteAssetsDir, hash)
+        if (!file.exists()) {
+            runCatching { file.writeBytes(bytes) }
+        }
+    }
+
     private suspend fun uploadCachedNoteAsset(deviceId: String, hash: String, viaMailbox: Boolean) {
         val file = File(noteAssetsDir, hash)
         if (!file.exists()) return
         val b64 = android.util.Base64.encodeToString(file.readBytes(), android.util.Base64.NO_WRAP)
-        val payload = LeverJson.encodeToString(buildJsonObject { put("sha256", hash); put("data", b64) })
+        val payload = LeverJson.encodeToString(buildJsonObject { put("name", hash); put("data", b64) })
         if (viaMailbox) {
             val space = parent.state.value.spacePath ?: return
             LeverBridge.requestVoid("PUT", "$space/outbox/${LeverStore.enc(deviceId)}/assets/$hash", payload)
@@ -484,14 +638,35 @@ class WorksStore(private val parent: LeverStore) {
     fun toggleAutomation(deviceId: String, automation: Automation) {
         parent.scope.launch {
             runCatching {
-                val action = if (automation.enabled) "disable" else "enable"
+                val body = LeverJson.encodeToString(buildJsonObject { put("enabled", !automation.enabled) })
                 LeverBridge.requestVoid(
-                    "POST",
-                    "/api/nodes/${LeverStore.enc(deviceId)}/tasks/automations/${LeverStore.enc(automation.id)}/$action",
+                    "PATCH",
+                    "/api/nodes/${LeverStore.enc(deviceId)}/tasks/automations/${LeverStore.enc(automation.id)}",
+                    body,
                 )
                 parent.showBanner(if (automation.enabled) L("已暂停自动化", "Automation paused") else L("已启用自动化", "Automation enabled"))
                 refreshAll(silent = true)
             }.onFailure { parent.showBanner(it.message ?: L("操作失败（需要管理员权限）", "Action failed (requires Admin permission)")) }
+        }
+    }
+
+    fun archiveAutomation(deviceId: String, automationId: String, banner: String? = null) {
+        parent.scope.launch {
+            runCatching {
+                LeverBridge.requestVoid(
+                    "DELETE",
+                    "/api/nodes/${LeverStore.enc(deviceId)}/tasks/automations/${LeverStore.enc(automationId)}",
+                )
+                parent.showBanner(banner ?: L("已停止会话盯盘", "Stopped session watch"))
+                refreshAll(silent = true)
+            }.onFailure { parent.showBanner(it.message ?: L("删除失败（需要管理员权限）", "Delete failed (requires Admin permission)")) }
+        }
+    }
+
+    fun sessionWatches(deviceId: String, sessionId: String): List<Automation> {
+        if (sessionId.isBlank()) return emptyList()
+        return _state.value.automationsByDevice[deviceId]?.automations.orEmpty().filter { plan ->
+            plan.sessionBound == true && plan.destination.sessionId == sessionId
         }
     }
 
@@ -624,18 +799,53 @@ class WorksStore(private val parent: LeverStore) {
                 val remoteMap = mailboxByDevice[change.deviceId]
                 if (remoteMap != null) {
                     val remote = remoteMap[change.id]
-                    if (remote == null || remote.status == "completed") {
-                        if (remote?.status == "completed") {
-                            runCatching {
-                                LeverBridge.requestVoid("DELETE", "$space/outbox/${LeverStore.enc(change.deviceId)}/${LeverStore.enc(change.id)}")
-                            }
-                        }
+                    if (remote == null) {
                         change.noteId?.let { removeNoteDraft("${change.deviceId}|$it") }
                         continue
                     }
-                    // Still queued/running on Hub mailbox; let Hub deliver it without duplicate direct POST.
-                    remaining.add(change)
-                    continue
+                    when (remote.status) {
+                        "queued", "running" -> {
+                            // Still queued on Hub mailbox; let Hub deliver it without duplicate direct POST.
+                            remaining.add(change)
+                            continue
+                        }
+                        "applied", "completed" -> {
+                            if (change.noteId != null) {
+                                remote.result?.body?.let { bodyEl ->
+                                    runCatching {
+                                        LeverJson.decodeFromJsonElement(TaskNote.serializer(), bodyEl)
+                                    }.getOrNull()?.let { savedNote ->
+                                        parent.db.saveNoteDoc(change.deviceId, savedNote, savedNote.plainText)
+                                    }
+                                }
+                                removeNoteDraft("${change.deviceId}|${change.noteId}")
+                            }
+                            runCatching {
+                                LeverBridge.requestVoid("DELETE", "$space/outbox/${LeverStore.enc(change.deviceId)}/${LeverStore.enc(change.id)}")
+                            }
+                            continue
+                        }
+                        "conflict" -> {
+                            change.noteId?.let { removeNoteDraft("${change.deviceId}|$it") }
+                            parent.showBanner(
+                                L(
+                                    "离线修改与电脑上的修改冲突，已另存为一份笔记",
+                                    "Offline edit conflicted with Desktop and was saved as a separate note",
+                                ),
+                            )
+                            runCatching {
+                                LeverBridge.requestVoid("DELETE", "$space/outbox/${LeverStore.enc(change.deviceId)}/${LeverStore.enc(change.id)}")
+                            }
+                            continue
+                        }
+                        else -> {
+                            parent.showBanner(L("一项离线修改未能应用", "An offline edit could not be applied"))
+                            runCatching {
+                                LeverBridge.requestVoid("DELETE", "$space/outbox/${LeverStore.enc(change.deviceId)}/${LeverStore.enc(change.id)}")
+                            }
+                            continue
+                        }
+                    }
                 }
             }
 
@@ -666,6 +876,7 @@ class WorksStore(private val parent: LeverStore) {
                             put("method", change.method)
                             put("path", change.path)
                             change.body?.let { put("body", it) }
+                            put("assets", LeverJson.encodeToJsonElement(change.assets))
                         },
                     )
                     LeverBridge.requestVoid("POST", "$space/outbox/${LeverStore.enc(change.deviceId)}", envelope)
@@ -714,5 +925,9 @@ class WorksStore(private val parent: LeverStore) {
             enabled = parent.state.value.deadlineRemindersEnabled,
             tasks = _state.value.unifiedTasks,
         )
+    }
+
+    companion object {
+        private val NOTE_ASSET_HASH_REGEX = Regex("^[a-f0-9]{64}$")
     }
 }

@@ -83,9 +83,16 @@ object LeverPushCrypto {
     fun formatAlert(notice: PushNotice, displayMode: PushDisplayMode): FormattedPushAlert {
         val (category, fallbackBody) = when (notice.kind) {
             "request" -> (if (notice.requestKind == "question") "LEVER_REQUEST" else "LEVER_APPROVAL") to L("有请求等待你处理", "A request needs your attention")
-            "failure" -> "LEVER_FAILURE" to L("有执行需要你查看", "A run needs your review")
+            "failure" -> "LEVER_FAILURE" to (
+                if (notice.subKind == "script_notice") L("收到一条告警通知", "Alert received")
+                else L("有执行需要你查看", "A run needs your review")
+            )
             "test" -> "LEVER_TEST" to L("Lever 推送通道连接正常", "Lever push notifications are working")
-            else -> "LEVER_RESULT" to L("有新的执行结果", "New run result available")
+            else -> if (notice.subKind == "script_notice") {
+                "LEVER_NOTICE" to L("收到一条会话提醒", "Session alert received")
+            } else {
+                "LEVER_RESULT" to L("有新的执行结果", "New run result available")
+            }
         }
 
         val threadScope = notice.agentId ?: notice.chatId ?: notice.kind

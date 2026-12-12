@@ -512,4 +512,275 @@ class LeverCoreLogicTest {
         assertEquals(true, record.continued)
         assertEquals("final", record.items?.last()?.phase)
     }
+
+    @Test
+    fun resolvesNewTopicDestinationWithoutLeakingIntoExternalChats() {
+        val normalOld = ArchiveRecord(
+            kind = "chat",
+            id = "chat-normal-old",
+            agentId = "ag-1",
+            source = "user",
+            updatedAt = "2026-12-10T10:00:00Z",
+        )
+        val normalNew = ArchiveRecord(
+            kind = "chat",
+            id = "chat-normal-new",
+            agentId = "ag-1",
+            updatedAt = "2026-12-11T10:00:00Z",
+        )
+        val normalNewSess = ArchiveRecord(
+            kind = "session",
+            id = "sess-1",
+            chatId = "chat-normal-new",
+            type = "topic",
+            messageAt = "2026-12-11T12:00:00Z",
+        )
+        val feishuChat = ArchiveRecord(
+            kind = "chat",
+            id = "chat-feishu",
+            agentId = "ag-1",
+            channel = "feishu",
+            updatedAt = "2026-12-12T10:00:00Z",
+        )
+        val delegationChat = ArchiveRecord(
+            kind = "chat",
+            id = "chat-del",
+            agentId = "ag-1",
+            source = "delegation",
+            updatedAt = "2026-12-12T11:00:00Z",
+        )
+        val records = listOf(normalOld, normalNew, normalNewSess, feishuChat, delegationChat)
+
+        assertTrue(normalOld.isNormalUserChat)
+        assertTrue(normalNew.isNormalUserChat)
+        assertFalse(feishuChat.isNormalUserChat)
+        assertFalse(delegationChat.isNormalUserChat)
+
+        // Inside a normal user chat: stays in the current chat
+        assertEquals(
+            "chat-normal-old" to true,
+            LeverStoreProjections.resolveNewTopicDestination("dev-1", "ag-1", "chat-normal-old", true, records, emptyMap()),
+        )
+        // Inside a Feishu/delegation chat: falls back to the agent's most active normal user chat
+        assertEquals(
+            "chat-normal-new" to false,
+            LeverStoreProjections.resolveNewTopicDestination("dev-1", "ag-1", "chat-feishu", false, records, emptyMap()),
+        )
+        assertEquals(
+            "chat-normal-new" to false,
+            LeverStoreProjections.resolveNewTopicDestination("dev-1", "ag-1", "chat-del", false, records, emptyMap()),
+        )
+        // When no normal user chat exists yet: falls back to null (creates fresh user chat)
+        assertEquals(
+            null to false,
+            LeverStoreProjections.resolveNewTopicDestination("dev-1", "ag-1", "chat-feishu", false, listOf(feishuChat), emptyMap()),
+        )
+    }
+
+    @Test
+    fun decodesClarificationsAutoRetryQuoteAndEncodesReplaceRunIntent() {
+        val rawHistory = """
+            {
+              "runs": [
+                {
+                  "id": "run-1",
+                  "sessionId": "sess-1",
+                  "chatId": "chat-1",
+                  "input": "deploy release",
+                  "status": "failed",
+                  "autoRetryAt": "2026-12-12T10:30:00Z",
+                  "autoRetryCount": 2,
+                  "autoRetryReason": "usage_limit",
+                  "quote": {
+                    "runId": "run-0",
+                    "role": "assistant",
+                    "author": "Ops",
+                    "text": "Staging looks green"
+                  }
+                }
+              ],
+              "requests": [
+                {
+                  "id": "req-1",
+                  "sessionId": "sess-1",
+                  "chatId": "chat-1",
+                  "runId": "run-1",
+                  "kind": "approval",
+                  "status": "pending",
+                  "title": "Run command",
+                  "detail": "rm -rf build/",
+                  "clarifications": [
+                    {
+                      "id": "c-1",
+                      "question": "Only local build dir?",
+                      "answer": "Yes, only ./build inside the repo.",
+                      "status": "answered",
+                      "createdAt": "2026-12-12T10:28:00Z"
+                    }
+                  ]
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val history = LeverJson.decodeFromString(PeerHistory.serializer(), rawHistory)
+        val runRec = history.runs!!.first().toRecord()
+        assertEquals("2026-12-12T10:30:00Z", runRec.autoRetryAt)
+        assertEquals(2, runRec.autoRetryCount)
+        assertEquals("usage_limit", runRec.autoRetryReason)
+        assertEquals("Ops", runRec.quote?.author)
+        assertTrue(runRec.canEditSentMessage)
+        assertFalse(runRec.copy(superseded = true).canEditSentMessage)
+        assertFalse(runRec.copy(channelTurn = ChannelTurnSpec("sent")).canEditSentMessage)
+
+        val reqRec = history.requests!!.first().toRecord()
+        assertEquals(1, reqRec.clarifications?.size)
+        assertEquals("Yes, only ./build inside the repo.", reqRec.clarifications?.first()?.answer)
+
+        val intent = CommandIntent(
+            id = "cmd-1",
+            kind = "send",
+            deviceId = "dev-1",
+            chatId = "chat-1",
+            operation = "main",
+            replaceRunId = "run-1",
+            text = "revised prompt",
+            quote = MessageQuote(runId = "run-0", role = "assistant", author = "Ops", text = "Staging looks green"),
+        )
+        val wire = intent.toPeerCommandJson().toString()
+        assertTrue(wire.contains("\"replaceRunId\":\"run-1\""))
+        assertTrue(wire.contains("\"quote\":"))
+        assertTrue(wire.contains("\"author\":\"Ops\""))
+    }
+
+    @Test
+    fun batch2A2BPayloadCodecsAndAutomationTriggersPreserveDesktopSchema() {
+        // 1. Workspace file CRUD payloads (move/delete/create)
+        assertEquals("docs/readme.md", app.lever.mobile.ui.workspace.WorkspaceFileOpsApi.joinRelPath("docs/", "/readme.md"))
+        assertEquals("docs/guide.md", app.lever.mobile.ui.workspace.WorkspaceFileOpsApi.siblingRelPath("docs/readme.md", "guide.md"))
+        val createJson = app.lever.mobile.ui.workspace.WorkspaceFileOpsApi.buildCreatePayload("/repo", true).toString()
+        assertTrue(createJson.contains("\"rootPath\":\"/repo\""))
+        assertTrue(createJson.contains("\"directory\":true"))
+        val moveJson = app.lever.mobile.ui.workspace.WorkspaceFileOpsApi.buildRenamePayload("/repo", "docs/guide.md").toString()
+        assertTrue(moveJson.contains("\"operation\":\"move\""))
+        assertTrue(moveJson.contains("\"destination\":\"docs/guide.md\""))
+        val deleteJson = app.lever.mobile.ui.workspace.WorkspaceFileOpsApi.buildDeletePayload("/repo").toString()
+        assertTrue(deleteJson.contains("\"operation\":\"delete\""))
+
+        // 2. Works batch / queue / source / note state payloads
+        val batchJson = app.lever.mobile.store.WorksIssueApi.buildBatchIssuesPayload(listOf("t1", "t2"), "archive").toString()
+        assertTrue(batchJson.contains("\"ids\":[\"t1\",\"t2\"]"))
+        assertTrue(batchJson.contains("\"action\":\"archive\""))
+
+        val queueJson = app.lever.mobile.store.WorksIssueApi.buildAgentTaskQueuePayload(concurrency = 6, startIntervalMinutes = 15, paused = true).toString()
+        assertTrue(queueJson.contains("\"taskConcurrency\":4"))
+        assertTrue(queueJson.contains("\"taskStartIntervalMinutes\":15"))
+        assertTrue(queueJson.contains("\"taskQueuePaused\":true"))
+
+        val srcJson = app.lever.mobile.store.WorksIssueApi.buildTaskSourceUpdatePayload(enabled = false, intakeMode = "auto_assign", defaultAgentId = "ag-1").toString()
+        assertTrue(srcJson.contains("\"enabled\":false"))
+        assertTrue(srcJson.contains("\"intakeMode\":\"auto_assign\""))
+        assertTrue(srcJson.contains("\"defaultAgentId\":\"ag-1\""))
+
+        val trashNoteJson = app.lever.mobile.store.WorksIssueApi.buildNoteStatePayload("deleted").toString()
+        assertEquals("{\"state\":\"deleted\"}", trashNoteJson)
+
+        // 3. Saved view filtering & priority sorting
+        val tasks = listOf(
+            UnifiedTaskItem(deviceId = "d1", deviceName = "Mac", taskId = "i1", sourceKind = "manual", title = "Low", priority = "low", boardStatus = "todo"),
+            UnifiedTaskItem(deviceId = "d1", deviceName = "Mac", taskId = "i2", sourceKind = "manual", title = "Urgent", priority = "urgent", boardStatus = "todo"),
+            UnifiedTaskItem(deviceId = "d1", deviceName = "Mac", taskId = "i3", sourceKind = "manual", title = "Done", priority = "urgent", boardStatus = "done", done = true),
+        )
+        val view = TaskView(
+            id = "v1",
+            name = "Todo Priority",
+            group = "status",
+            sort = "priority",
+            filters = TaskViewFilters(status = listOf("todo")),
+        )
+        val filtered = app.lever.mobile.ui.works.applyTaskViewFilter(tasks, "d1", view)
+        assertEquals(listOf("i2", "i1"), filtered.map { it.taskId })
+
+        // 4. Automation triggers round-trip & plugin source preservation
+        val srcTrigger = AutomationTrigger(
+            kind = "event",
+            batchSize = 5,
+            source = AutomationEventSource(pluginId = "github", contributionId = "pr-events", config = mapOf("repo" to "lever")),
+        )
+        assertEquals("source", app.lever.mobile.ui.automations.AutomationScheduleCodec.detectMode(srcTrigger))
+        val rebuiltSource = app.lever.mobile.ui.automations.AutomationScheduleCodec.buildTrigger(
+            mode = "source",
+            intervalMinutes = 60,
+            afterFinish = false,
+            time = "09:00",
+            date = "",
+            weekdays = emptyList(),
+            dayOfMonth = 1,
+            timezone = "Asia/Shanghai",
+            batchSize = 10,
+            existingTrigger = srcTrigger,
+        )
+        assertEquals("event", rebuiltSource.kind)
+        assertEquals(10, rebuiltSource.batchSize)
+        assertEquals("github", rebuiltSource.source?.pluginId)
+
+        val weekdaysTrigger = app.lever.mobile.ui.automations.AutomationScheduleCodec.buildTrigger(
+            mode = "weekdays",
+            intervalMinutes = 60,
+            afterFinish = false,
+            time = "08:30",
+            date = "",
+            weekdays = emptyList(),
+            dayOfMonth = 1,
+            timezone = "Asia/Shanghai",
+            batchSize = 1,
+        )
+        assertEquals("weekdays", app.lever.mobile.ui.automations.AutomationScheduleCodec.detectMode(weekdaysTrigger))
+        assertEquals(listOf(1, 2, 3, 4, 5), weekdaysTrigger.schedule?.weekdays)
+
+        val monthlyTrigger = app.lever.mobile.ui.automations.AutomationScheduleCodec.buildTrigger(
+            mode = "monthly",
+            intervalMinutes = 60,
+            afterFinish = false,
+            time = "10:00",
+            date = "",
+            weekdays = emptyList(),
+            dayOfMonth = 15,
+            timezone = "UTC",
+            batchSize = 1,
+        )
+        assertEquals("monthly", app.lever.mobile.ui.automations.AutomationScheduleCodec.detectMode(monthlyTrigger))
+        assertEquals(15, monthlyTrigger.schedule?.dayOfMonth)
+
+        val onceTrigger = app.lever.mobile.ui.automations.AutomationScheduleCodec.buildTrigger(
+            mode = "once",
+            intervalMinutes = 60,
+            afterFinish = false,
+            time = "14:00",
+            date = "2026-12-20",
+            weekdays = emptyList(),
+            dayOfMonth = 1,
+            timezone = "UTC",
+            batchSize = 1,
+        )
+        assertEquals("once", app.lever.mobile.ui.automations.AutomationScheduleCodec.detectMode(onceTrigger))
+        assertEquals("2026-12-20", onceTrigger.schedule?.date)
+
+        // 5. Agent edit body with delegation & archive
+        val editBody = PeerAgentEditBody(
+            archived = true,
+            avatar = AvatarSpec(kind = "emoji", value = "🚀", color = "blue"),
+            profile = PeerAgentProfilePatch(
+                delegationPolicy = "selected",
+                delegations = listOf(DelegationRuleSpec(agentId = "ag-2")),
+                maxDelegationDepth = 2,
+                delegationWaitMode = "auto",
+            ),
+        )
+        val editJson = LeverJson.encodeToString(PeerAgentEditBody.serializer(), editBody)
+        assertTrue(editJson.contains("\"archived\":true"))
+        assertTrue(editJson.contains("\"delegationPolicy\":\"selected\""))
+        assertTrue(editJson.contains("\"maxDelegationDepth\":2"))
+        assertTrue(editJson.contains("\"delegationWaitMode\":\"auto\""))
+    }
 }

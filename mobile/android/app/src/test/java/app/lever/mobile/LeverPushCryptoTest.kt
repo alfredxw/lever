@@ -97,4 +97,43 @@ class LeverPushCryptoTest {
             AppLocale.updateSystemLocale(java.util.Locale.getDefault())
         }
     }
+
+    @Test
+    fun formatsScriptNoticeAlertsInDetailedAndHiddenModes() {
+        val key = ByteArray(32) { (it + 13).toByte() }
+        val infoNotice = PushNotice(
+            deviceId = "dev-1",
+            chatId = "chat-1",
+            sessionId = "topic-1",
+            runId = "run-1",
+            kind = "result",
+            subKind = "script_notice",
+            noticeId = "n-42",
+            agentName = "Watcher",
+            sessionTitle = "Release",
+            summary = "Canary passed · Ready to promote",
+        )
+        val decrypted = LeverPushCrypto.decryptNotice(seal(infoNotice, key), key)
+        assertEquals("script_notice", decrypted?.subKind)
+        assertEquals("n-42", decrypted?.noticeId)
+
+        val detailed = LeverPushCrypto.formatAlert(infoNotice, PushDisplayMode.DETAILED)
+        assertEquals("Watcher", detailed.title)
+        assertEquals("Release", detailed.subtitle)
+        assertEquals("Canary passed · Ready to promote", detailed.body)
+        assertEquals("LEVER_NOTICE", detailed.category)
+
+        val errNotice = infoNotice.copy(kind = "failure", summary = "Approval gate blocked")
+        val detailedErr = LeverPushCrypto.formatAlert(errNotice, PushDisplayMode.DETAILED)
+        assertEquals("LEVER_FAILURE", detailedErr.category)
+
+        AppLocale.setPreference(null, AppLanguagePreference.ZH_CN)
+        try {
+            assertEquals("收到一条会话提醒", LeverPushCrypto.formatAlert(infoNotice, PushDisplayMode.HIDDEN).body)
+            assertEquals("收到一条告警通知", LeverPushCrypto.formatAlert(errNotice, PushDisplayMode.HIDDEN).body)
+        } finally {
+            AppLocale.setPreference(null, AppLanguagePreference.SYSTEM)
+            AppLocale.updateSystemLocale(java.util.Locale.getDefault())
+        }
+    }
 }

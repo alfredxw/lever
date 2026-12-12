@@ -16,8 +16,14 @@ import app.lever.mobile.i18n.L
 import app.lever.mobile.model.CommandIntent
 import app.lever.mobile.model.CommandReceipt
 import app.lever.mobile.model.LeverJson
+import app.lever.mobile.model.PeerIndex
 import app.lever.mobile.model.PushNotice
+import app.lever.mobile.model.ReadMark
+import app.lever.mobile.model.ReadSyncRequest
 import app.lever.mobile.model.RequestAnswer
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.encodeToJsonElement
+import kotlinx.serialization.json.put
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
 import kotlinx.coroutines.CoroutineScope
@@ -65,7 +71,7 @@ class LeverMessagingService : FirebaseMessagingService() {
             else -> LiveProgressNotifier.CHANNEL_RESULTS
         }
 
-        val notifId = abs("${notice.deviceId}:${notice.requestId ?: notice.runId ?: notice.sessionId ?: System.currentTimeMillis()}".hashCode())
+        val notifId = abs("${notice.deviceId}:${notice.noticeId ?: notice.requestId ?: notice.runId ?: notice.sessionId ?: System.currentTimeMillis()}".hashCode())
         val openIntent = Intent(applicationContext, MainActivity::class.java).apply {
             action = Intent.ACTION_VIEW
             data = buildOpenUri(notice)
@@ -194,8 +200,41 @@ class NotificationActionReceiver : BroadcastReceiver() {
                         )
                     }
                     ACTION_MARK_READ -> {
-                        // Trigger lightweight refresh; read cursor sync happens when unread sequence is known
-                        LeverBridge.prepareReconnect(false)
+                        val overview = runCatching {
+                            LeverBridge.request<PeerIndex>("GET", "$spacePath/nodes/${notice.deviceId}/overview")
+                        }.getOrNull()
+                        val sessions = overview?.toRecords().orEmpty().filter { it.kind == "session" }
+                        val marks = buildList {
+                            val targetSid = notice.sessionId?.takeIf { it.isNotBlank() }
+                            if (targetSid != null) {
+                                val sess = sessions.firstOrNull { it.id == targetSid }
+                                val seq = maxOf(sess?.unreadSequence ?: 0L, sess?.sequence ?: 0L)
+                                if (seq > 0L) add(ReadMark(targetSid, seq))
+                            } else {
+                                val targetChat = notice.chatId?.takeIf { it.isNotBlank() }
+                                if (targetChat != null) {
+                                    sessions.filter { it.chatId == targetChat }.forEach { s ->
+                                        val seq = maxOf(s.unreadSequence ?: 0L, s.sequence ?: 0L)
+                                        if (seq > 0L) add(ReadMark(s.id, seq))
+                                    }
+                                }
+                            }
+                        }
+                        if (marks.isNotEmpty()) {
+                            val itemsBody = LeverJson.encodeToString(
+                                buildJsonObject {
+                                    put("items", LeverJson.encodeToJsonElement(marks))
+                                },
+                            )
+                            runCatching {
+                                LeverBridge.requestVoid("POST", "$spacePath/nodes/${notice.deviceId}/sessions/read", itemsBody)
+                            }
+                            runCatching {
+                                LeverBridge.requestVoidTyped("POST", "$spacePath/read", ReadSyncRequest(notice.deviceId, marks))
+                            }
+                        } else {
+                            LeverBridge.prepareReconnect(false)
+                        }
                     }
                 }
             } catch (t: Throwable) {

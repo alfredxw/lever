@@ -2,7 +2,9 @@ package app.lever.mobile.store
 
 import app.lever.mobile.i18n.L
 import app.lever.mobile.model.*
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.net.URLEncoder
@@ -119,6 +121,35 @@ object WorksIssueApi {
         put("agentId", agentId.trim())
         put("immediate", immediate)
         note?.trim()?.takeIf { it.isNotEmpty() }?.let { put("note", it) }
+    }
+
+    fun buildBatchIssuesPayload(ids: List<String>, action: String): JsonObject = buildJsonObject {
+        put("ids", JsonArray(ids.map { JsonPrimitive(it) }))
+        put("action", action)
+    }
+
+    fun buildAgentTaskQueuePayload(
+        concurrency: Int,
+        startIntervalMinutes: Int,
+        paused: Boolean,
+    ): JsonObject = buildJsonObject {
+        put("taskConcurrency", concurrency.coerceIn(1, 4))
+        put("taskStartIntervalMinutes", startIntervalMinutes.coerceAtLeast(0))
+        put("taskQueuePaused", paused)
+    }
+
+    fun buildTaskSourceUpdatePayload(
+        enabled: Boolean? = null,
+        intakeMode: String? = null,
+        defaultAgentId: String? = null,
+    ): JsonObject = buildJsonObject {
+        enabled?.let { put("enabled", it) }
+        intakeMode?.let { put("intakeMode", it) }
+        defaultAgentId?.let { put("defaultAgentId", it) }
+    }
+
+    fun buildNoteStatePayload(state: String): JsonObject = buildJsonObject {
+        put("state", state)
     }
 
     /**

@@ -186,6 +186,13 @@ fun WorkspaceSheet(
     var searchMatches by remember { mutableStateOf<List<WorkspaceFileMatch>>(emptyList()) }
     var searching by remember { mutableStateOf(false) }
 
+    // File CRUD dialogs state
+    var showCreateEntry by remember { mutableStateOf(false) }
+    var renamingEntry by remember { mutableStateOf<WorkspaceFileEntry?>(null) }
+    var deletingEntry by remember { mutableStateOf<WorkspaceFileEntry?>(null) }
+    var fileOpBusy by remember { mutableStateOf(false) }
+    val canMutateFiles = device.node?.readOnlyFs != true && selectedRoot != null && activeHostDir == null
+
     LaunchedEffect(device.id, agentId) {
         if (roots.isEmpty()) {
             runCatching {
@@ -684,19 +691,56 @@ fun WorkspaceSheet(
 
                 when (activeTab) {
                     WorkspaceTab.FILES -> {
-                        if (currentDir.isNotEmpty()) {
+                        if (currentDir.isNotEmpty() || canMutateFiles) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .iosPressClickable {
-                                        currentDir = currentDir.substringBeforeLast('/', "")
-                                    }
-                                    .padding(vertical = 6.dp),
+                                    .padding(vertical = 4.dp),
                             ) {
-                                Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = null, tint = colors.inkSecondary, modifier = Modifier.size(16.dp))
-                                Text(currentDir, fontFamily = MonoCodeFamily, fontSize = 12.sp, color = colors.inkSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                if (currentDir.isNotEmpty()) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .iosPressClickable {
+                                                currentDir = currentDir.substringBeforeLast('/', "")
+                                            }
+                                            .padding(vertical = 4.dp),
+                                    ) {
+                                        Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = null, tint = colors.inkSecondary, modifier = Modifier.size(16.dp))
+                                        Text(currentDir, fontFamily = MonoCodeFamily, fontSize = 12.sp, color = colors.inkSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+                                } else {
+                                    Text(
+                                        selectedRoot?.displayName.orEmpty(),
+                                        fontFamily = MonoCodeFamily,
+                                        fontSize = 12.sp,
+                                        color = colors.inkTertiary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+                                if (canMutateFiles) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(colors.surfaceInset)
+                                            .iosPressClickable {
+                                                LeverHaptics.light(view)
+                                                showCreateEntry = true
+                                            }
+                                            .padding(horizontal = 9.dp, vertical = 5.dp),
+                                    ) {
+                                        Icon(Icons.Outlined.Add, contentDescription = null, tint = colors.inkPrimary, modifier = Modifier.size(15.dp))
+                                        Text(L("新建", "New"), fontSize = 12.sp, fontWeight = FontWeight.Medium, color = colors.inkPrimary)
+                                    }
+                                }
                             }
                         }
                         if (loadingEntries) {
@@ -710,6 +754,7 @@ fun WorkspaceSheet(
                                 modifier = Modifier.weight(1f),
                             ) {
                                 items(entries, key = { it.path }) { entry ->
+                                    var rowMenuExpanded by remember(entry.path) { mutableStateOf(false) }
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -751,6 +796,43 @@ fun WorkspaceSheet(
                                             Text(formatByteSize(entry.size), fontSize = 11.sp, color = colors.inkTertiary)
                                         } else {
                                             Icon(Icons.Outlined.ChevronRight, contentDescription = null, tint = colors.inkTertiary, modifier = Modifier.size(16.dp))
+                                        }
+                                        if (canMutateFiles) {
+                                            Box {
+                                                IconButton(
+                                                    onClick = { rowMenuExpanded = true },
+                                                    modifier = Modifier.size(28.dp),
+                                                ) {
+                                                    Icon(
+                                                        Icons.Outlined.MoreVert,
+                                                        contentDescription = L("更多操作", "More"),
+                                                        tint = colors.inkTertiary,
+                                                        modifier = Modifier.size(16.dp),
+                                                    )
+                                                }
+                                                DropdownMenu(
+                                                    expanded = rowMenuExpanded,
+                                                    onDismissRequest = { rowMenuExpanded = false },
+                                                    containerColor = colors.surface,
+                                                ) {
+                                                    DropdownMenuItem(
+                                                        text = { Text(L("重命名", "Rename"), color = colors.inkPrimary) },
+                                                        leadingIcon = { Icon(Icons.Outlined.Edit, contentDescription = null, tint = colors.inkSecondary, modifier = Modifier.size(16.dp)) },
+                                                        onClick = {
+                                                            rowMenuExpanded = false
+                                                            renamingEntry = entry
+                                                        },
+                                                    )
+                                                    DropdownMenuItem(
+                                                        text = { Text(L("删除", "Delete"), color = colors.unreadRed) },
+                                                        leadingIcon = { Icon(Icons.Outlined.DeleteOutline, contentDescription = null, tint = colors.unreadRed, modifier = Modifier.size(16.dp)) },
+                                                        onClick = {
+                                                            rowMenuExpanded = false
+                                                            deletingEntry = entry
+                                                        },
+                                                    )
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -997,6 +1079,83 @@ fun WorkspaceSheet(
                     }
                 }
             }
+        }
+    }
+
+    val activeRoot = selectedRoot
+    if (showCreateEntry && activeRoot != null) {
+        CreateWorkspaceEntryDialog(
+            currentDir = currentDir,
+            busy = fileOpBusy,
+            onDismiss = { showCreateEntry = false },
+            onCreate = { name, isDir ->
+                fileOpBusy = true
+                scope.launch {
+                    WorkspaceFileOpsApi.createEntry(device.id, agentId, activeRoot, currentDir, name, isDir)
+                        .onSuccess { created ->
+                            showCreateEntry = false
+                            dirReloadToken++
+                            store.showBanner(if (isDir) L("已创建文件夹", "Folder created") else L("已创建文件", "File created"))
+                            if (!isDir) {
+                                fileStack = listOf(OpenedFileTarget(root = activeRoot, entry = created))
+                            }
+                        }
+                        .onFailure { err ->
+                            store.showBanner(err.message ?: L("创建失败", "Creation failed"))
+                        }
+                    fileOpBusy = false
+                }
+            },
+        )
+    }
+
+    renamingEntry?.let { entry ->
+        if (activeRoot != null) {
+            RenameWorkspaceEntryDialog(
+                entry = entry,
+                busy = fileOpBusy,
+                onDismiss = { renamingEntry = null },
+                onRename = { newName ->
+                    fileOpBusy = true
+                    scope.launch {
+                        WorkspaceFileOpsApi.renameEntry(device.id, agentId, activeRoot, entry, newName)
+                            .onSuccess {
+                                renamingEntry = null
+                                dirReloadToken++
+                                store.showBanner(L("已重命名", "Renamed"))
+                            }
+                            .onFailure { err ->
+                                store.showBanner(err.message ?: L("重命名失败", "Rename failed"))
+                            }
+                        fileOpBusy = false
+                    }
+                },
+            )
+        }
+    }
+
+    deletingEntry?.let { entry ->
+        if (activeRoot != null) {
+            DeleteWorkspaceEntryDialog(
+                entry = entry,
+                busy = fileOpBusy,
+                onDismiss = { deletingEntry = null },
+                onConfirm = {
+                    fileOpBusy = true
+                    scope.launch {
+                        WorkspaceFileOpsApi.deleteEntry(device.id, agentId, activeRoot, entry)
+                            .onSuccess {
+                                deletingEntry = null
+                                dirReloadToken++
+                                store.showBanner(L("已删除", "Deleted"))
+                            }
+                            .onFailure { err ->
+                                store.showBanner(err.message ?: L("删除失败", "Delete failed"))
+                            }
+                        fileOpBusy = false
+                    }
+                },
+            )
         }
     }
 }

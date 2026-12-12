@@ -32,7 +32,9 @@ import app.lever.mobile.ui.agents.AgentProfileSheet
 import app.lever.mobile.ui.agents.CreateAgentSheet
 import app.lever.mobile.ui.automations.AutomationsScreen
 import app.lever.mobile.ui.chat.ChatDetailScreen
+import app.lever.mobile.ui.chat.ScriptDecisionsBanner
 import app.lever.mobile.ui.chat.TopicDetailScreen
+import kotlinx.coroutines.delay
 import app.lever.mobile.ui.feed.FeedScreen
 import app.lever.mobile.ui.feed.GlobalSearchSheet
 import app.lever.mobile.ui.onboarding.PairingScreen
@@ -58,10 +60,20 @@ fun RootContainer(store: LeverStore) {
 
     var showGlobalSearch by remember { mutableStateOf(false) }
     var showCreateAgent by remember { mutableStateOf(false) }
+    var duplicateAgentTemplate by remember { mutableStateOf<Pair<String, ArchiveRecord>?>(null) }
     var workspaceModal by remember { mutableStateOf<WorkspaceModalState?>(null) }
     var terminalTarget by remember { mutableStateOf<Triple<DeviceInfo, String, String?>?>(null) }
     var profileModal by remember { mutableStateOf<Pair<DeviceInfo, ArchiveRecord>?>(null) }
     var openedNote by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var showAddPairing by remember { mutableStateOf(false) }
+
+    LaunchedEffect(state.isPaired, state.devices.size) {
+        if (!state.isPaired) return@LaunchedEffect
+        while (true) {
+            store.refreshScriptDecisions()
+            delay(30_000L)
+        }
+    }
 
     Box(modifier = Modifier.fillMaxSize().background(colors.canvas)) {
         when {
@@ -70,8 +82,11 @@ fun RootContainer(store: LeverStore) {
                     CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp, color = colors.inkPrimary)
                 }
             }
-            !state.isPaired -> {
-                PairingScreen(store = store)
+            !state.isPaired || showAddPairing -> {
+                PairingScreen(
+                    store = store,
+                    onClose = if (state.isPaired) ({ showAddPairing = false }) else null,
+                )
             }
             terminalTarget != null -> {
                 val (dev, aid, sid) = terminalTarget!!
@@ -141,6 +156,7 @@ fun RootContainer(store: LeverStore) {
                             MainTab.SETTINGS -> SettingsScreen(
                                 store = store,
                                 state = state,
+                                onOpenAddPairing = { showAddPairing = true },
                             )
                         }
                     }
@@ -155,6 +171,18 @@ fun RootContainer(store: LeverStore) {
                     )
                 }
             }
+        }
+
+        if (state.isPaired && state.pendingScriptDecisions.isNotEmpty() && terminalTarget == null && openedNote == null) {
+            val bottomOffset = if (state.activeChatRoute != null || state.activeTopicRoute != null) 88.dp else 72.dp
+            ScriptDecisionsBanner(
+                state = state,
+                store = store,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(bottom = bottomOffset),
+            )
         }
 
         // Floating Monochrome Banner Toast (iOS top pill toast)
@@ -186,6 +214,10 @@ fun RootContainer(store: LeverStore) {
         GlobalSearchSheet(
             store = store,
             spaceId = state.spaceId,
+            onOpenNote = { devId, noteId ->
+                showGlobalSearch = false
+                openedNote = devId to noteId
+            },
             onDismiss = { showGlobalSearch = false },
         )
     }
@@ -207,6 +239,11 @@ fun RootContainer(store: LeverStore) {
             device = dev,
             agent = agent,
             store = store,
+            onDuplicate = { targetDev, templateAgent ->
+                profileModal = null
+                duplicateAgentTemplate = targetDev.id to templateAgent
+                showCreateAgent = true
+            },
             onDismiss = { profileModal = null },
         )
     }
@@ -218,12 +255,17 @@ fun RootContainer(store: LeverStore) {
         if (adminDevices.isNotEmpty()) {
             CreateAgentSheet(
                 devices = adminDevices,
-                initialDeviceId = state.selectedDeviceFilter,
+                initialDeviceId = duplicateAgentTemplate?.first ?: state.selectedDeviceFilter,
+                initialTemplate = duplicateAgentTemplate?.second,
                 store = store,
-                onDismiss = { showCreateAgent = false },
+                onDismiss = {
+                    showCreateAgent = false
+                    duplicateAgentTemplate = null
+                },
             )
         } else {
             showCreateAgent = false
+            duplicateAgentTemplate = null
         }
     }
 }

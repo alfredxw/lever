@@ -1,14 +1,19 @@
 package app.lever.mobile.ui.works
 
 import android.annotation.SuppressLint
+import android.net.Uri
 import android.util.Base64
 import android.webkit.JavascriptInterface
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
@@ -30,6 +35,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.webkit.WebViewAssetLoader
+import app.lever.mobile.core.LeverBridge
 import app.lever.mobile.i18n.AppLocale
 import app.lever.mobile.i18n.L
 import app.lever.mobile.model.LeverJson
@@ -41,6 +47,8 @@ import app.lever.mobile.theme.iosPressClickable
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import java.io.ByteArrayInputStream
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
@@ -85,6 +93,29 @@ fun NotesEditorScreen(
     var latestMarkdown by remember { mutableStateOf("") }
     var pendingAssets by remember { mutableStateOf<List<String>>(emptyList()) }
     var autosaveJob by remember { mutableStateOf<Job?>(null) }
+    var pendingFileChooser by remember { mutableStateOf<ValueCallback<Array<Uri>>?>(null) }
+
+    val multiFileLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris ->
+        val cb = pendingFileChooser
+        pendingFileChooser = null
+        cb?.onReceiveValue(if (uris.isNotEmpty()) uris.toTypedArray() else null)
+    }
+    val singleFileLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        val cb = pendingFileChooser
+        pendingFileChooser = null
+        cb?.onReceiveValue(if (uri != null) arrayOf(uri) else null)
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            pendingFileChooser?.onReceiveValue(null)
+            pendingFileChooser = null
+        }
+    }
 
     val localeTag = AppLocale.effectiveLanguageTag
     val agentsPayload = remember(storeState.feedRows, deviceId) {
@@ -371,6 +402,21 @@ fun NotesEditorScreen(
                                             )
                                         }
                                     }
+                                    "openConversation" -> {
+                                        val sid = msg["sessionId"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                                        val cid = msg["chatId"]?.jsonPrimitive?.contentOrNull
+                                        val kind = msg["kind"]?.jsonPrimitive?.contentOrNull ?: "topic"
+                                        if (sid.isNotEmpty()) {
+                                            post {
+                                                val opened = store.openNoteConversation(deviceId, sid, cid, kind)
+                                                if (opened) {
+                                                    onClose()
+                                                } else {
+                                                    store.showBanner(L("该会话未同步或已不可访问", "Conversation unavailable or not synced yet"))
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         },
@@ -378,11 +424,102 @@ fun NotesEditorScreen(
                     )
 
                     webViewClient = object : WebViewClient() {
-                        override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? =
-                            assetLoader.shouldInterceptRequest(request.url)
+                        override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
+                            val url = request.url
+                            val path = url.path.orEmpty()
+                            if (url.host == "appassets.androidplatform.net" && path.startsWith("/api/tasks/note-assets/")) {
+                                val hash = path.removePrefix("/api/tasks/note-assets/").substringBefore("/")
+                                val preferredName = url.getQueryParameter("name").orEmpty()
+                                val cached = worksStore.readCachedNoteAsset(hash)
+                                if (cached != null) {
+                                    val mime = sniffNoteAssetMime(cached, null, preferredName)
+                                    return WebResourceResponse(
+                                        mime,
+                                        null,
+                                        200,
+                                        "OK",
+                                        mapOf("Cache-Control" to "private, max-age=31536000, immutable"),
+                                        ByteArrayInputStream(cached),
+                                    )
+                                }
+                                if (deviceId.isNotBlank() && hash.matches(NOTE_ASSET_HASH_PATTERN)) {
+                                    val fetched = runCatching {
+                                        runBlocking {
+                                            LeverBridge.fetchBinary("/api/nodes/${LeverStore.enc(deviceId)}/tasks/note-assets/$hash")
+                                        }
+                                    }.getOrNull()
+                                    if (fetched != null && fetched.data.isNotEmpty()) {
+                                        worksStore.cacheNoteAssetBytes(hash, fetched.data)
+                                        val mime = sniffNoteAssetMime(fetched.data, fetched.contentType, preferredName)
+                                        return WebResourceResponse(
+                                            mime,
+                                            null,
+                                            200,
+                                            "OK",
+                                            mapOf("Cache-Control" to "private, max-age=31536000, immutable"),
+                                            ByteArrayInputStream(fetched.data),
+                                        )
+                                    }
+                                }
+                                return WebResourceResponse("text/plain", "UTF-8", 404, "Not Found", emptyMap(), ByteArrayInputStream(ByteArray(0)))
+                            }
+                            if (url.host == "appassets.androidplatform.net" && path.startsWith("/api/avatars/")) {
+                                val hash = path.removePrefix("/api/avatars/").substringBefore("/")
+                                if (deviceId.isNotBlank() && hash.isNotBlank()) {
+                                    val fetched = runCatching {
+                                        runBlocking {
+                                            LeverBridge.fetchBinary("/api/nodes/${LeverStore.enc(deviceId)}/avatars/${LeverStore.enc(hash)}")
+                                        }
+                                    }.getOrNull()
+                                    if (fetched != null && fetched.data.isNotEmpty()) {
+                                        val mime = sniffNoteAssetMime(fetched.data, fetched.contentType, "avatar.png")
+                                        return WebResourceResponse(
+                                            mime,
+                                            null,
+                                            200,
+                                            "OK",
+                                            mapOf("Cache-Control" to "private, max-age=31536000, immutable"),
+                                            ByteArrayInputStream(fetched.data),
+                                        )
+                                    }
+                                }
+                                return WebResourceResponse("text/plain", "UTF-8", 404, "Not Found", emptyMap(), ByteArrayInputStream(ByteArray(0)))
+                            }
+                            return assetLoader.shouldInterceptRequest(url)
+                        }
 
                         override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
                             request.url.host != "appassets.androidplatform.net"
+                    }
+
+                    webChromeClient = object : WebChromeClient() {
+                        override fun onShowFileChooser(
+                            webView: WebView?,
+                            filePathCallback: ValueCallback<Array<Uri>>?,
+                            fileChooserParams: FileChooserParams?,
+                        ): Boolean {
+                            pendingFileChooser?.onReceiveValue(null)
+                            pendingFileChooser = filePathCallback
+                            val acceptTypes = fileChooserParams?.acceptTypes
+                                ?.map { it.trim() }
+                                ?.filter { it.isNotEmpty() }
+                                ?.toTypedArray()
+                                ?.takeIf { it.isNotEmpty() }
+                                ?: arrayOf("*/*")
+                            val allowMultiple = fileChooserParams?.mode == FileChooserParams.MODE_OPEN_MULTIPLE
+                            val launched = runCatching {
+                                if (allowMultiple) {
+                                    multiFileLauncher.launch(acceptTypes)
+                                } else {
+                                    singleFileLauncher.launch(acceptTypes)
+                                }
+                            }.isSuccess
+                            if (!launched) {
+                                pendingFileChooser?.onReceiveValue(null)
+                                pendingFileChooser = null
+                            }
+                            return launched
+                        }
                     }
 
                     loadUrl("https://appassets.androidplatform.net/assets/NoteEditor/mobile-note.html")
@@ -516,4 +653,43 @@ private fun NoteToolPill(label: String, onClick: () -> Unit) {
             .iosPressClickable { onClick() }
             .padding(horizontal = 10.dp, vertical = 6.dp),
     )
+}
+
+private val NOTE_ASSET_HASH_PATTERN = Regex("^[a-f0-9]{64}$")
+
+private fun sniffNoteAssetMime(bytes: ByteArray, rawContentType: String?, fileName: String): String {
+    if (bytes.size >= 8 &&
+        bytes[0] == 0x89.toByte() && bytes[1] == 0x50.toByte() &&
+        bytes[2] == 0x4E.toByte() && bytes[3] == 0x47.toByte()
+    ) {
+        return "image/png"
+    }
+    if (bytes.size >= 3 &&
+        bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte() && bytes[2] == 0xFF.toByte()
+    ) {
+        return "image/jpeg"
+    }
+    if (bytes.size >= 6) {
+        val header = String(bytes, 0, 6, Charsets.US_ASCII)
+        if (header == "GIF87a" || header == "GIF89a") return "image/gif"
+    }
+    if (bytes.size >= 12 &&
+        String(bytes, 0, 4, Charsets.US_ASCII) == "RIFF" &&
+        String(bytes, 8, 4, Charsets.US_ASCII) == "WEBP"
+    ) {
+        return "image/webp"
+    }
+    val cleaned = rawContentType?.substringBefore(';')?.trim()?.lowercase().orEmpty()
+    if (cleaned.isNotEmpty() && cleaned != "application/octet-stream") {
+        return cleaned
+    }
+    return when (fileName.substringAfterLast('.', "").lowercase()) {
+        "png" -> "image/png"
+        "jpg", "jpeg" -> "image/jpeg"
+        "gif" -> "image/gif"
+        "webp" -> "image/webp"
+        "svg" -> "image/svg+xml"
+        "pdf" -> "application/pdf"
+        else -> "application/octet-stream"
+    }
 }

@@ -32,6 +32,7 @@ import app.lever.mobile.store.WorksStore
 import app.lever.mobile.theme.LeverHaptics
 import app.lever.mobile.theme.LeverTheme
 import app.lever.mobile.theme.iosPressClickable
+import app.lever.mobile.ui.chat.InteractiveRequestCard
 import app.lever.mobile.ui.chat.MarkdownContentView
 import kotlinx.coroutines.launch
 
@@ -99,8 +100,11 @@ fun AutomationsScreen(
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             Text(L("自动化", "Automations"), style = MaterialTheme.typography.headlineSmall, color = colors.inkPrimary)
-            val adminDevice = state.hostDevices.firstOrNull { it.node?.accessLevel == "admin" }
-            if (adminDevice != null) {
+            val adminDevices = remember(state.hostDevices) {
+                state.hostDevices.filter { it.online && !it.draining && it.node?.accessLevel == "admin" }
+            }
+            val defaultAdminDevice = adminDevices.firstOrNull { it.id == deviceFilter } ?: adminDevices.firstOrNull()
+            if (defaultAdminDevice != null) {
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
@@ -109,11 +113,40 @@ fun AutomationsScreen(
                         .background(colors.surfaceInset)
                         .iosPressClickable {
                             LeverHaptics.light(view)
-                            editingPlan = adminDevice.id to null
+                            editingPlan = defaultAdminDevice.id to null
                         },
                 ) {
                     Icon(Icons.Outlined.Add, contentDescription = L("新建自动化", "New Automation"), tint = colors.inkPrimary, modifier = Modifier.size(20.dp))
                 }
+            }
+        }
+
+        // Cross-device Filter Pills (hidden when single device)
+        if (state.hostDevices.size > 1) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                listOf(null to L("全部设备", "All Devices"))
+                    .plus(state.hostDevices.map { it.id to it.name.ifBlank { it.id } })
+                    .forEach { (id, label) ->
+                        val picked = deviceFilter == id
+                        Text(
+                            text = label,
+                            fontSize = 12.sp,
+                            fontWeight = if (picked) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (picked) colors.userBubbleInk else colors.inkSecondary,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(if (picked) colors.userBubbleBg else colors.surface)
+                                .border(0.5.dp, colors.hairline, RoundedCornerShape(14.dp))
+                                .iosPressClickable { worksStore.selectDeviceFilter(id) }
+                                .padding(horizontal = 11.dp, vertical = 5.dp),
+                        )
+                    }
             }
         }
 
@@ -248,7 +281,7 @@ fun AutomationsScreen(
                                         Column(modifier = Modifier.weight(1f)) {
                                             Text(plan.name.ifBlank { plan.id }, style = MaterialTheme.typography.titleSmall, color = colors.inkPrimary)
                                             Text(
-                                                text = describeTrigger(plan.trigger) + if (state.hostDevices.size > 1) " · $devName" else "",
+                                                text = AutomationScheduleCodec.describeTrigger(plan.trigger) + if (state.hostDevices.size > 1) " · $devName" else "",
                                                 style = MaterialTheme.typography.bodySmall,
                                                 color = colors.inkTertiary,
                                             )
@@ -321,13 +354,36 @@ fun AutomationsScreen(
         }
     }
 
-    // Run Reader BottomSheet
-    selectedRun?.let { (devId, run) ->
-        ModalBottomSheet(onDismissRequest = { selectedRun = null }, containerColor = colors.surface) {
+    // Run Reader BottomSheet with inline approvals & active run actions
+    selectedRun?.let { (devId, initialRun) ->
+        val run = worksState.automationsByDevice[devId]?.runs?.firstOrNull { it.id == initialRun.id } ?: initialRun
+        val exec = run.execution
+        var pendingRequests by remember(devId, run.id) { mutableStateOf<List<ArchiveRecord>>(emptyList()) }
+        var requestsRefreshToken by remember(devId, run.id) { mutableIntStateOf(0) }
+
+        LaunchedEffect(devId, run.id, exec?.chatId, exec?.runId, run.status, requestsRefreshToken) {
+            if (exec != null && (run.status == "waiting_user" || run.status == "running" || run.status == "starting" || run.status == "paused")) {
+                pendingRequests = store.fetchRunPendingRequests(
+                    deviceId = devId,
+                    chatId = exec.chatId,
+                    sessionId = exec.sessionId,
+                    isTopic = exec.topic == true,
+                    runId = exec.runId,
+                )
+            } else {
+                pendingRequests = emptyList()
+            }
+        }
+
+        ModalBottomSheet(
+            onDismissRequest = { selectedRun = null },
+            containerColor = colors.surface,
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .fillMaxHeight(0.82f)
+                    .fillMaxHeight(0.84f)
                     .verticalScroll(rememberScrollState())
                     .padding(horizontal = 16.dp)
                     .padding(bottom = 28.dp),
@@ -349,22 +405,115 @@ fun AutomationsScreen(
                     }
                 }
                 Text("${runStatusLabel(run.status)} · ${LeverDate.compact(run.createdAt)}", style = MaterialTheme.typography.bodySmall, color = colors.inkTertiary)
+
+                // Live run controls (Stop / Pause / Resume / Retry)
+                if (exec != null && exec.runId.isNotBlank()) {
+                    val isActive = run.status in setOf("running", "starting", "waiting_user", "queued")
+                    val isPaused = run.status == "paused"
+                    val isRetryable = run.status in setOf("failed", "cancelled")
+                    if (isActive || isPaused || isRetryable) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        ) {
+                            if (isActive && run.canPause == true) {
+                                OutlinedButton(
+                                    onClick = {
+                                        store.sendRunAction("pause", devId, exec.chatId, false, exec.runId)
+                                        worksStore.refreshAll(silent = true)
+                                    },
+                                    shape = RoundedCornerShape(10.dp),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                ) {
+                                    Text(L("暂停", "Pause"), fontSize = 12.5.sp)
+                                }
+                            }
+                            if (isPaused) {
+                                Button(
+                                    onClick = {
+                                        store.sendRunAction("resume", devId, exec.chatId, false, exec.runId)
+                                        worksStore.refreshAll(silent = true)
+                                    },
+                                    shape = RoundedCornerShape(10.dp),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                ) {
+                                    Text(L("继续", "Resume"), fontSize = 12.5.sp)
+                                }
+                            }
+                            if (isActive || isPaused) {
+                                OutlinedButton(
+                                    onClick = {
+                                        store.sendRunAction("cancel", devId, exec.chatId, false, exec.runId)
+                                        worksStore.refreshAll(silent = true)
+                                    },
+                                    shape = RoundedCornerShape(10.dp),
+                                    colors = ButtonDefaults.outlinedButtonColors(contentColor = colors.unreadRed),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                ) {
+                                    Text(L("停止运行", "Stop Run"), fontSize = 12.5.sp)
+                                }
+                            }
+                            if (isRetryable) {
+                                Button(
+                                    onClick = {
+                                        store.sendRunAction("retry", devId, exec.chatId, false, exec.runId)
+                                        worksStore.refreshAll(silent = true)
+                                    },
+                                    shape = RoundedCornerShape(10.dp),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                ) {
+                                    Text(L("重试", "Retry"), fontSize = 12.5.sp)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Inline Pending Approvals / Questions
+                if (pendingRequests.isNotEmpty() && exec != null) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            L("待审批与提问 (${pendingRequests.size})", "Pending Approvals (${pendingRequests.size})"),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = colors.approvalAmber,
+                        )
+                        pendingRequests.forEach { req ->
+                            InteractiveRequestCard(
+                                request = req,
+                                onSubmitAnswer = { answer, allowRun ->
+                                    store.answerRequest(devId, exec.chatId, false, req, answer, allowRun)
+                                    pendingRequests = pendingRequests.filterNot { it.id == req.id }
+                                    worksStore.refreshAll(silent = true)
+                                },
+                                onCancelTimeout = {
+                                    store.cancelRequestTimeout(devId, exec.chatId, false, req)
+                                },
+                                onClarify = { q ->
+                                    store.clarifyRequest(devId, exec.chatId, false, req.id, q).also {
+                                        requestsRefreshToken++
+                                    }
+                                },
+                            )
+                        }
+                    }
+                }
+
                 run.summary?.takeIf { it.isNotBlank() }?.let { summary ->
                     MarkdownContentView(text = summary)
                 }
                 run.error?.takeIf { it.isNotBlank() }?.let { err ->
                     Text(err, style = MaterialTheme.typography.bodySmall, color = colors.unreadRed)
                 }
-                run.execution?.let { exec ->
+                exec?.let { ex ->
                     Button(
                         onClick = {
                             selectedRun = null
                             store.openChat(
                                 ChatRoute(
                                     deviceId = devId,
-                                    agentId = exec.agentId,
-                                    chatId = exec.chatId,
-                                    initialTopicId = if (exec.topic == true) exec.sessionId else null,
+                                    agentId = ex.agentId,
+                                    chatId = ex.chatId,
+                                    initialTopicId = if (ex.topic == true) ex.sessionId else null,
                                 ),
                             )
                         },
@@ -380,18 +529,27 @@ fun AutomationsScreen(
 
     // Create / Edit Automation Sheet
     editingPlan?.let { (devId, existing) ->
-        val deviceAgents = state.feedRows.filter { it.device.id == devId }
-        AutomationEditorModal(
+        val adminDevices = state.hostDevices.filter { it.online && !it.draining && it.node?.accessLevel == "admin" }
+        AutomationEditorSheet(
+            adminDevices = adminDevices.ifEmpty { listOfNotNull(store.deviceById(devId)) },
+            initialDeviceId = devId,
             existing = existing,
-            agents = deviceAgents,
+            agentsForDevice = { targetDevId -> state.feedRows.filter { it.device.id == targetDevId } },
+            onCopyToast = { msg -> store.showBanner(msg) },
             onDismiss = { editingPlan = null },
-            onSave = { input ->
+            onSave = { targetDevId, input ->
                 scope.launch {
-                    worksStore.saveAutomation(devId, existing?.id, input)
+                    worksStore.saveAutomation(targetDevId, existing?.id, input)
                         .onSuccess { editingPlan = null }
                         .onFailure { store.showBanner(it.message ?: L("保存自动化失败", "Failed to save automation")) }
                 }
             },
+            onDelete = if (existing != null) {
+                { targetDevId, plan ->
+                    editingPlan = null
+                    worksStore.archiveAutomation(targetDevId, plan.id, L("已删除自动化计划", "Automation deleted"))
+                }
+            } else null,
         )
     }
 
@@ -407,107 +565,6 @@ fun AutomationsScreen(
             onDismiss = { memoryPlan = null },
             onError = { store.showBanner(it) },
         )
-    }
-}
-
-private fun describeTrigger(trigger: AutomationTrigger): String = when (trigger.kind) {
-    "interval" -> {
-        val mins = trigger.schedule?.intervalMinutes ?: 60
-        L("每 $mins 分钟", "Every $mins min")
-    }
-    "daily" -> {
-        val time = trigger.schedule?.time ?: "09:00"
-        L("每天 $time", "Daily at $time")
-    }
-    "weekly" -> {
-        val time = trigger.schedule?.time ?: "09:00"
-        L("每周 $time", "Weekly at $time")
-    }
-    "event" -> L("事件触发", "Event-triggered")
-    else -> trigger.kind
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun AutomationEditorModal(
-    existing: Automation?,
-    agents: List<AgentFeedRow>,
-    onDismiss: () -> Unit,
-    onSave: (AutomationInput) -> Unit,
-) {
-    val colors = LeverTheme.colors
-    var name by remember { mutableStateOf(existing?.name.orEmpty()) }
-    var prompt by remember { mutableStateOf(existing?.prompt.orEmpty()) }
-    var intervalMinutes by remember { mutableStateOf((existing?.trigger?.schedule?.intervalMinutes ?: 60).toString()) }
-    var selectedAgentId by remember { mutableStateOf(existing?.destination?.agentId ?: agents.firstOrNull()?.agentId.orEmpty()) }
-    var memoryEnabled by remember { mutableStateOf(existing?.isMemoryEnabled ?: true) }
-    val supportsMemory = existing?.supportsMemory ?: true
-
-    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = colors.surface) {
-        Column(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 28.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Text(if (existing == null) L("新建自动化", "New Automation") else L("编辑自动化", "Edit Automation"), style = MaterialTheme.typography.titleMedium, color = colors.inkPrimary)
-            OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text(L("名称", "Name")) }, singleLine = true, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp))
-            OutlinedTextField(value = prompt, onValueChange = { prompt = it }, label = { Text(L("执行提示词", "Prompt")) }, minLines = 3, maxLines = 6, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp))
-            OutlinedTextField(value = intervalMinutes, onValueChange = { intervalMinutes = it.filter { ch -> ch.isDigit() } }, label = { Text(L("执行间隔（分钟）", "Interval (minutes)")) }, singleLine = true, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp))
-            if (agents.isNotEmpty()) {
-                Text(L("目标 Agent", "Target Agent"), style = MaterialTheme.typography.labelMedium, color = colors.inkSecondary)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
-                    agents.forEach { a ->
-                        val picked = a.agentId == selectedAgentId
-                        Text(
-                            text = a.name,
-                            fontSize = 12.5.sp,
-                            color = if (picked) colors.userBubbleInk else colors.inkPrimary,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(if (picked) colors.userBubbleBg else colors.surfaceInset)
-                                .iosPressClickable { selectedAgentId = a.agentId }
-                                .padding(horizontal = 10.dp, vertical = 6.dp),
-                        )
-                    }
-                }
-            }
-            if (supportsMemory) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(L("跨轮记忆（MEMORY.md）", "Cross-Run Memory (MEMORY.md)"), style = MaterialTheme.typography.bodyMedium, color = colors.inkPrimary)
-                        Text(L("每次触发自动注入，避免重复汇报或遗忘已否决结论", "Injected on every run to avoid repeating reports or forgetting prior decisions"), style = MaterialTheme.typography.bodySmall, color = colors.inkTertiary)
-                    }
-                    Switch(checked = memoryEnabled, onCheckedChange = { memoryEnabled = it })
-                }
-            }
-            Button(
-                onClick = {
-                    val mins = (intervalMinutes.toIntOrNull() ?: 60).coerceIn(5, 10080)
-                    val input = existing?.toInput()?.copy(
-                        name = name.trim(),
-                        prompt = prompt.trim(),
-                        trigger = existing.trigger.copy(schedule = (existing.trigger.schedule ?: AutomationSchedule()).copy(intervalMinutes = mins)),
-                        destination = existing.destination.copy(agentId = selectedAgentId),
-                        memoryEnabled = if (supportsMemory) memoryEnabled else false,
-                    ) ?: AutomationInput(
-                        name = name.trim(),
-                        prompt = prompt.trim(),
-                        trigger = AutomationTrigger(kind = "schedule", schedule = AutomationSchedule(intervalMinutes = mins)),
-                        destination = AutomationDestination(mode = "topic", agentId = selectedAgentId),
-                        memoryEnabled = memoryEnabled,
-                    )
-                    onSave(input)
-                },
-                enabled = name.isNotBlank() && prompt.isNotBlank() && selectedAgentId.isNotBlank(),
-                modifier = Modifier.fillMaxWidth().height(46.dp),
-                shape = RoundedCornerShape(12.dp),
-            ) {
-                Text(L("保存自动化", "Save Automation"))
-            }
-        }
     }
 }
 

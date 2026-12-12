@@ -12,6 +12,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.CreateNewFolder
 import androidx.compose.material.icons.outlined.Folder
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -40,6 +41,7 @@ private fun joinRemotePath(base: String, rel: String): String {
 fun CreateAgentSheet(
     devices: List<DeviceInfo>,
     initialDeviceId: String? = null,
+    initialTemplate: ArchiveRecord? = null,
     store: LeverStore,
     onDismiss: () -> Unit,
     onCreated: (deviceId: String, agentId: String) -> Unit = { _, _ -> },
@@ -55,14 +57,20 @@ fun CreateAgentSheet(
     }
     val selectedDevice = devices.firstOrNull { it.id == selectedDeviceId }
 
-    var name by remember { mutableStateOf("") }
-    var description by remember { mutableStateOf("") }
-    var instructions by remember { mutableStateOf("") }
+    var name by remember(initialTemplate?.id) {
+        mutableStateOf(
+            initialTemplate?.title?.takeIf { it.isNotBlank() }?.let { L("$it 副本", "$it Copy") }.orEmpty(),
+        )
+    }
+    var description by remember(initialTemplate?.id) { mutableStateOf(initialTemplate?.description.orEmpty()) }
+    var instructions by remember(initialTemplate?.id) { mutableStateOf(initialTemplate?.instructions.orEmpty()) }
 
     var providers by remember { mutableStateOf<List<PeerAdminChoice>>(emptyList()) }
-    var selectedProvider by remember { mutableStateOf("") }
+    var selectedProvider by remember(initialTemplate?.id) { mutableStateOf(initialTemplate?.provider.orEmpty()) }
     var models by remember { mutableStateOf<List<PeerAdminModelInfo>>(emptyList()) }
-    var selectedModel by remember { mutableStateOf("") }
+    var selectedModel by remember(initialTemplate?.id) { mutableStateOf(initialTemplate?.model.orEmpty()) }
+    var refreshingModels by remember { mutableStateOf(false) }
+    var modelRefreshError by remember { mutableStateOf<String?>(null) }
 
     var projects by remember { mutableStateOf<List<PeerAdminChoice>>(emptyList()) }
     var browseRoots by remember { mutableStateOf<List<PeerBrowseRoot>>(emptyList()) }
@@ -84,10 +92,12 @@ fun CreateAgentSheet(
         if (selectedDeviceId.isBlank()) return@LaunchedEffect
         loadingMeta = true
         errorText = null
+        val preferredProvider = initialTemplate?.provider.orEmpty()
+        val preferredModel = initialTemplate?.model.orEmpty()
         providers = emptyList()
-        selectedProvider = ""
+        selectedProvider = preferredProvider
         models = emptyList()
-        selectedModel = ""
+        selectedModel = preferredModel
         projects = emptyList()
         browseRoots = emptyList()
         selectedRootId = ""
@@ -101,7 +111,9 @@ fun CreateAgentSheet(
         provRes.onSuccess { list ->
             val avail = list.filter { it.available != false }
             providers = avail
-            if (avail.isNotEmpty()) selectedProvider = avail.first().id
+            if (selectedProvider.isBlank() || avail.none { it.id == selectedProvider }) {
+                if (avail.isNotEmpty()) selectedProvider = avail.first().id
+            }
         }.onFailure { err ->
             errorText = err.message
         }
@@ -110,7 +122,11 @@ fun CreateAgentSheet(
         }
         rootRes.onSuccess { list ->
             browseRoots = list
-            if (list.isNotEmpty()) {
+            val tplProjectId = initialTemplate?.projectId.orEmpty()
+            if (tplProjectId.isNotBlank() && projects.any { it.id == tplProjectId }) {
+                useProject = true
+                selectedProjectId = tplProjectId
+            } else if (list.isNotEmpty()) {
                 selectedRootId = list.first().id
                 useProject = false
             } else if (projects.isNotEmpty()) {
@@ -122,6 +138,7 @@ fun CreateAgentSheet(
     }
 
     LaunchedEffect(selectedDeviceId, selectedProvider) {
+        modelRefreshError = null
         if (selectedDeviceId.isBlank() || selectedProvider.isBlank()) {
             models = emptyList()
             selectedModel = ""
@@ -130,7 +147,10 @@ fun CreateAgentSheet(
         store.fetchAdminModels(selectedDeviceId, selectedProvider)
             .onSuccess { list ->
                 models = list
-                selectedModel = list.firstOrNull { it.default }?.id ?: list.firstOrNull()?.id.orEmpty()
+                val keepTemplateModel = selectedModel.isNotBlank() && list.any { it.id == selectedModel }
+                if (!keepTemplateModel) {
+                    selectedModel = list.firstOrNull { it.default }?.id ?: list.firstOrNull()?.id.orEmpty()
+                }
             }
             .onFailure {
                 models = emptyList()
@@ -180,7 +200,11 @@ fun CreateAgentSheet(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(L("创建远程 Agent", "New Remote Agent"), style = MaterialTheme.typography.titleMedium, color = colors.inkPrimary)
+                Text(
+                    if (initialTemplate != null) L("复制 Agent", "Duplicate Agent") else L("创建远程 Agent", "New Remote Agent"),
+                    style = MaterialTheme.typography.titleMedium,
+                    color = colors.inkPrimary,
+                )
                 TextButton(
                     enabled = canSubmit,
                     onClick = {
@@ -193,14 +217,30 @@ fun CreateAgentSheet(
                                 instructions = instructions,
                                 provider = selectedProvider,
                                 model = selectedModel.ifBlank { null },
+                                effort = initialTemplate?.effort,
+                                fast = initialTemplate?.fast,
+                                speed = initialTemplate?.speed,
+                                permission = initialTemplate?.permission,
                                 projectId = if (useProject) selectedProjectId else "",
                                 roots = if (useProject) null else listOf(WorkspaceRoot(id = "root", path = currentAbsPath)),
                                 primaryRootId = if (useProject) null else "root",
+                                skills = initialTemplate?.skills,
+                                disabledSkills = initialTemplate?.disabledSkills,
+                                delegationPolicy = initialTemplate?.delegationPolicy,
+                                delegations = initialTemplate?.delegations,
+                                acceptDelegations = initialTemplate?.acceptDelegations,
+                                allowRemoteDelegation = initialTemplate?.allowRemoteDelegation,
+                                maxDelegationDepth = initialTemplate?.maxDelegationDepth,
+                                delegationWaitMode = initialTemplate?.delegationWaitMode,
+                                memoryEnabled = initialTemplate?.memoryEnabled,
+                                memoryIsolateExternal = initialTemplate?.memoryIsolateExternal,
+                                disableNativeMemory = initialTemplate?.disableNativeMemory,
                             )
                             val res = store.createRemoteAgent(
                                 dev.id,
                                 PeerAgentEditBody(
                                     name = name.trim(),
+                                    avatar = initialTemplate?.avatarSpec,
                                     profile = profile,
                                 ),
                             )
@@ -280,19 +320,65 @@ fun CreateAgentSheet(
             }
 
             // Model selector
-            if (models.isNotEmpty()) {
+            if (selectedProvider.isNotBlank()) {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(L("模型", "Model"), style = MaterialTheme.typography.labelMedium, color = colors.inkSecondary)
                     Row(
-                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        models.forEach { m ->
-                            FilterChip(
-                                selected = m.id == selectedModel,
-                                onClick = { selectedModel = m.id },
-                                label = { Text(m.name.ifBlank { m.id }) },
-                            )
+                        Text(L("模型", "Model"), style = MaterialTheme.typography.labelMedium, color = colors.inkSecondary)
+                        TextButton(
+                            enabled = !refreshingModels,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                            onClick = {
+                                val unavailable = store.modelRefreshUnavailableReason(selectedDeviceId)
+                                if (unavailable != null) {
+                                    modelRefreshError = unavailable
+                                    return@TextButton
+                                }
+                                refreshingModels = true
+                                modelRefreshError = null
+                                scope.launch {
+                                    store.fetchAdminModels(selectedDeviceId, selectedProvider, refresh = true)
+                                        .onSuccess { list ->
+                                            models = list
+                                            if (selectedModel.isBlank() || list.none { it.id == selectedModel }) {
+                                                selectedModel = list.firstOrNull { it.default }?.id ?: list.firstOrNull()?.id.orEmpty()
+                                            }
+                                            store.showBanner(L("已刷新模型列表", "Model list refreshed"))
+                                        }
+                                        .onFailure { err ->
+                                            modelRefreshError = err.message ?: L("刷新模型列表失败", "Failed to refresh models")
+                                        }
+                                    refreshingModels = false
+                                }
+                            },
+                        ) {
+                            if (refreshingModels) {
+                                CircularProgressIndicator(modifier = Modifier.size(13.dp), strokeWidth = 1.6.dp, color = colors.inkSecondary)
+                            } else {
+                                Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(14.dp), tint = colors.inkSecondary)
+                            }
+                            Spacer(Modifier.width(4.dp))
+                            Text(L("刷新模型", "Refresh"), fontSize = 12.sp, color = colors.inkSecondary)
+                        }
+                    }
+                    modelRefreshError?.let { err ->
+                        Text(err, style = MaterialTheme.typography.bodySmall, color = colors.approvalAmber)
+                    }
+                    if (models.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            models.forEach { m ->
+                                FilterChip(
+                                    selected = m.id == selectedModel,
+                                    onClick = { selectedModel = m.id },
+                                    label = { Text(m.name.ifBlank { m.id }) },
+                                )
+                            }
                         }
                     }
                 }

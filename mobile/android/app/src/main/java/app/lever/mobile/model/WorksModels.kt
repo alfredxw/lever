@@ -247,6 +247,16 @@ data class AutomationSchedule(
     val weekdays: List<Int>? = null,
     val dayOfMonth: Int? = null,
     val intervalMinutes: Int? = null,
+    val afterFinish: Boolean? = null,
+    val expiresAt: Long? = null,
+)
+
+@Immutable
+@Serializable
+data class AutomationPreRunHook(
+    val kind: String? = null,
+    val command: String? = null,
+    val timeoutSeconds: Int? = null,
 )
 
 @Immutable
@@ -271,6 +281,7 @@ data class AutomationTrigger(
 data class AutomationDestination(
     val mode: String = "agent",
     val chatId: String? = null,
+    val sessionId: String? = null,
     val agentId: String? = null,
     val workingCopyId: String? = null,
 )
@@ -320,6 +331,7 @@ data class AutomationInput(
     val destination: AutomationDestination,
     val selection: AutomationSelection? = null,
     val targets: List<AutomationTarget>? = null,
+    val preRunHook: AutomationPreRunHook? = null,
     val notifyPolicy: String? = null,
     val deliveryMode: String? = null,
     val memoryReview: String? = null,
@@ -350,6 +362,7 @@ data class Automation(
     val destination: AutomationDestination = AutomationDestination(),
     val selection: AutomationSelection? = null,
     val targets: List<AutomationTarget>? = null,
+    val preRunHook: AutomationPreRunHook? = null,
     val notifyPolicy: String? = null,
     val deliveryMode: String? = null,
     val memoryReview: String? = null,
@@ -384,6 +397,7 @@ data class Automation(
         destination = destination,
         selection = selection,
         targets = targets,
+        preRunHook = preRunHook,
         notifyPolicy = notifyPolicy,
         deliveryMode = deliveryMode,
         memoryReview = memoryReview,

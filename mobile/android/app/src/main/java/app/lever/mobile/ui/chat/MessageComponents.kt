@@ -8,8 +8,11 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.CallSplit
+import androidx.compose.material.icons.automirrored.outlined.Forward
 import androidx.compose.material.icons.automirrored.outlined.HelpOutline
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.outlined.Reply
+import androidx.compose.material.icons.automirrored.outlined.Send
 import androidx.compose.material.icons.automirrored.outlined.Undo
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
@@ -47,6 +50,13 @@ fun RunTurnView(
     onOpenChanges: (ArchiveRecord) -> Unit,
     onOpenCreatedTopic: ((CreatedTopicRef) -> Unit)? = null,
     onFork: ((ArchiveRecord) -> Unit)? = null,
+    agentName: String = "",
+    canEditSent: Boolean = false,
+    onClarifyRequest: (suspend (ArchiveRecord, String) -> Result<ArchiveRecord>)? = null,
+    onCancelAutoRetry: ((ArchiveRecord) -> Unit)? = null,
+    onQuote: ((MessageQuote) -> Unit)? = null,
+    onForward: ((MessageQuote) -> Unit)? = null,
+    onEditSent: ((ArchiveRecord) -> Unit)? = null,
 ) {
     val colors = LeverTheme.colors
     val view = LocalView.current
@@ -60,8 +70,12 @@ fun RunTurnView(
         // 1. User Prompt Bubble (Inverted Monochrome matching iOS LeverTheme)
         val userText = run.text.orEmpty().trim()
         val userAtts = run.attachments.orEmpty()
-        if (userText.isNotEmpty() || userAtts.isNotEmpty()) {
-            Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
+        if (userText.isNotEmpty() || userAtts.isNotEmpty() || run.quote != null) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalAlignment = Alignment.End,
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
                 Column(
                     modifier = Modifier
                         .widthIn(max = 310.dp)
@@ -71,6 +85,9 @@ fun RunTurnView(
                         .padding(horizontal = 14.dp, vertical = 10.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
+                    run.quote?.let { q ->
+                        QuotedMessageBanner(quote = q, isOnUserBubble = true)
+                    }
                     if (userAtts.isNotEmpty()) {
                         MessageAttachmentsView(userAtts, device, spaceId, store, inverted = true)
                     }
@@ -83,6 +100,62 @@ fun RunTurnView(
                             deviceId = device?.id,
                             imageLoader = store.imagePipeline.imageLoader,
                         )
+                    }
+                }
+                if (run.status != "sending" && run.status != "queued" && userText.isNotEmpty()) {
+                    val showEdit = canEditSent && run.canEditSentMessage && onEditSent != null
+                    if (onQuote != null || onForward != null || showEdit) {
+                        val userQuote = MessageQuote(
+                            runId = run.id,
+                            role = "user",
+                            author = "",
+                            text = userText.take(240),
+                        )
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(end = 4.dp),
+                        ) {
+                            if (onQuote != null) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .iosPressClickable {
+                                            LeverHaptics.light(view)
+                                            onQuote(userQuote)
+                                        }
+                                        .padding(4.dp),
+                                ) {
+                                    Icon(Icons.AutoMirrored.Outlined.Reply, contentDescription = L("引用回复", "Quote"), tint = colors.inkTertiary, modifier = Modifier.size(14.dp))
+                                }
+                            }
+                            if (onForward != null) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .iosPressClickable {
+                                            LeverHaptics.light(view)
+                                            onForward(userQuote)
+                                        }
+                                        .padding(4.dp),
+                                ) {
+                                    Icon(Icons.AutoMirrored.Outlined.Forward, contentDescription = L("转发消息", "Forward"), tint = colors.inkTertiary, modifier = Modifier.size(14.dp))
+                                }
+                            }
+                            if (showEdit) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .iosPressClickable {
+                                            LeverHaptics.light(view)
+                                            onEditSent?.invoke(run)
+                                        }
+                                        .padding(4.dp),
+                                ) {
+                                    Icon(Icons.Outlined.Edit, contentDescription = L("编辑重发", "Edit and resend"), tint = colors.inkTertiary, modifier = Modifier.size(14.dp))
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -269,6 +342,13 @@ fun RunTurnView(
                 }
             }
 
+            if (run.status == "failed" && !run.autoRetryAt.isNullOrBlank() && onCancelAutoRetry != null) {
+                AutoRetryNoticeBar(
+                    run = run,
+                    onCancel = { onCancelAutoRetry(run) },
+                )
+            }
+
             val createdTopics = run.createdTopics.orEmpty()
             if (createdTopics.isNotEmpty()) {
                 CreatedTopicsListView(
@@ -291,6 +371,21 @@ fun RunTurnView(
                             answer = answer,
                             allowRun = allowRun,
                         )
+                    },
+                    onCancelTimeout = if (device != null && !run.chatId.isNullOrEmpty()) {
+                        {
+                            store.cancelRequestTimeout(
+                                deviceId = device.id,
+                                chatId = run.chatId,
+                                isPrivate = run.isPrivate,
+                                request = req,
+                            )
+                        }
+                    } else {
+                        null
+                    },
+                    onClarify = onClarifyRequest?.let { handler ->
+                        { question -> handler(req, question) }
                     },
                 )
             }
@@ -324,17 +419,52 @@ fun RunTurnView(
                 }
 
                 if (textItems.isNotEmpty()) {
+                    val replyFullText = textItems.joinToString("\n\n") { it.text.orEmpty() }.trim()
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(8.dp))
                             .iosPressClickable {
                                 LeverHaptics.light(view)
-                                clipboard.setText(AnnotatedString(textItems.joinToString("\n\n") { it.text.orEmpty() }))
+                                clipboard.setText(AnnotatedString(replyFullText))
                                 store.showBanner(L("已复制回复内容", "Reply copied"))
                             }
                             .padding(horizontal = 6.dp, vertical = 4.dp),
                     ) {
                         Icon(Icons.Outlined.ContentCopy, contentDescription = L("复制", "Copy"), tint = colors.inkTertiary, modifier = Modifier.size(14.dp))
+                    }
+                    if (!isActive && run.status != "queued" && replyFullText.isNotEmpty()) {
+                        val assistantQuote = MessageQuote(
+                            runId = run.id,
+                            role = "assistant",
+                            author = agentName,
+                            text = replyFullText.take(240),
+                        )
+                        if (onQuote != null) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .iosPressClickable {
+                                        LeverHaptics.light(view)
+                                        onQuote(assistantQuote)
+                                    }
+                                    .padding(horizontal = 6.dp, vertical = 4.dp),
+                            ) {
+                                Icon(Icons.AutoMirrored.Outlined.Reply, contentDescription = L("引用回复", "Quote reply"), tint = colors.inkTertiary, modifier = Modifier.size(14.dp))
+                            }
+                        }
+                        if (onForward != null) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .iosPressClickable {
+                                        LeverHaptics.light(view)
+                                        onForward(assistantQuote)
+                                    }
+                                    .padding(horizontal = 6.dp, vertical = 4.dp),
+                            ) {
+                                Icon(Icons.AutoMirrored.Outlined.Forward, contentDescription = L("转发回复", "Forward reply"), tint = colors.inkTertiary, modifier = Modifier.size(14.dp))
+                            }
+                        }
                     }
                 }
 
@@ -361,14 +491,21 @@ fun RunTurnView(
 
                 if (device != null && !run.chatId.isNullOrEmpty()) {
                     if (isActive) {
-                        if (run.canPause == true && run.pauseRequested != true) {
-                            SmallActionPill(L("暂停", "Pause"), colors.inkSecondary, colors.surfaceInset) {
-                                store.sendRunAction("pause", device.id, run.chatId, run.isPrivate, run.id)
+                        if (run.status == "unknown") {
+                            SmallActionPill(L("标记已停止", "Mark Stopped"), colors.inkPrimary, colors.surfacePill) {
+                                LeverHaptics.confirm(view)
+                                store.sendRunAction("resolve_unknown", device.id, run.chatId, run.isPrivate, run.id)
                             }
-                        }
-                        SmallActionPill(L("停止", "Stop"), colors.unreadRed, colors.unreadRedSoft) {
-                            LeverHaptics.reject(view)
-                            store.sendRunAction("stop", device.id, run.chatId, run.isPrivate, run.id)
+                        } else {
+                            if (run.canPause == true && run.pauseRequested != true) {
+                                SmallActionPill(L("暂停", "Pause"), colors.inkSecondary, colors.surfaceInset) {
+                                    store.sendRunAction("pause", device.id, run.chatId, run.isPrivate, run.id)
+                                }
+                            }
+                            SmallActionPill(L("停止", "Stop"), colors.unreadRed, colors.unreadRedSoft) {
+                                LeverHaptics.reject(view)
+                                store.sendRunAction("stop", device.id, run.chatId, run.isPrivate, run.id)
+                            }
                         }
                     } else if (run.status == "paused" || run.status == "interrupted") {
                         SmallActionPill(L("继续", "Resume"), colors.inkPrimary, colors.surfacePill) {
@@ -448,11 +585,29 @@ private fun RunStatusHeader(run: ArchiveRecord, isActive: Boolean) {
 fun InteractiveRequestCard(
     request: ArchiveRecord,
     onSubmitAnswer: (answer: RequestAnswer?, allowRun: Boolean) -> Unit,
+    onCancelTimeout: (() -> Unit)? = null,
+    onClarify: (suspend (String) -> Result<ArchiveRecord>)? = null,
 ) {
     val colors = LeverTheme.colors
     val view = LocalView.current
+    val scope = rememberCoroutineScope()
     val isPending = request.status == "pending"
     val isQuestion = request.type == "question" || !request.questions.isNullOrEmpty()
+    var clarifyOpen by remember(request.id) { mutableStateOf(false) }
+    var clarifyDraft by remember(request.id) { mutableStateOf("") }
+    var clarifying by remember(request.id) { mutableStateOf(false) }
+    var clarifyError by remember(request.id) { mutableStateOf<String?>(null) }
+    var timeoutCancelled by remember(request.id, request.expiresAt) { mutableStateOf(false) }
+    val expiresSec = remember(request.expiresAt) { LeverDate.timestamp(request.expiresAt) }
+    var nowSec by remember(request.id, request.expiresAt) { mutableLongStateOf(System.currentTimeMillis() / 1000L) }
+    LaunchedEffect(isPending, expiresSec, timeoutCancelled) {
+        if (isPending && expiresSec > 0.0 && !timeoutCancelled) {
+            while (true) {
+                nowSec = System.currentTimeMillis() / 1000L
+                delay(1000L)
+            }
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -493,6 +648,43 @@ fun InteractiveRequestCard(
             )
         }
 
+        if (isPending && expiresSec > 0.0 && !timeoutCancelled) {
+            val remaining = (expiresSec.toLong() - nowSec).coerceAtLeast(0L)
+            if (remaining > 0L) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(colors.approvalAmberSoft)
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                ) {
+                    Text(
+                        text = L("将在 ${remaining} 秒后按推荐自动继续", "Auto-continuing with recommended in ${remaining}s"),
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = colors.approvalAmber,
+                        style = TabularNumberStyle,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (onCancelTimeout != null) {
+                        Text(
+                            text = L("取消倒计时", "Cancel Timer"),
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.inkPrimary,
+                            modifier = Modifier.iosPressClickable {
+                                LeverHaptics.light(view)
+                                timeoutCancelled = true
+                                onCancelTimeout()
+                            },
+                        )
+                    }
+                }
+            }
+        }
+
         request.text?.takeIf { it.isNotBlank() }?.let { detail ->
             Text(
                 text = detail,
@@ -505,6 +697,47 @@ fun InteractiveRequestCard(
                     .background(colors.surfaceInset)
                     .padding(9.dp),
             )
+        }
+
+        val clarifications = request.clarifications.orEmpty()
+        if (clarifications.isNotEmpty()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(9.dp))
+                    .background(colors.surfaceInset)
+                    .border(0.5.dp, colors.hairline, RoundedCornerShape(9.dp))
+                    .padding(9.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                clarifications.forEach { item ->
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = L("追问：${item.question}", "Q: ${item.question}"),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.inkPrimary,
+                        )
+                        when (item.status) {
+                            "pending" -> Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                CircularProgressIndicator(modifier = Modifier.size(12.dp), strokeWidth = 1.5.dp, color = colors.inkTertiary)
+                                Text(L("正在解释…", "Explaining…"), fontSize = 12.sp, color = colors.inkTertiary)
+                            }
+                            "failed" -> Text(
+                                text = item.error?.takeIf { it.isNotBlank() } ?: L("追问失败", "Clarification failed"),
+                                fontSize = 12.sp,
+                                color = colors.unreadRed,
+                            )
+                            else -> item.answer?.takeIf { it.isNotBlank() }?.let { ans ->
+                                Text(ans, fontSize = 12.5.sp, color = colors.inkSecondary)
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         if (!isPending) return@Column
@@ -658,19 +891,102 @@ fun InteractiveRequestCard(
                 }
             }
 
-            if (!request.runId.isNullOrEmpty()) {
-                Text(
-                    text = L("允许本轮所有后续审批", "Allow all remaining in this run"),
-                    fontSize = 12.sp,
-                    color = colors.inkSecondary,
-                    modifier = Modifier
-                        .align(Alignment.End)
-                        .iosPressClickable {
-                            LeverHaptics.confirm(view)
-                            onSubmitAnswer(null, true)
+            if (clarifyOpen && onClarify != null) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        OutlinedTextField(
+                            value = clarifyDraft,
+                            onValueChange = {
+                                clarifyDraft = it
+                                clarifyError = null
+                            },
+                            placeholder = { Text(L("先追问风险或细节…", "Ask about risk or details…"), fontSize = 13.sp, color = colors.inkTertiary) },
+                            singleLine = true,
+                            enabled = !clarifying,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.weight(1f),
+                        )
+                        val canAsk = clarifyDraft.trim().isNotEmpty() && !clarifying
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .background(if (canAsk) colors.userBubbleBg else colors.surfaceInset)
+                                .iosPressClickable(enabled = canAsk) {
+                                    val q = clarifyDraft.trim()
+                                    LeverHaptics.light(view)
+                                    clarifying = true
+                                    clarifyError = null
+                                    scope.launch {
+                                        onClarify(q)
+                                            .onSuccess {
+                                                clarifyDraft = ""
+                                                clarifying = false
+                                            }
+                                            .onFailure { err ->
+                                                clarifyError = err.message ?: L("追问失败", "Clarification failed")
+                                                clarifying = false
+                                            }
+                                    }
+                                },
+                        ) {
+                            if (clarifying) {
+                                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 1.8.dp, color = colors.userBubbleInk)
+                            } else {
+                                Icon(
+                                    Icons.AutoMirrored.Outlined.Send,
+                                    contentDescription = L("发送追问", "Send question"),
+                                    tint = if (canAsk) colors.userBubbleInk else colors.inkTertiary,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
                         }
-                        .padding(vertical = 2.dp),
-                )
+                    }
+                    clarifyError?.let { err ->
+                        Text(err, fontSize = 11.5.sp, color = colors.unreadRed)
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                if (onClarify != null) {
+                    Text(
+                        text = if (clarifyOpen) L("收起追问", "Hide Question") else L("先追问再决定", "Ask Before Deciding"),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = colors.inkSecondary,
+                        modifier = Modifier
+                            .iosPressClickable {
+                                LeverHaptics.light(view)
+                                clarifyOpen = !clarifyOpen
+                            }
+                            .padding(vertical = 2.dp),
+                    )
+                } else {
+                    Spacer(Modifier.width(1.dp))
+                }
+                if (!request.runId.isNullOrEmpty()) {
+                    Text(
+                        text = L("允许本轮所有后续审批", "Allow all remaining in this run"),
+                        fontSize = 12.sp,
+                        color = colors.inkSecondary,
+                        modifier = Modifier
+                            .iosPressClickable {
+                                LeverHaptics.confirm(view)
+                                onSubmitAnswer(null, true)
+                            }
+                            .padding(vertical = 2.dp),
+                    )
+                }
             }
         }
     }

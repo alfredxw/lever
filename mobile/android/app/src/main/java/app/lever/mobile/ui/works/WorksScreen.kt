@@ -1,5 +1,7 @@
 package app.lever.mobile.ui.works
 
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
@@ -9,8 +11,11 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Article
+import androidx.compose.material.icons.automirrored.outlined.OpenInNew
+import androidx.compose.material.icons.automirrored.outlined.PlaylistPlay
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
@@ -19,6 +24,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
@@ -35,7 +41,13 @@ import app.lever.mobile.theme.LeverHaptics
 import app.lever.mobile.theme.LeverTheme
 import app.lever.mobile.theme.TabularNumberStyle
 import app.lever.mobile.theme.iosPressClickable
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Locale
 
 private enum class WorksSubTab {
     INBOX,
@@ -69,14 +81,34 @@ fun WorksScreen(
     var searchQuery by remember { mutableStateOf("") }
     var showCreateTask by remember { mutableStateOf(false) }
     var showCreateNote by remember { mutableStateOf(false) }
+    var showQueueSheet by remember { mutableStateOf(false) }
+    var editingViewTarget by remember { mutableStateOf<Pair<String, TaskView?>?>(null) }
+    var selectedViewKey by remember { mutableStateOf<Pair<String, String>?>(null) } // deviceId to viewId
+    var batchMode by remember { mutableStateOf(false) }
+    var batchSelectedIds by remember { mutableStateOf<Set<String>>(emptySet()) } // compositeIds
+    var noteStateFilter by remember { mutableStateOf("active") } // active | archived | deleted
+    var removingSourceTarget by remember { mutableStateOf<Pair<String, TaskSource>?>(null) }
     var selectedTask by remember { mutableStateOf<UnifiedTaskItem?>(null) }
 
     val deviceFilter = worksState.selectedDeviceFilter
     val agentNamesByKey = remember(state.feedRows) {
         state.feedRows.associate { "${it.device.id}:${it.agentId}" to it.name }
     }
-    val filteredTasks = remember(worksState.unifiedTasks, deviceFilter, searchQuery, activeTab) {
-        worksState.unifiedTasks.filter { t ->
+    val allSavedViews = remember(worksState.worksByDevice, deviceFilter) {
+        buildList {
+            for ((devId, snap) in worksState.worksByDevice) {
+                if (deviceFilter != null && devId != deviceFilter) continue
+                snap.views.forEach { v -> add(devId to v) }
+            }
+        }
+    }
+    val activeSavedView = remember(allSavedViews, selectedViewKey) {
+        selectedViewKey?.let { (devId, vid) ->
+            allSavedViews.firstOrNull { it.first == devId && it.second.id == vid }
+        }
+    }
+    val filteredTasks = remember(worksState.unifiedTasks, deviceFilter, searchQuery, activeTab, activeSavedView) {
+        val base = worksState.unifiedTasks.filter { t ->
             (deviceFilter == null || t.deviceId == deviceFilter) &&
                 (searchQuery.isBlank() ||
                     t.title.contains(searchQuery, ignoreCase = true) ||
@@ -88,15 +120,44 @@ fun WorksScreen(
                     else -> true
                 }
         }
+        if (activeSavedView != null) {
+            applyTaskViewFilter(base, activeSavedView.first, activeSavedView.second)
+        } else {
+            base
+        }
     }
 
-    val allNotes = remember(worksState.worksByDevice, deviceFilter, searchQuery) {
+    var ftsMatchedNotes by remember { mutableStateOf<Set<Pair<String, String>>>(emptySet()) }
+    LaunchedEffect(searchQuery, activeTab) {
+        val trimmed = searchQuery.trim()
+        if (trimmed.isEmpty() || activeTab != WorksSubTab.NOTES) {
+            ftsMatchedNotes = emptySet()
+            return@LaunchedEffect
+        }
+        delay(120L)
+        ftsMatchedNotes = withContext(Dispatchers.IO) {
+            runCatching { store.db.searchNotes(trimmed).toSet() }.getOrDefault(emptySet())
+        }
+    }
+
+    val allNotes = remember(worksState.worksByDevice, deviceFilter, searchQuery, ftsMatchedNotes, noteStateFilter) {
+        val trimmed = searchQuery.trim()
         buildList {
             for ((devId, snap) in worksState.worksByDevice) {
                 if (deviceFilter != null && devId != deviceFilter) continue
                 val devName = store.deviceById(devId)?.name ?: devId
-                snap.notes.filter { it.state != "archived" }.forEach { n ->
-                    if (searchQuery.isBlank() || n.title.contains(searchQuery, ignoreCase = true) || n.project.orEmpty().contains(searchQuery, ignoreCase = true)) {
+                snap.notes.filter { n ->
+                    when (noteStateFilter) {
+                        "archived" -> n.state == "archived"
+                        "deleted" -> n.state == "deleted"
+                        else -> n.state != "archived" && n.state != "deleted"
+                    }
+                }.forEach { n ->
+                    val matchesMeta = trimmed.isEmpty() ||
+                        n.title.contains(trimmed, ignoreCase = true) ||
+                        n.project.orEmpty().contains(trimmed, ignoreCase = true)
+                    val matchesFts = trimmed.isNotEmpty() && (devId to n.id) in ftsMatchedNotes
+                    if (matchesMeta || matchesFts) {
                         add(Triple(devId, devName, n))
                     }
                 }
@@ -143,6 +204,45 @@ fun WorksScreen(
                 }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (activeTab == WorksSubTab.INBOX || activeTab == WorksSubTab.ACTIVE) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(CircleShape)
+                            .background(if (batchMode) colors.userBubbleBg else colors.surfaceInset)
+                            .iosPressClickable {
+                                LeverHaptics.light(view)
+                                batchMode = !batchMode
+                                if (!batchMode) batchSelectedIds = emptySet()
+                            },
+                    ) {
+                        Icon(
+                            Icons.Outlined.Checklist,
+                            contentDescription = L("批量操作", "Batch select"),
+                            tint = if (batchMode) colors.userBubbleInk else colors.inkPrimary,
+                            modifier = Modifier.size(19.dp),
+                        )
+                    }
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(CircleShape)
+                            .background(colors.surfaceInset)
+                            .iosPressClickable {
+                                LeverHaptics.light(view)
+                                showQueueSheet = true
+                            },
+                    ) {
+                        Icon(
+                            Icons.AutoMirrored.Outlined.PlaylistPlay,
+                            contentDescription = L("Agent 队列控制", "Agent queues"),
+                            tint = colors.inkPrimary,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                }
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
@@ -227,6 +327,73 @@ fun WorksScreen(
             ),
         )
 
+        // Saved Views Strip (for INBOX / ACTIVE) or Note State Filter (for NOTES)
+        if (activeTab == WorksSubTab.INBOX || activeTab == WorksSubTab.ACTIVE) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                SmallFilterChip(L("全部视图", "All"), selectedViewKey == null) {
+                    selectedViewKey = null
+                }
+                allSavedViews.forEach { (devId, tv) ->
+                    val picked = selectedViewKey == (devId to tv.id)
+                    SmallFilterChip(tv.name.ifBlank { tv.id }, picked) {
+                        selectedViewKey = if (picked) null else (devId to tv.id)
+                    }
+                }
+                if (activeSavedView != null) {
+                    Text(
+                        text = L("编辑视图", "Edit"),
+                        fontSize = 11.5.sp,
+                        color = colors.inkSecondary,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(colors.surfaceInset)
+                            .iosPressClickable {
+                                editingViewTarget = activeSavedView.first to activeSavedView.second
+                            }
+                            .padding(horizontal = 9.dp, vertical = 5.dp),
+                    )
+                }
+                val defaultDev = deviceFilter ?: state.hostDevices.firstOrNull()?.id
+                if (defaultDev != null) {
+                    Text(
+                        text = L("+ 视图", "+ View"),
+                        fontSize = 11.5.sp,
+                        color = colors.inkSecondary,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(colors.surfaceInset)
+                            .iosPressClickable {
+                                editingViewTarget = defaultDev to null
+                            }
+                            .padding(horizontal = 9.dp, vertical = 5.dp),
+                    )
+                }
+            }
+        } else if (activeTab == WorksSubTab.NOTES) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                listOf(
+                    "active" to L("活跃", "Active"),
+                    "archived" to L("已归档", "Archived"),
+                    "deleted" to L("回收站", "Trash"),
+                ).forEach { (k, lbl) ->
+                    SmallFilterChip(lbl, noteStateFilter == k) { noteStateFilter = k }
+                }
+            }
+        }
+
         PullToRefreshBox(
             isRefreshing = worksState.isSyncing,
             onRefresh = { worksStore.refreshAll(silent = false) },
@@ -247,16 +414,29 @@ fun WorksScreen(
                         ) {
                             items(filteredTasks, key = { it.compositeId }) { task ->
                                 val assigneeName = task.assigneeAgentId?.let { agentNamesByKey["${task.deviceId}:$it"] }
+                                val isBatchSelected = task.compositeId in batchSelectedIds
                                 TaskRowCard(
                                     task = task,
                                     assigneeName = assigneeName,
                                     showDevice = state.hostDevices.size > 1,
+                                    selectionMode = batchMode,
+                                    isSelected = isBatchSelected,
                                     onToggleDone = {
-                                        LeverHaptics.confirm(view)
-                                        worksStore.toggleTaskDone(task)
+                                        if (batchMode) {
+                                            batchSelectedIds = if (isBatchSelected) batchSelectedIds - task.compositeId else batchSelectedIds + task.compositeId
+                                        } else {
+                                            LeverHaptics.confirm(view)
+                                            worksStore.toggleTaskDone(task)
+                                        }
                                     },
-                                    onClick = { selectedTask = task },
-                                    onJumpToExecution = task.execution?.let { exec ->
+                                    onClick = {
+                                        if (batchMode) {
+                                            batchSelectedIds = if (isBatchSelected) batchSelectedIds - task.compositeId else batchSelectedIds + task.compositeId
+                                        } else {
+                                            selectedTask = task
+                                        }
+                                    },
+                                    onJumpToExecution = if (batchMode) null else task.execution?.let { exec ->
                                         {
                                             store.openChat(
                                                 ChatRoute(
@@ -279,7 +459,11 @@ fun WorksScreen(
                     if (allNotes.isEmpty()) {
                         EmptyWorksPlaceholder(
                             icon = Icons.Outlined.Description,
-                            title = L("暂无工作笔记", "No notes yet"),
+                            title = when (noteStateFilter) {
+                                "archived" -> L("暂无已归档笔记", "No archived notes")
+                                "deleted" -> L("回收站为空", "Trash is empty")
+                                else -> L("暂无工作笔记", "No notes yet")
+                            },
                             subtitle = L("点击右上角 + 创建富文本或 Markdown 笔记，与桌面端三方合并无损互通。", "Tap + in the top right to create a rich-text or Markdown note synced losslessly with Desktop."),
                         )
                     } else {
@@ -289,6 +473,7 @@ fun WorksScreen(
                         ) {
                             items(allNotes, key = { "${it.first}:${it.third.id}" }) { (devId, devName, note) ->
                                 val hasLocalDraft = worksState.noteDrafts.containsKey("$devId|${note.id}")
+                                var noteMenuExpanded by remember(devId, note.id) { mutableStateOf(false) }
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -339,7 +524,47 @@ fun WorksScreen(
                                             }
                                         }
                                     }
-                                    Icon(Icons.Outlined.ChevronRight, contentDescription = null, tint = colors.inkTertiary, modifier = Modifier.size(18.dp))
+                                    Box {
+                                        IconButton(
+                                            onClick = { noteMenuExpanded = true },
+                                            modifier = Modifier.size(28.dp),
+                                        ) {
+                                            Icon(Icons.Outlined.MoreVert, contentDescription = L("更多", "More"), tint = colors.inkTertiary, modifier = Modifier.size(17.dp))
+                                        }
+                                        DropdownMenu(
+                                            expanded = noteMenuExpanded,
+                                            onDismissRequest = { noteMenuExpanded = false },
+                                            containerColor = colors.surface,
+                                        ) {
+                                            if (note.state == "archived" || note.state == "deleted") {
+                                                DropdownMenuItem(
+                                                    text = { Text(L("恢复为活跃", "Restore to Active"), color = colors.inkPrimary) },
+                                                    onClick = {
+                                                        noteMenuExpanded = false
+                                                        worksStore.setNoteState(devId, note.id, "active")
+                                                    },
+                                                )
+                                            }
+                                            if (note.state != "archived") {
+                                                DropdownMenuItem(
+                                                    text = { Text(L("归档", "Archive"), color = colors.inkPrimary) },
+                                                    onClick = {
+                                                        noteMenuExpanded = false
+                                                        worksStore.setNoteState(devId, note.id, "archived")
+                                                    },
+                                                )
+                                            }
+                                            if (note.state != "deleted") {
+                                                DropdownMenuItem(
+                                                    text = { Text(L("移入回收站", "Move to Trash"), color = colors.unreadRed) },
+                                                    onClick = {
+                                                        noteMenuExpanded = false
+                                                        worksStore.setNoteState(devId, note.id, "deleted")
+                                                    },
+                                                )
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             item { Spacer(Modifier.height(16.dp)) }
@@ -352,14 +577,17 @@ fun WorksScreen(
                         EmptyWorksPlaceholder(
                             icon = Icons.Outlined.Sync,
                             title = L("未配置外部任务源", "No external task sources"),
-                            subtitle = L("在桌面端 Lever 绑定外部任务源后，可在此查看同步状态与错误。", "Connect external task sources in Lever Desktop to view sync status and errors here."),
+                            subtitle = L("在桌面端 Lever 绑定外部任务源后，可在此管理启停、接收模式与同步。", "Connect external task sources in Lever Desktop to manage sync, intake mode, and status here."),
                         )
                     } else {
                         LazyColumn(
                             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
-                            items(allSources, key = { "${it.first}:${it.third.id}" }) { (_, devName, src) ->
+                            items(allSources, key = { "${it.first}:${it.third.id}" }) { (devId, devName, src) ->
+                                val dev = store.deviceById(devId)
+                                val canManage = dev?.online == true && !dev.draining && dev.node?.accessLevel == "admin"
+                                val devAgents = state.feedRows.filter { it.device.id == devId }
                                 Column(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -367,18 +595,25 @@ fun WorksScreen(
                                         .background(colors.surface)
                                         .border(0.5.dp, colors.hairline, RoundedCornerShape(14.dp))
                                         .padding(14.dp),
-                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
                                         horizontalArrangement = Arrangement.SpaceBetween,
                                         verticalAlignment = Alignment.CenterVertically,
                                     ) {
-                                        Text(src.name.ifBlank { src.id }, style = MaterialTheme.typography.titleSmall, color = colors.inkPrimary)
-                                        Text(
-                                            text = if (src.enabled) L("已启用", "Enabled") else L("已暂停", "Paused"),
-                                            fontSize = 11.sp,
-                                            color = if (src.enabled) colors.runningEmerald else colors.inkTertiary,
+                                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                            Text(src.name.ifBlank { src.id }, style = MaterialTheme.typography.titleSmall, color = colors.inkPrimary)
+                                            if (state.hostDevices.size > 1) {
+                                                Text(devName, fontSize = 11.sp, color = colors.inkTertiary)
+                                            }
+                                        }
+                                        Switch(
+                                            checked = src.enabled,
+                                            enabled = canManage,
+                                            onCheckedChange = { want ->
+                                                worksStore.updateTaskSource(devId, src.id, enabled = want)
+                                            },
                                         )
                                     }
                                     src.summary?.takeIf { it.isNotBlank() }?.let {
@@ -387,12 +622,123 @@ fun WorksScreen(
                                     src.error?.takeIf { it.isNotBlank() }?.let {
                                         Text(it, style = MaterialTheme.typography.bodySmall, color = colors.unreadRed)
                                     }
-                                    if (state.hostDevices.size > 1) {
-                                        Text(devName, fontSize = 11.sp, color = colors.inkTertiary)
+                                    if (canManage) {
+                                        Row(
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Text(L("接收", "Intake"), fontSize = 11.5.sp, color = colors.inkTertiary)
+                                            listOf(
+                                                "triage" to L("待确认", "Triage"),
+                                                "todo" to L("直接待办", "To-Do"),
+                                                "auto_assign" to L("自动分派", "Auto Assign"),
+                                            ).forEach { (modeKey, modeLbl) ->
+                                                SmallFilterChip(modeLbl, (src.intakeMode ?: "triage") == modeKey) {
+                                                    worksStore.updateTaskSource(devId, src.id, intakeMode = modeKey)
+                                                }
+                                            }
+                                        }
+                                        if (devAgents.isNotEmpty()) {
+                                            Row(
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                            ) {
+                                                Text(L("默认 Agent", "Default Agent"), fontSize = 11.5.sp, color = colors.inkTertiary)
+                                                SmallFilterChip(L("无", "None"), src.defaultAgentId.isNullOrBlank()) {
+                                                    worksStore.updateTaskSource(devId, src.id, defaultAgentId = "")
+                                                }
+                                                devAgents.forEach { a ->
+                                                    SmallFilterChip(a.name, src.defaultAgentId == a.agentId) {
+                                                        worksStore.updateTaskSource(devId, src.id, defaultAgentId = a.agentId)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Row(
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            OutlinedButton(
+                                                onClick = { worksStore.syncTaskSource(devId, src.id) },
+                                                shape = RoundedCornerShape(10.dp),
+                                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                            ) {
+                                                Icon(Icons.Outlined.Sync, contentDescription = null, modifier = Modifier.size(15.dp))
+                                                Spacer(Modifier.width(4.dp))
+                                                Text(if (src.syncPending) L("同步中…", "Syncing…") else L("立即同步", "Sync Now"), fontSize = 12.sp)
+                                            }
+                                            TextButton(
+                                                onClick = { removingSourceTarget = devId to src },
+                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                            ) {
+                                                Text(L("移除", "Remove"), color = colors.unreadRed, fontSize = 12.sp)
+                                            }
+                                        }
                                     }
                                 }
                             }
+                            item { Spacer(Modifier.height(16.dp)) }
                         }
+                    }
+                }
+            }
+        }
+
+        // Batch Action Bar
+        if (batchMode && (activeTab == WorksSubTab.INBOX || activeTab == WorksSubTab.ACTIVE)) {
+            val selectedItems = filteredTasks.filter { it.compositeId in batchSelectedIds }
+            fun runBatch(action: String) {
+                selectedItems.groupBy { it.deviceId }.forEach { (devId, list) ->
+                    worksStore.batchUpdateIssues(devId, list.map { it.taskId }, action)
+                }
+                batchSelectedIds = emptySet()
+                batchMode = false
+            }
+            Surface(
+                color = colors.surface,
+                tonalElevation = 2.dp,
+                modifier = Modifier.fillMaxWidth().border(0.5.dp, colors.hairline),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        L("已选 ${selectedItems.size} 项", "${selectedItems.size} selected"),
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = colors.inkPrimary,
+                    )
+                    if (selectedItems.isNotEmpty()) {
+                        SmallFilterChip(L("采纳", "Accept"), false) { runBatch("accept") }
+                        SmallFilterChip(L("完成", "Done"), false) { runBatch("done") }
+                        SmallFilterChip(L("归档", "Archive"), false) { runBatch("archive") }
+                        Text(
+                            text = L("删除", "Delete"),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = colors.unreadRed,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(colors.unreadRedSoft)
+                                .iosPressClickable { runBatch("delete") }
+                                .padding(horizontal = 11.dp, vertical = 5.dp),
+                        )
+                    }
+                    TextButton(
+                        onClick = {
+                            batchMode = false
+                            batchSelectedIds = emptySet()
+                        },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    ) {
+                        Text(L("退出", "Cancel"), fontSize = 12.sp, color = colors.inkSecondary)
                     }
                 }
             }
@@ -458,6 +804,31 @@ fun WorksScreen(
                     selectedTask = null
                 }
             } else null,
+            onReturnToTodo = if (task.sourceKind != "automation" && (task.boardStatus in setOf("review", "done", "attention") || (task.done && !task.isArchived))) {
+                {
+                    worksStore.updateIssue(task.deviceId, task.taskId, action = "return_to_todo", successBanner = L("已退回待办", "Returned to To-Do"))
+                    selectedTask = null
+                }
+            } else null,
+            onWithdraw = if (task.isQueued || task.queue != null) {
+                {
+                    worksStore.updateIssue(task.deviceId, task.taskId, action = "withdraw", successBanner = L("已撤回排队", "Withdrawn from queue"))
+                    selectedTask = null
+                }
+            } else null,
+            onUpdateContent = { newTitle, newBody, newProject ->
+                worksStore.updateIssue(
+                    task.deviceId,
+                    task.taskId,
+                    title = newTitle,
+                    body = newBody,
+                    project = newProject,
+                    successBanner = L("已保存任务修改", "Task updated"),
+                )
+            },
+            onSetDeadline = { dueAt, dueDate ->
+                worksStore.setTaskDeadline(task.deviceId, task.taskId, dueAt, dueDate)
+            },
             onUpdatePriority = { prio ->
                 worksStore.updateIssue(task.deviceId, task.taskId, priority = prio)
             },
@@ -487,9 +858,15 @@ fun WorksScreen(
                 )
                 selectedTask = null
             },
-            onDispatch = { agentId ->
-                worksStore.dispatchTaskToAgent(task.deviceId, task.taskId, agentId)
+            onDispatch = { agentId, immediate ->
+                worksStore.dispatchTaskToAgent(task.deviceId, task.taskId, agentId, immediate = immediate)
                 selectedTask = null
+            },
+            onOpenLinkedNote = task.noteId?.takeIf { it.isNotBlank() }?.let { noteId ->
+                {
+                    selectedTask = null
+                    onOpenNote(task.deviceId, noteId)
+                }
             },
             onDelete = if (task.sourceKind != "automation") {
                 {
@@ -499,6 +876,75 @@ fun WorksScreen(
             } else null,
         )
     }
+
+    if (showQueueSheet) {
+        AgentTaskQueueSheet(
+            store = store,
+            state = state,
+            worksStore = worksStore,
+            deviceFilter = deviceFilter,
+            onDismiss = { showQueueSheet = false },
+        )
+    }
+
+    editingViewTarget?.let { (targetDevId, existingView) ->
+        SavedViewEditorSheet(
+            hosts = state.hostDevices,
+            initialDeviceId = targetDevId,
+            existingView = existingView,
+            agentsForDevice = { devId -> state.feedRows.filter { it.device.id == devId } },
+            onDismiss = { editingViewTarget = null },
+            onSave = { devId, viewObj ->
+                editingViewTarget = null
+                scope.launch {
+                    worksStore.saveTaskView(devId, viewObj)
+                        .onSuccess { saved -> selectedViewKey = devId to saved.id }
+                        .onFailure { err -> store.showBanner(err.message ?: L("保存视图失败", "Failed to save view")) }
+                }
+            },
+            onDelete = if (existingView != null) {
+                { devId, viewObj ->
+                    editingViewTarget = null
+                    scope.launch {
+                        worksStore.deleteTaskView(devId, viewObj.id, viewObj.revision)
+                            .onSuccess {
+                                if (selectedViewKey == (devId to viewObj.id)) selectedViewKey = null
+                            }
+                            .onFailure { err -> store.showBanner(err.message ?: L("删除视图失败", "Failed to delete view")) }
+                    }
+                }
+            } else null,
+        )
+    }
+
+    removingSourceTarget?.let { (devId, src) ->
+        AlertDialog(
+            onDismissRequest = { removingSourceTarget = null },
+            containerColor = colors.surface,
+            title = { Text(L("移除任务源「${src.name.ifBlank { src.id }}」？", "Remove source \"${src.name.ifBlank { src.id }}\"?"), color = colors.inkPrimary) },
+            text = {
+                Text(
+                    L("移除后将不再自动同步该外部任务源，已同步的本地历史保留。", "Stops syncing from this external task source. Existing local history is preserved."),
+                    color = colors.inkSecondary,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        removingSourceTarget = null
+                        worksStore.removeTaskSource(devId, src.id)
+                    },
+                ) {
+                    Text(L("确认移除", "Remove"), color = colors.unreadRed, fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { removingSourceTarget = null }) {
+                    Text(L("取消", "Cancel"), color = colors.inkSecondary)
+                }
+            },
+        )
+    }
 }
 
 @Composable
@@ -506,6 +952,8 @@ private fun TaskRowCard(
     task: UnifiedTaskItem,
     assigneeName: String?,
     showDevice: Boolean,
+    selectionMode: Boolean = false,
+    isSelected: Boolean = false,
     onToggleDone: () -> Unit,
     onClick: () -> Unit,
     onJumpToExecution: (() -> Unit)?,
@@ -517,20 +965,33 @@ private fun TaskRowCard(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(14.dp))
-            .background(colors.surface)
-            .border(0.5.dp, colors.hairline, RoundedCornerShape(14.dp))
+            .background(if (selectionMode && isSelected) colors.surfaceInset else colors.surface)
+            .border(
+                width = if (selectionMode && isSelected) 1.dp else 0.5.dp,
+                color = if (selectionMode && isSelected) colors.inkPrimary else colors.hairline,
+                shape = RoundedCornerShape(14.dp),
+            )
             .iosPressClickable { onClick() }
             .padding(horizontal = 12.dp, vertical = 11.dp),
         verticalAlignment = Alignment.Top,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         IconButton(onClick = onToggleDone, modifier = Modifier.size(24.dp)) {
-            Icon(
-                imageVector = if (completed) Icons.Outlined.CheckCircle else Icons.Outlined.RadioButtonUnchecked,
-                contentDescription = L("完成状态", "Completion status"),
-                tint = if (completed) colors.runningEmerald else colors.inkTertiary,
-                modifier = Modifier.size(20.dp),
-            )
+            if (selectionMode) {
+                Icon(
+                    imageVector = if (isSelected) Icons.Outlined.CheckBox else Icons.Outlined.CheckBoxOutlineBlank,
+                    contentDescription = L("选择", "Select"),
+                    tint = if (isSelected) colors.inkPrimary else colors.inkTertiary,
+                    modifier = Modifier.size(20.dp),
+                )
+            } else {
+                Icon(
+                    imageVector = if (completed) Icons.Outlined.CheckCircle else Icons.Outlined.RadioButtonUnchecked,
+                    contentDescription = L("完成状态", "Completion status"),
+                    tint = if (completed) colors.runningEmerald else colors.inkTertiary,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
         }
         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(
@@ -774,28 +1235,191 @@ private fun TaskDetailModal(
     onDismiss: () -> Unit,
     onToggleDone: () -> Unit,
     onAccept: (() -> Unit)?,
+    onReturnToTodo: (() -> Unit)?,
+    onWithdraw: (() -> Unit)?,
+    onUpdateContent: (title: String, body: String, project: String) -> Unit,
+    onSetDeadline: (dueAt: Long?, dueDate: String?) -> Unit,
     onUpdatePriority: (String) -> Unit,
     onUpdateAssignee: (String) -> Unit,
     onUpdateLocalNote: (String) -> Unit,
     onSnoozeMinutes: (Int) -> Unit,
     onUnsnooze: (() -> Unit)?,
     onToggleArchive: () -> Unit,
-    onDispatch: (String) -> Unit,
+    onDispatch: (agentId: String, immediate: Boolean) -> Unit,
+    onOpenLinkedNote: (() -> Unit)?,
     onDelete: (() -> Unit)?,
 ) {
     val colors = LeverTheme.colors
+    val context = LocalContext.current
     var localNoteDraft by remember(task.taskId, task.localNote) { mutableStateOf(task.localNote.orEmpty()) }
-    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = colors.surface) {
+    var editingContent by remember(task.taskId) { mutableStateOf(false) }
+    var titleDraft by remember(task.taskId, task.title) { mutableStateOf(task.title) }
+    var bodyDraft by remember(task.taskId, task.body) { mutableStateOf(task.body.orEmpty()) }
+    var projectDraft by remember(task.taskId, task.project) { mutableStateOf(task.project.orEmpty()) }
+    var showCustomDeadline by remember(task.taskId) { mutableStateOf(false) }
+    var customDateInput by remember(task.taskId, task.dueDate) { mutableStateOf(task.dueDate.orEmpty()) }
+    var dispatchImmediate by remember(task.taskId) { mutableStateOf(false) }
+
+    fun deadlineForOffsetDays(days: Int): Pair<Long, String> {
+        val cal = Calendar.getInstance()
+        cal.add(Calendar.DAY_OF_YEAR, days)
+        cal.set(Calendar.HOUR_OF_DAY, 23)
+        cal.set(Calendar.MINUTE, 59)
+        cal.set(Calendar.SECOND, 0)
+        cal.set(Calendar.MILLISECOND, 0)
+        val fmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+        return cal.timeInMillis to fmt.format(cal.time)
+    }
+
+    fun parseCustomDate(raw: String): Pair<Long, String>? {
+        val trimmed = raw.trim()
+        if (!Regex("""^\d{4}-\d{2}-\d{2}$""").matches(trimmed)) return null
+        val fmt = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply { isLenient = false }
+        val date = runCatching { fmt.parse(trimmed) }.getOrNull() ?: return null
+        val cal = Calendar.getInstance().apply {
+            time = date
+            set(Calendar.HOUR_OF_DAY, 23)
+            set(Calendar.MINUTE, 59)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+        }
+        return cal.timeInMillis to trimmed
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = colors.surface,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+    ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 16.dp)
                 .padding(bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text(task.title, style = MaterialTheme.typography.titleMedium, color = colors.inkPrimary)
-            task.body?.takeIf { it.isNotBlank() }?.let {
-                Text(it, style = MaterialTheme.typography.bodyMedium, color = colors.inkSecondary)
+            if (editingContent) {
+                Text(L("编辑任务", "Edit Task"), style = MaterialTheme.typography.titleMedium, color = colors.inkPrimary)
+                OutlinedTextField(
+                    value = titleDraft,
+                    onValueChange = { titleDraft = it },
+                    label = { Text(L("标题", "Title")) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                )
+                OutlinedTextField(
+                    value = bodyDraft,
+                    onValueChange = { bodyDraft = it },
+                    label = { Text(L("描述（可选）", "Description (optional)")) },
+                    minLines = 2,
+                    maxLines = 5,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                )
+                OutlinedTextField(
+                    value = projectDraft,
+                    onValueChange = { projectDraft = it },
+                    label = { Text(L("项目（可选）", "Project (optional)")) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = {
+                            onUpdateContent(titleDraft.trim(), bodyDraft, projectDraft.trim())
+                            editingContent = false
+                        },
+                        enabled = titleDraft.isNotBlank(),
+                        shape = RoundedCornerShape(10.dp),
+                    ) {
+                        Text(L("保存修改", "Save"))
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            titleDraft = task.title
+                            bodyDraft = task.body.orEmpty()
+                            projectDraft = task.project.orEmpty()
+                            editingContent = false
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                    ) {
+                        Text(L("取消", "Cancel"))
+                    }
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.Top,
+                ) {
+                    Text(
+                        task.title,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = colors.inkPrimary,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (task.canEditIssue && task.sourceKind != "external") {
+                        TextButton(
+                            onClick = { editingContent = true },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                        ) {
+                            Icon(Icons.Outlined.Edit, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text(L("编辑", "Edit"), fontSize = 12.5.sp)
+                        }
+                    }
+                }
+                task.body?.takeIf { it.isNotBlank() }?.let {
+                    Text(it, style = MaterialTheme.typography.bodyMedium, color = colors.inkSecondary)
+                }
+            }
+
+            // External link & linked note quick actions
+            if (!task.externalUrl.isNullOrBlank() || onOpenLinkedNote != null) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                ) {
+                    task.externalUrl?.takeIf { it.isNotBlank() }?.let { extUrl ->
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(colors.surfaceInset)
+                                .iosPressClickable {
+                                    runCatching {
+                                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(extUrl)))
+                                    }
+                                }
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                        ) {
+                            Icon(Icons.AutoMirrored.Outlined.OpenInNew, contentDescription = null, tint = colors.inkPrimary, modifier = Modifier.size(14.dp))
+                            Text(
+                                task.externalRef?.takeIf { it.isNotBlank() } ?: L("打开外部链接", "Open External Link"),
+                                fontSize = 12.sp,
+                                color = colors.inkPrimary,
+                            )
+                        }
+                    }
+                    if (onOpenLinkedNote != null) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(colors.surfaceInset)
+                                .iosPressClickable { onOpenLinkedNote() }
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                        ) {
+                            Icon(Icons.AutoMirrored.Outlined.Article, contentDescription = null, tint = colors.inkPrimary, modifier = Modifier.size(14.dp))
+                            Text(L("打开关联笔记", "Open Linked Note"), fontSize = 12.sp, color = colors.inkPrimary)
+                        }
+                    }
+                }
             }
 
             if (task.canEditIssue) {
@@ -829,6 +1453,75 @@ private fun TaskDetailModal(
 
             if (task.sourceKind != "automation") {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    val currentDueText = task.dueDate?.takeIf { it.isNotBlank() }
+                        ?: task.dueAt?.takeIf { it > 0L }?.let { SimpleDateFormat("yyyy-MM-dd", Locale.US).format(it) }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(L("截止日期", "Deadline"), style = MaterialTheme.typography.labelMedium, color = colors.inkSecondary)
+                        if (currentDueText != null) {
+                            Text(currentDueText, fontSize = 12.sp, color = colors.approvalAmber, style = TabularNumberStyle)
+                        }
+                    }
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    ) {
+                        SmallFilterChip(L("今天", "Today"), false) {
+                            val (ms, d) = deadlineForOffsetDays(0)
+                            onSetDeadline(ms, d)
+                        }
+                        SmallFilterChip(L("明天", "Tomorrow"), false) {
+                            val (ms, d) = deadlineForOffsetDays(1)
+                            onSetDeadline(ms, d)
+                        }
+                        SmallFilterChip(L("一周后", "+7 Days"), false) {
+                            val (ms, d) = deadlineForOffsetDays(7)
+                            onSetDeadline(ms, d)
+                        }
+                        SmallFilterChip(L("自定义日期", "Custom"), showCustomDeadline) {
+                            showCustomDeadline = !showCustomDeadline
+                        }
+                        if (currentDueText != null) {
+                            SmallFilterChip(L("清除", "Clear"), false) {
+                                onSetDeadline(null, null)
+                                showCustomDeadline = false
+                            }
+                        }
+                    }
+                    if (showCustomDeadline) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            OutlinedTextField(
+                                value = customDateInput,
+                                onValueChange = { customDateInput = it },
+                                placeholder = { Text("YYYY-MM-DD", fontSize = 13.sp, color = colors.inkTertiary) },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(10.dp),
+                            )
+                            val parsed = parseCustomDate(customDateInput)
+                            Button(
+                                onClick = {
+                                    parsed?.let { (ms, d) ->
+                                        onSetDeadline(ms, d)
+                                        showCustomDeadline = false
+                                    }
+                                },
+                                enabled = parsed != null,
+                                shape = RoundedCornerShape(10.dp),
+                            ) {
+                                Text(L("应用", "Set"))
+                            }
+                        }
+                    }
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -860,6 +1553,12 @@ private fun TaskDetailModal(
                 if (onAccept != null) {
                     SmallFilterChip(L("采纳进看板", "Accept"), true, onAccept)
                 }
+                if (onReturnToTodo != null) {
+                    SmallFilterChip(L("退回待办", "Return to To-Do"), false, onReturnToTodo)
+                }
+                if (onWithdraw != null) {
+                    SmallFilterChip(L("撤回排队", "Withdraw"), false, onWithdraw)
+                }
                 SmallFilterChip(if (task.done) L("标记未完成", "Mark Incomplete") else L("标记完成", "Mark Done"), false, onToggleDone)
                 if (onUnsnooze != null) {
                     SmallFilterChip(L("取消暂缓", "Unsnooze"), false, onUnsnooze)
@@ -872,15 +1571,45 @@ private fun TaskDetailModal(
             }
 
             if (agents.isNotEmpty() && task.sourceKind != "automation") {
-                Text(
-                    text = if (hostOnline) L("派发给 Agent 执行", "Dispatch to Agent") else L("派发给 Agent（设备离线，暂不可派发）", "Dispatch to Agent (device offline)"),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = colors.inkSecondary,
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = if (hostOnline) L("派发给 Agent 执行", "Dispatch to Agent") else L("派发给 Agent（设备离线）", "Dispatch to Agent (offline)"),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.inkSecondary,
+                    )
+                    if (hostOnline) {
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(colors.surfaceInset)
+                                .padding(2.dp),
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            listOf(false to L("加入队列", "Queue"), true to L("立即执行", "Run Now")).forEach { (imm, lbl) ->
+                                val picked = dispatchImmediate == imm
+                                Text(
+                                    text = lbl,
+                                    fontSize = 11.sp,
+                                    fontWeight = if (picked) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (picked) colors.inkPrimary else colors.inkTertiary,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(if (picked) colors.segmentedThumb else Color.Transparent)
+                                        .iosPressClickable { dispatchImmediate = imm }
+                                        .padding(horizontal = 8.dp, vertical = 3.dp),
+                                )
+                            }
+                        }
+                    }
+                }
                 if (hostOnline) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
                         agents.forEach { a ->
-                            SmallFilterChip(a.name, false) { onDispatch(a.agentId) }
+                            SmallFilterChip(a.name, false) { onDispatch(a.agentId, dispatchImmediate) }
                         }
                     }
                 }

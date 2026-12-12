@@ -67,6 +67,16 @@ fun ChatDetailScreen(
 
     var showDrawer by remember { mutableStateOf(false) }
     var changesRun by remember { mutableStateOf<ArchiveRecord?>(null) }
+    var quotedMessage by remember(route.deviceId, route.chatId) { mutableStateOf<MessageQuote?>(null) }
+    var editingSentRun by remember(route.deviceId, route.chatId) { mutableStateOf<ArchiveRecord?>(null) }
+    var forwardQuote by remember { mutableStateOf<MessageQuote?>(null) }
+    var showRenameDialog by remember { mutableStateOf(false) }
+    val worksState by store.worksStore.state.collectAsState()
+    val mainSessionId = timeline.mainSession?.id.orEmpty()
+    val sessionWatches = remember(worksState.automationsByDevice, route.deviceId, mainSessionId) {
+        store.worksStore.sessionWatches(route.deviceId, mainSessionId)
+    }
+    val canMutatePeer = device?.online != false && device?.node?.readOnlyFs != true
 
     BackHandler { store.closeChat() }
 
@@ -94,12 +104,18 @@ fun ChatDetailScreen(
             .fillMaxSize()
             .background(colors.canvas),
     ) {
+        val chatDisplayTitle = timeline.mainSession?.title?.takeIf { it.isNotBlank() } ?: agentName
         ConversationTopBar(
-            title = timeline.mainSession?.title?.takeIf { it.isNotBlank() } ?: agentName,
+            title = chatDisplayTitle,
             isSyncing = isLoading || state.isSyncing,
             device = device,
             showDrawerUnreadDot = state.activeDrawer.activeTopics.any { it.isUnread },
             isPinned = null,
+            onRename = if (canMutatePeer && !route.chatId.isNullOrEmpty()) {
+                { showRenameDialog = true }
+            } else {
+                null
+            },
             onBack = { store.closeChat() },
             onOpenDrawer = {
                 LeverHaptics.light(view)
@@ -116,6 +132,19 @@ fun ChatDetailScreen(
                 else onOpenTerminal(device, route.agentId, timeline.mainSession?.id)
             },
         )
+
+        if (sessionWatches.isNotEmpty()) {
+            SessionWatchBar(
+                deviceId = route.deviceId,
+                watches = sessionWatches,
+                readOnly = device?.node?.readOnlyFs == true || device?.node?.accessLevel != "admin",
+                worksStore = store.worksStore,
+                onOpenAutomations = {
+                    store.closeChat()
+                    store.selectTab(MainTab.AUTOMATIONS)
+                },
+            )
+        }
 
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             if (timeline.entries.isEmpty() && !isLoading) {
@@ -229,6 +258,47 @@ fun ChatDetailScreen(
                                     } else {
                                         null
                                     },
+                                    agentName = agentName,
+                                    canEditSent = agent?.archived != true && timeline.mainActiveRun == null && canMutatePeer,
+                                    onClarifyRequest = if (canMutatePeer) {
+                                        { req, question ->
+                                            store.clarifyRequest(
+                                                deviceId = route.deviceId,
+                                                chatId = route.chatId.orEmpty(),
+                                                isPrivate = route.isPrivate,
+                                                requestId = req.id,
+                                                question = question,
+                                            )
+                                        }
+                                    } else {
+                                        null
+                                    },
+                                    onCancelAutoRetry = if (canMutatePeer) {
+                                        { targetRun ->
+                                            val cid = route.chatId.orEmpty()
+                                            if (cid.isNotEmpty()) {
+                                                scope.launch {
+                                                    store.cancelAutoRetry(route.deviceId, cid, route.isPrivate, targetRun.id)
+                                                        .onFailure { store.showBanner(it.message ?: L("取消重试失败", "Failed to cancel retry")) }
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        null
+                                    },
+                                    onQuote = if (agent?.archived != true) {
+                                        { q ->
+                                            editingSentRun = null
+                                            quotedMessage = q
+                                        }
+                                    } else {
+                                        null
+                                    },
+                                    onForward = { q -> forwardQuote = q },
+                                    onEditSent = { targetRun ->
+                                        editingSentRun = targetRun
+                                        quotedMessage = targetRun.quote
+                                    },
                                 )
                             }
                             is TimelineEntry.TopicCard -> {
@@ -301,9 +371,17 @@ fun ChatDetailScreen(
             deviceId = route.deviceId,
             agentId = route.agentId,
             chatId = route.chatId,
+            isPrivate = route.isPrivate,
             draftKey = draftKey,
             isChatComposer = true,
             initialDraft = state.composerDrafts[draftKey],
+            quotedMessage = quotedMessage,
+            onClearQuote = { quotedMessage = null },
+            editingSentRun = editingSentRun,
+            onCancelEditSent = {
+                editingSentRun = null
+                quotedMessage = null
+            },
             providers = state.providersByDevice[route.deviceId].orEmpty(),
             skills = state.skillsByDevice[route.deviceId].orEmpty(),
             defaultProviderId = timeline.mainProvider ?: agent?.provider,
@@ -315,15 +393,42 @@ fun ChatDetailScreen(
             store = store,
             onSend = { text, newTopic, attachments, selection ->
                 scope.launch { anchor.scrollToBottom(animated = true) }
+                val activeSentEdit = editingSentRun
+                val activeQuote = quotedMessage
+                editingSentRun = null
+                quotedMessage = null
                 store.sendMessage(
                     deviceId = route.deviceId,
                     agentId = route.agentId,
-                    chatId = route.chatId,
+                    chatId = route.chatId ?: activeSentEdit?.chatId,
                     isPrivate = route.isPrivate,
-                    mode = if (newTopic) SendTargetMode.NewTopic else SendTargetMode.Main,
+                    mode = if (activeSentEdit != null) SendTargetMode.Main else if (newTopic) SendTargetMode.NewTopic else SendTargetMode.Main,
                     text = text,
                     attachments = attachments,
+                    quote = activeQuote,
                     selection = selection,
+                    replaceRunId = activeSentEdit?.id,
+                )
+            },
+            onSendWithDelivery = { text, newTopic, attachments, selection, delivery, steerRunId ->
+                scope.launch { anchor.scrollToBottom(animated = true) }
+                val activeSentEdit = editingSentRun
+                val activeQuote = quotedMessage
+                editingSentRun = null
+                quotedMessage = null
+                store.sendMessage(
+                    deviceId = route.deviceId,
+                    agentId = route.agentId,
+                    chatId = route.chatId ?: activeSentEdit?.chatId,
+                    isPrivate = route.isPrivate,
+                    mode = if (activeSentEdit != null) SendTargetMode.Main else if (newTopic) SendTargetMode.NewTopic else SendTargetMode.Main,
+                    text = text,
+                    attachments = attachments,
+                    quote = activeQuote,
+                    selection = selection,
+                    delivery = if (activeSentEdit != null) null else delivery,
+                    steerRunId = if (activeSentEdit != null) null else steerRunId,
+                    replaceRunId = activeSentEdit?.id,
                 )
             },
             onStopActiveRun = timeline.mainActiveRun?.let { active ->
@@ -381,6 +486,34 @@ fun ChatDetailScreen(
             },
         )
     }
+
+    if (showRenameDialog && !route.chatId.isNullOrEmpty()) {
+        RenameConversationDialog(
+            initialTitle = timeline.mainSession?.title?.takeIf { it.isNotBlank() } ?: agentName,
+            isTopic = false,
+            onDismiss = { showRenameDialog = false },
+            onSave = { nextTitle ->
+                store.renameConversation(
+                    deviceId = route.deviceId,
+                    chatId = route.chatId,
+                    isPrivate = route.isPrivate,
+                    topicId = null,
+                    title = nextTitle,
+                )
+            },
+        )
+    }
+
+    forwardQuote?.let { q ->
+        ForwardMessageSheet(
+            sourceDeviceId = route.deviceId,
+            sourceAgentId = route.agentId,
+            sourceChatId = route.chatId.orEmpty(),
+            quote = q,
+            store = store,
+            onDismiss = { forwardQuote = null },
+        )
+    }
     }
 }
 
@@ -391,6 +524,7 @@ fun ConversationTopBar(
     device: DeviceInfo?,
     showDrawerUnreadDot: Boolean,
     isPinned: Boolean?,
+    onRename: (() -> Unit)? = null,
     onTogglePin: (() -> Unit)? = null,
     onPinEvidence: (() -> Unit)? = null,
     onBack: () -> Unit,
@@ -425,7 +559,7 @@ fun ConversationTopBar(
             modifier = Modifier
                 .weight(1f)
                 .clip(RoundedCornerShape(18.dp))
-                .iosPressClickable { onOpenDrawer() }
+                .iosPressClickable { (onRename ?: onOpenDrawer)() }
                 .padding(horizontal = 4.dp, vertical = 6.dp),
         ) {
             Text(
@@ -436,6 +570,14 @@ fun ConversationTopBar(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f, fill = false),
             )
+            if (onRename != null) {
+                Icon(
+                    Icons.Outlined.Edit,
+                    contentDescription = L("重命名", "Rename"),
+                    tint = colors.inkTertiary,
+                    modifier = Modifier.size(13.dp),
+                )
+            }
             if (isSyncing) {
                 CircularProgressIndicator(modifier = Modifier.size(13.dp), strokeWidth = 1.6.dp, color = colors.inkTertiary)
             }

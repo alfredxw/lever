@@ -123,6 +123,7 @@ data class PeerNodeInfo(
     val supportsAgentManage: Boolean get() = supportsChat && "agent_manage_v1" in features && accessLevel == "admin"
     val supportsDelegation: Boolean get() = supportsChat && "delegation_v1" in features
     val supportsUsage: Boolean get() = supportsChat && "usage_v1" in features
+    val supportsModelRefresh: Boolean get() = supportsChat && "model_refresh_v1" in features
     val supportsWorks: Boolean get() = supportsChat && "works_v1" in features
     val supportsAutomations: Boolean get() = supportsChat && "automations_v1" in features
     val supportsMailbox: Boolean get() = supportsChat && "mailbox_v1" in features
@@ -427,6 +428,7 @@ data class ComposerMeta(
     val providers: List<ProviderCatalog> = emptyList(),
     val starredModels: Map<String, List<String>> = emptyMap(),
     val skills: List<MessageReference> = emptyList(),
+    val providerErrors: Map<String, String>? = null,
 )
 
 @Immutable
@@ -772,8 +774,11 @@ data class PeerAgentProfilePatch(
     val skills: List<String>? = null,
     val disabledSkills: List<String>? = null,
     val delegationPolicy: String? = null,
+    val delegations: List<DelegationRuleSpec>? = null,
     val acceptDelegations: Boolean? = null,
     val allowRemoteDelegation: Boolean? = null,
+    val maxDelegationDepth: Int? = null,
+    val delegationWaitMode: String? = null,
     val memoryEnabled: Boolean? = null,
     val memoryIsolateExternal: Boolean? = null,
     val disableNativeMemory: Boolean? = null,
@@ -860,13 +865,42 @@ data class PeerAdminChoice(
 
 @Immutable
 @Serializable
+data class InstalledSkillInfo(
+    val id: String,
+    val name: String = "",
+    val title: String? = null,
+    val description: String = "",
+    val path: String? = null,
+    val selected: Boolean? = null,
+    val disabled: Boolean? = null,
+    val autoLoaded: Boolean? = null,
+    val source: String? = null,
+)
+
+@Immutable
+@Serializable
 data class PeerAdminModelInfo(
     val id: String,
     val name: String = "",
+    val description: String? = null,
+    val resolvedModel: String? = null,
     val default: Boolean = false,
     val efforts: List<String> = emptyList(),
     val defaultEffort: String = "",
-)
+    val fast: Boolean? = null,
+    val speeds: List<String>? = null,
+) {
+    fun toModelOption(): ModelOption = ModelOption(
+        id = id,
+        name = name.ifBlank { null },
+        description = description,
+        resolvedModel = resolvedModel,
+        efforts = efforts.ifEmpty { null },
+        defaultEffort = defaultEffort.ifBlank { null },
+        fast = fast,
+        speeds = speeds,
+    )
+}
 
 @Immutable
 @Serializable
@@ -944,6 +978,68 @@ data class RequestAnswer(
     val allow: Boolean = true,
     val optionId: String? = null,
     val answers: Map<String, List<String>>? = null,
+)
+
+@Immutable
+@Serializable
+data class RequestClarification(
+    val id: String = "",
+    val question: String = "",
+    val answer: String? = null,
+    val status: String = "pending",
+    val error: String? = null,
+    val createdAt: String = "",
+    val answeredAt: String? = null,
+)
+
+@Immutable
+@Serializable
+data class MessageQuote(
+    val runId: String = "",
+    val role: String = "assistant",
+    val author: String = "",
+    val text: String = "",
+)
+
+@Immutable
+@Serializable
+data class ChannelTurnSpec(
+    val status: String? = null,
+)
+
+@Immutable
+@Serializable
+data class ScriptDecisionOption(
+    val id: String = "",
+    val label: String = "",
+    val description: String? = null,
+    val style: String? = null,
+)
+
+@Immutable
+@Serializable
+data class ScriptDecision(
+    val id: String = "",
+    val ref: String? = null,
+    val kind: String = "decision",
+    val title: String = "",
+    val body: String? = null,
+    val source: String? = null,
+    val options: List<ScriptDecisionOption>? = null,
+    val status: String = "pending",
+    val allow: Boolean? = null,
+    val selected: String? = null,
+    val note: String? = null,
+    val createdAt: String = "",
+    val answeredAt: String? = null,
+    val expiresAt: String? = null,
+)
+
+@Serializable
+data class ScriptDecisionAnswer(
+    val allow: Boolean,
+    val selected: String? = null,
+    val note: String? = null,
 )
 
 @Immutable
@@ -1135,6 +1231,7 @@ data class ArchiveRecord(
     val localOnly: Boolean? = null,
     val archived: Boolean? = null,
     val source: String? = null,
+    val channel: String? = null,
     val delegationSender: DelegationSenderSpec? = null,
     val backgroundOnly: Boolean? = null,
     val parentRunId: String? = null,
@@ -1147,8 +1244,29 @@ data class ArchiveRecord(
     val delegationAgentId: String? = null,
     val subagentId: String? = null,
     val evidences: List<SessionEvidence>? = null,
+    val quote: MessageQuote? = null,
+    val autoRetryAt: String? = null,
+    val autoRetryCount: Int? = null,
+    val autoRetryReason: String? = null,
+    val clarifications: List<RequestClarification>? = null,
+    val channelTurn: ChannelTurnSpec? = null,
 ) {
     val isPrivate: Boolean get() = privateFlag == true
+
+    val canEditSentMessage: Boolean
+        get() = kind == "run" &&
+            channelTurn == null &&
+            superseded != true &&
+            comparisonId.isNullOrEmpty() &&
+            delegationReceipts.isNullOrEmpty() &&
+            status in setOf("completed", "failed", "interrupted", "paused")
+
+    val isNormalUserChat: Boolean
+        get() {
+            if (!channel.isNullOrEmpty() || !taskId.isNullOrEmpty()) return false
+            val raw = source?.trim().orEmpty()
+            return raw.isEmpty() || raw == "user"
+        }
 
     val latestSessionActivity: Pair<String?, Double>
         get() {
@@ -1242,6 +1360,7 @@ data class CommandIntent(
     val steerRunId: String? = null,
     val afterRunIds: List<String>? = null,
     val editRunId: String? = null,
+    val replaceRunId: String? = null,
     val referenceSource: Boolean? = null,
     val allowApprovals: Boolean? = null,
     val permission: String? = null,
@@ -1249,6 +1368,7 @@ data class CommandIntent(
     val selection: ModelSelection? = null,
     val attachmentIds: List<String>? = null,
     val references: List<MessageReference>? = null,
+    val quote: MessageQuote? = null,
     val answer: RequestAnswer? = null,
 ) {
     fun toPeerCommandJson(): JsonObject = when (kind) {
@@ -1262,11 +1382,13 @@ data class CommandIntent(
             steerRunId?.let { put("steerRunId", it) }
             afterRunIds?.let { put("afterRunIds", LeverJson.encodeToJsonElement(it)) }
             editRunId?.let { put("editRunId", it) }
+            replaceRunId?.let { put("replaceRunId", it) }
             referenceSource?.let { put("referenceSource", it) }
             text?.let { put("text", it) }
             selection?.let { put("selection", LeverJson.encodeToJsonElement(it)) }
             attachmentIds?.let { put("attachmentIds", LeverJson.encodeToJsonElement(it)) }
             references?.let { put("references", LeverJson.encodeToJsonElement(it)) }
+            quote?.let { put("quote", LeverJson.encodeToJsonElement(it)) }
             put("commandId", id)
         }
         "answer" -> {
@@ -1423,10 +1545,83 @@ data class PushPreferencesRequest(
 @Serializable
 data class PushTargets(
     val hub: Boolean = false,
+    val cloud: Boolean = false,
     val directHostIds: List<String> = emptyList(),
 ) {
-    val anyAvailable: Boolean get() = hub || directHostIds.isNotEmpty()
+    val anyAvailable: Boolean get() = hub || cloud || directHostIds.isNotEmpty()
 }
+
+@Immutable
+@Serializable
+data class CloudEntitlements(
+    val plan: String = "",
+    val status: String = "",
+    val monthlyRelayBytes: Long = 0,
+    val usedBytesIn: Long = 0,
+    val usedBytesOut: Long = 0,
+)
+
+@Immutable
+@Serializable
+data class CloudDeviceView(
+    val id: String = "",
+    val name: String = "",
+    val platform: String = "",
+    val role: String = "",
+    val isRoot: Boolean = false,
+    val online: Boolean = false,
+    val revokedAt: String? = null,
+    val verifiedEndorsed: Boolean = false,
+    val current: Boolean = false,
+)
+
+@Immutable
+@Serializable
+data class CloudStatusResponse(
+    val enabled: Boolean = false,
+    val signedIn: Boolean = false,
+    val controlPlaneUrl: String = "",
+    val email: String = "",
+    val accountId: String = "",
+    val deviceId: String = "",
+    val registered: Boolean = false,
+    val isRoot: Boolean = false,
+    val endorsed: Boolean = false,
+    val entitlements: CloudEntitlements? = null,
+    val devices: List<CloudDeviceView> = emptyList(),
+)
+
+@Immutable
+@Serializable
+data class RelayConfigStatus(
+    val enabled: Boolean = false,
+    val endpoint: String = "",
+    val quicPort: Int = 0,
+    val tlsPin: String = "",
+    val hasSecret: Boolean = false,
+    val deviceId: String = "",
+)
+
+@Immutable
+@Serializable
+data class CloudVerifyResponse(
+    val registered: Boolean = false,
+    val isRoot: Boolean = false,
+    val endorsed: Boolean = false,
+    val recoveryKey: String? = null,
+)
+
+@Immutable
+@Serializable
+data class CloudRecoverResponse(
+    val recoveryKey: String? = null,
+)
+
+@Immutable
+@Serializable
+data class CloudSyncResponse(
+    val syncedHosts: Int = 0,
+)
 
 @Immutable
 @Serializable
@@ -1439,6 +1634,8 @@ data class PushNotice(
     val runId: String? = null,
     val requestId: String? = null,
     val kind: String = "",
+    val subKind: String? = null,
+    val noticeId: String? = null,
     val requestKind: String? = null,
     val allowOptionId: String? = null,
     val denyOptionId: String? = null,
@@ -1735,6 +1932,11 @@ data class PeerHistory(
         val createdAgents: List<CreatedAgentRef>? = null,
         val createdTopics: List<CreatedTopicRef>? = null,
         val delegationReceipts: List<DelegationReceiptSpec>? = null,
+        val quote: MessageQuote? = null,
+        val autoRetryAt: String? = null,
+        val autoRetryCount: Int? = null,
+        val autoRetryReason: String? = null,
+        val channel: ChannelTurnSpec? = null,
     ) {
         fun toRecord(): ArchiveRecord = ArchiveRecord(
             kind = "run",
@@ -1772,6 +1974,11 @@ data class PeerHistory(
             createdAgents = createdAgents,
             createdTopics = createdTopics,
             delegationReceipts = delegationReceipts,
+            quote = quote,
+            autoRetryAt = autoRetryAt,
+            autoRetryCount = autoRetryCount,
+            autoRetryReason = autoRetryReason,
+            channelTurn = channel,
             error = error,
             createdAt = createdAt,
             startedAt = startedAt,
@@ -1805,6 +2012,7 @@ data class PeerHistory(
         val allowOnce: RequestAnswer? = null,
         val expiresAt: String? = null,
         val autoAnswered: Boolean? = null,
+        val clarifications: List<RequestClarification>? = null,
     ) {
         fun toRecord(): ArchiveRecord = ArchiveRecord(
             kind = "request",
@@ -1825,6 +2033,7 @@ data class PeerHistory(
             answeredByUserId = answeredByUserId,
             expiresAt = expiresAt,
             autoAnswered = autoAnswered,
+            clarifications = clarifications,
         )
     }
 
@@ -1840,6 +2049,15 @@ data class PeerHistory(
 }
 
 @Serializable
+data class PeerScriptNotification(
+    val id: String = "",
+    val title: String = "",
+    val body: String? = null,
+    val severity: String? = null,
+    val createdAt: String? = null,
+)
+
+@Serializable
 data class PeerSignalEvent(
     val type: String? = null,
     val epoch: String? = null,
@@ -1853,6 +2071,7 @@ data class PeerSignalEvent(
     val readSequence: Long? = null,
     val clearedSequence: Long? = null,
     val sequence: Long? = null,
+    val scriptNotification: PeerScriptNotification? = null,
 )
 
 @Serializable
@@ -1896,6 +2115,7 @@ data class PeerChatStreamEvent(
     val run: PeerHistory.Run? = null,
     val request: PeerHistory.Request? = null,
     val conversation: PeerIndex.Session? = null,
+    val scriptNotification: PeerScriptNotification? = null,
 )
 
 @Serializable

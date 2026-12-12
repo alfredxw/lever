@@ -93,8 +93,20 @@ fun TopicDetailScreen(
     var inspectingEvidence by remember { mutableStateOf<SessionEvidence?>(null) }
     var showPinEvidence by remember { mutableStateOf(false) }
     var externalPrompt by remember { mutableStateOf<Pair<Long, String>?>(null) }
+    var quotedMessage by remember(route.deviceId, route.chatId, route.topicId) { mutableStateOf<MessageQuote?>(null) }
+    var editingSentRun by remember(route.deviceId, route.chatId, route.topicId) { mutableStateOf<ArchiveRecord?>(null) }
+    var forwardQuote by remember { mutableStateOf<MessageQuote?>(null) }
+    var showRenameDialog by remember { mutableStateOf(false) }
+    var isLaunchingNewTopic by remember(route.deviceId, route.chatId, route.topicId) { mutableStateOf(false) }
+    val worksState by store.worksStore.state.collectAsState()
+    val sessionWatches = remember(worksState.automationsByDevice, route.deviceId, route.topicId) {
+        store.worksStore.sessionWatches(route.deviceId, route.topicId)
+    }
+    val canMutatePeer = device?.online != false && device?.node?.readOnlyFs != true
     val evidences = topic?.evidences.orEmpty()
     val canEditEvidences = agent?.archived != true
+    val canLaunchNewTopic = agent?.archived != true
+    val agentName = agent?.title?.takeIf { it.isNotBlank() } ?: L("助手", "Agent")
 
     BackHandler { store.closeTopic() }
 
@@ -102,7 +114,16 @@ fun TopicDetailScreen(
 
     val runs = topic?.runs.orEmpty()
 
-    val draftKey = "${route.deviceId}|topic|${route.topicId}"
+    val (newTopicChatId, newTopicIsPrivate) = store.resolveNewTopicDestination(
+        deviceId = route.deviceId,
+        agentId = route.agentId,
+        currentChatId = route.chatId,
+        currentIsPrivate = route.isPrivate,
+    )
+    val replyDraftKey = "${route.deviceId}|topic|${route.topicId}"
+    val newTopicDraftKey = newTopicChatId?.let { "${route.deviceId}|chat|$it" } ?: "${route.deviceId}|draft|${route.agentId}"
+    val activeDraftKey = if (isLaunchingNewTopic) newTopicDraftKey else replyDraftKey
+    val otherModeHasDraft = state.composerDrafts[if (isLaunchingNewTopic) replyDraftKey else newTopicDraftKey]?.hasInput == true
 
     val linkContext = remember(device, route.agentId, agent?.workspaceRoots, agent?.primaryRootId) {
         ChatLinkContext(
@@ -130,6 +151,11 @@ fun TopicDetailScreen(
             device = device,
             showDrawerUnreadDot = false,
             isPinned = topic?.isPinned ?: false,
+            onRename = if (canMutatePeer) {
+                { showRenameDialog = true }
+            } else {
+                null
+            },
             onTogglePin = {
                 if (topic != null) {
                     store.togglePinTopic(route.deviceId, topic.id, topic.isPinned, topic.pinnedAt)
@@ -160,6 +186,20 @@ fun TopicDetailScreen(
                 canEdit = canEditEvidences,
                 onSelect = { inspectingEvidence = it },
                 onAdd = { showPinEvidence = true },
+            )
+        }
+
+        if (sessionWatches.isNotEmpty()) {
+            SessionWatchBar(
+                deviceId = route.deviceId,
+                watches = sessionWatches,
+                readOnly = device?.node?.readOnlyFs == true || device?.node?.accessLevel != "admin",
+                worksStore = store.worksStore,
+                onOpenAutomations = {
+                    store.closeTopic()
+                    store.closeChat()
+                    store.selectTab(MainTab.AUTOMATIONS)
+                },
             )
         }
 
@@ -497,6 +537,45 @@ fun TopicDetailScreen(
                         } else {
                             null
                         },
+                        agentName = agentName,
+                        canEditSent = agent?.archived != true && topic?.activeRun == null && canMutatePeer,
+                        onClarifyRequest = if (canMutatePeer) {
+                            { req, question ->
+                                store.clarifyRequest(
+                                    deviceId = route.deviceId,
+                                    chatId = route.chatId,
+                                    isPrivate = route.isPrivate,
+                                    requestId = req.id,
+                                    question = question,
+                                )
+                            }
+                        } else {
+                            null
+                        },
+                        onCancelAutoRetry = if (canMutatePeer) {
+                            { targetRun ->
+                                scope.launch {
+                                    store.cancelAutoRetry(route.deviceId, route.chatId, route.isPrivate, targetRun.id)
+                                        .onFailure { store.showBanner(it.message ?: L("取消重试失败", "Failed to cancel retry")) }
+                                }
+                            }
+                        } else {
+                            null
+                        },
+                        onQuote = if (agent?.archived != true) {
+                            { q ->
+                                editingSentRun = null
+                                quotedMessage = q
+                            }
+                        } else {
+                            null
+                        },
+                        onForward = { q -> forwardQuote = q },
+                        onEditSent = { targetRun ->
+                            isLaunchingNewTopic = false
+                            editingSentRun = targetRun
+                            quotedMessage = targetRun.quote
+                        },
                     )
                 }
                 item(key = "topic-bottom") { Spacer(Modifier.height(8.dp)) }
@@ -512,7 +591,7 @@ fun TopicDetailScreen(
             )
         }
 
-        if (queued.isNotEmpty()) {
+        if (!isLaunchingNewTopic && queued.isNotEmpty()) {
             QueuedRunsBanner(
                 queuedRuns = queued,
                 queuePaused = topic?.queuePaused == true,
@@ -529,35 +608,206 @@ fun TopicDetailScreen(
         ComposerBar(
             deviceId = route.deviceId,
             agentId = route.agentId,
-            chatId = route.chatId,
-            draftKey = draftKey,
+            chatId = if (isLaunchingNewTopic) newTopicChatId else route.chatId,
+            isPrivate = if (isLaunchingNewTopic) newTopicIsPrivate else route.isPrivate,
+            draftKey = activeDraftKey,
             isChatComposer = false,
-            initialDraft = state.composerDrafts[draftKey],
+            initialDraft = state.composerDrafts[activeDraftKey],
             externalPrompt = externalPrompt,
+            quotedMessage = quotedMessage,
+            onClearQuote = { quotedMessage = null },
+            editingSentRun = editingSentRun,
+            onCancelEditSent = {
+                editingSentRun = null
+                quotedMessage = null
+            },
+            isLaunchingNewTopic = isLaunchingNewTopic,
+            hasOtherModeDraft = otherModeHasDraft,
+            newTopicAgentName = agentName,
+            onToggleNewTopic = if (canLaunchNewTopic) {
+                { isLaunchingNewTopic = !isLaunchingNewTopic }
+            } else {
+                null
+            },
             providers = state.providersByDevice[route.deviceId].orEmpty(),
             skills = state.skillsByDevice[route.deviceId].orEmpty(),
-            defaultProviderId = topic?.provider ?: agent?.provider,
-            defaultModelId = topic?.model ?: agent?.model,
-            defaultEffort = topic?.effort ?: agent?.effort,
-            defaultSpeed = topic?.speed ?: agent?.resolvedSpeed,
-            defaultPermission = topic?.permission ?: agent?.permission,
-            activeRun = topic?.activeRun,
+            defaultProviderId = if (isLaunchingNewTopic) agent?.provider else (topic?.provider ?: agent?.provider),
+            defaultModelId = if (isLaunchingNewTopic) agent?.model else (topic?.model ?: agent?.model),
+            defaultEffort = if (isLaunchingNewTopic) agent?.effort else (topic?.effort ?: agent?.effort),
+            defaultSpeed = if (isLaunchingNewTopic) agent?.resolvedSpeed else (topic?.speed ?: agent?.resolvedSpeed),
+            defaultPermission = if (isLaunchingNewTopic) agent?.permission else (topic?.permission ?: agent?.permission),
+            activeRun = if (isLaunchingNewTopic) null else topic?.activeRun,
             store = store,
             onSend = { text, _, attachments, selection ->
-                scope.launch { anchor.scrollToBottom(animated = true) }
-                store.sendMessage(
-                    deviceId = route.deviceId,
-                    agentId = route.agentId,
-                    chatId = route.chatId,
-                    isPrivate = route.isPrivate,
-                    mode = SendTargetMode.TopicReply(route.topicId),
-                    text = text,
-                    attachments = attachments,
-                    selection = selection,
-                )
+                val activeSentEdit = editingSentRun
+                val activeQuote = quotedMessage
+                editingSentRun = null
+                quotedMessage = null
+                if (activeSentEdit != null) {
+                    scope.launch { anchor.scrollToBottom(animated = true) }
+                    store.sendMessage(
+                        deviceId = route.deviceId,
+                        agentId = route.agentId,
+                        chatId = route.chatId,
+                        isPrivate = route.isPrivate,
+                        mode = SendTargetMode.TopicReply(route.topicId),
+                        text = text,
+                        attachments = attachments,
+                        quote = activeQuote,
+                        selection = selection,
+                        replaceRunId = activeSentEdit.id,
+                    )
+                } else if (isLaunchingNewTopic) {
+                    val originTopicId = route.topicId
+                    val targetChatId = newTopicChatId
+                    val targetIsPrivate = newTopicIsPrivate
+                    val sourceDraftKey = newTopicDraftKey
+                    store.sendMessage(
+                        deviceId = route.deviceId,
+                        agentId = route.agentId,
+                        chatId = targetChatId,
+                        isPrivate = targetIsPrivate,
+                        mode = SendTargetMode.NewTopic,
+                        text = text,
+                        attachments = attachments,
+                        quote = activeQuote,
+                        selection = selection,
+                        onSent = { createdChatId, createdTopicId ->
+                            isLaunchingNewTopic = false
+                            val stillInOrigin = store.state.value.activeTopicRoute?.topicId == originTopicId
+                            if (stillInOrigin && createdChatId != null && createdTopicId != null) {
+                                if (createdChatId == route.chatId && targetIsPrivate == route.isPrivate) {
+                                    store.openTopic(route.copy(chatId = createdChatId, topicId = createdTopicId))
+                                } else {
+                                    store.openChat(
+                                        ChatRoute(
+                                            deviceId = route.deviceId,
+                                            agentId = route.agentId,
+                                            chatId = createdChatId,
+                                            isPrivate = targetIsPrivate,
+                                            initialTopicId = createdTopicId,
+                                        ),
+                                    )
+                                }
+                            } else {
+                                store.showBanner(L("已创建新话题", "New topic created"))
+                            }
+                        },
+                        onError = {
+                            store.saveDraft(
+                                sourceDraftKey,
+                                ComposerDraft(
+                                    text = text,
+                                    composeNewTopic = true,
+                                    attachments = attachments.map { PersistedDraftAttachment(it.id, it.name, it.isImage, it) },
+                                ),
+                            )
+                        },
+                    )
+                } else {
+                    scope.launch { anchor.scrollToBottom(animated = true) }
+                    store.sendMessage(
+                        deviceId = route.deviceId,
+                        agentId = route.agentId,
+                        chatId = route.chatId,
+                        isPrivate = route.isPrivate,
+                        mode = SendTargetMode.TopicReply(route.topicId),
+                        text = text,
+                        attachments = attachments,
+                        quote = activeQuote,
+                        selection = selection,
+                    )
+                }
             },
-            onStopActiveRun = topic?.activeRun?.let { active ->
-                { store.sendRunAction("stop", route.deviceId, route.chatId, route.isPrivate, active.id) }
+            onSendWithDelivery = { text, _, attachments, selection, delivery, steerRunId ->
+                val activeSentEdit = editingSentRun
+                val activeQuote = quotedMessage
+                editingSentRun = null
+                quotedMessage = null
+                if (activeSentEdit != null) {
+                    scope.launch { anchor.scrollToBottom(animated = true) }
+                    store.sendMessage(
+                        deviceId = route.deviceId,
+                        agentId = route.agentId,
+                        chatId = route.chatId,
+                        isPrivate = route.isPrivate,
+                        mode = SendTargetMode.TopicReply(route.topicId),
+                        text = text,
+                        attachments = attachments,
+                        quote = activeQuote,
+                        selection = selection,
+                        replaceRunId = activeSentEdit.id,
+                    )
+                } else if (isLaunchingNewTopic) {
+                    val originTopicId = route.topicId
+                    val targetChatId = newTopicChatId
+                    val targetIsPrivate = newTopicIsPrivate
+                    val sourceDraftKey = newTopicDraftKey
+                    store.sendMessage(
+                        deviceId = route.deviceId,
+                        agentId = route.agentId,
+                        chatId = targetChatId,
+                        isPrivate = targetIsPrivate,
+                        mode = SendTargetMode.NewTopic,
+                        text = text,
+                        attachments = attachments,
+                        quote = activeQuote,
+                        selection = selection,
+                        onSent = { createdChatId, createdTopicId ->
+                            isLaunchingNewTopic = false
+                            val stillInOrigin = store.state.value.activeTopicRoute?.topicId == originTopicId
+                            if (stillInOrigin && createdChatId != null && createdTopicId != null) {
+                                if (createdChatId == route.chatId && targetIsPrivate == route.isPrivate) {
+                                    store.openTopic(route.copy(chatId = createdChatId, topicId = createdTopicId))
+                                } else {
+                                    store.openChat(
+                                        ChatRoute(
+                                            deviceId = route.deviceId,
+                                            agentId = route.agentId,
+                                            chatId = createdChatId,
+                                            isPrivate = targetIsPrivate,
+                                            initialTopicId = createdTopicId,
+                                        ),
+                                    )
+                                }
+                            } else {
+                                store.showBanner(L("已创建新话题", "New topic created"))
+                            }
+                        },
+                        onError = {
+                            store.saveDraft(
+                                sourceDraftKey,
+                                ComposerDraft(
+                                    text = text,
+                                    composeNewTopic = true,
+                                    attachments = attachments.map { PersistedDraftAttachment(it.id, it.name, it.isImage, it) },
+                                ),
+                            )
+                        },
+                    )
+                } else {
+                    scope.launch { anchor.scrollToBottom(animated = true) }
+                    store.sendMessage(
+                        deviceId = route.deviceId,
+                        agentId = route.agentId,
+                        chatId = route.chatId,
+                        isPrivate = route.isPrivate,
+                        mode = SendTargetMode.TopicReply(route.topicId),
+                        text = text,
+                        attachments = attachments,
+                        quote = activeQuote,
+                        selection = selection,
+                        delivery = delivery,
+                        steerRunId = steerRunId,
+                    )
+                }
+            },
+            onStopActiveRun = if (isLaunchingNewTopic) {
+                null
+            } else {
+                topic?.activeRun?.let { active ->
+                    { store.sendRunAction("stop", route.deviceId, route.chatId, route.isPrivate, active.id) }
+                }
             },
         )
     }
@@ -568,6 +818,9 @@ fun TopicDetailScreen(
             canEdit = canEditEvidences,
             onDismiss = { inspectingEvidence = null },
             onFillPrompt = { prompt ->
+                if (isLaunchingNewTopic) {
+                    isLaunchingNewTopic = false
+                }
                 externalPrompt = System.currentTimeMillis() to prompt
             },
             onUpdateStatus = { nextStatus ->
@@ -631,6 +884,34 @@ fun TopicDetailScreen(
                     onOpenWorkspace(device, route.agentId, agent?.workspaceRoots.orEmpty(), agent?.primaryRootId, null)
                 }
             },
+        )
+    }
+
+    if (showRenameDialog) {
+        RenameConversationDialog(
+            initialTitle = topic?.title.orEmpty(),
+            isTopic = true,
+            onDismiss = { showRenameDialog = false },
+            onSave = { nextTitle ->
+                store.renameConversation(
+                    deviceId = route.deviceId,
+                    chatId = route.chatId,
+                    isPrivate = route.isPrivate,
+                    topicId = route.topicId,
+                    title = nextTitle,
+                )
+            },
+        )
+    }
+
+    forwardQuote?.let { q ->
+        ForwardMessageSheet(
+            sourceDeviceId = route.deviceId,
+            sourceAgentId = route.agentId,
+            sourceChatId = route.chatId,
+            quote = q,
+            store = store,
+            onDismiss = { forwardQuote = null },
         )
     }
     }
