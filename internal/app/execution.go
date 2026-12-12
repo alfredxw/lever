@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
-	"database/sql/driver"
 	"errors"
 	"fmt"
 	"io"
@@ -21,10 +20,9 @@ import (
 	"lever/internal/analytics"
 	"lever/internal/model"
 	"lever/internal/provider"
+	"lever/internal/sqlitedb"
 	"lever/internal/store"
 	"lever/internal/workspace"
-	"modernc.org/sqlite"
-	sqlite3 "modernc.org/sqlite/lib"
 )
 
 const (
@@ -90,25 +88,7 @@ type execution struct {
 }
 
 func isTransientStoreError(err error) bool {
-	if errors.Is(err, driver.ErrBadConn) {
-		return true
-	}
-	var failure *sqlite.Error
-	if !errors.As(err, &failure) {
-		return false
-	}
-	switch failure.Code() & 0xff {
-	case sqlite3.SQLITE_BUSY,
-		sqlite3.SQLITE_LOCKED,
-		sqlite3.SQLITE_IOERR,
-		sqlite3.SQLITE_CANTOPEN,
-		sqlite3.SQLITE_PROTOCOL,
-		sqlite3.SQLITE_FULL,
-		sqlite3.SQLITE_READONLY:
-		return true
-	default:
-		return false
-	}
+	return sqlitedb.IsTransientError(err)
 }
 
 func writeWithRetry(ctx context.Context, s *store.Store, fn func(*sql.Tx) error) error {
@@ -163,13 +143,12 @@ func (e *execution) syncCheckpointsLocked(now time.Time) {
 }
 
 func (e *execution) providerInput(run model.Run) provider.Input {
-	sb := e.app.currentSandboxSettings(e.ctx)
 	input := provider.Input{
 		Provider: e.provider, Session: e.session, Profile: e.profile, ProfileUpdatedAt: e.profileUpdatedAt,
 		Skills: e.skills, RunID: run.ID, Text: runPrompt(run),
 		Assets: filepath.Join(e.app.Store.Dir, "sessions", e.session.ID), Selection: run.Selection,
 		References: run.References, Steers: e.steers, Recovery: e.recovery, ChannelPrompt: run.ChannelPrompt,
-		AgentSandbox: sb.AgentSandbox, LeverDataDir: e.app.Store.Dir,
+		LeverDataDir: e.app.Store.Dir,
 	}
 	if run.Task != nil && !e.app.isReadOnlyRun(e.ctx, e.provider, e.session.Scope, run) {
 		input.TaskPrompt = "This turn is assigned a Lever task. Run `lever task complete` when you have delivered the original assigned task. Leave it open for progress updates, unrelated follow-ups, outstanding input or work, or a review requested by the user."

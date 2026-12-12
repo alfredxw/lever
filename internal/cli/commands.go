@@ -29,6 +29,7 @@ const UsageText = `Usage: lever [server flags]
        lever serve [--listen HOST:PORT] [--advertise HOST:PORT] [--stdio] [--json]
        lever version [--json|--short]
        lever agent list|get|create|update [flags]
+       lever project list|get|create|update|delete [flags]
        lever providers list|models [flags]
        lever chat list|create|send [flags]
        lever topic list|create [flags]
@@ -62,6 +63,8 @@ func RunWithInput(args []string, dataDir string, in io.Reader, out, errOut io.Wr
 		return true, runRemote(args[1:], dataDir, in, out, errOut)
 	case "agent":
 		return true, runAgent(args[1:], dataDir, in, out, errOut)
+	case "project", "projects":
+		return true, runProject(args[1:], dataDir, in, out, errOut)
 	case "providers":
 		return true, runProviders(args[1:], dataDir, out, errOut)
 	case "automations":

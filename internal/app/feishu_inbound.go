@@ -345,68 +345,14 @@ func (a *App) receiveChannelMessage(ctx context.Context, r *channelRuntime, m pl
 	hasText := strings.TrimSpace(m.Text) != ""
 	mentioned := isGroup && isFeishuBotMentioned(cfg, m)
 	agentID := cfg.effectiveAgentID()
-	hasActivePair := false
-	if p, ok := f.pairs[cfg.ID]; ok && p.code != "" && time.Now().Before(p.expires) {
-		hasActivePair = true
-	}
-
-	// 3b. Direct message auto-binding: when no admin/owner is bound yet under default
-	// admin-only DM policy (and no explicit /pair session is active), the first human
-	// DM directly binds the sender as admin & owner without manual /pair.
-	justAutoBound := false
-	if !isGroup && hasText && m.SenderType == "user" && !hasActivePair && cfg.Binding.ID == "" && len(s.Admins) == 0 && s.DMAccess == "admin" {
-		updated := cfg
-		updated.Settings.Admins = append(slices.Clone(updated.Settings.Admins), m.UserID)
-		normalizeFeishuSettings(&updated.Settings)
-		ownerName := a.cachedFeishuUserNameLocked(cfg.ID, m.UserID)
-		if ownerName == "" {
-			ownerName = "DM"
-		}
-		updated.Binding = channelBinding{
-			ID:     ID(),
-			Name:   ownerName,
-			UserID: m.UserID,
-			ChatID: m.ChatID,
-			Tenant: m.Tenant,
-			Paused: !updated.Enabled,
-		}
-		bots := append([]feishuBotConfig(nil), f.bots...)
-		err := a.Store.Write(ctx, func(tx *sql.Tx) error {
-			if agentID != "" {
-				if err := bindFeishuDMTarget(ctx, tx, &updated, agentID); err != nil {
-					return err
-				}
-			}
-			bots[idx] = updated
-			return saveFeishuBots(ctx, tx, bots)
-		})
-		if err != nil {
-			slog.Warn("could not auto-bind Feishu DM admin", "bot", cfg.ID, "error", err)
-			a.mu.Unlock()
-			return nil
-		}
-		f.bots = bots
-		cfg = updated
-		b = updated.Binding
-		s = updated.Settings
-		justAutoBound = true
-		a.pruneFeishuAccessRequestsLocked(cfg.ID, m.UserID)
-		a.scheduleFeishuUserHydrationLocked(r, []string{m.UserID}, true)
-		slog.Info("auto-bound Feishu bot admin from direct DM", "bot", cfg.ID, "user", m.UserID)
-	}
 
 	// 4. Bot must be bound to an Agent.
 	if agentID == "" {
 		a.mu.Unlock()
 		slog.Warn("rejected Feishu message: no agent bound", "bot", cfg.ID, "chatType", m.ChatType)
 		if hasText && m.SenderType == "user" && (!isGroup || mentioned) {
-			if justAutoBound {
-				a.replyFeishuNotice(r, m.ID, "no-agent",
-					"已自动将你绑定为管理员，但此机器人尚未绑定接收消息的 Agent，请在 Lever 中选择对应 Agent 后即可开始对话。\nYou have been bound as admin automatically, but no Agent is selected yet. Choose an Agent in Lever to start chatting.")
-			} else {
-				a.replyFeishuNotice(r, m.ID, "no-agent",
-					"此机器人尚未绑定接收消息的 Agent，请在 Lever 中选择对应 Agent 后重试。\nNo Agent is bound to this bot yet. Select a target Agent in Lever and try again.")
-			}
+			a.replyFeishuNotice(r, m.ID, "no-agent",
+				"此机器人尚未绑定接收消息的 Agent，请在 Lever 中选择对应 Agent 后重试。\nNo Agent is bound to this bot yet. Select a target Agent in Lever and try again.")
 		}
 		return nil
 	}
@@ -424,10 +370,14 @@ func (a *App) receiveChannelMessage(ctx context.Context, r *channelRuntime, m pl
 				a.scheduleFeishuUserHydrationLocked(r, []string{m.UserID}, false)
 			}
 			noAdminConfigured := cfg.Binding.ID == "" && len(s.Admins) == 0 && (s.DMAccess == "admin" || (s.DMAccess == "whitelist" && len(s.DMWhitelist) == 0))
+			dmAccess := s.DMAccess
 			a.mu.Unlock()
-			slog.Info("rejected Feishu DM: unauthorized sender", "bot", cfg.ID, "dmAccess", s.DMAccess, "hasAdmins", len(s.Admins) > 0, "paired", cfg.Binding.ID != "")
+			slog.Info("rejected Feishu DM: unauthorized sender", "bot", cfg.ID, "dmAccess", dmAccess, "hasAdmins", len(s.Admins) > 0, "paired", cfg.Binding.ID != "")
 			if m.SenderType == "user" {
-				if noAdminConfigured {
+				if noAdminConfigured && dmAccess == "admin" {
+					a.replyFeishuNotice(r, m.ID, "dm-denied",
+						"此机器人尚未授权管理员，已向 Lever 提交访问申请，请在 Lever 中批准或使用 /pair 配对（你的 Open ID: "+m.UserID+"）。\nNo admin is authorized for this bot yet. Approve the access request in Lever or pair via /pair (your Open ID: "+m.UserID+").")
+				} else if noAdminConfigured {
 					a.replyFeishuNotice(r, m.ID, "dm-denied",
 						"暂无私聊权限：白名单为空，请在 Lever 中搜索联系人授权或调整「私聊调用权限」（你的 Open ID: "+m.UserID+"）。\nNo DM access: allowlist is empty. Authorize a contact or update DM access in Lever (your Open ID: "+m.UserID+").")
 				} else {

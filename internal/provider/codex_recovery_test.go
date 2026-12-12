@@ -50,3 +50,21 @@ func TestCodexRecoveryAllowsFailedTurnContinuation(t *testing.T) {
 		t.Fatal("failed turn continuation rejected confirmed failed turn")
 	}
 }
+
+func TestCodexRecoveryMatchesRunIDWhenNativeTurnIDEmpty(t *testing.T) {
+	empty := ""
+	turn := object{
+		"id":          "turn-1",
+		"status":      "failed",
+		"completedAt": float64(123),
+		"items": []any{
+			object{"type": "userMessage", "clientId": "run-123"},
+		},
+	}
+	if !matchesCodexRecoveryTurn(turn, Input{RunID: "run-123", Recovery: &Recovery{NativeTurnID: &empty, Continue: true}}) {
+		t.Fatal("expected empty NativeTurnID pointer to fall back to matching clientId")
+	}
+	if matchesCodexRecoveryTurn(turn, Input{RunID: "other-run", Recovery: &Recovery{NativeTurnID: &empty, Continue: true}}) {
+		t.Fatal("unexpected match for unrelated clientId")
+	}
+}

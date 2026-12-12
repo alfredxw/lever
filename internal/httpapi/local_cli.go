@@ -565,6 +565,77 @@ FROM agents WHERE json_extract(data,'$.archived') IS NOT 1 ORDER BY json_extract
 		v, err := a.SaveAgent(r.Context(), v)
 		respond(w, v, err)
 	})
+
+	// Shared project management CLI routes.
+	mux.HandleFunc("GET /projects", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireOperatorAuth(w, r, requireExec, "Project management requires a local operator") {
+			return
+		}
+		items, err := a.Projects(r.Context())
+		respond(w, items, err)
+	})
+	mux.HandleFunc("GET /projects/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireOperatorAuth(w, r, requireExec, "Project management requires a local operator") {
+			return
+		}
+		project, err := store.Get[model.Project](r.Context(), a.Store.DB, "SELECT data FROM projects WHERE id=?", r.PathValue("id"))
+		respond(w, project, err)
+	})
+	mux.HandleFunc("POST /projects", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireOperatorAuth(w, r, requireExec, "Project management requires a local operator") {
+			return
+		}
+		var v model.Project
+		if err := read(w, r, &v); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		if v.ID != "" {
+			respond(w, nil, &app.Error{Status: http.StatusBadRequest, Message: "Use PUT to edit a project"})
+			return
+		}
+		if !s.requireOperatorWriteApproval(w, r, app.CLIAccessAction{
+			Title:  "Create Lever Project",
+			Detail: fmt.Sprintf("Create shared project %q", strings.TrimSpace(v.Name)),
+		}) {
+			return
+		}
+		v, err := a.SaveProject(r.Context(), v)
+		respond(w, v, err)
+	})
+	mux.HandleFunc("PUT /projects/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireOperatorAuth(w, r, requireExec, "Project management requires a local operator") {
+			return
+		}
+		var v model.Project
+		if err := read(w, r, &v); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		v.ID = r.PathValue("id")
+		if !s.requireOperatorWriteApproval(w, r, app.CLIAccessAction{
+			Title:  "Update Lever Project",
+			Detail: fmt.Sprintf("Update shared project %s (%q)", v.ID, strings.TrimSpace(v.Name)),
+		}) {
+			return
+		}
+		v, err := a.SaveProject(r.Context(), v)
+		respond(w, v, err)
+	})
+	mux.HandleFunc("DELETE /projects/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireOperatorAuth(w, r, requireExec, "Project management requires a local operator") {
+			return
+		}
+		id := r.PathValue("id")
+		if !s.requireOperatorWriteApproval(w, r, app.CLIAccessAction{
+			Title:  "Delete Lever Project",
+			Detail: fmt.Sprintf("Delete shared project %s", id),
+		}) {
+			return
+		}
+		respond(w, map[string]bool{"deleted": true}, a.DeleteProject(r.Context(), id))
+	})
+
 	mux.HandleFunc("GET /providers", func(w http.ResponseWriter, r *http.Request) {
 		if !s.requireOperatorAuth(w, r, requireExec, "Provider queries require a local operator") {
 			return

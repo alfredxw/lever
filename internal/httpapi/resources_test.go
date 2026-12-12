@@ -14,7 +14,7 @@ import (
 	"lever/internal/cli"
 	"lever/internal/model"
 	"lever/internal/plugin/builtin/larkx"
-	_ "modernc.org/sqlite"
+	_ "lever/internal/sqlitedb"
 )
 
 func seedHTTPArchiveDB(t *testing.T, archiveDir string, now int64) {

@@ -13,6 +13,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"lever/internal/model"
 )
 
 // A small parent fixture using the inbox and subagent records written by agy 1.5.12+.
@@ -699,4 +701,89 @@ func TestAntigravityDetachedSubagentNestedGrandchildStaysRunning(t *testing.T) {
 	if outcomes["launch"].status != "reported" {
 		t.Fatalf("expected child to report once grandchild finished, got %+v", outcomes["launch"])
 	}
+}
+
+func TestAntigravityDetachedSubagentRetainsMainReplyBeforeFollowupTool(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newAntigravityChildFixture(t)
+		p := startAntigravityPrompt(t)
+		p.runtime.background.childProbe = f.store.watchSubagents("test-session")
+
+		f.declare(1, "sub-1", "researcher-1", "SUBAGENT_STATE_ALIVE")
+		f.declare(2, "sub-2", "researcher-2", "SUBAGENT_STATE_ALIVE")
+		p.tool("sub-1", "other", "Run invoke_subagent", "in_progress")
+		p.completeTool("sub-1")
+		p.tool("sub-2", "other", "Run invoke_subagent", "in_progress")
+		p.completeTool("sub-2")
+		p.endPrompt()
+		p.settle()
+		p.checkRunning()
+
+		// Subagent 1 finishes first; parent checks one detail (commentary + tool),
+		// then emits the main recommendation while subagent 2 is still scanning.
+		f.report(4, "researcher-1", "test-session", "ADE sandbox survey complete.")
+		p.settle()
+		p.checkRunning()
+
+		p.message("Checking one detail.")
+		time.Sleep(20 * time.Millisecond)
+		p.tool("read-1", "read", "Read docs/sandbox.md", "in_progress")
+		p.completeTool("read-1")
+		p.message("Main recommendation: Route 1.")
+		p.settle()
+		p.checkRunning()
+
+		// Subagent 2 finishes later; parent wakes up, reads a file, and posts an addendum.
+		f.report(6, "researcher-2", "test-session", "Found botmux/docs-site/docs/zh/sandbox.md.")
+		p.settle()
+		p.checkRunning()
+
+		p.tool("read-botmux", "read", "Read botmux/docs-site/docs/zh/sandbox.md", "in_progress")
+		p.completeTool("read-botmux")
+		p.message("Additional Botmux Linux evidence confirms Route 1 above.")
+		p.settle()
+		p.checkResult(nil)
+
+		var commentary, mainReply, addendum model.Item
+		ordered := make([]model.Item, 0, len(p.sink.byID))
+		seen := map[string]bool{}
+		for _, item := range p.sink.items {
+			if seen[item.ID] {
+				continue
+			}
+			seen[item.ID] = true
+			latest := p.sink.byID[item.ID]
+			ordered = append(ordered, latest)
+			switch latest.Text {
+			case "Checking one detail.":
+				commentary = latest
+			case "Main recommendation: Route 1.":
+				mainReply = latest
+			case "Additional Botmux Linux evidence confirms Route 1 above.":
+				addendum = latest
+			}
+		}
+		if commentary.ID == "" || commentary.Phase == model.ItemPhaseFinal {
+			t.Fatalf("pre-tool commentary must not be marked final: %+v", commentary)
+		}
+		if mainReply.ID == "" || mainReply.Phase != model.ItemPhaseFinal {
+			t.Fatalf("expected main reply before subagent 2 follow-up tool marked final: %+v", mainReply)
+		}
+		if addendum.ID == "" || addendum.Phase != model.ItemPhaseFinal {
+			t.Fatalf("expected follow-up addendum marked final: %+v", addendum)
+		}
+
+		// Verify completed-run folding retains both final-phase replies while collapsing commentary + tools.
+		run := model.Run{ID: "run-subagent-final", Status: "completed", Items: ordered}
+		run.DeferCompletedSteps()
+		var keptTexts []string
+		for _, item := range run.Items {
+			if item.Kind == "text" {
+				keptTexts = append(keptTexts, item.Text)
+			}
+		}
+		if len(keptTexts) != 2 || keptTexts[0] != mainReply.Text || keptTexts[1] != addendum.Text {
+			t.Fatalf("expected DeferCompletedSteps to keep [mainReply, addendum], got %v (all=%+v)", keptTexts, run.Items)
+		}
+	})
 }

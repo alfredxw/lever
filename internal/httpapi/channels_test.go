@@ -168,6 +168,19 @@ func TestFeishuChannelPrivateChatDelivery(t *testing.T) {
 	if channel.ChatID != "" || channel.OwnerName != "" {
 		t.Fatal("binding still active", channel)
 	}
+	// After unbinding DM (with Admins still empty), an unauthenticated DM must be rejected
+	// rather than silently hijacking admin ownership or executing the Agent.
+	feishu.event(socket, appID, "post-unbind-attacker", "oc_attacker", "ou_attacker", "p2p", "user", "hijack attempt")
+	postUnbindReply := feishu.nextPost()
+	if postUnbindReply.parent != "post-unbind-attacker" || !strings.Contains(postUnbindReply.text, "ou_attacker") || strings.Contains(postUnbindReply.text, "hijack attempt") {
+		t.Fatalf("expected post-unbind DM rejection without execution, got %+v", postUnbindReply)
+	}
+	channel = feishu.waitChannel(f, func(c model.ChannelView) bool {
+		return len(c.Bots) == 1 && !c.Bots[0].Paired && len(c.Bots[0].Settings.Admins) == 0 && len(c.Bots[0].PendingRequests) == 1
+	})
+	if channel.Bots[0].PendingRequests[0].OpenID != "ou_attacker" {
+		t.Fatalf("expected pending request for ou_attacker, got %+v", channel.Bots[0].PendingRequests)
+	}
 	f.request("GET", "/chats/"+chatID, nil, 200, nil)
 }
 
@@ -1275,18 +1288,37 @@ func TestFeishuDirectMessageBindAndContactSearch(t *testing.T) {
 	})
 	botID := view.Bots[0].ID
 
-	// 2. First normal DM message directly binds the sender as admin & paired owner (no /pair needed!)
-	// and immediately gets an Agent reply.
-	feishu.event(sock, appID, "direct-dm-1", "oc_first_dm", "ou_first", "p2p", "user", "hello without pair")
+	// 2. Unauthenticated first DM MUST NOT auto-bind as admin or execute the Agent;
+	// instead it is denied and recorded as a pending access request requiring local approval in Lever.
+	feishu.event(sock, appID, "direct-dm-0", "oc_first_dm", "ou_first", "p2p", "user", "unauthorized first dm")
+	unauthReply := feishu.nextPost()
+	if unauthReply.parent != "direct-dm-0" || !strings.Contains(unauthReply.text, "ou_first") || strings.Contains(unauthReply.text, "unauthorized first dm") {
+		t.Fatalf("expected unauthorized DM rejection without agent execution, got %+v", unauthReply)
+	}
+	view = feishu.waitChannel(f, func(c model.ChannelView) bool {
+		return len(c.Bots) == 1 && !c.Bots[0].Paired && len(c.Bots[0].Settings.Admins) == 0 && len(c.Bots[0].PendingRequests) == 1 && c.Bots[0].PendingRequests[0].OpenID == "ou_first"
+	})
+
+	// 2b. Local Lever owner explicitly grants admin via access-requests; the approved admin's
+	// next DM then captures the DM binding and executes normally.
+	f.request("POST", "/channels/feishu/bots/"+botID+"/access-requests", model.FeishuAccessRequestInput{
+		OpenID: "ou_first",
+		Action: "grant_admin",
+	}, 200, &view)
+	adminNotice := feishu.nextPost()
+	if adminNotice.parent != "oc_first_dm" {
+		t.Fatalf("expected admin grant notice, got %+v", adminNotice)
+	}
+	feishu.event(sock, appID, "direct-dm-1", "oc_first_dm", "ou_first", "p2p", "user", "hello after approval")
 	firstReply := feishu.nextPost()
-	if firstReply.parent != "direct-dm-1" || !strings.Contains(firstReply.text, "hello without pair") {
-		t.Fatalf("expected immediate reply after direct DM bind, got %+v", firstReply)
+	if firstReply.parent != "direct-dm-1" || !strings.Contains(firstReply.text, "hello after approval") {
+		t.Fatalf("expected immediate reply after approved admin DM bind, got %+v", firstReply)
 	}
 	view = feishu.waitChannel(f, func(c model.ChannelView) bool {
 		return len(c.Bots) == 1 && c.Bots[0].Paired && len(c.Bots[0].Settings.Admins) == 1 && c.Bots[0].OwnerName == "首条管理员"
 	})
 	if view.Bots[0].Settings.Admins[0] != "ou_first" || view.Bots[0].ChatID == "" {
-		t.Fatalf("expected auto-bound admin and chatId, got %+v", view.Bots[0])
+		t.Fatalf("expected bound admin and chatId, got %+v", view.Bots[0])
 	}
 
 	// 3. Another unauthorized user DMs the now-bound bot -> gets permission-denied reply
@@ -1396,6 +1428,7 @@ func TestFeishuQueueContinuesAfterStopResetAndMultiApproval(t *testing.T) {
 		AgentID:   agent.ID,
 		Settings: &model.FeishuBotSettings{
 			DMAccess:   "admin",
+			Admins:     []string{"ou_admin_q"},
 			DMMode:     "continuous",
 			ReplyStyle: "text",
 		},
@@ -1515,6 +1548,7 @@ func TestFeishuGroupDeliverySurvivesDMAutoBindAndUnbind(t *testing.T) {
 		AgentID:   agent.ID,
 		Settings: &model.FeishuBotSettings{
 			DMAccess:         "admin",
+			Admins:           []string{"ou_first"},
 			DMMode:           "continuous",
 			GroupEnabled:     true,
 			GroupAccess:      "any",
@@ -1602,6 +1636,7 @@ func TestFeishuTransientDeliveryAutoRetryAndManualRetry(t *testing.T) {
 		AgentID:   agent.ID,
 		Settings: &model.FeishuBotSettings{
 			DMAccess:   "admin",
+			Admins:     []string{"ou_retry"},
 			DMMode:     "continuous",
 			ReplyStyle: "text",
 		},
@@ -2183,6 +2218,10 @@ func TestFeishuCardKitStreamingAndThinking(t *testing.T) {
 		AppSecret:   "secret-stream",
 		DisplayName: "Stream Bot",
 		AgentID:     agent.ID,
+		Settings: &model.FeishuBotSettings{
+			DMAccess: "admin",
+			Admins:   []string{"ou_owner"},
+		},
 	}, 200, &view)
 	botID := view.Bots[0].ID
 	if view.Bots[0].Settings.ShowThinking {
@@ -2332,6 +2371,7 @@ func TestFeishuCardKitScopeMissingFallbackToPatch(t *testing.T) {
 			ReplyStyle:   "card",
 			ShowThinking: true,
 			DMAccess:     "admin",
+			Admins:       []string{"ou_owner"},
 		},
 	}, 200, &view)
 	sock := feishu.nextSocket()

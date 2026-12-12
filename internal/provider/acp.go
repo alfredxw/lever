@@ -69,9 +69,10 @@ type acpRuntime struct {
 	imageSeq         int
 	generatedImages  []string
 	firstGeneratedID   string
-	lastTextID         string
-	turnReplyTextID    string
-	textEndedWithEmbed bool
+	lastTextID             string
+	turnReplyTextID        string
+	turnReplyClosedByUsage bool
+	textEndedWithEmbed     bool
 	textID             string
 	textMessageID    string
 	nextMsg          int
@@ -162,10 +163,6 @@ func openACPOptions(ctx context.Context, config model.Provider, cwd string, sink
 	}
 	if spec, ok := agentCLIEnvFromContext(ctx); ok {
 		applyAgentCLIEnv(cmd, spec)
-	}
-	if sb := sandboxInputFromContext(ctx); sb != nil {
-		cleanup := wrapProviderCommand(cmd, *sb)
-		defer cleanup()
 	}
 	c.process, err = device.StartProtocol(cmd, func(w io.Writer, r io.Reader) <-chan struct{} {
 		if c.output != nil {
@@ -610,7 +607,7 @@ func (c *acpRuntime) resetTurnState(config model.Provider, sink Sink, assets, ru
 	c.generatedImages = nil
 	c.firstGeneratedID = ""
 	c.lastTextID = ""
-	c.turnReplyTextID = ""
+	c.clearTurnReply()
 	c.textEndedWithEmbed = false
 	c.textID = ""
 	c.textMessageID = ""
@@ -719,14 +716,14 @@ func runACP(ctx context.Context, in Input, sink Sink) (err error) {
 				cliSpec = &agentCLIEnvSpec{dataDir: dataDir, url: cliURL, token: cliToken}
 			}
 		}
-		openCtx := withSandboxInput(ctx, in)
+		openCtx := ctx
 		var cancelBase context.CancelFunc
 		var detachStartCancel func() bool
 		if poolEnabled {
 			var startBase context.Context
 			startBase, cancelBase = context.WithCancel(context.WithoutCancel(ctx))
 			detachStartCancel = context.AfterFunc(ctx, cancelBase)
-			openCtx = withSandboxInput(startBase, in)
+			openCtx = startBase
 		}
 		if cliSpec != nil {
 			openCtx = withAgentCLIEnv(openCtx, *cliSpec)
@@ -1284,6 +1281,9 @@ func (c *acpRuntime) handle(ctx context.Context, method string, raw json.RawMess
 		var finishErr error
 		if active && sink != nil && len(params.Options) > 0 {
 			_, knownTool := c.tools[string(params.ToolCall.ToolCallId)]
+			if !knownTool && params.SessionId == c.session {
+				c.clearTurnReply()
+			}
 			c.noteAntigravityOutputLocked(knownTool)
 			finishErr = c.finishMessage()
 			if finishErr == nil && c.background != nil {
@@ -1480,6 +1480,9 @@ func (c *acpRuntime) handle(ctx context.Context, method string, raw json.RawMess
 					c.cancel()
 					return nil, acp.NewInternalError(err.Error())
 				}
+				if c.turnReplyTextID != "" {
+					c.turnReplyClosedByUsage = true
+				}
 				c.promptReplyOpen = false
 				c.pendingSteerWaitUsage = false
 				c.background.observe(update.Update, c.tools)
@@ -1501,7 +1504,13 @@ func (c *acpRuntime) handle(ctx context.Context, method string, raw json.RawMess
 			return nil, acp.NewInternalError(err.Error())
 		}
 		if c.background != nil {
-			c.background.observe(update.Update, c.tools)
+			if c.background.observe(update.Update, c.tools) && c.turnReplyClosedByUsage {
+				if err := c.markTurnReplyFinal(); err != nil {
+					c.err = err
+					c.cancel()
+					return nil, acp.NewInternalError(err.Error())
+				}
+			}
 		}
 		return nil, nil
 	default:
@@ -1531,6 +1540,9 @@ func (c *acpRuntime) handleElicitation(ctx context.Context, raw json.RawMessage)
 	sink := c.sink
 	var finishErr error
 	if active && sink != nil {
+		if params.SessionID == "" || params.SessionID == c.session {
+			c.clearTurnReply()
+		}
 		c.noteAntigravityOutputLocked(false)
 		finishErr = c.finishMessage()
 		if finishErr == nil && c.background != nil {
@@ -1920,13 +1932,14 @@ func (c *acpRuntime) update(update acp.SessionUpdate) error {
 		item = c.items[c.textID]
 		messageChanged := messageID != "" && c.textMessageID != "" && messageID != c.textMessageID
 		if item.Kind != kind || messageChanged {
-			if kind == "text" && c.background != nil && c.background.waiting && c.turnReplyTextID != "" && c.turnReplyTextID != c.textID {
+			if err := c.finishMessage(); err != nil {
+				return err
+			}
+			hasSignal := kind == "text" || strings.TrimSpace(text) != ""
+			if hasSignal && c.turnReplyTextID != "" && (c.turnReplyClosedByUsage || (kind == "text" && c.background != nil && c.background.waiting)) {
 				if err := c.markTurnReplyFinal(); err != nil {
 					return err
 				}
-			}
-			if err := c.finishMessage(); err != nil {
-				return err
 			}
 			item = model.Item{ID: fmt.Sprintf("message-%d", c.nextMsg), Kind: kind, Status: "running"}
 			c.nextMsg++
@@ -1952,9 +1965,12 @@ func (c *acpRuntime) update(update acp.SessionUpdate) error {
 		}
 		if kind == "text" && strings.TrimSpace(item.Text) != "" {
 			c.turnReplyTextID = item.ID
+			c.turnReplyClosedByUsage = false
 		}
 	case update.ToolCall != nil:
-		c.turnReplyTextID = ""
+		if _, known := c.tools[string(update.ToolCall.ToolCallId)]; !known {
+			c.clearTurnReply()
+		}
 		if err := c.finishMessage(); err != nil {
 			return err
 		}
@@ -1965,7 +1981,7 @@ func (c *acpRuntime) update(update acp.SessionUpdate) error {
 		item = c.normalizeToolItem(state)
 	case update.ToolCallUpdate != nil:
 		if _, known := c.tools[string(update.ToolCallUpdate.ToolCallId)]; !known {
-			c.turnReplyTextID = ""
+			c.clearTurnReply()
 		}
 		if err := c.finishMessage(); err != nil {
 			return err
@@ -2018,9 +2034,14 @@ func (c *acpRuntime) finishMessage() error {
 	return c.emit(item)
 }
 
+func (c *acpRuntime) clearTurnReply() {
+	c.turnReplyTextID = ""
+	c.turnReplyClosedByUsage = false
+}
+
 func (c *acpRuntime) markTurnReplyFinal() error {
 	id := c.turnReplyTextID
-	c.turnReplyTextID = ""
+	c.clearTurnReply()
 	if id == "" {
 		return nil
 	}

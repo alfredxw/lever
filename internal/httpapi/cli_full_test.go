@@ -424,10 +424,102 @@ cwds = ["`+filepath.ToSlash(missingRepo)+`"]
 		t.Fatalf("notes list failed: %v len=%d", err, len(notes))
 	}
 
-	// 9. Security isolation: active execution token cannot call operator CLI endpoints.
+	// 9. Shared project management via CLI (create, list, get, agent bind/guard, add/remove root sync, delete).
+	projectDirA := t.TempDir()
+	projectDirB := t.TempDir()
+	projectDirC := t.TempDir()
+	var createdProject model.Project
+	if _, err := runCLI("", []string{
+		"project", "create",
+		"--name", "Shared Workspace",
+		"--root", projectDirA,
+		"--root", projectDirB,
+		"--primary-root", projectDirB,
+	}, &createdProject); err != nil {
+		t.Fatalf("project create failed: %v", err)
+	}
+	if createdProject.ID == "" || len(createdProject.Roots) != 2 || createdProject.PrimaryRootID != createdProject.Roots[1].ID {
+		t.Fatalf("unexpected created project: %+v", createdProject)
+	}
+	var listedProjects []model.Project
+	if _, err := runCLI("", []string{"projects", "list"}, &listedProjects); err != nil || len(listedProjects) != 1 || listedProjects[0].ID != createdProject.ID {
+		t.Fatalf("projects list failed: %v %+v", err, listedProjects)
+	}
+	var fetchedProject model.Project
+	if _, err := runCLI("", []string{"project", "get", "--id", createdProject.ID}, &fetchedProject); err != nil || fetchedProject.Name != "Shared Workspace" {
+		t.Fatalf("project get failed: %v %+v", err, fetchedProject)
+	}
+	// Create an agent bound directly to the shared project.
+	var projectAgent model.Agent
+	if _, err := runCLI("", []string{
+		"agent", "create",
+		"--name", "Project Worker",
+		"--provider", "codex",
+		"--project", createdProject.ID,
+	}, &projectAgent); err != nil {
+		t.Fatalf("agent create --project failed: %v", err)
+	}
+	if projectAgent.Profile.ProjectID != createdProject.ID || len(projectAgent.Profile.Roots) != 2 {
+		t.Fatalf("expected agent bound to shared project scope, got %+v", projectAgent.Profile)
+	}
+	// Attempting to mutate roots directly on a project-linked agent fails with clear guidance.
+	if _, err := runCLI("", []string{"agent", "update", "--id", projectAgent.ID, "--add-root", projectDirC}, nil); err == nil || !strings.Contains(err.Error(), "lever project update --id "+createdProject.ID) {
+		t.Fatalf("expected project update guidance on linked agent root edit, got %v", err)
+	}
+	// Unlinking and re-linking an agent via --project works cleanly.
+	var relinkedAgent model.Agent
+	if _, err := runCLI("", []string{"agent", "update", "--id", projectAgent.ID, "--project", ""}, &relinkedAgent); err != nil || relinkedAgent.Profile.ProjectID != "" {
+		t.Fatalf("agent unlink --project '' failed: %v %+v", err, relinkedAgent.Profile)
+	}
+	if _, err := runCLI("", []string{"agent", "update", "--id", projectAgent.ID, "--project", createdProject.ID}, &relinkedAgent); err != nil || relinkedAgent.Profile.ProjectID != createdProject.ID {
+		t.Fatalf("agent re-link --project failed: %v %+v", err, relinkedAgent.Profile)
+	}
+	// Adding a root to the shared project preserves existing root IDs and syncs linked agents.
+	origRoot0ID := createdProject.Roots[0].ID
+	origPrimaryID := createdProject.PrimaryRootID
+	var updatedProject model.Project
+	if _, err := runCLI("", []string{
+		"project", "update",
+		"--id", createdProject.ID,
+		"--name", "Shared Workspace v2",
+		"--add-root", projectDirC,
+	}, &updatedProject); err != nil {
+		t.Fatalf("project update --add-root failed: %v", err)
+	}
+	if updatedProject.Name != "Shared Workspace v2" || len(updatedProject.Roots) != 3 ||
+		updatedProject.Roots[0].ID != origRoot0ID || updatedProject.PrimaryRootID != origPrimaryID {
+		t.Fatalf("unexpected updated project: %+v", updatedProject)
+	}
+	var syncedAgent model.Agent
+	if _, err := runCLI("", []string{"agent", "get", "--id", projectAgent.ID}, &syncedAgent); err != nil || len(syncedAgent.Profile.Roots) != 3 {
+		t.Fatalf("expected linked agent synced to 3 roots, got err=%v profile=%+v", err, syncedAgent.Profile)
+	}
+	// Removing a root by path updates both the project and linked agent.
+	if _, err := runCLI("", []string{
+		"project", "update",
+		"--id", createdProject.ID,
+		"--remove-root", projectDirC,
+	}, &updatedProject); err != nil || len(updatedProject.Roots) != 2 {
+		t.Fatalf("project update --remove-root failed: %v %+v", err, updatedProject)
+	}
+	// Deleting the project unlinks the agent while keeping its scope snapshot.
+	var deleteResp struct {
+		Deleted bool `json:"deleted"`
+	}
+	if _, err := runCLI("", []string{"project", "delete", "--id", createdProject.ID}, &deleteResp); err != nil || !deleteResp.Deleted {
+		t.Fatalf("project delete failed: %v %+v", err, deleteResp)
+	}
+	var unlinkedAgent model.Agent
+	if _, err := runCLI("", []string{"agent", "get", "--id", projectAgent.ID}, &unlinkedAgent); err != nil || unlinkedAgent.Profile.ProjectID != "" || len(unlinkedAgent.Profile.Roots) != 2 {
+		t.Fatalf("expected unlinked agent keeping scope snapshot, got err=%v profile=%+v", err, unlinkedAgent.Profile)
+	}
+
+	// 10. Security isolation: active execution token cannot call operator CLI endpoints.
 	t.Setenv("LEVER_EXECUTION_TOKEN", "active-run-token")
 	for _, blocked := range [][]string{
 		{"agent", "get", "--id", createdAgent.ID},
+		{"project", "list"},
+		{"project", "get", "--id", createdProject.ID},
 		{"providers", "list"},
 		{"chat", "send", "--chat", chat.ID, "--text", "blocked"},
 		{"run", "get", "--id", waited.ID},
@@ -440,4 +532,127 @@ cwds = ["`+filepath.ToSlash(missingRepo)+`"]
 		}
 	}
 	t.Setenv("LEVER_EXECUTION_TOKEN", "")
+}
+
+func TestProjectCLIExecutionPolicyAndApproval(t *testing.T) {
+	t.Setenv("LEVER_EXECUTION_TOKEN", "")
+	t.Setenv("LEVER_AGENT_URL", "")
+	f := newFixture(t)
+	f.startLocalCLI()
+
+	extraDir := t.TempDir()
+	var project model.Project
+	f.request("POST", "/projects", model.Project{
+		Name: "Shared Pi Project",
+		Scope: model.Scope{
+			Roots:         []model.Root{{ID: "r-main", Path: f.root}},
+			PrimaryRootID: "r-main",
+		},
+	}, http.StatusOK, &project)
+
+	var agent model.Agent
+	f.request("POST", "/agents", model.Agent{
+		Name: "Pi Project Agent",
+		Profile: model.Profile{
+			Provider:    "pi",
+			ProjectID:   project.ID,
+			Permission:  "ask",
+			Skills:      []string{},
+			Delegations: []model.DelegationRule{},
+		},
+	}, http.StatusOK, &agent)
+	chat := f.chat(agent)
+
+	var sent model.Run
+	f.request("POST", "/messages", model.SendInput{
+		CommandID: app.ID(),
+		ChatID:    chat.ID,
+		Operation: "main",
+		Text:      "[pi-question]",
+	}, http.StatusOK, &sent)
+	activeRun := f.wait(sent.ID, "waiting_user")
+	defer func() {
+		f.request("POST", "/runs/"+activeRun.ID+"/stop", nil, http.StatusOK, nil)
+		f.wait(activeRun.ID, "interrupted")
+	}()
+
+	rawToken, err := os.ReadFile(filepath.Join(f.root, "pi-execution-token"))
+	token := strings.TrimSpace(string(rawToken))
+	if err != nil || token == "" {
+		t.Fatalf("Pi runtime did not receive execution token: %v", err)
+	}
+	t.Setenv("LEVER_AGENT_URL", f.s.URL+"/agent-cli")
+	t.Setenv("LEVER_EXECUTION_TOKEN", token)
+
+	runExecCLI := func(args ...string) (string, error) {
+		t.Helper()
+		var out, errOut bytes.Buffer
+		handled, err := cli.RunWithInput(args, "", nil, &out, &errOut)
+		if !handled {
+			t.Fatalf("cli did not handle args %v", args)
+		}
+		return out.String(), err
+	}
+
+	// Read-only project queries work directly in ask mode.
+	listOut, err := runExecCLI("project", "list")
+	if err != nil || !strings.Contains(listOut, project.ID) {
+		t.Fatalf("expected project list to succeed in ask mode: out=%q err=%v", listOut, err)
+	}
+	getOut, err := runExecCLI("project", "get", "--id", project.ID)
+	if err != nil || !strings.Contains(getOut, "Shared Pi Project") {
+		t.Fatalf("expected project get to succeed in ask mode: out=%q err=%v", getOut, err)
+	}
+
+	waitApproval := func(title string) model.Request {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			var overview model.Overview
+			f.request("GET", "/overview", nil, http.StatusOK, &overview)
+			for _, req := range overview.Requests {
+				if req.RunID == activeRun.ID && req.Status == "pending" && req.Kind == "approval" && req.Title == title {
+					return req
+				}
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for approval card %q", title)
+		return model.Request{}
+	}
+
+	// Mutating project update prompts for approval; declining leaves the project unchanged.
+	denyCh := make(chan error, 1)
+	go func() {
+		_, err := runExecCLI("project", "update", "--id", project.ID, "--add-root", extraDir)
+		denyCh <- err
+	}()
+	denyReq := waitApproval("Update Lever Project")
+	f.request("POST", "/requests/"+denyReq.ID+"/answer", model.Answer{Allow: false, OptionID: "deny"}, http.StatusOK, nil)
+	if err := <-denyCh; err == nil || !strings.Contains(err.Error(), "declined") {
+		t.Fatalf("expected declined error for denied project update, got %v", err)
+	}
+
+	// Approving the card updates the shared project and syncs the linked agent.
+	allowCh := make(chan error, 1)
+	var allowOut string
+	go func() {
+		var err error
+		allowOut, err = runExecCLI("project", "update", "--id", project.ID, "--add-root", extraDir)
+		allowCh <- err
+	}()
+	allowReq := waitApproval("Update Lever Project")
+	f.request("POST", "/requests/"+allowReq.ID+"/answer", model.Answer{Allow: true, OptionID: "allow_once"}, http.StatusOK, nil)
+	if err := <-allowCh; err != nil {
+		t.Fatalf("expected approved project update to succeed, got %v", err)
+	}
+	var updated model.Project
+	if err := json.Unmarshal([]byte(allowOut), &updated); err != nil || len(updated.Roots) != 2 {
+		t.Fatalf("unexpected approved project update output %q err=%v", allowOut, err)
+	}
+	var syncedAgent model.Agent
+	agentOut, err := runExecCLI("agent", "get", "--id", agent.ID)
+	if err != nil || json.Unmarshal([]byte(agentOut), &syncedAgent) != nil || len(syncedAgent.Profile.Roots) != 2 {
+		t.Fatalf("expected linked agent synced after approved project update: out=%q err=%v", agentOut, err)
+	}
 }

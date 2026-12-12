@@ -468,7 +468,9 @@ while IFS= read -r line; do
       printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{}}}\n' "$id"
       ;;
     *'"type":"user"'*)
+      uid=$(printf '%s\n' "$line" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')
       printf '{"type":"system","subtype":"init","session_id":"sess-claude-phase"}\n'
+      printf '{"type":"user","uuid":"%s","isReplay":true,"message":{"role":"user","content":"check testflight"}}\n' "$uid"
       printf '{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg-1","model":"claude-opus-4-6"}}}\n'
       printf '{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":"Checking..."}}}\n'
       printf '{"type":"stream_event","event":{"type":"content_block_stop","index":0}}\n'
@@ -510,5 +512,337 @@ done
 	}
 	if got := sink.byID["msg-3:0"]; got.Phase != model.ItemPhaseFinal {
 		t.Fatalf("msg-3:0 phase = %q, want final (%+v)", got.Phase, got)
+	}
+}
+
+func runFakeClaudeScript(t *testing.T, scriptBody string, in Input) (*recordingSink, error) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fixture requires POSIX sh")
+	}
+	dir := t.TempDir()
+	script := filepath.Join(dir, "fake-claude.sh")
+	if err := os.WriteFile(script, []byte(scriptBody), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if in.RunID == "" {
+		in.RunID = "run-fake-claude"
+	}
+	if in.Text == "" {
+		in.Text = "hello"
+	}
+	in.Provider = model.Provider{ID: "claude", Type: "claude", Command: script}
+	if in.Session.ID == "" {
+		in.Session.ID = "sess-fake"
+	}
+	if len(in.Session.Scope.Roots) == 0 {
+		in.Session.Scope = model.Scope{Roots: []model.Root{{ID: "r1", Path: dir}}, PrimaryRootID: "r1"}
+	}
+	if in.Selection.Provider == "" {
+		in.Selection = model.Selection{Provider: "claude", Permission: "full_access"}
+	}
+	in.Session.Selection = in.Selection
+	if len(in.Profile.Roots) == 0 {
+		in.Profile.Roots = in.Session.Scope.Roots
+	}
+	sink := newRecordingSink()
+	stateDir := t.TempDir()
+	t.Cleanup(func() { EvictRuntimeSessions(stateDir, EvictFilter{All: true}) })
+	err := claude(WithStateDir(t.Context(), stateDir), in, sink)
+	return sink, err
+}
+
+func TestClaudeEmptyAndSilentErrorSuccessResultsFail(t *testing.T) {
+	t.Run("empty success result fails", func(t *testing.T) {
+		body := `#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"control_request"'*)
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{}}}\n' "$id"
+      ;;
+    *'"type":"user"'*)
+      uid=$(printf '%s\n' "$line" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')
+      printf '{"type":"system","subtype":"init","session_id":"sess-empty"}\n'
+      printf '{"type":"user","uuid":"%s","isReplay":true,"message":{"role":"user","content":"delegate to codex"}}\n' "$uid"
+      printf '{"type":"assistant","message":{"id":"msg-1","model":"deepseek-chat","stop_reason":"end_turn","content":[]}}\n'
+      printf '{"type":"result","subtype":"success","is_error":false,"session_id":"sess-empty","result":""}\n'
+      exit 0
+      ;;
+  esac
+done
+`
+		_, err := runFakeClaudeScript(t, body, Input{Text: "delegate to codex"})
+		if err == nil || !strings.Contains(err.Error(), "empty response") {
+			t.Fatalf("expected empty response error, got %v", err)
+		}
+	})
+
+	t.Run("thinking-only success result fails while preserving reasoning", func(t *testing.T) {
+		body := `#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"control_request"'*)
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{}}}\n' "$id"
+      ;;
+    *'"type":"user"'*)
+      uid=$(printf '%s\n' "$line" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')
+      printf '{"type":"system","subtype":"init","session_id":"sess-think"}\n'
+      printf '{"type":"user","uuid":"%s","isReplay":true,"message":{"role":"user","content":"check status"}}\n' "$uid"
+      printf '{"type":"assistant","message":{"id":"msg-1","model":"deepseek-reasoner","stop_reason":"end_turn","content":[{"type":"thinking","thinking":"Still thinking..."}]}}\n'
+      printf '{"type":"result","subtype":"success","is_error":false,"session_id":"sess-think","result":""}\n'
+      exit 0
+      ;;
+  esac
+done
+`
+		sink, err := runFakeClaudeScript(t, body, Input{Text: "check status"})
+		if err == nil || !strings.Contains(err.Error(), "empty response") {
+			t.Fatalf("expected empty response error, got %v", err)
+		}
+		if len(sink.items) != 1 || sink.items[0].Kind != "reasoning" {
+			t.Fatalf("expected reasoning item preserved for inspection, got %+v", sink.items)
+		}
+	})
+
+	t.Run("assistant error or error terminal_reason on subtype success fails", func(t *testing.T) {
+		body := `#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"control_request"'*)
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{}}}\n' "$id"
+      ;;
+    *'"type":"user"'*)
+      uid=$(printf '%s\n' "$line" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')
+      printf '{"type":"system","subtype":"init","session_id":"sess-err"}\n'
+      printf '{"type":"user","uuid":"%s","isReplay":true,"message":{"role":"user","content":"run task"}}\n' "$uid"
+      printf '{"type":"assistant","error":"server_error","message":{"id":"msg-1","model":"deepseek-chat","content":[]}}\n'
+      printf '{"type":"result","subtype":"success","is_error":false,"session_id":"sess-err","result":""}\n'
+      exit 0
+      ;;
+  esac
+done
+`
+		_, err := runFakeClaudeScript(t, body, Input{Text: "run task"})
+		if err == nil || !strings.Contains(err.Error(), "temporarily unavailable") {
+			t.Fatalf("expected formatted server_error failure, got %v", err)
+		}
+	})
+
+	t.Run("slash command with empty result still completes", func(t *testing.T) {
+		body := `#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"control_request"'*)
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"commands":[{"name":"context"}]}}}\n' "$id"
+      ;;
+    *'"type":"user"'*)
+      uid=$(printf '%s\n' "$line" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')
+      printf '{"type":"system","subtype":"init","session_id":"sess-cmd"}\n'
+      printf '{"type":"user","uuid":"%s","isReplay":true,"message":{"role":"user","content":"/context"}}\n' "$uid"
+      printf '{"type":"result","subtype":"success","is_error":false,"session_id":"sess-cmd","result":""}\n'
+      exit 0
+      ;;
+  esac
+done
+`
+		_, err := runFakeClaudeScript(t, body, Input{Text: "/context"})
+		if err != nil {
+			t.Fatalf("expected slash command to succeed, got %v", err)
+		}
+	})
+}
+
+func TestClaudeEmptyAndDuplicateMessageIDsAndResultFallback(t *testing.T) {
+	t.Run("empty message IDs across tool call do not overwrite earlier text", func(t *testing.T) {
+		body := `#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"control_request"'*)
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{}}}\n' "$id"
+      ;;
+    *'"type":"user"'*)
+      uid=$(printf '%s\n' "$line" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')
+      printf '{"type":"system","subtype":"init","session_id":"sess-dup-id"}\n'
+      printf '{"type":"user","uuid":"%s","isReplay":true,"message":{"role":"user","content":"check a.go"}}\n' "$uid"
+      printf '{"type":"stream_event","event":{"type":"message_start","message":{"id":"","model":"deepseek-chat"}}}\n'
+      printf '{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":"Let me check."}}}\n'
+      printf '{"type":"stream_event","event":{"type":"content_block_stop","index":0}}\n'
+      printf '{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"tool_use"}}}\n'
+      printf '{"type":"assistant","message":{"id":"","model":"deepseek-chat","stop_reason":"tool_use","content":[{"type":"text","text":"Let me check."},{"type":"tool_use","id":"tu-1","name":"Read","input":{"file_path":"a.go"}}]}}\n'
+      printf '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu-1","content":"ok"}]}}\n'
+      printf '{"type":"stream_event","event":{"type":"message_start","message":{"id":"","model":"deepseek-chat"}}}\n'
+      printf '{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":"Final answer."}}}\n'
+      printf '{"type":"stream_event","event":{"type":"content_block_stop","index":0}}\n'
+      printf '{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"end_turn"}}}\n'
+      printf '{"type":"assistant","message":{"id":"","model":"deepseek-chat","stop_reason":"end_turn","content":[{"type":"text","text":"Final answer."}]}}\n'
+      printf '{"type":"result","subtype":"success","session_id":"sess-dup-id","result":"Final answer."}\n'
+      exit 0
+      ;;
+  esac
+done
+`
+		sink, err := runFakeClaudeScript(t, body, Input{Text: "check a.go"})
+		if err != nil {
+			t.Fatalf("claude() error = %v", err)
+		}
+		if len(sink.items) != 3 {
+			t.Fatalf("expected 3 ordered items [commentary, tool, final], got %+v", sink.items)
+		}
+		if sink.items[0].Kind != "text" || sink.items[0].Text != "Let me check." || sink.items[0].Phase != model.ItemPhaseCommentary {
+			t.Fatalf("unexpected item[0]: %+v", sink.items[0])
+		}
+		if sink.items[1].Kind != "tool" {
+			t.Fatalf("unexpected item[1]: %+v", sink.items[1])
+		}
+		if sink.items[2].Kind != "text" || sink.items[2].Text != "Final answer." || sink.items[2].Phase != model.ItemPhaseFinal {
+			t.Fatalf("unexpected item[2]: %+v", sink.items[2])
+		}
+	})
+
+	t.Run("result fallback emits final answer when only commentary preceded tool", func(t *testing.T) {
+		body := `#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"control_request"'*)
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{}}}\n' "$id"
+      ;;
+    *'"type":"user"'*)
+      uid=$(printf '%s\n' "$line" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')
+      printf '{"type":"system","subtype":"init","session_id":"sess-res-fb"}\n'
+      printf '{"type":"user","uuid":"%s","isReplay":true,"message":{"role":"user","content":"check a.go"}}\n' "$uid"
+      printf '{"type":"assistant","message":{"id":"msg-1","model":"deepseek-chat","stop_reason":"tool_use","content":[{"type":"text","text":"Working..."},{"type":"tool_use","id":"tu-1","name":"Read","input":{"file_path":"a.go"}}]}}\n'
+      printf '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu-1","content":"ok"}]}}\n'
+      printf '{"type":"result","subtype":"success","session_id":"sess-res-fb","result":"Recovered from result field."}\n'
+      exit 0
+      ;;
+  esac
+done
+`
+		sink, err := runFakeClaudeScript(t, body, Input{Text: "check a.go"})
+		if err != nil {
+			t.Fatalf("claude() error = %v", err)
+		}
+		last := sink.items[len(sink.items)-1]
+		if last.Kind != "text" || last.Phase != model.ItemPhaseFinal || last.Text != "Recovered from result field." {
+			t.Fatalf("expected final result fallback item, got %+v", sink.items)
+		}
+	})
+}
+
+func TestClaudeReusedResidentIgnoresStaleResultBeforeReplay(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fixture requires POSIX sh")
+	}
+	dir := t.TempDir()
+	script := filepath.Join(dir, "fake-claude-resident.sh")
+	body := `#!/bin/sh
+turn=0
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"control_request"'*)
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{}}}\n' "$id"
+      ;;
+    *'"type":"user"'*)
+      turn=$((turn + 1))
+      uid=$(printf '%s\n' "$line" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')
+      if [ "$turn" -eq 1 ]; then
+        printf '{"type":"system","subtype":"init","session_id":"11111111-2222-4333-8444-555555555555"}\n'
+        printf '{"type":"user","uuid":"%s","isReplay":true,"message":{"role":"user","content":"turn 1"}}\n' "$uid"
+        printf '{"type":"assistant","message":{"id":"m1","model":"deepseek-chat","stop_reason":"end_turn","content":[{"type":"text","text":"Reply 1"}]}}\n'
+        printf '{"type":"result","subtype":"success","session_id":"11111111-2222-4333-8444-555555555555","result":"Reply 1"}\n'
+      else
+        # Emit a stale empty result BEFORE echoing isReplay for turn 2.
+        printf '{"type":"result","subtype":"success","session_id":"11111111-2222-4333-8444-555555555555","result":""}\n'
+        printf '{"type":"user","uuid":"%s","isReplay":true,"message":{"role":"user","content":"turn 2"}}\n' "$uid"
+        printf '{"type":"assistant","message":{"id":"m2","model":"deepseek-chat","stop_reason":"end_turn","content":[{"type":"text","text":"Reply 2"}]}}\n'
+        printf '{"type":"result","subtype":"success","session_id":"11111111-2222-4333-8444-555555555555","result":"Reply 2"}\n'
+      fi
+      ;;
+  esac
+done
+`
+	if err := os.WriteFile(script, []byte(body), 0700); err != nil {
+		t.Fatal(err)
+	}
+	stateDir := t.TempDir()
+	t.Cleanup(func() { EvictRuntimeSessions(stateDir, EvictFilter{All: true}) })
+	ctx := WithStateDir(t.Context(), stateDir)
+
+	base := Input{
+		Provider: model.Provider{ID: "claude", Type: "claude", Command: script},
+		Session: model.Session{
+			ID:        "sess-stale-res",
+			Scope:     model.Scope{Roots: []model.Root{{ID: "r1", Path: dir}}, PrimaryRootID: "r1"},
+			Selection: model.Selection{Provider: "claude", Permission: "full_access"},
+		},
+		Selection: model.Selection{Provider: "claude", Permission: "full_access"},
+		Profile:   model.Profile{Roots: []model.Root{{ID: "r1", Path: dir}}},
+	}
+
+	in1 := base
+	in1.RunID = "run-1"
+	in1.Text = "turn 1"
+	sink1 := newRecordingSink()
+	if err := claude(ctx, in1, sink1); err != nil {
+		t.Fatalf("turn 1 error = %v", err)
+	}
+
+	in2 := base
+	in2.RunID = "run-2"
+	in2.Text = "turn 2"
+	in2.Session.NativeID = "11111111-2222-4333-8444-555555555555"
+	sink2 := newRecordingSink()
+	if err := claude(ctx, in2, sink2); err != nil {
+		t.Fatalf("turn 2 error = %v", err)
+	}
+	if len(sink2.items) != 1 || sink2.items[0].Text != "Reply 2" {
+		t.Fatalf("expected turn 2 to ignore stale result and capture Reply 2, got %+v", sink2.items)
+	}
+}
+
+func TestClaudeColdResumeIgnoresStartupTaskNotificationResult(t *testing.T) {
+	body := `#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"control_request"'*)
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{}}}\n' "$id"
+      ;;
+    *'"type":"user"'*)
+      uid=$(printf '%s\n' "$line" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')
+      printf '{"type":"system","subtype":"init","session_id":"11111111-2222-4333-8444-555555555555"}\n'
+      # Simulate a startup task-notification turn finishing BEFORE the CLI replays our user prompt.
+      printf '{"type":"system","subtype":"task_notification","task_id":"bg-shell-1","status":"failed","summary":"background shell exited"}\n'
+      printf '{"type":"assistant","message":{"id":"synth-1","model":"<synthetic>","stop_reason":"end_turn","content":[{"type":"text","text":"No response requested."}]}}\n'
+      printf '{"type":"result","subtype":"success","is_error":false,"session_id":"11111111-2222-4333-8444-555555555555","result":""}\n'
+      # Now the CLI dequeues our user input and executes the real turn.
+      printf '{"type":"user","uuid":"%s","isReplay":true,"message":{"role":"user","content":"delegate to codex"}}\n' "$uid"
+      printf '{"type":"assistant","message":{"id":"real-1","model":"deepseek-chat","stop_reason":"end_turn","content":[{"type":"text","text":"Forwarded to codex and monitoring."}]}}\n'
+      printf '{"type":"result","subtype":"success","is_error":false,"session_id":"11111111-2222-4333-8444-555555555555","result":"Forwarded to codex and monitoring."}\n'
+      exit 0
+      ;;
+  esac
+done
+`
+	sink, err := runFakeClaudeScript(t, body, Input{
+		RunID: "run-cold-resume",
+		Text:  "delegate to codex",
+		Session: model.Session{
+			ID:       "sess-cold-resume",
+			NativeID: "11111111-2222-4333-8444-555555555555",
+		},
+	})
+	if err != nil {
+		t.Fatalf("claude() cold resume error = %v", err)
+	}
+	if len(sink.items) != 1 || sink.items[0].Text != "Forwarded to codex and monitoring." {
+		t.Fatalf("expected only the real post-replay reply, got %+v", sink.items)
 	}
 }

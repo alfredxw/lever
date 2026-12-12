@@ -113,6 +113,7 @@ func (a *App) SaveAutoRetrySettings(ctx context.Context, input model.AutoRetrySe
 		MaxTransientRetries: input.MaxTransientRetries,
 		WaitForUsageReset:   input.WaitForUsageReset,
 	}
+	var clearedRuns []model.Run
 	err := a.Store.Write(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `
 INSERT INTO settings(key,value) VALUES(?,?)
@@ -120,8 +121,10 @@ ON CONFLICT(key) DO UPDATE SET value=excluded.value`, autoRetrySettingsKey, stor
 			return err
 		}
 		if !stored.Enabled {
-			if err := clearAllScheduledAutoRetriesTx(ctx, tx); err != nil {
-				return err
+			var clearErr error
+			clearedRuns, clearErr = clearAllScheduledAutoRetriesTx(ctx, tx)
+			if clearErr != nil {
+				return clearErr
 			}
 		}
 		return store.Event(tx, model.Event{Type: "auto-retry-settings"})
@@ -131,24 +134,31 @@ ON CONFLICT(key) DO UPDATE SET value=excluded.value`, autoRetrySettingsKey, stor
 		for id := range a.autoRetryTimers {
 			a.cancelAutoRetryTimerLocked(id)
 		}
+		for _, r := range clearedRuns {
+			if r.Status == "failed" {
+				a.onDelegatedChildFinishedLocked(r)
+			}
+		}
 		a.mu.Unlock()
 	}
 	return stored, err
 }
 
-func clearAllScheduledAutoRetriesTx(ctx context.Context, tx *sql.Tx) error {
+func clearAllScheduledAutoRetriesTx(ctx context.Context, tx *sql.Tx) ([]model.Run, error) {
 	runs, err := store.List[model.Run](ctx, tx, `SELECT data FROM runs WHERE coalesce(json_extract(data,'$.autoRetryAt'),'')<>''`)
 	if err != nil {
-		return err
+		return nil, err
 	}
+	cleared := make([]model.Run, 0, len(runs))
 	for _, r := range runs {
 		r.AutoRetryAt = ""
 		r.AutoRetryReason = ""
 		if err := store.SaveRun(tx, r); err != nil {
-			return err
+			return nil, err
 		}
+		cleared = append(cleared, r)
 	}
-	return nil
+	return cleared, nil
 }
 
 var (
@@ -184,7 +194,7 @@ var (
 		"timed out", "timeout", "econnreset", "econnrefused",
 		"etimedout", "socket hang up", "fetch failed",
 		"unexpected eof", "broken pipe", "no eligible upstream",
-		"upstream error", "upstream connect error",
+		"upstream error", "upstream connect error", "empty response",
 	}
 	retryAfterSecondsRe = regexp.MustCompile(`(?i)(?:retry[- ]?after|resets?\s+in|try again in)\s*[:=]?\s*(\d+)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours)?\b`)
 )
@@ -468,6 +478,7 @@ func (a *App) CancelAutoRetry(ctx context.Context, runID string) (model.Run, err
 	defer a.mu.Unlock()
 	a.cancelAutoRetryTimerLocked(runID)
 	var updated model.Run
+	cleared := false
 	err := a.Store.Write(ctx, func(tx *sql.Tx) error {
 		run, err := store.Get[model.Run](ctx, tx, "SELECT data FROM runs WHERE id=?", runID)
 		if err != nil {
@@ -483,8 +494,12 @@ func (a *App) CancelAutoRetry(ctx context.Context, runID string) (model.Run, err
 			return err
 		}
 		updated = run
+		cleared = true
 		return nil
 	})
+	if err == nil && cleared && updated.Status == "failed" {
+		a.onDelegatedChildFinishedLocked(updated)
+	}
 	return updated, err
 }
 
@@ -547,13 +562,21 @@ func (a *App) fireAutoRetry(runID string, entry *autoRetryTimer) {
 }
 
 func (a *App) clearAutoRetryFieldsLocked(runID string) error {
-	return a.Store.Write(context.Background(), func(tx *sql.Tx) error {
+	var clearedRun model.Run
+	cleared := false
+	err := a.Store.Write(context.Background(), func(tx *sql.Tx) error {
 		run, err := store.Get[model.Run](context.Background(), tx, "SELECT data FROM runs WHERE id=?", runID)
 		if err != nil || (run.AutoRetryAt == "" && run.AutoRetryReason == "") {
 			return err
 		}
 		run.AutoRetryAt = ""
 		run.AutoRetryReason = ""
+		clearedRun = run
+		cleared = true
 		return store.SaveRun(tx, run)
 	})
+	if err == nil && cleared && clearedRun.Status == "failed" {
+		a.onDelegatedChildFinishedLocked(clearedRun)
+	}
+	return err
 }

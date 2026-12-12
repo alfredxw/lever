@@ -24,13 +24,34 @@ import (
 
 func claudeItemPhase(stopReason string) model.ItemPhase {
 	switch stopReason {
-	case "end_turn":
+	case "end_turn", "stop_sequence", "max_tokens":
 		return model.ItemPhaseFinal
 	case "tool_use":
 		return model.ItemPhaseCommentary
 	default:
 		return ""
 	}
+}
+
+func isClaudeNoResponseSynthetic(m object) bool {
+	if m["model"] != "<synthetic>" {
+		return false
+	}
+	blocks := arr(m["content"])
+	if len(blocks) == 0 {
+		return true
+	}
+	for _, raw := range blocks {
+		b := obj(raw)
+		if str(b["type"]) != "text" {
+			return false
+		}
+		text := strings.TrimSpace(str(b["text"]))
+		if text != "" && text != "No response requested." {
+			return false
+		}
+	}
+	return true
 }
 
 func claudePermission(permission string) string {
@@ -71,11 +92,18 @@ func claude(ctx context.Context, in Input, sink Sink) (outcome error) {
 	if in.Recovery != nil {
 		defaultRuntimePool.evict(stateDir, EvictFilter{SessionID: in.Session.ID})
 		if err := checkClaudeContinuation(ctx, in); err != nil {
-			return err
+			if in.Recovery.ResumeFailed && errors.Is(err, errClaudeInputNotSaved) {
+				// Claude never persisted this run's prompt to its transcript, so an empty
+				// continuation frame cannot succeed; resend cleanly with the original input.
+				in.Recovery = nil
+			} else {
+				return err
+			}
+		} else {
+			// An empty stream-json input starts generation from the saved conversation.
+			// The receipt UUID identifies this request without resending any user data.
+			messageID = uuid.NewString()
 		}
-		// An empty stream-json input starts generation from the saved conversation.
-		// The receipt UUID identifies this request without resending any user data.
-		messageID = uuid.NewString()
 	}
 	path, err := Executable(ctx, in.Provider)
 	if err != nil {
@@ -306,9 +334,7 @@ func claude(ctx context.Context, in Input, sink Sink) (outcome error) {
 		applyClaudeMemoryEnv(cmd, in.Profile.DisableNativeMemory)
 		applyAgentCLIEnv(cmd, cliSpec)
 		cmd.Dir = cwd
-		cleanupSandbox := wrapProviderCommand(cmd, in)
 		p, err := device.Start(cmd)
-		cleanupSandbox()
 		if err != nil {
 			if relay != nil {
 				relay.close()
@@ -401,6 +427,7 @@ func claude(ctx context.Context, in Input, sink Sink) (outcome error) {
 		}
 	}
 	items := map[string]model.Item{}
+	var itemOrder []string
 	toolItems := map[string]string{}
 	toolNames := map[string]string{}
 	toolInputs := map[string]object{}
@@ -418,6 +445,35 @@ func claude(ctx context.Context, in Input, sink Sink) (outcome error) {
 	nextAssistantBlock := map[string]int{}
 	messageTextIDs := map[string][]string{}
 	messageStopReason := map[string]string{}
+	seenMessageIDs := map[string]bool{}
+	var messageSeq int
+	activeMessageKey := ""
+	activeMessageRawID := ""
+	allocStreamMessageKey := func(rawID string) string {
+		key := rawID
+		if key == "" || seenMessageIDs[key] {
+			messageSeq++
+			key = fmt.Sprintf("claude-msg-%d", messageSeq)
+		}
+		seenMessageIDs[key] = true
+		activeMessageKey = key
+		activeMessageRawID = rawID
+		return key
+	}
+	resolveAssistantMessageKey := func(rawID string) string {
+		if activeMessageKey != "" && rawID == activeMessageRawID {
+			return activeMessageKey
+		}
+		key := rawID
+		if key == "" || seenMessageIDs[key] {
+			messageSeq++
+			key = fmt.Sprintf("claude-msg-%d", messageSeq)
+		}
+		seenMessageIDs[key] = true
+		activeMessageKey = key
+		activeMessageRawID = rawID
+		return key
+	}
 	recordMessageTextID := func(msgID, itemID string) {
 		if msgID == "" || itemID == "" {
 			return
@@ -446,6 +502,7 @@ func claude(ctx context.Context, in Input, sink Sink) (outcome error) {
 	var loop claudeLoop
 	goalActive := in.Session.Runtime != nil && in.Session.Runtime.Goal != nil && in.Session.Runtime.Goal.Status == "active"
 	goalSawModel := false
+	goalReplySeen := false
 	var lastModelMessage object
 	var lastModelRequestedAt time.Time
 	var streamModel, streamMessageID string
@@ -503,6 +560,18 @@ func claude(ctx context.Context, in Input, sink Sink) (outcome error) {
 		return nil
 	}
 	pendingSteers := map[string]bool{}
+	awaitingInitialReceipt := func(resultText string) bool {
+		if !sent || accepted {
+			return false
+		}
+		if command == "" {
+			return true
+		}
+		// Slash commands may occasionally complete locally without echoing
+		// isReplay; only ignore an empty pre-replay result (e.g. a startup
+		// task-notification firing before the command is processed).
+		return !compacted && !goalReplySeen && len(itemOrder) == 0 && strings.TrimSpace(resultText) == ""
+	}
 	var receiptDeadline <-chan time.Time
 	var receiptTimer *time.Timer
 	defer func() {
@@ -519,6 +588,9 @@ func claude(ctx context.Context, in Input, sink Sink) (outcome error) {
 	var pauseDeadline context.Context
 	interruptAcknowledged, interrupted := false, false
 	emit := func(item model.Item) error {
+		if _, exists := items[item.ID]; !exists {
+			itemOrder = append(itemOrder, item.ID)
+		}
 		items[item.ID] = item
 		if item.Kind == "text" {
 			lastTextItemID = item.ID
@@ -677,6 +749,9 @@ func claude(ctx context.Context, in Input, sink Sink) (outcome error) {
 	for {
 		select {
 		case <-receiptDeadline:
+			if sent && !accepted {
+				return errors.Join(ErrUnconfirmed, errors.New("Claude completed without acknowledging the input"))
+			}
 			return errors.Join(ErrUnconfirmed, errors.New("Claude completed without acknowledging the follow-up input"))
 		case <-subagentWakeC:
 			return finalizeTurn(true)
@@ -811,6 +886,7 @@ func claude(ctx context.Context, in Input, sink Sink) (outcome error) {
 				syncIdleExempt()
 			}
 			if goal, ok := claudeGoalReply(f); ok {
+				goalReplySeen = true
 				goalActive, goalSawModel = goal != nil, false
 				if err := sink.UpdateRuntime(func(s *model.SessionRuntime) { s.Goal = goal }); err != nil {
 					return err
@@ -1003,7 +1079,7 @@ func claude(ctx context.Context, in Input, sink Sink) (outcome error) {
 					switch str(f["state"]) {
 					case "cancelled", "discarded", "refused":
 						delete(pendingSteers, id)
-						if receiptTimer != nil && len(pendingSteers) == 0 {
+						if receiptTimer != nil && len(pendingSteers) == 0 && !(sent && !accepted) {
 							receiptTimer.Stop()
 							receiptDeadline = nil
 						}
@@ -1036,7 +1112,7 @@ func claude(ctx context.Context, in Input, sink Sink) (outcome error) {
 						return err
 					}
 					msg := obj(e["message"])
-					currentMessage = str(msg["id"])
+					currentMessage = allocStreamMessageKey(str(msg["id"]))
 					delete(nextAssistantBlock, currentMessage)
 					streamModel, streamMessageID = str(msg["model"]), currentMessage
 					if streamModel != "<synthetic>" {
@@ -1168,7 +1244,10 @@ func claude(ctx context.Context, in Input, sink Sink) (outcome error) {
 					return err
 				}
 				m := obj(f["message"])
-				messageID := str(m["id"])
+				if sent && !accepted && isClaudeNoResponseSynthetic(m) {
+					continue
+				}
+				assistantMsgID := resolveAssistantMessageKey(str(m["id"]))
 				if errCode := cmp.Or(str(f["error"]), str(m["error"])); errCode != "" {
 					lastAssistantError = errCode
 				} else if m["model"] != "<synthetic>" {
@@ -1178,7 +1257,7 @@ func claude(ctx context.Context, in Input, sink Sink) (outcome error) {
 				if sr != "" {
 					lastStopReason = sr
 					if m["model"] != "<synthetic>" {
-						messageStopReason[messageID] = sr
+						messageStopReason[assistantMsgID] = sr
 					}
 				}
 				if m["model"] != "<synthetic>" {
@@ -1188,7 +1267,7 @@ func claude(ctx context.Context, in Input, sink Sink) (outcome error) {
 					if input, used := claudeUsageCounts(obj(m["usage"])); input > 0 {
 						lastModelMessage = m
 						lastModelRequestedAt = requestedAt
-						if messageID != "" && messageID == streamMessageID && !streamRequestedAt.IsZero() {
+						if assistantMsgID != "" && assistantMsgID == streamMessageID && !streamRequestedAt.IsZero() {
 							lastModelRequestedAt = streamRequestedAt
 						}
 						window := claudeResolveContextWindow(nil, str(m["model"]), r.contextWindows)
@@ -1207,15 +1286,15 @@ func claude(ctx context.Context, in Input, sink Sink) (outcome error) {
 				// Claude Code can send one final assistant frame per block with the same message ID.
 				offset := 0
 				if len(content) == 1 {
-					offset = nextAssistantBlock[messageID]
+					offset = nextAssistantBlock[assistantMsgID]
 				}
-				nextAssistantBlock[messageID] = offset + len(content)
+				nextAssistantBlock[assistantMsgID] = offset + len(content)
 				for i, v := range content {
 					v := obj(v)
 					if isClaudeAgentTool(v) {
 						continue
 					}
-					id := fmt.Sprintf("%s:%d", messageID, offset+i)
+					id := fmt.Sprintf("%s:%d", assistantMsgID, offset+i)
 					item := items[id]
 					item.ID = id
 					switch str(v["type"]) {
@@ -1223,8 +1302,8 @@ func claude(ctx context.Context, in Input, sink Sink) (outcome error) {
 						item.Kind = "text"
 						item.Text = str(v["text"])
 						if m["model"] != "<synthetic>" {
-							recordMessageTextID(messageID, id)
-							if p := claudeItemPhase(messageStopReason[messageID]); p != "" {
+							recordMessageTextID(assistantMsgID, id)
+							if p := claudeItemPhase(messageStopReason[assistantMsgID]); p != "" {
 								item.Phase = p
 							}
 						}
@@ -1289,20 +1368,24 @@ func claude(ctx context.Context, in Input, sink Sink) (outcome error) {
 					}
 				}
 				if sr != "" && m["model"] != "<synthetic>" {
-					if err = applyMessagePhase(messageID, sr); err != nil {
+					if err = applyMessagePhase(assistantMsgID, sr); err != nil {
 						return err
 					}
 				}
 			case "user":
 				if f["uuid"] == messageID && f["isReplay"] == true && !accepted {
 					accepted = true
+					if receiptTimer != nil && len(pendingSteers) == 0 {
+						receiptTimer.Stop()
+						receiptDeadline = nil
+					}
 					if err := bindTurn(); err != nil {
 						return errors.Join(ErrUnconfirmed, err)
 					}
 				}
 				if id := str(f["uuid"]); pendingSteers[id] {
 					delete(pendingSteers, id)
-					if receiptTimer != nil && len(pendingSteers) == 0 {
+					if receiptTimer != nil && len(pendingSteers) == 0 && !(sent && !accepted) {
 						receiptTimer.Stop()
 						receiptDeadline = nil
 					}
@@ -1324,6 +1407,12 @@ func claude(ctx context.Context, in Input, sink Sink) (outcome error) {
 							return err
 						}
 					}
+				}
+				if sawToolResult {
+					// End the previous assistant message boundary so subsequent turns
+					// with empty or reused upstream message IDs get fresh item IDs.
+					activeMessageKey = ""
+					activeMessageRawID = ""
 				}
 				if !sawToolResult && f["isReplay"] != true {
 					rawText := str(obj(f["message"])["content"])
@@ -1349,9 +1438,12 @@ func claude(ctx context.Context, in Input, sink Sink) (outcome error) {
 				if aborted {
 					return context.Canceled
 				}
-				// The previous result can cross an input already written to stdin.
-				// Wait until the CLI echoes that input before accepting its result.
-				if len(pendingSteers) > 0 && f["is_error"] != true && str(f["subtype"]) == "success" {
+				// A startup system-notification turn (e.g. a queued task-notification on
+				// --resume), a late result from the previous turn on a reused resident, or
+				// a result before a follow-up steer can cross input already written to
+				// stdin. Wait until the CLI echoes that input before accepting its result.
+				if (awaitingInitialReceipt(str(f["result"])) || len(pendingSteers) > 0) &&
+					f["is_error"] != true && str(f["subtype"]) == "success" {
 					if receiptDeadline == nil {
 						receiptTimer = time.NewTimer(30 * time.Second)
 						receiptDeadline = receiptTimer.C
@@ -1361,7 +1453,9 @@ func claude(ctx context.Context, in Input, sink Sink) (outcome error) {
 				if nativeID == "" {
 					return errors.Join(ErrUnconfirmed, errors.New("Claude returned no bound session"))
 				}
-				if f["is_error"] == true || str(f["subtype"]) != "success" {
+				termReason := str(f["terminal_reason"])
+				if f["is_error"] == true || str(f["subtype"]) != "success" ||
+					lastAssistantError != "" || lastStopReason == "refusal" || isClaudeErrorTerminalReason(termReason) {
 					_ = finishRetryItem()
 					_ = finishCompactItem()
 					return formatClaudeError(f, lastAssistantError, rateLimitRejected, refusalFallback, lastStopReason)
@@ -1372,22 +1466,44 @@ func claude(ctx context.Context, in Input, sink Sink) (outcome error) {
 				if err = finishCompactItem(); err != nil {
 					return err
 				}
-				hasText := false
-				for _, item := range items {
-					if item.Kind == "text" {
-						hasText = true
-					}
+				hasFinalText := false
+				hasTrailingText := false
+				hasSubstantive := false
+				emittedTexts := make([]string, 0, len(itemOrder))
+				for _, id := range itemOrder {
+					item := items[id]
 					if item.Status == "running" {
 						item.Status = "completed"
 						if err = emit(item); err != nil {
 							return err
 						}
 					}
+					switch item.Kind {
+					case "text":
+						if text := strings.TrimSpace(item.Text); text != "" {
+							hasSubstantive = true
+							hasTrailingText = true
+							emittedTexts = append(emittedTexts, text)
+							if item.Phase == model.ItemPhaseFinal {
+								hasFinalText = true
+							}
+						}
+					case "tool":
+						if !strings.HasPrefix(item.ID, "claude-retry:") {
+							hasSubstantive = true
+							hasTrailingText = false
+						}
+					case "plan":
+						if strings.TrimSpace(item.Text) != "" {
+							hasSubstantive = true
+						}
+					}
 				}
-				if !hasText && str(f["result"]) != "" {
+				if resultText := strings.TrimSpace(str(f["result"])); !hasFinalText && !hasTrailingText && resultText != "" && !slices.Contains(emittedTexts, resultText) {
 					if err = emit(model.Item{ID: "result", Kind: "text", Phase: model.ItemPhaseFinal, Text: str(f["result"]), Status: "completed"}); err != nil {
 						return err
 					}
+					hasSubstantive = true
 				}
 				if len(generatedImages) > 0 {
 					saved := generatedImages
@@ -1399,12 +1515,14 @@ func claude(ctx context.Context, in Input, sink Sink) (outcome error) {
 								if err = emit(answer); err != nil {
 									return err
 								}
+								hasSubstantive = true
 							}
 						}
 					} else if embedText := appendGeneratedImageEmbeds("", saved); embedText != "" {
 						if err = emit(model.Item{ID: "generated-image-message", Kind: "text", Text: embedText, Status: "completed"}); err != nil {
 							return err
 						}
+						hasSubstantive = true
 					}
 				}
 				modelUsage := obj(f["modelUsage"])
@@ -1453,6 +1571,10 @@ func claude(ctx context.Context, in Input, sink Sink) (outcome error) {
 						subagentHoldC = subagentHoldTimer.C
 					}
 					continue
+				}
+				if !hasSubstantive && command == "" && !compacted && !goalReplySeen &&
+					len(subagents.calls) == 0 && len(subagents.tasks) == 0 {
+					return errors.New("Claude returned an empty response")
 				}
 				return finalizeTurn(true)
 			}

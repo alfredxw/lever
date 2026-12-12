@@ -1,10 +1,12 @@
 package app
 
 import (
+	"database/sql"
 	"testing"
 	"time"
 
 	"lever/internal/model"
+	"lever/internal/store"
 )
 
 func TestAutoRetryClassifyRunError(t *testing.T) {
@@ -27,6 +29,7 @@ func TestAutoRetryClassifyRunError(t *testing.T) {
 		{"processed 502 items before validation error", "", 0},
 		{"HTTP 503 (req-400-abc)", autoRetryReasonTrans, 0},
 		{"status=504 gateway timeout", autoRetryReasonTrans, 0},
+		{"Claude returned an empty response", autoRetryReasonTrans, 0},
 	}
 	for _, tc := range cases {
 		got, hint := ClassifyRunError(tc.err)
@@ -71,5 +74,160 @@ func TestAutoRetrySettingsAndOverview(t *testing.T) {
 	}
 	if ov.AutoRetrySettings != saved {
 		t.Fatalf("overview autoRetrySettings = %+v, want %+v", ov.AutoRetrySettings, saved)
+	}
+}
+
+func TestCanContinueInterruptedRunIgnoresSyntheticClaudeRetryItems(t *testing.T) {
+	session := model.Session{
+		ID:        "s1",
+		NativeID:  "native-1",
+		Selection: model.Selection{Provider: "claude"},
+	}
+	onlySynthetic := model.Run{
+		ID:        "r1",
+		Status:    "failed",
+		Selection: model.Selection{Provider: "claude"},
+		Items: []model.Item{
+			{ID: "claude-retry:1", Kind: "tool", Title: "Retrying API request"},
+		},
+	}
+	if canContinueInterruptedRun(onlySynthetic, session) {
+		t.Fatal("expected run with only synthetic claude-retry items not to take in-place continuation")
+	}
+	withRealItem := onlySynthetic
+	withRealItem.Items = append(withRealItem.Items, model.Item{ID: "msg-1", Kind: "text", Text: "partial"})
+	if !canContinueInterruptedRun(withRealItem, session) {
+		t.Fatal("expected run with real progress items to allow in-place continuation")
+	}
+}
+
+func TestReplaceDelegationRunIDUpdatesBothTables(t *testing.T) {
+	dir := t.TempDir()
+	a, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer a.Close()
+
+	ctx := t.Context()
+	if err := a.Store.Write(ctx, func(tx *sql.Tx) error {
+		agent := model.Agent{ID: "a1", Name: "Agent 1"}
+		chat := model.Chat{ID: "c1", AgentID: "a1", Title: "Chat 1", CreatedAt: now(), UpdatedAt: now()}
+		sess := model.Session{ID: "s1", ChatID: "c1", AgentID: "a1", Kind: "main", CreatedAt: now()}
+		parent := model.Run{ID: "parent-1", SessionID: "s1", ChatID: "c1", AgentID: "a1", Status: "completed", CreatedAt: now()}
+		oldChild := model.Run{ID: "child-old", SessionID: "s1", ChatID: "c1", AgentID: "a1", Status: "failed", CreatedAt: now()}
+		newChild := model.Run{ID: "child-new", SessionID: "s1", ChatID: "c1", AgentID: "a1", Status: "running", CreatedAt: now()}
+		if _, err := tx.Exec("INSERT INTO agents(id,data) VALUES(?,?)", agent.ID, store.JSON(agent)); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("INSERT INTO chats(id,agent_id,data) VALUES(?,?,?)", chat.ID, chat.AgentID, store.JSON(chat)); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("INSERT INTO sessions(id,chat_id,kind,data) VALUES(?,?,?,?)", sess.ID, sess.ChatID, sess.Kind, store.JSON(sess)); err != nil {
+			return err
+		}
+		for i, r := range []model.Run{parent, oldChild, newChild} {
+			if err := store.InsertRun(tx, &r, "cmd-"+r.ID, "hash-"+string(rune('a'+i))); err != nil {
+				return err
+			}
+		}
+		deleg := model.Delegation{
+			ID:              "d1",
+			ParentSessionID: "s1",
+			ParentRunID:     "parent-1",
+			AgentID:         "a1",
+			ChatID:          "c1",
+			SessionID:       "s1",
+			RunID:           "child-old",
+			RunIDs:          []string{"child-old"},
+			Turn:            1,
+		}
+		if _, err := tx.Exec("INSERT INTO delegations(id,parent_run_id,request_key,input_hash,data) VALUES(?,?,?,?,?)", deleg.ID, deleg.ParentRunID, "rk1", "ih1", store.JSON(deleg)); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO delegation_runs(id,delegation_id,parent_session_id,parent_run_id,child_run_id,request_key,input_hash,turn,auto_wake,receipt_consumed,wake_run_id,created_at)
+			VALUES('dr1','d1','s1','parent-1','child-old','rk1','ih1',1,1,0,'',?)`, now()); err != nil {
+			return err
+		}
+		return replaceDelegationRunID(ctx, tx, "child-old", "child-new")
+	}); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+
+	gotDeleg, err := store.Get[model.Delegation](ctx, a.Store.DB, "SELECT data FROM delegations WHERE id='d1'")
+	if err != nil {
+		t.Fatalf("get delegation: %v", err)
+	}
+	if gotDeleg.RunID != "child-new" || len(gotDeleg.RunIDs) != 1 || gotDeleg.RunIDs[0] != "child-new" {
+		t.Fatalf("delegations.data not updated: %+v", gotDeleg)
+	}
+	var drChild string
+	if err := a.Store.DB.QueryRowContext(ctx, "SELECT child_run_id FROM delegation_runs WHERE id='dr1'").Scan(&drChild); err != nil {
+		t.Fatalf("get delegation_runs: %v", err)
+	}
+	if drChild != "child-new" {
+		t.Fatalf("delegation_runs.child_run_id = %q, want child-new", drChild)
+	}
+}
+
+func TestHasPendingDelegationReceiptsRespectsAutoRetryAt(t *testing.T) {
+	dir := t.TempDir()
+	a, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer a.Close()
+
+	ctx := t.Context()
+	if err := a.Store.Write(ctx, func(tx *sql.Tx) error {
+		agent := model.Agent{ID: "a1", Name: "Agent 1"}
+		chat := model.Chat{ID: "c1", AgentID: "a1", Title: "Chat 1", CreatedAt: now(), UpdatedAt: now()}
+		sess := model.Session{ID: "s1", ChatID: "c1", AgentID: "a1", Kind: "main", CreatedAt: now()}
+		parent := model.Run{ID: "parent-1", SessionID: "s1", ChatID: "c1", AgentID: "a1", Status: "completed", CreatedAt: now()}
+		child := model.Run{ID: "child-1", SessionID: "s1", ChatID: "c1", AgentID: "a1", Status: "failed", AutoRetryAt: time.Now().Add(time.Minute).UTC().Format(time.RFC3339Nano), CreatedAt: now()}
+		if _, err := tx.Exec("INSERT INTO agents(id,data) VALUES(?,?)", agent.ID, store.JSON(agent)); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("INSERT INTO chats(id,agent_id,data) VALUES(?,?,?)", chat.ID, chat.AgentID, store.JSON(chat)); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("INSERT INTO sessions(id,chat_id,kind,data) VALUES(?,?,?,?)", sess.ID, sess.ChatID, sess.Kind, store.JSON(sess)); err != nil {
+			return err
+		}
+		if err := store.InsertRun(tx, &parent, "cmd-p", "hp"); err != nil {
+			return err
+		}
+		if err := store.InsertRun(tx, &child, "cmd-c", "hc"); err != nil {
+			return err
+		}
+		deleg := model.Delegation{ID: "d1", ParentSessionID: "s1", ParentRunID: "parent-1", AgentID: "a1", ChatID: "c1", SessionID: "s1", RunID: "child-1", RunIDs: []string{"child-1"}, Turn: 1}
+		if _, err := tx.Exec("INSERT INTO delegations(id,parent_run_id,request_key,input_hash,data) VALUES(?,?,?,?,?)", deleg.ID, deleg.ParentRunID, "rk1", "ih1", store.JSON(deleg)); err != nil {
+			return err
+		}
+		_, err := tx.Exec(`INSERT INTO delegation_runs(id,delegation_id,parent_session_id,parent_run_id,child_run_id,request_key,input_hash,turn,auto_wake,receipt_consumed,wake_run_id,created_at)
+			VALUES('dr1','d1','s1','parent-1','child-1','rk1','ih1',1,1,0,'',?)`, now())
+		return err
+	}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	a.mu.Lock()
+	pendingBefore := a.hasPendingDelegationReceiptsLocked("s1")
+	activeBefore := a.hasActiveDelegationsLocked("s1")
+	a.mu.Unlock()
+	if pendingBefore {
+		t.Fatal("expected pending receipts to be false while child has scheduled autoRetryAt")
+	}
+	if !activeBefore {
+		t.Fatal("expected active delegations to be true while child has scheduled autoRetryAt")
+	}
+	if _, err := a.CancelAutoRetry(ctx, "child-1"); err != nil {
+		t.Fatalf("CancelAutoRetry: %v", err)
+	}
+	a.mu.Lock()
+	pendingAfter := a.hasPendingDelegationReceiptsLocked("s1")
+	a.mu.Unlock()
+	if !pendingAfter {
+		t.Fatal("expected pending receipts to become true after CancelAutoRetry clears autoRetryAt")
 	}
 }

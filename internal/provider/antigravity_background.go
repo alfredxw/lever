@@ -108,12 +108,12 @@ func (background *antigravityBackground) heldOnlyByCommands(tools map[string]*ac
 	return true
 }
 
-func (background *antigravityBackground) observe(update acp.SessionUpdate, tools map[string]*acpToolState) {
+func (background *antigravityBackground) observe(update acp.SessionUpdate, tools map[string]*acpToolState) bool {
 	switch {
 	case update.ToolCall != nil:
-		background.observeTool(tools[string(update.ToolCall.ToolCallId)], true)
+		return background.observeTool(tools[string(update.ToolCall.ToolCallId)], true)
 	case update.ToolCallUpdate != nil:
-		background.observeTool(tools[string(update.ToolCallUpdate.ToolCallId)], false)
+		return background.observeTool(tools[string(update.ToolCallUpdate.ToolCallId)], false)
 	case update.AgentMessageChunk != nil:
 		if hasACPMessageContent(update.AgentMessageChunk.Content) {
 			if background.waiting {
@@ -157,11 +157,12 @@ func (background *antigravityBackground) observe(update acp.SessionUpdate, tools
 			background.signal()
 		}
 	}
+	return false
 }
 
-func (background *antigravityBackground) observeTool(tool *acpToolState, created bool) {
+func (background *antigravityBackground) observeTool(tool *acpToolState, created bool) bool {
 	if tool == nil {
-		return
+		return false
 	}
 	pastUsage, running := background.runningPastUsage[tool.ID]
 	daemon := isAntigravityDaemon(tool)
@@ -176,7 +177,7 @@ func (background *antigravityBackground) observeTool(tool *acpToolState, created
 			background.replyText = false
 		}
 		background.signal()
-		return
+		return false
 	}
 	if running {
 		delete(background.runningPastUsage, tool.ID)
@@ -184,9 +185,11 @@ func (background *antigravityBackground) observeTool(tool *acpToolState, created
 			background.settling = false
 			background.replyPending = true
 			background.replyText = false
+			background.signal()
+			return pastUsage
 		}
 		background.signal()
-		return
+		return false
 	}
 	if background.waiting && (created || (!daemon && (tool.Status == acp.ToolCallStatusCompleted || tool.Status == acp.ToolCallStatusFailed))) {
 		background.settling = false
@@ -194,6 +197,7 @@ func (background *antigravityBackground) observeTool(tool *acpToolState, created
 		background.replyText = false
 		background.signal()
 	}
+	return false
 }
 
 func (background *antigravityBackground) startRequest() {
@@ -234,15 +238,19 @@ func (c *acpRuntime) awaitPromptBoundary(result acp.PromptResponse, wake <-chan 
 	commandHoldTimer := time.NewTimer(antigravityCommandHoldTimeout)
 	commandHoldTimer.Stop()
 	defer commandHoldTimer.Stop()
+	replySettleTimer := time.NewTimer(antigravitySettleTimeout)
+	replySettleTimer.Stop()
+	defer replySettleTimer.Stop()
 
-	var generatingSince, childIdleSince, childReplySince time.Time
+	var generatingSince, childIdleSince, childReplySince, commandHoldDeadline time.Time
 	for c.err == nil && (len(background.runningPastUsage) > 0 || background.requests > 0 || background.replyPending || background.settling || len(background.childCalls) > 0) {
 		background.waiting = true
 		if queued && c.ctx.Err() == nil {
 			return true, nil
 		}
-		var replyTimeout, settleTimeout, commandHoldTimeout <-chan time.Time
+		var replyTimeout, settleTimeout, commandHoldTimeout, replySettleTimeout <-chan time.Time
 		if len(background.runningPastUsage) == 0 && background.requests == 0 {
+			commandHoldDeadline = time.Time{}
 			if background.settling || len(background.childCalls) > 0 {
 				settleTimer.Reset(antigravitySettleTimeout)
 				settleTimeout = settleTimer.C
@@ -258,14 +266,24 @@ func (c *acpRuntime) awaitPromptBoundary(result acp.PromptResponse, wake <-chan 
 			childIdleSince = time.Time{}
 			childReplySince = time.Time{}
 			if background.heldOnlyByCommands(c.tools) {
-				commandHoldTimer.Reset(antigravityCommandHoldTimeout)
+				if commandHoldDeadline.IsZero() {
+					commandHoldDeadline = time.Now().Add(antigravityCommandHoldTimeout)
+				}
+				commandHoldTimer.Reset(max(time.Duration(0), time.Until(commandHoldDeadline)))
 				commandHoldTimeout = commandHoldTimer.C
+			} else {
+				commandHoldDeadline = time.Time{}
+			}
+			if background.requests == 0 && c.turnReplyTextID != "" && c.turnReplyClosedByUsage {
+				replySettleTimer.Reset(antigravitySettleTimeout)
+				replySettleTimeout = replySettleTimer.C
 			}
 		}
 		gen := background.generation
 		c.mu.Unlock()
 		var err error
 		settled := false
+		replySettled := false
 		changed := false
 		commandHoldExpired := false
 		select {
@@ -279,6 +297,8 @@ func (c *acpRuntime) awaitPromptBoundary(result acp.PromptResponse, wake <-chan 
 			err = errors.Join(ErrUnconfirmed, errors.New("Antigravity disconnected while waiting for background work"))
 		case <-settleTimeout:
 			settled = true
+		case <-replySettleTimeout:
+			replySettled = true
 		case <-replyTimeout:
 			err = errors.Join(ErrUnconfirmed, errors.New("Antigravity did not report back after its background command exited"))
 		case <-commandHoldTimeout:
@@ -288,18 +308,29 @@ func (c *acpRuntime) awaitPromptBoundary(result acp.PromptResponse, wake <-chan 
 		replyTimer.Stop()
 		settleTimer.Stop()
 		commandHoldTimer.Stop()
+		replySettleTimer.Stop()
 		if changed {
 			generatingSince = time.Time{}
 			childIdleSince = time.Time{}
 			childReplySince = time.Time{}
+			commandHoldDeadline = time.Time{}
 		}
 		if err != nil {
 			return false, err
+		}
+		if replySettled {
+			if c.err == nil && background.generation == gen && c.turnReplyClosedByUsage {
+				if err := c.markTurnReplyFinal(); err != nil {
+					return false, err
+				}
+			}
+			continue
 		}
 		if commandHoldExpired {
 			if c.err != nil || background.generation != gen || !background.heldOnlyByCommands(c.tools) {
 				continue
 			}
+			commandHoldDeadline = time.Time{}
 			clear(background.runningPastUsage)
 			background.settling = false
 			background.replyPending = false
@@ -316,6 +347,11 @@ func (c *acpRuntime) awaitPromptBoundary(result acp.PromptResponse, wake <-chan 
 			active, err := c.checkAntigravityChildrenLocked()
 			if err != nil {
 				return false, err
+			}
+			if background.generation == gen && c.err == nil && c.turnReplyClosedByUsage {
+				if err := c.markTurnReplyFinal(); err != nil {
+					return false, err
+				}
 			}
 			if active {
 				generatingSince = time.Time{}
@@ -381,6 +417,11 @@ func (c *acpRuntime) awaitPromptBoundary(result acp.PromptResponse, wake <-chan 
 		}
 		switch state {
 		case antigravityProbePending:
+			if c.turnReplyClosedByUsage {
+				if err := c.markTurnReplyFinal(); err != nil {
+					return false, err
+				}
+			}
 			generatingSince = time.Time{}
 			background.settling = false
 			background.replyPending = true

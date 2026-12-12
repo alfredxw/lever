@@ -66,11 +66,11 @@ Prefer a session watch over `sleep` loops whenever monitoring pipelines, deploym
 
 ## Paired device file transfer
 - List paired devices: `lever transfer list`
-- Send or fetch workspace files/directories (SHA-256 verified, confined to workspace roots):
+- Send or fetch files/directories (SHA-256 verified; relative paths resolve against the workspace root, absolute/`~/` paths are also supported; sensitive credential/system targets remain protected):
   `lever transfer send --node <id|name> --src <path> [--dest <path>] [--overwrite]`
   `lever transfer fetch --node <id|name> --src <path> [--dest <path>] [--overwrite]`
 
 ## Workspace & automation management
-Full `lever` workspace commands (`lever automations`, `lever agent`, `lever issues`, `lever notes`, `lever providers`, `lever chat`, `lever run`, `lever events`, `lever remote`) are also available:
-- Read-only queries (e.g. `lever automations list`, `lever automations import-codex --dry-run`, `lever agent list`, `lever notes list`, `lever providers list`) run directly in all permission modes.
-- Mutating commands (e.g. `lever automations create|import-codex`, `lever agent create --provider ... --root ...`, `lever notes create|update`) run directly under `full_access` and prompt the user for approval in interactive `ask`/`auto` sessions (blocked in `read_only` or non-`full_access` unattended runs).
+Full `lever` workspace commands (`lever automations`, `lever agent`, `lever project`, `lever issues`, `lever notes`, `lever providers`, `lever chat`, `lever run`, `lever events`, `lever remote`) are also available:
+- Read-only queries (e.g. `lever automations list`, `lever automations import-codex --dry-run`, `lever agent list`, `lever project list`, `lever notes list`, `lever providers list`) run directly in all permission modes.
+- Mutating commands (e.g. `lever automations create|import-codex`, `lever agent create --provider ... --root ...`, `lever project create|update|delete`, `lever notes create|update`) run directly under `full_access` and prompt the user for approval in interactive `ask`/`auto` sessions (blocked in `read_only` or non-`full_access` unattended runs).

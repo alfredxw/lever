@@ -11,11 +11,21 @@ import (
 	"lever/internal/store"
 )
 
+func hasContinuableRunItems(items []model.Item) bool {
+	for _, item := range items {
+		if strings.HasPrefix(item.ID, "claude-retry:") {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
 func canContinueInterruptedRun(run model.Run, session model.Session) bool {
 	if run.Status != "failed" && run.Status != "interrupted" {
 		return false
 	}
-	if len(run.Items) == 0 {
+	if !hasContinuableRunItems(run.Items) {
 		return false
 	}
 	if session.NativeID == "" || session.Selection.Provider != run.Selection.Provider {

@@ -395,6 +395,24 @@ func claudeResultErrorDetail(frame object) string {
 	return claudeCleanErrorText(pretty(frame["result"]))
 }
 
+func isClaudeErrorTerminalReason(reason string) bool {
+	switch reason {
+	case "prompt_too_long",
+		"blocking_limit",
+		"budget_exhausted",
+		"image_error",
+		"rapid_refill_breaker",
+		"model_error",
+		"turn_setup_failed",
+		"tool_deferred_unavailable",
+		"malformed_tool_use_exhausted",
+		"structured_output_retry_exhausted":
+		return true
+	default:
+		return false
+	}
+}
+
 func formatClaudeError(frame object, assistantErr string, rateRejected bool, fallback *claudeRefusalFallback, stopReason string) error {
 	detail := claudeResultErrorDetail(frame)
 	termReason := str(frame["terminal_reason"])

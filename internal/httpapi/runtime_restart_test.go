@@ -121,8 +121,11 @@ func TestBackendCrashRecoveryAndRestartBusyCheck(t *testing.T) {
 
 	// Unfinished Claude run transitions to unknown, its pending request expires,
 	// its session queue pauses safely, and the paused Codex run remains paused.
-	f.wait(approval.ID, "unknown")
+	// Wait for HTTP availability first so StartRestartRecovery has already
+	// claimed any restart-recovery run before waiting for it to settle to unknown.
 	var view model.Overview
+	f.request("GET", "/overview", nil, 200, &view)
+	f.wait(approval.ID, "unknown")
 	f.request("GET", "/overview", nil, 200, &view)
 	if len(view.Requests) != 0 {
 		t.Fatalf("expected pending requests to expire after backend crash, got %+v", view.Requests)

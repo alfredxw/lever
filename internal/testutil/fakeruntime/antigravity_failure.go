@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	_ "modernc.org/sqlite"
+	_ "lever/internal/sqlitedb"
 )
 
 func fixtureAntigravityFailure(native string, history []string) error {

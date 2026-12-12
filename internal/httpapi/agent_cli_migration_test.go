@@ -79,8 +79,9 @@ func TestMigratedAgentCLISubcommandsRoundTrip(t *testing.T) {
 	if _, err := runAgentCLICmd(t, "", "memory", "replace", "--old", "Prefer t.TempDir()", "--new", "Always use t.TempDir()"); err != nil {
 		t.Fatalf("lever memory replace failed: %v", err)
 	}
-	if _, err := runAgentCLICmd(t, "", "memory", "read", "--agent", agent.ID); err == nil {
-		t.Fatal("expected execution capability to reject explicit --agent on memory read")
+	explicitMemOut, err := runAgentCLICmd(t, "", "memory", "read", "--agent", agent.ID)
+	if err != nil || !strings.Contains(explicitMemOut, "Always use t.TempDir()") {
+		t.Fatalf("expected explicit --agent read-only memory query to succeed, got out=%q err=%v", explicitMemOut, err)
 	}
 
 	// 3. lever work-items create scopes to current run's agent without --agent.
@@ -157,8 +158,33 @@ func TestMigratedAgentCLISubcommandsRoundTrip(t *testing.T) {
 	if err := json.Unmarshal([]byte(trOut), &trResp); err != nil {
 		t.Fatalf("unexpected transfer list output %q: %v", trOut, err)
 	}
-	// 8. lever transfer send rejects missing/outside-workspace paths.
-	if _, err := runAgentCLICmd(t, "", "transfer", "send", "--node", "peer-1", "--src", "/etc/hosts"); err == nil {
-		t.Fatal("expected transfer send outside workspace rejected")
+	// 8. lever transfer send accepts absolute paths outside workspace roots, prompts in ask mode, and routes to the transfer layer.
+	trErrCh := make(chan error, 1)
+	go func() {
+		_, err := runAgentCLICmd(t, "", "transfer", "send", "--node", "peer-1", "--src", "/etc/hosts")
+		trErrCh <- err
+	}()
+	var trApproval model.Request
+	trDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(trDeadline) {
+		var overview model.Overview
+		f.request("GET", "/overview", nil, 200, &overview)
+		for _, req := range overview.Requests {
+			if req.RunID == activeRun.ID && req.Status == "pending" && req.Kind == "approval" && req.Title == "Send hosts to peer-1" {
+				trApproval = req
+				break
+			}
+		}
+		if trApproval.ID != "" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if trApproval.ID == "" {
+		t.Fatal("expected interactive approval card for transfer send in ask mode")
+	}
+	f.request("POST", "/requests/"+trApproval.ID+"/answer", model.Answer{Allow: true, OptionID: "allow"}, 200, nil)
+	if err := <-trErrCh; err == nil || strings.Contains(err.Error(), "workspace directories") {
+		t.Fatalf("expected transfer send to reach peer routing without workspace-root rejection, got %v", err)
 	}
 }

@@ -132,7 +132,7 @@ func TestPiChatContextThroughLocalCLI(t *testing.T) {
 		{"context", "find", "--query", "Earlier Pi decision"},
 		{"context", "read", "--target", previous.SessionID},
 		{"context", "read", "--target", private.SessionID},
-		{"context", "find", "--chat", other.ID},
+		{"context", "find", "--chat", other.ID, "--query", "Different Chat decision"},
 		{"chat", "list"},
 	})
 	if err != nil {
@@ -163,8 +163,12 @@ func TestPiChatContextThroughLocalCLI(t *testing.T) {
 	if messages := got1.Body.Messages; len(messages) == 0 || messages[0].Text != previous.Input {
 		t.Fatalf("Pi CLI did not read the earlier Topic: %+v", got1)
 	}
-	if !strings.Contains(rawGot[2].Error, "unavailable in this Chat") || !strings.Contains(rawGot[3].Error, "Cannot combine chatId") {
-		t.Fatalf("execution commands did not stay scoped to the current Chat: %+v", rawGot[2:4])
+	if !strings.Contains(rawGot[2].Error, "unavailable in this Chat") {
+		t.Fatalf("unscoped context read did not stay within the current Chat: %+v", rawGot[2])
+	}
+	var got3 historyResult
+	if rawGot[3].Error != "" || json.Unmarshal(rawGot[3].Body, &got3.Body) != nil || len(got3.Body.Matches) == 0 || got3.Body.Matches[0].Anchor.RunID != private.ID {
+		t.Fatalf("expected explicit --chat cross-target read to succeed: %+v", rawGot[3])
 	}
 	var listedChats []struct{ ID string }
 	if rawGot[4].Error != "" || json.Unmarshal(rawGot[4].Body, &listedChats) != nil || len(listedChats) < 2 {

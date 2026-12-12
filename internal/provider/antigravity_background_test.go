@@ -347,6 +347,179 @@ func TestAntigravityBackgroundMarksSequentialWakeupRepliesFinal(t *testing.T) {
 	})
 }
 
+func TestAntigravityBackgroundRetainsWakeupReplyBeforeFollowupTool(t *testing.T) {
+	t.Run("second command wakeup calls tool with thinking", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			peer := startAntigravityPrompt(t)
+			peer.command("scan-1", "in_progress", false)
+			peer.command("scan-2", "in_progress", false)
+			peer.usage()
+			peer.endPrompt()
+			peer.checkRunning()
+
+			peer.exitCommand("scan-1")
+			peer.update(object{"sessionUpdate": "agent_message_chunk", "content": object{"type": "text", "text": "Checking scan 1 details..."}})
+			peer.usage()
+			time.Sleep(20 * time.Millisecond)
+			peer.tool("read-1", "read", "Read docs/a.md", "in_progress")
+			peer.completeTool("read-1")
+			peer.update(object{"sessionUpdate": "agent_message_chunk", "content": object{"type": "text", "text": "Main recommendation: Route 1."}})
+			peer.usage()
+			peer.checkRunning()
+
+			peer.exitCommand("scan-2")
+			peer.update(object{"sessionUpdate": "agent_thought_chunk", "content": object{"type": "text", "text": "Inspecting Botmux Linux sandbox doc."}})
+			peer.tool("read-sandbox", "read", "Read botmux/docs-site/docs/zh/sandbox.md", "in_progress")
+			peer.completeTool("read-sandbox")
+			peer.update(object{"sessionUpdate": "agent_message_chunk", "content": object{"type": "text", "text": "Additional Botmux Linux evidence confirms Route 1 above."}})
+			peer.usage()
+			peer.settle()
+			peer.checkResult(nil)
+
+			var intro, mainReply, addendum model.Item
+			for _, item := range peer.sink.byID {
+				switch item.Text {
+				case "Checking scan 1 details...":
+					intro = item
+				case "Main recommendation: Route 1.":
+					mainReply = item
+				case "Additional Botmux Linux evidence confirms Route 1 above.":
+					addendum = item
+				}
+			}
+			if intro.ID == "" || intro.Phase == model.ItemPhaseFinal {
+				t.Fatalf("pre-tool commentary must not be marked final: %+v", intro)
+			}
+			if mainReply.ID == "" || mainReply.Phase != model.ItemPhaseFinal {
+				t.Fatalf("expected main wakeup reply marked final before follow-up tool: %+v", mainReply)
+			}
+			if addendum.ID == "" || addendum.Phase != model.ItemPhaseFinal {
+				t.Fatalf("expected follow-up addendum marked final: %+v", addendum)
+			}
+		})
+	})
+
+	t.Run("second command wakeup calls tool without thinking", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			peer := startAntigravityPrompt(t)
+			peer.command("scan-1", "in_progress", false)
+			peer.command("scan-2", "in_progress", false)
+			peer.usage()
+			peer.endPrompt()
+			peer.checkRunning()
+
+			peer.exitCommand("scan-1")
+			peer.update(object{"sessionUpdate": "agent_message_chunk", "content": object{"type": "text", "text": "Main recommendation: Route 1."}})
+			peer.usage()
+			peer.checkRunning()
+
+			peer.exitCommand("scan-2")
+			peer.tool("read-sandbox", "read", "Read botmux/docs-site/docs/zh/sandbox.md", "in_progress")
+			peer.completeTool("read-sandbox")
+			peer.update(object{"sessionUpdate": "agent_message_chunk", "content": object{"type": "text", "text": "Additional Botmux Linux evidence confirms Route 1 above."}})
+			peer.usage()
+			peer.settle()
+			peer.checkResult(nil)
+
+			var mainReply, addendum model.Item
+			for _, item := range peer.sink.byID {
+				switch item.Text {
+				case "Main recommendation: Route 1.":
+					mainReply = item
+				case "Additional Botmux Linux evidence confirms Route 1 above.":
+					addendum = item
+				}
+			}
+			if mainReply.ID == "" || mainReply.Phase != model.ItemPhaseFinal {
+				t.Fatalf("expected main wakeup reply marked final without thinking: %+v", mainReply)
+			}
+			if addendum.ID == "" || addendum.Phase != model.ItemPhaseFinal {
+				t.Fatalf("expected follow-up addendum marked final: %+v", addendum)
+			}
+		})
+	})
+
+	t.Run("pre-end-turn reactive wakeup preserves main reply before follow-up tool", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			peer := startAntigravityPrompt(t)
+			peer.command("scan-botmux", "in_progress", false)
+			peer.update(object{"sessionUpdate": "agent_message_chunk", "content": object{"type": "text", "text": "Main recommendation: Route 1."}})
+			peer.usage()
+
+			// Wakeup begins inside the still-open prompt before end_turn is returned.
+			peer.exitCommand("scan-botmux")
+			peer.update(object{"sessionUpdate": "agent_thought_chunk", "content": object{"type": "text", "text": "Checking newly completed scan."}})
+			peer.tool("read-sandbox", "read", "Read botmux/docs-site/docs/zh/sandbox.md", "in_progress")
+			peer.completeTool("read-sandbox")
+			peer.update(object{"sessionUpdate": "agent_message_chunk", "content": object{"type": "text", "text": "Additional Botmux Linux evidence confirms Route 1 above."}})
+			peer.usage()
+			peer.endPrompt()
+			peer.settle()
+			peer.checkResult(nil)
+
+			var mainReply, addendum model.Item
+			for _, item := range peer.sink.byID {
+				switch item.Text {
+				case "Main recommendation: Route 1.":
+					mainReply = item
+				case "Additional Botmux Linux evidence confirms Route 1 above.":
+					addendum = item
+				}
+			}
+			if mainReply.ID == "" || mainReply.Phase != model.ItemPhaseFinal {
+				t.Fatalf("expected pre-end-turn main reply marked final: %+v", mainReply)
+			}
+			if addendum.ID == "" || addendum.Phase != model.ItemPhaseFinal {
+				t.Fatalf("expected addendum marked final: %+v", addendum)
+			}
+		})
+	})
+
+	t.Run("queued system message probe preserves settled reply before follow-up tool", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var probeState atomic.Int32
+			probeState.Store(int32(antigravityProbePending))
+			peer := startAntigravityPromptWithProbe(t, func(context.Context) antigravityProbeState {
+				return antigravityProbeState(probeState.Load())
+			})
+			peer.command("scan-1", "in_progress", false)
+			peer.usage()
+			peer.endPrompt()
+			peer.checkRunning()
+
+			peer.exitCommand("scan-1")
+			peer.update(object{"sessionUpdate": "agent_message_chunk", "content": object{"type": "text", "text": "Main recommendation: Route 1."}})
+			peer.usage()
+			peer.settle()
+			peer.checkRunning()
+
+			probeState.Store(int32(antigravityProbeIdle))
+			peer.tool("read-sandbox", "read", "Read botmux/docs-site/docs/zh/sandbox.md", "in_progress")
+			peer.completeTool("read-sandbox")
+			peer.update(object{"sessionUpdate": "agent_message_chunk", "content": object{"type": "text", "text": "Additional Botmux Linux evidence confirms Route 1 above."}})
+			peer.usage()
+			peer.settle()
+			peer.checkResult(nil)
+
+			var mainReply, addendum model.Item
+			for _, item := range peer.sink.byID {
+				switch item.Text {
+				case "Main recommendation: Route 1.":
+					mainReply = item
+				case "Additional Botmux Linux evidence confirms Route 1 above.":
+					addendum = item
+				}
+			}
+			if mainReply.ID == "" || mainReply.Phase != model.ItemPhaseFinal {
+				t.Fatalf("expected settled reply before pending-probe wakeup marked final: %+v", mainReply)
+			}
+			if addendum.ID == "" || addendum.Phase != model.ItemPhaseFinal {
+				t.Fatalf("expected follow-up addendum marked final: %+v", addendum)
+			}
+		})
+	})
+}
+
 func TestAntigravityBackgroundWaitsForQueuedSystemMessageAfterWaitingReply(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var probeState atomic.Int32
@@ -432,6 +605,22 @@ func TestAntigravityBackgroundWaitsForApprovalAfterCommentaryUsage(t *testing.T)
 		peer.usage()
 		peer.settle()
 		peer.checkResult(nil)
+
+		var prompt, done model.Item
+		for _, item := range peer.sink.byID {
+			switch item.Text {
+			case "Requesting permission to clean up.":
+				prompt = item
+			case "Cleanup done.":
+				done = item
+			}
+		}
+		if prompt.ID == "" || prompt.Phase == model.ItemPhaseFinal {
+			t.Fatalf("pre-approval commentary must not be marked final: %+v", prompt)
+		}
+		if done.ID == "" || done.Phase != model.ItemPhaseFinal {
+			t.Fatalf("expected post-approval reply marked final: %+v", done)
+		}
 	})
 }
 

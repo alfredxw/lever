@@ -1294,6 +1294,74 @@ func (a *App) SetSessionTyping(sessionID string, active bool) {
 	a.scheduleDelegationReceiptsLocked(sessionID, true)
 }
 
+func replaceDelegationRunID(ctx context.Context, tx *sql.Tx, oldRunID, newRunID string) error {
+	if oldRunID == "" || newRunID == "" || oldRunID == newRunID {
+		return nil
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT d.id, d.data, COALESCE(r.chat_id, '')
+		FROM delegations d
+		LEFT JOIN runs r ON r.id = d.parent_run_id
+		WHERE json_extract(d.data, '$.runId') = ?
+		   OR d.id IN (SELECT delegation_id FROM delegation_runs WHERE child_run_id = ?)`, oldRunID, oldRunID)
+	if err != nil {
+		return err
+	}
+	type delegRow struct {
+		id           string
+		raw          string
+		parentChatID string
+	}
+	var matched []delegRow
+	for rows.Next() {
+		var row delegRow
+		if err := rows.Scan(&row.id, &row.raw, &row.parentChatID); err != nil {
+			rows.Close()
+			return err
+		}
+		matched = append(matched, row)
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, "UPDATE delegation_runs SET child_run_id=? WHERE child_run_id=?", newRunID, oldRunID); err != nil {
+		return err
+	}
+	emittedChats := map[string]bool{}
+	for _, row := range matched {
+		var d model.Delegation
+		if err := json.Unmarshal([]byte(row.raw), &d); err != nil {
+			return err
+		}
+		changed := false
+		if d.RunID == oldRunID {
+			d.RunID = newRunID
+			changed = true
+		}
+		for i, id := range d.RunIDs {
+			if id == oldRunID {
+				d.RunIDs[i] = newRunID
+				changed = true
+			}
+		}
+		if !changed {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, "UPDATE delegations SET data=? WHERE id=?", store.JSON(d), row.id); err != nil {
+			return err
+		}
+		if row.parentChatID != "" && !emittedChats[row.parentChatID] {
+			emittedChats[row.parentChatID] = true
+			if err := store.Event(tx, model.Event{Type: "delegations", ChatID: row.parentChatID}); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func (a *App) hasPendingDelegationReceiptsLocked(parentSessionID string) bool {
 	var exists bool
 	if err := a.Store.DB.QueryRowContext(a.ctx, `SELECT EXISTS(
@@ -1303,6 +1371,7 @@ func (a *App) hasPendingDelegationReceiptsLocked(parentSessionID string) bool {
 		WHERE dr.parent_session_id=? AND dr.auto_wake=1 AND dr.receipt_consumed=0 AND dr.wake_run_id=''
 		  AND parent.status IN ('completed','interrupted') AND coalesce(json_extract(parent.data,'$.resumeAfterShutdown'),0)=0
 		  AND child.status IN ('completed','failed','interrupted','unknown') AND coalesce(json_extract(child.data,'$.resumeAfterShutdown'),0)=0
+		  AND coalesce(json_extract(child.data,'$.autoRetryAt'),'')=''
 		UNION ALL
 		SELECT 1 FROM remote_delegation_runs dr
 		JOIN runs parent ON parent.id=dr.parent_run_id
@@ -1321,7 +1390,7 @@ func (a *App) hasActiveDelegationsLocked(parentSessionID string) bool {
 		SELECT 1 FROM delegation_runs dr
 		JOIN runs child ON child.id=dr.child_run_id
 		WHERE dr.parent_session_id=? AND dr.auto_wake=1 AND dr.receipt_consumed=0 AND dr.wake_run_id=''
-		  AND (child.status IN ('queued','starting','running','waiting_user','cancelling') OR coalesce(json_extract(child.data,'$.resumeAfterShutdown'),0)=1)
+		  AND (child.status IN ('queued','starting','running','waiting_user','cancelling') OR coalesce(json_extract(child.data,'$.resumeAfterShutdown'),0)=1 OR coalesce(json_extract(child.data,'$.autoRetryAt'),'')<>'')
 		UNION ALL
 		SELECT 1 FROM remote_delegation_runs
 		WHERE parent_session_id=? AND auto_wake=1 AND receipt_consumed=0 AND wake_run_id=''

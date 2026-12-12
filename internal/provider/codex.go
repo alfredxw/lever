@@ -135,7 +135,6 @@ func codex(ctx context.Context, in Input, sink Sink) (err error) {
 			}
 		}
 		applyAgentCLIEnv(cmd, cliSpec)
-		cleanupSandbox := wrapProviderCommand(cmd, in)
 		proc, startErr := device.Start(cmd)
 		if startErr != nil {
 			if relay != nil {
@@ -144,19 +143,17 @@ func codex(ctx context.Context, in Input, sink Sink) (err error) {
 			if cliRelay != nil {
 				cliRelay.close()
 			}
-			cleanupSandbox()
 			return startErr
 		}
 		res = &codexResident{
-			p:              proc,
-			agentID:        in.Session.AgentID,
-			providerID:     in.Provider.ID,
-			cwd:            cwd,
-			roots:          roots,
-			spec:           spec,
-			mcpRelay:       relay,
-			cliRelay:       cliRelay,
-			cleanupSandbox: cleanupSandbox,
+			p:          proc,
+			agentID:    in.Session.AgentID,
+			providerID: in.Provider.ID,
+			cwd:        cwd,
+			roots:      roots,
+			spec:       spec,
+			mcpRelay:   relay,
+			cliRelay:   cliRelay,
 		}
 	}
 	p := res.p

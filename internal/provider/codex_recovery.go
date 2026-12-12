@@ -104,7 +104,7 @@ func matchesCodexRecoveryTurn(turn object, in Input) bool {
 	if id == "" {
 		return false
 	}
-	if in.Recovery.NativeTurnID != nil {
+	if in.Recovery.NativeTurnID != nil && *in.Recovery.NativeTurnID != "" {
 		return id == *in.Recovery.NativeTurnID
 	}
 	return hasCodexUserMessage(turn, in.RunID)

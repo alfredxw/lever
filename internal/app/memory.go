@@ -284,9 +284,6 @@ func formatMemoryContext(content string) string {
 
 func (a *App) emitAgentMemoryEvent(ctx context.Context, agentID string) error {
 	return a.Store.Write(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, "UPDATE peer_clock SET revision=revision+1 WHERE singleton=1"); err != nil {
-			return err
-		}
 		return store.Event(tx, model.Event{Type: "agent-memory", AgentID: agentID})
 	})
 }

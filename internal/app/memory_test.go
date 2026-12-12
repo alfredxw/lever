@@ -412,10 +412,21 @@ func TestAgentMemoryCLITools(t *testing.T) {
 	if !strings.Contains(string(rawRead), "Avoid force push") || strings.Contains(string(rawRead), a.Store.Dir) {
 		t.Fatalf("unexpected MemoryReadCLI payload: %s", rawRead)
 	}
-	// Execution capability cannot pass an explicit agentId.
-	if _, err := a.MemoryReadCLI(ctx, auth, "", agent.ID, ""); err == nil {
-		t.Fatal("expected rejection when combining agentId with execution capability")
+	// Regular active execution may pass an explicit agentId for read-only inspection.
+	crossRead, err := a.MemoryReadCLI(ctx, auth, "", agent.ID, "")
+	if err != nil || !strings.Contains(crossRead.Content, "Avoid force push") {
+		t.Fatalf("expected explicit agentId read to succeed for active execution, got %+v err=%v", crossRead, err)
 	}
+	// Automated memory review executions remain scoped and cannot pass an explicit agentId.
+	owner.mu.Lock()
+	owner.run.MemoryReview = "review"
+	owner.mu.Unlock()
+	if _, err := a.MemoryReadCLI(ctx, auth, "", agent.ID, ""); err == nil {
+		t.Fatal("expected rejection when combining agentId with memory review execution capability")
+	}
+	owner.mu.Lock()
+	owner.run.MemoryReview = ""
+	owner.mu.Unlock()
 
 	// Replace via execution CLI.
 	if _, err := a.MemoryWriteCLI(ctx, auth, MemoryWriteInput{

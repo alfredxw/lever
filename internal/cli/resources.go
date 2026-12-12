@@ -9,19 +9,151 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
 	"lever/internal/app"
 	"lever/internal/model"
+	"lever/internal/workspace"
 )
+
+type scopeRootUpdate struct {
+	replaceRoots []string
+	addRoots     []string
+	removeRoots  []string
+	primaryRoot  string
+	primarySet   bool
+}
+
+func canonicalPathOrClean(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	if canonical, err := workspace.Canonical(p); err == nil {
+		return canonical
+	}
+	if p == "~" || strings.HasPrefix(p, "~/") {
+		if home, err := os.UserHomeDir(); err == nil {
+			p = filepath.Join(home, strings.TrimPrefix(p[1:], "/"))
+		}
+	}
+	return filepath.Clean(p)
+}
+
+func rootMatchesTarget(r model.Root, target string) bool {
+	target = strings.TrimSpace(target)
+	if target == "" {
+		return false
+	}
+	if r.ID != "" && r.ID == target {
+		return true
+	}
+	if r.Path == target {
+		return true
+	}
+	return canonicalPathOrClean(r.Path) == canonicalPathOrClean(target)
+}
+
+func applyScopeRootUpdates(scope *model.Scope, u scopeRootUpdate) error {
+	if len(u.replaceRoots) > 0 && (len(u.addRoots) > 0 || len(u.removeRoots) > 0) {
+		return errors.New("--root cannot be combined with --add-root or --remove-root")
+	}
+	var nextRoots []model.Root
+	if len(u.replaceRoots) > 0 {
+		existingByPath := make(map[string]model.Root, len(scope.Roots))
+		for _, r := range scope.Roots {
+			key := canonicalPathOrClean(r.Path)
+			if key != "" {
+				if _, exists := existingByPath[key]; !exists {
+					existingByPath[key] = r
+				}
+			}
+		}
+		nextRoots = make([]model.Root, 0, len(u.replaceRoots))
+		for _, dir := range u.replaceRoots {
+			key := canonicalPathOrClean(dir)
+			if existing, ok := existingByPath[key]; ok {
+				nextRoots = append(nextRoots, existing)
+				delete(existingByPath, key)
+				continue
+			}
+			nextRoots = append(nextRoots, model.Root{Path: dir})
+		}
+	} else {
+		nextRoots = slices.Clone(scope.Roots)
+		for _, target := range u.removeRoots {
+			idx := -1
+			for i, r := range nextRoots {
+				if rootMatchesTarget(r, target) {
+					idx = i
+					break
+				}
+			}
+			if idx < 0 {
+				return fmt.Errorf("scope root %q not found", target)
+			}
+			nextRoots = slices.Delete(nextRoots, idx, idx+1)
+		}
+		for _, dir := range u.addRoots {
+			key := canonicalPathOrClean(dir)
+			exists := false
+			for _, r := range nextRoots {
+				if canonicalPathOrClean(r.Path) == key {
+					exists = true
+					break
+				}
+			}
+			if !exists {
+				nextRoots = append(nextRoots, model.Root{Path: dir})
+			}
+		}
+	}
+
+	if u.primarySet {
+		target := strings.TrimSpace(u.primaryRoot)
+		if target == "" {
+			scope.PrimaryRootID = ""
+		} else {
+			idx := -1
+			for i, r := range nextRoots {
+				if rootMatchesTarget(r, target) {
+					idx = i
+					break
+				}
+			}
+			if idx < 0 {
+				return fmt.Errorf("primary root %q does not belong to scope", target)
+			}
+			if nextRoots[idx].ID == "" {
+				nextRoots[idx].ID = app.ID()
+			}
+			scope.PrimaryRootID = nextRoots[idx].ID
+		}
+	} else if scope.PrimaryRootID != "" {
+		found := false
+		for _, r := range nextRoots {
+			if r.ID == scope.PrimaryRootID {
+				found = true
+				break
+			}
+		}
+		if !found {
+			scope.PrimaryRootID = ""
+		}
+	}
+	scope.Roots = nextRoots
+	return nil
+}
 
 func runAgent(args []string, dataDir string, in io.Reader, out, errOut io.Writer) error {
 	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
 		fmt.Fprintln(out, "Usage: lever agent list [--full] [--archived] [flags]")
 		fmt.Fprintln(out, "       lever agent get --id <id> [flags]")
-		fmt.Fprintln(out, "       lever agent create --name <name> --provider <id> --root <dir> [--root <dir2>...] [--model <m>] [--permission <p>] [--instructions <text>] [flags]")
-		fmt.Fprintln(out, "       lever agent update --id <id> [--name <name>] [--provider <id>] [--model <m>] [--permission <p>] [--instructions <text>] [--archive=true|false] [flags]")
+		fmt.Fprintln(out, "       lever agent create --name <name> --provider <id> (--root <dir>... | --project <id>) [--primary-root <dir>] [--model <m>] [--permission <p>] [--instructions <text>] [flags]")
+		fmt.Fprintln(out, "       lever agent update --id <id> [--name <name>] [--provider <id>] [--model <m>] [--permission <p>] [--instructions <text>] [--project <id>] [--root <dir>...] [--add-root <dir>...] [--remove-root <dir-or-id>...] [--primary-root <dir-or-id>] [--archive=true|false] [flags]")
 		return nil
 	}
 	token := strings.TrimSpace(os.Getenv(executionTokenEnv))
@@ -73,12 +205,14 @@ func runAgent(args []string, dataDir string, in io.Reader, out, errOut io.Writer
 		flags := flag.NewFlagSet("lever agent create", flag.ContinueOnError)
 		flags.SetOutput(errOut)
 		flags.StringVar(&dataDir, "data-dir", dataDir, "Lever data directory (or LEVER_DATA_DIR)")
-		var jsonRaw, name, providerID, modelID, permission, instructions, requestKey string
+		var jsonRaw, name, providerID, modelID, permission, instructions, projectID, primaryRoot, requestKey string
 		var roots stringList
 		flags.StringVar(&jsonRaw, "json", "", "Full model.Agent JSON payload, or '-' to read stdin")
 		flags.StringVar(&name, "name", "", "Agent name (required without --json)")
 		flags.StringVar(&providerID, "provider", "", "Provider ID, e.g. codex, claude, pi, antigravity (required outside an active Lever execution)")
-		flags.Var(&roots, "root", "Scope directory path (repeatable; at least one required outside an active Lever execution)")
+		flags.StringVar(&projectID, "project", "", "Shared project ID to bind this Agent's scope to")
+		flags.Var(&roots, "root", "Scope directory path (repeatable; at least one required unless --project is set or inside an active Lever execution)")
+		flags.StringVar(&primaryRoot, "primary-root", "", "Default primary scope directory path")
 		flags.StringVar(&modelID, "model", "", "Default model ID")
 		flags.StringVar(&permission, "permission", "", "Agent policy: ask, auto, full_access, or empty to follow global")
 		flags.StringVar(&instructions, "instructions", "", "Agent instructions")
@@ -89,10 +223,12 @@ func runAgent(args []string, dataDir string, in io.Reader, out, errOut io.Writer
 			}
 			return err
 		}
-		hasOperatorFlags := strings.TrimSpace(jsonRaw) != "" || strings.TrimSpace(providerID) != "" || len(roots) > 0 || strings.TrimSpace(modelID) != "" || strings.TrimSpace(permission) != ""
+		setFlags := map[string]bool{}
+		flags.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
+		hasOperatorFlags := strings.TrimSpace(jsonRaw) != "" || strings.TrimSpace(providerID) != "" || strings.TrimSpace(projectID) != "" || len(roots) > 0 || setFlags["primary-root"] || strings.TrimSpace(modelID) != "" || strings.TrimSpace(permission) != ""
 		if token != "" && !hasOperatorFlags {
 			if strings.TrimSpace(name) == "" || strings.TrimSpace(requestKey) == "" {
-				return errors.New("--name and --request-key are required (or pass --provider and --root to create a custom Agent)")
+				return errors.New("--name and --request-key are required (or pass --provider and --root/--project to create a custom Agent)")
 			}
 			return request(dataDir, http.MethodPost, "/agents", token, app.AgentCreateInput{
 				Name:         strings.TrimSpace(name),
@@ -106,17 +242,28 @@ func runAgent(args []string, dataDir string, in io.Reader, out, errOut io.Writer
 				return err
 			}
 		} else {
-			if strings.TrimSpace(name) == "" || strings.TrimSpace(providerID) == "" || len(roots) == 0 {
-				return errors.New("--name, --provider, and at least one --root are required")
+			projectID = strings.TrimSpace(projectID)
+			if projectID != "" && (len(roots) > 0 || setFlags["primary-root"]) {
+				return errors.New("--project cannot be combined with --root or --primary-root (scope is inherited from the shared project)")
 			}
-			scopeRoots := make([]model.Root, 0, len(roots))
-			for _, dir := range roots {
-				scopeRoots = append(scopeRoots, model.Root{Path: dir})
+			if strings.TrimSpace(name) == "" || strings.TrimSpace(providerID) == "" || (len(roots) == 0 && projectID == "") {
+				return errors.New("--name, --provider, and either --project or at least one --root are required")
+			}
+			var scope model.Scope
+			if len(roots) > 0 {
+				if err := applyScopeRootUpdates(&scope, scopeRootUpdate{
+					replaceRoots: roots,
+					primaryRoot:  primaryRoot,
+					primarySet:   setFlags["primary-root"],
+				}); err != nil {
+					return err
+				}
 			}
 			agent = model.Agent{
 				Name: strings.TrimSpace(name),
 				Profile: model.Profile{
-					Scope:        model.Scope{Roots: scopeRoots},
+					ProjectID:    projectID,
+					Scope:        scope,
 					Provider:     strings.TrimSpace(providerID),
 					Model:        strings.TrimSpace(modelID),
 					Permission:   model.AgentPermissionPolicy(strings.TrimSpace(permission)),
@@ -131,8 +278,8 @@ func runAgent(args []string, dataDir string, in io.Reader, out, errOut io.Writer
 		flags := flag.NewFlagSet("lever agent update", flag.ContinueOnError)
 		flags.SetOutput(errOut)
 		flags.StringVar(&dataDir, "data-dir", dataDir, "Lever data directory (or LEVER_DATA_DIR)")
-		var id, jsonRaw, name, providerID, modelID, permission, instructions string
-		var roots stringList
+		var id, jsonRaw, name, providerID, modelID, permission, instructions, projectID, primaryRoot string
+		var roots, addRoots, removeRoots stringList
 		var archive optionalBool
 		flags.StringVar(&id, "id", "", "Agent ID (required)")
 		flags.StringVar(&jsonRaw, "json", "", "Full model.Agent JSON payload, or '-' to read stdin")
@@ -141,7 +288,11 @@ func runAgent(args []string, dataDir string, in io.Reader, out, errOut io.Writer
 		flags.StringVar(&modelID, "model", "", "Updated default model ID")
 		flags.StringVar(&permission, "permission", "", "Agent policy: ask, auto, full_access, or empty to follow global")
 		flags.StringVar(&instructions, "instructions", "", "Updated instructions")
+		flags.StringVar(&projectID, "project", "", "Shared project ID (empty string unlinks from shared project)")
 		flags.Var(&roots, "root", "Replace scope roots (repeatable)")
+		flags.Var(&addRoots, "add-root", "Add a scope directory (repeatable)")
+		flags.Var(&removeRoots, "remove-root", "Remove a scope directory by path or root ID (repeatable)")
+		flags.StringVar(&primaryRoot, "primary-root", "", "Default primary scope directory (path or root ID)")
 		flags.Var(&archive, "archive", "Archive or unarchive Agent (true/false)")
 		if err := parseFlags(flags, args[1:]); err != nil {
 			if errors.Is(err, flag.ErrHelp) {
@@ -186,13 +337,23 @@ func runAgent(args []string, dataDir string, in io.Reader, out, errOut io.Writer
 			if setFlags["instructions"] {
 				agent.Profile.Instructions = instructions
 			}
-			if len(roots) > 0 {
-				nextRoots := make([]model.Root, 0, len(roots))
-				for _, dir := range roots {
-					nextRoots = append(nextRoots, model.Root{Path: dir})
+			if setFlags["project"] {
+				agent.Profile.ProjectID = strings.TrimSpace(projectID)
+			}
+			hasRootUpdate := len(roots) > 0 || len(addRoots) > 0 || len(removeRoots) > 0 || setFlags["primary-root"]
+			if hasRootUpdate {
+				if agent.Profile.ProjectID != "" {
+					return fmt.Errorf("agent %s is linked to shared project %s; update the project with \"lever project update --id %s\" or pass --project \"\" to unlink it first", agent.ID, agent.Profile.ProjectID, agent.Profile.ProjectID)
 				}
-				agent.Profile.Roots = nextRoots
-				agent.Profile.PrimaryRootID = ""
+				if err := applyScopeRootUpdates(&agent.Profile.Scope, scopeRootUpdate{
+					replaceRoots: roots,
+					addRoots:     addRoots,
+					removeRoots:  removeRoots,
+					primaryRoot:  primaryRoot,
+					primarySet:   setFlags["primary-root"],
+				}); err != nil {
+					return err
+				}
 			}
 			if archive.set {
 				agent.Archived = archive.value
@@ -201,6 +362,171 @@ func runAgent(args []string, dataDir string, in io.Reader, out, errOut io.Writer
 		return request(dataDir, http.MethodPut, "/agents/"+url.PathEscape(id), token, agent, out)
 	default:
 		return fmt.Errorf("unknown agent command %q", args[0])
+	}
+}
+
+func runProject(args []string, dataDir string, in io.Reader, out, errOut io.Writer) error {
+	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
+		fmt.Fprintln(out, "Usage: lever project list [flags]")
+		fmt.Fprintln(out, "       lever project get --id <id> [flags]")
+		fmt.Fprintln(out, "       lever project create --name <name> --root <dir> [--root <dir2>...] [--primary-root <dir>] [--json <payload|->] [flags]")
+		fmt.Fprintln(out, "       lever project update --id <id> [--name <name>] [--root <dir>...] [--add-root <dir>...] [--remove-root <dir-or-id>...] [--primary-root <dir-or-id>] [--json <payload|->] [flags]")
+		fmt.Fprintln(out, "       lever project delete --id <id> [flags]")
+		return nil
+	}
+	token := strings.TrimSpace(os.Getenv(executionTokenEnv))
+	switch args[0] {
+	case "list":
+		flags := flag.NewFlagSet("lever project list", flag.ContinueOnError)
+		flags.SetOutput(errOut)
+		flags.StringVar(&dataDir, "data-dir", dataDir, "Lever data directory (or LEVER_DATA_DIR)")
+		if err := parseFlags(flags, args[1:]); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return nil
+			}
+			return err
+		}
+		return request(dataDir, http.MethodGet, "/projects", token, nil, out)
+	case "get":
+		flags := flag.NewFlagSet("lever project get", flag.ContinueOnError)
+		flags.SetOutput(errOut)
+		flags.StringVar(&dataDir, "data-dir", dataDir, "Lever data directory (or LEVER_DATA_DIR)")
+		var id string
+		flags.StringVar(&id, "id", "", "Project ID (required)")
+		if err := parseFlags(flags, args[1:]); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return nil
+			}
+			return err
+		}
+		id = strings.TrimSpace(id)
+		if id == "" {
+			return errors.New("--id is required")
+		}
+		return request(dataDir, http.MethodGet, "/projects/"+url.PathEscape(id), token, nil, out)
+	case "create":
+		flags := flag.NewFlagSet("lever project create", flag.ContinueOnError)
+		flags.SetOutput(errOut)
+		flags.StringVar(&dataDir, "data-dir", dataDir, "Lever data directory (or LEVER_DATA_DIR)")
+		var jsonRaw, name, primaryRoot string
+		var roots stringList
+		flags.StringVar(&jsonRaw, "json", "", "Full model.Project JSON payload, or '-' to read stdin")
+		flags.StringVar(&name, "name", "", "Shared project name (required without --json)")
+		flags.Var(&roots, "root", "Scope directory path (repeatable; at least one required without --json)")
+		flags.StringVar(&primaryRoot, "primary-root", "", "Default primary scope directory path")
+		if err := parseFlags(flags, args[1:]); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return nil
+			}
+			return err
+		}
+		setFlags := map[string]bool{}
+		flags.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
+		var project model.Project
+		if strings.TrimSpace(jsonRaw) != "" {
+			if setFlags["name"] || len(roots) > 0 || setFlags["primary-root"] {
+				return errors.New("--json cannot be combined with --name, --root, or --primary-root")
+			}
+			if err := readJSONArg(jsonRaw, in, 2<<20, &project); err != nil {
+				return err
+			}
+		} else {
+			if strings.TrimSpace(name) == "" || len(roots) == 0 {
+				return errors.New("--name and at least one --root are required")
+			}
+			project = model.Project{Name: strings.TrimSpace(name)}
+			if err := applyScopeRootUpdates(&project.Scope, scopeRootUpdate{
+				replaceRoots: roots,
+				primaryRoot:  primaryRoot,
+				primarySet:   setFlags["primary-root"],
+			}); err != nil {
+				return err
+			}
+		}
+		return request(dataDir, http.MethodPost, "/projects", token, project, out)
+	case "update":
+		flags := flag.NewFlagSet("lever project update", flag.ContinueOnError)
+		flags.SetOutput(errOut)
+		flags.StringVar(&dataDir, "data-dir", dataDir, "Lever data directory (or LEVER_DATA_DIR)")
+		var id, jsonRaw, name, primaryRoot string
+		var roots, addRoots, removeRoots stringList
+		flags.StringVar(&id, "id", "", "Project ID (required)")
+		flags.StringVar(&jsonRaw, "json", "", "Full model.Project JSON payload, or '-' to read stdin")
+		flags.StringVar(&name, "name", "", "Updated shared project name")
+		flags.Var(&roots, "root", "Replace scope roots (repeatable)")
+		flags.Var(&addRoots, "add-root", "Add a scope directory (repeatable)")
+		flags.Var(&removeRoots, "remove-root", "Remove a scope directory by path or root ID (repeatable)")
+		flags.StringVar(&primaryRoot, "primary-root", "", "Default primary scope directory (path or root ID)")
+		if err := parseFlags(flags, args[1:]); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return nil
+			}
+			return err
+		}
+		id = strings.TrimSpace(id)
+		if id == "" {
+			return errors.New("--id is required")
+		}
+		setFlags := map[string]bool{}
+		flags.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
+		var project model.Project
+		if strings.TrimSpace(jsonRaw) != "" {
+			if setFlags["name"] || len(roots) > 0 || len(addRoots) > 0 || len(removeRoots) > 0 || setFlags["primary-root"] {
+				return errors.New("--json cannot be combined with other project update flags")
+			}
+			if err := readJSONArg(jsonRaw, in, 2<<20, &project); err != nil {
+				return err
+			}
+			if project.UpdatedAt == "" {
+				var current model.Project
+				if err := requestDecode(context.Background(), dataDir, http.MethodGet, "/projects/"+url.PathEscape(id), token, nil, nil, 10*time.Second, &current); err != nil {
+					return err
+				}
+				project.UpdatedAt = current.UpdatedAt
+			}
+		} else {
+			hasRootUpdate := len(roots) > 0 || len(addRoots) > 0 || len(removeRoots) > 0 || setFlags["primary-root"]
+			if !setFlags["name"] && !hasRootUpdate {
+				return errors.New("specify at least one update flag (--name, --root, --add-root, --remove-root, --primary-root, or --json)")
+			}
+			if err := requestDecode(context.Background(), dataDir, http.MethodGet, "/projects/"+url.PathEscape(id), token, nil, nil, 10*time.Second, &project); err != nil {
+				return err
+			}
+			if setFlags["name"] {
+				project.Name = strings.TrimSpace(name)
+			}
+			if hasRootUpdate {
+				if err := applyScopeRootUpdates(&project.Scope, scopeRootUpdate{
+					replaceRoots: roots,
+					addRoots:     addRoots,
+					removeRoots:  removeRoots,
+					primaryRoot:  primaryRoot,
+					primarySet:   setFlags["primary-root"],
+				}); err != nil {
+					return err
+				}
+			}
+		}
+		return request(dataDir, http.MethodPut, "/projects/"+url.PathEscape(id), token, project, out)
+	case "delete":
+		flags := flag.NewFlagSet("lever project delete", flag.ContinueOnError)
+		flags.SetOutput(errOut)
+		flags.StringVar(&dataDir, "data-dir", dataDir, "Lever data directory (or LEVER_DATA_DIR)")
+		var id string
+		flags.StringVar(&id, "id", "", "Project ID (required)")
+		if err := parseFlags(flags, args[1:]); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return nil
+			}
+			return err
+		}
+		id = strings.TrimSpace(id)
+		if id == "" {
+			return errors.New("--id is required")
+		}
+		return request(dataDir, http.MethodDelete, "/projects/"+url.PathEscape(id), token, nil, out)
+	default:
+		return fmt.Errorf("unknown project command %q", args[0])
 	}
 }
 

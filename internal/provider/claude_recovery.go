@@ -15,6 +15,8 @@ import (
 	"lever/internal/model"
 )
 
+var errClaudeInputNotSaved = errors.New("Claude Code did not save the original input")
+
 func checkClaudeContinuation(ctx context.Context, in Input) error {
 	if !in.Recovery.Continue {
 		return errors.Join(ErrUnconfirmed, errors.New("Claude requires a confirmed pause to continue this reply"))
@@ -147,7 +149,7 @@ func claudeCheckpointState(ctx context.Context, config model.Provider, sessionID
 		return "", false, err
 	}
 	if !found {
-		return "", false, errors.New("Claude Code did not save the original input")
+		return "", false, errClaudeInputNotSaved
 	}
 	return tip, laterPrompt, nil
 }

@@ -544,6 +544,12 @@ func (a *App) RunNotifyCLI(ctx context.Context, authHeader string, input RunNoti
 	if _, err := a.sendSessionNotification(ctx, owner.session.ChatID, owner.session.ID, owner.run.ID, title, body, severity); err != nil {
 		return RunNotifyResult{}, err
 	}
+	owner.mu.Lock()
+	if !owner.finished {
+		owner.run.CustomNotified = true
+		owner.dirty = true
+	}
+	owner.mu.Unlock()
 	return RunNotifyResult{Notified: true, Promoted: promoted}, nil
 }
 
