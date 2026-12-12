@@ -1,4 +1,4 @@
-.PHONY: web hub-web hub hub-image hub-deploy mobile-ios-core mobile-ios mobile-ios-install mobile-ios-simulator mobile-ios-testflight mobile-android-core mobile-android mobile-android-debug mobile-android-test build desktop package dev privacy install-hooks test perf generate
+.PHONY: web hub-web hub hub-image hub-deploy relay relay-image relay-deploy mobile-ios-core mobile-ios mobile-ios-install mobile-ios-simulator mobile-ios-testflight mobile-android-core mobile-android mobile-android-debug mobile-android-test build desktop package dev privacy install-hooks test perf generate
 VERSION ?= 0.5.0
 ELECTRON_PACK_SCRIPT ?= pack:mac
 web:
@@ -41,6 +41,13 @@ hub-image: hub-web
 hub-deploy:
 	mkdir -p output/remote
 	COPYFILE_DISABLE=1 tar -czf output/remote/lever-hub-deploy-$(VERSION).tar.gz -C deploy/hub compose.yaml .env.example README.md install.sh systemd
+relay:
+	go build -trimpath -o bin/lever-relay ./cmd/lever-relay
+relay-image:
+	bash deploy/relay/build-image.sh $(VERSION)
+relay-deploy:
+	mkdir -p output/remote
+	COPYFILE_DISABLE=1 tar -czf output/remote/lever-relay-deploy-$(VERSION).tar.gz -C deploy/relay compose.yaml .env.example README.md systemd
 mobile-ios-core:
 	bash mobile/ios/build-core.sh
 mobile-ios:

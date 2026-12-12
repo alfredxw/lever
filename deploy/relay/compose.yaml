@@ -1,0 +1,46 @@
+services:
+  relay:
+    image: ${LEVER_RELAY_IMAGE:-lever-relay:0.6.0}
+    restart: unless-stopped
+    command: ["--listen", ":8090"]
+    environment:
+      LEVER_RELAY_MODE: ${LEVER_RELAY_MODE:-standalone}
+      LEVER_RELAY_ACME_DOMAIN: ${LEVER_RELAY_ACME_DOMAIN:-}
+      LEVER_RELAY_TLS_CERT: ${LEVER_RELAY_TLS_CERT:-}
+      LEVER_RELAY_TLS_KEY: ${LEVER_RELAY_TLS_KEY:-}
+      LEVER_RELAY_TLS_SELF_SIGNED: ${LEVER_RELAY_TLS_SELF_SIGNED:-}
+      LEVER_RELAY_ID: ${LEVER_RELAY_ID:-}
+      LEVER_RELAY_REGION: ${LEVER_RELAY_REGION:-}
+      LEVER_RELAY_ENDPOINT: ${LEVER_RELAY_ENDPOINT:-}
+      LEVER_RELAY_TIER: ${LEVER_RELAY_TIER:-standard}
+      LEVER_RELAY_QUIC_PORT: ${LEVER_RELAY_QUIC_PORT:-}
+      LEVER_RELAY_CONTROL_PLANE: ${LEVER_RELAY_CONTROL_PLANE:-}
+      LEVER_RELAY_SIGNING_KEY: ${LEVER_RELAY_SIGNING_KEY:-}
+      LEVER_RELAY_INTERNAL_TOKEN: ${LEVER_RELAY_INTERNAL_TOKEN:-}
+      LEVER_RELAY_SECRET: ${LEVER_RELAY_SECRET:-}
+      LEVER_RELAY_DROPBOX_DIR: ${LEVER_RELAY_DROPBOX_DIR:-}
+      LEVER_RELAY_CORS_ORIGINS: ${LEVER_RELAY_CORS_ORIGINS:-}
+      LEVER_RELAY_PUSH_CONFIG: ${LEVER_RELAY_PUSH_CONFIG:-}
+    ports:
+      - "${LEVER_RELAY_BIND:-127.0.0.1}:${LEVER_RELAY_PORT:-8090}:8090"
+      - "${LEVER_RELAY_BIND:-127.0.0.1}:${LEVER_RELAY_PORT:-8090}:8090/udp"
+    volumes:
+      - relay-data:/var/lib/lever-relay
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+  node:
+    profiles: ["node"]
+    image: ${LEVER_NODE_IMAGE:-lever-node:0.6.0}
+    restart: unless-stopped
+    network_mode: "service:relay"
+    depends_on: [relay]
+    command: ["serve", "--listen", "127.0.0.1:8091", "--json"]
+    volumes:
+      - node-data:/var/lib/lever
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+volumes:
+  relay-data: {}
+  node-data: {}

@@ -7,8 +7,11 @@ node_modules/
 /lever.exe
 /lever-hub
 /lever-hub.exe
+/lever-relay
+/lever-relay.exe
 /output/
 /web/dist/
+/web/dist-cloud/
 /web/dist-mobile-note/
 /web/hubassets/dist/
 /site/dist/

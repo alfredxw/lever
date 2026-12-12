@@ -1,0 +1,1161 @@
+package relay
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/tls"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/quic-go/quic-go"
+
+	"lever/internal/pushclient"
+	"lever/internal/tunnelmux"
+)
+
+// Mode selects how the relay authenticates hosts and clients.
+type Mode string
+
+const (
+	// ModeCloud verifies short-lived EdDSA JWT tickets minted by lever-cloud
+	// and reports node health & per-account byte usage back to lever-cloud.
+	ModeCloud Mode = "cloud"
+	// ModeStandalone authenticates devices using a static owner secret with no
+	// control plane or database, replacing self-hosted lever-hub with a pure
+	// zero-knowledge blind relay.
+	ModeStandalone Mode = "standalone"
+)
+
+// Config configures a Relay instance.
+type Config struct {
+	Mode Mode
+
+	// Identity & advertising metadata (required for cloud heartbeat reporting).
+	RelayID           string
+	Region            string
+	PublicEndpoint    string
+	Tier              string // "standard" | "pro"
+	AdvertiseQUICPort int
+
+	// Cloud mode settings.
+	ControlPlaneOrigin  string
+	SigningKeys         map[string]ed25519.PublicKey
+	InternalToken       string
+	ReportInterval      time.Duration
+	JWKSRefreshInterval time.Duration
+
+	// Standalone mode settings.
+	Secret string
+
+	// Optional zero-knowledge encrypted dropbox directory (empty disables dropbox).
+	DropboxDir string
+	DropboxTTL time.Duration
+
+	// Optional zero-knowledge push relay provider.
+	Push                 *pushclient.Providers
+	MountLegacyPushAlias bool // Also serve POST /api/push-relay (used in pure cloud/standalone modes)
+
+	// Allowed browser origins for web-e2ee-v1 CORS & WebSocket upgrades.
+	CORSOrigins []string
+
+	HTTPClient *http.Client
+	Logger     *slog.Logger
+}
+
+type hostKey struct {
+	accountID string
+	hostID    string
+}
+
+type hostTunnel struct {
+	key        hostKey
+	generation int64
+	session    tunnelmux.Session
+	ctrl       *tunnelmux.ControlConn
+	maxBytes   int64
+	connected  time.Time
+	cancel     context.CancelFunc
+
+	mu      sync.Mutex
+	bridges map[*activeBridge]struct{}
+}
+
+func (h *hostTunnel) addBridge(b *activeBridge) {
+	h.mu.Lock()
+	h.bridges[b] = struct{}{}
+	h.mu.Unlock()
+}
+
+func (h *hostTunnel) removeBridge(b *activeBridge) {
+	h.mu.Lock()
+	delete(h.bridges, b)
+	h.mu.Unlock()
+}
+
+func (h *hostTunnel) closeAllBridges() {
+	h.mu.Lock()
+	list := make([]*activeBridge, 0, len(h.bridges))
+	for b := range h.bridges {
+		list = append(list, b)
+	}
+	h.mu.Unlock()
+	for _, b := range list {
+		b.close()
+	}
+}
+
+func (h *hostTunnel) closeBridgesForDevice(deviceID string) int {
+	h.mu.Lock()
+	var list []*activeBridge
+	for b := range h.bridges {
+		if b.clientDeviceID == deviceID {
+			list = append(list, b)
+		}
+	}
+	h.mu.Unlock()
+	for _, b := range list {
+		b.close()
+	}
+	return len(list)
+}
+
+func (h *hostTunnel) closeWithNotice(reason string) {
+	if reason != "" && h.ctrl != nil {
+		_ = h.ctrl.WriteFrame(ControlFrame{
+			Type:      "revoke",
+			HostID:    h.key.hostID,
+			Reason:    reason,
+			Timestamp: time.Now().Unix(),
+		})
+	}
+	h.cancel()
+	h.closeAllBridges()
+	if h.ctrl != nil {
+		_ = h.ctrl.Close()
+	}
+	if h.session != nil {
+		_ = h.session.Close()
+	}
+}
+
+type activeBridge struct {
+	accountID      string
+	hostID         string
+	clientDeviceID string
+	cancel         context.CancelFunc
+	closeOnce      sync.Once
+	a, b           net.Conn
+}
+
+func (ab *activeBridge) close() {
+	ab.closeOnce.Do(func() {
+		if ab.cancel != nil {
+			ab.cancel()
+		}
+		now := time.Now()
+		for _, c := range []net.Conn{ab.a, ab.b} {
+			if c == nil {
+				continue
+			}
+			_ = c.SetDeadline(now)
+			_ = c.Close()
+			if cr, ok := c.(interface{ CancelRead(quic.StreamErrorCode) }); ok {
+				cr.CancelRead(0)
+			}
+		}
+	})
+}
+
+type relayMetrics struct {
+	activeHosts   atomic.Int64
+	activeBridges atomic.Int64
+	totalHosts    atomic.Int64
+	totalBridges  atomic.Int64
+	bytesIn       atomic.Int64
+	bytesOut      atomic.Int64
+	rejectedAuth  atomic.Int64
+	quotaBlocked  atomic.Int64
+	dropboxStored atomic.Int64
+	pushDelivered atomic.Int64
+	reportsSent   atomic.Int64
+}
+
+// Relay is Lever's stateless zero-knowledge blind relay.
+type Relay struct {
+	cfg        Config
+	logger     *slog.Logger
+	httpClient *http.Client
+	keySet     *KeySet
+	jti        *jtiCache
+	usage      *usageTracker
+	dropbox    *dropboxStore
+	push       *pushclient.Providers
+	corsSet    map[string]bool
+	corsAny    bool
+	startedAt  time.Time
+	quicPort   atomic.Int32
+	genSeq     atomic.Int64
+	metrics    relayMetrics
+
+	mu    sync.RWMutex
+	hosts map[hostKey]*hostTunnel
+
+	bgCancel context.CancelFunc
+	bgWG     sync.WaitGroup
+}
+
+var copyBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 32<<10)
+		return &buf
+	},
+}
+
+// New validates cfg and constructs a Relay ready to serve HTTP/WS and QUIC.
+func New(cfg Config) (*Relay, error) {
+	if cfg.Mode == "" {
+		return nil, errors.New("relay mode is required (cloud or standalone)")
+	}
+	if cfg.Mode != ModeCloud && cfg.Mode != ModeStandalone {
+		return nil, fmt.Errorf("unsupported relay mode %q", cfg.Mode)
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.Default()
+	}
+	if cfg.HTTPClient == nil {
+		cfg.HTTPClient = &http.Client{Timeout: 10 * time.Second}
+	}
+	if cfg.Tier == "" {
+		cfg.Tier = "standard"
+	}
+	if cfg.ReportInterval <= 0 {
+		cfg.ReportInterval = 30 * time.Second
+	}
+	if cfg.JWKSRefreshInterval <= 0 {
+		cfg.JWKSRefreshInterval = 5 * time.Minute
+	}
+	cfg.ControlPlaneOrigin = strings.TrimRight(strings.TrimSpace(cfg.ControlPlaneOrigin), "/")
+	cfg.PublicEndpoint = strings.TrimRight(strings.TrimSpace(cfg.PublicEndpoint), "/")
+
+	if cfg.Mode == ModeCloud && cfg.ControlPlaneOrigin == "" && len(cfg.SigningKeys) == 0 {
+		return nil, errors.New("cloud mode requires ControlPlaneOrigin or at least one SigningKey")
+	}
+	if cfg.Mode == ModeStandalone && strings.TrimSpace(cfg.Secret) == "" {
+		return nil, errors.New("standalone mode requires Secret")
+	}
+
+	var dbx *dropboxStore
+	if strings.TrimSpace(cfg.DropboxDir) != "" {
+		var err error
+		dbx, err = newDropboxStore(cfg.DropboxDir, cfg.DropboxTTL)
+		if err != nil {
+			return nil, fmt.Errorf("init dropbox: %w", err)
+		}
+	}
+
+	corsSet := map[string]bool{}
+	corsAny := false
+	for _, raw := range cfg.CORSOrigins {
+		o := strings.TrimRight(strings.TrimSpace(raw), "/")
+		if o == "" {
+			continue
+		}
+		if o == "*" {
+			corsAny = true
+			continue
+		}
+		corsSet[o] = true
+	}
+
+	r := &Relay{
+		cfg:        cfg,
+		logger:     cfg.Logger,
+		httpClient: cfg.HTTPClient,
+		keySet:     newKeySet(cfg.ControlPlaneOrigin, cfg.SigningKeys, cfg.HTTPClient),
+		jti:        newJTICache(),
+		usage:      newUsageTracker(),
+		dropbox:    dbx,
+		push:       cfg.Push,
+		corsSet:    corsSet,
+		corsAny:    corsAny,
+		startedAt:  time.Now().UTC(),
+		hosts:      map[hostKey]*hostTunnel{},
+	}
+	if cfg.AdvertiseQUICPort > 0 {
+		r.quicPort.Store(int32(cfg.AdvertiseQUICPort))
+	}
+	return r, nil
+}
+
+// Start initializes control-plane JWKS discovery and launches background tasks
+// (JWKS refresh, usage/heartbeat reporting, JTI & dropbox cleanup).
+func (r *Relay) Start(ctx context.Context) error {
+	if r.cfg.Mode == ModeCloud && r.cfg.ControlPlaneOrigin != "" {
+		initCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		err := r.keySet.Refresh(initCtx)
+		cancel()
+		if err != nil {
+			if r.keySet.Count() == 0 {
+				r.logger.Warn("initial control plane JWKS fetch failed; will retry in background", "error", err)
+			}
+		}
+		hbCtx, cancelHB := context.WithTimeout(ctx, 8*time.Second)
+		if err := r.ReportUsage(hbCtx, true); err != nil {
+			r.logger.Warn("initial relay heartbeat failed", "error", err)
+		}
+		cancelHB()
+	}
+
+	bgCtx, cancel := context.WithCancel(ctx)
+	r.bgCancel = cancel
+
+	// Periodic JWKS refresh (cloud mode)
+	if r.cfg.Mode == ModeCloud && r.cfg.ControlPlaneOrigin != "" {
+		r.bgWG.Add(1)
+		go func() {
+			defer r.bgWG.Done()
+			t := time.NewTicker(r.cfg.JWKSRefreshInterval)
+			defer t.Stop()
+			for {
+				select {
+				case <-bgCtx.Done():
+					return
+				case <-t.C:
+					rCtx, c := context.WithTimeout(bgCtx, 8*time.Second)
+					if err := r.keySet.Refresh(rCtx); err != nil {
+						r.logger.Warn("JWKS refresh failed", "error", err)
+					}
+					c()
+				}
+			}
+		}()
+
+		// Periodic heartbeat + byte usage reporting
+		if r.cfg.InternalToken != "" {
+			r.bgWG.Add(1)
+			go func() {
+				defer r.bgWG.Done()
+				t := time.NewTicker(r.cfg.ReportInterval)
+				defer t.Stop()
+				for {
+					select {
+					case <-bgCtx.Done():
+						return
+					case <-t.C:
+						rCtx, c := context.WithTimeout(bgCtx, 10*time.Second)
+						if err := r.ReportUsage(rCtx, true); err != nil {
+							r.logger.Warn("usage report failed", "error", err)
+						}
+						c()
+					}
+				}
+			}()
+		}
+	}
+
+	// Periodic JTI cache & dropbox TTL cleanup
+	r.bgWG.Add(1)
+	go func() {
+		defer r.bgWG.Done()
+		t := time.NewTicker(2 * time.Minute)
+		defer t.Stop()
+		for {
+			select {
+			case <-bgCtx.Done():
+				return
+			case <-t.C:
+				r.jti.prune(time.Now().UTC().Unix())
+				if r.dropbox != nil {
+					r.dropbox.PruneAll()
+				}
+			}
+		}
+	}()
+
+	return nil
+}
+
+// Shutdown drains active tunnels, flushes remaining usage deltas, and marks the
+// relay node unhealthy with the control plane.
+func (r *Relay) Shutdown(ctx context.Context) {
+	if r.bgCancel != nil {
+		r.bgCancel()
+	}
+	r.bgWG.Wait()
+
+	r.mu.Lock()
+	allHosts := make([]*hostTunnel, 0, len(r.hosts))
+	for k, h := range r.hosts {
+		allHosts = append(allHosts, h)
+		delete(r.hosts, k)
+	}
+	r.mu.Unlock()
+	for _, h := range allHosts {
+		h.closeWithNotice("relay shutting down")
+	}
+
+	if err := r.ReportUsage(ctx, false); err != nil {
+		r.logger.Warn("final usage flush failed", "error", err)
+	}
+}
+
+// SetQUICPort records the bound UDP QUIC port for health and heartbeat reporting.
+func (r *Relay) SetQUICPort(port int) {
+	r.quicPort.Store(int32(port))
+}
+
+// SetPushProviders updates the optional zero-knowledge push relay provider.
+func (r *Relay) SetPushProviders(p *pushclient.Providers) {
+	r.push = p
+}
+
+// Handler returns the HTTP handler serving all /relay/v1/* endpoints.
+func (r *Relay) Handler() http.Handler {
+	mux := http.NewServeMux()
+	r.RegisterRoutes(mux, true)
+	return r.wrapMiddleware(mux)
+}
+
+// RegisterRoutes mounts /relay/v1/* endpoints onto mux. When standaloneRoot is
+// true, top-level /health and /healthz (and optional /api/push-relay) are also mounted.
+func (r *Relay) RegisterRoutes(mux *http.ServeMux, standaloneRoot bool) {
+	mux.HandleFunc("GET /relay/v1/health", r.handleHealth)
+	mux.HandleFunc("GET /relay/v1/metrics", r.handleMetrics)
+	mux.HandleFunc("GET /relay/v1/host", r.handleHostWS)
+	mux.HandleFunc("GET /relay/v1/connect", r.handleConnectWS)
+	mux.HandleFunc("GET /relay/v1/hosts", r.handleListHosts)
+	mux.HandleFunc("GET /relay/v1/hosts/{id}", r.handleHostStatus)
+	mux.HandleFunc("POST /relay/v1/dropbox/{hostId}", r.handleDropboxPut)
+	mux.HandleFunc("GET /relay/v1/dropbox", r.handleDropboxList)
+	mux.HandleFunc("GET /relay/v1/dropbox/{itemId}", r.handleDropboxGet)
+	mux.HandleFunc("DELETE /relay/v1/dropbox/{itemId}", r.handleDropboxDelete)
+	mux.HandleFunc("GET /relay/v1/push/config", r.handlePushConfig)
+	mux.HandleFunc("POST /relay/v1/push", r.handlePush)
+	mux.HandleFunc("POST /relay/v1/internal/disconnect", r.handleInternalDisconnect)
+
+	if standaloneRoot {
+		mux.HandleFunc("GET /health", r.handleHealth)
+		mux.HandleFunc("GET /healthz", r.handleHealth)
+		if r.cfg.MountLegacyPushAlias {
+			mux.HandleFunc("POST /api/push-relay", r.handlePush)
+		}
+	}
+}
+
+// WrapHandler wraps mux with Relay security headers and CORS preflight handling.
+func (r *Relay) wrapMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Cache-Control", "no-store")
+
+		if origin := strings.TrimRight(strings.TrimSpace(req.Header.Get("Origin")), "/"); origin != "" {
+			if r.originAllowed(origin, req.Host) {
+				w.Header().Set("Access-Control-Allow-Origin", origin)
+				w.Header().Set("Vary", "Origin")
+				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Lever-Device-ID, X-Lever-Target-Host, X-Lever-Protocol, X-Lever-Dropbox-Kind")
+			}
+			if req.Method == http.MethodOptions {
+				if !r.originAllowed(origin, req.Host) {
+					writeError(w, http.StatusForbidden, "origin not allowed")
+					return
+				}
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+		}
+		next.ServeHTTP(w, req)
+	})
+}
+
+func (r *Relay) originAllowed(origin, reqHost string) bool {
+	if origin == "" {
+		return true
+	}
+	if r.corsAny || r.corsSet[origin] {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(u.Host, reqHost)
+}
+
+func (r *Relay) wsAcceptOptions(req *http.Request, matchedSubproto string) *websocket.AcceptOptions {
+	opts := &websocket.AcceptOptions{}
+	if matchedSubproto != "" {
+		opts.Subprotocols = []string{matchedSubproto}
+	}
+	if r.corsAny {
+		opts.InsecureSkipVerify = true
+	} else if len(r.corsSet) > 0 {
+		patterns := make([]string, 0, len(r.corsSet)+1)
+		if req.Host != "" {
+			patterns = append(patterns, req.Host)
+		}
+		for o := range r.corsSet {
+			if u, err := url.Parse(o); err == nil && u.Host != "" {
+				patterns = append(patterns, u.Host)
+			}
+		}
+		opts.OriginPatterns = patterns
+	}
+	return opts
+}
+
+// --- Health & Metrics ---
+
+func (r *Relay) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":             true,
+		"service":        "lever-relay",
+		"mode":           r.cfg.Mode,
+		"relayId":        r.cfg.RelayID,
+		"region":         r.cfg.Region,
+		"tier":           r.cfg.Tier,
+		"quicPort":       int(r.quicPort.Load()),
+		"activeHosts":    r.metrics.activeHosts.Load(),
+		"activeBridges":  r.metrics.activeBridges.Load(),
+		"jwksKeys":       r.keySet.Count(),
+		"dropboxEnabled": r.dropbox != nil,
+		"pushEnabled":    r.push != nil,
+		"uptimeSeconds":  int64(time.Since(r.startedAt).Seconds()),
+	})
+}
+
+func (r *Relay) handleMetrics(w http.ResponseWriter, req *http.Request) {
+	if r.cfg.InternalToken != "" || (r.cfg.Mode == ModeStandalone && r.cfg.Secret != "") {
+		tok := bearerToken(req)
+		if !constantTimeSecretMatch(tok, r.cfg.InternalToken) &&
+			!(r.cfg.Mode == ModeStandalone && constantTimeSecretMatch(tok, r.cfg.Secret)) {
+			writeError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+	}
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	fmt.Fprintf(w, "lever_relay_active_hosts %d\n", r.metrics.activeHosts.Load())
+	fmt.Fprintf(w, "lever_relay_active_bridges %d\n", r.metrics.activeBridges.Load())
+	fmt.Fprintf(w, "lever_relay_total_hosts %d\n", r.metrics.totalHosts.Load())
+	fmt.Fprintf(w, "lever_relay_total_bridges %d\n", r.metrics.totalBridges.Load())
+	fmt.Fprintf(w, "lever_relay_bytes_in_total %d\n", r.metrics.bytesIn.Load())
+	fmt.Fprintf(w, "lever_relay_bytes_out_total %d\n", r.metrics.bytesOut.Load())
+	fmt.Fprintf(w, "lever_relay_rejected_auth_total %d\n", r.metrics.rejectedAuth.Load())
+	fmt.Fprintf(w, "lever_relay_quota_blocked_total %d\n", r.metrics.quotaBlocked.Load())
+	fmt.Fprintf(w, "lever_relay_dropbox_stored_total %d\n", r.metrics.dropboxStored.Load())
+	fmt.Fprintf(w, "lever_relay_push_delivered_total %d\n", r.metrics.pushDelivered.Load())
+	fmt.Fprintf(w, "lever_relay_usage_reports_total %d\n", r.metrics.reportsSent.Load())
+}
+
+// --- Host presence query ---
+
+func (r *Relay) handleListHosts(w http.ResponseWriter, req *http.Request) {
+	if r.cfg.Mode != ModeStandalone {
+		writeError(w, http.StatusNotFound, "host listing is only enabled in standalone mode")
+		return
+	}
+	tok, _ := extractRequestTicket(req)
+	if !constantTimeSecretMatch(tok, r.cfg.Secret) {
+		r.metrics.rejectedAuth.Add(1)
+		writeError(w, http.StatusUnauthorized, "invalid relay secret")
+		return
+	}
+	type hostInfo struct {
+		HostID      string `json:"hostId"`
+		ConnectedAt int64  `json:"connectedAt"`
+		Transport   string `json:"transport"`
+	}
+	r.mu.RLock()
+	out := make([]hostInfo, 0, len(r.hosts))
+	for k, h := range r.hosts {
+		if k.accountID == StandaloneAccountID {
+			out = append(out, hostInfo{
+				HostID:      k.hostID,
+				ConnectedAt: h.connected.Unix(),
+				Transport:   h.session.Transport(),
+			})
+		}
+	}
+	r.mu.RUnlock()
+	writeJSON(w, http.StatusOK, map[string]any{"hosts": out})
+}
+
+func (r *Relay) handleHostStatus(w http.ResponseWriter, req *http.Request) {
+	hostID := strings.TrimSpace(req.PathValue("id"))
+	tok, _ := extractRequestTicket(req)
+	deviceID := strings.TrimSpace(req.Header.Get("X-Lever-Device-ID"))
+	if deviceID == "" {
+		deviceID = strings.TrimSpace(req.URL.Query().Get("deviceId"))
+	}
+	p, status, err := r.authenticate(req.Context(), ActionConnect, tok, deviceID, hostID, ProtocolMTLS, false)
+	if err != nil {
+		writeError(w, status, err.Error())
+		return
+	}
+	if p.TargetHostID != hostID {
+		writeError(w, http.StatusForbidden, "ticket target host mismatch")
+		return
+	}
+	r.mu.RLock()
+	h := r.hosts[hostKey{accountID: p.AccountID, hostID: hostID}]
+	r.mu.RUnlock()
+	resp := map[string]any{
+		"hostId": hostID,
+		"online": h != nil,
+	}
+	if h != nil {
+		resp["transport"] = h.session.Transport()
+		resp["connectedAt"] = h.connected.Unix()
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// --- Internal revocation / forced disconnect ---
+
+func (r *Relay) handleInternalDisconnect(w http.ResponseWriter, req *http.Request) {
+	if r.cfg.InternalToken == "" && r.cfg.Mode == ModeCloud {
+		writeError(w, http.StatusServiceUnavailable, "internal disconnect disabled")
+		return
+	}
+	tok := bearerToken(req)
+	if !constantTimeSecretMatch(tok, r.cfg.InternalToken) &&
+		!(r.cfg.Mode == ModeStandalone && constantTimeSecretMatch(tok, r.cfg.Secret)) {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	var in struct {
+		AccountID string `json:"accountId"`
+		DeviceID  string `json:"deviceId,omitempty"`
+		Reason    string `json:"reason,omitempty"`
+	}
+	if err := decodeJSONLimit(req, &in, 16<<10); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if r.cfg.Mode == ModeStandalone && in.AccountID == "" {
+		in.AccountID = StandaloneAccountID
+	}
+	if in.AccountID == "" {
+		writeError(w, http.StatusBadRequest, "accountId is required")
+		return
+	}
+	if in.Reason == "" {
+		in.Reason = "revoked"
+	}
+	hostsClosed, bridgesClosed := r.Disconnect(in.AccountID, in.DeviceID, in.Reason)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":            true,
+		"hostsClosed":   hostsClosed,
+		"bridgesClosed": bridgesClosed,
+	})
+}
+
+// Disconnect immediately severs active host tunnels and/or client bridges for an
+// account or specific device. Used when devices are revoked or accounts suspended.
+func (r *Relay) Disconnect(accountID, deviceID, reason string) (hostsClosed, bridgesClosed int) {
+	var toCloseHosts []*hostTunnel
+	var remainingAccountHosts []*hostTunnel
+
+	r.mu.Lock()
+	for k, h := range r.hosts {
+		if k.accountID != accountID {
+			continue
+		}
+		if deviceID == "" || k.hostID == deviceID {
+			toCloseHosts = append(toCloseHosts, h)
+			delete(r.hosts, k)
+		} else {
+			remainingAccountHosts = append(remainingAccountHosts, h)
+		}
+	}
+	r.mu.Unlock()
+
+	for _, h := range toCloseHosts {
+		h.mu.Lock()
+		bridgesClosed += len(h.bridges)
+		h.mu.Unlock()
+		h.closeWithNotice(reason)
+		hostsClosed++
+	}
+	if deviceID != "" {
+		for _, h := range remainingAccountHosts {
+			bridgesClosed += h.closeBridgesForDevice(deviceID)
+		}
+	}
+	return hostsClosed, bridgesClosed
+}
+
+// --- WebSocket Host & Client Endpoints ---
+
+func (r *Relay) handleHostWS(w http.ResponseWriter, req *http.Request) {
+	token, matchedSubproto := extractRequestTicket(req)
+	deviceID := strings.TrimSpace(req.Header.Get("X-Lever-Device-ID"))
+	if deviceID == "" {
+		deviceID = strings.TrimSpace(req.URL.Query().Get("deviceId"))
+	}
+	p, status, err := r.authenticate(req.Context(), ActionHost, token, deviceID, "", "", false)
+	if err != nil {
+		writeError(w, status, err.Error())
+		return
+	}
+	ws, err := websocket.Accept(w, req, r.wsAcceptOptions(req, matchedSubproto))
+	if err != nil {
+		return
+	}
+	defer ws.CloseNow()
+
+	conn := websocket.NetConn(req.Context(), ws, websocket.MessageBinary)
+	session, err := tunnelmux.NewSMUXClient(conn)
+	if err != nil {
+		return
+	}
+	defer session.Close()
+
+	ctrlStream, err := session.OpenStream(req.Context())
+	if err != nil {
+		return
+	}
+	ctrl := tunnelmux.NewControlConn(ctrlStream)
+	r.serveHostTunnel(req.Context(), p, session, ctrl)
+}
+
+func (r *Relay) handleConnectWS(w http.ResponseWriter, req *http.Request) {
+	token, matchedSubproto := extractRequestTicket(req)
+	deviceID := strings.TrimSpace(req.Header.Get("X-Lever-Device-ID"))
+	if deviceID == "" {
+		deviceID = strings.TrimSpace(req.URL.Query().Get("deviceId"))
+	}
+	targetHostID := strings.TrimSpace(req.Header.Get("X-Lever-Target-Host"))
+	if targetHostID == "" {
+		targetHostID = strings.TrimSpace(req.URL.Query().Get("targetHostId"))
+	}
+	proto := strings.TrimSpace(req.Header.Get("X-Lever-Protocol"))
+	if proto == "" {
+		proto = strings.TrimSpace(req.URL.Query().Get("protocol"))
+	}
+
+	p, status, err := r.authenticate(req.Context(), ActionConnect, token, deviceID, targetHostID, proto, true)
+	if err != nil {
+		writeError(w, status, err.Error())
+		return
+	}
+	host := r.lookupHost(p.AccountID, p.TargetHostID)
+	if host == nil {
+		writeError(w, http.StatusServiceUnavailable, "target host is offline")
+		return
+	}
+
+	ws, err := websocket.Accept(w, req, r.wsAcceptOptions(req, matchedSubproto))
+	if err != nil {
+		return
+	}
+	defer ws.CloseNow()
+
+	clientConn := websocket.NetConn(req.Context(), ws, websocket.MessageBinary)
+	if err := r.bridgeClientToHost(req.Context(), p, host, clientConn); err != nil {
+		_ = ws.Close(websocket.StatusGoingAway, err.Error())
+	}
+}
+
+// --- QUIC Listener & Connection Handler ---
+
+// ServeQUIC accepts QUIC connections negotiated with QUICALPN ("lever-relay/1").
+func (r *Relay) ServeQUIC(ctx context.Context, addr string, tlsCfg *tls.Config) error {
+	ln, err := tunnelmux.ListenQUICProtos(addr, tlsCfg, []string{QUICALPN})
+	if err != nil {
+		return err
+	}
+	defer ln.Close()
+	if udpAddr, ok := ln.Addr().(*net.UDPAddr); ok && udpAddr.Port > 0 {
+		r.SetQUICPort(udpAddr.Port)
+		defer r.SetQUICPort(0)
+	}
+	go func() {
+		<-ctx.Done()
+		_ = ln.Close()
+	}()
+	for {
+		conn, err := ln.Accept(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+		go r.HandleQUICConn(ctx, conn)
+	}
+}
+
+// HandleQUICConn handles a single accepted QUIC connection negotiated with QUICALPN.
+func (r *Relay) HandleQUICConn(parent context.Context, conn *quic.Conn) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			r.logger.Error("QUIC relay panic", "remote", conn.RemoteAddr().String(), "panic", rec)
+		}
+	}()
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+
+	session := tunnelmux.NewQUICSession(conn)
+	defer session.Close()
+
+	authTimer := time.AfterFunc(10*time.Second, func() { _ = session.Close() })
+	st, err := session.Accept()
+	authTimer.Stop()
+	if err != nil {
+		return
+	}
+	ctrl := tunnelmux.NewControlConn(st)
+	_ = ctrl.SetReadDeadline(time.Now().Add(10 * time.Second))
+	var hs QUICHandshake
+	if err := ctrl.ReadFrame(&hs); err != nil {
+		return
+	}
+	_ = ctrl.SetReadDeadline(time.Time{})
+
+	reject := func(status int, msg string) {
+		_ = ctrl.WriteFrame(QUICReply{OK: false, Status: status, Error: msg})
+		_ = ctrl.Close()
+		_ = st.SetReadDeadline(time.Now().Add(250 * time.Millisecond))
+		var drain [1]byte
+		_, _ = st.Read(drain[:])
+	}
+
+	if hs.Action != ActionHost && hs.Action != ActionConnect {
+		reject(http.StatusBadRequest, "unsupported action")
+		return
+	}
+	singleUse := hs.Action == ActionConnect
+	p, status, err := r.authenticate(ctx, hs.Action, hs.Ticket, hs.DeviceID, hs.TargetHostID, hs.Protocol, singleUse)
+	if err != nil {
+		reject(status, err.Error())
+		return
+	}
+
+	if hs.Action == ActionHost {
+		if err := ctrl.WriteFrame(QUICReply{OK: true, RelayID: r.cfg.RelayID}); err != nil {
+			return
+		}
+		r.serveHostTunnel(ctx, p, session, ctrl)
+		return
+	}
+
+	// ActionConnect over QUIC: after QUICReply{OK:true}, stream #1 immediately
+	// becomes the raw blind byte stream bridged to the target Host!
+	host := r.lookupHost(p.AccountID, p.TargetHostID)
+	if host == nil {
+		reject(http.StatusServiceUnavailable, "target host is offline")
+		return
+	}
+	if err := ctrl.WriteFrame(QUICReply{OK: true, RelayID: r.cfg.RelayID}); err != nil {
+		return
+	}
+	_ = r.bridgeClientToHost(ctx, p, host, st)
+}
+
+// --- Host Tunnel Lifecycle ---
+
+func (r *Relay) serveHostTunnel(parent context.Context, p authPrincipal, session tunnelmux.Session, ctrl *tunnelmux.ControlConn) {
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+
+	key := hostKey{accountID: p.AccountID, hostID: p.DeviceID}
+	ht := &hostTunnel{
+		key:        key,
+		generation: r.genSeq.Add(1),
+		session:    session,
+		ctrl:       ctrl,
+		maxBytes:   p.MaxBytes,
+		connected:  time.Now().UTC(),
+		cancel:     cancel,
+		bridges:    map[*activeBridge]struct{}{},
+	}
+
+	r.mu.Lock()
+	old := r.hosts[key]
+	r.hosts[key] = ht
+	r.mu.Unlock()
+	if old != nil {
+		old.closeWithNotice("replaced by newer tunnel")
+	}
+
+	r.metrics.activeHosts.Add(1)
+	r.metrics.totalHosts.Add(1)
+	defer func() {
+		r.metrics.activeHosts.Add(-1)
+		r.mu.Lock()
+		if r.hosts[key] == ht {
+			delete(r.hosts, key)
+		}
+		r.mu.Unlock()
+		ht.closeAllBridges()
+		_ = ctrl.Close()
+		_ = session.Close()
+	}()
+
+	pending := 0
+	if r.dropbox != nil {
+		pending = r.dropbox.PendingCount(p.AccountID, p.DeviceID)
+	}
+	hello := ControlFrame{
+		Type:           "hello",
+		RelayID:        r.cfg.RelayID,
+		HostID:         p.DeviceID,
+		MaxBytes:       p.MaxBytes,
+		DropboxEnabled: r.dropbox != nil,
+		PushEnabled:    r.push != nil,
+		PendingDropbox: pending,
+		Timestamp:      time.Now().Unix(),
+	}
+	if err := ctrl.WriteFrame(hello); err != nil {
+		return
+	}
+
+	// Keepalive ping loop
+	go func() {
+		ticker := time.NewTicker(25 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-session.CloseChan():
+				cancel()
+				return
+			case <-ticker.C:
+				if err := ctrl.WriteFrame(ControlFrame{Type: "ping", Timestamp: time.Now().Unix()}); err != nil {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+
+	// Control frame read loop
+	for {
+		_ = ctrl.SetReadDeadline(time.Now().Add(75 * time.Second))
+		var frame ControlFrame
+		if err := ctrl.ReadFrame(&frame); err != nil {
+			return
+		}
+		if frame.Type == "ping" {
+			if err := ctrl.WriteFrame(ControlFrame{Type: "pong", Timestamp: time.Now().Unix()}); err != nil {
+				return
+			}
+		}
+	}
+}
+
+func (r *Relay) lookupHost(accountID, hostID string) *hostTunnel {
+	r.mu.RLock()
+	h := r.hosts[hostKey{accountID: accountID, hostID: hostID}]
+	r.mu.RUnlock()
+	return h
+}
+
+func (r *Relay) notifyHostDropbox(accountID, hostID string, pending int) {
+	h := r.lookupHost(accountID, hostID)
+	if h == nil || h.ctrl == nil {
+		return
+	}
+	_ = h.ctrl.WriteFrame(ControlFrame{
+		Type:           "dropbox_notify",
+		HostID:         hostID,
+		PendingDropbox: pending,
+		Timestamp:      time.Now().Unix(),
+	})
+}
+
+// --- Zero-Knowledge Bidirectional Blind Stream Bridge ---
+
+func (r *Relay) bridgeClientToHost(parent context.Context, p authPrincipal, host *hostTunnel, clientConn net.Conn) error {
+	openCtx, openCancel := context.WithTimeout(parent, 10*time.Second)
+	hostStream, err := host.session.OpenStream(openCtx)
+	openCancel()
+	if err != nil {
+		return errors.New("failed to open stream to target host")
+	}
+
+	setConnDeadline(hostStream, 5*time.Second)
+	err = WritePreamble(hostStream, StreamPreamble{
+		Version:        1,
+		AccountID:      p.AccountID,
+		ClientDeviceID: p.DeviceID,
+		Protocol:       p.Protocol,
+	})
+	setConnDeadline(hostStream, 0)
+	if err != nil {
+		_ = hostStream.Close()
+		return errors.New("failed to initialize host stream")
+	}
+
+	bridgeCtx, cancel := context.WithCancel(parent)
+	ab := &activeBridge{
+		accountID:      p.AccountID,
+		hostID:         p.TargetHostID,
+		clientDeviceID: p.DeviceID,
+		cancel:         cancel,
+		a:              clientConn,
+		b:              hostStream,
+	}
+	host.addBridge(ab)
+	r.metrics.activeBridges.Add(1)
+	r.metrics.totalBridges.Add(1)
+	defer func() {
+		host.removeBridge(ab)
+		r.metrics.activeBridges.Add(-1)
+		ab.close()
+	}()
+
+	// Enforce per-session byte cap when ticket specifies MaxBytes > 0.
+	var budget atomic.Int64
+	limit := p.MaxBytes
+	if limit > 0 {
+		budget.Store(limit)
+	}
+
+	type copyResult struct {
+		dir string
+		err error
+	}
+	done := make(chan copyResult, 2)
+
+	copyDir := func(dir string, dst, src net.Conn, inbound bool) {
+		bufPtr := copyBufPool.Get().(*[]byte)
+		defer copyBufPool.Put(bufPtr)
+		w := &meteredWriter{
+			dst:       dst,
+			relay:     r,
+			accountID: p.AccountID,
+			inbound:   inbound,
+			enforced:  limit > 0,
+			remaining: &budget,
+		}
+		_, err := io.CopyBuffer(w, src, *bufPtr)
+		done <- copyResult{dir: dir, err: err}
+	}
+
+	go copyDir("c2h", hostStream, clientConn, true)
+	go copyDir("h2c", clientConn, hostStream, false)
+
+	// Wait for either direction to finish or external cancellation/revocation.
+	var first copyResult
+	select {
+	case <-bridgeCtx.Done():
+		ab.close()
+		<-done
+		<-done
+		return bridgeCtx.Err()
+	case first = <-done:
+	}
+
+	// Propagate half-close cleanly when supported, otherwise tear down both sides
+	// promptly so non-half-closeable transports (e.g. WebSocket) never hang.
+	type halfCloser interface{ CloseWrite() error }
+	if first.err == nil {
+		var peer net.Conn
+		if first.dir == "c2h" {
+			peer = hostStream
+		} else {
+			peer = clientConn
+		}
+		if hc, ok := peer.(halfCloser); ok {
+			_ = hc.CloseWrite()
+			select {
+			case <-done:
+				return nil
+			case <-bridgeCtx.Done():
+				ab.close()
+				<-done
+				return bridgeCtx.Err()
+			case <-time.After(5 * time.Second):
+				ab.close()
+				<-done
+				return nil
+			}
+		}
+	}
+
+	ab.close()
+	second := <-done
+	if errors.Is(first.err, errQuotaExceeded) || errors.Is(second.err, errQuotaExceeded) {
+		r.metrics.quotaBlocked.Add(1)
+		return errQuotaExceeded
+	}
+	return nil
+}
+
+var errQuotaExceeded = errors.New("relay bandwidth quota exceeded")
+
+type meteredWriter struct {
+	dst       io.Writer
+	relay     *Relay
+	accountID string
+	inbound   bool
+	enforced  bool
+	remaining *atomic.Int64
+}
+
+func (m *meteredWriter) Write(p []byte) (int, error) {
+	if m.enforced && m.remaining.Add(-int64(len(p))) < 0 {
+		return 0, errQuotaExceeded
+	}
+	n, err := m.dst.Write(p)
+	if n > 0 {
+		if m.inbound {
+			m.relay.recordAccountBytes(m.accountID, int64(n), 0)
+		} else {
+			m.relay.recordAccountBytes(m.accountID, 0, int64(n))
+		}
+	}
+	return n, err
+}
+
+func (r *Relay) recordAccountBytes(accountID string, in, out int64) {
+	if in > 0 {
+		r.metrics.bytesIn.Add(in)
+	}
+	if out > 0 {
+		r.metrics.bytesOut.Add(out)
+	}
+	if r.cfg.Mode == ModeCloud {
+		r.usage.add(accountID, in, out)
+	}
+}
+
+// --- JSON helpers ---
+
+func decodeJSONLimit(r *http.Request, dst any, maxBytes int64) error {
+	defer r.Body.Close()
+	dec := json.NewDecoder(io.LimitReader(r.Body, maxBytes))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	if dec.Decode(new(any)) != io.EOF {
+		return errors.New("unexpected trailing JSON")
+	}
+	return nil
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}
