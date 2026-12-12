@@ -24,7 +24,12 @@ export interface AttachedBackend {
   version: string;
   dataDir: string;
   initialTray: TrayVisualPayload;
-  updateTrayConfig(patch: { mode?: string; dark?: boolean; zh?: boolean }): void;
+  updateTrayConfig(patch: {
+    mode?: string;
+    dark?: boolean;
+    zh?: boolean;
+    keepAwakeMode?: string;
+  }): void;
   close(): void;
 }
 
@@ -43,6 +48,11 @@ export interface SidecarOptions {
   trayZh: boolean;
   onTray?: (payload: TrayVisualPayload) => void;
   onNotice?: (notice: TrayNotice) => void;
+  onMigrationProgress?: (progress: {
+    step: number;
+    total: number;
+    name: string;
+  }) => void;
   onUnexpectedExit?: (detail: string) => void;
   onLog?: (line: string) => void;
 }
@@ -159,6 +169,9 @@ interface RawAttachMessage {
   title?: string;
   tooltip?: string;
   notice?: TrayNotice;
+  step?: number;
+  total?: number;
+  name?: string;
 }
 
 export function attachDesktopBackend(
@@ -220,18 +233,29 @@ export function attachDesktopBackend(
 
   return new Promise<AttachedBackend>((resolveReady, rejectReady) => {
     let settled = false;
-    const startupTimer = setTimeout(() => {
-      if (!settled) {
-        settled = true;
-        close();
-        rejectReady(new Error("Timed out waiting for Lever backend to attach"));
+    let startupTimer: ReturnType<typeof setTimeout> | null = null;
+    const resetStartupTimer = () => {
+      if (startupTimer) clearTimeout(startupTimer);
+      startupTimer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          close();
+          rejectReady(new Error("Timed out waiting for Lever backend to attach"));
+        }
+      }, 55_000);
+    };
+    const clearStartupTimer = () => {
+      if (startupTimer) {
+        clearTimeout(startupTimer);
+        startupTimer = null;
       }
-    }, 55_000);
+    };
+    resetStartupTimer();
 
     const fail = (err: Error) => {
       if (!settled) {
         settled = true;
-        clearTimeout(startupTimer);
+        clearStartupTimer();
         close();
         rejectReady(err);
       }
@@ -272,13 +296,24 @@ export function attachDesktopBackend(
         opts.onLog?.(`[sidecar stdout] ${line}`);
         return;
       }
+      if (msg.type === "migrating" && !settled) {
+        resetStartupTimer();
+        const step = msg.step ?? 1;
+        const total = msg.total ?? step;
+        const name = msg.name ?? "";
+        opts.onLog?.(
+          `[sidecar] upgrading database (${step}/${total})${name ? `: ${name}` : ""}`,
+        );
+        opts.onMigrationProgress?.({ step, total, name });
+        return;
+      }
       if (msg.type === "error") {
         fail(new Error(msg.error || "Failed to attach Lever backend"));
         return;
       }
       if (msg.type === "ready" && !settled) {
         settled = true;
-        clearTimeout(startupTimer);
+        clearStartupTimer();
         const initialTray: TrayVisualPayload = {
           summary: msg.summary ?? {
             pendingCount: 0,

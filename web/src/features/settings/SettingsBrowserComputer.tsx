@@ -44,6 +44,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { AgentAvatar } from "@/features/agents/AgentAvatar";
@@ -58,14 +59,21 @@ import {
   CUA_DRIVER_MCP_INPUT,
   CUA_DRIVER_RELEASES_URL,
   CUA_SPACES_DOWNLOAD_URL,
+  PLAYWRIGHT_EXTENSION_DOCS_URL,
+  PLAYWRIGHT_EXTENSION_STORE_URL,
+  PLAYWRIGHT_EXTENSION_TOKEN_ENV,
   PLAYWRIGHT_MCP_ID,
+  buildPlaywrightServerInput,
   cuaInstallDestinationSummary,
   cuaManualInstallCommand,
   formatTokenCount,
+  hasPlaywrightExtensionToken,
   isBrowserCapabilityMcpId,
   mcpEndpointSummary,
   mcpFallbackDescriptionKey,
+  playwrightConnectionModeOf,
   type BrowserCapabilityMcpId,
+  type PlaywrightConnectionMode,
 } from "@/features/plugins/mcpPresets";
 import {
   automationEnvironmentQuery,
@@ -78,6 +86,8 @@ import {
   runCuaDriverSetup,
   setMcpServerAgentScope,
   setMcpServerEnabled,
+  updateMcpServer,
+  type MacPrivacyPane,
 } from "@/features/plugins/mcpQuery";
 import { cn } from "@/lib/utils";
 
@@ -187,7 +197,10 @@ export function browserCapabilityStatus(
       mode,
       server: active,
       tone: "attention",
-      label: t("automation.status.needsCheck"),
+      label:
+        active.probe.errorCode === "chrome_macos_permission"
+          ? t("automation.browser.permissionRequired")
+          : t("automation.status.needsCheck"),
     };
   }
   return {
@@ -401,6 +414,9 @@ export function SettingsBrowserComputer({
 
   const [browserModeDraft, setBrowserModeDraft] =
     useState<BrowserControlMode | null>(null);
+  const [playwrightConnectionDraft, setPlaywrightConnectionDraft] =
+    useState<PlaywrightConnectionMode | null>(null);
+  const [playwrightTokenDraft, setPlaywrightTokenDraft] = useState("");
   const [browserGuideOpen, setBrowserGuideOpen] = useState(false);
   const [cuaGuideOpen, setCuaGuideOpen] = useState(false);
   const [browserAgentsOpen, setBrowserAgentsOpen] = useState(false);
@@ -408,10 +424,10 @@ export function SettingsBrowserComputer({
   const [cuaInstallConfirmOpen, setCuaInstallConfirmOpen] = useState(false);
   const [cuaManualOpen, setCuaManualOpen] = useState<boolean | null>(null);
   const [cuaLogOpen, setCuaLogOpen] = useState<boolean | null>(null);
-  const [openingPrivacy, setOpeningPrivacy] = useState<
-    "accessibility" | "screenRecording" | null
-  >(null);
-  const pendingFocusRecheckRef = useRef(false);
+  const [openingPrivacy, setOpeningPrivacy] = useState<MacPrivacyPane | null>(
+    null,
+  );
+  const pendingFocusRecheckRef = useRef<"cua" | "chrome" | null>(null);
   const prevCuaSetupPhaseRef = useRef<CuaDriverSetup["phase"] | undefined>(
     undefined,
   );
@@ -488,13 +504,57 @@ export function SettingsBrowserComputer({
 
   async function ensureBrowserPresetServer(
     mode: BrowserControlMode,
+    options?: {
+      playwrightConnection?: PlaywrightConnectionMode;
+      playwrightExtensionToken?: string;
+      clearPlaywrightExtensionToken?: boolean;
+    },
   ): Promise<MCPServer> {
     let target = findBrowserServer(servers, mode);
+    const descKey = mcpFallbackDescriptionKey(mode);
+    const desc = descKey ? t(descKey) : undefined;
+    if (mode === PLAYWRIGHT_MCP_ID) {
+      const connMode =
+        options?.playwrightConnection ??
+        (target
+          ? playwrightConnectionModeOf(target)
+          : (playwrightConnectionDraft ?? "standalone"));
+      const wantsUpdate =
+        Boolean(options?.playwrightConnection) ||
+        Boolean(options?.playwrightExtensionToken?.trim()) ||
+        Boolean(options?.clearPlaywrightExtensionToken);
+      if (!target) {
+        target = await createMcpServer(
+          buildPlaywrightServerInput(undefined, connMode, {
+            description: desc,
+            extensionToken: options?.playwrightExtensionToken,
+          }),
+        );
+        updateServerInCache(target);
+      } else if (wantsUpdate) {
+        target = await updateMcpServer(
+          PLAYWRIGHT_MCP_ID,
+          buildPlaywrightServerInput(
+            { ...target, enabled: true },
+            connMode,
+            {
+              description: desc,
+              extensionToken: options?.playwrightExtensionToken,
+              clearExtensionToken: options?.clearPlaywrightExtensionToken,
+            },
+          ),
+        );
+        updateServerInCache(target);
+      } else if (!target.enabled) {
+        target = await setMcpServerEnabled(mode, true);
+        updateServerInCache(target);
+      }
+      return target;
+    }
     if (!target) {
-      const descKey = mcpFallbackDescriptionKey(mode);
       target = await createMcpServer({
         ...BROWSER_MCP_PRESET_INPUTS[mode],
-        description: descKey ? t(descKey) : undefined,
+        description: desc,
       });
       updateServerInCache(target);
     } else if (!target.enabled) {
@@ -573,7 +633,32 @@ export function SettingsBrowserComputer({
   const connectBrowserMutation = useMutation({
     mutationFn: async (mode: BrowserControlMode) => {
       await pauseOtherBrowserServers(mode);
-      await ensureBrowserPresetServer(mode);
+      const pendingToken =
+        mode === PLAYWRIGHT_MCP_ID ? playwrightTokenDraft.trim() : "";
+      const pwConn =
+        mode === PLAYWRIGHT_MCP_ID
+          ? (findBrowserServer(servers, PLAYWRIGHT_MCP_ID)
+              ? playwrightConnectionModeOf(
+                  findBrowserServer(servers, PLAYWRIGHT_MCP_ID),
+                )
+              : (playwrightConnectionDraft ?? "standalone"))
+          : undefined;
+      await ensureBrowserPresetServer(
+        mode,
+        mode === PLAYWRIGHT_MCP_ID
+          ? {
+              playwrightConnection:
+                pendingToken && pwConn === "extension" ? "extension" : undefined,
+              playwrightExtensionToken:
+                pendingToken && pwConn === "extension"
+                  ? pendingToken
+                  : undefined,
+            }
+          : undefined,
+      );
+      if (pendingToken && pwConn === "extension") {
+        setPlaywrightTokenDraft("");
+      }
       setBrowserGuideOpen(false);
       const probed = await probeMcpServer(mode);
       updateServerInCache(probed);
@@ -591,9 +676,65 @@ export function SettingsBrowserComputer({
         if (probed.agentScope !== "all" && browserAgentCount === 0) {
           setBrowserAgentsOpen(true);
         }
+      } else if (probed.probe?.errorCode === "chrome_macos_permission") {
+        toast.error(t("automation.browser.chromeMacPermissionTitle"));
+      } else if (probed.probe?.errorCode === "chrome_remote_debugging_off") {
+        toast.error(t("automation.browser.chromeRemoteDebuggingOffDesc"));
       } else if (probed.probe?.error) {
         toast.error(probed.probe.error);
       }
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : t("common.error"));
+    },
+  });
+
+  const switchPlaywrightConnectionMutation = useMutation({
+    mutationFn: async (nextConn: PlaywrightConnectionMode) => {
+      setPlaywrightConnectionDraft(nextConn);
+      const existing = findBrowserServer(servers, PLAYWRIGHT_MCP_ID);
+      if (!existing) {
+        if (nextConn === "extension") {
+          setBrowserGuideOpen(true);
+        }
+        return null;
+      }
+      await pauseOtherBrowserServers(PLAYWRIGHT_MCP_ID);
+      const updated = await ensureBrowserPresetServer(PLAYWRIGHT_MCP_ID, {
+        playwrightConnection: nextConn,
+      });
+      setBrowserGuideOpen(false);
+      return updated;
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: mcpServersQuery.queryKey });
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : t("common.error"));
+    },
+  });
+
+  const savePlaywrightTokenMutation = useMutation({
+    mutationFn: async (action: { token?: string; clear?: boolean }) => {
+      await pauseOtherBrowserServers(PLAYWRIGHT_MCP_ID);
+      const updated = await ensureBrowserPresetServer(PLAYWRIGHT_MCP_ID, {
+        playwrightConnection: "extension",
+        playwrightExtensionToken: action.clear ? undefined : action.token,
+        clearPlaywrightExtensionToken: action.clear,
+      });
+      setBrowserGuideOpen(false);
+      return { updated, cleared: Boolean(action.clear) };
+    },
+    onSuccess: ({ cleared }) => {
+      setPlaywrightTokenDraft("");
+      void queryClient.invalidateQueries({ queryKey: mcpServersQuery.queryKey });
+      toast.success(
+        t(
+          cleared
+            ? "automation.browser.playwrightTokenClearedToast"
+            : "automation.browser.playwrightTokenSavedToast",
+        ),
+      );
     },
     onError: (err) => {
       toast.error(err instanceof Error ? err.message : t("common.error"));
@@ -840,19 +981,38 @@ export function SettingsBrowserComputer({
   const refetchEnv = envQuery.refetch;
   const mutateProbeCua = probeCuaMutation.mutate;
   const probeCuaPending = probeCuaMutation.isPending;
+  const mutateConnectBrowser = connectBrowserMutation.mutate;
+  const connectBrowserPending = connectBrowserMutation.isPending;
   useEffect(() => {
     if (!visible || peer) return;
     const onFocus = () => {
-      if (!pendingFocusRecheckRef.current) return;
-      pendingFocusRecheckRef.current = false;
+      const target = pendingFocusRecheckRef.current;
+      if (!target) return;
+      pendingFocusRecheckRef.current = null;
       void refetchEnv();
-      if (cuaServer?.enabled && !probeCuaPending) {
+      if (target === "cua" && cuaServer?.enabled && !probeCuaPending) {
         mutateProbeCua();
+      } else if (
+        target === "chrome" &&
+        effectiveBrowserMode === CHROME_DEVTOOLS_MCP_ID &&
+        !connectBrowserPending
+      ) {
+        mutateConnectBrowser(CHROME_DEVTOOLS_MCP_ID);
       }
     };
     window.addEventListener("focus", onFocus);
     return () => window.removeEventListener("focus", onFocus);
-  }, [visible, peer, cuaServer?.enabled, probeCuaPending, refetchEnv, mutateProbeCua]);
+  }, [
+    visible,
+    peer,
+    cuaServer?.enabled,
+    probeCuaPending,
+    effectiveBrowserMode,
+    connectBrowserPending,
+    refetchEnv,
+    mutateProbeCua,
+    mutateConnectBrowser,
+  ]);
 
   const toggleAgentMcpMutation = useMutation({
     mutationFn: ({
@@ -892,12 +1052,21 @@ export function SettingsBrowserComputer({
     },
   });
 
-  async function handleOpenPrivacy(pane: "accessibility" | "screenRecording") {
+  async function handleOpenPrivacy(
+    pane: MacPrivacyPane,
+    recheckTarget: "cua" | "chrome" = "cua",
+  ) {
     setOpeningPrivacy(pane);
     try {
       await openMacPrivacySettings(pane);
-      pendingFocusRecheckRef.current = true;
-      toast.info(t("automation.computer.openedPrivacyToast"));
+      pendingFocusRecheckRef.current = recheckTarget;
+      toast.info(
+        t(
+          recheckTarget === "chrome"
+            ? "automation.browser.openedPrivacyToast"
+            : "automation.computer.openedPrivacyToast",
+        ),
+      );
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t("common.error"));
     } finally {
@@ -943,14 +1112,31 @@ export function SettingsBrowserComputer({
     [activeAgents],
   );
   const browserBusy =
-    toggleBrowserMutation.isPending || switchBrowserModeMutation.isPending;
+    toggleBrowserMutation.isPending ||
+    switchBrowserModeMutation.isPending ||
+    switchPlaywrightConnectionMutation.isPending;
   const effectiveBrowserScope: "all" | "selected" = selectedBrowserServer
     ? selectedBrowserServer.agentScope === "all"
       ? "all"
       : "selected"
     : "all";
-  const selectedBrowserPreset = BROWSER_MCP_PRESET_INPUTS[effectiveBrowserMode];
-  const selectedBrowserEndpoint = mcpEndpointSummary(selectedBrowserPreset);
+  const playwrightServer = useMemo(
+    () => findBrowserServer(servers, PLAYWRIGHT_MCP_ID),
+    [servers],
+  );
+  const playwrightConnectionMode: PlaywrightConnectionMode = playwrightServer
+    ? playwrightConnectionModeOf(playwrightServer)
+    : (playwrightConnectionDraft ?? "standalone");
+  const playwrightHasSavedToken = hasPlaywrightExtensionToken(playwrightServer);
+  const selectedBrowserPreset =
+    effectiveBrowserMode === PLAYWRIGHT_MCP_ID
+      ? buildPlaywrightServerInput(playwrightServer, playwrightConnectionMode)
+      : BROWSER_MCP_PRESET_INPUTS[effectiveBrowserMode];
+  const selectedBrowserEndpoint = selectedBrowserServer
+    ? mcpEndpointSummary(selectedBrowserServer)
+    : mcpEndpointSummary(selectedBrowserPreset);
+  const macHostAppLabel =
+    env?.macHostApp?.trim() || t("automation.browser.chromeMacHostFallback");
   const cuaScope: "all" | "selected" = cuaServer
     ? cuaServer.agentScope === "all"
       ? "all"
@@ -1152,12 +1338,100 @@ export function SettingsBrowserComputer({
                             {t("automation.browser.chromeStep2Desc")}
                           </p>
                           {selectedBrowserServer?.probe &&
-                            !selectedBrowserServer.probe.ok && (
+                            !selectedBrowserServer.probe.ok &&
+                            (selectedBrowserServer.probe.errorCode ===
+                            "chrome_macos_permission" ? (
+                              <div className="mt-2 flex flex-col gap-2 rounded-lg border border-[color-mix(in_srgb,var(--status-attention)_35%,transparent)] bg-[color-mix(in_srgb,var(--status-attention)_8%,transparent)] px-3 py-2.5">
+                                <div className="flex items-start gap-1.5 text-xs font-medium text-foreground">
+                                  <AlertCircle className="mt-0.5 size-3.5 shrink-0 text-[var(--status-attention)]" />
+                                  <span>
+                                    {t(
+                                      "automation.browser.chromeMacPermissionTitle",
+                                    )}
+                                  </span>
+                                </div>
+                                <p className="text-xs leading-relaxed text-muted-foreground">
+                                  {t(
+                                    "automation.browser.chromeMacPermissionDesc",
+                                    { hostApp: macHostAppLabel },
+                                  )}
+                                </p>
+                                {canEditHost && (
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    {isMac && (
+                                      <>
+                                        <Button
+                                          type="button"
+                                          size="xs"
+                                          variant="outline"
+                                          disabled={
+                                            openingPrivacy === "filesAndFolders"
+                                          }
+                                          onClick={() =>
+                                            void handleOpenPrivacy(
+                                              "filesAndFolders",
+                                              "chrome",
+                                            )
+                                          }
+                                        >
+                                          {t(
+                                            "automation.browser.openFilesAndFolders",
+                                          )}
+                                        </Button>
+                                        <Button
+                                          type="button"
+                                          size="xs"
+                                          variant="outline"
+                                          disabled={
+                                            openingPrivacy === "fullDiskAccess"
+                                          }
+                                          onClick={() =>
+                                            void handleOpenPrivacy(
+                                              "fullDiskAccess",
+                                              "chrome",
+                                            )
+                                          }
+                                        >
+                                          {t(
+                                            "automation.browser.openFullDiskAccess",
+                                          )}
+                                        </Button>
+                                      </>
+                                    )}
+                                    <Button
+                                      type="button"
+                                      size="xs"
+                                      variant="ghost"
+                                      disabled={browserBusy}
+                                      onClick={() =>
+                                        switchBrowserModeMutation.mutate(
+                                          PLAYWRIGHT_MCP_ID,
+                                        )
+                                      }
+                                    >
+                                      {t(
+                                        "automation.browser.switchToPlaywright",
+                                      )}
+                                    </Button>
+                                  </div>
+                                )}
+                              </div>
+                            ) : selectedBrowserServer.probe.errorCode ===
+                              "chrome_remote_debugging_off" ? (
+                              <p className="mt-1.5 flex items-start gap-1.5 text-xs leading-relaxed text-[var(--status-attention)]">
+                                <AlertCircle className="mt-0.5 size-3.5 shrink-0" />
+                                <span>
+                                  {t(
+                                    "automation.browser.chromeRemoteDebuggingOffDesc",
+                                  )}
+                                </span>
+                              </p>
+                            ) : (
                               <p className="mt-1.5 flex items-start gap-1.5 break-all text-xs text-destructive">
                                 <AlertCircle className="mt-0.5 size-3.5 shrink-0" />
                                 <span>{selectedBrowserServer.probe.error}</span>
                               </p>
-                            )}
+                            ))}
                         </div>
                       </div>
                       <div className="flex shrink-0 flex-wrap items-center gap-1.5">
@@ -1214,6 +1488,296 @@ export function SettingsBrowserComputer({
                     <p className="text-[11.5px] leading-relaxed text-muted-foreground">
                       {t("automation.browser.chromeBudgetNote")}
                     </p>
+                  </>
+                ) : effectiveBrowserMode === PLAYWRIGHT_MCP_ID ? (
+                  <>
+                    <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border/70 bg-[var(--panel-background)] px-3 py-2.5">
+                      <div className="min-w-0 flex-1">
+                        <div className="text-[13px] font-medium">
+                          {t("automation.browser.playwrightConnectionTitle")}
+                        </div>
+                        <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
+                          {t(
+                            playwrightConnectionMode === "extension"
+                              ? "automation.browser.playwrightConnExtensionDesc"
+                              : "automation.browser.playwrightConnStandaloneDesc",
+                          )}
+                        </p>
+                      </div>
+                      <ToggleGroup
+                        type="single"
+                        variant="segmented"
+                        size="sm"
+                        aria-label={t(
+                          "automation.browser.playwrightConnectionTitle",
+                        )}
+                        value={playwrightConnectionMode}
+                        disabled={!canEditHost || browserBusy}
+                        onValueChange={(value) => {
+                          if (
+                            (value === "standalone" || value === "extension") &&
+                            value !== playwrightConnectionMode
+                          ) {
+                            switchPlaywrightConnectionMutation.mutate(value);
+                          }
+                        }}
+                      >
+                        <ToggleGroupItem value="standalone">
+                          {t("automation.browser.playwrightConnStandalone")}
+                        </ToggleGroupItem>
+                        <ToggleGroupItem value="extension">
+                          {t("automation.browser.playwrightConnExtension")}
+                        </ToggleGroupItem>
+                      </ToggleGroup>
+                    </div>
+
+                    {playwrightConnectionMode === "extension" && (
+                      <div className="flex flex-wrap items-start justify-between gap-3 rounded-lg border border-border/70 bg-background px-3 py-2.5">
+                        <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                          <span
+                            className={cn(
+                              "mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold tabular-nums",
+                              selectedBrowserServer?.probe?.ok
+                                ? "bg-[color-mix(in_srgb,var(--status-positive)_14%,transparent)] text-[var(--status-positive)]"
+                                : "bg-muted text-muted-foreground",
+                            )}
+                          >
+                            {selectedBrowserServer?.probe?.ok ? (
+                              <Check className="size-3" strokeWidth={2.5} />
+                            ) : (
+                              "1"
+                            )}
+                          </span>
+                          <div className="min-w-0 flex-1">
+                            <div className="text-[13px] font-medium">
+                              {t("automation.browser.playwrightExtStep1Title")}
+                            </div>
+                            <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
+                              {t("automation.browser.playwrightExtStep1Desc")}
+                            </p>
+                            <div className="mt-2 flex flex-wrap items-center gap-3 text-[11.5px] text-muted-foreground">
+                              <a
+                                href={PLAYWRIGHT_EXTENSION_STORE_URL}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="inline-flex items-center gap-1 rounded px-0.5 font-medium text-foreground/90 underline-offset-2 transition-colors outline-none hover:text-foreground hover:underline focus-visible:bg-[var(--control-focus)] focus-visible:text-foreground"
+                              >
+                                <span>
+                                  {t(
+                                    "automation.browser.playwrightExtOpenStore",
+                                  )}
+                                </span>
+                                <ExternalLink
+                                  className="size-3"
+                                  aria-hidden="true"
+                                />
+                              </a>
+                              <a
+                                href={PLAYWRIGHT_EXTENSION_DOCS_URL}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="inline-flex items-center gap-1 rounded px-0.5 underline-offset-2 transition-colors outline-none hover:text-foreground hover:underline focus-visible:bg-[var(--control-focus)] focus-visible:text-foreground"
+                              >
+                                <span>
+                                  {t("automation.browser.playwrightExtOpenDocs")}
+                                </span>
+                                <ExternalLink
+                                  className="size-3"
+                                  aria-hidden="true"
+                                />
+                              </a>
+                            </div>
+
+                            <div className="mt-2.5 flex flex-col gap-1.5 rounded-md border border-border/70 bg-[var(--panel-background)] px-2.5 py-2">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="font-mono text-[11px] font-medium text-foreground/85">
+                                  {PLAYWRIGHT_EXTENSION_TOKEN_ENV}
+                                </span>
+                                <span
+                                  className={cn(
+                                    "text-[11px]",
+                                    playwrightHasSavedToken
+                                      ? "font-medium text-[var(--status-positive)]"
+                                      : "text-muted-foreground",
+                                  )}
+                                >
+                                  {t(
+                                    playwrightHasSavedToken
+                                      ? "automation.browser.playwrightTokenSaved"
+                                      : "automation.browser.playwrightTokenOptional",
+                                  )}
+                                </span>
+                              </div>
+                              {canEditHost && (
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <Input
+                                    type="password"
+                                    autoComplete="off"
+                                    spellCheck={false}
+                                    value={playwrightTokenDraft}
+                                    onChange={(e) =>
+                                      setPlaywrightTokenDraft(e.target.value)
+                                    }
+                                    placeholder={t(
+                                      playwrightHasSavedToken
+                                        ? "automation.browser.playwrightTokenSavedPlaceholder"
+                                        : "automation.browser.playwrightTokenPlaceholder",
+                                    )}
+                                    disabled={
+                                      savePlaywrightTokenMutation.isPending ||
+                                      connectBrowserMutation.isPending
+                                    }
+                                    className="h-7 min-w-[180px] flex-1 font-mono text-xs"
+                                  />
+                                  <Button
+                                    type="button"
+                                    size="xs"
+                                    variant="outline"
+                                    disabled={
+                                      !playwrightTokenDraft.trim() ||
+                                      savePlaywrightTokenMutation.isPending ||
+                                      connectBrowserMutation.isPending
+                                    }
+                                    onClick={() =>
+                                      savePlaywrightTokenMutation.mutate({
+                                        token: playwrightTokenDraft.trim(),
+                                      })
+                                    }
+                                  >
+                                    {t("automation.browser.playwrightTokenSave")}
+                                  </Button>
+                                  {playwrightHasSavedToken && (
+                                    <Button
+                                      type="button"
+                                      size="xs"
+                                      variant="ghost"
+                                      disabled={
+                                        savePlaywrightTokenMutation.isPending ||
+                                        connectBrowserMutation.isPending
+                                      }
+                                      onClick={() =>
+                                        savePlaywrightTokenMutation.mutate({
+                                          clear: true,
+                                        })
+                                      }
+                                    >
+                                      {t(
+                                        "automation.browser.playwrightTokenClear",
+                                      )}
+                                    </Button>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap items-start justify-between gap-3 rounded-lg border border-border/70 bg-background px-3 py-2.5">
+                      <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                        <span
+                          className={cn(
+                            "mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold tabular-nums",
+                            selectedBrowserServer?.probe?.ok
+                              ? "bg-[color-mix(in_srgb,var(--status-positive)_14%,transparent)] text-[var(--status-positive)]"
+                              : "bg-muted text-muted-foreground",
+                          )}
+                        >
+                          {selectedBrowserServer?.probe?.ok ? (
+                            <Check className="size-3" strokeWidth={2.5} />
+                          ) : playwrightConnectionMode === "extension" ? (
+                            "2"
+                          ) : (
+                            "1"
+                          )}
+                        </span>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-1.5 text-[13px] font-medium">
+                            <span>
+                              {playwrightConnectionMode === "extension"
+                                ? t("automation.browser.playwrightExtStep2Title")
+                                : `${selectedBrowserPreset.name} MCP`}
+                            </span>
+                            {selectedBrowserServer?.probe?.ok && (
+                              <span className="font-mono text-[11px] font-normal text-muted-foreground tabular-nums">
+                                {t("mcp.toolCountTokens", {
+                                  count: selectedBrowserServer.probe.toolCount,
+                                  tokens: formatTokenCount(
+                                    selectedBrowserServer.probe.estimatedTokens,
+                                  ),
+                                })}
+                              </span>
+                            )}
+                          </div>
+                          <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
+                            {t(
+                              playwrightConnectionMode === "extension"
+                                ? "automation.browser.playwrightExtStep2Desc"
+                                : "automation.browser.mcpStepDesc",
+                            )}
+                          </p>
+                          <div className="mt-1.5 inline-flex max-w-full items-center gap-1.5 rounded-md border border-border bg-[var(--panel-background)] px-2 py-0.5 font-mono text-[11px] text-foreground/85">
+                            <span className="truncate">
+                              {selectedBrowserEndpoint}
+                            </span>
+                          </div>
+                          {selectedBrowserServer?.probe &&
+                            !selectedBrowserServer.probe.ok && (
+                              <p className="mt-1.5 flex items-start gap-1.5 break-all text-xs text-destructive">
+                                <AlertCircle className="mt-0.5 size-3.5 shrink-0" />
+                                <span>{selectedBrowserServer.probe.error}</span>
+                              </p>
+                            )}
+                        </div>
+                      </div>
+                      <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                        {selectedBrowserServer && (
+                          <Button
+                            type="button"
+                            size="xs"
+                            variant="ghost"
+                            onClick={() => onOpenMcpServers(PLAYWRIGHT_MCP_ID)}
+                          >
+                            <Wrench data-icon="inline-start" />
+                            {t("automation.inspectTools")}
+                          </Button>
+                        )}
+                        {canEditHost && (
+                          <Button
+                            type="button"
+                            size="xs"
+                            variant={
+                              selectedBrowserServer?.probe?.ok
+                                ? "outline"
+                                : "default"
+                            }
+                            disabled={
+                              connectBrowserMutation.isPending ||
+                              savePlaywrightTokenMutation.isPending ||
+                              env?.npxAvailable === false
+                            }
+                            onClick={() =>
+                              connectBrowserMutation.mutate(PLAYWRIGHT_MCP_ID)
+                            }
+                          >
+                            <RefreshCw
+                              data-icon="inline-start"
+                              className={
+                                connectBrowserMutation.isPending
+                                  ? "animate-spin"
+                                  : undefined
+                              }
+                            />
+                            {connectBrowserMutation.isPending
+                              ? t("mcp.probing")
+                              : selectedBrowserServer?.probe
+                                ? t("automation.recheck")
+                                : t("automation.browser.verifyAndConnect")}
+                          </Button>
+                        )}
+                      </div>
+                    </div>
                   </>
                 ) : (
                   <div className="flex flex-wrap items-start justify-between gap-3 rounded-lg border border-border/70 bg-background px-3 py-2.5">

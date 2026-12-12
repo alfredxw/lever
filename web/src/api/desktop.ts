@@ -155,6 +155,9 @@ export interface TrayStatusSummary {
   todayTokens: number;
   updateStatus?: string;
   updateVersion?: string;
+  keepAwakeMode?: string;
+  keepAwakeActive?: boolean;
+  keepAwakeReason?: string;
 }
 
 /** TrayVisibilityEvent notifies the /tray Quick Panel when it is shown or hidden. */

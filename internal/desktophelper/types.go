@@ -35,6 +35,9 @@ type TrayStatusSummary struct {
 	TodayTokens        int64   `json:"todayTokens"`
 	UpdateStatus       string  `json:"updateStatus,omitempty"`
 	UpdateVersion      string  `json:"updateVersion,omitempty"`
+	KeepAwakeMode      string  `json:"keepAwakeMode,omitempty"`
+	KeepAwakeActive    bool    `json:"keepAwakeActive,omitempty"`
+	KeepAwakeReason    string  `json:"keepAwakeReason,omitempty"`
 }
 
 // TrayNotice represents a background Agent event eligible for OS notification delivery.

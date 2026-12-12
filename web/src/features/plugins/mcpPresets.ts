@@ -6,6 +6,11 @@ export const AGENT_BROWSER_MCP_ID = "agent-browser";
 export const CUA_DRIVER_MCP_ID = "cua-driver";
 export const CHROME_REMOTE_DEBUGGING_URL =
   "chrome://inspect/#remote-debugging";
+export const PLAYWRIGHT_EXTENSION_STORE_URL =
+  "https://chromewebstore.google.com/detail/playwright-extension/mmlmfjhmonkocbjadbfplnigmagldckm";
+export const PLAYWRIGHT_EXTENSION_DOCS_URL =
+  "https://github.com/microsoft/playwright/tree/main/packages/extension#readme";
+export const PLAYWRIGHT_EXTENSION_TOKEN_ENV = "PLAYWRIGHT_MCP_EXTENSION_TOKEN";
 export const CUA_DRIVER_RELEASES_URL =
   "https://github.com/trycua/cua/releases";
 export const CUA_SPACES_DOWNLOAD_URL = "https://cua.ai/download";
@@ -38,6 +43,8 @@ export const BROWSER_CAPABILITY_MCP_IDS = [
 
 export type BrowserCapabilityMcpId =
   (typeof BROWSER_CAPABILITY_MCP_IDS)[number];
+
+export type PlaywrightConnectionMode = "standalone" | "extension";
 
 export const SYSTEM_CAPABILITY_MCP_IDS: ReadonlySet<string> = new Set([
   ...BROWSER_CAPABILITY_MCP_IDS,
@@ -73,6 +80,96 @@ export const PLAYWRIGHT_MCP_INPUT: MCPServerInput = {
   command: "npx",
   args: ["-y", "@playwright/mcp@latest"],
 };
+
+function isExtensionArg(arg: string): boolean {
+  const lower = arg.trim().toLowerCase();
+  return (
+    lower === "--extension" ||
+    lower === "--extension=true" ||
+    lower === "--extension=1"
+  );
+}
+
+function isAnyExtensionArg(arg: string): boolean {
+  const lower = arg.trim().toLowerCase();
+  return lower === "--extension" || lower.startsWith("--extension=");
+}
+
+export function playwrightConnectionModeOf(
+  server?: Pick<MCPServer, "args" | "env">,
+): PlaywrightConnectionMode {
+  if ((server?.args ?? []).some(isExtensionArg)) {
+    return "extension";
+  }
+  const envFlag = server?.env?.PLAYWRIGHT_MCP_EXTENSION?.trim().toLowerCase();
+  if (envFlag === "1" || envFlag === "true") {
+    return "extension";
+  }
+  return "standalone";
+}
+
+export function hasPlaywrightExtensionToken(
+  server?: Pick<MCPServer, "env" | "secretEnvKeys">,
+): boolean {
+  if ((server?.secretEnvKeys ?? []).includes(PLAYWRIGHT_EXTENSION_TOKEN_ENV)) {
+    return true;
+  }
+  return Boolean(server?.env?.[PLAYWRIGHT_EXTENSION_TOKEN_ENV]?.trim());
+}
+
+export function buildPlaywrightServerInput(
+  existing: MCPServer | undefined,
+  connectionMode: PlaywrightConnectionMode,
+  options?: {
+    description?: string;
+    extensionToken?: string;
+    clearExtensionToken?: boolean;
+  },
+): MCPServerInput {
+  const baseArgs = existing?.args?.length
+    ? [...existing.args]
+    : [...(PLAYWRIGHT_MCP_INPUT.args ?? [])];
+  const filteredArgs = baseArgs.filter((arg) => !isAnyExtensionArg(arg));
+  const nextArgs =
+    connectionMode === "extension"
+      ? [...filteredArgs, "--extension"]
+      : filteredArgs;
+
+  const nextEnv = existing?.env ? { ...existing.env } : undefined;
+  if (nextEnv) {
+    if (connectionMode === "standalone") {
+      delete nextEnv.PLAYWRIGHT_MCP_EXTENSION;
+    }
+    if (options?.extensionToken?.trim() || options?.clearExtensionToken) {
+      delete nextEnv[PLAYWRIGHT_EXTENSION_TOKEN_ENV];
+    }
+  }
+  const cleanedEnv =
+    nextEnv && Object.keys(nextEnv).length > 0 ? nextEnv : undefined;
+
+  const trimmedToken = options?.extensionToken?.trim();
+  const clearSecrets = options?.clearExtensionToken
+    ? [PLAYWRIGHT_EXTENSION_TOKEN_ENV]
+    : undefined;
+  const secretEnv =
+    !options?.clearExtensionToken && trimmedToken
+      ? { [PLAYWRIGHT_EXTENSION_TOKEN_ENV]: trimmedToken }
+      : undefined;
+
+  return {
+    id: PLAYWRIGHT_MCP_ID,
+    name: existing?.name || PLAYWRIGHT_MCP_INPUT.name,
+    description: existing?.description ?? options?.description,
+    transport: existing?.transport ?? PLAYWRIGHT_MCP_INPUT.transport,
+    enabled: existing ? existing.enabled : true,
+    agentScope: existing?.agentScope ?? PLAYWRIGHT_MCP_INPUT.agentScope,
+    command: existing?.command || PLAYWRIGHT_MCP_INPUT.command,
+    args: nextArgs,
+    env: cleanedEnv,
+    secretEnv,
+    clearSecrets,
+  };
+}
 
 export const AGENT_BROWSER_MCP_INPUT: MCPServerInput = {
   id: AGENT_BROWSER_MCP_ID,

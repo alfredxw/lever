@@ -5,7 +5,6 @@ import {
   Menu,
   nativeImage,
   nativeTheme,
-  powerSaveBlocker,
   screen,
   Tray,
   type MenuItemConstructorOptions,
@@ -192,7 +191,6 @@ export class TrayService {
   private openAtLogin = false;
   private readonly openAtLoginSupported = detectOpenAtLoginSupported();
   private openAtLoginError = "";
-  private keepAwakeId: number | null = null;
   private shortcutRegistered = "";
   private shortcutError = "";
 
@@ -214,7 +212,12 @@ export class TrayService {
   private ensureMainWindow: (() => BrowserWindow) | null = null;
   private getAdditionalArguments: () => string[] = () => [];
   private updateTrayConfigFn:
-    | ((patch: { mode?: string; dark?: boolean; zh?: boolean }) => void)
+    | ((patch: {
+        mode?: string;
+        dark?: boolean;
+        zh?: boolean;
+        keepAwakeMode?: string;
+      }) => void)
     | null = null;
   private onCheckForUpdates: (() => void) | null = null;
 
@@ -253,6 +256,7 @@ export class TrayService {
       mode?: string;
       dark?: boolean;
       zh?: boolean;
+      keepAwakeMode?: string;
     }) => void;
     onCheckForUpdates: () => void;
   }): void {
@@ -269,7 +273,12 @@ export class TrayService {
   }
 
   setUpdateTrayConfig(
-    fn: (patch: { mode?: string; dark?: boolean; zh?: boolean }) => void,
+    fn: (patch: {
+      mode?: string;
+      dark?: boolean;
+      zh?: boolean;
+      keepAwakeMode?: string;
+    }) => void,
   ): void {
     this.updateTrayConfigFn = fn;
     fn({
@@ -389,16 +398,6 @@ export class TrayService {
     if (this.themeHandler) {
       nativeTheme.removeListener("updated", this.themeHandler);
       this.themeHandler = null;
-    }
-    if (this.keepAwakeId !== null) {
-      try {
-        if (powerSaveBlocker.isStarted(this.keepAwakeId)) {
-          powerSaveBlocker.stop(this.keepAwakeId);
-        }
-      } catch {
-        // Ignore teardown errors.
-      }
-      this.keepAwakeId = null;
     }
     if (this.shortcutRegistered) {
       try {
@@ -864,7 +863,7 @@ export class TrayService {
     }
     const locale = this.getLocale();
     const text = nativeText(locale, process.platform);
-    const keepAwake = this.keepAwakeId !== null;
+    const keepAwakeMode = this.summary.keepAwakeMode || "remote_ac";
     const statusLabel = formatTrayStatusLine(this.summary, isChinese(locale));
 
     const items: MenuItemConstructorOptions[] = [
@@ -882,11 +881,32 @@ export class TrayService {
       { type: "separator" },
       {
         label: text.trayKeepAwake,
-        type: "checkbox",
-        checked: keepAwake,
-        click: () => {
-          this.setKeepAwake(!keepAwake);
-        },
+        submenu: [
+          {
+            label: text.trayKeepAwakeOff,
+            type: "radio",
+            checked: keepAwakeMode === "off",
+            click: () => this.setKeepAwakeMode("off"),
+          },
+          {
+            label: text.trayKeepAwakeActive,
+            type: "radio",
+            checked: keepAwakeMode === "active",
+            click: () => this.setKeepAwakeMode("active"),
+          },
+          {
+            label: text.trayKeepAwakeRemoteAC,
+            type: "radio",
+            checked: keepAwakeMode === "remote_ac",
+            click: () => this.setKeepAwakeMode("remote_ac"),
+          },
+          {
+            label: text.trayKeepAwakeAlways,
+            type: "radio",
+            checked: keepAwakeMode === "always",
+            click: () => this.setKeepAwakeMode("always"),
+          },
+        ],
       },
     ];
 
@@ -959,7 +979,7 @@ export class TrayService {
       openAtLogin: this.openAtLogin,
       openAtLoginSupported: this.openAtLoginSupported,
       openAtLoginError: this.openAtLoginError || undefined,
-      keepAwake: this.keepAwakeId !== null,
+      keepAwake: Boolean(this.summary.keepAwakeActive),
       globalShortcutError: this.shortcutError || undefined,
       summary: { ...this.summary },
     };
@@ -1041,26 +1061,28 @@ export class TrayService {
     return this.state();
   }
 
-  setKeepAwake(enabled: boolean): TrayState {
-    const want = Boolean(enabled);
-    const active = this.keepAwakeId !== null;
-    if (want === active) return this.state();
-    if (!want) {
-      if (
-        this.keepAwakeId !== null &&
-        powerSaveBlocker.isStarted(this.keepAwakeId)
-      ) {
-        powerSaveBlocker.stop(this.keepAwakeId);
-      }
-      this.keepAwakeId = null;
-    } else {
-      if (this.quitting) {
-        throw new Error("application is quitting");
-      }
-      this.keepAwakeId = powerSaveBlocker.start("prevent-app-suspension");
+  setKeepAwakeMode(mode: "off" | "active" | "remote_ac" | "always"): TrayState {
+    if (this.quitting) {
+      throw new Error("application is quitting");
     }
+    this.summary = {
+      ...this.summary,
+      keepAwakeMode: mode,
+      keepAwakeActive:
+        mode === "always"
+          ? true
+          : mode === "off"
+            ? false
+            : this.summary.keepAwakeActive,
+    };
+    this.updateTrayConfigFn?.({ keepAwakeMode: mode });
     this.emitState();
     return this.state();
+  }
+
+  setKeepAwake(enabled: boolean): TrayState {
+    const mode = enabled ? "always" : "active";
+    return this.setKeepAwakeMode(mode);
   }
 
   setDesktopNotifications(enabled: boolean): void {

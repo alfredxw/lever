@@ -96,9 +96,13 @@ export function importDiscoveredMcpServer(input: ImportDiscoveredMCPInput) {
   return api<MCPServer>("/mcp-servers/import-discovered", input, "POST");
 }
 
-export function openMacPrivacySettings(
-  pane: "accessibility" | "screenRecording",
-) {
+export type MacPrivacyPane =
+  | "accessibility"
+  | "screenRecording"
+  | "filesAndFolders"
+  | "fullDiskAccess";
+
+export function openMacPrivacySettings(pane: MacPrivacyPane) {
   return api<{ opened: boolean }>("/automation/open-privacy", { pane }, "POST");
 }
 

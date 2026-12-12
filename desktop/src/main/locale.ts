@@ -8,6 +8,10 @@ export interface DesktopText {
   trayOpenLever: string;
   trayQuickPanel: string;
   trayKeepAwake: string;
+  trayKeepAwakeOff: string;
+  trayKeepAwakeActive: string;
+  trayKeepAwakeRemoteAC: string;
+  trayKeepAwakeAlways: string;
   trayUpdateAvailable: string;
   trayRestartToUpdate: string;
   traySettings: string;
@@ -97,7 +101,11 @@ export function nativeText(
       checkForUpdates: "检查更新…",
       trayOpenLever: "打开 Lever",
       trayQuickPanel: "快速面板",
-      trayKeepAwake: "保持电脑唤醒",
+      trayKeepAwake: "防休眠策略",
+      trayKeepAwakeOff: "关闭",
+      trayKeepAwakeActive: "仅任务期",
+      trayKeepAwakeRemoteAC: "插电远控（默认）",
+      trayKeepAwakeAlways: "始终保持唤醒",
       trayUpdateAvailable: "发现新版本 %s…",
       trayRestartToUpdate: "重启并更新至 %s",
       traySettings: "设置…",
@@ -158,6 +166,10 @@ export function nativeText(
     trayOpenLever: "Open Lever",
     trayQuickPanel: "Quick Panel",
     trayKeepAwake: platform === "darwin" ? "Keep Mac Awake" : "Keep Awake",
+    trayKeepAwakeOff: "Off",
+    trayKeepAwakeActive: "While Tasks Run",
+    trayKeepAwakeRemoteAC: "Remote Access on AC (Default)",
+    trayKeepAwakeAlways: "Always",
     trayUpdateAvailable: "Update Available (%s)…",
     trayRestartToUpdate: "Restart to Update (%s)",
     traySettings: "Settings…",

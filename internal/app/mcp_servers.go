@@ -715,12 +715,17 @@ func mergeProcessEnv(base []string, extra map[string]string) []string {
 	return out
 }
 
-func probeResolvedMCPServer(ctx context.Context, resolved provider.ManagedMCPServer, secretVals []string) model.MCPProbeResult {
+func probeResolvedMCPServer(ctx context.Context, resolved provider.ManagedMCPServer, secretVals []string, chromeCfg chromeDevToolsPreflightConfig) model.MCPProbeResult {
 	probeCtx, cancel := context.WithTimeout(ctx, mcpProbeTimeout)
 	defer cancel()
 
 	result := model.MCPProbeResult{
 		ProbedAt: now(),
+	}
+	if errCode, errMsg := preflightChromeDevTools(probeCtx, resolved, chromeCfg); errMsg != "" {
+		result.ErrorCode = errCode
+		result.Error = scrubSecrets(errMsg, secretVals)
+		return result
 	}
 	var transport mcp.Transport
 	if resolved.Transport == "stdio" {
@@ -837,7 +842,7 @@ func (a *App) ProbeMCPServerInput(ctx context.Context, input model.MCPServerInpu
 		return model.MCPProbeResult{}, err
 	}
 	resolved, secretVals := resolveMCPServerWithSecrets(srv, secrets)
-	return probeResolvedMCPServer(ctx, resolved, secretVals), nil
+	return probeResolvedMCPServer(ctx, resolved, secretVals, a.chromePreflightCfg()), nil
 }
 
 // ProbeMCPServer connects to a managed MCP server on demand, discovers its tool
@@ -856,7 +861,7 @@ func (a *App) ProbeMCPServer(ctx context.Context, id string) (model.MCPServer, e
 		return model.MCPServer{}, err
 	}
 
-	result := probeResolvedMCPServer(ctx, resolved, secretVals)
+	result := probeResolvedMCPServer(ctx, resolved, secretVals, a.chromePreflightCfg())
 
 	var updated model.MCPServer
 	err = a.Store.Write(ctx, func(tx *sql.Tx) error {

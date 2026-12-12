@@ -2,6 +2,7 @@ package desktophelper
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -41,6 +42,7 @@ type TrayMonitor struct {
 	runs          map[string]model.Run
 	requests      map[string]model.Request
 	delegationVis string
+	keepAwake     model.KeepAwakeSettings
 	seeded        bool
 	seenNotices   map[string]struct{}
 }
@@ -90,6 +92,54 @@ func (m *TrayMonitor) SetMode(mode string) {
 	m.mu.Unlock()
 	if changed && (mode == TrayStatusTextQuota || mode == TrayStatusTextToday) {
 		m.triggerMetricsRefresh()
+	}
+}
+
+func (m *TrayMonitor) SetKeepAwakeMode(mode string) {
+	ctx, cancel := context.WithTimeout(m.ctx, 5*time.Second)
+	defer cancel()
+	payload, err := json.Marshal(model.KeepAwakeSettings{Mode: model.KeepAwakeMode(mode)})
+	if err != nil {
+		return
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, m.origin+"/api/settings/keep-awake", bytes.NewReader(payload))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if m.token != "" {
+		req.Header.Set("Authorization", "Bearer "+m.token)
+	}
+	res, err := m.client.Do(req)
+	if err != nil {
+		return
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return
+	}
+	var updated model.KeepAwakeSettings
+	if json.NewDecoder(res.Body).Decode(&updated) != nil {
+		return
+	}
+	m.applyKeepAwake(updated)
+}
+
+func (m *TrayMonitor) refreshKeepAwake() {
+	var cfg model.KeepAwakeSettings
+	if err := m.fetchJSON(m.ctx, "/api/settings/keep-awake", &cfg); err != nil {
+		return
+	}
+	m.applyKeepAwake(cfg)
+}
+
+func (m *TrayMonitor) applyKeepAwake(cfg model.KeepAwakeSettings) {
+	m.mu.Lock()
+	m.keepAwake = cfg
+	summary, changed := m.recomputeCountsLocked()
+	m.mu.Unlock()
+	if changed && m.onSummary != nil {
+		m.onSummary(summary)
 	}
 }
 
@@ -181,6 +231,7 @@ func (m *TrayMonitor) applyOverview(ov model.Overview) {
 		}
 	}
 	m.delegationVis = string(ov.DelegationSettings.Visibility)
+	m.keepAwake = ov.KeepAwakeSettings
 	if !m.seeded {
 		for _, req := range ov.Requests {
 			if req.Status == "pending" {
@@ -306,6 +357,10 @@ func (m *TrayMonitor) streamEvents(after int64) error {
 
 func (m *TrayMonitor) applyEvent(ev model.Event) (TrayStatusSummary, bool, *TrayNotice) {
 	if ev.Type == "progress" || ev.Type == "run-progress" {
+		return TrayStatusSummary{}, false, nil
+	}
+	if ev.Type == "keep-awake-settings" {
+		go m.refreshKeepAwake()
 		return TrayStatusSummary{}, false, nil
 	}
 	m.mu.Lock()
@@ -448,6 +503,9 @@ func (m *TrayMonitor) recomputeCountsLocked() (TrayStatusSummary, bool) {
 	next.PendingCount = pending
 	next.RunningCount = len(runningSessions)
 	next.UnreadCount = unread
+	next.KeepAwakeMode = string(m.keepAwake.Mode)
+	next.KeepAwakeActive = m.keepAwake.Active
+	next.KeepAwakeReason = m.keepAwake.Reason
 	changed := !m.hasEmitted || next != m.summary
 	m.summary = next
 	m.hasEmitted = true

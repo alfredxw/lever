@@ -6,6 +6,9 @@ import {
   BROWSER_CAPABILITY_MCP_IDS,
   CHROME_DEVTOOLS_MCP_ID,
   CHROME_DEVTOOLS_MCP_INPUT,
+  PLAYWRIGHT_EXTENSION_DOCS_URL,
+  PLAYWRIGHT_EXTENSION_STORE_URL,
+  PLAYWRIGHT_EXTENSION_TOKEN_ENV,
   PLAYWRIGHT_MCP_ID,
   PLAYWRIGHT_MCP_INPUT,
   RECOMMENDED_MCP_PRESETS,
@@ -13,10 +16,12 @@ import {
   CUA_DRIVER_INSTALL_CMD_WINDOWS,
   CUA_DRIVER_MCP_ID,
   CUA_DRIVER_MCP_INPUT,
+  buildPlaywrightServerInput,
   cuaInstallDestinationSummary,
   cuaManualInstallCommand,
   formatArgsLine,
   formatCommandLine,
+  hasPlaywrightExtensionToken,
   isBrowserCapabilityMcpId,
   isSystemCapabilityMcpId,
   looksLikeSecretKey,
@@ -24,6 +29,7 @@ import {
   parseCommandLine,
   parseKeyValueLines,
   parseMcpServersJson,
+  playwrightConnectionModeOf,
   sanitizeMcpId,
   splitArgsLine,
   suggestUniqueMcpId,
@@ -220,4 +226,106 @@ test("parseMcpServersJson handles single bare server objects, command lines, uni
       { key: "X-Env", value: "prod", secret: false },
     ],
   );
+});
+
+test("Playwright connection helpers toggle --extension and manage secret token safely", () => {
+  assert.match(PLAYWRIGHT_EXTENSION_STORE_URL, /^https:\/\/chromewebstore\.google\.com\//);
+  assert.match(PLAYWRIGHT_EXTENSION_DOCS_URL, /^https:\/\/github\.com\/microsoft\/playwright\//);
+  assert.equal(looksLikeSecretKey(PLAYWRIGHT_EXTENSION_TOKEN_ENV), true);
+
+  assert.equal(playwrightConnectionModeOf(undefined), "standalone");
+  assert.equal(
+    playwrightConnectionModeOf({ args: ["-y", "@playwright/mcp@latest"] }),
+    "standalone",
+  );
+  assert.equal(
+    playwrightConnectionModeOf({
+      args: ["-y", "@playwright/mcp@latest", "--extension"],
+    }),
+    "extension",
+  );
+  assert.equal(
+    playwrightConnectionModeOf({
+      args: ["-y", "@playwright/mcp@latest"],
+      env: { PLAYWRIGHT_MCP_EXTENSION: "1" },
+    }),
+    "extension",
+  );
+
+  assert.equal(hasPlaywrightExtensionToken(undefined), false);
+  assert.equal(
+    hasPlaywrightExtensionToken({
+      secretEnvKeys: [PLAYWRIGHT_EXTENSION_TOKEN_ENV],
+    }),
+    true,
+  );
+  assert.equal(
+    hasPlaywrightExtensionToken({
+      env: { [PLAYWRIGHT_EXTENSION_TOKEN_ENV]: "tok-legacy" },
+    }),
+    true,
+  );
+
+  const freshExt = buildPlaywrightServerInput(undefined, "extension", {
+    description: "Playwright",
+    extensionToken: "  pw-secret-token  ",
+  });
+  assert.equal(freshExt.id, PLAYWRIGHT_MCP_ID);
+  assert.equal(freshExt.agentScope, "all");
+  assert.deepEqual(freshExt.args, ["-y", "@playwright/mcp@latest", "--extension"]);
+  assert.deepEqual(freshExt.secretEnv, {
+    [PLAYWRIGHT_EXTENSION_TOKEN_ENV]: "pw-secret-token",
+  });
+  assert.equal(freshExt.clearSecrets, undefined);
+
+  const existing = {
+    id: PLAYWRIGHT_MCP_ID,
+    name: "Playwright",
+    description: "Custom desc",
+    transport: "stdio" as const,
+    enabled: true,
+    agentScope: "selected" as const,
+    command: "npx",
+    args: ["-y", "@playwright/mcp@latest", "--extension", "--headless"],
+    env: {
+      PLAYWRIGHT_MCP_EXTENSION: "1",
+      PLAYWRIGHT_MCP_CAPS: "vision",
+      [PLAYWRIGHT_EXTENSION_TOKEN_ENV]: "legacy-plain",
+    },
+    secretEnvKeys: [PLAYWRIGHT_EXTENSION_TOKEN_ENV],
+    createdAt: "2026-12-10T00:00:00Z",
+    updatedAt: "2026-12-10T00:00:00Z",
+  };
+
+  // Switching to standalone removes --extension & env flag, preserves custom args/scope and omits secret mutations.
+  const toStandalone = buildPlaywrightServerInput(existing, "standalone");
+  assert.equal(toStandalone.agentScope, "selected");
+  assert.deepEqual(toStandalone.args, [
+    "-y",
+    "@playwright/mcp@latest",
+    "--headless",
+  ]);
+  assert.deepEqual(toStandalone.env, {
+    PLAYWRIGHT_MCP_CAPS: "vision",
+    [PLAYWRIGHT_EXTENSION_TOKEN_ENV]: "legacy-plain",
+  });
+  assert.equal(toStandalone.secretEnv, undefined);
+  assert.equal(toStandalone.clearSecrets, undefined);
+
+  // Clearing token emits clearSecrets and strips any legacy plain env copy.
+  const cleared = buildPlaywrightServerInput(existing, "extension", {
+    clearExtensionToken: true,
+  });
+  assert.deepEqual(cleared.args, [
+    "-y",
+    "@playwright/mcp@latest",
+    "--headless",
+    "--extension",
+  ]);
+  assert.deepEqual(cleared.env, {
+    PLAYWRIGHT_MCP_EXTENSION: "1",
+    PLAYWRIGHT_MCP_CAPS: "vision",
+  });
+  assert.deepEqual(cleared.clearSecrets, [PLAYWRIGHT_EXTENSION_TOKEN_ENV]);
+  assert.equal(cleared.secretEnv, undefined);
 });

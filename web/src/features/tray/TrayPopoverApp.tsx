@@ -28,7 +28,6 @@ import {
   Updates,
   events as desktopEvents,
   type NotificationTarget,
-  type TrayState,
   type UpdateState,
 } from "@/api/desktop";
 import type { Answer, Overview, Run } from "@/api/types.gen";
@@ -41,6 +40,13 @@ import {
 import { preferredAgentChat } from "@/components/workbench/chatHistoryModel";
 import { AgentAvatar } from "@/features/agents/AgentAvatar";
 import { loadSessionCursors } from "@/features/agents/useConversationReadState";
+import {
+  defaultKeepAwakeSettings,
+  nextTrayKeepAwakeMode,
+  resolveKeepAwakeMode,
+  useKeepAwakeSettings,
+  useSaveKeepAwakeSettings,
+} from "@/features/runtime/keepAwakeSettings";
 import { useProviders } from "@/features/runtime/queries";
 import {
   browserTimeZone,
@@ -254,7 +260,6 @@ export function TrayPopoverApp() {
   const desktop = isDesktopApp();
 
   const [visible, setVisible] = useState(true);
-  const [trayState, setTrayState] = useState<TrayState | null>(null);
   const [updateState, setUpdateState] = useState<UpdateState | null>(null);
   const [readCursors, setReadCursors] = useState<Record<string, number>>(() =>
     loadSessionCursors(READ_STORAGE_KEY),
@@ -306,8 +311,10 @@ export function TrayPopoverApp() {
   useEffect(() => {
     if (!desktop) return;
     let active = true;
-    const offTray = desktopEvents.leverTrayState.on((next) => {
-      if (active) setTrayState(next);
+    const offTray = desktopEvents.leverTrayState.on(() => {
+      if (active) {
+        void queryClient.invalidateQueries({ queryKey: ["keep-awake-settings"] });
+      }
     });
     const offVis = desktopEvents.leverTrayVisibility.on((ev) => {
       if (!active) return;
@@ -317,6 +324,7 @@ export function TrayPopoverApp() {
         setReadCursors(loadSessionCursors(READ_STORAGE_KEY));
         setNow(Date.now());
         void queryClient.invalidateQueries({ queryKey: ["overview"] });
+        void queryClient.invalidateQueries({ queryKey: ["keep-awake-settings"] });
         if (ev.focusComposer) {
           requestAnimationFrame(() => inputRef.current?.focus());
         }
@@ -327,11 +335,6 @@ export function TrayPopoverApp() {
     const offUpdates = desktopEvents.leverUpdateState.on((next) => {
       if (active) setUpdateState(next);
     });
-    void Tray.state()
-      .then((initial) => {
-        if (active) setTrayState(initial);
-      })
-      .catch(() => undefined);
     void Updates.state()
       .then((initial) => {
         if (active) setUpdateState(initial);
@@ -482,13 +485,34 @@ export function TrayPopoverApp() {
     }
   }, [overviewQuery, refreshLimits, localSummary]);
 
+  const keepAwakeQuery = useKeepAwakeSettings(visible);
+  const saveKeepAwake = useSaveKeepAwakeSettings();
+  const keepAwake =
+    keepAwakeQuery.data ??
+    overviewQuery.data?.keepAwakeSettings ??
+    defaultKeepAwakeSettings;
+  const keepAwakeMode = resolveKeepAwakeMode(keepAwake);
+  const keepAwakeActive = Boolean(keepAwake.active);
+  const keepAwakeTitle = (() => {
+    if (keepAwakeMode === "always") {
+      return t("tray.keepAwakeAlways");
+    }
+    if (keepAwakeActive) {
+      if (keepAwake.reason === "remote_ac") {
+        return t("tray.keepAwakeRemoteAC");
+      }
+      return t("tray.keepAwakeOn");
+    }
+    if (keepAwakeMode === "remote_ac" && keepAwake.reason === "on_battery") {
+      return t("tray.keepAwakeBattery");
+    }
+    return t("tray.keepAwakeOff");
+  })();
+
   const toggleKeepAwake = useCallback(() => {
-    if (!desktop) return;
-    const next = !(trayState?.keepAwake ?? false);
-    void Tray.setKeepAwake(next)
-      .then((updated) => setTrayState(updated))
-      .catch(() => undefined);
-  }, [desktop, trayState?.keepAwake]);
+    const next = nextTrayKeepAwakeMode(keepAwake);
+    saveKeepAwake.mutate({ enabled: next !== "off", mode: next });
+  }, [keepAwake, saveKeepAwake]);
 
   const statusInfo = formatShortStatus(
     activity.pending.length,
@@ -540,20 +564,17 @@ export function TrayPopoverApp() {
           {desktop && (
             <Button
               type="button"
-              variant={trayState?.keepAwake ? "secondary" : "ghost"}
+              variant={keepAwakeActive ? "secondary" : "ghost"}
               size="icon-xs"
+              disabled={saveKeepAwake.isPending}
               aria-label={t("tray.keepAwake")}
-              aria-pressed={Boolean(trayState?.keepAwake)}
-              title={
-                trayState?.keepAwake
-                  ? t("tray.keepAwakeOn")
-                  : t("tray.keepAwakeOff")
-              }
+              aria-pressed={keepAwakeActive}
+              title={keepAwakeTitle}
               onClick={toggleKeepAwake}
             >
               <Coffee
                 className={
-                  trayState?.keepAwake
+                  keepAwakeActive
                     ? "size-3.5 text-(--status-attention)"
                     : "size-3.5 text-muted-foreground"
                 }

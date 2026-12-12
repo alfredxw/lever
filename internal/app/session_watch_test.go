@@ -256,6 +256,137 @@ func TestKeepAwakeAutoHoldGraceAndDisable(t *testing.T) {
 	}
 }
 
+func TestKeepAwakeRemoteACPowerPendingApprovalAndPostRunGrace(t *testing.T) {
+	t.Setenv("LEVER_DISABLE_KEEP_AWAKE", "")
+	a, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+
+	var held atomic.Int32
+	var onAC atomic.Bool
+	onAC.Store(true)
+	a.keepAwakeGrace = 120 * time.Millisecond
+	a.keepAwakeRunGrace = 180 * time.Millisecond
+	a.checkACPower = func(context.Context) (bool, bool) { return onAC.Load(), true }
+	a.preventIdleSleep = func(context.Context) (func(), error) {
+		held.Add(1)
+		var once atomic.Bool
+		return func() {
+			if once.CompareAndSwap(false, true) {
+				held.Add(-1)
+			}
+		}, nil
+	}
+	a.StartAutomations()
+
+	// Default mode is remote_ac; without any remote membership, idle host does not hold keep-awake.
+	cfg, err := a.KeepAwakeSettings(t.Context())
+	if err != nil || cfg.Mode != model.KeepAwakeRemoteAC || !cfg.Enabled || cfg.Active {
+		t.Fatalf("unexpected initial keep-awake settings: %+v err=%v", cfg, err)
+	}
+	if held.Load() != 0 {
+		t.Fatalf("idle local-only host should not hold keep-awake, held=%d", held.Load())
+	}
+
+	// Add a Hub workstation membership -> on AC power, should immediately hold with reason="remote_ac".
+	if err := a.Store.Write(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.Exec(`INSERT INTO remote_memberships(hub,space,origin,credential,epoch,lan,expose_all)
+			VALUES('hub-1','space-1','https://hub.example','{"role":"workstation"}','ep-1',0,1)`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	a.WakeKeepAwake()
+	waitUntil(t, 2*time.Second, func() bool { return held.Load() == 1 }, "hold on AC with remote access")
+	cfg, err = a.KeepAwakeSettings(t.Context())
+	if err != nil || !cfg.Active || cfg.Reason != "remote_ac" || cfg.OnACPower == nil || !*cfg.OnACPower {
+		t.Fatalf("expected active remote_ac status, got %+v err=%v", cfg, err)
+	}
+
+	// Unplug onto battery -> drops immediately without waiting for release grace.
+	onAC.Store(false)
+	a.WakeKeepAwake()
+	waitUntil(t, 2*time.Second, func() bool { return held.Load() == 0 }, "release immediately on battery")
+	cfg, err = a.KeepAwakeSettings(t.Context())
+	if err != nil || cfg.Active || cfg.Reason != "on_battery" || cfg.OnACPower == nil || *cfg.OnACPower {
+		t.Fatalf("expected paused on_battery status, got %+v err=%v", cfg, err)
+	}
+
+	// While on battery, a pending approval request holds keep-awake ("active"),
+	// and a recently finished non-quiet run holds during post-run grace ("grace").
+	if err := a.Store.Write(t.Context(), func(tx *sql.Tx) error {
+		if _, err := tx.Exec(`INSERT INTO agents(id,data) VALUES('agent-ka','{"id":"agent-ka","name":"KA"}')`); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO chats(id,agent_id,data) VALUES('chat-ka','agent-ka','{"id":"chat-ka","agentId":"agent-ka"}')`); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO sessions(id,chat_id,kind,data) VALUES('sess-ka','chat-ka','main','{"id":"sess-ka","chatId":"chat-ka","agentId":"agent-ka","kind":"main"}')`); err != nil {
+			return err
+		}
+		run := model.Run{
+			ID:        "run-ka",
+			ChatID:    "chat-ka",
+			SessionID: "sess-ka",
+			AgentID:   "agent-ka",
+			Status:    "waiting_user",
+		}
+		if err := store.InsertRun(tx, &run, "cmd-ka", "hash-ka"); err != nil {
+			return err
+		}
+		_, err := tx.Exec(`INSERT INTO requests(id,run_id,chat_id,status,data) VALUES('req-ka','run-ka','chat-ka','pending','{"id":"req-ka","runId":"run-ka","chatId":"chat-ka","status":"pending"}')`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	a.WakeKeepAwake()
+	waitUntil(t, 2*time.Second, func() bool { return held.Load() == 1 }, "hold for pending request on battery")
+
+	// Resolve pending request and complete the run -> stays held for post-run grace, then releases.
+	if err := a.Store.Write(t.Context(), func(tx *sql.Tx) error {
+		if _, err := tx.Exec(`UPDATE requests SET status='answered' WHERE id='req-ka'`); err != nil {
+			return err
+		}
+		run := model.Run{
+			ID:         "run-ka",
+			ChatID:     "chat-ka",
+			SessionID:  "sess-ka",
+			AgentID:    "agent-ka",
+			Status:     "completed",
+			FinishedAt: time.Now().UTC().Format(time.RFC3339Nano),
+		}
+		_, err := tx.Exec(`UPDATE runs SET status=?,data=? WHERE id=?`, run.Status, store.JSON(run), run.ID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	a.WakeKeepAwake()
+	time.Sleep(50 * time.Millisecond)
+	if held.Load() != 1 {
+		t.Fatalf("expected post-run grace hold on battery")
+	}
+	time.Sleep(220 * time.Millisecond)
+	a.WakeKeepAwake()
+	waitUntil(t, 2*time.Second, func() bool { return held.Load() == 0 }, "release after post-run grace expires on battery")
+
+	// Always mode holds even on battery; switching to active releases immediately.
+	if _, err := a.SaveKeepAwakeSettings(t.Context(), model.KeepAwakeSettings{Mode: model.KeepAwakeAlways}); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, 2*time.Second, func() bool { return held.Load() == 1 }, "always mode holds on battery")
+	if _, err := a.SaveKeepAwakeSettings(t.Context(), model.KeepAwakeSettings{Mode: model.KeepAwakeActive}); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, 2*time.Second, func() bool { return held.Load() == 0 }, "active mode releases always immediately")
+
+	// Invalid mode rejected with 400.
+	if _, err := a.SaveKeepAwakeSettings(t.Context(), model.KeepAwakeSettings{Mode: "bogus"}); err == nil {
+		t.Fatal("expected invalid keep-awake mode to fail")
+	}
+}
+
 func TestSessionWatchLifecycleOwnershipAndApproval(t *testing.T) {
 	a, err := Open(t.TempDir())
 	if err != nil {
@@ -504,9 +635,27 @@ func TestRunNotifyAndSilenceSemantics(t *testing.T) {
 	}
 	execNotify.mu.Lock()
 	stillQuiet := execNotify.run.Quiet
+	customNotified := execNotify.run.CustomNotified
 	execNotify.mu.Unlock()
 	if stillQuiet {
 		t.Fatal("expected RunNotifyCLI to clear run.Quiet")
+	}
+	if !customNotified {
+		t.Fatal("expected RunNotifyCLI with title/body to mark run.CustomNotified")
+	}
+
+	// Bare promote-only notify clears Quiet without setting CustomNotified so completion still alerts.
+	execPromote, _ := seedWatchExecution(t, a, "promote", "tok-promote", "auto-promote", true)
+	resPromote, err := a.RunNotifyCLI(ctx, "Bearer tok-promote", RunNotifyInput{})
+	if err != nil || !resPromote.Notified || !resPromote.Promoted {
+		t.Fatalf("bare RunNotifyCLI = (%+v, %v)", resPromote, err)
+	}
+	execPromote.mu.Lock()
+	promoteQuiet := execPromote.run.Quiet
+	promoteCustom := execPromote.run.CustomNotified
+	execPromote.mu.Unlock()
+	if promoteQuiet || promoteCustom {
+		t.Fatalf("expected bare notify to clear Quiet and keep CustomNotified=false, got quiet=%v custom=%v", promoteQuiet, promoteCustom)
 	}
 
 	// Duplicate key within 24h in same session is deduplicated.

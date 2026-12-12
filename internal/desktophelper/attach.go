@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	"lever/internal/host"
+	"lever/internal/sqlitedb"
 )
 
 // AttachConfig configures the crash-safe desktop lease sidecar process.
@@ -40,13 +41,17 @@ type attachMessage struct {
 	Title        string             `json:"title,omitempty"`
 	Tooltip      string             `json:"tooltip,omitempty"`
 	Notice       *TrayNotice        `json:"notice,omitempty"`
+	Step         int                `json:"step,omitempty"`
+	Total        int                `json:"total,omitempty"`
+	Name         string             `json:"name,omitempty"`
 }
 
 type attachCommand struct {
-	Type string  `json:"type"`
-	Mode *string `json:"mode,omitempty"`
-	Dark *bool   `json:"dark,omitempty"`
-	Zh   *bool   `json:"zh,omitempty"`
+	Type          string  `json:"type"`
+	Mode          *string `json:"mode,omitempty"`
+	Dark          *bool   `json:"dark,omitempty"`
+	Zh            *bool   `json:"zh,omitempty"`
+	KeepAwakeMode *string `json:"keepAwakeMode,omitempty"`
 }
 
 // RunAttach attaches to (or launches) the detached local Lever backend, writes a
@@ -66,7 +71,14 @@ func RunAttach(ctx context.Context, cfg AttachConfig, stdin io.Reader, stdout io
 		absDir = cfg.DataDir
 	}
 
-	backend, err := host.ConnectDesktop(absDir, cfg.Listen, cfg.DevOrigin, cfg.FreshBackend)
+	backend, err := host.ConnectDesktopWithProgress(absDir, cfg.Listen, cfg.DevOrigin, cfg.FreshBackend, func(p sqlitedb.MigrationProgress) {
+		emit(attachMessage{
+			Type:  "migrating",
+			Step:  p.Step,
+			Total: p.Total,
+			Name:  p.Name,
+		})
+	})
 	if err != nil {
 		emit(attachMessage{Type: "error", Error: err.Error()})
 		return err
@@ -222,6 +234,9 @@ func RunAttach(ctx context.Context, cfg AttachConfig, stdin io.Reader, stdout io
 				stateMu.Unlock()
 				if newMode != "" && monitor != nil {
 					monitor.SetMode(newMode)
+				}
+				if cmd.KeepAwakeMode != nil && monitor != nil {
+					go monitor.SetKeepAwakeMode(*cmd.KeepAwakeMode)
 				}
 				if changed {
 					emitTray()

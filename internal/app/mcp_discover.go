@@ -101,13 +101,30 @@ func (a *App) AutomationEnvironment() model.AutomationEnvironment {
 	_, npxErr := cfg.lookExecutable("npx")
 	_, cuaErr := cfg.lookExecutable("cua-driver")
 	installable, reason := cuaInstallCapabilityFor(cfg.goos, cfg.goarch, cfg.lookExecutable, cfg.dirWritable)
+	exePath, _ := os.Executable()
 	return model.AutomationEnvironment{
 		OS:                     cfg.goos,
 		Arch:                   cfg.goarch,
 		NpxAvailable:           npxErr == nil,
+		MacHostApp:             detectMacHostApp(cfg.goos, exePath, os.Getenv("TERM_PROGRAM")),
 		CuaDriverAvailable:     cuaErr == nil,
 		CuaDriverInstallable:   installable,
 		CuaDriverInstallReason: reason,
+	}
+}
+
+func macPrivacySettingsURL(pane string) (string, error) {
+	switch strings.TrimSpace(pane) {
+	case "accessibility":
+		return "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility", nil
+	case "screenRecording":
+		return "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture", nil
+	case "filesAndFolders":
+		return "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders", nil
+	case "fullDiskAccess":
+		return "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles", nil
+	default:
+		return "", invalid("Unsupported privacy pane")
 	}
 }
 
@@ -117,14 +134,9 @@ func (a *App) OpenMacPrivacySettings(pane string) error {
 	if runtime.GOOS != "darwin" {
 		return invalid("macOS Privacy & Security settings are only available on macOS")
 	}
-	var target string
-	switch strings.TrimSpace(pane) {
-	case "accessibility":
-		target = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
-	case "screenRecording":
-		target = "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
-	default:
-		return invalid("Unsupported privacy pane")
+	target, err := macPrivacySettingsURL(pane)
+	if err != nil {
+		return err
 	}
 	cmd := exec.Command("open", target)
 	if err := cmd.Start(); err != nil {

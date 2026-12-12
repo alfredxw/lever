@@ -1,10 +1,11 @@
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { api, queryClient } from "@/api/client";
 import type { KeepAwakeSettings } from "@/api/types.gen";
-
-export const defaultKeepAwakeSettings: KeepAwakeSettings = {
-  enabled: true,
-};
+export {
+  defaultKeepAwakeSettings,
+  nextTrayKeepAwakeMode,
+  resolveKeepAwakeMode,
+} from "./keepAwakeModel";
 
 export function useKeepAwakeSettings(enabled = true) {
   return useQuery({

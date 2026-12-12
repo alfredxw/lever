@@ -145,6 +145,9 @@ export interface TrayStatusSummary {
   todayTokens: number;
   updateStatus?: string;
   updateVersion?: string;
+  keepAwakeMode?: string;
+  keepAwakeActive?: boolean;
+  keepAwakeReason?: string;
 }
 
 export interface TrayState {

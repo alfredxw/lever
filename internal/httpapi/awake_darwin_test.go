@@ -14,6 +14,8 @@ import (
 // Each provider takes over from a still-running predecessor. Check only the
 // system sleep assertions owned by (or made on behalf of) this test process.
 func TestOverlappingProviderRunsPreventIdleSleep(t *testing.T) {
+	// Disable app-level keep-awake post-run grace so assertions reflect only per-turn provider holds.
+	t.Setenv("LEVER_DISABLE_KEEP_AWAKE", "1")
 	f := newFixture(t)
 	pid := strconv.Itoa(os.Getpid())
 	waitForHold := func(provider string, want bool) {
