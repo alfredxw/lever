@@ -335,7 +335,12 @@ extension LeverStore {
     private func applyFetchedDevices(_ fetchedDevices: [DeviceInfo]) -> Bool {
         let devicesProjectionChanged = devices.count != fetchedDevices.count
             || zip(devices, fetchedDevices).contains { !$0.isProjectionEqual(to: $1) }
-        guard devicesProjectionChanged else { return false }
+        guard devicesProjectionChanged else {
+            if zip(devices, fetchedDevices).contains(where: { $0.rttMs != $1.rttMs }) {
+                devices = fetchedDevices
+            }
+            return false
+        }
 
         let oldIds = Set(hostDevices.map(\.id))
         devices = fetchedDevices

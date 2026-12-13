@@ -93,7 +93,7 @@ enum ComposerTrigger: Equatable {
 
 enum EffortMapper {
     private static let offKeys: Set<String> = ["off", "none"]
-    private static let superKeys: Set<String> = ["ultra"]
+    private static let specialKeys: Set<String> = ["ultra", "persistent"]
     private static let defaultKeys: Set<String> = ["default"]
     private static let standardRank = ["minimal", "low", "medium", "high", "xhigh", "max"]
 
@@ -109,6 +109,10 @@ enum EffortMapper {
         return key
     }
 
+    static func fallback(_ efforts: [String]) -> String? {
+        standardScale(efforts).last ?? efforts.last
+    }
+
     static func harmonize(
         previousEffort: String?,
         previousEfforts: [String]? = nil,
@@ -118,7 +122,7 @@ enum EffortMapper {
         guard !targetEfforts.isEmpty else { return nil }
         guard let prev = previousEffort?.trimmingCharacters(in: .whitespacesAndNewlines), !prev.isEmpty else {
             if let def = targetDefault, !def.isEmpty { return def }
-            return targetEfforts.last
+            return fallback(targetEfforts)
         }
 
         let prevKey = normalizeKey(prev)
@@ -127,7 +131,7 @@ enum EffortMapper {
 
         if defaultKeys.contains(prevKey) {
             return targetEfforts.first(where: { defaultKeys.contains(normalizeKey($0)) })
-                ?? ((targetDefault?.isEmpty == false) ? targetDefault : targetEfforts.last)
+                ?? ((targetDefault?.isEmpty == false) ? targetDefault : targetCeiling)
         }
 
         if offKeys.contains(prevKey) {
@@ -137,9 +141,8 @@ enum EffortMapper {
                 ?? targetEfforts.first
         }
 
-        if superKeys.contains(prevKey) {
+        if specialKeys.contains(prevKey) {
             return targetEfforts.first(where: { normalizeKey($0) == prevKey })
-                ?? targetEfforts.first(where: { superKeys.contains(normalizeKey($0)) })
                 ?? targetCeiling
         }
 
@@ -175,13 +178,13 @@ enum EffortMapper {
         }
 
         if let def = targetDefault, !def.isEmpty { return def }
-        return targetEfforts.last
+        return targetCeiling
     }
 
     private static func standardScale(_ efforts: [String]) -> [String] {
         let items = efforts.filter { effort in
             let k = normalizeKey(effort)
-            return !offKeys.contains(k) && !superKeys.contains(k) && !defaultKeys.contains(k)
+            return !offKeys.contains(k) && !specialKeys.contains(k) && !defaultKeys.contains(k)
         }
         if items.count > 1 && items.allSatisfy({ standardRank.contains(normalizeKey($0)) }) {
             return items.sorted {
@@ -639,7 +642,7 @@ struct ResolvedComposerModel {
                 if let def = modelOption?.defaultEffort, !def.isEmpty {
                     return def
                 }
-                return availableEfforts.last
+                return EffortMapper.fallback(availableEfforts)
             }
             return nil
         }()

@@ -23,7 +23,7 @@ struct FeedView: View {
 
     @State private var manuallyCollapsedAgentIds: Set<String> = []
     @State private var manuallyExpandedAgentIds: Set<String> = []
-    @State private var selectedDeviceId: String? = nil
+    @State private var showHiddenAgents = false
     @State private var isReordering = false
     @State private var swipeCoordinator = SwipeRowCoordinator()
     @State private var headerScrollState = FeedHeaderScrollState()
@@ -44,36 +44,59 @@ struct FeedView: View {
         store.hostDevices.count > 1
     }
 
-    private var activeSelectedDeviceId: String? {
-        guard let id = selectedDeviceId,
-              store.hostDevices.contains(where: { $0.id == id }) else {
-            return nil
+    private var activeDeviceIds: Set<String> {
+        let allIds = store.hostDevices.map(\.id)
+        if !hasMultipleDevices {
+            return Set(allIds)
         }
-        return id
+        return Set(allIds.filter { !store.excludedFeedDeviceIds.contains($0) })
+    }
+
+    private var isDeviceFiltered: Bool {
+        hasMultipleDevices && activeDeviceIds.count < store.hostDevices.count
+    }
+
+    private var activeSelectedDeviceId: String? {
+        activeDeviceIds.count == 1 ? activeDeviceIds.first : nil
+    }
+
+    private var deviceScopedRows: [AgentFeedRow] {
+        guard hasMultipleDevices else { return store.cachedFeedRows }
+        let active = activeDeviceIds
+        return store.cachedFeedRows.filter { active.contains($0.device.id) }
     }
 
     private var allRows: [AgentFeedRow] {
-        guard let deviceId = activeSelectedDeviceId else {
-            return store.cachedFeedRows
-        }
-        return store.cachedFeedRows.filter { $0.device.id == deviceId }
+        let hidden = Set(store.hiddenAgentKeys)
+        return deviceScopedRows.filter { !hidden.contains($0.id) }
+    }
+
+    private var hiddenRows: [AgentFeedRow] {
+        let hidden = Set(store.hiddenAgentKeys)
+        return deviceScopedRows.filter { hidden.contains($0.id) }
     }
 
     private var displayedUnreadCount: Int {
-        guard let deviceId = activeSelectedDeviceId else {
-            return store.cachedTotalUnread
+        allRows.reduce(0) { $0 + $1.unreadSessionCount }
+    }
+
+    /// Option A: Hidden agents still surface pending approvals/questions in Attention Inbox
+    /// so background agents never stall waiting for user confirmation.
+    private var attentionDeviceFilter: Set<String>? {
+        if !isDeviceFiltered || activeDeviceIds.isEmpty {
+            return nil
         }
-        return unreadCount(forDevice: deviceId)
+        return activeDeviceIds
     }
 
     private var pendingAttentionRequests: [LeverStore.PendingAttentionRequestItem] {
-        store.pendingAttentionRequests(deviceIdFilter: activeSelectedDeviceId)
+        store.pendingAttentionRequests(includedDeviceIds: attentionDeviceFilter)
     }
 
     private var pendingAttentionScripts: [LeverStore.PendingScriptDecisionItem] {
         let all = store.pendingScriptDecisions
-        guard let deviceId = activeSelectedDeviceId else { return all }
-        return all.filter { $0.deviceId == deviceId }
+        guard let filter = attentionDeviceFilter else { return all }
+        return all.filter { filter.contains($0.deviceId) }
     }
 
     private var totalAttentionCount: Int {
@@ -81,8 +104,9 @@ struct FeedView: View {
     }
 
     private func unreadCount(forDevice deviceId: String) -> Int {
-        store.cachedFeedRows
-            .filter { $0.device.id == deviceId }
+        let hidden = Set(store.hiddenAgentKeys)
+        return store.cachedFeedRows
+            .filter { $0.device.id == deviceId && !hidden.contains($0.id) }
             .reduce(0) { $0 + $1.unreadSessionCount }
     }
 
@@ -116,10 +140,11 @@ struct FeedView: View {
 
     var body: some View {
         let rows = allRows
+        let hiddenList = hiddenRows
         let pinnedSet = Set(store.pinnedAgentKeys)
         let canReorderRows = rows.count >= 2
         let lastRowId = rows.last?.id
-        let showDeviceBadge = hasMultipleDevices && activeSelectedDeviceId == nil
+        let showDeviceBadge = hasMultipleDevices && activeDeviceIds.count != 1
         let isManualSort = store.agentSortPreference == .manual
         Group {
             if isReordering {
@@ -235,6 +260,12 @@ struct FeedView: View {
                                 .fill(LeverTheme.hairline)
                                 .frame(height: 0.5)
                         }
+
+                        if !hiddenList.isEmpty {
+                            hiddenAgentsSection(rows: hiddenList, showDeviceBadge: showDeviceBadge)
+                                .padding(.top, rows.isEmpty ? 20 : 14)
+                                .padding(.horizontal, 16)
+                        }
                     }
                     .padding(.bottom, 20)
                 }
@@ -259,11 +290,6 @@ struct FeedView: View {
                     feedHeader
                 }
                 .modifier(SoftBottomScrollEdgeModifier())
-            }
-        }
-        .onChange(of: store.hostDevices) { _, hosts in
-            if let current = selectedDeviceId, !hosts.contains(where: { $0.id == current }) {
-                selectedDeviceId = nil
             }
         }
         .onChange(of: allRows.count) { _, count in
@@ -300,7 +326,7 @@ struct FeedView: View {
         .sheet(isPresented: $showAttentionSheet) {
             FeedAttentionSheet(
                 store: store,
-                deviceIdFilter: activeSelectedDeviceId,
+                includedDeviceIds: attentionDeviceFilter,
                 onOpenChat: { route in
                     showAttentionSheet = false
                     onOpenChat(route)
@@ -381,7 +407,7 @@ struct FeedView: View {
                     onOpenSearch: openCollapsedHeaderSearch,
                     onMarkAllRead: {
                         swipeCoordinator.closeOpenRow()
-                        store.markAllRead(deviceId: activeSelectedDeviceId)
+                        store.markAllRead(includedDeviceIds: isDeviceFiltered ? activeDeviceIds : nil)
                     },
                     onToggleTopics: {
                         Haptics.light()
@@ -401,9 +427,9 @@ struct FeedView: View {
     @ViewBuilder
     private var deviceMenu: some View {
         if hasMultipleDevices {
-            FeedDeviceMenu(
+            FeedMultiDeviceMenu(
+                store: store,
                 hosts: store.hostDevices,
-                selectedDeviceId: $selectedDeviceId,
                 unreadCount: { unreadCount(forDevice: $0) },
                 onSelect: { swipeCoordinator.closeOpenRow() }
             )
@@ -568,49 +594,187 @@ struct FeedView: View {
 
     private var emptyFeedView: some View {
         let selectedHost = activeSelectedDeviceId.flatMap { id in store.hostDevices.first { $0.id == id } }
+        let noDevicesSelected = hasMultipleDevices && activeDeviceIds.isEmpty
+        let allHidden = !noDevicesSelected && !hiddenRows.isEmpty
         return VStack(spacing: 10) {
-            Image(systemName: "message")
+            Image(systemName: noDevicesSelected ? "laptopcomputer.slash" : (allHidden ? "eye.slash" : "message"))
                 .font(.system(size: 32, weight: .light))
                 .foregroundStyle(LeverTheme.inkTertiary)
-            Text(selectedHost.map { L("「\($0.name)」暂无已开放的 Agent 对话", "No shared Agent chats on \"\($0.name)\"") } ?? L("暂无已开放的 Agent 对话", "No shared Agent chats yet"))
+            Text(
+                noDevicesSelected
+                    ? L("未选择任何设备", "No devices selected")
+                    : allHidden
+                        ? L("当前范围的 Agent 均已隐藏", "All agents in this view are hidden")
+                        : (selectedHost.map { L("「\($0.name)」暂无已开放的 Agent 对话", "No shared Agent chats on \"\($0.name)\"") } ?? L("暂无已开放的 Agent 对话", "No shared Agent chats yet"))
+            )
                 .font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(LeverTheme.inkPrimary)
-            Text(L("在电脑端开放 Agent，或直接在移动端新建第一个 Agent", "Share an Agent on Desktop, or create your first Agent here"))
+            Text(
+                noDevicesSelected
+                    ? L("在上方设备筛选中勾选需要显示的设备", "Select one or more devices in the device filter above")
+                    : allHidden
+                        ? L("隐藏仅影响当前设备列表；审批提醒仍会正常送达", "Hiding only affects this device; pending approvals still notify you")
+                        : L("在电脑端开放 Agent，或直接在移动端新建第一个 Agent", "Share an Agent on Desktop, or create your first Agent here")
+            )
                 .font(.system(size: 13))
                 .foregroundStyle(LeverTheme.inkTertiary)
                 .multilineTextAlignment(.center)
 
-            Button(action: triggerCreateAgent) {
-                HStack(spacing: 6) {
-                    Image(systemName: "plus")
-                        .font(.system(size: 13, weight: .semibold))
-                    Text(L("新建 Agent", "Create Agent"))
-                        .font(.system(size: 14, weight: .semibold))
-                }
-                .foregroundStyle(LeverTheme.surface)
-                .padding(.horizontal, 18)
-                .frame(height: 38)
-                .background(Capsule().fill(LeverTheme.inkPrimary))
-            }
-            .buttonStyle(.plain)
-            .padding(.top, 4)
-            if selectedHost != nil {
+            if noDevicesSelected {
                 Button(L("查看全部设备", "Show All Devices")) {
                     Haptics.light()
                     withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                        selectedDeviceId = nil
+                        store.selectAllFeedDevices()
                     }
                 }
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(LeverTheme.inkPrimary)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 7)
-                .background(LeverTheme.surfaceInset, in: Capsule())
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(LeverTheme.surface)
+                .padding(.horizontal, 18)
+                .frame(height: 36)
+                .background(Capsule().fill(LeverTheme.inkPrimary))
                 .buttonStyle(.plain)
                 .padding(.top, 4)
+            } else if allHidden {
+                Button(L("全部恢复显示", "Show All Hidden")) {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                        store.unhideAgents(hiddenRows.map(\.id))
+                    }
+                }
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(LeverTheme.surface)
+                .padding(.horizontal, 18)
+                .frame(height: 36)
+                .background(Capsule().fill(LeverTheme.inkPrimary))
+                .buttonStyle(.plain)
+                .padding(.top, 4)
+            } else {
+                Button(action: triggerCreateAgent) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "plus")
+                            .font(.system(size: 13, weight: .semibold))
+                        Text(L("新建 Agent", "Create Agent"))
+                            .font(.system(size: 14, weight: .semibold))
+                    }
+                    .foregroundStyle(LeverTheme.surface)
+                    .padding(.horizontal, 18)
+                    .frame(height: 38)
+                    .background(Capsule().fill(LeverTheme.inkPrimary))
+                }
+                .buttonStyle(.plain)
+                .padding(.top, 4)
+                if isDeviceFiltered {
+                    Button(L("查看全部设备", "Show All Devices")) {
+                        Haptics.light()
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                            store.selectAllFeedDevices()
+                        }
+                    }
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(LeverTheme.inkPrimary)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 7)
+                    .background(LeverTheme.surfaceInset, in: Capsule())
+                    .buttonStyle(.plain)
+                    .padding(.top, 4)
+                }
             }
         }
         .frame(maxWidth: .infinity)
+    }
+
+    private func hiddenAgentsSection(rows: [AgentFeedRow], showDeviceBadge: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Button {
+                    Haptics.light()
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                        showHiddenAgents.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: showHiddenAgents ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 11, weight: .semibold))
+                        Image(systemName: "eye.slash")
+                            .font(.system(size: 11.5, weight: .medium))
+                        Text(L("已隐藏 (\(rows.count))", "Hidden (\(rows.count))"))
+                            .font(.system(size: 12.5, weight: .medium))
+                    }
+                    .foregroundStyle(LeverTheme.inkTertiary)
+                    .padding(.vertical, 4)
+                }
+                .buttonStyle(.plain)
+
+                Spacer()
+
+                if showHiddenAgents {
+                    Button(L("全部恢复", "Restore All")) {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                            store.unhideAgents(rows.map(\.id))
+                            showHiddenAgents = false
+                        }
+                    }
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(LeverTheme.inkSecondary)
+                    .buttonStyle(.plain)
+                }
+            }
+
+            if showHiddenAgents {
+                VStack(spacing: 0) {
+                    ForEach(Array(rows.enumerated()), id: \.element.id) { idx, row in
+                        HStack(spacing: 10) {
+                            AgentAvatarView(
+                                name: row.name,
+                                avatar: row.avatar,
+                                avatarSpec: row.avatarSpec,
+                                deviceId: row.device.id,
+                                store: store,
+                                seed: row.id,
+                                size: 30
+                            )
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(row.name)
+                                    .font(.system(size: 14, weight: .medium))
+                                    .foregroundStyle(LeverTheme.inkSecondary)
+                                    .lineLimit(1)
+                                if showDeviceBadge {
+                                    Text(row.device.name)
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(LeverTheme.inkTertiary)
+                                        .lineLimit(1)
+                                }
+                            }
+                            Spacer(minLength: 8)
+                            Button(L("显示", "Show")) {
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                                    store.unhideAgent(row.id)
+                                }
+                            }
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(LeverTheme.inkPrimary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(LeverTheme.surfaceInset, in: Capsule())
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
+
+                        if idx < rows.count - 1 {
+                            Rectangle()
+                                .fill(LeverTheme.hairline)
+                                .frame(height: 0.5)
+                                .padding(.leading, 52)
+                        }
+                    }
+                }
+                .background(LeverTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(LeverTheme.hairline, lineWidth: 0.5)
+                )
+            }
+        }
     }
 
     // MARK: - Navigation Helpers
@@ -900,6 +1064,63 @@ private struct FeedSearchHeaderContainer<TitleRow: View>: View {
                     scrollState.headerHeight = height
                 }
             }
+    }
+}
+
+struct FeedMultiDeviceMenu: View {
+    @Bindable var store: LeverStore
+    let hosts: [DeviceInfo]
+    var unreadCount: (String) -> Int = { _ in 0 }
+    var onSelect: () -> Void = {}
+
+    var body: some View {
+        let activeCount = hosts.filter { store.isFeedDeviceIncluded($0.id) }.count
+        let isFiltered = activeCount < hosts.count
+        let allLabel = L("全部设备", "All Devices")
+        Menu {
+            Button {
+                onSelect()
+                store.selectAllFeedDevices()
+            } label: {
+                if !isFiltered {
+                    Label(allLabel, systemImage: "checkmark")
+                } else {
+                    Text(allLabel)
+                }
+            }
+            Divider()
+            ForEach(hosts) { host in
+                let included = store.isFeedDeviceIncluded(host.id)
+                let count = unreadCount(host.id)
+                let status = host.online ? "" : L(" · 离线", " · Offline")
+                let unread = count > 0 ? L(" · \(count) 未读", " · \(count) unread") : ""
+                let title = (host.name.isEmpty ? host.id : host.name) + status + unread
+                Button {
+                    onSelect()
+                    store.toggleFeedDevice(host.id)
+                } label: {
+                    if included {
+                        Label(title, systemImage: "checkmark")
+                    } else {
+                        Text(title)
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 3) {
+                Image(systemName: isFiltered ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
+                    .font(.system(size: 19, weight: .medium))
+                if isFiltered {
+                    Text("\(activeCount)/\(hosts.count)")
+                        .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                }
+            }
+            .foregroundStyle(isFiltered ? LeverTheme.inkPrimary : LeverTheme.inkSecondary)
+            .frame(minWidth: 32, minHeight: 36)
+            .contentShape(Rectangle())
+        }
+        .accessibilityLabel(L("按设备筛选", "Filter by Device"))
+        .accessibilityValue(isFiltered ? "\(activeCount)/\(hosts.count)" : allLabel)
     }
 }
 
@@ -1492,6 +1713,14 @@ private struct AgentWeChatGroupView: View {
                             )
                         }
                     }
+                    Divider()
+                    Button {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                            store.hideAgent(row.id, name: row.name)
+                        }
+                    } label: {
+                        Label(L("在本设备隐藏", "Hide on This Device"), systemImage: "eye.slash")
+                    }
                 }
             }
             .zIndex(1)
@@ -1819,7 +2048,7 @@ private struct ResolvedAttentionReceipt: Identifiable, Equatable {
 
 private struct FeedAttentionSheet: View {
     @Bindable var store: LeverStore
-    let deviceIdFilter: String?
+    let includedDeviceIds: Set<String>?
     let onOpenChat: (ChatRoute) -> Void
     let onOpenTopic: (TopicRoute) -> Void
 
@@ -1830,10 +2059,10 @@ private struct FeedAttentionSheet: View {
     @State private var armedDangerOptionKey: String? = nil
 
     private var entries: [UnifiedAttentionEntry] {
-        let reqs = store.pendingAttentionRequests(deviceIdFilter: deviceIdFilter)
+        let reqs = store.pendingAttentionRequests(includedDeviceIds: includedDeviceIds)
             .map(UnifiedAttentionEntry.request)
         let scripts = store.pendingScriptDecisions
-            .filter { deviceIdFilter == nil || $0.deviceId == deviceIdFilter }
+            .filter { includedDeviceIds == nil || includedDeviceIds!.contains($0.deviceId) }
             .map(UnifiedAttentionEntry.script)
         return (reqs + scripts).sorted { lhs, rhs in
             if lhs.createdTimestamp != rhs.createdTimestamp {

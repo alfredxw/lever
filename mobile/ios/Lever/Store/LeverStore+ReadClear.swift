@@ -852,9 +852,15 @@ extension LeverStore {
     }
 
     func markAllRead(deviceId: String? = nil) {
+        markAllRead(includedDeviceIds: deviceId.map { Set([$0]) })
+    }
+
+    func markAllRead(includedDeviceIds: Set<String>?) {
+        let hiddenSet = Set(hiddenAgentKeys)
         var grouped: [String: [ReadMark]] = [:]
         for row in cachedFeedRows where !row.unreadSessionMarks.isEmpty {
-            if let deviceId, row.device.id != deviceId { continue }
+            if hiddenSet.contains(row.id) { continue }
+            if let included = includedDeviceIds, !included.contains(row.device.id) { continue }
             grouped[row.device.id, default: []].append(contentsOf: row.unreadSessionMarks)
         }
         guard !grouped.isEmpty else { return }
@@ -862,14 +868,16 @@ extension LeverStore {
         for (devId, marks) in grouped {
             markSessionsRead(deviceId: devId, marks: marks)
         }
-        if let deviceId, let name = hostDevices.first(where: { $0.id == deviceId })?.name {
+        if let included = includedDeviceIds, included.count == 1,
+           let onlyId = included.first,
+           let name = hostDevices.first(where: { $0.id == onlyId })?.name {
             showBanner(L("「\(name)」已全部标为已读并同步至桌面", "Marked all in \(name) as read and synced to Desktop"))
         } else {
             showBanner(L("全部已读状态已同步至桌面", "All read states synced to Desktop"))
         }
     }
 
-    // MARK: - Pinning & Agent Sorting / Manual Order
+    // MARK: - Pinning, Local Hiding & Feed Device Scope
 
     func isPinned(_ rowId: String) -> Bool {
         pinnedAgentKeys.contains(rowId)
@@ -884,6 +892,66 @@ extension LeverStore {
         }
         UserDefaults.standard.set(pinnedAgentKeys, forKey: "lever.pinnedAgents")
         invalidateDerivedProjections()
+    }
+
+    func isAgentHidden(_ rowId: String) -> Bool {
+        hiddenAgentKeys.contains(rowId)
+    }
+
+    func hideAgent(_ rowId: String, name: String? = nil) {
+        guard !rowId.isEmpty, !hiddenAgentKeys.contains(rowId) else { return }
+        Haptics.light()
+        hiddenAgentKeys.append(rowId)
+        UserDefaults.standard.set(hiddenAgentKeys, forKey: "lever.hiddenAgents")
+        if let name, !name.isEmpty {
+            showBanner(L("已在本设备隐藏「\(name)」", "Hidden \"\(name)\" on this device"))
+        } else {
+            showBanner(L("已在本设备隐藏该 Agent", "Hidden agent on this device"))
+        }
+    }
+
+    func unhideAgent(_ rowId: String) {
+        guard let idx = hiddenAgentKeys.firstIndex(of: rowId) else { return }
+        Haptics.light()
+        hiddenAgentKeys.remove(at: idx)
+        UserDefaults.standard.set(hiddenAgentKeys, forKey: "lever.hiddenAgents")
+    }
+
+    func unhideAgents(_ rowIds: [String]) {
+        let removeSet = Set(rowIds)
+        guard !removeSet.isEmpty else { return }
+        let next = hiddenAgentKeys.filter { !removeSet.contains($0) }
+        guard next.count != hiddenAgentKeys.count else { return }
+        Haptics.light()
+        hiddenAgentKeys = next
+        UserDefaults.standard.set(hiddenAgentKeys, forKey: "lever.hiddenAgents")
+    }
+
+    func isFeedDeviceIncluded(_ deviceId: String) -> Bool {
+        !excludedFeedDeviceIds.contains(deviceId)
+    }
+
+    func toggleFeedDevice(_ deviceId: String) {
+        Haptics.light()
+        if excludedFeedDeviceIds.contains(deviceId) {
+            excludedFeedDeviceIds.remove(deviceId)
+        } else {
+            excludedFeedDeviceIds.insert(deviceId)
+        }
+        UserDefaults.standard.set(Array(excludedFeedDeviceIds).sorted(), forKey: "lever.excludedFeedDevices")
+    }
+
+    func selectOnlyFeedDevice(_ deviceId: String) {
+        Haptics.light()
+        excludedFeedDeviceIds = Set(hostDevices.map(\.id).filter { $0 != deviceId })
+        UserDefaults.standard.set(Array(excludedFeedDeviceIds).sorted(), forKey: "lever.excludedFeedDevices")
+    }
+
+    func selectAllFeedDevices() {
+        guard !excludedFeedDeviceIds.isEmpty else { return }
+        Haptics.light()
+        excludedFeedDeviceIds.removeAll()
+        UserDefaults.standard.removeObject(forKey: "lever.excludedFeedDevices")
     }
 
     func seedManualOrderIfNeeded() {
@@ -990,6 +1058,20 @@ extension LeverStore {
             pinnedAgentKeys = filteredPinned
             UserDefaults.standard.set(pinnedAgentKeys, forKey: "lever.pinnedAgents")
         }
+        let filteredHidden = hiddenAgentKeys.filter { !$0.hasPrefix(prefix) }
+        if filteredHidden.count != hiddenAgentKeys.count {
+            hiddenAgentKeys = filteredHidden
+            UserDefaults.standard.set(hiddenAgentKeys, forKey: "lever.hiddenAgents")
+        }
+        if excludedFeedDeviceIds.remove(deviceId) != nil {
+            UserDefaults.standard.set(Array(excludedFeedDeviceIds).sorted(), forKey: "lever.excludedFeedDevices")
+        }
+        if worksDeviceFilter == deviceId {
+            worksDeviceFilter = nil
+        }
+        if automationsDeviceFilter == deviceId {
+            automationsDeviceFilter = nil
+        }
     }
 
     func pruneAgentOrderState(retainingDeviceIds retained: Set<String>) {
@@ -1006,6 +1088,22 @@ extension LeverStore {
         if filteredPinned.count != pinnedAgentKeys.count {
             pinnedAgentKeys = filteredPinned
             UserDefaults.standard.set(pinnedAgentKeys, forKey: "lever.pinnedAgents")
+        }
+        let filteredHidden = hiddenAgentKeys.filter(keep)
+        if filteredHidden.count != hiddenAgentKeys.count {
+            hiddenAgentKeys = filteredHidden
+            UserDefaults.standard.set(hiddenAgentKeys, forKey: "lever.hiddenAgents")
+        }
+        let filteredExcluded = excludedFeedDeviceIds.intersection(retained)
+        if filteredExcluded != excludedFeedDeviceIds {
+            excludedFeedDeviceIds = filteredExcluded
+            UserDefaults.standard.set(Array(excludedFeedDeviceIds).sorted(), forKey: "lever.excludedFeedDevices")
+        }
+        if let wf = worksDeviceFilter, !retained.contains(wf) {
+            worksDeviceFilter = nil
+        }
+        if let af = automationsDeviceFilter, !retained.contains(af) {
+            automationsDeviceFilter = nil
         }
     }
 }

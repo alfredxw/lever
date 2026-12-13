@@ -282,12 +282,16 @@ final class LeverStore {
     }
 
     func pendingAttentionRequests(deviceIdFilter: String? = nil) -> [PendingAttentionRequestItem] {
+        pendingAttentionRequests(includedDeviceIds: deviceIdFilter.map { Set([$0]) })
+    }
+
+    func pendingAttentionRequests(includedDeviceIds: Set<String>?) -> [PendingAttentionRequestItem] {
         let _ = dataVersion
         var out: [PendingAttentionRequestItem] = []
         var seen = Set<String>()
 
         for dev in hostDevices where dev.online {
-            if let filter = deviceIdFilter, dev.id != filter { continue }
+            if let included = includedDeviceIds, !included.contains(dev.id) { continue }
 
             let indexRecords = mergedIndex(for: dev.id)
             var agentsById: [String: ArchiveRecord] = [:]
@@ -580,6 +584,28 @@ final class LeverStore {
     @ObservationIgnored var clearReconcileBackoffByKey: [String: Date] = [:]
     @ObservationIgnored var failedSendCommandIds: [String: String] = [:]
     var pinnedAgentKeys: [String] = []
+    var hiddenAgentKeys: [String] = []
+    var excludedFeedDeviceIds: Set<String> = []
+    var worksDeviceFilter: String? = nil {
+        didSet {
+            guard oldValue != worksDeviceFilter else { return }
+            if let value = worksDeviceFilter, !value.isEmpty {
+                UserDefaults.standard.set(value, forKey: "lever.worksDeviceFilter")
+            } else {
+                UserDefaults.standard.removeObject(forKey: "lever.worksDeviceFilter")
+            }
+        }
+    }
+    var automationsDeviceFilter: String? = nil {
+        didSet {
+            guard oldValue != automationsDeviceFilter else { return }
+            if let value = automationsDeviceFilter, !value.isEmpty {
+                UserDefaults.standard.set(value, forKey: "lever.automationsDeviceFilter")
+            } else {
+                UserDefaults.standard.removeObject(forKey: "lever.automationsDeviceFilter")
+            }
+        }
+    }
     var manualAgentOrder: [String] = []
     var providersByDevice: [String: [ProviderCatalog]] = [:]
     var skillsByScopeKey: [String: [MessageReference]] = [:]
@@ -854,6 +880,10 @@ final class LeverStore {
             topicSortPreference = topicSortPref
         }
         pinnedAgentKeys = UserDefaults.standard.stringArray(forKey: "lever.pinnedAgents") ?? []
+        hiddenAgentKeys = UserDefaults.standard.stringArray(forKey: "lever.hiddenAgents") ?? []
+        excludedFeedDeviceIds = Set(UserDefaults.standard.stringArray(forKey: "lever.excludedFeedDevices") ?? [])
+        worksDeviceFilter = UserDefaults.standard.string(forKey: "lever.worksDeviceFilter")
+        automationsDeviceFilter = UserDefaults.standard.string(forKey: "lever.automationsDeviceFilter")
         manualAgentOrder = UserDefaults.standard.stringArray(forKey: "lever.manualAgentOrder") ?? []
 
         if let rawMode = UserDefaults.standard.string(forKey: "lever.liveActivityMode"),

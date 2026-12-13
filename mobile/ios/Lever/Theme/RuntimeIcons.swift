@@ -66,7 +66,7 @@ struct EffortIconView: View {
         case "minimal", "low": return 1
         case "medium", "med": return 2
         case "high": return 3
-        case "xhigh", "extra_high", "extra-high", "extra high", "max", "ultra": return 4
+        case "xhigh", "extra_high", "extra-high", "extra high", "max", "ultra", "persistent": return 4
         default: return 2
         }
     }

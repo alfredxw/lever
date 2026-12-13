@@ -35,7 +35,6 @@ struct AutomationsView: View {
 
     @State private var chromeState = WorkbenchTabChromeState(initial: AutomationWorkbenchTab.inbox)
     @State private var tabStripHeight: CGFloat = 40
-    @State private var deviceFilter: String?
     @State private var showSilentInInbox = false
     @State private var creating: NewPlanTarget?
     @State private var showAdminGuide = false
@@ -44,6 +43,19 @@ struct AutomationsView: View {
     @State private var fixingPlanIds: Set<String> = []
 
     private var devices: [DeviceInfo] { works.devices }
+    private var deviceFilter: String? {
+        guard let stored = works.store.automationsDeviceFilter,
+              devices.contains(where: { $0.id == stored }) else {
+            return nil
+        }
+        return stored
+    }
+    private var deviceFilterBinding: Binding<String?> {
+        Binding(
+            get: { deviceFilter },
+            set: { works.store.automationsDeviceFilter = $0 }
+        )
+    }
     private var adminOnlineDevices: [DeviceInfo] {
         devices.filter { works.isAdmin($0.id) && works.isOnline($0.id) }
     }
@@ -123,7 +135,7 @@ struct AutomationsView: View {
                     chromeState: chromeState,
                     items: tabItems,
                     devices: devices,
-                    deviceFilter: $deviceFilter,
+                    deviceFilter: deviceFilterBinding,
                     works: works
                 )
             }

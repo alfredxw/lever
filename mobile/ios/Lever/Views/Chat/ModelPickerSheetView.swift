@@ -243,7 +243,7 @@ struct ModelPickerSheetView: View {
         if let def = activeModelOption?.defaultEffort, !def.isEmpty {
             return def
         }
-        return availableEfforts.last ?? ""
+        return EffortMapper.fallback(availableEfforts) ?? ""
     }
 
     private var globalPermissionMode: String {

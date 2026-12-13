@@ -55,7 +55,6 @@ struct WorksView: View {
     @State private var chromeState = WorkbenchTabChromeState(initial: WorksSection.board)
     @State private var tabStripHeight: CGFloat = 40
     @State private var notesSwipeCoordinator = SwipeRowCoordinator()
-    @State private var deviceFilter: String?
     @State private var inboxTab: InboxTab = .pending
     @State private var inboxReasonFilter: InboxReason? = nil
     @State private var isSelectingInbox = false
@@ -84,6 +83,19 @@ struct WorksView: View {
     @State private var collapsedGroups: Set<String> = []
 
     private var devices: [DeviceInfo] { works.devices }
+    private var deviceFilter: String? {
+        guard let stored = works.store.worksDeviceFilter,
+              devices.contains(where: { $0.id == stored }) else {
+            return nil
+        }
+        return stored
+    }
+    private var deviceFilterBinding: Binding<String?> {
+        Binding(
+            get: { deviceFilter },
+            set: { works.store.worksDeviceFilter = $0 }
+        )
+    }
     private var scopedDevices: [String] { deviceFilter.map { [$0] } ?? devices.map(\.id) }
     private var writableDevices: [DeviceInfo] { devices.filter { works.canEditWorks($0.id) } }
     private var primaryWritableDevice: String? {
@@ -225,7 +237,7 @@ struct WorksView: View {
                     chromeState: chromeState,
                     items: tabItems,
                     devices: devices,
-                    deviceFilter: $deviceFilter,
+                    deviceFilter: deviceFilterBinding,
                     works: works,
                     onDeviceSelect: {
                         if let activeView, let deviceFilter, activeView.deviceId != deviceFilter {

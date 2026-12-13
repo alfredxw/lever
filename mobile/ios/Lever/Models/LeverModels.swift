@@ -77,13 +77,16 @@ struct DeviceInfo: Codable, Sendable, Equatable, Identifiable {
     let revoked: Bool
     let lastSeen: Int64
     let version: Int64
+    var route: String? = nil
+    var rttMs: Int64? = nil
 
     var isDesktopActive: Bool {
         online && desktopActive == true
     }
 
     /// Compares all UI/projection-relevant device fields while ignoring heartbeat timestamps
-    /// (`lastSeen`, `version`) so periodic Hub pings do not trigger full feed/timeline rebuilds.
+    /// (`lastSeen`, `version`) and fluctuating latency (`rttMs`) so periodic Hub pings do not
+    /// trigger full feed/timeline rebuilds.
     func isProjectionEqual(to other: DeviceInfo) -> Bool {
         id == other.id
             && spaceId == other.spaceId
@@ -94,6 +97,7 @@ struct DeviceInfo: Codable, Sendable, Equatable, Identifiable {
             && desktopActive == other.desktopActive
             && draining == other.draining
             && revoked == other.revoked
+            && route == other.route
             && node == other.node
     }
 }
@@ -3099,6 +3103,7 @@ func formatEffortLabel(_ raw: String) -> String {
     case "xhigh", "extra_high", "extra-high", "extra high": return "XHigh"
     case "max": return "Max"
     case "ultra": return "Ultra"
+    case "persistent": return "Persistent"
     default: return raw.capitalized
     }
 }

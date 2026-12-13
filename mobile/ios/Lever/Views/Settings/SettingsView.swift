@@ -183,9 +183,7 @@ struct SettingsView: View {
                     Text(L("连接通道", "Channel"))
                         .foregroundStyle(LeverTheme.inkPrimary)
                     Spacer()
-                    Text(store.isDemoMode
-                        ? L("离线演示模式 (Demo)", "Demo Mode (Offline)")
-                        : (store.isDirectMode ? L("局域网直连", "LAN Direct") : "Lever Hub + LAN"))
+                    Text(activeChannelSummary)
                         .font(.system(size: 14))
                         .foregroundStyle(LeverTheme.inkSecondary)
                 }
@@ -415,6 +413,61 @@ struct SettingsView: View {
         }
     }
 
+    private var activeChannelSummary: String {
+        if store.isDemoMode {
+            return L("离线演示模式 (Demo)", "Demo Mode (Offline)")
+        }
+        let activeRoutes = Set(
+            store.hostDevices
+                .filter(\.online)
+                .compactMap { $0.route?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+        )
+        if store.isDirectMode {
+            if activeRoutes.contains("relay") && activeRoutes.contains("lan") {
+                return L("局域网 + 盲中继", "LAN + Relay")
+            }
+            if activeRoutes == ["relay"] {
+                return L("盲中继", "Blind Relay")
+            }
+            return L("局域网直连", "LAN Direct")
+        }
+        if activeRoutes.isEmpty {
+            return "Lever Hub"
+        }
+        if activeRoutes == ["lan"] {
+            return L("局域网直连（Hub 兜底）", "LAN Direct (Hub fallback)")
+        }
+        if activeRoutes == ["hub"] {
+            return L("Hub 转发（未走局域网）", "Hub Relay (LAN inactive)")
+        }
+        if activeRoutes.contains("lan") && activeRoutes.contains("hub") {
+            return L("局域网 + Hub 混合", "LAN + Hub")
+        }
+        if activeRoutes.contains("relay") {
+            return L("盲中继 + Hub", "Relay + Hub")
+        }
+        return "Lever Hub"
+    }
+
+    private func routeBadgeText(route: String?, rttMs: Int64?) -> String? {
+        guard let raw = route?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        let label: String
+        switch raw {
+        case "lan": label = L("局域网", "LAN")
+        case "hub": label = "Hub"
+        case "relay": label = L("盲中继", "Relay")
+        case "ssh": label = "SSH"
+        default: label = raw.uppercased()
+        }
+        if let rtt = rttMs, rtt > 0 {
+            return "\(label) \(rtt)ms"
+        }
+        return label
+    }
+
     private func hostSubtitle(_ host: DeviceInfo) -> String {
         let presence: String
         if !host.online {
@@ -424,10 +477,15 @@ struct SettingsView: View {
         } else {
             presence = L("后台或已锁屏", "Background or Locked")
         }
-        if let lanAddr = store.directPeerEndpoints[host.id]?.lanAddr, !lanAddr.isEmpty {
-            return "\(host.platform) · \(presence) · \(lanAddr)"
+        var parts = [host.platform]
+        if host.online, let routeText = routeBadgeText(route: host.route, rttMs: host.rttMs) {
+            parts.append(routeText)
         }
-        return "\(host.platform) · \(presence)"
+        parts.append(presence)
+        if let lanAddr = store.directPeerEndpoints[host.id]?.lanAddr, !lanAddr.isEmpty {
+            parts.append(lanAddr)
+        }
+        return parts.joined(separator: " · ")
     }
 
     private var syncTimeText: String {

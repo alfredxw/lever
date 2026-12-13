@@ -143,7 +143,7 @@ struct AdminRuntimePickerSheetView: View {
                                             MonochromeSegmentedControl(
                                                 options: efforts.map { ($0, formatEffortLabel($0)) },
                                                 selection: Binding(
-                                                    get: { effort.isEmpty ? (opt.defaultEffort ?? efforts.last ?? "") : effort },
+                                                    get: { effort.isEmpty ? (opt.defaultEffort ?? EffortMapper.fallback(efforts) ?? "") : effort },
                                                     set: { effort = $0 }
                                                 )
                                             )
@@ -403,7 +403,7 @@ struct AdminRuntimePickerSheetView: View {
         if selectDefaultIfNeeded || !list.contains(where: { $0.id == modelId }) {
             if let first = list.first {
                 modelId = first.id
-                effort = first.defaultEffort ?? first.efforts?.last ?? ""
+                effort = first.defaultEffort ?? EffortMapper.fallback(first.efforts ?? []) ?? ""
                 speed = ""
             }
         }
@@ -424,7 +424,7 @@ struct AdminRuntimePickerSheetView: View {
             modelsByProvider[pid] = list
             if modelId.isEmpty, let first = list.first {
                 modelId = first.id
-                effort = first.defaultEffort ?? first.efforts?.last ?? ""
+                effort = first.defaultEffort ?? EffortMapper.fallback(first.efforts ?? []) ?? ""
                 speed = ""
             }
             Haptics.light()
@@ -1069,7 +1069,7 @@ struct CreateAgentSheetView: View {
             if let models = try? await store.fetchAdminModels(deviceId: devId, providerId: def.id),
                let first = models.first {
                 modelId = first.id
-                effort = first.defaultEffort ?? first.efforts?.last ?? ""
+                effort = first.defaultEffort ?? EffortMapper.fallback(first.efforts ?? []) ?? ""
             }
         }
     }
