@@ -2154,6 +2154,18 @@ FROM runs r JOIN channel_deliveries d ON d.run_id=r.id WHERE d.message_id='om_qu
 	if !strings.Contains(cachedCtx, "[引用消息]") || !strings.Contains(cachedCtx, "请问新版本什么时候发？") {
 		t.Fatalf("expected passive cache fallback to recover quoted message:\n%s", cachedCtx)
 	}
+	// Wait for the delivery receipt transaction (which persists status='sent' and the thread root route) to commit.
+	receiptDeadline := time.Now().Add(5 * time.Second)
+	for {
+		var status string
+		if err := f.a.Store.DB.QueryRow(`SELECT status FROM channel_deliveries WHERE message_id='om_quote_trigger' AND part='answer'`).Scan(&status); err == nil && status == "sent" {
+			break
+		}
+		if time.Now().After(receiptDeadline) {
+			t.Fatal("timed out waiting for om_quote_trigger delivery receipt to persist")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 
 	// Follow-up in the thread created on om_quote_trigger WITHOUT @Bot -> thread_free matches receipt.RootID!
 	followRaw, _ := json.Marshal(map[string]string{"text": "再补充下灰度计划"})
