@@ -1,23 +1,42 @@
 import { APIError } from "@/api/client";
-import type { ChannelHandlers } from "@/api/realtime";
 import type { Device } from "@/api/hub.gen";
 import {
-  b64Decode,
-  b64Encode,
   b64urlDecode,
   b64urlEncode,
+  buildWebE2EEClientTranscript,
+  buildWebE2EEFullTranscript,
+  concatBytes,
+  decodeWebE2EEMuxFrame,
+  decodeWebE2EEWSClose,
   deriveWebE2EEKeys,
+  encodeWebE2EEMuxFrame,
+  encodeWebE2EEWSClose,
   encodeWireFrame,
   generateEphemeralP256,
   openWebE2EEPayload,
-  sealWebE2EEPayload,
+  sealWebE2EEWireFrame,
   signEd25519,
   utf8Bytes,
   verifyEd25519,
-  webE2EECloudSignMessage,
-  webE2EEGrantSignMessage,
-  webE2EEPairSignMessage,
-  webE2EEServerSignMessage,
+  WEB_E2EE_CHUNK_BYTES,
+  WEB_E2EE_FLAG_FIN,
+  WEB_E2EE_FLAG_WS_BINARY,
+  WEB_E2EE_FLAG_WS_TEXT,
+  WEB_E2EE_FRAME_GOAWAY,
+  WEB_E2EE_FRAME_PING,
+  WEB_E2EE_FRAME_PONG,
+  WEB_E2EE_FRAME_REQ_BODY,
+  WEB_E2EE_FRAME_REQ_HEAD,
+  WEB_E2EE_FRAME_RES_BODY,
+  WEB_E2EE_FRAME_RES_HEAD,
+  WEB_E2EE_FRAME_STREAM_RST,
+  WEB_E2EE_FRAME_WS_CLOSE,
+  WEB_E2EE_FRAME_WS_FRAME,
+  WEB_E2EE_FRAME_WS_OPEN,
+  WEB_E2EE_FRAME_WS_OPEN_OK,
+  WEB_E2EE_GOAWAY_POLICY_DENIED,
+  WEB_E2EE_GOAWAY_REVOKED,
+  WEB_E2EE_PROTOCOL_VERSION,
   WireFrameDecoder,
   type BrowserEd25519Identity,
 } from "./crypto";
@@ -50,13 +69,43 @@ export interface WebE2EESessionOptions {
   onHostDescriptor?: (device: Device) => void;
 }
 
-interface PendingReq {
-  resolve: (res: { status: number; headers: Record<string, string>; body: Uint8Array<ArrayBuffer> }) => void;
+export interface WebE2EEResponse {
+  status: number;
+  headers: Record<string, string[]>;
+  body: Uint8Array<ArrayBuffer>;
+}
+
+interface PendingHTTPStream {
+  status: number;
+  headers: Record<string, string[]>;
+  gotHead: boolean;
+  chunks: Uint8Array<ArrayBuffer>[];
+  resolve: (res: WebE2EEResponse) => void;
   reject: (err: Error) => void;
-  timer: ReturnType<typeof setTimeout>;
+  idleTimer: ReturnType<typeof setTimeout>;
+  resetIdle: () => void;
+  cleanupAbort?: () => void;
 }
 
 const textDecoder = new TextDecoder();
+const HTTP_IDLE_TIMEOUT_MS = 30_000;
+const PING_INTERVAL_MS = 25_000;
+const PONG_TIMEOUT_MS = 15_000;
+const SUPPORTS_GZIP_DECODE = typeof DecompressionStream === "function";
+
+async function gunzipBytes(bytes: Uint8Array<ArrayBuffer>): Promise<Uint8Array<ArrayBuffer>> {
+  const ds = new DecompressionStream("gzip");
+  const stream = new Blob([bytes]).stream().pipeThrough(ds);
+  return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+
+class TerminalE2EEError extends Error {
+  readonly status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
 
 function toRelayConnectWSUrl(endpoint: string, clientDeviceId: string, targetHostId: string): string {
   const normalized = endpoint.trim().replace(/\/+$/, "");
@@ -64,13 +113,250 @@ function toRelayConnectWSUrl(endpoint: string, clientDeviceId: string, targetHos
   url.protocol = url.protocol === "http:" ? "ws:" : "wss:";
   url.searchParams.set("deviceId", clientDeviceId);
   url.searchParams.set("targetHostId", targetHostId);
+  // Keep outer Relay routing token "web-e2ee-v1" for Relay/Cloud compatibility;
+  // the inner E2EE handshake negotiates v=2.
   url.searchParams.set("protocol", "web-e2ee-v1");
   return url.toString();
 }
 
+function firstHeader(headers: Record<string, string[]>, name: string): string | undefined {
+  const vals = headers[name.toLowerCase()];
+  return vals && vals.length > 0 ? vals[0] : undefined;
+}
+
+function makeCloseEvent(code: number, reason: string): CloseEvent {
+  if (typeof CloseEvent === "function") {
+    return new CloseEvent("close", { code, reason, wasClean: code === 1000 });
+  }
+  return Object.assign(new Event("close"), {
+    code,
+    reason,
+    wasClean: code === 1000,
+  }) as unknown as CloseEvent;
+}
+
+function makeMessageEvent(data: unknown): MessageEvent {
+  if (typeof MessageEvent === "function") {
+    return new MessageEvent("message", { data });
+  }
+  return Object.assign(new Event("message"), { data }) as unknown as MessageEvent;
+}
+
+function normalizePeerPath(fullPath: string, hostId: string): string {
+  const prefix = `/api/nodes/${encodeURIComponent(hostId)}`;
+  if (fullPath.startsWith(prefix)) {
+    return `/peer/v1${fullPath.slice(prefix.length)}`;
+  }
+  if (fullPath.startsWith("/api/nodes/")) {
+    const rest = fullPath.slice("/api/nodes/".length);
+    const slash = rest.indexOf("/");
+    return slash >= 0 ? `/peer/v1${rest.slice(slash)}` : "/peer/v1/overview";
+  }
+  if (fullPath.startsWith("/peer/v1/")) {
+    return fullPath;
+  }
+  return `/peer/v1${fullPath.startsWith("/") ? "" : "/"}${fullPath}`;
+}
+
+function resolveWebSocketPeerPath(rawUrl: string, hostId: string): string {
+  const base = typeof location !== "undefined" ? location.href : "https://web-e2ee.invalid/";
+  const parsed = new URL(rawUrl, base);
+  const path = parsed.pathname;
+  const search = parsed.search;
+  if (path === "/api/realtime" || /^\/api\/spaces\/[^/]+\/realtime$/.test(path)) {
+    return `/peer/v1/realtime${search}`;
+  }
+  return `${normalizePeerPath(path, hostId)}${search}`;
+}
+
 /**
- * End-to-end encrypted WebSocket session (`web-e2ee-v1`) between a browser
+ * Browser WebSocket-compatible adapter multiplexed over a WebE2EEHostSession
+ * virtual stream (`WS_OPEN` / `WS_FRAME` / `WS_CLOSE`). Works directly with
+ * Centrifuge JS SDK (`options.websocket`), TerminalPane, RemotePreviewPanel,
+ * and noVNC (`RFB`).
+ */
+export class E2EEWebSocket extends EventTarget {
+  static readonly CONNECTING = 0;
+  static readonly OPEN = 1;
+  static readonly CLOSING = 2;
+  static readonly CLOSED = 3;
+
+  readonly CONNECTING = 0;
+  readonly OPEN = 1;
+  readonly CLOSING = 2;
+  readonly CLOSED = 3;
+
+  readonly url: string;
+  readonly extensions = "";
+  readonly bufferedAmount = 0;
+  binaryType: BinaryType = "blob";
+  protocol = "";
+  readyState: number = E2EEWebSocket.CONNECTING;
+
+  onopen: ((this: WebSocket, ev: Event) => unknown) | null = null;
+  onmessage: ((this: WebSocket, ev: MessageEvent) => unknown) | null = null;
+  onerror: ((this: WebSocket, ev: Event) => unknown) | null = null;
+  onclose: ((this: WebSocket, ev: CloseEvent) => unknown) | null = null;
+
+  private readonly session: WebE2EEHostSession;
+  private readonly peerPath: string;
+  private readonly protocols: string[];
+  private streamId = 0;
+
+  constructor(session: WebE2EEHostSession, url: string, protocols?: string | string[]) {
+    super();
+    this.session = session;
+    this.url = url;
+    this.peerPath = resolveWebSocketPeerPath(url, session.hostId);
+    this.protocols = Array.isArray(protocols)
+      ? protocols
+      : typeof protocols === "string" && protocols.length > 0
+        ? [protocols]
+        : [];
+    queueMicrotask(() => {
+      void this.open();
+    });
+  }
+
+  private async open(): Promise<void> {
+    if (this.readyState !== E2EEWebSocket.CONNECTING) return;
+    try {
+      await this.session.connect();
+      if (this.readyState !== E2EEWebSocket.CONNECTING) return;
+      this.streamId = this.session._registerVirtualWS(this);
+      await this.session._sendMuxFrame(
+        WEB_E2EE_FRAME_WS_OPEN,
+        0,
+        this.streamId,
+        utf8Bytes(JSON.stringify({ path: this.peerPath, protocols: this.protocols })),
+      );
+    } catch (err) {
+      const code = err instanceof TerminalE2EEError ? 3503 : 1006;
+      const reason = err instanceof Error ? err.message : String(err);
+      this._handleError();
+      this._handleRemoteClose(code, reason);
+    }
+  }
+
+  send(data: string | ArrayBufferLike | Blob | ArrayBufferView): void {
+    if (this.readyState !== E2EEWebSocket.OPEN || this.streamId === 0) {
+      throw new DOMException("WebSocket is not open", "InvalidStateError");
+    }
+    if (typeof data === "string") {
+      void this.session
+        ._sendMuxFrame(WEB_E2EE_FRAME_WS_FRAME, WEB_E2EE_FLAG_WS_TEXT, this.streamId, utf8Bytes(data))
+        .catch(() => {
+          this._handleError();
+          this._handleRemoteClose(1006, "send failed");
+        });
+      return;
+    }
+    if (data instanceof Blob) {
+      void data
+        .arrayBuffer()
+        .then((buf) => {
+          if (this.readyState !== E2EEWebSocket.OPEN) return;
+          return this.session._sendMuxFrame(
+            WEB_E2EE_FRAME_WS_FRAME,
+            WEB_E2EE_FLAG_WS_BINARY,
+            this.streamId,
+            new Uint8Array(buf),
+          );
+        })
+        .catch(() => {
+          this._handleError();
+          this._handleRemoteClose(1006, "send failed");
+        });
+      return;
+    }
+    let bytes: Uint8Array;
+    if (ArrayBuffer.isView(data)) {
+      bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    } else {
+      bytes = new Uint8Array(data);
+    }
+    void this.session
+      ._sendMuxFrame(WEB_E2EE_FRAME_WS_FRAME, WEB_E2EE_FLAG_WS_BINARY, this.streamId, bytes)
+      .catch(() => {
+        this._handleError();
+        this._handleRemoteClose(1006, "send failed");
+      });
+  }
+
+  close(code = 1000, reason = ""): void {
+    if (this.readyState === E2EEWebSocket.CLOSED || this.readyState === E2EEWebSocket.CLOSING) {
+      return;
+    }
+    const sid = this.streamId;
+    this.readyState = E2EEWebSocket.CLOSING;
+    if (sid !== 0) {
+      this.session._unregisterVirtualWS(sid);
+      this.streamId = 0;
+      void this.session
+        ._sendMuxFrame(WEB_E2EE_FRAME_WS_CLOSE, 0, sid, encodeWebE2EEWSClose(code, reason))
+        .catch(() => {});
+    }
+    this.readyState = E2EEWebSocket.CLOSED;
+    const ev = makeCloseEvent(code, reason);
+    this.onclose?.call(this as unknown as WebSocket, ev);
+    this.dispatchEvent(ev);
+  }
+
+  /** @internal */
+  _handleOpenOK(protocol: string): void {
+    if (this.readyState !== E2EEWebSocket.CONNECTING) return;
+    this.protocol = protocol;
+    this.readyState = E2EEWebSocket.OPEN;
+    const ev = new Event("open");
+    this.onopen?.call(this as unknown as WebSocket, ev);
+    this.dispatchEvent(ev);
+  }
+
+  /** @internal */
+  _handleFrame(flags: number, payload: Uint8Array<ArrayBuffer>): void {
+    if (this.readyState !== E2EEWebSocket.OPEN) return;
+    let data: string | ArrayBuffer | Blob;
+    if ((flags & WEB_E2EE_FLAG_WS_TEXT) !== 0) {
+      data = textDecoder.decode(payload);
+    } else if (this.binaryType === "arraybuffer") {
+      data = payload.buffer.slice(payload.byteOffset, payload.byteOffset + payload.byteLength);
+    } else {
+      data = new Blob([payload]);
+    }
+    const ev = makeMessageEvent(data);
+    this.onmessage?.call(this as unknown as WebSocket, ev);
+    this.dispatchEvent(ev);
+  }
+
+  /** @internal */
+  _handleError(): void {
+    if (this.readyState === E2EEWebSocket.CLOSED) return;
+    const ev = new Event("error");
+    this.onerror?.call(this as unknown as WebSocket, ev);
+    this.dispatchEvent(ev);
+  }
+
+  /** @internal */
+  _handleRemoteClose(code: number, reason: string): void {
+    if (this.readyState === E2EEWebSocket.CLOSED) return;
+    if (this.streamId !== 0) {
+      this.session._unregisterVirtualWS(this.streamId);
+      this.streamId = 0;
+    }
+    this.readyState = E2EEWebSocket.CLOSED;
+    const ev = makeCloseEvent(code, reason);
+    this.onclose?.call(this as unknown as WebSocket, ev);
+    this.dispatchEvent(ev);
+  }
+}
+
+/**
+ * End-to-end encrypted WebSocket session (`web-e2ee` v2) between a browser
  * workbench and a remote Lever Host over a zero-knowledge Blind Relay.
+ *
+ * Carries both chunked binary HTTP requests/responses and virtual WebSocket
+ * streams (Centrifuge realtime, Terminal, Remote Preview, Screen Share) over a
+ * single full-transcript-authenticated AES-256-GCM tunnel.
  */
 export class WebE2EEHostSession {
   readonly hostId: string;
@@ -87,18 +373,21 @@ export class WebE2EEHostSession {
   private s2cSeq = 0;
   private sendChain: Promise<void> = Promise.resolve();
 
-  private nextReqId = 1;
-  private pending = new Map<number, PendingReq>();
-  private subs = new Map<string, Set<ChannelHandlers<unknown>>>();
+  private nextStreamId = 1;
+  private httpStreams = new Map<number, PendingHTTPStream>();
+  private wsStreams = new Map<number, E2EEWebSocket>();
 
   private readyPromise: Promise<Device> | null = null;
   private hostDevice: Device | null = null;
   private cachedGrant: string | undefined;
   private disposed = false;
+  private terminalError: string | null = null;
   private everConnected = false;
   private reconnectAttempt = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
+  private pongTimer: ReturnType<typeof setTimeout> | null = null;
+  private cleanupBrowserEvents: () => void = () => {};
 
   constructor(opts: WebE2EESessionOptions) {
     this.hostId = opts.hostId;
@@ -110,9 +399,38 @@ export class WebE2EEHostSession {
     if (opts.auth.mode === "standalone" && opts.auth.grant) {
       this.cachedGrant = opts.auth.grant;
     }
+
+    if (typeof window !== "undefined" && typeof document !== "undefined") {
+      const wake = () => {
+        if (this.disposed || this.terminalError) return;
+        if (document.visibilityState === "hidden") return;
+        if (this.ws?.readyState === WebSocket.OPEN && this.c2sKey) {
+          this.sendKeepalivePing();
+          return;
+        }
+        if (this.reconnectTimer) {
+          clearTimeout(this.reconnectTimer);
+          this.reconnectTimer = null;
+        }
+        void this.connect().catch((err) => {
+          if (!(err instanceof TerminalE2EEError)) {
+            this.scheduleReconnect();
+          }
+        });
+      };
+      window.addEventListener("online", wake);
+      document.addEventListener("visibilitychange", wake);
+      this.cleanupBrowserEvents = () => {
+        window.removeEventListener("online", wake);
+        document.removeEventListener("visibilitychange", wake);
+      };
+    }
   }
 
   connect(): Promise<Device> {
+    if (this.terminalError) {
+      return Promise.reject(new TerminalE2EEError(this.terminalError, 403));
+    }
     if (this.hostDevice && this.ws?.readyState === WebSocket.OPEN && this.c2sKey) {
       return Promise.resolve(this.hostDevice);
     }
@@ -123,14 +441,16 @@ export class WebE2EEHostSession {
     return this.readyPromise;
   }
 
-  dispose() {
+  dispose(): void {
     this.disposed = true;
+    this.cleanupBrowserEvents();
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
-    this.stopPing();
-    this.failAllPending(new Error("session closed"));
+    this.stopKeepalive();
+    this.failAllHTTPStreams(new Error("session closed"));
+    this.closeAllVirtualWS(1000, "session closed");
     if (this.ws) {
       try {
         this.ws.close(1000, "client closed");
@@ -143,30 +463,91 @@ export class WebE2EEHostSession {
     this.s2cKey = null;
   }
 
-  private stopPing() {
+  private stopKeepalive(): void {
     if (this.pingTimer) {
       clearInterval(this.pingTimer);
       this.pingTimer = null;
     }
+    this.clearPongTimer();
   }
 
-  private failAllPending(err: Error) {
-    for (const req of this.pending.values()) {
-      clearTimeout(req.timer);
-      req.reject(err);
+  private clearPongTimer(): void {
+    if (this.pongTimer) {
+      clearTimeout(this.pongTimer);
+      this.pongTimer = null;
     }
-    this.pending.clear();
   }
 
-  private scheduleReconnect() {
-    if (this.disposed || this.reconnectTimer) return;
+  private sendKeepalivePing(): void {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.c2sKey) return;
+    const activeWs = this.ws;
+    const ts = new Uint8Array(new ArrayBuffer(8));
+    new DataView(ts.buffer).setBigUint64(0, BigInt(Date.now()), false);
+    if (!this.pongTimer) {
+      this.pongTimer = setTimeout(() => {
+        this.pongTimer = null;
+        if (this.ws === activeWs) {
+          try {
+            activeWs.close(4000, "ping timeout");
+          } catch {
+            /* ignore */
+          }
+        }
+      }, PONG_TIMEOUT_MS);
+    }
+    void this._sendMuxFrame(WEB_E2EE_FRAME_PING, 0, 0, ts).catch(() => {});
+  }
+
+  private failAllHTTPStreams(err: Error): void {
+    for (const stream of this.httpStreams.values()) {
+      clearTimeout(stream.idleTimer);
+      stream.cleanupAbort?.();
+      stream.reject(err);
+    }
+    this.httpStreams.clear();
+  }
+
+  private closeAllVirtualWS(code: number, reason: string): void {
+    const list = Array.from(this.wsStreams.values());
+    this.wsStreams.clear();
+    for (const ws of list) {
+      ws._handleRemoteClose(code, reason);
+    }
+  }
+
+  private markTerminalError(message: string, status: number): void {
+    this.terminalError = message;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.stopKeepalive();
+    this.failAllHTTPStreams(new TerminalE2EEError(message, status));
+    this.closeAllVirtualWS(3503, message);
+    this.onStatus?.("error", message);
+    const active = this.ws;
+    this.ws = null;
+    this.c2sKey = null;
+    this.s2cKey = null;
+    if (active) {
+      try {
+        active.close(1000, "revoked");
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  private scheduleReconnect(): void {
+    if (this.disposed || this.terminalError || this.reconnectTimer) return;
     this.reconnectAttempt++;
     const delayMs = Math.min(12_000, 700 * Math.pow(1.6, Math.min(this.reconnectAttempt - 1, 6)));
     this.onStatus?.("reconnecting");
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
-      if (this.disposed) return;
-      void this.connect().catch(() => {
+      if (this.disposed || this.terminalError) return;
+      void this.connect().catch((err) => {
+        if (err instanceof TerminalE2EEError) return;
         this.scheduleReconnect();
       });
     }, delayMs);
@@ -174,33 +555,44 @@ export class WebE2EEHostSession {
 
   private async openTransport(): Promise<Device> {
     if (this.disposed) throw new Error("session closed");
+    if (this.terminalError) throw new TerminalE2EEError(this.terminalError, 403);
     this.onStatus?.(this.everConnected ? "reconnecting" : "connecting");
 
     let relayEndpoint: string;
     let ticket: string;
+    let eph: Awaited<ReturnType<typeof generateEphemeralP256>>;
     if (this.auth.mode === "cloud_ephemeral") {
-      const target = await this.auth.getConnectTarget();
+      const [target, generated] = await Promise.all([
+        this.auth.getConnectTarget(),
+        generateEphemeralP256(),
+      ]);
       relayEndpoint = target.relayEndpoint;
       ticket = target.ticket;
+      eph = generated;
     } else {
       relayEndpoint = this.auth.relayEndpoint;
       ticket = this.auth.relaySecret;
+      eph = await generateEphemeralP256();
     }
 
     const wsUrl = toRelayConnectWSUrl(relayEndpoint, this.identity.deviceId, this.hostId);
-    const eph = await generateEphemeralP256();
     const clientNonce = new Uint8Array(new ArrayBuffer(32));
     crypto.getRandomValues(clientNonce);
     const clientNonceB64 = b64urlEncode(clientNonce);
 
     let hello: Record<string, unknown>;
+    let clientTranscript: Uint8Array<ArrayBuffer>;
     if (this.cachedGrant) {
-      const sig = await signEd25519(
-        this.identity.privateKey,
-        webE2EEGrantSignMessage(this.hostId, eph.publicKeyB64Url, clientNonceB64),
-      );
+      clientTranscript = buildWebE2EEClientTranscript({
+        authMode: "grant",
+        hostId: this.hostId,
+        clientEphemeralPub: eph.publicKeyB64Url,
+        clientNonce: clientNonceB64,
+        grant: this.cachedGrant,
+      });
+      const sig = await signEd25519(this.identity.privateKey, clientTranscript);
       hello = {
-        v: 1,
+        v: WEB_E2EE_PROTOCOL_VERSION,
         clientEphemeralPub: eph.publicKeyB64Url,
         clientNonce: clientNonceB64,
         authMode: "grant",
@@ -209,19 +601,19 @@ export class WebE2EEHostSession {
       };
     } else if (this.auth.mode === "cloud_ephemeral") {
       const ts = Math.floor(Date.now() / 1000);
-      const sig = await signEd25519(
-        this.identity.privateKey,
-        webE2EECloudSignMessage(
-          this.auth.accountId,
-          this.hostId,
-          this.identity.deviceId,
-          eph.publicKeyB64Url,
-          clientNonceB64,
-          ts,
-        ),
-      );
+      clientTranscript = buildWebE2EEClientTranscript({
+        authMode: "cloud_ephemeral",
+        hostId: this.hostId,
+        clientEphemeralPub: eph.publicKeyB64Url,
+        clientNonce: clientNonceB64,
+        accountId: this.auth.accountId,
+        deviceId: this.identity.deviceId,
+        publicKey: this.identity.publicKeyB64Url,
+        timestamp: ts,
+      });
+      const sig = await signEd25519(this.identity.privateKey, clientTranscript);
       hello = {
-        v: 1,
+        v: WEB_E2EE_PROTOCOL_VERSION,
         clientEphemeralPub: eph.publicKeyB64Url,
         clientNonce: clientNonceB64,
         authMode: "cloud_ephemeral",
@@ -235,14 +627,22 @@ export class WebE2EEHostSession {
     } else {
       const code = this.auth.pairCode?.trim() || "";
       if (!code) {
-        throw new Error("需要一次性配对码或有效授权以连接目标主机");
+        const err = new TerminalE2EEError("需要一次性配对码或有效授权以连接目标主机", 403);
+        this.markTerminalError(err.message, 403);
+        throw err;
       }
-      const sig = await signEd25519(
-        this.identity.privateKey,
-        webE2EEPairSignMessage(this.hostId, this.identity.deviceId, eph.publicKeyB64Url, clientNonceB64, code),
-      );
+      clientTranscript = buildWebE2EEClientTranscript({
+        authMode: "pair",
+        hostId: this.hostId,
+        clientEphemeralPub: eph.publicKeyB64Url,
+        clientNonce: clientNonceB64,
+        deviceId: this.identity.deviceId,
+        publicKey: this.identity.publicKeyB64Url,
+        code,
+      });
+      const sig = await signEd25519(this.identity.privateKey, clientTranscript);
       hello = {
-        v: 1,
+        v: WEB_E2EE_PROTOCOL_VERSION,
         clientEphemeralPub: eph.publicKeyB64Url,
         clientNonce: clientNonceB64,
         authMode: "pair",
@@ -284,6 +684,9 @@ export class WebE2EEHostSession {
           } catch {
             /* ignore */
           }
+          if (err instanceof TerminalE2EEError) {
+            this.markTerminalError(err.message, err.status);
+          }
           reject(err);
         }
       };
@@ -309,9 +712,13 @@ export class WebE2EEHostSession {
           this.ws = null;
           this.c2sKey = null;
           this.s2cKey = null;
-          this.stopPing();
-          this.failAllPending(new Error("连接已断开，正在重连"));
-          if (!this.disposed) {
+          this.stopKeepalive();
+          const closeErr = this.terminalError
+            ? new TerminalE2EEError(this.terminalError, 403)
+            : new Error("连接已断开，正在重连");
+          this.failAllHTTPStreams(closeErr);
+          this.closeAllVirtualWS(this.terminalError ? 3503 : 1006, closeErr.message);
+          if (!this.disposed && !this.terminalError) {
             this.scheduleReconnect();
           }
         }
@@ -335,15 +742,22 @@ export class WebE2EEHostSession {
                   status?: number;
                   error?: string;
                   hostId?: string;
+                  spaceId?: string;
                   hostEphemeralPub?: string;
                   serverNonce?: string;
                   signature?: string;
                 };
                 if (!sh.ok) {
-                  throw new Error(sh.error || `握手被拒绝 (${sh.status ?? 403})`);
+                  const status = sh.status ?? 403;
+                  const msg = sh.error || `握手被拒绝 (${status})`;
+                  if (status === 401 || status === 403) {
+                    throw new TerminalE2EEError(msg, status);
+                  }
+                  throw new Error(msg);
                 }
                 if (
                   sh.hostId !== this.hostId ||
+                  !sh.spaceId ||
                   !sh.hostEphemeralPub ||
                   !sh.serverNonce ||
                   !sh.signature
@@ -351,25 +765,18 @@ export class WebE2EEHostSession {
                   throw new Error("目标主机返回了无效的握手报文");
                 }
                 const hostEphRaw = b64urlDecode(sh.hostEphemeralPub);
-                const serverNonceRaw = b64urlDecode(sh.serverNonce);
                 const srvSigRaw = b64urlDecode(sh.signature);
-                const verifyMsg = webE2EEServerSignMessage(
-                  this.hostId,
-                  eph.publicKeyB64Url,
-                  clientNonceB64,
+                const fullTranscript = buildWebE2EEFullTranscript(
+                  clientTranscript,
+                  sh.spaceId,
                   sh.hostEphemeralPub,
                   sh.serverNonce,
                 );
-                const valid = await verifyEd25519(this.hostPub, verifyMsg, srvSigRaw);
+                const valid = await verifyEd25519(this.hostPub, fullTranscript, srvSigRaw);
                 if (!valid) {
-                  throw new Error("目标主机身份签名校验失败（拒绝连接以防中间人攻击）");
+                  throw new TerminalE2EEError("目标主机身份签名校验失败（拒绝连接以防中间人攻击）", 403);
                 }
-                const keys = await deriveWebE2EEKeys(
-                  eph.privateKey,
-                  hostEphRaw,
-                  clientNonce,
-                  serverNonceRaw,
-                );
+                const keys = await deriveWebE2EEKeys(eph.privateKey, hostEphRaw, fullTranscript);
                 this.ws = ws;
                 this.c2sKey = keys.c2sKey;
                 this.s2cKey = keys.s2cKey;
@@ -402,165 +809,347 @@ export class WebE2EEHostSession {
       };
     });
 
-    // Fetch encrypted GET /host to retrieve NodeDescriptor + any issued grant.
-    const hostRes = await this.sendEncryptedRequest("GET", "/host", undefined);
-    if (hostRes.status !== 200) {
-      throw new APIError(textDecoder.decode(hostRes.body) || "无法读取主机信息", hostRes.status);
-    }
-    const granted = hostRes.headers["x-lever-grant"];
-    if (granted) {
-      this.cachedGrant = granted;
-      if (this.auth.mode === "standalone") {
-        this.auth.onGrantIssued?.(granted);
-      }
-    }
-    const dev = JSON.parse(textDecoder.decode(hostRes.body)) as Device;
-    this.hostDevice = dev;
-    this.reconnectAttempt = 0;
-    const wasReconnecting = this.everConnected;
-    this.everConnected = true;
-    this.onHostDescriptor?.(dev);
-    this.onStatus?.("connected");
-
-    // Start encrypted keepalive ping and re-subscribe active realtime channels.
-    this.stopPing();
-    this.pingTimer = setInterval(() => {
-      void this.sendEncryptedJSON({ type: "ping", ts: Date.now() }).catch(() => {});
-    }, 25_000);
-
-    for (const [channel, listeners] of this.subs.entries()) {
-      if (listeners.size === 0) continue;
-      void this.sendEncryptedJSON({ type: "sub", channel }).then(() => {
-        if (wasReconnecting) {
-          for (const l of listeners) {
-            l.onSubscribed?.({ wasRecovering: true, recovered: false });
-            l.onGap?.();
-          }
+    const refreshHostDescriptor = async (): Promise<Device> => {
+      const hostRes = await this.sendEncryptedRequest("GET", "/host", undefined);
+      if (hostRes.status !== 200) {
+        const msg = textDecoder.decode(hostRes.body) || "无法读取主机信息";
+        if (hostRes.status === 401 || hostRes.status === 403) {
+          this.markTerminalError(msg, hostRes.status);
+          throw new TerminalE2EEError(msg, hostRes.status);
         }
+        throw new APIError(msg, hostRes.status);
+      }
+      const granted = firstHeader(hostRes.headers, "x-lever-grant");
+      if (granted) {
+        this.cachedGrant = granted;
+        if (this.auth.mode === "standalone") {
+          this.auth.onGrantIssued?.(granted);
+        }
+      }
+      const dev = JSON.parse(textDecoder.decode(hostRes.body)) as Device;
+      this.hostDevice = dev;
+      this.onHostDescriptor?.(dev);
+      return dev;
+    };
+
+    const startKeepalive = () => {
+      this.stopKeepalive();
+      this.pingTimer = setInterval(() => {
+        this.sendKeepalivePing();
+      }, PING_INTERVAL_MS);
+    };
+
+    // Fast reconnect path: when the Host descriptor & grant are already cached,
+    // unblock callers & virtual WebSockets immediately after E2EE handshake while
+    // refreshing GET /host concurrently (saves 1 full RTT on every reconnect).
+    if (this.everConnected && this.hostDevice && this.cachedGrant) {
+      this.reconnectAttempt = 0;
+      this.onStatus?.("connected");
+      startKeepalive();
+      void refreshHostDescriptor().catch(() => {
+        /* terminal 401/403 already handled in refreshHostDescriptor */
       });
+      return this.hostDevice;
     }
 
+    // Initial connect: await encrypted GET /host to retrieve NodeDescriptor + grant.
+    const dev = await refreshHostDescriptor();
+    this.reconnectAttempt = 0;
+    this.everConnected = true;
+    this.onStatus?.("connected");
+    startKeepalive();
     return dev;
   }
 
-  private async handleEncryptedFrame(frame: Uint8Array<ArrayBuffer>) {
+  private async handleEncryptedFrame(frame: Uint8Array<ArrayBuffer>): Promise<void> {
     if (!this.s2cKey) return;
     this.s2cSeq++;
     const plain = await openWebE2EEPayload(this.s2cKey, this.s2cSeq, frame);
-    const msg = JSON.parse(textDecoder.decode(plain)) as {
-      type: string;
-      id?: number;
-      status?: number;
-      headers?: Record<string, string>;
-      bodyB64?: string;
-      channel?: string;
-      data?: unknown;
-    };
-    if (msg.type === "res" && typeof msg.id === "number") {
-      const pending = this.pending.get(msg.id);
-      if (!pending) return;
-      this.pending.delete(msg.id);
-      clearTimeout(pending.timer);
-      const body = msg.bodyB64 ? b64Decode(msg.bodyB64) : new Uint8Array(new ArrayBuffer(0));
-      pending.resolve({
-        status: msg.status ?? 500,
-        headers: msg.headers ?? {},
-        body,
-      });
-    } else if (msg.type === "pub" && msg.channel) {
-      const listeners = this.subs.get(msg.channel);
-      if (!listeners) return;
-      for (const listener of listeners) {
+    // Any valid authenticated inbound frame proves liveness.
+    this.clearPongTimer();
+
+    const mux = decodeWebE2EEMuxFrame(plain);
+    switch (mux.type) {
+      case WEB_E2EE_FRAME_PING:
+        void this._sendMuxFrame(WEB_E2EE_FRAME_PONG, 0, 0, mux.payload).catch(() => {});
+        return;
+
+      case WEB_E2EE_FRAME_PONG:
+        return;
+
+      case WEB_E2EE_FRAME_GOAWAY: {
+        let code = 1001;
+        let reason = "";
         try {
-          listener.onMessage(msg.data);
+          const parsed = JSON.parse(textDecoder.decode(mux.payload)) as { code?: number; reason?: string };
+          if (typeof parsed.code === "number") code = parsed.code;
+          if (typeof parsed.reason === "string") reason = parsed.reason;
         } catch {
-          /* isolate listener error */
+          /* ignore */
         }
+        if (code === WEB_E2EE_GOAWAY_REVOKED || code === WEB_E2EE_GOAWAY_POLICY_DENIED) {
+          this.markTerminalError(reason || "设备授权已被宿主机撤销，请重新配对或登录", 403);
+        } else if (this.ws) {
+          try {
+            this.ws.close(1001, reason || "host goaway");
+          } catch {
+            /* ignore */
+          }
+        }
+        return;
       }
-    } else if (msg.type === "sub_ok" && msg.channel) {
-      const listeners = this.subs.get(msg.channel);
-      if (!listeners) return;
-      for (const listener of listeners) {
-        listener.onSubscribed?.({ wasRecovering: false, recovered: true });
+
+      case WEB_E2EE_FRAME_RES_HEAD: {
+        const st = this.httpStreams.get(mux.streamId);
+        if (!st) return;
+        st.resetIdle();
+        const parsed = JSON.parse(textDecoder.decode(mux.payload)) as {
+          status?: number;
+          headers?: Record<string, string[]>;
+        };
+        st.status = parsed.status ?? 500;
+        st.headers = parsed.headers ?? {};
+        st.gotHead = true;
+        if ((mux.flags & WEB_E2EE_FLAG_FIN) !== 0) {
+          this.finishHTTPStream(mux.streamId, st);
+        }
+        return;
+      }
+
+      case WEB_E2EE_FRAME_RES_BODY: {
+        const st = this.httpStreams.get(mux.streamId);
+        if (!st) return;
+        st.resetIdle();
+        if (mux.payload.byteLength > 0) {
+          st.chunks.push(mux.payload);
+        }
+        if ((mux.flags & WEB_E2EE_FLAG_FIN) !== 0) {
+          this.finishHTTPStream(mux.streamId, st);
+        }
+        return;
+      }
+
+      case WEB_E2EE_FRAME_STREAM_RST: {
+        const st = this.httpStreams.get(mux.streamId);
+        if (!st) return;
+        this.httpStreams.delete(mux.streamId);
+        clearTimeout(st.idleTimer);
+        st.cleanupAbort?.();
+        let status = 502;
+        let message = "stream reset";
+        try {
+          const parsed = JSON.parse(textDecoder.decode(mux.payload)) as { status?: number; error?: string };
+          if (typeof parsed.status === "number" && parsed.status > 0) status = parsed.status;
+          if (typeof parsed.error === "string" && parsed.error) message = parsed.error;
+        } catch {
+          /* ignore */
+        }
+        st.reject(new APIError(message, status));
+        return;
+      }
+
+      case WEB_E2EE_FRAME_WS_OPEN_OK: {
+        const vws = this.wsStreams.get(mux.streamId);
+        if (!vws) return;
+        let protocol = "";
+        try {
+          const parsed = JSON.parse(textDecoder.decode(mux.payload)) as { protocol?: string };
+          if (typeof parsed.protocol === "string") protocol = parsed.protocol;
+        } catch {
+          /* ignore */
+        }
+        vws._handleOpenOK(protocol);
+        return;
+      }
+
+      case WEB_E2EE_FRAME_WS_FRAME: {
+        const vws = this.wsStreams.get(mux.streamId);
+        if (!vws) return;
+        vws._handleFrame(mux.flags, mux.payload);
+        return;
+      }
+
+      case WEB_E2EE_FRAME_WS_CLOSE: {
+        const vws = this.wsStreams.get(mux.streamId);
+        if (!vws) return;
+        const { code, reason } = decodeWebE2EEWSClose(mux.payload);
+        vws._handleRemoteClose(code, reason);
+        return;
       }
     }
   }
 
-  private sendEncryptedJSON(payload: unknown): Promise<void> {
+  private finishHTTPStream(streamId: number, st: PendingHTTPStream): void {
+    this.httpStreams.delete(streamId);
+    clearTimeout(st.idleTimer);
+    st.cleanupAbort?.();
+    const rawBody = st.chunks.length === 1 ? st.chunks[0] : concatBytes(...st.chunks);
+    const encoding = firstHeader(st.headers, "content-encoding")?.toLowerCase();
+    if (encoding === "gzip" && rawBody.byteLength > 0 && SUPPORTS_GZIP_DECODE) {
+      // Decompress off the inbound decrypt chain so concurrent WS/HTTP frames keep flowing.
+      void gunzipBytes(rawBody).then(
+        (body) =>
+          st.resolve({
+            status: st.status,
+            headers: st.headers,
+            body,
+          }),
+        (err) => st.reject(err instanceof Error ? err : new Error(String(err))),
+      );
+      return;
+    }
+    st.resolve({
+      status: st.status,
+      headers: st.headers,
+      body: rawBody,
+    });
+  }
+
+  /** @internal */
+  _sendMuxFrame(type: number, flags: number, streamId: number, payload?: Uint8Array): Promise<void> {
+    const plain = encodeWebE2EEMuxFrame(type, flags, streamId, payload);
     const run = async () => {
       if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.c2sKey) {
         throw new Error("E2EE tunnel not connected");
       }
       this.c2sSeq++;
-      const sealed = await sealWebE2EEPayload(
-        this.c2sKey,
-        this.c2sSeq,
-        utf8Bytes(JSON.stringify(payload)),
-      );
-      this.ws.send(encodeWireFrame(sealed));
+      const wireFrame = await sealWebE2EEWireFrame(this.c2sKey, this.c2sSeq, plain);
+      this.ws.send(wireFrame);
     };
     const next = this.sendChain.then(run, run);
     this.sendChain = next.catch(() => {});
     return next;
   }
 
+  /** @internal */
+  _registerVirtualWS(ws: E2EEWebSocket): number {
+    const id = this.nextStreamId++;
+    this.wsStreams.set(id, ws);
+    return id;
+  }
+
+  /** @internal */
+  _unregisterVirtualWS(streamId: number): void {
+    this.wsStreams.delete(streamId);
+  }
+
+  createWebSocket(rawUrl: string, protocols?: string | string[]): WebSocket {
+    return new E2EEWebSocket(this, rawUrl, protocols) as unknown as WebSocket;
+  }
+
+  createWebSocketConstructor(): new (url: string, protocols?: string | string[]) => WebSocket {
+    const session = this;
+    return class BoundE2EEWebSocket extends E2EEWebSocket {
+      constructor(url: string, protocols?: string | string[]) {
+        super(session, url, protocols);
+      }
+    } as unknown as new (url: string, protocols?: string | string[]) => WebSocket;
+  }
+
   private async sendEncryptedRequest(
     method: string,
     path: string,
     body: unknown,
-  ): Promise<{ status: number; headers: Record<string, string>; body: Uint8Array<ArrayBuffer> }> {
-    const id = this.nextReqId++;
+    signal?: AbortSignal,
+  ): Promise<WebE2EEResponse> {
+    if (signal?.aborted) {
+      throw new DOMException("The operation was aborted.", "AbortError");
+    }
+    const streamId = this.nextStreamId++;
     const headers: Record<string, string> = {};
-    let bodyB64: string | undefined;
+    if (SUPPORTS_GZIP_DECODE && path.startsWith("/peer/v1/")) {
+      headers["accept-encoding"] = "gzip";
+    }
+    let bodyBytes: Uint8Array | undefined;
 
     if (body !== undefined) {
       if (body instanceof FormData) {
         const encoded = new Response(body);
         const ct = encoded.headers.get("content-type");
         if (ct) headers["content-type"] = ct;
-        const buf = new Uint8Array(await encoded.arrayBuffer());
-        bodyB64 = b64Encode(buf);
+        bodyBytes = new Uint8Array(await encoded.arrayBuffer());
       } else if (body instanceof Blob) {
         headers["content-type"] = body.type || "application/octet-stream";
-        bodyB64 = b64Encode(new Uint8Array(await body.arrayBuffer()));
+        bodyBytes = new Uint8Array(await body.arrayBuffer());
       } else if (body instanceof Uint8Array) {
         headers["content-type"] = "application/octet-stream";
-        bodyB64 = b64Encode(body);
+        bodyBytes = body;
       } else if (body instanceof ArrayBuffer) {
         headers["content-type"] = "application/octet-stream";
-        bodyB64 = b64Encode(new Uint8Array(body));
+        bodyBytes = new Uint8Array(body);
       } else {
         headers["content-type"] = "application/json";
-        bodyB64 = b64Encode(utf8Bytes(JSON.stringify(body)));
+        bodyBytes = utf8Bytes(JSON.stringify(body));
       }
     }
 
-    const resultPromise = new Promise<{
-      status: number;
-      headers: Record<string, string>;
-      body: Uint8Array<ArrayBuffer>;
-    }>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reject(new Error(`请求超时: ${method} ${path}`));
-      }, 30_000);
-      this.pending.set(id, { resolve, reject, timer });
+    const resultPromise = new Promise<WebE2EEResponse>((resolve, reject) => {
+      const armTimeout = () =>
+        setTimeout(() => {
+          const cur = this.httpStreams.get(streamId);
+          if (!cur) return;
+          this.httpStreams.delete(streamId);
+          cur.cleanupAbort?.();
+          void this._sendMuxFrame(WEB_E2EE_FRAME_STREAM_RST, 0, streamId).catch(() => {});
+          reject(new Error(`请求超时: ${method} ${path}`));
+        }, HTTP_IDLE_TIMEOUT_MS);
+
+      const entry: PendingHTTPStream = {
+        status: 500,
+        headers: {},
+        gotHead: false,
+        chunks: [],
+        resolve,
+        reject,
+        idleTimer: armTimeout(),
+        resetIdle() {
+          clearTimeout(this.idleTimer);
+          this.idleTimer = armTimeout();
+        },
+      };
+
+      if (signal) {
+        const onAbort = () => {
+          const cur = this.httpStreams.get(streamId);
+          if (!cur) return;
+          this.httpStreams.delete(streamId);
+          clearTimeout(cur.idleTimer);
+          void this._sendMuxFrame(WEB_E2EE_FRAME_STREAM_RST, 0, streamId).catch(() => {});
+          reject(new DOMException("The operation was aborted.", "AbortError"));
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+        entry.cleanupAbort = () => signal.removeEventListener("abort", onAbort);
+      }
+
+      this.httpStreams.set(streamId, entry);
     });
 
     try {
-      await this.sendEncryptedJSON({
-        type: "req",
-        id,
-        method: method.toUpperCase(),
-        path,
-        headers,
-        ...(bodyB64 !== undefined ? { bodyB64 } : {}),
-      });
+      const hasBody = Boolean(bodyBytes && bodyBytes.byteLength > 0);
+      await this._sendMuxFrame(
+        WEB_E2EE_FRAME_REQ_HEAD,
+        hasBody ? 0 : WEB_E2EE_FLAG_FIN,
+        streamId,
+        utf8Bytes(JSON.stringify({ method: method.toUpperCase(), path, headers })),
+      );
+      if (hasBody && bodyBytes) {
+        for (let off = 0; off < bodyBytes.byteLength; off += WEB_E2EE_CHUNK_BYTES) {
+          const end = Math.min(off + WEB_E2EE_CHUNK_BYTES, bodyBytes.byteLength);
+          const isLast = end === bodyBytes.byteLength;
+          await this._sendMuxFrame(
+            WEB_E2EE_FRAME_REQ_BODY,
+            isLast ? WEB_E2EE_FLAG_FIN : 0,
+            streamId,
+            bodyBytes.subarray(off, end),
+          );
+        }
+      }
     } catch (err) {
-      const p = this.pending.get(id);
-      if (p) {
-        this.pending.delete(id);
-        clearTimeout(p.timer);
+      const cur = this.httpStreams.get(streamId);
+      if (cur) {
+        this.httpStreams.delete(streamId);
+        clearTimeout(cur.idleTimer);
+        cur.cleanupAbort?.();
       }
       throw err;
     }
@@ -569,24 +1158,18 @@ export class WebE2EEHostSession {
   }
 
   /**
-   * Adapts Lever Web's `/api/nodes/<nodeId>/...` requests into encrypted
-   * `/peer/v1/...` requests over the E2EE tunnel.
+   * Adapts Lever Web's `/api/nodes/<nodeId>/...` requests into chunked
+   * encrypted `/peer/v1/...` requests over the E2EE tunnel.
    */
-  async requestNodeApi<T>(fullPath: string, method: string, body?: unknown): Promise<T> {
+  async requestNodeApi<T>(
+    fullPath: string,
+    method: string,
+    body?: unknown,
+    signal?: AbortSignal,
+  ): Promise<T> {
     await this.connect();
-    const prefix = `/api/nodes/${encodeURIComponent(this.hostId)}`;
-    let peerPath = fullPath;
-    if (fullPath.startsWith(prefix)) {
-      peerPath = `/peer/v1${fullPath.slice(prefix.length)}`;
-    } else if (fullPath.startsWith("/api/nodes/")) {
-      const rest = fullPath.slice("/api/nodes/".length);
-      const slash = rest.indexOf("/");
-      peerPath = slash >= 0 ? `/peer/v1${rest.slice(slash)}` : "/peer/v1/overview";
-    } else if (!fullPath.startsWith("/peer/v1/")) {
-      peerPath = `/peer/v1${fullPath.startsWith("/") ? "" : "/"}${fullPath}`;
-    }
-
-    const res = await this.sendEncryptedRequest(method, peerPath, body);
+    const peerPath = normalizePeerPath(fullPath, this.hostId);
+    const res = await this.sendEncryptedRequest(method, peerPath, body, signal);
     const text = textDecoder.decode(res.body);
     if (res.status < 200 || res.status >= 300) {
       let message = text;
@@ -604,6 +1187,28 @@ export class WebE2EEHostSession {
     return JSON.parse(text) as T;
   }
 
+  /**
+   * Fetches binary resources (attachments, avatars, workspace images, downloads)
+   * over the chunked encrypted channel without Base64 expansion.
+   */
+  async fetchNodeBlob(
+    fullPath: string,
+    signal?: AbortSignal,
+  ): Promise<{ blob: Blob; contentType: string }> {
+    await this.connect();
+    const peerPath = normalizePeerPath(fullPath, this.hostId);
+    const res = await this.sendEncryptedRequest("GET", peerPath, undefined, signal);
+    if (res.status < 200 || res.status >= 300) {
+      const text = textDecoder.decode(res.body);
+      throw new APIError(text || `HTTP ${res.status}`, res.status);
+    }
+    const contentType = firstHeader(res.headers, "content-type") || "application/octet-stream";
+    return {
+      blob: new Blob([res.body], { type: contentType }),
+      contentType,
+    };
+  }
+
   async unpair(): Promise<void> {
     try {
       if (this.ws?.readyState === WebSocket.OPEN && this.c2sKey) {
@@ -612,34 +1217,5 @@ export class WebE2EEHostSession {
     } catch {
       /* best-effort */
     }
-  }
-
-  subscribe(channel: string, handlers: ChannelHandlers<unknown>): () => void {
-    let set = this.subs.get(channel);
-    const isNew = !set;
-    if (!set) {
-      set = new Set();
-      this.subs.set(channel, set);
-    }
-    set.add(handlers);
-
-    if (isNew && this.ws?.readyState === WebSocket.OPEN && this.c2sKey) {
-      void this.sendEncryptedJSON({ type: "sub", channel }).catch(() => {});
-    }
-
-    let disposed = false;
-    return () => {
-      if (disposed) return;
-      disposed = true;
-      const cur = this.subs.get(channel);
-      if (!cur) return;
-      cur.delete(handlers);
-      if (cur.size === 0) {
-        this.subs.delete(channel);
-        if (this.ws?.readyState === WebSocket.OPEN && this.c2sKey) {
-          void this.sendEncryptedJSON({ type: "unsub", channel }).catch(() => {});
-        }
-      }
-    };
   }
 }

@@ -1257,11 +1257,19 @@ private final class BoundedHTTPFetcher: NSObject, URLSessionDataDelegate, @unche
     }
 }
 
-/// Pure-Swift `web-e2ee-v1` Blind Relay prefetcher for iOS Notification Service Extension.
+/// Pure-Swift `web-e2ee` v2 Blind Relay prefetcher for iOS Notification Service Extension.
 /// Connects directly to Lever Cloud or Standalone `lever-relay` over WebSocket + CryptoKit
-/// (P-256 ECDH + Ed25519 host-key pinning + HKDF-SHA256 + AES-256-GCM) with <2 MB memory
-/// overhead so lockscreen push taps render fresh conversations on Frame 0.
+/// (P-256 ECDH + Ed25519 full-transcript pinning + HKDF-SHA256 + AES-256-GCM + binary mux)
+/// with <2 MB memory overhead so lockscreen push taps render fresh conversations on Frame 0.
 private enum WebE2EERelayPrefetcher {
+    private static let framePing: UInt8 = 0x01
+    private static let framePong: UInt8 = 0x02
+    private static let frameGoAway: UInt8 = 0x03
+    private static let frameReqHead: UInt8 = 0x10
+    private static let frameResHead: UInt8 = 0x12
+    private static let frameResBody: UInt8 = 0x13
+    private static let frameStreamRst: UInt8 = 0x14
+    private static let flagFIN: UInt8 = 0x01
     private struct RelayTarget: Sendable {
         let wsURL: URL
         let ticket: String
@@ -1290,23 +1298,19 @@ private enum WebE2EERelayPrefetcher {
     private struct ServerHello: Decodable {
         let ok: Bool
         let hostId: String?
+        let spaceId: String?
         let hostEphemeralPub: String?
         let serverNonce: String?
         let signature: String?
     }
 
-    private struct ReqMessage: Encodable {
-        let type: String
-        let id: UInt64
+    private struct ReqHead: Encodable {
         let method: String
         let path: String
     }
 
-    private struct ResMessage: Decodable {
-        let type: String
-        let id: UInt64?
+    private struct ResHead: Decodable {
         let status: Int?
-        let bodyB64: String?
     }
 
     static func fetchHistory(
@@ -1533,7 +1537,7 @@ private enum WebE2EERelayPrefetcher {
         peerPath: String
     ) async -> Data? {
         do {
-            // 1. Generate ephemeral P-256 keypair + 32-byte random nonce and sign ClientHello.
+            // 1. Generate ephemeral P-256 keypair + 32-byte random nonce and sign v2 client transcript.
             let clientEphPriv = P256.KeyAgreement.PrivateKey()
             let clientEphPubB64 = LeverPushCrypto.encodeBase64URL(clientEphPriv.publicKey.x963Representation)
             var clientNonceBytes = [UInt8](repeating: 0, count: 32)
@@ -1542,11 +1546,23 @@ private enum WebE2EERelayPrefetcher {
             }
             let clientNonce = Data(clientNonceBytes)
             let clientNonceB64 = LeverPushCrypto.encodeBase64URL(clientNonce)
-            let signMsg = "lever-web-e2ee-grant-v1\n\(targetHostId)\n\(clientEphPubB64)\n\(clientNonceB64)"
-            let clientSig = try signingKey.signature(for: Data(signMsg.utf8))
+            var clientTranscript = Data()
+            appendTranscriptField(&clientTranscript, "lever-web-e2ee-v2")
+            appendTranscriptField(&clientTranscript, "client")
+            appendTranscriptField(&clientTranscript, "grant")
+            appendTranscriptField(&clientTranscript, targetHostId)
+            appendTranscriptField(&clientTranscript, clientEphPubB64)
+            appendTranscriptField(&clientTranscript, clientNonceB64)
+            appendTranscriptField(&clientTranscript, "")
+            appendTranscriptField(&clientTranscript, "")
+            appendTranscriptField(&clientTranscript, "")
+            appendTranscriptField(&clientTranscript, grant)
+            appendTranscriptField(&clientTranscript, "")
+            appendTranscriptField(&clientTranscript, "")
+            let clientSig = try signingKey.signature(for: clientTranscript)
 
             let hello = ClientHello(
-                v: 1,
+                v: 2,
                 clientEphemeralPub: clientEphPubB64,
                 clientNonce: clientNonceB64,
                 authMode: "grant",
@@ -1556,12 +1572,13 @@ private enum WebE2EERelayPrefetcher {
             let helloData = try JSONEncoder().encode(hello)
             try await ws.send(.data(encodeFrame(helloData)))
 
-            // 2. Read ServerHello and verify Host's permanent Ed25519 signature.
+            // 2. Read ServerHello and verify Host's permanent Ed25519 full-transcript signature.
             let reader = WSFrameReader(ws: ws, maxFrameBytes: LeverPushPrefetchStore.maxBodyBytes + 64 * 1024)
             guard let shData = try await reader.readFrame() else { return nil }
             let sh = try JSONDecoder().decode(ServerHello.self, from: shData)
             guard sh.ok,
                   sh.hostId == targetHostId,
+                  let spaceId = sh.spaceId, !spaceId.isEmpty,
                   let hostEphB64 = sh.hostEphemeralPub,
                   let serverNonceB64 = sh.serverNonce,
                   let srvSigB64 = sh.signature,
@@ -1570,46 +1587,85 @@ private enum WebE2EERelayPrefetcher {
                   let srvSig = LeverPushCrypto.decodeBase64URL(srvSigB64), srvSig.count == 64 else {
                 return nil
             }
-            let srvVerifyMsg = "lever-web-e2ee-srv-v1\n\(targetHostId)\n\(clientEphPubB64)\n\(clientNonceB64)\n\(hostEphB64)\n\(serverNonceB64)"
-            guard hostPub.isValidSignature(srvSig, for: Data(srvVerifyMsg.utf8)) else {
+            var fullTranscript = clientTranscript
+            appendTranscriptField(&fullTranscript, "server")
+            appendTranscriptField(&fullTranscript, spaceId)
+            appendTranscriptField(&fullTranscript, hostEphB64)
+            appendTranscriptField(&fullTranscript, serverNonceB64)
+            guard hostPub.isValidSignature(srvSig, for: fullTranscript) else {
                 return nil
             }
 
-            // 3. Derive c2s & s2c AES-256-GCM keys via ECDH P-256 + HKDF-SHA256.
+            // 3. Derive c2s & s2c AES-256-GCM keys via ECDH P-256 + HKDF-SHA256(salt = SHA256(fullTranscript)).
             let hostEphPub = try P256.KeyAgreement.PublicKey(x963Representation: hostEphRaw)
             let shared = try clientEphPriv.sharedSecretFromKeyAgreement(with: hostEphPub)
-            var saltInput = Data("lever-web-e2ee-salt-v1\n".utf8)
-            saltInput.append(clientNonce)
-            saltInput.append(serverNonce)
-            let salt = Data(SHA256.hash(data: saltInput))
+            let salt = Data(SHA256.hash(data: fullTranscript))
             let c2sKey = shared.hkdfDerivedSymmetricKey(
                 using: SHA256.self,
                 salt: salt,
-                sharedInfo: Data("lever-web-e2ee-c2s-v1".utf8),
+                sharedInfo: Data("lever-web-e2ee-c2s-v2".utf8),
                 outputByteCount: 32
             )
             let s2cKey = shared.hkdfDerivedSymmetricKey(
                 using: SHA256.self,
                 salt: salt,
-                sharedInfo: Data("lever-web-e2ee-s2c-v1".utf8),
+                sharedInfo: Data("lever-web-e2ee-s2c-v2".utf8),
                 outputByteCount: 32
             )
 
-            // 4. Send one encrypted GET /peer/v1/... request (seq = 1) and read encrypted response (seq = 1).
-            let reqBytes = try JSONEncoder().encode(ReqMessage(type: "req", id: 1, method: "GET", path: peerPath))
-            let sealedReq = try sealPayload(reqBytes, key: c2sKey, seq: 1)
+            // 4. Send one encrypted binary-mux GET /peer/v1/... request (streamId = 1, FIN)
+            //    and stream raw binary RES_HEAD + RES_BODY chunks without Base64 overhead.
+            let reqHeadBytes = try JSONEncoder().encode(ReqHead(method: "GET", path: peerPath))
+            let reqMux = encodeMuxFrame(type: frameReqHead, flags: flagFIN, streamId: 1, payload: reqHeadBytes)
+            let sealedReq = try sealPayload(reqMux, key: c2sKey, seq: 1)
             try await ws.send(.data(encodeFrame(sealedReq)))
 
-            guard let encResp = try await reader.readFrame() else { return nil }
-            let respPlain = try openPayload(encResp, key: s2cKey, expectedSeq: 1)
-            let res = try JSONDecoder().decode(ResMessage.self, from: respPlain)
-            guard res.type == "res",
-                  res.id == 1,
-                  res.status == 200,
-                  let b64 = res.bodyB64,
-                  let body = Data(base64Encoded: b64),
+            var s2cSeq: UInt64 = 0
+            var gotHead = false
+            var body = Data()
+            while true {
+                guard let encFrame = try await reader.readFrame() else { return nil }
+                s2cSeq += 1
+                let plain = try openPayload(encFrame, key: s2cKey, expectedSeq: s2cSeq)
+                guard plain.count >= 6 else { return nil }
+                let typ = plain[plain.startIndex]
+                let flags = plain[plain.startIndex + 1]
+                let sid = (UInt32(plain[plain.startIndex + 2]) << 24)
+                    | (UInt32(plain[plain.startIndex + 3]) << 16)
+                    | (UInt32(plain[plain.startIndex + 4]) << 8)
+                    | UInt32(plain[plain.startIndex + 5])
+                let payload = plain.subdata(in: (plain.startIndex + 6)..<plain.endIndex)
+
+                if typ == framePing || typ == framePong {
+                    continue
+                }
+                if typ == frameGoAway {
+                    return nil
+                }
+                guard sid == 1 else { continue }
+                if typ == frameStreamRst {
+                    return nil
+                }
+                if typ == frameResHead {
+                    let head = try JSONDecoder().decode(ResHead.self, from: payload)
+                    guard head.status == 200 else { return nil }
+                    gotHead = true
+                    if (flags & flagFIN) != 0 {
+                        break
+                    }
+                } else if typ == frameResBody {
+                    guard gotHead else { return nil }
+                    if body.count + payload.count > LeverPushPrefetchStore.maxBodyBytes {
+                        return nil
+                    }
+                    body.append(payload)
+                    if (flags & flagFIN) != 0 {
+                        break
+                    }
+                }
+            }
+            guard gotHead,
                   !body.isEmpty,
-                  body.count <= LeverPushPrefetchStore.maxBodyBytes,
                   LeverPushPrefetchStore.looksLikeJSONObject(body) else {
                 return nil
             }
@@ -1617,6 +1673,23 @@ private enum WebE2EERelayPrefetcher {
         } catch {
             return nil
         }
+    }
+
+    private static func appendTranscriptField(_ data: inout Data, _ value: String) {
+        let bytes = Data(value.utf8)
+        var lenBE = UInt32(bytes.count).bigEndian
+        withUnsafeBytes(of: &lenBE) { data.append(contentsOf: $0) }
+        data.append(bytes)
+    }
+
+    private static func encodeMuxFrame(type: UInt8, flags: UInt8, streamId: UInt32, payload: Data) -> Data {
+        var sidBE = streamId.bigEndian
+        var out = Data(capacity: 6 + payload.count)
+        out.append(type)
+        out.append(flags)
+        withUnsafeBytes(of: &sidBE) { out.append(contentsOf: $0) }
+        out.append(payload)
+        return out
     }
 
     private static func encodeFrame(_ payload: Data) -> Data {

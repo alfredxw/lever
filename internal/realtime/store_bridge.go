@@ -270,8 +270,7 @@ func RouteRemoteEvent(broker *Broker, nodeID string, e model.Event) {
 }
 
 // RouteRemoteEventTo invokes emit for each channel that a remote node event
-// should be published to, preserving identical routing across Centrifuge and
-// web-e2ee-v1 sessions.
+// should be published to.
 func RouteRemoteEventTo(nodeID string, e model.Event, emit func(channel string, ev model.Event, retainHistory bool)) {
 	if nodeID == "" || emit == nil {
 		return

@@ -28,7 +28,8 @@ import { isDesktopApp, desktopRuntime } from "@/api/desktop";
 import { toast } from "sonner";
 import type { Root, Scope } from "@/api/types.gen";
 import { Dialogs } from "@/api/desktop";
-import { APIError, apiUrl } from "@/api/client";
+import { APIError, apiUrl, hasNodeBlobFetcher } from "@/api/client";
+import { downloadApiFile, useResolvedApiUrl } from "@/api/mediaUrl";
 import { copyTextToClipboard } from "@/lib/clipboard";
 import { cn } from "@/lib/utils";
 import { useCompactPanel } from "@/hooks/useCompactPanel";
@@ -389,6 +390,8 @@ function FilePreview({
   const activePreviewHash =
     previewHash?.key === previewKey ? previewHash.hash : "";
   const resource = apiUrl(fileURL(target));
+  const rawAssetUrl = !editable ? `${resource}&raw=true&revision=${revision}` : undefined;
+  const resolvedAssetUrl = useResolvedApiUrl(rawAssetUrl);
   const content = useQuery({
     ...fileContentQuery(target),
     enabled: editable && path !== ".",
@@ -599,6 +602,14 @@ function FilePreview({
                   <a
                     href={`${resource}&download=true`}
                     download={path.split("/").at(-1)}
+                    onClick={(event) => {
+                      if (!hasNodeBlobFetcher()) return;
+                      event.preventDefault();
+                      void downloadApiFile(
+                        `${resource}&download=true`,
+                        path.split("/").at(-1) || "download",
+                      );
+                    }}
                   >
                     <Download />
                     {t("files.download")}
@@ -675,14 +686,18 @@ function FilePreview({
           {isDirectory ? (
             <DirectoryPreview root={root} path={path} onFile={onFile} />
           ) : !editable ? (
-            <Suspense fallback={<Loading />}>
-              <AssetPreview
-                key={revision}
-                kind={kind}
-                src={`${resource}&raw=true&revision=${revision}`}
-                name={path}
-              />
-            </Suspense>
+            resolvedAssetUrl ? (
+              <Suspense fallback={<Loading />}>
+                <AssetPreview
+                  key={revision}
+                  kind={kind}
+                  src={resolvedAssetUrl}
+                  name={path}
+                />
+              </Suspense>
+            ) : (
+              <Loading />
+            )
           ) : !data ? (
             content.isPending && <Loading />
           ) : (

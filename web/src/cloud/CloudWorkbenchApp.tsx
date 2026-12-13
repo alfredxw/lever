@@ -28,11 +28,13 @@ import App, {
 } from "@/App";
 import {
   bindMobileNodeRequests,
+  bindNodeBlobFetcher,
   queryClient,
+  setApiWebSocketFactory,
   setPeerNode,
 } from "@/api/client";
 import type { Device } from "@/api/hub.gen";
-import { setRealtimeSubscribeOverride } from "@/api/realtime";
+import { setRealtimeWebSocketFactory } from "@/api/realtime";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -66,6 +68,9 @@ import { copyTextToClipboard } from "@/lib/clipboard";
 import { cn } from "@/lib/utils";
 import {
   CloudAPIError,
+  exchangeOAuthCode,
+  generatePKCE,
+  getAuthProviders,
   getCloudMe,
   listCloudDevices,
   logoutCloud,
@@ -76,14 +81,20 @@ import {
   registerWebEphemeralDevice,
   revokeCloudDevice,
   startEmailOTP,
+  startOAuthLogin,
   startWebQRLogin,
   verifyEmailOTP,
   type CloudAccount,
+  type CloudAuthProviderInfo,
   type CloudDevice,
   type CloudEntitlements,
   type CloudSessionTokens,
   type WebQRStartResponse,
 } from "./cloudApi";
+import {
+  OAuthProviderButtons,
+  oauthProviderLabel,
+} from "./OAuthProviderButtons";
 import {
   b64Decode,
   b64urlDecode,
@@ -101,6 +112,14 @@ import {
 
 const DEFAULT_CONTROL_PLANE = "https://api.lever.wang";
 const STORAGE_KEY = "lever.cloud.web.session.v1";
+const OAUTH_PENDING_KEY = "lever.cloud.oauth.pending.v1";
+
+interface PendingWebOAuth {
+  controlPlaneUrl: string;
+  verifier: string;
+  ephemeral: boolean;
+  provider: string;
+}
 
 type LoginTab = "qr" | "email" | "relay";
 
@@ -292,7 +311,9 @@ export function CloudWorkbenchApp() {
   const handleBurnLogout = useCallback(async () => {
     const cur = stored;
     bindMobileNodeRequests(undefined);
-    setRealtimeSubscribeOverride(null);
+    bindNodeBlobFetcher(undefined);
+    setApiWebSocketFactory(undefined);
+    setRealtimeWebSocketFactory(null);
     setPeerNode(null);
     clearPersistedSession();
     clearWorkbenchQueries();
@@ -440,11 +461,147 @@ function CloudLoginView({
     };
   }, [tab, qrChallenge, controlPlaneUrl, ephemeral, deviceName, onAuthenticated]);
 
-  // --- Tab 2: Email OTP Login ---
+  // --- Tab 2: Account Login (OAuth + Email OTP) ---
   const [email, setEmail] = useState("");
   const [otpCode, setOtpCode] = useState("");
   const [otpSent, setOtpSent] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [oauthProviders, setOauthProviders] = useState<CloudAuthProviderInfo[]>([]);
+  const [oauthBusyProvider, setOauthBusyProvider] = useState<string | null>(null);
+
+  useEffect(() => {
+    const ctrl = new AbortController();
+    getAuthProviders(controlPlaneUrl, ctrl.signal)
+      .then((res) => {
+        if (!ctrl.signal.aborted) {
+          setOauthProviders((res.oauth ?? []).filter((p) => p.webFlow));
+        }
+      })
+      .catch(() => {
+        if (!ctrl.signal.aborted) {
+          setOauthProviders([]);
+        }
+      });
+    return () => ctrl.abort();
+  }, [controlPlaneUrl]);
+
+  // Complete browser redirect OAuth callback (?oauth_code=... or ?oauth_error=...).
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const params = new URLSearchParams(window.location.search);
+    const oauthCode = params.get("oauth_code")?.trim() ?? "";
+    const oauthErr = params.get("oauth_error")?.trim() ?? "";
+    const returnedProvider = params.get("provider")?.trim() ?? "";
+    if (!oauthCode && !oauthErr) return;
+
+    // Immediately strip one-time OAuth query parameters from browser history.
+    params.delete("oauth_code");
+    params.delete("oauth_error");
+    params.delete("provider");
+    params.delete("intent");
+    params.delete("state");
+    const nextSearch = params.toString();
+    const cleanedUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ""}${window.location.hash}`;
+    window.history.replaceState(null, "", cleanedUrl);
+
+    setTab("email");
+    let pending: PendingWebOAuth | null = null;
+    try {
+      const raw = sessionStorage.getItem(OAUTH_PENDING_KEY);
+      sessionStorage.removeItem(OAUTH_PENDING_KEY);
+      if (raw) pending = JSON.parse(raw) as PendingWebOAuth;
+    } catch {
+      pending = null;
+    }
+
+    if (oauthErr) {
+      setError(oauthErr);
+      return;
+    }
+    if (!pending?.verifier) {
+      setError("登录状态已失效，请重新发起授权登录");
+      return;
+    }
+
+    let cancelled = false;
+    setBusy(true);
+    setOauthBusyProvider(pending.provider || returnedProvider || "oauth");
+    (async () => {
+      try {
+        const cp = normalizeOrigin(pending.controlPlaneUrl || controlPlaneUrl);
+        const res = await exchangeOAuthCode(cp, oauthCode, pending.verifier);
+        if (cancelled) return;
+        if (!res.account || !res.session) {
+          throw new Error(res.error || "授权响应缺少账号或会话信息");
+        }
+        const id = await generateBrowserIdentity();
+        await registerWebEphemeralDevice(
+          cp,
+          res.session.accessToken,
+          id,
+          res.account.id,
+          deviceName,
+        );
+        if (cancelled) return;
+        onAuthenticated(
+          {
+            mode: "cloud",
+            ephemeral: pending.ephemeral,
+            controlPlaneUrl: cp,
+            identity: serializeBrowserIdentity(id),
+            account: res.account,
+            session: res.session,
+            entitlements: res.entitlements,
+            deviceName,
+          },
+          id,
+        );
+      } catch (e) {
+        if (!cancelled) {
+          setError(e instanceof Error ? e.message : String(e));
+        }
+      } finally {
+        if (!cancelled) {
+          setBusy(false);
+          setOauthBusyProvider(null);
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [controlPlaneUrl, deviceName, onAuthenticated]);
+
+  const handleStartOAuth = async (provider: string) => {
+    setError("");
+    setBusy(true);
+    setOauthBusyProvider(provider);
+    try {
+      const cp = normalizeOrigin(controlPlaneUrl);
+      const { verifier, challenge } = await generatePKCE();
+      const returnUrl = `${window.location.origin}${window.location.pathname}`;
+      const started = await startOAuthLogin(cp, provider, {
+        clientType: "web",
+        handoffMode: "redirect",
+        returnUrl,
+        codeChallenge: challenge,
+        intent: "login",
+      });
+      const pending: PendingWebOAuth = {
+        controlPlaneUrl: cp,
+        verifier,
+        ephemeral,
+        provider,
+      };
+      sessionStorage.setItem(OAUTH_PENDING_KEY, JSON.stringify(pending));
+      window.location.assign(started.authUrl);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+      setBusy(false);
+      setOauthBusyProvider(null);
+    }
+  };
 
   const handleSendOtp = async () => {
     setError("");
@@ -568,7 +725,7 @@ function CloudLoginView({
             扫码临时登录
           </ToggleGroupItem>
           <ToggleGroupItem value="email" className="flex-1">
-            邮箱验证码
+            {oauthProviders.length > 0 ? "账号登录" : "邮箱验证码"}
           </ToggleGroupItem>
           <ToggleGroupItem value="relay" className="flex-1">
             自部署盲中继
@@ -652,6 +809,27 @@ function CloudLoginView({
 
         {tab === "email" && (
           <div className="flex flex-col gap-3">
+            {oauthProviders.length > 0 && (
+              <>
+                <OAuthProviderButtons
+                  providers={oauthProviders}
+                  layout="stack"
+                  activeProvider={oauthBusyProvider}
+                  disabled={busy}
+                  onSelect={(provider) => void handleStartOAuth(provider)}
+                />
+                {oauthBusyProvider && (
+                  <p className="text-center text-xs text-muted-foreground">
+                    正在完成 {oauthProviderLabel(oauthBusyProvider)} 登录…
+                  </p>
+                )}
+                <div className="flex items-center gap-3 text-[11.5px] text-muted-foreground">
+                  <span className="h-px flex-1 bg-border" />
+                  <span>或使用邮箱验证码</span>
+                  <span className="h-px flex-1 bg-border" />
+                </div>
+              </>
+            )}
             <Input
               type="email"
               placeholder="输入 Lever Cloud 邮箱地址"
@@ -698,7 +876,7 @@ function CloudLoginView({
               </>
             )}
             <p className="text-xs leading-relaxed text-muted-foreground">
-              邮箱登录后需在已有手机或电脑端点击一次「背书」，以签发 7 天临时端到端访问权限。
+              登录后需在已有手机或电脑端点击一次「背书」，以签发 7 天临时端到端访问权限。
             </p>
           </div>
         )}
@@ -933,12 +1111,14 @@ function AuthenticatedCloudWorkbench({
   const isCloudEndorsed =
     persisted.mode === "standalone" || Boolean(cloudDevicesQuery.data?.selfVerified);
 
-  // Establish & bind the `web-e2ee-v1` E2EE session whenever activeHostId changes
+  // Establish & bind the `web-e2ee` v2 E2EE session whenever activeHostId changes
   useEffect(() => {
     setHostDevice(null);
     setTunnelError("");
     bindMobileNodeRequests(undefined);
-    setRealtimeSubscribeOverride(null);
+    bindNodeBlobFetcher(undefined);
+    setApiWebSocketFactory(undefined);
+    setRealtimeWebSocketFactory(null);
     setPeerNode(null);
     clearWorkbenchQueries();
 
@@ -1012,10 +1192,12 @@ function AuthenticatedCloudWorkbench({
     });
     sessionRef.current = sess;
 
-    bindMobileNodeRequests((path, method, body) => sess.requestNodeApi(path, method, body));
-    setRealtimeSubscribeOverride((_wsPath, channel, handlers) =>
-      sess.subscribe(channel, handlers),
+    bindMobileNodeRequests((path, method, body, signal) =>
+      sess.requestNodeApi(path, method, body, signal),
     );
+    bindNodeBlobFetcher((path, signal) => sess.fetchNodeBlob(path, signal));
+    setApiWebSocketFactory((url, protocols) => sess.createWebSocket(url, protocols));
+    setRealtimeWebSocketFactory(sess.createWebSocketConstructor());
 
     let cancelled = false;
     sess.connect().catch((err) => {
@@ -1031,7 +1213,9 @@ function AuthenticatedCloudWorkbench({
       }
       sess.dispose();
       bindMobileNodeRequests(undefined);
-      setRealtimeSubscribeOverride(null);
+      bindNodeBlobFetcher(undefined);
+      setApiWebSocketFactory(undefined);
+      setRealtimeWebSocketFactory(null);
       setPeerNode(null);
     };
   }, [

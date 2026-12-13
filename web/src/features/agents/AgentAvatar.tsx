@@ -1,5 +1,6 @@
 import { lazy, Suspense, useState, type CSSProperties } from "react";
 import { apiUrl } from "@/api/client";
+import { useResolvedApiUrl } from "@/api/mediaUrl";
 import { StarterAvatarPreset, type Agent, type Avatar } from "@/api/types.gen";
 import { initials } from "@/components/common";
 import leverIcon from "../../../../mobile/icon.png";
@@ -48,7 +49,7 @@ export function AgentAvatar({
   size?: "default" | "sm" | "xs";
 }) {
   const { avatar } = agent;
-  const imageSrc = avatarImageSrc(avatar, nodeId, local);
+  const imageSrc = useResolvedApiUrl(avatarImageSrc(avatar, nodeId, local));
   const [failedSrc, setFailedSrc] = useState<string>();
   const showImage = !!imageSrc && failedSrc !== imageSrc;
   const effectiveAvatar =

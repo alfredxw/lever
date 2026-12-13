@@ -74,10 +74,82 @@ type NodeRequest = <T>(
   path: string,
   method: string,
   body?: unknown,
+  signal?: AbortSignal,
 ) => Promise<T>;
+type NodeBlobFetcher = (
+  path: string,
+  signal?: AbortSignal,
+) => Promise<{ blob: Blob; contentType: string }>;
+type ApiWebSocketFactory = (
+  url: string,
+  protocols?: string | string[],
+) => WebSocket;
+
 let requestOnDevice: NodeRequest | undefined;
+let fetchBlobOnDevice: NodeBlobFetcher | undefined;
+let apiWebSocketFactory: ApiWebSocketFactory | undefined;
+const blobFetcherChangeListeners = new Set<() => void>();
+
 export function bindMobileNodeRequests(request: NodeRequest | undefined) {
   requestOnDevice = request;
+}
+
+export function bindNodeBlobFetcher(fetcher: NodeBlobFetcher | undefined) {
+  if (fetchBlobOnDevice === fetcher) return;
+  fetchBlobOnDevice = fetcher;
+  for (const listener of blobFetcherChangeListeners) {
+    listener();
+  }
+}
+
+export function onNodeBlobFetcherChange(listener: () => void): () => void {
+  blobFetcherChangeListeners.add(listener);
+  return () => {
+    blobFetcherChangeListeners.delete(listener);
+  };
+}
+
+export function hasNodeBlobFetcher(): boolean {
+  return fetchBlobOnDevice !== undefined;
+}
+
+export async function fetchApiBlob(
+  url: string,
+  signal?: AbortSignal,
+): Promise<{ blob: Blob; contentType: string }> {
+  if (fetchBlobOnDevice && url.startsWith("/api/nodes/")) {
+    return fetchBlobOnDevice(url, signal);
+  }
+  const response = await fetch(url, { signal, credentials: "same-origin" });
+  if (!response.ok) {
+    throw new APIError(await response.text(), response.status);
+  }
+  const blob = await response.blob();
+  return {
+    blob,
+    contentType: response.headers.get("content-type") || blob.type || "application/octet-stream",
+  };
+}
+
+export function setApiWebSocketFactory(factory: ApiWebSocketFactory | undefined) {
+  apiWebSocketFactory = factory;
+}
+
+export function hasApiWebSocketFactory(): boolean {
+  return apiWebSocketFactory !== undefined;
+}
+
+export function createApiWebSocket(
+  url: string | URL,
+  protocols?: string | string[],
+): WebSocket {
+  const raw = typeof url === "string" ? url : url.toString();
+  if (apiWebSocketFactory) {
+    return apiWebSocketFactory(raw, protocols);
+  }
+  return protocols !== undefined
+    ? new WebSocket(raw, protocols)
+    : new WebSocket(raw);
 }
 export type HttpMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
 
@@ -96,7 +168,7 @@ async function rawApi<T>(
 ): Promise<T> {
   const resolvedMethod = resolveHttpMethod(body, method);
   if (requestOnDevice && path.startsWith("/nodes/")) {
-    return requestOnDevice<T>("/api" + path, resolvedMethod, body);
+    return requestOnDevice<T>("/api" + path, resolvedMethod, body, signal);
   }
   let headers: Record<string, string> | undefined;
   if (typeof document !== "undefined") {

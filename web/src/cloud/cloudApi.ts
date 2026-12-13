@@ -3,6 +3,7 @@ import {
   b64urlEncode,
   devicePoPMessage,
   deviceRegisterMessage,
+  sha256,
   signEd25519,
   utf8Bytes,
   webQRProofMessage,
@@ -66,6 +67,44 @@ export interface WebQRPollResponse {
   session?: CloudSessionTokens;
   entitlements?: CloudEntitlements;
   device?: CloudDevice;
+}
+
+export interface CloudAuthProviderInfo {
+  id: string;
+  name: string;
+  webFlow: boolean;
+  nativeIos?: boolean;
+}
+
+export interface CloudAuthProvidersResponse {
+  emailOtp: boolean;
+  oauth: CloudAuthProviderInfo[];
+}
+
+export interface CloudAuthIdentity {
+  provider: string;
+  email?: string;
+  createdAt: string;
+}
+
+export interface CloudOAuthStartResponse {
+  loginId: string;
+  provider: string;
+  authUrl: string;
+  handoffMode: "redirect" | "poll";
+  pollSecret?: string;
+  expiresAt: string;
+}
+
+export interface CloudOAuthExchangeResponse {
+  status: "pending" | "completed" | "failed" | "expired";
+  intent?: "login" | "link";
+  provider?: string;
+  email?: string;
+  error?: string;
+  account?: CloudAccount;
+  session?: CloudSessionTokens;
+  entitlements?: CloudEntitlements;
 }
 
 export interface CloudConnectTicket {
@@ -211,6 +250,106 @@ export async function verifyEmailOTP(
   return cloudFetch(baseUrl, "POST", "/v1/auth/email/verify", {
     body: { email, code },
   });
+}
+
+export async function generatePKCE(): Promise<{
+  verifier: string;
+  challenge: string;
+}> {
+  const bytes = new Uint8Array(new ArrayBuffer(32));
+  crypto.getRandomValues(bytes);
+  const verifier = b64urlEncode(bytes);
+  const challenge = b64urlEncode(await sha256(utf8Bytes(verifier)));
+  return { verifier, challenge };
+}
+
+export async function getAuthProviders(
+  baseUrl: string,
+  signal?: AbortSignal,
+): Promise<CloudAuthProvidersResponse> {
+  try {
+    return await cloudFetch<CloudAuthProvidersResponse>(
+      baseUrl,
+      "GET",
+      "/v1/auth/providers",
+      { signal },
+    );
+  } catch (err) {
+    if (err instanceof CloudAPIError && err.status === 404) {
+      return { emailOtp: true, oauth: [] };
+    }
+    throw err;
+  }
+}
+
+export async function startOAuthLogin(
+  baseUrl: string,
+  provider: string,
+  params: {
+    clientType: "web" | "desktop" | "cli" | "ios" | "android";
+    handoffMode?: "redirect" | "poll";
+    returnUrl?: string;
+    codeChallenge?: string;
+    intent?: "login" | "link";
+    accessToken?: string;
+  },
+): Promise<CloudOAuthStartResponse> {
+  return cloudFetch<CloudOAuthStartResponse>(
+    baseUrl,
+    "POST",
+    `/v1/auth/oauth/${encodeURIComponent(provider)}/start`,
+    {
+      accessToken: params.accessToken,
+      body: {
+        clientType: params.clientType,
+        handoffMode: params.handoffMode,
+        returnUrl: params.returnUrl,
+        codeChallenge: params.codeChallenge,
+        intent: params.intent ?? "login",
+      },
+    },
+  );
+}
+
+export async function exchangeOAuthCode(
+  baseUrl: string,
+  code: string,
+  codeVerifier: string,
+): Promise<CloudOAuthExchangeResponse> {
+  return cloudFetch<CloudOAuthExchangeResponse>(
+    baseUrl,
+    "POST",
+    "/v1/auth/oauth/exchange",
+    {
+      body: { code, codeVerifier },
+    },
+  );
+}
+
+export async function listAuthIdentities(
+  baseUrl: string,
+  accessToken: string,
+): Promise<CloudAuthIdentity[]> {
+  const res = await cloudFetch<{ identities: CloudAuthIdentity[] }>(
+    baseUrl,
+    "GET",
+    "/v1/auth/identities",
+    { accessToken },
+  );
+  return res.identities ?? [];
+}
+
+export async function unlinkAuthIdentity(
+  baseUrl: string,
+  accessToken: string,
+  provider: string,
+): Promise<void> {
+  await cloudFetch(
+    baseUrl,
+    "DELETE",
+    `/v1/auth/identities/${encodeURIComponent(provider)}`,
+    { accessToken },
+  );
 }
 
 export async function refreshCloudSession(

@@ -14,7 +14,15 @@ import {
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import type RFB from "@novnc/novnc";
-import { APIError, api, apiUrl, getPeerNode, isPeerMode } from "@/api/client";
+import {
+  APIError,
+  api,
+  apiUrl,
+  createApiWebSocket,
+  getPeerNode,
+  hasApiWebSocketFactory,
+  isPeerMode,
+} from "@/api/client";
 import type { ScreenShareStatus } from "@/api/types.gen";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -137,9 +145,10 @@ export default function ScreenSharePanel({
       try {
         const { default: RFBClient } = await import("@novnc/novnc");
         if (cancelled || !containerRef.current) return;
+        const wsUrl = screenWebSocketURL(targetPort);
         const rfb = new RFBClient(
           containerRef.current,
-          screenWebSocketURL(targetPort),
+          hasApiWebSocketFactory() ? createApiWebSocket(wsUrl) : wsUrl,
           { shared: true },
         );
         rfb.viewOnly = viewOnlyRef.current;

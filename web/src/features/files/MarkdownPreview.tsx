@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ImgHTMLAttributes } from "react";
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import {
@@ -7,6 +7,7 @@ import {
   type StreamdownProps,
 } from "streamdown";
 import { apiUrl } from "@/api/client";
+import { useResolvedApiUrl } from "@/api/mediaUrl";
 import type { Root } from "@/api/types.gen";
 import { CodeSnippet } from "@/components/ai-elements/code-block";
 import { MermaidBlock } from "@/components/ai-elements/mermaid-block";
@@ -280,14 +281,7 @@ function MarkdownDocument({
       img: ({ src, alt, node: _node, ...props }) => {
         const source = imageURL(src);
         return source ? (
-          <img
-            {...props}
-            src={source}
-            alt={alt ?? ""}
-            loading="lazy"
-            decoding="async"
-            referrerPolicy="no-referrer"
-          />
+          <ResolvedMarkdownImage {...props} src={source} alt={alt ?? ""} />
         ) : (
           <span className="text-muted-foreground">{alt}</span>
         );
@@ -421,5 +415,26 @@ function MarkdownCarousel({
         </div>
       )}
     </div>
+  );
+}
+
+function ResolvedMarkdownImage({
+  src,
+  alt,
+  ...props
+}: ImgHTMLAttributes<HTMLImageElement> & { src: string; alt: string }) {
+  const resolved = useResolvedApiUrl(src);
+  if (!resolved) {
+    return <span className="text-muted-foreground">{alt}</span>;
+  }
+  return (
+    <img
+      {...props}
+      src={resolved}
+      alt={alt}
+      loading="lazy"
+      decoding="async"
+      referrerPolicy="no-referrer"
+    />
   );
 }

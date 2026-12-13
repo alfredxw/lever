@@ -14,7 +14,7 @@ import {
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import { api, apiUrl, getPeerNode } from "@/api/client";
+import { api, apiUrl, createApiWebSocket, getPeerNode } from "@/api/client";
 import type { BrowserElement } from "@/api/desktop";
 import type { DiscoveredPort } from "@/api/types.gen";
 import { Button } from "@/components/ui/button";
@@ -165,7 +165,7 @@ export default function RemotePreviewPanel({
 
     // Note: apiUrl("/preview/connect") automatically produces "/api/preview/connect"
     // locally and "/api/nodes/{nodeId}/preview/connect" in Peer / Hub mode.
-    const ws = new WebSocket(
+    const ws = createApiWebSocket(
       toWebSocketURL("/preview/connect", {
         url: targetUrl,
         width: String(width),

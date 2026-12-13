@@ -2,7 +2,14 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   b64Encode,
+  b64urlEncode,
+  buildWebE2EEClientTranscript,
+  buildWebE2EEFullTranscript,
+  decodeWebE2EEMuxFrame,
+  decodeWebE2EEWSClose,
   deriveWebE2EEKeys,
+  encodeWebE2EEMuxFrame,
+  encodeWebE2EEWSClose,
   encodeWireFrame,
   endorsementMessage,
   generateBrowserIdentity,
@@ -10,11 +17,15 @@ import {
   openWebE2EEPayload,
   restoreBrowserIdentity,
   sealWebE2EEPayload,
+  sealWebE2EEWireFrame,
   serializeBrowserIdentity,
   signEd25519,
   utf8Bytes,
   verifyEd25519,
   verifyEndorsementChain,
+  WEB_E2EE_FLAG_FIN,
+  WEB_E2EE_FRAME_REQ_HEAD,
+  WEB_E2EE_FRAME_RES_BODY,
   WireFrameDecoder,
 } from "../src/cloud/crypto.ts";
 
@@ -98,7 +109,7 @@ test("Local Ed25519 endorsement chain verification enforces root pinning and 7d 
   assert.equal(wrongPinVerified.size, 0);
 });
 
-test("web-e2ee-v1 ECDH P-256 + HKDF-SHA256 + AES-256-GCM & streaming framing", async () => {
+test("web-e2ee v2 full-transcript ECDH P-256 + HKDF-SHA256 + AES-256-GCM & binary mux framing", async () => {
   const clientEph = await generateEphemeralP256();
   const hostEph = await generateEphemeralP256();
   assert.equal(clientEph.publicKeyRaw.byteLength, 65);
@@ -109,27 +120,86 @@ test("web-e2ee-v1 ECDH P-256 + HKDF-SHA256 + AES-256-GCM & streaming framing", a
   crypto.getRandomValues(clientNonce);
   crypto.getRandomValues(serverNonce);
 
-  const clientKeys = await deriveWebE2EEKeys(clientEph.privateKey, hostEph.publicKeyRaw, clientNonce, serverNonce);
-  const hostKeys = await deriveWebE2EEKeys(hostEph.privateKey, clientEph.publicKeyRaw, clientNonce, serverNonce);
+  const clientTranscript = buildWebE2EEClientTranscript({
+    authMode: "grant",
+    hostId: "host-01",
+    clientEphemeralPub: clientEph.publicKeyB64Url,
+    clientNonce: b64urlEncode(clientNonce),
+    grant: "signed-grant-token",
+  });
+  const fullTranscript = buildWebE2EEFullTranscript(
+    clientTranscript,
+    "space-01",
+    hostEph.publicKeyB64Url,
+    b64urlEncode(serverNonce),
+  );
+  const tamperedTranscript = buildWebE2EEFullTranscript(
+    clientTranscript,
+    "space-02",
+    hostEph.publicKeyB64Url,
+    b64urlEncode(serverNonce),
+  );
 
-  // Client -> Host (c2s)
-  const msg1 = utf8Bytes(JSON.stringify({ type: "req", id: 1, method: "GET", path: "/peer/v1/overview" }));
-  const sealed1 = await sealWebE2EEPayload(clientKeys.c2sKey, 1, msg1);
+  const clientKeys = await deriveWebE2EEKeys(clientEph.privateKey, hostEph.publicKeyRaw, fullTranscript);
+  const hostKeys = await deriveWebE2EEKeys(hostEph.privateKey, clientEph.publicKeyRaw, fullTranscript);
+  const wrongSpaceKeys = await deriveWebE2EEKeys(hostEph.privateKey, clientEph.publicKeyRaw, tamperedTranscript);
+
+  // Client -> Host (c2s) binary mux frame
+  const reqPlain = encodeWebE2EEMuxFrame(
+    WEB_E2EE_FRAME_REQ_HEAD,
+    WEB_E2EE_FLAG_FIN,
+    7,
+    utf8Bytes(JSON.stringify({ method: "GET", path: "/peer/v1/overview" })),
+  );
+  const sealed1 = await sealWebE2EEPayload(clientKeys.c2sKey, 1, reqPlain);
   const opened1 = await openWebE2EEPayload(hostKeys.c2sKey, 1, sealed1);
-  assert.deepEqual(opened1, msg1);
+  const decoded1 = decodeWebE2EEMuxFrame(opened1);
+  assert.equal(decoded1.type, WEB_E2EE_FRAME_REQ_HEAD);
+  assert.equal(decoded1.flags, WEB_E2EE_FLAG_FIN);
+  assert.equal(decoded1.streamId, 7);
+
+  // Full transcript mismatch (e.g. altered spaceId) must produce incompatible keys
+  await assert.rejects(() => openWebE2EEPayload(wrongSpaceKeys.c2sKey, 1, sealed1));
 
   // Out-of-order / replayed seq rejected
   await assert.rejects(() => openWebE2EEPayload(hostKeys.c2sKey, 2, sealed1));
 
-  // Host -> Client (s2c) through split + coalesced WireFrameDecoder chunks
-  const msg2 = utf8Bytes(JSON.stringify({ type: "res", id: 1, status: 200 }));
-  const sealed2 = await sealWebE2EEPayload(hostKeys.s2cKey, 1, msg2);
-  const wire = encodeWireFrame(sealed2);
+  // Single-alloc sealWebE2EEWireFrame + O(N) WireFrameDecoder (fast path, 1-byte split, and coalesced multi-frame batch)
   const decoder = new WireFrameDecoder();
-  assert.deepEqual(decoder.push(wire.slice(0, 2)), []);
-  assert.deepEqual(decoder.push(wire.slice(2, 10)), []);
-  const decodedFrames = decoder.push(wire.slice(10));
-  assert.equal(decodedFrames.length, 1);
-  const opened2 = await openWebE2EEPayload(clientKeys.s2cKey, 1, decodedFrames[0]);
-  assert.deepEqual(opened2, msg2);
+  const batchWires: Uint8Array<ArrayBuffer>[] = [];
+  for (let i = 1; i <= 20; i++) {
+    const chunkPayload = new Uint8Array(new ArrayBuffer(64));
+    chunkPayload.fill(i);
+    const mux = encodeWebE2EEMuxFrame(WEB_E2EE_FRAME_RES_BODY, i === 20 ? WEB_E2EE_FLAG_FIN : 0, 7, chunkPayload);
+    batchWires.push(await sealWebE2EEWireFrame(hostKeys.s2cKey, i, mux));
+  }
+  // Exact single-frame zero-copy fast path
+  const fastDecoded = decoder.push(batchWires[0]);
+  assert.equal(fastDecoded.length, 1);
+  const openedFast = decodeWebE2EEMuxFrame(await openWebE2EEPayload(clientKeys.s2cKey, 1, fastDecoded[0]));
+  assert.equal(openedFast.payload[0], 1);
+
+  // Split 4-byte header across 1-byte pushes + coalesced multi-frame buffer
+  const totalRest = batchWires.slice(1).reduce((sum, b) => sum + b.byteLength, 0);
+  const coalesced = new Uint8Array(new ArrayBuffer(totalRest));
+  let offset = 0;
+  for (const w of batchWires.slice(1)) {
+    coalesced.set(w, offset);
+    offset += w.byteLength;
+  }
+  assert.deepEqual(decoder.push(coalesced.subarray(0, 1)), []);
+  assert.deepEqual(decoder.push(coalesced.subarray(1, 3)), []);
+  assert.deepEqual(decoder.push(coalesced.subarray(3, 10)), []);
+  const restFrames = decoder.push(coalesced.subarray(10));
+  assert.equal(restFrames.length, 19);
+  for (let idx = 0; idx < restFrames.length; idx++) {
+    const seq = idx + 2;
+    const opened = decodeWebE2EEMuxFrame(await openWebE2EEPayload(clientKeys.s2cKey, seq, restFrames[idx]));
+    assert.equal(opened.streamId, 7);
+    assert.equal(opened.payload[0], seq);
+  }
+
+  // WS close code round-trip (preserving Centrifuge 3503 / 3014)
+  const closeDecoded = decodeWebE2EEWSClose(encodeWebE2EEWSClose(3503, "revoked"));
+  assert.deepEqual(closeDecoded, { code: 3503, reason: "revoked" });
 });

@@ -21,6 +21,36 @@ interface PoolEntry {
 
 const pool = new Map<string, PoolEntry>();
 
+export type RealtimeWebSocketCtor = new (
+  url: string,
+  protocols?: string | string[],
+) => WebSocket;
+
+let wsFactory: RealtimeWebSocketCtor | null = null;
+
+/**
+ * Overrides the WebSocket constructor used by Centrifuge (e.g. Cloud Web
+ * `E2EEWebSocket` over the zero-knowledge Blind Relay). Changing the factory
+ * disconnects any pooled clients so a new host session never reuses an old
+ * transport.
+ */
+export function setRealtimeWebSocketFactory(
+  factory: RealtimeWebSocketCtor | null,
+) {
+  if (wsFactory === factory) return;
+  wsFactory = factory;
+  for (const entry of pool.values()) {
+    entry.cleanupWindow();
+    for (const { sub } of entry.subs.values()) {
+      sub.unsubscribe();
+      entry.client.removeSubscription(sub);
+    }
+    entry.subs.clear();
+    entry.client.disconnect();
+  }
+  pool.clear();
+}
+
 export function toWebSocketUrl(httpPath: string): string {
   const url = new URL(httpPath, window.location.href);
   url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
@@ -38,6 +68,7 @@ function acquirePool(wsPath: string): PoolEntry {
   const client = new Centrifuge(wsUrl, {
     minReconnectDelay: 500,
     maxReconnectDelay: 15_000,
+    ...(wsFactory ? { websocket: wsFactory } : {}),
   });
 
   const entry: PoolEntry = {

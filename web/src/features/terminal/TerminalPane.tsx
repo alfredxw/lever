@@ -13,7 +13,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { RotateCcw } from "lucide-react";
 import { toast } from "sonner";
-import { apiUrl } from "@/api/client";
+import { apiUrl, createApiWebSocket } from "@/api/client";
 import { Button } from "@/components/ui/button";
 import { browserAddress } from "@/features/browser/browserAddress";
 import { isMac } from "@/features/settings/shortcuts";
@@ -244,7 +244,7 @@ export default function TerminalPane({
         url.searchParams.set("afterSeq", String(lastSeq));
         url.searchParams.set("generation", generation);
       }
-      const connection = new WebSocket(url);
+      const connection = createApiWebSocket(url);
       socket = connection;
       connection.binaryType = "arraybuffer";
       const active = () => !disposed && socket === connection;

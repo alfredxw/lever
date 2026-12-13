@@ -1,7 +1,8 @@
 import { Download, FileText, Film, Play, RotateCw, X } from "lucide-react";
 import { useContext, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
-import { apiBaseUrl } from "@/api/client";
+import { apiBaseUrl, hasNodeBlobFetcher } from "@/api/client";
+import { downloadApiFile, useResolvedApiUrl } from "@/api/mediaUrl";
 import type { Attachment as FileAttachment } from "@/api/types.gen";
 import {
   Attachment,
@@ -62,6 +63,7 @@ function VideoAttachment({
 }) {
   const { t } = useTranslation();
   const preview = useImagePreview();
+  const resolvedSrc = useResolvedApiUrl(src);
   const [thumbFailed, setThumbFailed] = useState(
     () => !isInlineVideoAttachment(file),
   );
@@ -73,11 +75,11 @@ function VideoAttachment({
       className="attachment-chip attachment-image attachment-video max-w-64"
     >
       <AttachmentMedia variant="image" className="attachment-video-media">
-        {thumbFailed ? (
+        {thumbFailed || !resolvedSrc ? (
           <Film className="size-6 text-muted-foreground" aria-hidden="true" />
         ) : (
           <video
-            src={src}
+            src={resolvedSrc}
             muted
             playsInline
             preload="metadata"
@@ -108,9 +110,9 @@ function VideoAttachment({
           preview.open({
             id: file.id,
             name: file.name,
-            src,
+            src: resolvedSrc ?? src,
             kind: "video",
-            downloadUrl,
+            downloadUrl: resolvedSrc ?? downloadUrl,
           })
         }
       />
@@ -122,6 +124,11 @@ function VideoAttachment({
               download={file.name}
               aria-label={t("files.download")}
               title={t("files.download")}
+              onClick={(event) => {
+                if (!hasNodeBlobFetcher()) return;
+                event.preventDefault();
+                void downloadApiFile(downloadUrl, file.name);
+              }}
             >
               <Download />
             </a>
@@ -242,16 +249,21 @@ export function ImageAttachment({
   children?: ReactNode;
 }) {
   const preview = useImagePreview();
+  const resolvedSrc = useResolvedApiUrl(image.src);
   return (
     <Attachment size="sm" className="attachment-chip attachment-image max-w-64">
       <AttachmentMedia variant="image">
-        <img src={image.src} alt="" loading="lazy" decoding="async" />
+        {resolvedSrc ? (
+          <img src={resolvedSrc} alt="" loading="lazy" decoding="async" />
+        ) : null}
       </AttachmentMedia>
       <AttachmentTrigger
         className="attachment-open"
         aria-label={image.name}
         aria-expanded={preview.file?.id === image.id}
-        onClick={() => preview.open(image)}
+        onClick={() =>
+          preview.open({ ...image, src: resolvedSrc ?? image.src })
+        }
       />
       {children}
     </Attachment>
@@ -350,6 +362,11 @@ export function Attachments({
                       download={file.name}
                       aria-label={t("files.download")}
                       title={t("files.download")}
+                      onClick={(event) => {
+                        if (!hasNodeBlobFetcher()) return;
+                        event.preventDefault();
+                        void downloadApiFile(url, file.name);
+                      }}
                     >
                       <Download />
                     </a>
@@ -368,6 +385,11 @@ export function Attachments({
                       ? t("composer.fileLinkOnly", { name: file.name })
                       : file.name
                   }
+                  onClick={(event) => {
+                    if (!hasNodeBlobFetcher()) return;
+                    event.preventDefault();
+                    void downloadApiFile(url, file.name);
+                  }}
                 />
               </AttachmentTrigger>
             )}

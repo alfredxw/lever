@@ -6,6 +6,7 @@ import {
   Copy,
   ExternalLink,
   KeyRound,
+  Loader2,
   LogOut,
   Radio,
   RefreshCw,
@@ -15,6 +16,12 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "@/api/client";
+import {
+  OAuthProviderButtons,
+  OAuthProviderIcon,
+  oauthProviderLabel,
+  type OAuthProviderDescriptor,
+} from "@/cloud/OAuthProviderButtons";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -65,6 +72,28 @@ interface CloudDeviceView {
   current: boolean;
 }
 
+interface CloudAuthIdentity {
+  provider: string;
+  email?: string;
+  createdAt: string;
+}
+
+interface CloudAuthProvidersResponse {
+  emailOtp: boolean;
+  oauth: OAuthProviderDescriptor[];
+}
+
+interface PendingDesktopOAuth {
+  provider: string;
+  intent: "login" | "link";
+  loginId: string;
+  pollSecret: string;
+  codeVerifier: string;
+  authUrl: string;
+  controlPlaneUrl: string;
+  expiresAt: string;
+}
+
 interface CloudStatus {
   enabled: boolean;
   signedIn: boolean;
@@ -83,6 +112,7 @@ interface CloudStatus {
   policyVersion?: number;
   entitlements?: CloudEntitlements;
   devices?: CloudDeviceView[];
+  identities?: CloudAuthIdentity[];
 }
 
 const ROLE_LABELS: Record<string, string> = {
@@ -103,19 +133,21 @@ function formatBytes(bytes: number): string {
   return `${value >= 10 || idx === 0 ? value.toFixed(0) : value.toFixed(1)} ${units[idx]}`;
 }
 
-export function CloudRelaySection() {
+export function CloudRelaySection({ visible = true }: { visible?: boolean }) {
   const qc = useQueryClient();
 
   const cloudQuery = useQuery({
     queryKey: ["remote", "cloud-status"],
+    enabled: visible,
     queryFn: () => api<CloudStatus>("/remote", { action: "cloud_status" }),
-    refetchInterval: 8000,
+    refetchInterval: visible ? 8000 : false,
   });
 
   const relayQuery = useQuery({
     queryKey: ["remote", "relay-status"],
+    enabled: visible,
     queryFn: () => api<RelayStatus>("/remote", { action: "relay_status" }),
-    refetchInterval: 8000,
+    refetchInterval: visible ? 8000 : false,
   });
 
   // Cloud OTP state
@@ -129,6 +161,28 @@ export function CloudRelaySection() {
   const [recoverInput, setRecoverInput] = useState("");
   const [webQrLink, setWebQrLink] = useState("");
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
+  const [pendingOAuth, setPendingOAuth] = useState<PendingDesktopOAuth | null>(
+    null,
+  );
+  const [startingOAuthProvider, setStartingOAuthProvider] = useState<
+    string | null
+  >(null);
+
+  const effectiveControlPlaneUrl =
+    controlPlaneUrl.trim() || cloudQuery.data?.controlPlaneUrl || "";
+
+  const providersQuery = useQuery({
+    queryKey: ["remote", "cloud-providers", effectiveControlPlaneUrl],
+    queryFn: () =>
+      api<CloudAuthProvidersResponse>("/remote", {
+        action: "cloud_providers",
+        cloud: effectiveControlPlaneUrl
+          ? { controlPlaneUrl: effectiveControlPlaneUrl }
+          : undefined,
+      }),
+    staleTime: 60_000,
+    retry: false,
+  });
 
   // Standalone relay form state
   const [relayExpanded, setRelayExpanded] = useState(false);
@@ -151,6 +205,107 @@ export function CloudRelaySection() {
   const invalidateAll = () => {
     void qc.invalidateQueries({ queryKey: ["remote"] });
     void qc.invalidateQueries({ queryKey: ["nodes"] });
+  };
+
+  // Poll active browser OAuth login/link flow until completed, failed, or expired.
+  useEffect(() => {
+    if (!pendingOAuth) return;
+    let cancelled = false;
+    let inFlight = false;
+
+    const pollOnce = async () => {
+      if (cancelled || inFlight) return;
+      inFlight = true;
+      try {
+        const res = await api<{
+          status: "pending" | "completed" | "failed" | "expired";
+          intent?: "login" | "link";
+          provider?: string;
+          error?: string;
+          recoveryKey?: string;
+        }>("/remote", {
+          action: "cloud_oauth_poll",
+          cloud: {
+            loginId: pendingOAuth.loginId,
+            pollSecret: pendingOAuth.pollSecret,
+            codeVerifier: pendingOAuth.codeVerifier,
+            controlPlaneUrl: pendingOAuth.controlPlaneUrl || undefined,
+          },
+        });
+        if (cancelled) return;
+        if (res.status === "completed") {
+          setPendingOAuth(null);
+          if (res.recoveryKey) {
+            setRecoveryKeyBanner(res.recoveryKey);
+          }
+          toast.success(
+            pendingOAuth.intent === "link"
+              ? `已关联 ${oauthProviderLabel(pendingOAuth.provider)} 登录`
+              : `已通过 ${oauthProviderLabel(pendingOAuth.provider)} 登录 Lever Cloud`,
+          );
+          invalidateAll();
+        } else if (res.status === "failed") {
+          setPendingOAuth(null);
+          toast.error(res.error || "授权登录失败，请重试");
+        } else if (res.status === "expired") {
+          setPendingOAuth(null);
+          toast.error("授权链接已过期，请重新发起登录");
+        }
+      } catch {
+        // Ignore transient polling errors while user finishes browser consent.
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    const timer = window.setInterval(() => {
+      void pollOnce();
+    }, 1500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [pendingOAuth]);
+
+  const startOAuth = async (provider: string, intent: "login" | "link") => {
+    setStartingOAuthProvider(provider);
+    try {
+      const res = await api<{
+        loginId: string;
+        provider: string;
+        authUrl: string;
+        pollSecret: string;
+        codeVerifier: string;
+        expiresAt: string;
+        controlPlaneUrl: string;
+      }>("/remote", {
+        action: "cloud_oauth_start",
+        cloud: {
+          provider,
+          intent,
+          clientType: "desktop",
+          controlPlaneUrl:
+            intent === "login"
+              ? controlPlaneUrl.trim() || undefined
+              : undefined,
+        },
+      });
+      setPendingOAuth({
+        provider: res.provider || provider,
+        intent,
+        loginId: res.loginId,
+        pollSecret: res.pollSecret,
+        codeVerifier: res.codeVerifier,
+        authUrl: res.authUrl,
+        controlPlaneUrl: res.controlPlaneUrl || effectiveControlPlaneUrl,
+        expiresAt: res.expiresAt,
+      });
+      window.open(res.authUrl, "_blank", "noopener,noreferrer");
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setStartingOAuthProvider(null);
+    }
   };
 
   const startOtpMutation = useMutation({
@@ -224,6 +379,8 @@ export function CloudRelaySection() {
           typeof res?.recoveryKey === "string" ? res.recoveryKey : "";
         if (nextKey) setRecoveryKeyBanner(nextKey);
         toast.success("已接管为新的根设备");
+      } else if (action === "cloud_unlink_identity") {
+        toast.success("已解除关联该登录方式");
       } else if (action === "cloud_checkout" || action === "cloud_portal") {
         const url = typeof res?.url === "string" ? res.url : "";
         if (url) {
@@ -293,6 +450,14 @@ export function CloudRelaySection() {
 
   const cloud = cloudQuery.data;
   const relay = relayQuery.data;
+  const oauthProviders = (providersQuery.data?.oauth ?? []).filter(
+    (p) => p.webFlow,
+  );
+  const cloudIdentities = cloud?.identities ?? [];
+  const linkedProviderSet = new Set(cloudIdentities.map((i) => i.provider));
+  const linkableOAuthProviders = oauthProviders.filter(
+    (p) => !linkedProviderSet.has(p.id),
+  );
   const cloudDevices = (cloud?.devices ?? []).filter((d) => !d.revokedAt);
   const entitlements = cloud?.entitlements;
   const usedBytes =
@@ -351,10 +516,84 @@ export function CloudRelaySection() {
                   <Badge variant="outline">端到端加密</Badge>
                 </div>
                 <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
-                  使用邮箱验证码登录即可自动发现名下设备、建立端到端加密盲中继隧道并接收系统推送，云端无法解密任何消息与工作区内容。
+                  {oauthProviders.length > 0
+                    ? "支持第三方账号一键登录或邮箱验证码登录，自动发现名下设备、建立端到端加密盲中继隧道并接收系统推送，云端无法解密任何消息与工作区内容。"
+                    : "使用邮箱验证码登录即可自动发现名下设备、建立端到端加密盲中继隧道并接收系统推送，云端无法解密任何消息与工作区内容。"}
                 </p>
               </div>
             </div>
+
+            {pendingOAuth && pendingOAuth.intent === "login" && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/40 px-3 py-2.5 text-xs">
+                <div className="flex items-center gap-2 text-foreground">
+                  <Loader2 className="size-3.5 animate-spin text-muted-foreground" />
+                  <span>
+                    请在浏览器中完成 {oauthProviderLabel(pendingOAuth.provider)}{" "}
+                    授权…
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() =>
+                      window.open(
+                        pendingOAuth.authUrl,
+                        "_blank",
+                        "noopener,noreferrer",
+                      )
+                    }
+                  >
+                    <ExternalLink data-icon="inline-start" />
+                    打开浏览器
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    onClick={() =>
+                      void copyText(pendingOAuth.authUrl, "已复制授权链接")
+                    }
+                  >
+                    <Copy data-icon="inline-start" />
+                    复制链接
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => setPendingOAuth(null)}
+                  >
+                    取消
+                  </Button>
+                </div>
+              </div>
+            )}
+
+            {oauthProviders.length > 0 && (
+              <>
+                <OAuthProviderButtons
+                  providers={oauthProviders}
+                  layout="row"
+                  activeProvider={
+                    startingOAuthProvider ??
+                    (pendingOAuth?.intent === "login"
+                      ? pendingOAuth.provider
+                      : null)
+                  }
+                  disabled={
+                    startOtpMutation.isPending || verifyOtpMutation.isPending
+                  }
+                  onSelect={(provider) => void startOAuth(provider, "login")}
+                />
+                <div className="flex items-center gap-3 text-[11.5px] text-muted-foreground">
+                  <span className="h-px flex-1 bg-border" />
+                  <span>或使用邮箱验证码</span>
+                  <span className="h-px flex-1 bg-border" />
+                </div>
+              </>
+            )}
 
             <div className="flex flex-wrap items-center gap-2">
               <Input
@@ -648,6 +887,101 @@ export function CloudRelaySection() {
                 </div>
               </SettingsRow>
             ))}
+
+            {(cloudIdentities.length > 0 || linkableOAuthProviders.length > 0) && (
+              <SettingsRow
+                title="已关联登录方式"
+                description="绑定多个登录方式后，可在各端免收验证码一键登录，也便于将 Apple 隐藏邮箱绑定至当前账号。"
+              >
+                <div className="flex flex-wrap items-center justify-end gap-1.5">
+                  {cloudIdentities.map((id) => (
+                    <span
+                      key={`${id.provider}-${id.email ?? ""}`}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-border bg-background px-2 py-1 text-xs"
+                    >
+                      <OAuthProviderIcon
+                        provider={id.provider}
+                        className="size-3.5 shrink-0"
+                      />
+                      <span>{oauthProviderLabel(id.provider)}</span>
+                      {cloudIdentities.length > 1 && (
+                        <button
+                          type="button"
+                          className="ml-0.5 text-muted-foreground transition-colors hover:text-destructive"
+                          disabled={cloudActionMutation.isPending}
+                          onClick={() =>
+                            cloudActionMutation.mutate({
+                              action: "cloud_unlink_identity",
+                              cloud: { provider: id.provider },
+                            })
+                          }
+                          aria-label={`解绑 ${oauthProviderLabel(id.provider)}`}
+                        >
+                          ×
+                        </button>
+                      )}
+                    </span>
+                  ))}
+                  {linkableOAuthProviders.map((p) => (
+                    <Button
+                      key={p.id}
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={
+                        Boolean(startingOAuthProvider) ||
+                        Boolean(pendingOAuth) ||
+                        cloudActionMutation.isPending
+                      }
+                      onClick={() => void startOAuth(p.id, "link")}
+                    >
+                      <OAuthProviderIcon
+                        provider={p.id}
+                        className="size-3.5 shrink-0"
+                      />
+                      关联 {p.name || oauthProviderLabel(p.id)}
+                    </Button>
+                  ))}
+                </div>
+              </SettingsRow>
+            )}
+
+            {pendingOAuth && pendingOAuth.intent === "link" && (
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border bg-muted/40 px-4 py-2.5 text-xs">
+                <div className="flex items-center gap-2 text-foreground">
+                  <Loader2 className="size-3.5 animate-spin text-muted-foreground" />
+                  <span>
+                    请在浏览器中完成 {oauthProviderLabel(pendingOAuth.provider)}{" "}
+                    关联授权…
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() =>
+                      window.open(
+                        pendingOAuth.authUrl,
+                        "_blank",
+                        "noopener,noreferrer",
+                      )
+                    }
+                  >
+                    <ExternalLink data-icon="inline-start" />
+                    打开浏览器
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => setPendingOAuth(null)}
+                  >
+                    取消
+                  </Button>
+                </div>
+              </div>
+            )}
 
             <SettingsRow
               title="注销 Lever Cloud 账号"
