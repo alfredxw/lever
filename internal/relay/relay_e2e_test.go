@@ -585,3 +585,350 @@ func TestStandaloneModeAndEncryptedDropbox(t *testing.T) {
 	}
 	delResp.Body.Close()
 }
+
+func TestDialConnectWS_SurvivesDialCtxCancelAndReusesHTTPPool(t *testing.T) {
+	relay.ResetTransportHints()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	const secret = "ws-ctx-lifecycle-secret-0123456789"
+	rl, err := relay.New(relay.Config{Mode: relay.ModeStandalone, Secret: secret})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rl.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer rl.Shutdown(context.Background())
+
+	srv := httptest.NewServer(rl.Handler())
+	defer srv.Close()
+
+	hostID := uuid.NewString()
+	clientID := uuid.NewString()
+	hc, err := relay.DialHost(ctx, relay.DialOptions{
+		Endpoint: srv.URL,
+		Ticket:   secret,
+		DeviceID: hostID,
+	})
+	if err != nil {
+		t.Fatalf("DialHost: %v", err)
+	}
+	defer hc.Close()
+	go hc.RunControlLoop(ctx, nil)
+
+	// Serve a plain HTTP/1.1 Keep-Alive server directly over accepted relay streams.
+	ln := &chanListener{conns: make(chan net.Conn, 16), closed: make(chan struct{})}
+	go func() {
+		defer ln.Close()
+		for {
+			raw, err := hc.AcceptRawStream()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				inc, err := relay.ReadIncomingStream(c)
+				if err != nil {
+					return
+				}
+				select {
+				case ln.conns <- inc.Conn:
+				case <-ln.closed:
+					_ = inc.Conn.Close()
+				}
+			}(raw)
+		}
+	}()
+	var reqCount atomic.Int32
+	httpSrv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := reqCount.Add(1)
+		fmt.Fprintf(w, "ok-%d", n)
+	})}
+	go func() { _ = httpSrv.Serve(ln) }()
+	defer httpSrv.Close()
+
+	// 1. Cancelling the dial ctx right after DialConnect (as gorilla/websocket's
+	// HandshakeTimeout defer cancel() does) must NOT kill the returned net.Conn.
+	dialCtx, dialCancel := context.WithTimeout(ctx, 5*time.Second)
+	rawConn, err := relay.DialConnect(dialCtx, relay.DialOptions{
+		Endpoint:     srv.URL,
+		Ticket:       secret,
+		DeviceID:     clientID,
+		TargetHostID: hostID,
+	})
+	dialCancel()
+	if err != nil {
+		t.Fatalf("DialConnect WS: %v", err)
+	}
+	if _, err := io.WriteString(rawConn, "GET /ping HTTP/1.1\r\nHost: relay.local\r\nConnection: close\r\n\r\n"); err != nil {
+		t.Fatalf("write after dialCancel failed: %v", err)
+	}
+	respBytes, err := io.ReadAll(rawConn)
+	_ = rawConn.Close()
+	if err != nil || !bytes.Contains(respBytes, []byte("ok-1")) {
+		t.Fatalf("read after dialCancel failed: err=%v body=%q", err, string(respBytes))
+	}
+
+	// 2. Pooled http.Transport reusing the Relay WS connection across requests
+	// whose per-request contexts are cancelled immediately after each response.
+	var dialCount atomic.Int32
+	tr := &http.Transport{
+		MaxIdleConns:        4,
+		MaxIdleConnsPerHost: 4,
+		IdleConnTimeout:     60 * time.Second,
+		DialContext: func(dCtx context.Context, _, _ string) (net.Conn, error) {
+			dialCount.Add(1)
+			return relay.DialConnect(dCtx, relay.DialOptions{
+				Endpoint:     srv.URL,
+				Ticket:       secret,
+				DeviceID:     clientID,
+				TargetHostID: hostID,
+			})
+		},
+	}
+	defer tr.CloseIdleConnections()
+	httpCli := &http.Client{Transport: tr}
+
+	for i := 2; i <= 3; i++ {
+		rCtx, rCancel := context.WithTimeout(ctx, 3*time.Second)
+		req, _ := http.NewRequestWithContext(rCtx, http.MethodGet, "http://relay-peer.invalid/check", nil)
+		resp, err := httpCli.Do(req)
+		if err != nil {
+			rCancel()
+			t.Fatalf("pooled request #%d failed: %v", i, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		rCancel()
+		want := fmt.Sprintf("ok-%d", i)
+		if string(body) != want {
+			t.Fatalf("pooled request #%d body=%q want %q", i, string(body), want)
+		}
+	}
+	if got := dialCount.Load(); got != 1 {
+		t.Fatalf("expected HTTP Keep-Alive pool to reuse 1 Relay WS connection, got %d dials", got)
+	}
+}
+
+type chanListener struct {
+	conns  chan net.Conn
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (l *chanListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.conns:
+		return c, nil
+	case <-l.closed:
+		return nil, net.ErrClosed
+	}
+}
+func (l *chanListener) Close() error {
+	l.once.Do(func() { close(l.closed) })
+	return nil
+}
+func (l *chanListener) Addr() net.Addr {
+	return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)}
+}
+
+func TestDialConnect_UDPBlackholeFastFallbackAndOfflineTicketPreserved(t *testing.T) {
+	relay.ResetTransportHints()
+	defer relay.ResetTransportHints()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	getCert, tlsPin, err := relay.SelfSignedTLS(filepath.Join(t.TempDir(), "relay-tls.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rl, err := relay.New(relay.Config{
+		Mode:        relay.ModeCloud,
+		RelayID:     "test-1",
+		SigningKeys: map[string]ed25519.PublicKey{"k1": pub},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rl.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer rl.Shutdown(context.Background())
+
+	tcpLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpSrv := &http.Server{Handler: rl.Handler()}
+	go func() {
+		_ = httpSrv.Serve(tls.NewListener(tcpLn, &tls.Config{
+			MinVersion:     tls.VersionTLS12,
+			GetCertificate: getCert,
+		}))
+	}()
+	defer httpSrv.Close()
+	relayBaseURL := "https://" + tcpLn.Addr().String()
+
+	// Real QUIC listener on an ephemeral UDP port.
+	quicReady := make(chan int, 1)
+	go func() {
+		_ = rl.ServeQUIC(ctx, "127.0.0.1:0", &tls.Config{
+			MinVersion:     tls.VersionTLS13,
+			GetCertificate: getCert,
+		})
+	}()
+	go func() {
+		for {
+			resp, err := p.PinnedClient(tlsPin).Get(relayBaseURL + "/relay/v1/health")
+			if err == nil {
+				var h struct {
+					QUICPort int `json:"quicPort"`
+				}
+				_ = json.NewDecoder(resp.Body).Decode(&h)
+				resp.Body.Close()
+				if h.QUICPort > 0 {
+					quicReady <- h.QUICPort
+					return
+				}
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+	}()
+	realQUICPort := <-quicReady
+
+	// Blackhole UDP socket (receives packets and never responds, simulating UDP-blocked Wi-Fi).
+	blackholeUDP, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blackholeUDP.Close()
+	blackholePort := blackholeUDP.LocalAddr().(*net.UDPAddr).Port
+
+	accountID := "acc-" + uuid.NewString()
+	hostID := uuid.NewString()
+	clientID := uuid.NewString()
+	mint := func(action, sub, target string) string {
+		tok, err := relay.MintTicket(priv, "k1", relay.TicketClaims{
+			Issuer:       "https://cloud.test",
+			Subject:      sub,
+			AccountID:    accountID,
+			Action:       action,
+			TargetHostID: target,
+			Protocol:     relay.ProtocolMTLS,
+			RelayID:      "test-1",
+			JWTID:        uuid.NewString(),
+			IssuedAt:     time.Now().UTC().Unix(),
+			ExpiresAt:    time.Now().UTC().Add(5 * time.Minute).Unix(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tok
+	}
+
+	// 1. Offline host over QUIC must return ConnectError(503) and NOT consume single-use jti.
+	offlineTok := mint(relay.ActionConnect, clientID, hostID)
+	_, err = relay.DialConnect(ctx, relay.DialOptions{
+		Endpoint:     relayBaseURL,
+		QUICPort:     realQUICPort,
+		Ticket:       offlineTok,
+		TargetHostID: hostID,
+		TLSConfig:    p.PinnedTLSConfig(tlsPin),
+	})
+	var connErr relay.ConnectError
+	if !errors.As(err, &connErr) || connErr.Status != http.StatusServiceUnavailable {
+		t.Fatalf("expected ConnectError(503) for offline host, got %T: %v", err, err)
+	}
+
+	// Bring host online and verify the unspent ticket still succeeds!
+	hc, err := relay.DialHost(ctx, relay.DialOptions{
+		Endpoint:  relayBaseURL,
+		QUICPort:  realQUICPort,
+		Ticket:    mint(relay.ActionHost, hostID, ""),
+		TLSConfig: p.PinnedTLSConfig(tlsPin),
+	})
+	if err != nil {
+		t.Fatalf("DialHost: %v", err)
+	}
+	defer hc.Close()
+	go hc.RunControlLoop(ctx, nil)
+	go func() {
+		for {
+			inc, err := hc.AcceptStream()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_, _ = io.Copy(c, c)
+			}(inc.Conn)
+		}
+	}()
+
+	c1, err := relay.DialConnect(ctx, relay.DialOptions{
+		Endpoint:     relayBaseURL,
+		QUICPort:     realQUICPort,
+		Ticket:       offlineTok,
+		TargetHostID: hostID,
+		TLSConfig:    p.PinnedTLSConfig(tlsPin),
+	})
+	if err != nil {
+		t.Fatalf("expected unspent ticket after 503 to succeed once host is online, got: %v", err)
+	}
+	_ = c1.Close()
+
+	// Replaying the now-spent ticket must fail with AuthError(401).
+	_, err = relay.DialConnect(ctx, relay.DialOptions{
+		Endpoint:     relayBaseURL,
+		QUICPort:     realQUICPort,
+		Ticket:       offlineTok,
+		TargetHostID: hostID,
+		TLSConfig:    p.PinnedTLSConfig(tlsPin),
+	})
+	var authErr relay.AuthError
+	if !errors.As(err, &authErr) || authErr.Status != http.StatusUnauthorized {
+		t.Fatalf("expected AuthError(401) on replayed spent ticket, got %T: %v", err, err)
+	}
+
+	// 2. UDP blackhole with 3.5s probe budget must fail over to WS in <1.5s,
+	// and subsequent dial on the same network hits negative cache (<300ms).
+	probeCtx1, probeCancel1 := context.WithTimeout(ctx, 3500*time.Millisecond)
+	start1 := time.Now()
+	cFB1, err := relay.DialConnect(probeCtx1, relay.DialOptions{
+		Endpoint:     relayBaseURL,
+		QUICPort:     blackholePort,
+		Ticket:       mint(relay.ActionConnect, clientID, hostID),
+		TargetHostID: hostID,
+		TLSConfig:    p.PinnedTLSConfig(tlsPin),
+	})
+	elapsed1 := time.Since(start1)
+	probeCancel1()
+	if err != nil {
+		t.Fatalf("UDP blackhole 1st dial failed (budget exceeded?): %v (took %v)", err, elapsed1)
+	}
+	_ = cFB1.Close()
+	if elapsed1 > 1500*time.Millisecond {
+		t.Fatalf("expected fast QUIC->WS failover (<1.5s), took %v", elapsed1)
+	}
+
+	probeCtx2, probeCancel2 := context.WithTimeout(ctx, 3500*time.Millisecond)
+	start2 := time.Now()
+	cFB2, err := relay.DialConnect(probeCtx2, relay.DialOptions{
+		Endpoint:     relayBaseURL,
+		QUICPort:     blackholePort,
+		Ticket:       mint(relay.ActionConnect, clientID, hostID),
+		TargetHostID: hostID,
+		TLSConfig:    p.PinnedTLSConfig(tlsPin),
+	})
+	elapsed2 := time.Since(start2)
+	probeCancel2()
+	if err != nil {
+		t.Fatalf("UDP blackhole 2nd dial failed: %v", err)
+	}
+	_ = cFB2.Close()
+	if elapsed2 > 350*time.Millisecond {
+		t.Fatalf("expected 2nd dial to skip QUIC via negative cache (<350ms), took %v", elapsed2)
+	}
+}

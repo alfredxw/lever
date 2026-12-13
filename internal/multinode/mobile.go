@@ -29,6 +29,7 @@ type MobileDirectory struct {
 	OnRevoked func(p.ClientState)
 	mu        sync.RWMutex
 	nodes     map[string]*Node
+	refreshed bool
 }
 
 func (d *MobileDirectory) Refresh(ctx context.Context, accounts Accounts, lan *lanclient.Client, hub []p.Device) []p.Device {
@@ -70,6 +71,7 @@ func (d *MobileDirectory) Refresh(ctx context.Context, accounts Accounts, lan *l
 		}
 	}
 	d.nodes = next
+	d.refreshed = true
 	d.mu.Unlock()
 	var (
 		wg           sync.WaitGroup
@@ -132,7 +134,15 @@ func (d *MobileDirectory) Refresh(ctx context.Context, accounts Accounts, lan *l
 	}
 	return result
 }
-func (d *MobileDirectory) Clear() { d.mu.Lock(); d.nodes = nil; d.mu.Unlock() }
+func (d *MobileDirectory) Clear() { d.mu.Lock(); d.nodes = nil; d.refreshed = false; d.mu.Unlock() }
+
+// HasRefreshed reports whether the directory has completed at least one Refresh
+// in the current process lifetime (false on cold start before /devices returns).
+func (d *MobileDirectory) HasRefreshed() bool {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return d.refreshed
+}
 
 // HasOfflineDirect reports whether any tracked direct LAN peer currently lacks
 // an active route, so foreground resume or manual refresh can force rediscovery.

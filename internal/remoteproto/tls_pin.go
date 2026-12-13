@@ -74,6 +74,7 @@ func PinnedTLSConfig(pin string) *tls.Config {
 	return &tls.Config{
 		MinVersion:         tls.VersionTLS12,
 		InsecureSkipVerify: true,
+		ClientSessionCache: hubTLSSessionCache,
 		VerifyConnection: func(cs tls.ConnectionState) error {
 			return VerifyPinnedPeerCert(cs, pin)
 		},
@@ -101,8 +102,14 @@ func PinnedTransport(pin string) *http.Transport {
 		}
 	}
 	tr := &http.Transport{
-		Proxy:           http.ProxyFromEnvironment,
-		TLSClientConfig: PinnedTLSConfig(pin),
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           HubDialContext,
+		MaxIdleConns:          32,
+		MaxIdleConnsPerHost:   12,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   8 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		TLSClientConfig:       PinnedTLSConfig(pin),
 	}
 	pinnedTransports[pin] = tr
 	return tr

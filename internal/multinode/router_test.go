@@ -15,6 +15,8 @@ import (
 	"mime/multipart"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -212,5 +214,366 @@ func TestHasOfflineNodeAndEncodePeerAttachmentUpload(t *testing.T) {
 	}
 	if _, _, err := encodePeerAttachmentUpload(`{"name":"a.png","data":"***not-base64***"}`); err == nil {
 		t.Fatal("expected error for invalid base64 payload")
+	}
+}
+
+func makeHubProbeTarget(t *testing.T, hostID string, hostPub ed25519.PublicKey, hubOrigin string, dualLAN *p.ClientState) Target {
+	t.Helper()
+	_, ctrlPriv, _ := ed25519.GenerateKey(rand.Reader)
+	hubPub, _, _ := ed25519.GenerateKey(rand.Reader)
+	ctrlID := p.NewID()
+	spaceID := "space-probe"
+	hubState := p.ClientState{
+		Origin: hubOrigin,
+		Key:    ctrlPriv,
+		Membership: p.Membership{
+			Hub:      p.Identity{ID: "hub-1", PublicKey: hubPub},
+			SpaceID:  spaceID,
+			UserID:   "user-1",
+			DeviceID: ctrlID,
+			Role:     p.Controller,
+			Token:    "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG",
+		},
+	}
+	return Target{
+		Info: p.Device{
+			Identity: p.Identity{ID: hostID, PublicKey: hostPub},
+			SpaceID:  spaceID,
+			Name:     "Studio Mac",
+			Platform: "darwin",
+			Role:     p.Workstation,
+			Online:   true,
+			Node: &p.NodeDescriptor{
+				NodeID:                hostID,
+				PublicKey:             hostPub,
+				Name:                  "Studio Mac",
+				Platform:              "darwin",
+				ProtocolVersion:       p.Version,
+				MinCompatibleProtocol: p.Version,
+				Features:              []string{p.FeaturePeer, p.FeatureHealth},
+				AccessLevel:           p.AccessWorkspace,
+				Online:                true,
+			},
+		},
+		Hub: &hubState,
+		LAN: dualLAN,
+	}
+}
+
+func TestNodeProbeFastHubFailoverWhenLANStalls(t *testing.T) {
+	hostID := p.NewID()
+	hostPub, _, _ := ed25519.GenerateKey(rand.Reader)
+
+	var healthCalls atomic.Int32
+	hubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/spaces/space-probe/nodes/"+hostID+"/health" {
+			healthCalls.Add(1)
+			_, _ = w.Write([]byte("true"))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer hubSrv.Close()
+
+	var lanCanceled atomic.Bool
+	lan := &lanclient.Client{
+		DiscoverAddrs: func(ctx context.Context, _ string) ([]string, error) {
+			<-ctx.Done()
+			lanCanceled.Store(true)
+			return nil, ctx.Err()
+		},
+	}
+	n := New(makeHubProbeTarget(t, hostID, hostPub, hubSrv.URL, nil), lan)
+	n.hubLANFastBudget = 120 * time.Millisecond
+
+	start := time.Now()
+	n.Probe(t.Context())
+	elapsed := time.Since(start)
+
+	st := n.Status()
+	if !st.Online || st.Route != "hub" {
+		t.Fatalf("expected online hub route, got %+v", st)
+	}
+	if healthCalls.Load() != 1 {
+		t.Fatalf("expected 1 Hub /health call, got %d", healthCalls.Load())
+	}
+	if elapsed > 450*time.Millisecond {
+		t.Fatalf("expected fast Hub failover (<450ms), took %v", elapsed)
+	}
+	deadline := time.Now().Add(200 * time.Millisecond)
+	for !lanCanceled.Load() && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !lanCanceled.Load() {
+		t.Fatal("expected stalling LAN probe to be canceled once fast budget expired")
+	}
+}
+
+func TestNodeProbeLANWinsFastAndCancelsSlowHubHealth(t *testing.T) {
+	hostID := p.NewID()
+	hostPub, hostPriv, _ := ed25519.GenerateKey(rand.Reader)
+	ctrlPub, ctrlPriv, _ := ed25519.GenerateKey(rand.Reader)
+	ctrlID := p.NewID()
+
+	sn, _ := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	leaf := x509.Certificate{
+		SerialNumber: sn,
+		NotBefore:    time.Now().Add(-time.Minute),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, _ := x509.CreateCertificate(rand.Reader, &leaf, &leaf, hostPub, hostPriv)
+	tlsLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lanSrv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(p.Device{
+			Identity: p.Identity{ID: hostID, PublicKey: hostPub},
+			SpaceID:  hostID,
+			Name:     "Studio Mac",
+			Platform: "darwin",
+			Role:     p.Workstation,
+			Online:   true,
+			Node: &p.NodeDescriptor{
+				NodeID:                hostID,
+				PublicKey:             hostPub,
+				Name:                  "Studio Mac",
+				Platform:              "darwin",
+				ProtocolVersion:       p.Version,
+				MinCompatibleProtocol: p.Version,
+				Features:              []string{p.FeaturePeer},
+				AccessLevel:           p.AccessWorkspace,
+				Online:                true,
+			},
+		})
+	})}
+	go lanSrv.Serve(tls.NewListener(tlsLn, &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: hostPriv}},
+	}))
+	defer lanSrv.Close()
+
+	var hubCanceled atomic.Bool
+	hubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+			hubCanceled.Store(true)
+		case <-time.After(600 * time.Millisecond):
+			_, _ = w.Write([]byte("true"))
+		}
+	}))
+	defer hubSrv.Close()
+
+	hostIdent := p.Identity{ID: hostID, PublicKey: hostPub}
+	grant := p.IssueGrant(p.Grant{
+		HubID:      hostID,
+		SpaceID:    hostID,
+		UserID:     "local",
+		Controller: p.Identity{ID: ctrlID, PublicKey: ctrlPub},
+		Host:       hostIdent,
+		Policy:     1,
+		Expires:    time.Now().Unix() - 1,
+	}, hostPriv)
+	dualLAN := p.ClientState{
+		Direct:      true,
+		LANAddr:     tlsLn.Addr().String(),
+		DirectGrant: grant,
+		Key:         ctrlPriv,
+		Membership: p.Membership{
+			Hub:      hostIdent,
+			SpaceID:  hostID,
+			UserID:   "local",
+			DeviceID: ctrlID,
+			Role:     p.Controller,
+		},
+	}
+
+	lan := &lanclient.Client{
+		DiscoverAddrs: func(ctx context.Context, _ string) ([]string, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+	}
+	n := New(makeHubProbeTarget(t, hostID, hostPub, hubSrv.URL, &dualLAN), lan)
+	n.hubLANFastBudget = 200 * time.Millisecond
+
+	start := time.Now()
+	n.Probe(t.Context())
+	elapsed := time.Since(start)
+
+	st := n.Status()
+	if !st.Online || st.Route != "lan" {
+		t.Fatalf("expected online lan route, got %+v", st)
+	}
+	if elapsed > 300*time.Millisecond {
+		t.Fatalf("expected LAN to win immediately without waiting on slow Hub /health, took %v", elapsed)
+	}
+	deadline := time.Now().Add(250 * time.Millisecond)
+	for !hubCanceled.Load() && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !hubCanceled.Load() {
+		t.Fatal("expected slow Hub /health to be canceled after LAN won")
+	}
+}
+
+func TestNodeProbeHubOnlineSkipsRelayFallbackOnDualPairedHost(t *testing.T) {
+	hostID := p.NewID()
+	hostPub, hostPriv, _ := ed25519.GenerateKey(rand.Reader)
+	ctrlPub, ctrlPriv, _ := ed25519.GenerateKey(rand.Reader)
+	ctrlID := p.NewID()
+
+	hubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/spaces/space-probe/nodes/"+hostID+"/health" {
+			_, _ = w.Write([]byte("true"))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer hubSrv.Close()
+
+	hostIdent := p.Identity{ID: hostID, PublicKey: hostPub}
+	grant := p.IssueGrant(p.Grant{
+		HubID:      hostID,
+		SpaceID:    hostID,
+		UserID:     "local",
+		Controller: p.Identity{ID: ctrlID, PublicKey: ctrlPub},
+		Host:       hostIdent,
+		Policy:     1,
+		Expires:    time.Now().Unix() - 1,
+	}, hostPriv)
+	dualLAN := p.ClientState{
+		Direct:      true,
+		LANAddr:     "192.0.2.99:4779",
+		DirectGrant: grant,
+		Key:         ctrlPriv,
+		Membership: p.Membership{
+			Hub:      hostIdent,
+			SpaceID:  hostID,
+			UserID:   "local",
+			DeviceID: ctrlID,
+			Role:     p.Controller,
+		},
+	}
+
+	var relayDialed atomic.Int32
+	lan := &lanclient.Client{
+		DiscoverAddrs: func(ctx context.Context, _ string) ([]string, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+		CanDialRelay: func(string) bool { return true },
+		DialCustom: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			relayDialed.Add(1)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+	}
+	n := New(makeHubProbeTarget(t, hostID, hostPub, hubSrv.URL, &dualLAN), lan)
+	n.hubLANFastBudget = 100 * time.Millisecond
+
+	n.Probe(t.Context())
+	st := n.Status()
+	if !st.Online || st.Route != "hub" {
+		t.Fatalf("expected hub route, got %+v", st)
+	}
+	if relayDialed.Load() != 0 {
+		t.Fatalf("expected Blind Relay to be skipped when Hub is online, got %d calls", relayDialed.Load())
+	}
+}
+
+func TestNodeProbeHubFailureAllowsLANRescueBeyondFastBudget(t *testing.T) {
+	hostID := p.NewID()
+	hostPub, hostPriv, _ := ed25519.GenerateKey(rand.Reader)
+	ctrlPub, ctrlPriv, _ := ed25519.GenerateKey(rand.Reader)
+	ctrlID := p.NewID()
+
+	sn, _ := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	leaf := x509.Certificate{
+		SerialNumber: sn,
+		NotBefore:    time.Now().Add(-time.Minute),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, _ := x509.CreateCertificate(rand.Reader, &leaf, &leaf, hostPub, hostPriv)
+	tlsLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lanSrv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(p.Device{
+			Identity: p.Identity{ID: hostID, PublicKey: hostPub},
+			SpaceID:  hostID,
+			Name:     "Studio Mac",
+			Platform: "darwin",
+			Role:     p.Workstation,
+			Online:   true,
+			Node: &p.NodeDescriptor{
+				NodeID:                hostID,
+				PublicKey:             hostPub,
+				Name:                  "Studio Mac",
+				Platform:              "darwin",
+				ProtocolVersion:       p.Version,
+				MinCompatibleProtocol: p.Version,
+				Features:              []string{p.FeaturePeer},
+				AccessLevel:           p.AccessWorkspace,
+				Online:                true,
+			},
+		})
+	})}
+	go lanSrv.Serve(tls.NewListener(tlsLn, &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: hostPriv}},
+	}))
+	defer lanSrv.Close()
+
+	hubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "offline", http.StatusServiceUnavailable)
+	}))
+	defer hubSrv.Close()
+
+	hostIdent := p.Identity{ID: hostID, PublicKey: hostPub}
+	grant := p.IssueGrant(p.Grant{
+		HubID:      hostID,
+		SpaceID:    hostID,
+		UserID:     "local",
+		Controller: p.Identity{ID: ctrlID, PublicKey: ctrlPub},
+		Host:       hostIdent,
+		Policy:     1,
+		Expires:    time.Now().Unix() - 1,
+	}, hostPriv)
+	dualLAN := p.ClientState{
+		Direct:      true,
+		DirectGrant: grant,
+		Key:         ctrlPriv,
+		Membership: p.Membership{
+			Hub:      hostIdent,
+			SpaceID:  hostID,
+			UserID:   "local",
+			DeviceID: ctrlID,
+			Role:     p.Controller,
+		},
+	}
+
+	lan := &lanclient.Client{
+		DiscoverAddrs: func(ctx context.Context, _ string) ([]string, error) {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(160 * time.Millisecond):
+				return []string{tlsLn.Addr().String()}, nil
+			}
+		},
+	}
+	n := New(makeHubProbeTarget(t, hostID, hostPub, hubSrv.URL, &dualLAN), lan)
+	n.hubLANFastBudget = 50 * time.Millisecond
+
+	n.Probe(t.Context())
+	st := n.Status()
+	if !st.Online || st.Route != "lan" {
+		t.Fatalf("expected LAN rescue when Hub /health fails, got %+v", st)
 	}
 }

@@ -2,6 +2,7 @@ package remoteproto
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
@@ -96,9 +97,27 @@ type QUICAuthReply struct {
 	Error   string `json:"error,omitempty"`
 }
 
-var rootCAPool *x509.CertPool
+var (
+	rootCAPool         *x509.CertPool
+	hubTLSSessionCache = tls.NewLRUClientSessionCache(64)
+	hubDialer          = &net.Dialer{
+		Timeout:       10 * time.Second,
+		KeepAlive:     30 * time.Second,
+		FallbackDelay: 150 * time.Millisecond,
+	}
+)
 
-var Client = &http.Client{Timeout: 20 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+// HubDialContext dials Hub TCP endpoints with a fast IPv6->IPv4 Happy Eyeballs
+// fallback delay (150ms) and keepalive tuned for mobile networks.
+func HubDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	return hubDialer.DialContext(ctx, network, addr)
+}
+
+var Client = &http.Client{
+	Timeout:       20 * time.Second,
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	Transport:     HubTransport(),
+}
 
 func init() {
 	if ca := os.Getenv("LEVER_CA_CERT"); ca != "" {
@@ -134,16 +153,24 @@ func ConfigureRootCA(pemPath string) error {
 func RootCAs() *x509.CertPool { return rootCAPool }
 
 func HubTLSConfig() *tls.Config {
-	if rootCAPool == nil {
-		return nil
+	return &tls.Config{
+		MinVersion:         tls.VersionTLS12,
+		RootCAs:            rootCAPool,
+		ClientSessionCache: hubTLSSessionCache,
 	}
-	return &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: rootCAPool}
 }
 
 func HubTransport() *http.Transport {
 	return &http.Transport{
-		Proxy:           http.ProxyFromEnvironment,
-		TLSClientConfig: HubTLSConfig(),
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           HubDialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          32,
+		MaxIdleConnsPerHost:   12,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   8 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		TLSClientConfig:       HubTLSConfig(),
 	}
 }
 

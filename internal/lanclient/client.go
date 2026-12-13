@@ -26,6 +26,19 @@ const (
 	defaultLANFastFallbackTimeout = 450 * time.Millisecond
 )
 
+type disableRelayFallbackKey struct{}
+
+// WithDisableRelayFallback disables automatic Blind Relay fallback for a single
+// LAN probe when an online Hub route is already available as the fast fallback.
+func WithDisableRelayFallback(ctx context.Context) context.Context {
+	return context.WithValue(ctx, disableRelayFallbackKey{}, true)
+}
+
+func relayFallbackDisabled(ctx context.Context) bool {
+	v, _ := ctx.Value(disableRelayFallbackKey{}).(bool)
+	return v
+}
+
 type route struct {
 	address, token string
 	ifaceIndex     int
@@ -43,11 +56,15 @@ func routePoolKey(address string, ifaceIndex int, pub []byte) string {
 type Client struct {
 	Discover      func(context.Context, string) (string, error)
 	DiscoverAddrs func(context.Context, string) ([]string, error)
+	// OnDiscover is invoked before system mDNS discovery (e.g. Android Wi-Fi MulticastLock)
+	// without replacing the default Bonjour resolver or disabling LAN miss cooldown.
+	OnDiscover func()
 	// A signed grant contains public identities. Only the native controller
 	// holds the private key needed to use it after an app restart.
 	LoadGrant         func(key string) string
 	SaveGrant         func(key, token string)
 	OnAddressResolved func(st p.ClientState, host, addr string)
+	OnNetworkChanged  func()
 	DialCustom        func(ctx context.Context, host, addr string) (net.Conn, error)
 	// CanDialRelay reports whether a blind relay fallback route is available for host
 	// when direct LAN addresses are unreachable or LAN is disabled (e.g. cellular).
@@ -164,6 +181,19 @@ func (c *Client) NetworkChanged() {
 	for _, tr := range transports {
 		tr.CloseIdleConnections()
 	}
+	if c.OnNetworkChanged != nil {
+		c.OnNetworkChanged()
+	}
+}
+
+// ActiveRouteAddress returns the currently cached dial address for host (such as
+// a LAN ip:port, "ssh://...", or "relay://<hostID>"), or "" if none is cached.
+func (c *Client) ActiveRouteAddress(st p.ClientState, host string) string {
+	key := routeKey(st, host)
+	c.mu.Lock()
+	addr := c.routes[key].address
+	c.mu.Unlock()
+	return addr
 }
 
 // ResetIdle closes idle pooled connections and clears discovery backoff without
@@ -205,6 +235,21 @@ func (c *Client) ClearDiscoveryBackoff() {
 	c.mu.Lock()
 	clear(c.misses)
 	clear(c.staleSaved)
+	c.mu.Unlock()
+}
+
+// RecordMiss puts host's LAN discovery on cooldown for 60s so foreign Wi-Fi
+// probes do not repeatedly wait for unreachable local addresses when Hub is online.
+func (c *Client) RecordMiss(st p.ClientState, host string) {
+	if c.Discover != nil || c.DiscoverAddrs != nil {
+		return
+	}
+	key := routeKey(st, host)
+	c.mu.Lock()
+	if c.misses == nil {
+		c.misses = map[string]time.Time{}
+	}
+	c.misses[key] = time.Now().Add(60 * time.Second)
 	c.mu.Unlock()
 }
 
@@ -274,6 +319,9 @@ func (c *Client) pooledTransport(r route) *http.Transport {
 }
 
 func (c *Client) discoverAddrs(ctx context.Context, host string) ([]string, error) {
+	if c.OnDiscover != nil {
+		c.OnDiscover()
+	}
 	if c.DiscoverAddrs != nil {
 		return c.DiscoverAddrs(ctx, host)
 	}
@@ -642,6 +690,16 @@ func (c *Client) readRoute(ctx context.Context, st p.ClientState, host string, r
 			}
 			r.address, r.ifaceIndex = strings.TrimSpace(st.LANAddr), 0
 		} else if st.IsDirect() {
+			hubProbeOnly := relayFallbackDisabled(ctx)
+			useDirectCooldown := hubProbeOnly && !forceDiscover && c.Discover == nil && c.DiscoverAddrs == nil
+			if useDirectCooldown {
+				c.mu.Lock()
+				until := c.misses[key]
+				c.mu.Unlock()
+				if time.Now().Before(until) {
+					return route{}, false, errors.New("LAN discovery cooling down")
+				}
+			}
 			var saved []string
 			if host == st.Membership.Hub.ID {
 				for _, a := range st.SavedLANAddrs() {
@@ -655,7 +713,7 @@ func (c *Client) readRoute(ctx context.Context, st p.ClientState, host string, r
 					saved = append(saved, a)
 				}
 			}
-			relayAllowed := c.DialCustom != nil && !p.IsRelayAddr(skipAddr) && ((c.CanDialRelay != nil && c.CanDialRelay(host)) || p.IsRelayAddr(st.LANAddr))
+			relayAllowed := !hubProbeOnly && c.DialCustom != nil && !p.IsRelayAddr(skipAddr) && ((c.CanDialRelay != nil && c.CanDialRelay(host)) || p.IsRelayAddr(st.LANAddr))
 			var address string
 			var ifaceIndex int
 			var err error
@@ -683,6 +741,14 @@ func (c *Client) readRoute(ctx context.Context, st p.ClientState, host string, r
 						r.address, r.ifaceIndex = p.RelayAddrPrefix+host, 0
 					}
 				} else {
+					if useDirectCooldown {
+						c.mu.Lock()
+						if c.misses == nil {
+							c.misses = map[string]time.Time{}
+						}
+						c.misses[key] = time.Now().Add(60 * time.Second)
+						c.mu.Unlock()
+					}
 					return route{}, discovered, err
 				}
 			} else {

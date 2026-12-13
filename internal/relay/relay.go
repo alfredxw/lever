@@ -131,18 +131,27 @@ func (h *hostTunnel) closeBridgesForDevice(deviceID string) int {
 }
 
 func (h *hostTunnel) closeWithNotice(reason string) {
+	sentNotice := false
 	if reason != "" && h.ctrl != nil {
-		_ = h.ctrl.WriteFrame(ControlFrame{
+		sentNotice = h.ctrl.WriteFrame(ControlFrame{
 			Type:      "revoke",
 			HostID:    h.key.hostID,
 			Reason:    reason,
 			Timestamp: time.Now().Unix(),
-		})
+		}) == nil
 	}
 	h.cancel()
 	h.closeAllBridges()
 	if h.ctrl != nil {
 		_ = h.ctrl.Close()
+	}
+	if sentNotice && h.session != nil {
+		// Allow a brief flush window so QUIC CONNECTION_CLOSE does not race ahead
+		// of the control stream's revoke frame before the host reads it.
+		select {
+		case <-h.session.CloseChan():
+		case <-time.After(30 * time.Millisecond):
+		}
 	}
 	if h.session != nil {
 		_ = h.session.Close()
@@ -756,6 +765,10 @@ func (r *Relay) handleConnectWS(w http.ResponseWriter, req *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "target host is offline")
 		return
 	}
+	if err := r.consumeConnectTicket(p); err != nil {
+		writeError(w, http.StatusUnauthorized, err.Error())
+		return
+	}
 
 	ws, err := websocket.Accept(w, req, r.wsAcceptOptions(req, matchedSubproto))
 	if err != nil {
@@ -859,6 +872,10 @@ func (r *Relay) HandleQUICConn(parent context.Context, conn *quic.Conn) {
 		reject(http.StatusServiceUnavailable, "target host is offline")
 		return
 	}
+	if err := r.consumeConnectTicket(p); err != nil {
+		reject(http.StatusUnauthorized, err.Error())
+		return
+	}
 	if err := ctrl.WriteFrame(QUICReply{OK: true, RelayID: r.cfg.RelayID}); err != nil {
 		return
 	}
@@ -933,10 +950,13 @@ func (r *Relay) serveHostTunnel(parent context.Context, p authPrincipal, session
 				return
 			case <-session.CloseChan():
 				cancel()
+				_ = ctrl.Close()
 				return
 			case <-ticker.C:
 				if err := ctrl.WriteFrame(ControlFrame{Type: "ping", Timestamp: time.Now().Unix()}); err != nil {
 					cancel()
+					_ = ctrl.Close()
+					_ = session.Close()
 					return
 				}
 			}
@@ -945,7 +965,7 @@ func (r *Relay) serveHostTunnel(parent context.Context, p authPrincipal, session
 
 	// Control frame read loop
 	for {
-		_ = ctrl.SetReadDeadline(time.Now().Add(75 * time.Second))
+		_ = ctrl.SetReadDeadline(time.Now().Add(55 * time.Second))
 		var frame ControlFrame
 		if err := ctrl.ReadFrame(&frame); err != nil {
 			return

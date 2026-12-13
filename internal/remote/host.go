@@ -26,6 +26,7 @@ import (
 	"lever/internal/model"
 	"lever/internal/pushclient"
 	"lever/internal/realtime"
+	"lever/internal/relay"
 	p "lever/internal/remoteproto"
 	"lever/internal/store"
 )
@@ -147,6 +148,7 @@ func Start(a *app.App, works http.Handler) *Host {
 	h.relayCloud = newRelayCloudManager(h)
 	h.lanClient.DialCustom = h.dialCustomPeer
 	h.lanClient.CanDialRelay = h.canDialRelayPeer
+	h.lanClient.OnNetworkChanged = relay.ResetTransportHints
 	h.loadInitialPushConfig()
 	h.lanClient.OnAddressResolved = func(_ p.ClientState, host, addr string) {
 		if host == "" || addr == "" {

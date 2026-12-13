@@ -17,6 +17,8 @@ import (
 	p "lever/internal/remoteproto"
 )
 
+const defaultHubLANFastBudget = 350 * time.Millisecond
+
 type Target struct {
 	Info     p.Device
 	LAN, Hub *p.ClientState
@@ -37,6 +39,7 @@ type Node struct {
 	status                         Status
 	lastSwitch, lastSeen, lastPing time.Time
 	successes                      int
+	hubLANFastBudget               time.Duration
 }
 
 func New(t Target, lan *lanclient.Client) *Node { return &Node{target: t, lan: lan} }
@@ -62,12 +65,24 @@ func (n *Node) DirectState() (p.ClientState, bool) {
 	}
 	return *n.target.LAN, true
 }
+func isValidLANDevice(direct p.Device, info p.Device) bool {
+	return direct.Node != nil && direct.Node.Supports(p.FeaturePeer) && bytes.Equal(direct.PublicKey, info.PublicKey) && direct.ID == info.ID
+}
+
 func (n *Node) Probe(ctx context.Context) {
 	n.probeMu.Lock()
 	defer n.probeMu.Unlock()
 	n.mu.RLock()
 	t := n.target
+	lastRoute := n.lastRoute
+	lastSwitch := n.lastSwitch
+	lastPing := n.lastPing
+	successes := n.successes
+	fastBudget := n.hubLANFastBudget
 	n.mu.RUnlock()
+	if fastBudget <= 0 {
+		fastBudget = defaultHubLANFastBudget
+	}
 	start := time.Now()
 	var direct p.Device
 	var directErr error
@@ -75,22 +90,25 @@ func (n *Node) Probe(ctx context.Context) {
 	if st == nil {
 		st = t.Hub
 	}
-	if st != nil && (t.Hub == nil || n.lan.LANAvailable() || p.IsSSHAddr(st.LANAddr)) {
-		probeTimeout := 3500 * time.Millisecond
-		if p.IsSSHAddr(st.LANAddr) {
-			probeTimeout = 15 * time.Second
-		}
-		probe, cancel := context.WithTimeout(ctx, probeTimeout)
-		direct, directErr = n.lan.HostInfo(probe, *st, t.Info.ID)
-		cancel()
-	}
-	lanTime := time.Since(start)
-	hubOK := t.Hub != nil && t.Info.Online && t.Info.Node != nil && t.Info.Node.Supports(p.FeaturePeer)
+	isSSH := st != nil && p.IsSSHAddr(st.LANAddr)
+	tryLAN := st != nil && (t.Hub == nil || n.lan.LANAvailable() || isSSH)
+	hubCandidate := t.Hub != nil && t.Info.Online && t.Info.Node != nil && t.Info.Node.Supports(p.FeaturePeer)
+	needHubPing := hubCandidate && t.Info.Node.Supports(p.FeatureHealth) &&
+		(lastRoute != "hub" || t.Info.Node.RequireApproval || time.Since(lastPing) >= 30*time.Second)
+
+	hubOK := hubCandidate
 	var hubRTT int64
-	n.mu.RLock()
-	needHubPing := n.lastRoute != "hub" || t.Info.Node != nil && t.Info.Node.RequireApproval || time.Since(n.lastPing) >= 30*time.Second
-	n.mu.RUnlock()
-	if hubOK && (direct.Node == nil || !direct.Node.Supports(p.FeaturePeer)) && t.Info.Node.Supports(p.FeatureHealth) && needHubPing {
+	var lanTime time.Duration
+
+	probeTimeout := 3500 * time.Millisecond
+	if isSSH {
+		probeTimeout = 15 * time.Second
+	}
+
+	switch {
+	case !tryLAN && !needHubPing:
+		lanTime = time.Since(start)
+	case !tryLAN && needHubPing:
 		ping, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 		timer := time.Now()
 		var healthy bool
@@ -100,11 +118,135 @@ func (n *Node) Probe(ctx context.Context) {
 		if hubOK {
 			hubRTT = max(1, time.Since(timer).Milliseconds())
 		}
+		lanTime = time.Since(start)
+	case tryLAN && !hubCandidate:
+		probe, cancel := context.WithTimeout(ctx, probeTimeout)
+		direct, directErr = n.lan.HostInfo(probe, *st, t.Info.ID)
+		cancel()
+		lanTime = time.Since(start)
+	default:
+		// Both LAN probe and Hub route are eligible: race them concurrently
+		// (Happy Eyeballs) so foreign Wi-Fi / unreachable LAN never stalls Hub
+		// connectivity for 1.5s-3.5s before even starting Hub /health.
+		type lanOutcome struct {
+			dev     p.Device
+			err     error
+			elapsed time.Duration
+		}
+		type hubOutcome struct {
+			ok  bool
+			rtt int64
+		}
+
+		lanCtx, cancelLAN := context.WithTimeout(ctx, probeTimeout)
+		defer cancelLAN()
+		lanCallCtx := lanCtx
+		if !isSSH {
+			lanCallCtx = lanclient.WithDisableRelayFallback(lanCtx)
+		}
+		lanCh := make(chan lanOutcome, 1)
+		go func() {
+			d, err := n.lan.HostInfo(lanCallCtx, *st, t.Info.ID)
+			lanCh <- lanOutcome{dev: d, err: err, elapsed: time.Since(start)}
+		}()
+
+		waitLANBounded := func(limit time.Duration) {
+			if isSSH {
+				select {
+				case res := <-lanCh:
+					direct, directErr, lanTime = res.dev, res.err, res.elapsed
+				case <-ctx.Done():
+					cancelLAN()
+				}
+				return
+			}
+			if limit <= 0 {
+				select {
+				case res := <-lanCh:
+					direct, directErr, lanTime = res.dev, res.err, res.elapsed
+				default:
+					cancelLAN()
+					n.lan.RecordMiss(*st, t.Info.ID)
+					lanTime = time.Since(start)
+				}
+				return
+			}
+			grace := time.NewTimer(limit)
+			defer grace.Stop()
+			select {
+			case res := <-lanCh:
+				direct, directErr, lanTime = res.dev, res.err, res.elapsed
+			case <-grace.C:
+				cancelLAN()
+				n.lan.RecordMiss(*st, t.Info.ID)
+				lanTime = time.Since(start)
+			case <-ctx.Done():
+				cancelLAN()
+				lanTime = time.Since(start)
+			}
+		}
+
+		if !needHubPing {
+			waitLANBounded(fastBudget)
+		} else {
+			hubCtx, cancelHub := context.WithTimeout(ctx, 2500*time.Millisecond)
+			defer cancelHub()
+			hubCh := make(chan hubOutcome, 1)
+			go func() {
+				timer := time.Now()
+				var healthy bool
+				err := t.Hub.Do(hubCtx, "GET", t.Hub.SpacePath()+"/nodes/"+url.PathEscape(t.Info.ID)+"/health", nil, &healthy)
+				var rtt int64
+				if err == nil && healthy {
+					rtt = max(1, time.Since(timer).Milliseconds())
+				}
+				hubCh <- hubOutcome{ok: err == nil && healthy, rtt: rtt}
+			}()
+
+			lanCanWinImmediately := lastRoute != "hub" || (successes+1 >= 2 && time.Since(lastSwitch) >= 30*time.Second)
+			select {
+			case res := <-lanCh:
+				direct, directErr, lanTime = res.dev, res.err, res.elapsed
+				if isValidLANDevice(direct, t.Info) && lanCanWinImmediately {
+					cancelHub()
+					hubOK = false
+				} else {
+					select {
+					case hres := <-hubCh:
+						hubOK = hres.ok
+						hubRTT = hres.rtt
+					case <-ctx.Done():
+						cancelHub()
+						hubOK = false
+					}
+				}
+			case hres := <-hubCh:
+				hubOK = hres.ok
+				hubRTT = hres.rtt
+				if hubOK {
+					waitLANBounded(fastBudget - time.Since(start))
+				} else {
+					select {
+					case res := <-lanCh:
+						direct, directErr, lanTime = res.dev, res.err, res.elapsed
+					case <-ctx.Done():
+						cancelLAN()
+						lanTime = time.Since(start)
+					}
+				}
+			case <-ctx.Done():
+				cancelLAN()
+				cancelHub()
+				hubOK = false
+				lanTime = time.Since(start)
+			}
+		}
 	}
+
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	now := time.Now()
-	lanOK := direct.Node != nil && direct.Node.Supports(p.FeaturePeer) && bytes.Equal(direct.PublicKey, t.Info.PublicKey) && direct.ID == t.Info.ID
+	lanOK := isValidLANDevice(direct, t.Info)
 	if lanOK {
 		n.successes++
 	} else {
@@ -114,6 +256,8 @@ func (n *Node) Probe(ctx context.Context) {
 	directRoute := "lan"
 	if st != nil && p.IsSSHAddr(st.LANAddr) {
 		directRoute = "ssh"
+	} else if st != nil && p.IsRelayAddr(n.lan.ActiveRouteAddress(*st, t.Info.ID)) {
+		directRoute = "relay"
 	}
 	var descriptor *p.NodeDescriptor
 	if lanOK && (n.lastRoute != "hub" || !hubOK || n.successes >= 2 && now.Sub(n.lastSwitch) >= 30*time.Second) {
@@ -137,7 +281,7 @@ func (n *Node) Probe(ctx context.Context) {
 			hubRTT = n.status.RTT
 		}
 		n.status = Status{Revoked: lanRevoked, NodeDescriptor: *descriptor, Route: route, RTT: hubRTT}
-		if route == "lan" || route == "ssh" {
+		if route == "lan" || route == "ssh" || route == "relay" {
 			n.status.RTT = max(1, lanTime.Milliseconds())
 		}
 		n.status.Online = true
@@ -173,7 +317,7 @@ func (n *Node) Open(ctx context.Context, method, path string, body []byte, heade
 	if !status.Supports(p.FeaturePeer) {
 		return nil, &p.HTTPError{Status: 426, Message: "target device needs a Lever upgrade"}
 	}
-	if status.Route == "lan" || status.Route == "ssh" {
+	if status.Route == "lan" || status.Route == "ssh" || status.Route == "relay" {
 		st := t.LAN
 		if st == nil {
 			st = t.Hub

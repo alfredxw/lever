@@ -289,6 +289,16 @@ func newJTICache() *jtiCache {
 	return &jtiCache{entries: map[string]int64{}}
 }
 
+func (c *jtiCache) isUsed(jti string, nowUnix int64) bool {
+	if jti == "" {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	exp, exists := c.entries[jti]
+	return exists && exp >= nowUnix
+}
+
 func (c *jtiCache) consume(jti string, expUnix, nowUnix int64) bool {
 	if jti == "" {
 		return true
@@ -331,6 +341,7 @@ type authPrincipal struct {
 	Action       string
 	Plan         string
 	MaxBytes     int64
+	JWTID        string
 	ExpiresAt    time.Time
 }
 
@@ -387,7 +398,7 @@ func constantTimeSecretMatch(got, want string) bool {
 	return subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1
 }
 
-func (r *Relay) authenticate(ctx context.Context, action, token, deviceID, targetHostID, proto string, singleUse bool) (authPrincipal, int, error) {
+func (r *Relay) authenticate(ctx context.Context, action, token, deviceID, targetHostID, proto string, checkUsed bool) (authPrincipal, int, error) {
 	if token == "" {
 		return authPrincipal{}, http.StatusUnauthorized, errors.New("missing relay credential")
 	}
@@ -444,7 +455,7 @@ func (r *Relay) authenticate(ctx context.Context, action, token, deviceID, targe
 		if !validProtocol(claims.Protocol) {
 			return authPrincipal{}, http.StatusBadRequest, errors.New("unsupported ticket protocol")
 		}
-		if singleUse && !r.jti.consume(claims.JWTID, claims.ExpiresAt, now.Unix()) {
+		if checkUsed && r.jti.isUsed(claims.JWTID, now.Unix()) {
 			r.metrics.rejectedAuth.Add(1)
 			return authPrincipal{}, http.StatusUnauthorized, errors.New("ticket already used")
 		}
@@ -457,6 +468,21 @@ func (r *Relay) authenticate(ctx context.Context, action, token, deviceID, targe
 		Action:       claims.Action,
 		Plan:         claims.Plan,
 		MaxBytes:     claims.MaxBytes,
+		JWTID:        claims.JWTID,
 		ExpiresAt:    time.Unix(claims.ExpiresAt, 0).UTC(),
 	}, http.StatusOK, nil
+}
+
+// consumeConnectTicket atomically marks a single-use cloud connect ticket as
+// spent once the target host has been confirmed online, so a 503 offline reply
+// never burns the caller's ticket.
+func (r *Relay) consumeConnectTicket(p authPrincipal) error {
+	if r.cfg.Mode != ModeCloud || p.Action != ActionConnect {
+		return nil
+	}
+	if !r.jti.consume(p.JWTID, p.ExpiresAt.Unix(), time.Now().UTC().Unix()) {
+		r.metrics.rejectedAuth.Add(1)
+		return errors.New("ticket already used")
+	}
+	return nil
 }
