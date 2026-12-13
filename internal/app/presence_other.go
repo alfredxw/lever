@@ -1,7 +1,9 @@
-//go:build !darwin
+//go:build !darwin && !windows
 
 package app
 
-func isHostScreenLocked() bool {
+import "time"
+
+func isHostInactive(time.Duration) bool {
 	return false
 }

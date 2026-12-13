@@ -949,7 +949,7 @@ func (h *Host) deliverDirectPushNext(ctx context.Context) (bool, error) {
 
 	var notice p.PushNotice
 	valid := false
-	if expires > nowUnix && !(silenceDesktop != 0 && h.App.DesktopActive()) {
+	if expires > nowUnix && !(silenceDesktop != 0 && h.App.DesktopActiveFresh()) {
 		hostName, _ := os.Hostname()
 		notice = p.PushNotice{
 			HubID:      id,

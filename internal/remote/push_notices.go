@@ -99,59 +99,69 @@ func collectPushNoticesSince(ctx context.Context, db *sql.DB, hubID, spaceID str
 		return out, maxSeq, nil
 	}
 
-	rows, err := db.QueryContext(ctx, "SELECT sequence, data FROM events WHERE sequence > ? ORDER BY sequence ASC LIMIT 200", sinceSeq)
-	if err != nil {
-		return nil, sinceSeq, err
-	}
-	type rawRow struct {
-		seq  int64
-		data string
-	}
-	var batch []rawRow
-	for rows.Next() {
-		var r rawRow
-		if err := rows.Scan(&r.seq, &r.data); err != nil {
+	nextSeq := sinceSeq
+	for nextSeq < maxSeq && len(out) < maxPushNoticeBatch {
+		rows, err := db.QueryContext(ctx, "SELECT sequence, data FROM events WHERE sequence > ? ORDER BY sequence ASC LIMIT 200", nextSeq)
+		if err != nil {
+			return nil, sinceSeq, err
+		}
+		type rawRow struct {
+			seq  int64
+			data string
+		}
+		var batch []rawRow
+		for rows.Next() {
+			var r rawRow
+			if err := rows.Scan(&r.seq, &r.data); err != nil {
+				rows.Close()
+				return nil, sinceSeq, err
+			}
+			batch = append(batch, r)
+		}
+		if err := rows.Err(); err != nil {
 			rows.Close()
 			return nil, sinceSeq, err
 		}
-		batch = append(batch, r)
-	}
-	if err := rows.Err(); err != nil {
 		rows.Close()
-		return nil, sinceSeq, err
-	}
-	rows.Close()
+		if len(batch) == 0 {
+			break
+		}
 
-	nextSeq := sinceSeq
-	for _, row := range batch {
-		var ev model.Event
-		if json.Unmarshal([]byte(row.data), &ev) != nil {
+		hitBatchLimit := false
+		for _, row := range batch {
+			var ev model.Event
+			if json.Unmarshal([]byte(row.data), &ev) != nil {
+				nextSeq = row.seq
+				continue
+			}
+			var notice p.PushNoticeEvent
+			var ok bool
+			switch ev.Type {
+			case "request":
+				if ev.RequestID != "" {
+					notice, ok = buildRequestPushNotice(ctx, db, hubID, spaceID, ev.RequestID)
+				}
+			case "run":
+				if ev.RunID != "" {
+					notice, ok = buildRunPushNotice(ctx, db, hubID, spaceID, ev.RunID)
+				}
+			case "script-notification":
+				notice, ok = buildScriptNoticePushEvent(ctx, db, hubID, spaceID, ev)
+			}
+			if ok && !seen[notice.EventID] {
+				if len(out) >= maxPushNoticeBatch {
+					// Stop before advancing nextSeq past this row so the next batch
+					// resumes cleanly without losing any notice.
+					hitBatchLimit = true
+					break
+				}
+				add(notice)
+			}
 			nextSeq = row.seq
-			continue
 		}
-		var notice p.PushNoticeEvent
-		var ok bool
-		switch ev.Type {
-		case "request":
-			if ev.RequestID != "" {
-				notice, ok = buildRequestPushNotice(ctx, db, hubID, spaceID, ev.RequestID)
-			}
-		case "run":
-			if ev.RunID != "" {
-				notice, ok = buildRunPushNotice(ctx, db, hubID, spaceID, ev.RunID)
-			}
-		case "script-notification":
-			notice, ok = buildScriptNoticePushEvent(ctx, db, hubID, spaceID, ev)
+		if hitBatchLimit || len(out) > 0 {
+			break
 		}
-		if ok && !seen[notice.EventID] {
-			if len(out) >= maxPushNoticeBatch {
-				// Stop before advancing nextSeq past this row so the next batch
-				// resumes cleanly without losing any notice.
-				break
-			}
-			add(notice)
-		}
-		nextSeq = row.seq
 	}
 	return out, nextSeq, nil
 }

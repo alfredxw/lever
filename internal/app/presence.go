@@ -1,37 +1,99 @@
 package app
 
-import "time"
+import (
+	"strconv"
+	"strings"
+	"time"
+)
 
-const desktopPresenceTTL = 45 * time.Second
+const (
+	desktopPresenceTTL    = 45 * time.Second
+	desktopIdleThreshold  = 2 * time.Minute
+	presenceCheckInterval = 3 * time.Second
+)
+
+// hostInactiveProbe is overridden in tests to avoid depending on live OS state.
+var hostInactiveProbe = isHostInactive
 
 // SetDesktopPresence records whether a local Desktop UI window is currently open.
 func (a *App) SetDesktopPresence(active bool) {
 	a.presenceMu.Lock()
+	wasActive := a.desktopActive
+	wasInactive := a.screenLocked
 	a.desktopActive = active
 	if active {
 		a.desktopSeenAt = time.Now()
+		// Re-probe promptly when reopening or returning from an inactive/locked state.
+		if !wasActive || wasInactive {
+			a.screenLockCheckedAt = time.Time{}
+		}
 	} else {
 		a.desktopSeenAt = time.Time{}
+		a.screenLockCheckedAt = time.Time{}
+		a.screenLocked = false
 	}
 	a.presenceMu.Unlock()
 }
 
-// DesktopActive reports whether the Desktop UI is open and the host screen is unlocked.
+// DesktopActive reports whether the Desktop UI is open and the host user is
+// actively present (screen unlocked, session interactive, and not idle).
 func (a *App) DesktopActive() bool {
+	return a.desktopActiveState(false)
+}
+
+// DesktopActiveFresh checks DesktopActive while bypassing the short lock/idle
+// probe cache so push-silencing decisions right at task completion see
+// immediate lock/away transitions.
+func (a *App) DesktopActiveFresh() bool {
+	return a.desktopActiveState(true)
+}
+
+func (a *App) desktopActiveState(forceProbe bool) bool {
 	a.presenceMu.Lock()
 	open := a.desktopActive && !a.desktopSeenAt.IsZero() && time.Since(a.desktopSeenAt) < desktopPresenceTTL
 	checkedAt := a.screenLockCheckedAt
-	locked := a.screenLocked
+	inactive := a.screenLocked
 	a.presenceMu.Unlock()
 	if !open {
 		return false
 	}
-	if time.Since(checkedAt) >= 3*time.Second {
-		locked = isHostScreenLocked()
+	if forceProbe || checkedAt.IsZero() || time.Since(checkedAt) >= presenceCheckInterval {
+		inactive = hostInactiveProbe(desktopIdleThreshold)
 		a.presenceMu.Lock()
-		a.screenLocked = locked
+		a.screenLocked = inactive
 		a.screenLockCheckedAt = time.Now()
 		a.presenceMu.Unlock()
 	}
-	return !locked
+	return !inactive
+}
+
+func parseDarwinScreenLocked(text string) bool {
+	return strings.Contains(text, `"CGSSessionScreenIsLocked"=Yes`) ||
+		strings.Contains(text, `"CGSSessionScreenIsLocked" = Yes`)
+}
+
+func parseDarwinHIDIdleTime(text string) (time.Duration, bool) {
+	const key = `"HIDIdleTime"`
+	idx := strings.Index(text, key)
+	if idx < 0 {
+		return 0, false
+	}
+	rest := text[idx+len(key):]
+	eq := strings.IndexByte(rest, '=')
+	if eq < 0 {
+		return 0, false
+	}
+	rest = strings.TrimLeft(rest[eq+1:], " \t")
+	end := 0
+	for end < len(rest) && rest[end] >= '0' && rest[end] <= '9' {
+		end++
+	}
+	if end == 0 {
+		return 0, false
+	}
+	ns, err := strconv.ParseInt(rest[:end], 10, 64)
+	if err != nil || ns < 0 {
+		return 0, false
+	}
+	return time.Duration(ns), true
 }
