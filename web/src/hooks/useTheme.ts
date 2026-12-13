@@ -21,7 +21,9 @@ export function useTheme() {
   }, []);
 
   useEffect(() => {
-    document.documentElement.classList.toggle("dark", dark);
+    const root = document.documentElement;
+    root.classList.toggle("dark", dark);
+    root.style.colorScheme = dark ? "dark" : "light";
     localStorage.setItem("lever:theme", theme);
   }, [theme, dark]);
 

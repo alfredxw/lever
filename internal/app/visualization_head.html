@@ -24,6 +24,19 @@
     position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
     overflow: hidden; clip-path: inset(50%); white-space: nowrap;
   }
+  @media (forced-colors: none) and (hover: hover) and (pointer: fine) {
+    @supports selector(::-webkit-scrollbar) {
+      *::-webkit-scrollbar { width: 10px; height: 10px; }
+      *::-webkit-scrollbar-track, *::-webkit-scrollbar-track-piece, *::-webkit-scrollbar-corner { background: transparent; }
+      *::-webkit-scrollbar-button { display: none; width: 0; height: 0; }
+      *::-webkit-scrollbar-thumb { min-width: 28px; min-height: 28px; border: 3px solid transparent; border-radius: 999px; background-color: color-mix(in srgb, CanvasText 20%, transparent); background-clip: padding-box; }
+      *::-webkit-scrollbar-thumb:hover { border-width: 2px; background-color: color-mix(in srgb, CanvasText 36%, transparent); }
+      *::-webkit-scrollbar-thumb:active { border-width: 2px; background-color: color-mix(in srgb, CanvasText 50%, transparent); }
+    }
+    @supports not selector(::-webkit-scrollbar) {
+      * { scrollbar-width: thin; scrollbar-color: color-mix(in srgb, CanvasText 20%, transparent) transparent; }
+    }
+  }
 </style>
 <script>
   addEventListener("DOMContentLoaded", () => {

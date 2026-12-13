@@ -127,6 +127,13 @@ export default function FileEditor({
         hideCursorInOverviewRuler: true,
         stickyScroll: { enabled: false },
         contextmenu: false,
+        scrollbar: {
+          verticalScrollbarSize: 10,
+          horizontalScrollbarSize: 10,
+          verticalSliderSize: 6,
+          horizontalSliderSize: 6,
+          useShadows: false,
+        },
       }}
     />
   );

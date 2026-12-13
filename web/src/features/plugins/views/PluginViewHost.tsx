@@ -63,6 +63,13 @@ const SYNCED_CSS_TOKENS = [
   "--panel-background",
   "--control-hover",
   "--control-selected",
+  "--scrollbar-size",
+  "--scrollbar-size-thin",
+  "--scrollbar-inset",
+  "--scrollbar-inset-hover",
+  "--scrollbar-thumb",
+  "--scrollbar-thumb-hover",
+  "--scrollbar-thumb-active",
   "--radius",
   "--font-sans",
 ] as const;

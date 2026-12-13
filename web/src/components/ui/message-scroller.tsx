@@ -900,7 +900,7 @@ export function MessageTimeline<Item>({
     >
       <div
         ref={viewport}
-        className="chat-scroll scrollbar-thin scrollbar-gutter-stable overscroll-contain"
+        className="chat-scroll scrollbar-gutter-stable overscroll-contain"
         role="region"
         aria-label={t("chat.conversation")}
         tabIndex={0}

@@ -50,7 +50,7 @@ export function MessageActions({
   return (
     <MessageFooter className="message-actions gap-1 px-0">
       {leadingActionPersistent && leadingAction}
-      <div className="message-actions-secondary flex min-w-0 items-center gap-1 overflow-x-auto">
+      <div className="message-actions-secondary scrollbar-none flex min-w-0 items-center gap-1 overflow-x-auto">
         {!leadingActionPersistent && leadingAction}
         {onEdit && (
           <Button

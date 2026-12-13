@@ -150,6 +150,27 @@ const diffCSS = `
   outline: none;
   box-shadow: none;
 }
+[data-code]::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
+}
+[data-code]::-webkit-scrollbar-thumb {
+  min-width: 28px;
+  border: 2px solid transparent;
+  border-radius: 999px;
+  background-clip: padding-box;
+}
+[data-diff]:hover [data-code]::-webkit-scrollbar-thumb,
+[data-file]:hover [data-code]::-webkit-scrollbar-thumb {
+  background-color: var(--scrollbar-thumb);
+}
+[data-code]::-webkit-scrollbar-thumb:hover {
+  background-color: var(--scrollbar-thumb-hover);
+}
+[data-code]::-webkit-scrollbar-thumb:active {
+  background-color: var(--scrollbar-thumb-active);
+}
 `;
 function readPreferences(): typeof defaults {
   try {

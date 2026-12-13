@@ -157,7 +157,10 @@
     gap: 4px;
     overflow-x: auto;
     padding-inline: 8px;
-    scrollbar-width: thin;
+    scrollbar-width: none;
+  }
+  .composer-actions::-webkit-scrollbar {
+    display: none;
   }
   .composer-tools,
   .composer-submit {
@@ -378,7 +381,9 @@ button.inline-reference > span {
   max-height: 260px;
   min-height: 0;
   overflow-y: auto;
-  scrollbar-width: thin;
+  --scrollbar-size: var(--scrollbar-size-thin);
+  --scrollbar-inset: 2px;
+  --scrollbar-inset-hover: 2px;
 }
 .composer-action-search + [role="listbox"] {
   max-height: 360px;
@@ -521,7 +526,9 @@ button.inline-reference > span {
 .model-list-scroll {
   min-height: 0;
   overflow-y: auto;
-  scrollbar-width: thin;
+  --scrollbar-size: var(--scrollbar-size-thin);
+  --scrollbar-inset: 2px;
+  --scrollbar-inset-hover: 2px;
 }
 .runtime-rail,
 .model-list {
@@ -960,7 +967,9 @@ button.inline-reference > span {
   gap: 0;
   max-height: min(192px, 28vh);
   overflow-y: auto;
-  scrollbar-width: thin;
+  --scrollbar-size: var(--scrollbar-size-thin);
+  --scrollbar-inset: 2px;
+  --scrollbar-inset-hover: 2px;
   list-style: none;
   padding: 0;
   margin: 0;

@@ -196,7 +196,26 @@ export function FileTree({
           (left.path < right.path ? -1 : left.path > right.path ? 1 : 0)
       : "default",
     // An ignored child should not show a change badge on its parent.
-    unsafeCSS: `[data-item-section="git"] { display: none; }`,
+    unsafeCSS: `
+      [data-item-section="git"] { display: none; }
+      [data-file-tree-virtualized-scroll="true"]::-webkit-scrollbar-button {
+        display: none;
+        width: 0;
+        height: 0;
+      }
+      [data-file-tree-virtualized-scroll="true"]::-webkit-scrollbar-thumb {
+        min-height: 28px;
+        border: 2px solid transparent;
+        border-radius: 999px;
+        background-clip: padding-box;
+      }
+      [data-file-tree-virtualized-scroll="true"]::-webkit-scrollbar-thumb:hover {
+        background-color: var(--scrollbar-thumb-hover);
+      }
+      [data-file-tree-virtualized-scroll="true"]::-webkit-scrollbar-thumb:active {
+        background-color: var(--scrollbar-thumb-active);
+      }
+    `,
     search: false,
     dragAndDrop: false,
     renaming: {

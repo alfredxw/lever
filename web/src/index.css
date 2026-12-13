@@ -59,6 +59,7 @@
 }
 
 :root {
+  color-scheme: light;
   --composer-reference: oklch(0.5 0.09 285);
   --background: oklch(1 0 0);
   --foreground: oklch(0.145 0 0);
@@ -95,6 +96,7 @@
 }
 
 .dark {
+  color-scheme: dark;
   --composer-reference: oklch(0.78 0.07 285);
   --background: oklch(0.145 0 0);
   --foreground: oklch(0.985 0 0);
@@ -145,6 +147,70 @@
   html {
     @apply font-sans;
   }
+  @media (forced-colors: none) and (hover: hover) and (pointer: fine) {
+    @supports selector(::-webkit-scrollbar) {
+      *::-webkit-scrollbar {
+        width: var(--scrollbar-size);
+        height: var(--scrollbar-size);
+      }
+      *::-webkit-scrollbar-track,
+      *::-webkit-scrollbar-track-piece,
+      *::-webkit-scrollbar-corner {
+        background: transparent;
+      }
+      *::-webkit-scrollbar-button {
+        display: none;
+        width: 0;
+        height: 0;
+      }
+      *::-webkit-scrollbar-thumb {
+        min-width: 28px;
+        min-height: 28px;
+        border: var(--scrollbar-inset) solid transparent;
+        border-radius: 999px;
+        background-color: var(--scrollbar-thumb);
+        background-clip: padding-box;
+      }
+      *::-webkit-scrollbar-thumb:hover {
+        border-width: var(--scrollbar-inset-hover);
+        background-color: var(--scrollbar-thumb-hover);
+      }
+      *::-webkit-scrollbar-thumb:active {
+        border-width: var(--scrollbar-inset-hover);
+        background-color: var(--scrollbar-thumb-active);
+      }
+    }
+    @supports not selector(::-webkit-scrollbar) {
+      * {
+        scrollbar-width: thin;
+        scrollbar-color: var(--scrollbar-thumb) transparent;
+      }
+    }
+  }
+}
+
+@utility scrollbar-none {
+  scrollbar-width: none;
+  &::-webkit-scrollbar {
+    display: none;
+  }
+}
+
+@utility scrollbar-thin {
+  --scrollbar-size: var(--scrollbar-size-thin);
+  --scrollbar-inset: 2px;
+  --scrollbar-inset-hover: 2px;
+}
+
+/* Tailwind v4.3's built-in .scrollbar-thin sets scrollbar-width: thin, which
+   disables ::-webkit-scrollbar styling in Chromium 121+. Keep custom WebKit
+   scrollbars active while leaving Firefox on standard scrollbar-width: thin. */
+@media (forced-colors: none) and (hover: hover) and (pointer: fine) {
+  @supports selector(::-webkit-scrollbar) {
+    .scrollbar-thin {
+      scrollbar-width: auto;
+    }
+  }
 }
 @source "../node_modules/streamdown/dist/*.js";
 
@@ -178,6 +244,13 @@
   --subscription-usage-clay: #ad604a;
   --subscription-usage-violet: #7962aa;
   --sidebar-gutter: 12px;
+  --scrollbar-size: 10px;
+  --scrollbar-size-thin: 8px;
+  --scrollbar-inset: 3px;
+  --scrollbar-inset-hover: 2px;
+  --scrollbar-thumb: color-mix(in srgb, var(--foreground) 18%, transparent);
+  --scrollbar-thumb-hover: color-mix(in srgb, var(--foreground) 34%, transparent);
+  --scrollbar-thumb-active: color-mix(in srgb, var(--foreground) 48%, transparent);
   --sidebar-fill-icon: color-mix(in srgb, var(--foreground) 43%, var(--sidebar));
   --sidebar-fill-icon-steady: color-mix(
     in srgb,
@@ -255,6 +328,9 @@
     0 10px 24px -12px oklch(0 0 0 / 42%);
   --composer-scrim-top: color-mix(in srgb, var(--background) 44%, transparent);
   --composer-scrim-base: color-mix(in srgb, var(--background) 80%, transparent);
+  --scrollbar-thumb: color-mix(in srgb, var(--foreground) 20%, transparent);
+  --scrollbar-thumb-hover: color-mix(in srgb, var(--foreground) 36%, transparent);
+  --scrollbar-thumb-active: color-mix(in srgb, var(--foreground) 50%, transparent);
 }
 @layer components {
   .panel-surface {
@@ -706,13 +782,18 @@ button:focus-visible,
       display: none;
     }
     .agent-list::-webkit-scrollbar-thumb {
-      border: 3px solid transparent;
+      border: 4px solid transparent;
       border-radius: 999px;
-      background-color: color-mix(in srgb, var(--foreground) 45%, transparent);
+      background-color: var(--scrollbar-thumb);
       background-clip: padding-box;
     }
     .agent-list::-webkit-scrollbar-thumb:hover {
-      background-color: color-mix(in srgb, var(--foreground) 60%, transparent);
+      border-width: 3px;
+      background-color: var(--scrollbar-thumb-hover);
+    }
+    .agent-list::-webkit-scrollbar-thumb:active {
+      border-width: 3px;
+      background-color: var(--scrollbar-thumb-active);
     }
   }
 }
@@ -1920,6 +2001,16 @@ button:focus-visible,
 }
 .terminal-surface .xterm .xterm-viewport {
   background: var(--background);
+  scrollbar-width: none;
+}
+.terminal-surface .xterm .xterm-viewport::-webkit-scrollbar {
+  display: none;
+}
+.terminal-surface .xterm .xterm-scrollable-element > .scrollbar > .slider {
+  box-sizing: border-box;
+  border: 2px solid transparent;
+  border-radius: 999px;
+  background-clip: padding-box;
 }
 .file-bar,
 .diff-toolbar {
@@ -4322,8 +4413,12 @@ button:focus-visible,
   gap: 4px;
   padding: 7px var(--page-gutter);
   overflow-x: auto;
+  scrollbar-width: none;
   border-bottom: 1px solid var(--surface-border);
   background: var(--background);
+}
+.profile-anchor-mobile::-webkit-scrollbar {
+  display: none;
 }
 .profile-anchor-pill {
   padding: 3px 9px;
@@ -6011,6 +6106,8 @@ button:focus-visible,
   --trees-font-family-override: var(--font-sans);
   --trees-font-size-override: 12px;
   --trees-padding-inline-override: 4px;
+  --trees-scrollbar-gutter-override: var(--scrollbar-size-thin);
+  --trees-scrollbar-thumb-override: var(--scrollbar-thumb);
 }
 :is(.file-sidebar, .diff-file-sidebar) .pierre-file-tree {
   --trees-bg-override: var(--sidebar);
@@ -6054,6 +6151,16 @@ button:focus-visible,
 .editor-host
   :is(.monaco-editor, .monaco-editor-background, .monaco-editor .margin) {
   background: var(--background);
+}
+.editor-host .monaco-scrollable-element > .scrollbar > .slider {
+  border-radius: 999px;
+  background: var(--scrollbar-thumb);
+}
+.editor-host .monaco-scrollable-element > .scrollbar > .slider:hover {
+  background: var(--scrollbar-thumb-hover);
+}
+.editor-host .monaco-scrollable-element > .scrollbar > .slider.active {
+  background: var(--scrollbar-thumb-active);
 }
 .file-markdown {
   container-type: inline-size;
@@ -6578,6 +6685,7 @@ button:focus-visible,
   min-height: 0;
   --diffs-font-size: 12px;
   --diffs-line-height: 21px;
+  --diffs-scrollbar-gutter-override: var(--scrollbar-size-thin);
 }
 .diff-viewer .workspace-empty {
   width: 100%;
@@ -7335,6 +7443,10 @@ button:focus-visible,
   border-radius: 8px;
   background: var(--control-hover);
   overflow-x: auto;
+  scrollbar-width: none;
+}
+.git-status-repos::-webkit-scrollbar {
+  display: none;
 }
 .git-status-repo {
   flex: 1 1 0;

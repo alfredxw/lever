@@ -64,6 +64,25 @@ export function DiffFileTree({
     search: false,
     dragAndDrop: false,
     renaming: false,
+    unsafeCSS: `
+      [data-file-tree-virtualized-scroll="true"]::-webkit-scrollbar-button {
+        display: none;
+        width: 0;
+        height: 0;
+      }
+      [data-file-tree-virtualized-scroll="true"]::-webkit-scrollbar-thumb {
+        min-height: 28px;
+        border: 2px solid transparent;
+        border-radius: 999px;
+        background-clip: padding-box;
+      }
+      [data-file-tree-virtualized-scroll="true"]::-webkit-scrollbar-thumb:hover {
+        background-color: var(--scrollbar-thumb-hover);
+      }
+      [data-file-tree-virtualized-scroll="true"]::-webkit-scrollbar-thumb:active {
+        background-color: var(--scrollbar-thumb-active);
+      }
+    `,
     onSelectionChange: (paths) => {
       if (syncing.current) return;
       const file = live.current.entries.get(paths.at(-1) ?? "");

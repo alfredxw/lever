@@ -35,8 +35,38 @@
   const pending = new Map();
   const listeners = new Map();
 
+  const BASE_SCROLLBAR_STYLE_ID = "lever-bridge-scrollbar";
+  const BASE_SCROLLBAR_CSS = [
+    "@layer lever-base {",
+    "  @media (forced-colors: none) and (hover: hover) and (pointer: fine) {",
+    "    @supports selector(::-webkit-scrollbar) {",
+    "      *::-webkit-scrollbar { width: var(--scrollbar-size, 10px); height: var(--scrollbar-size, 10px); }",
+    "      *::-webkit-scrollbar-track, *::-webkit-scrollbar-track-piece, *::-webkit-scrollbar-corner { background: transparent; }",
+    "      *::-webkit-scrollbar-button { display: none; width: 0; height: 0; }",
+    "      *::-webkit-scrollbar-thumb { min-width: 28px; min-height: 28px; border: var(--scrollbar-inset, 3px) solid transparent; border-radius: 999px; background-color: var(--scrollbar-thumb, color-mix(in srgb, var(--foreground, CanvasText) 20%, transparent)); background-clip: padding-box; }",
+    "      *::-webkit-scrollbar-thumb:hover { border-width: var(--scrollbar-inset-hover, 2px); background-color: var(--scrollbar-thumb-hover, color-mix(in srgb, var(--foreground, CanvasText) 36%, transparent)); }",
+    "      *::-webkit-scrollbar-thumb:active { border-width: var(--scrollbar-inset-hover, 2px); background-color: var(--scrollbar-thumb-active, color-mix(in srgb, var(--foreground, CanvasText) 50%, transparent)); }",
+    "    }",
+    "    @supports not selector(::-webkit-scrollbar) {",
+    "      * { scrollbar-width: thin; scrollbar-color: var(--scrollbar-thumb, color-mix(in srgb, var(--foreground, CanvasText) 20%, transparent)) transparent; }",
+    "    }",
+    "  }",
+    "}",
+  ].join("\n");
+
+  function ensureBaseScrollbarStyle() {
+    if (document.getElementById(BASE_SCROLLBAR_STYLE_ID)) return;
+    const container = document.head || document.documentElement;
+    if (!container) return;
+    const style = document.createElement("style");
+    style.id = BASE_SCROLLBAR_STYLE_ID;
+    style.textContent = BASE_SCROLLBAR_CSS;
+    container.prepend(style);
+  }
+
   function applyTheme(themeState) {
     if (!themeState) return;
+    ensureBaseScrollbarStyle();
     const root = document.documentElement;
     const mode = themeState.mode === "dark" ? "dark" : "light";
     root.classList.toggle("dark", mode === "dark");
