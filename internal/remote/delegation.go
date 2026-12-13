@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
 
 	"lever/internal/model"
 	p "lever/internal/remoteproto"
@@ -19,6 +20,9 @@ func (h *Host) ListRemoteTargets(ctx context.Context, scope *model.SharedScope) 
 		return nil, err
 	}
 	out, handled := h.nativeDelegationTargets(ctx, scope)
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 8)
 	for _, b := range bindings {
 		if b.Direct || !b.Role.Controls() {
 			continue
@@ -26,31 +30,46 @@ func (h *Host) ListRemoteTargets(ctx context.Context, scope *model.SharedScope) 
 		if scope != nil && (b.HubID != scope.HubID || b.SpaceID != scope.SpaceID) {
 			continue
 		}
-		st, err := stateFor(ctx, h.App.Store, b.SharedScope)
-		if err != nil {
-			continue
-		}
-		var devices []p.Device
-		if err := st.Do(ctx, "GET", st.SpacePath()+"/devices", nil, &devices); err != nil {
-			continue
-		}
-		for _, d := range devices {
-			if d.ID == h.App.Store.DeviceID || d.Revoked || !d.Role.Executes() || handled[d.ID] {
-				continue
+		wg.Add(1)
+		go func(b Binding) {
+			defer wg.Done()
+			st, err := stateFor(ctx, h.App.Store, b.SharedScope)
+			if err != nil {
+				return
 			}
-			if d.Node != nil && d.Node.Supports(p.FeatureDelegationTargets) && d.Online {
-				select {
-				case h.nodesChanged <- struct{}{}:
-				default:
+			var devices []p.Device
+			if err := st.Do(ctx, "GET", st.SpacePath()+"/devices", nil, &devices); err != nil {
+				return
+			}
+			var devWG sync.WaitGroup
+			for _, d := range devices {
+				if d.ID == h.App.Store.DeviceID || d.Revoked || !d.Role.Executes() || handled[d.ID] {
+					continue
 				}
-				var rows []model.RemoteAgentTarget
-				if st.Do(ctx, "GET", st.SpacePath()+"/nodes/"+url.PathEscape(d.ID)+"/delegation-targets", nil, &rows) == nil {
-					identifyTargets(rows, b.SharedScope, d.ID, d.Name, d.Online, d.Draining)
-					out = append(out, rows...)
+				if d.Node != nil && d.Node.Supports(p.FeatureDelegationTargets) && d.Online {
+					select {
+					case h.nodesChanged <- struct{}{}:
+					default:
+					}
+					devWG.Add(1)
+					go func(d p.Device) {
+						defer devWG.Done()
+						sem <- struct{}{}
+						defer func() { <-sem }()
+						var rows []model.RemoteAgentTarget
+						if st.Do(ctx, "GET", st.SpacePath()+"/nodes/"+url.PathEscape(d.ID)+"/delegation-targets", nil, &rows) == nil {
+							identifyTargets(rows, b.SharedScope, d.ID, d.Name, d.Online, d.Draining)
+							mu.Lock()
+							out = append(out, rows...)
+							mu.Unlock()
+						}
+					}(d)
 				}
 			}
-		}
+			devWG.Wait()
+		}(b)
 	}
+	wg.Wait()
 	slices.SortFunc(out, func(a, b model.RemoteAgentTarget) int {
 		if c := strings.Compare(a.DeviceName, b.DeviceName); c != 0 {
 			return c

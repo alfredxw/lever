@@ -10,6 +10,7 @@ import (
 	"errors"
 	"io"
 	"lever/internal/eventstream"
+	"log/slog"
 	"net/http"
 	"slices"
 	"strconv"
@@ -27,6 +28,8 @@ import (
 
 var (
 	nodeHubPollInterval       = 6 * time.Second
+	nodeHubDirectoryTimeout   = 6 * time.Second
+	nodeHubDirectoryMaxFails  = 2
 	nodeOnlineProbeInterval   = 4 * time.Second
 	nodeOfflineBackoffInitial = 4 * time.Second
 	nodeOfflineBackoffMax     = 60 * time.Second
@@ -40,9 +43,15 @@ type connectedNode struct {
 	lastHubOnline bool
 	lastLANAddr   string
 	watchWake     chan struct{}
+	probeDirty    atomic.Bool
 }
 
 func (n *connectedNode) wakeWatch() {
+	n.probeDirty.Store(true)
+	n.pokeWatch()
+}
+
+func (n *connectedNode) pokeWatch() {
 	if n.watchWake == nil {
 		return
 	}
@@ -58,12 +67,12 @@ type NodeView struct {
 }
 
 func (h *Host) directPeers(ctx context.Context) ([]p.ClientState, error) {
-	return store.List[p.ClientState](ctx, h.App.Store.DB, `SELECT json_object('membership',json(membership),'directGrant',grant,'lanAddr',address,'hostName',name,'hostPlatform',platform,'direct',json('true')) FROM remote_peers ORDER BY node_id`)
+	return store.List[p.ClientState](ctx, h.App.Store.ReadDB(), `SELECT json_object('membership',json(membership),'directGrant',grant,'lanAddr',address,'hostName',name,'hostPlatform',platform,'direct',json('true')) FROM remote_peers ORDER BY node_id`)
 }
 
 func (h *Host) directPeerLookup(ctx context.Context) ([]byte, []p.ClientState, error) {
 	var key []byte
-	if err := h.App.Store.DB.QueryRowContext(ctx, "SELECT key FROM remote_identity").Scan(&key); err != nil {
+	if err := h.App.Store.ReadDB().QueryRowContext(ctx, "SELECT key FROM remote_identity").Scan(&key); err != nil {
 		return nil, nil, err
 	}
 	peers, err := h.directPeers(ctx)
@@ -181,7 +190,7 @@ func (h *Host) pollNodes() {
 func (h *Host) refreshNodes(ctx context.Context) (bool, bool) {
 	targets := map[string]multinode.Target{}
 	var key []byte
-	if err := h.App.Store.DB.QueryRowContext(ctx, "SELECT key FROM remote_identity").Scan(&key); err != nil || len(key) != ed25519.PrivateKeySize {
+	if err := h.App.Store.ReadDB().QueryRowContext(ctx, "SELECT key FROM remote_identity").Scan(&key); err != nil || len(key) != ed25519.PrivateKeySize {
 		return false, false
 	}
 	sshChanged := map[string]bool{}
@@ -211,49 +220,89 @@ func (h *Host) refreshNodes(ctx context.Context) (bool, bool) {
 	}
 	h.nodesMu.RLock()
 	previous := h.hubDirectories
+	prevFails := h.hubDirectoryFails
 	h.nodesMu.RUnlock()
 	next := map[model.SharedScope][]p.Device{}
+	nextFails := map[model.SharedScope]int{}
 	hasHubDirectory := false
+	type hubDirFetch struct {
+		scope   model.SharedScope
+		st      p.ClientState
+		devices []p.Device
+		fails   int
+		skip    bool
+	}
+	var hubBindings []Binding
 	for _, b := range bindings {
 		if b.Direct || !b.Role.Controls() {
 			continue
 		}
 		hasHubDirectory = true
-		st, err := stateFor(ctx, h.App.Store, b.SharedScope)
-		if err != nil {
+		hubBindings = append(hubBindings, b)
+	}
+	fetched := make([]hubDirFetch, len(hubBindings))
+	var dirWG sync.WaitGroup
+	for idx, b := range hubBindings {
+		dirWG.Add(1)
+		go func(i int, b Binding) {
+			defer dirWG.Done()
+			st, err := stateFor(ctx, h.App.Store, b.SharedScope)
+			if err != nil {
+				fetched[i].skip = true
+				return
+			}
+			probe, cancel := context.WithTimeout(ctx, nodeHubDirectoryTimeout)
+			var entries []struct {
+				p.Device
+				LANProof string `json:"lanProof"`
+			}
+			err = st.Do(probe, "GET", st.SpacePath()+"/devices?lan=1", nil, &entries)
+			cancel()
+			var devices []p.Device
+			var fails int
+			if err == nil {
+				devices = make([]p.Device, 0, len(entries))
+				for _, item := range entries {
+					if item.LANProof != "" {
+						h.lanClient.RememberHost(st, item.ID, item.LANProof)
+					}
+					if item.Node != nil {
+						h.lanClient.RememberHostAddrs(st, item.ID, item.Node.LANAddrs)
+					}
+					devices = append(devices, item.Device)
+				}
+				h.pruneRevokedHubControllers(ctx, b.SharedScope, devices)
+			} else {
+				var he *p.HTTPError
+				if errors.As(err, &he) && (he.Status == 401 || he.Status == 403) {
+					fetched[i].skip = true
+					return
+				}
+				fails = prevFails[b.SharedScope] + 1
+				if ctx.Err() == nil {
+					slog.Warn("hub directory poll failed", "origin", st.Origin, "hub", b.HubID, "attempt", fails, "maxAttempts", nodeHubDirectoryMaxFails, "error", err)
+				}
+				devices = slices.Clone(previous[b.SharedScope])
+				if fails >= nodeHubDirectoryMaxFails {
+					for j := range devices {
+						devices[j].Online = false
+					}
+				}
+			}
+			fetched[i] = hubDirFetch{scope: b.SharedScope, st: st, devices: devices, fails: fails}
+		}(idx, b)
+	}
+	dirWG.Wait()
+	for i := range fetched {
+		if fetched[i].skip {
 			continue
 		}
-		probe, cancel := context.WithTimeout(ctx, 3*time.Second)
-		var entries []struct {
-			p.Device
-			LANProof string `json:"lanProof"`
+		st := fetched[i].st
+		devices := fetched[i].devices
+		next[fetched[i].scope] = devices
+		if fetched[i].fails > 0 {
+			nextFails[fetched[i].scope] = fetched[i].fails
 		}
-		err = st.Do(probe, "GET", st.SpacePath()+"/devices?lan=1", nil, &entries)
-		cancel()
-		var devices []p.Device
-		if err == nil {
-			devices = make([]p.Device, 0, len(entries))
-			for _, item := range entries {
-				if item.LANProof != "" {
-					h.lanClient.RememberHost(st, item.ID, item.LANProof)
-				}
-				if item.Node != nil {
-					h.lanClient.RememberHostAddrs(st, item.ID, item.Node.LANAddrs)
-				}
-				devices = append(devices, item.Device)
-			}
-			h.pruneRevokedHubControllers(ctx, b.SharedScope, devices)
-		} else {
-			var he *p.HTTPError
-			if errors.As(err, &he) && (he.Status == 401 || he.Status == 403) {
-				continue
-			}
-			devices = slices.Clone(previous[b.SharedScope])
-			for i := range devices {
-				devices[i].Online = false
-			}
-		}
-		next[b.SharedScope] = devices
 		for _, d := range devices {
 			if d.Revoked || !d.Role.Executes() || d.ID == h.App.Store.DeviceID {
 				continue
@@ -270,6 +319,7 @@ func (h *Host) refreshNodes(ctx context.Context) (bool, bool) {
 	h.nodesMu.Lock()
 	defer h.nodesMu.Unlock()
 	h.hubDirectories = next
+	h.hubDirectoryFails = nextFails
 	for id, n := range h.nodes {
 		if _, ok := targets[id]; !ok {
 			n.cancel()
@@ -322,18 +372,41 @@ func (h *Host) followNode(ctx context.Context, n *connectedNode) {
 	}
 	defer stopCurrentWatch()
 	var previousRoute string
+	var loggedRoute string
 	var previousLevel p.AccessLevel
 	var overviewDirty atomic.Bool
 	overviewDirty.Store(true)
 	var lastOverviewAt time.Time
+	var lastProbeAt time.Time
 	var watchCursorMu sync.Mutex
 	var watchCursor int64
 	var watchEpoch string
 	var offlineBackoff time.Duration
 	const minOverviewRefreshGap = 500 * time.Millisecond
+	n.probeDirty.Store(true)
 	for ctx.Err() == nil {
-		n.router.Probe(ctx)
 		status := n.router.Status()
+		watchAlive := watchDone != nil && !closed(watchDone)
+		needProbe := lastProbeAt.IsZero() ||
+			n.probeDirty.Swap(false) ||
+			!status.Online ||
+			status.Route == "" ||
+			status.Denied ||
+			!watchAlive ||
+			time.Since(lastProbeAt) >= nodeOnlineProbeInterval
+		if needProbe {
+			n.router.Probe(ctx)
+			lastProbeAt = time.Now()
+			status = n.router.Status()
+			if status.Route != loggedRoute && ctx.Err() == nil {
+				if loggedRoute != "" && status.Route == "" {
+					slog.Warn("remote node route lost", "node", status.NodeID, "name", status.Name, "prevRoute", loggedRoute, "online", status.Online, "denied", status.Denied)
+				} else if status.Route != "" {
+					slog.Info("remote node route active", "node", status.NodeID, "name", status.Name, "route", status.Route, "prevRoute", loggedRoute, "rttMs", status.RTT)
+				}
+				loggedRoute = status.Route
+			}
+		}
 		if status.Revoked {
 			h.forgetRevokedDirectPeer(ctx, status.NodeID, status.PublicKey)
 			return
@@ -363,7 +436,7 @@ func (h *Host) followNode(ctx context.Context, n *connectedNode) {
 		}
 		if wantOverview {
 			timeout, cancel := context.WithTimeout(ctx, 5*time.Second)
-			resp, err := n.router.Open(timeout, "GET", "/overview?requests=1", nil, nil)
+			resp, err := n.router.Open(timeout, "GET", "/overview?requests=1&runs=1", nil, nil)
 			var view NodeOverview
 			discard := false
 			if err == nil {
@@ -381,7 +454,9 @@ func (h *Host) followNode(ctx context.Context, n *connectedNode) {
 			if discard {
 				n.view = NodeOverview{}
 				overviewDirty.Store(true)
+				n.probeDirty.Store(true)
 			} else if err == nil && view.Node.NodeID == status.NodeID && bytes.Equal(view.Node.PublicKey, status.PublicKey) {
+				view.TagResources()
 				n.view = view
 				previousRoute, previousLevel = status.Route, status.AccessLevel
 				overviewDirty.Store(false)
@@ -396,6 +471,8 @@ func (h *Host) followNode(ctx context.Context, n *connectedNode) {
 					}
 				}
 				watchCursorMu.Unlock()
+			} else if err != nil {
+				n.probeDirty.Store(true)
 			}
 			h.nodesMu.Unlock()
 		}
@@ -442,7 +519,7 @@ func (h *Host) followNode(ctx context.Context, n *connectedNode) {
 								watchCursor, watchEpoch = 0, ""
 								watchCursorMu.Unlock()
 								overviewDirty.Store(true)
-								n.wakeWatch()
+								n.pokeWatch()
 								if broker := h.getLocalRealtimeBroker(); broker != nil && nodeID != "" {
 									realtime.RouteRemoteEvent(broker, nodeID, model.Event{Type: "reset", NodeID: nodeID})
 								}
@@ -466,7 +543,7 @@ func (h *Host) followNode(ctx context.Context, n *connectedNode) {
 									}
 									if rec.Type != "run-progress" && ev.Type != "run-progress" {
 										overviewDirty.Store(true)
-										n.wakeWatch()
+										n.pokeWatch()
 									}
 									if broker := h.getLocalRealtimeBroker(); broker != nil && nodeID != "" {
 										realtime.RouteRemoteEvent(broker, nodeID, ev)
@@ -540,8 +617,6 @@ func (h *Host) Nodes() []NodeView {
 		}
 		if !v.Node.Online {
 			v.Requests = nil
-		} else {
-			v.TagResources()
 		}
 		out = append(out, NodeView{NodeOverview: v, Route: status.Route, RTT: status.RTT})
 	}

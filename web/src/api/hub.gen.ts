@@ -113,6 +113,8 @@ export interface Device extends Identity {
    * Always 0; kept on the wire so installed v0.3.0 iOS clients decode DeviceInfo safely.
    */
   version: number /* int64 */;
+  route?: string;
+  rttMs?: number /* int64 */;
 }
 export interface AvatarSource {
   kind: string;

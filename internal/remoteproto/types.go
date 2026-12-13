@@ -67,7 +67,9 @@ type Device struct {
 	Revoked       bool   `json:"revoked"`
 	LastSeen      int64  `json:"lastSeen"`
 	// Always 0; kept on the wire so installed v0.3.0 iOS clients decode DeviceInfo safely.
-	Version int64 `json:"version"`
+	Version int64  `json:"version"`
+	Route   string `json:"route,omitempty"`
+	RTT     int64  `json:"rttMs,omitempty"`
 }
 type AvatarSource struct {
 	Kind  string `json:"kind"`

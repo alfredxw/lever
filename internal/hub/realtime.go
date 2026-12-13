@@ -163,8 +163,10 @@ func (h *Hub) checkHostControllerApproved(ctx context.Context, k deviceKey, user
 		return true
 	}
 	var session tunnelmux.Session
+	var transport *http.Transport
 	if l := h.links[k]; l != nil {
 		session = l.session
+		transport = l.pooledTransport(false)
 	}
 	h.mu.Unlock()
 	if session == nil {
@@ -172,8 +174,10 @@ func (h *Hub) checkHostControllerApproved(ctx context.Context, k deviceKey, user
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	transport := ownerTransport(session)
-	defer transport.CloseIdleConnections()
+	if transport == nil {
+		transport = ownerTransport(session)
+		defer transport.CloseIdleConnections()
+	}
 	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, "http://peer.invalid/peer/v1/health", nil)
 	if err != nil {
 		return false

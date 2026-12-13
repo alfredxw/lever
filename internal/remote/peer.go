@@ -98,10 +98,10 @@ func (h *Host) descriptor(ctx context.Context, m p.Membership) (p.NodeDescriptor
 	n.Features = features
 	var delegation bool
 	if err == nil && m.Role.Executes() {
-		err = h.App.Store.DB.QueryRowContext(ctx, "SELECT allow_delegation FROM remote_memberships WHERE hub=? AND space=?", m.Hub.ID, m.SpaceID).Scan(&delegation)
+		err = h.App.Store.ReadDB().QueryRowContext(ctx, "SELECT allow_delegation FROM remote_memberships WHERE hub=? AND space=?", m.Hub.ID, m.SpaceID).Scan(&delegation)
 	}
 	if err == nil && n.AccessLevel == p.AccessAdmin {
-		n.BrowseRoots, err = store.List[p.BrowseRootInfo](ctx, h.App.Store.DB, "SELECT json_object('id',id,'name',name) FROM remote_browse_roots ORDER BY name,id")
+		n.BrowseRoots, err = store.List[p.BrowseRootInfo](ctx, h.App.Store.ReadDB(), "SELECT json_object('id',id,'name',name) FROM remote_browse_roots ORDER BY name,id")
 	}
 	n.DelegationEnabled = &delegation
 	return n, err
@@ -439,6 +439,9 @@ func (q *peerRequest) overview(_ http.ResponseWriter, r *http.Request) (any, err
 			active = []p.Record{}
 		}
 		out.ActiveRuns = &active
+	}
+	// Desktop directories need live sessions without the per-run step counts.
+	if r.URL.Query().Get("progress") == "1" || r.URL.Query().Get("runs") == "1" {
 		runs, err := store.List[model.Run](ctx, tx, `SELECT `+store.RunWithOverviewFields+` FROM runs r
             LEFT JOIN channel_deliveries d ON d.run_id=r.id AND d.part='answer'
             WHERE r.status IN ('starting','running','waiting_user','cancelling','unknown','queued','paused')
@@ -1087,7 +1090,7 @@ func (q *peerRequest) withdrawScriptDecision(_ http.ResponseWriter, r *http.Requ
 	return q.host.App.WithdrawScriptDecision(r.Context(), r.PathValue("id"))
 }
 func (q *peerRequest) runAction(w http.ResponseWriter, r *http.Request) (any, error) {
-	kind, ok := map[string]string{"pause": "pause", "retry": "retry", "resume": "resume", "stop": "stop", "resolve": "resolve_unknown", "approvals": "allow_run", "permission": "set_permission"}[r.PathValue("action")]
+	kind, ok := map[string]string{"pause": "pause", "retry": "retry", "resume": "resume", "stop": "stop", "finish-waiting": "finish_waiting", "resolve": "resolve_unknown", "approvals": "allow_run", "permission": "set_permission"}[r.PathValue("action")]
 	if !ok {
 		return nil, sql.ErrNoRows
 	}
@@ -1258,26 +1261,92 @@ func (q *peerRequest) events(w http.ResponseWriter, r *http.Request) (any, error
 	allowWorkspace := q.policy.level.Allows(p.AccessWorkspace)
 	allowAdmin := q.policy.level.Allows(p.AccessAdmin)
 	works := r.URL.Query().Get("scope") == "all" && allowWorkspace
+	const streamAuthCacheTTL = 500 * time.Millisecond
+	const maxStreamVisibilityCache = 256
+	type cachedVisibility struct {
+		visible bool
+		until   time.Time
+		version uint64
+	}
+	var (
+		authCachedUntil time.Time
+		authCachedVer   uint64
+		chatVisCache    = make(map[string]cachedVisibility, 8)
+		agentVisCache   = make(map[string]cachedVisibility, 8)
+	)
 	eventstream.Serve(w, r, q.host.App.Store, func() bool {
+		now := time.Now()
+		ver := q.host.policyVersion.Load()
+		if ver == authCachedVer && now.Before(authCachedUntil) {
+			return true
+		}
 		policy, err := q.host.peerPolicy(ctx, q.actor)
-		return err == nil && policy == q.policy
+		if err != nil || policy != q.policy {
+			authCachedUntil = time.Time{}
+			return false
+		}
+		until := now.Add(streamAuthCacheTTL)
+		if q.actor.lan != nil && q.actor.lan.Expires > 0 {
+			if exp := time.Unix(q.actor.lan.Expires, 0); exp.Before(until) {
+				until = exp
+			}
+		}
+		authCachedVer = ver
+		authCachedUntil = until
+		return true
 	}, eventstream.View{
 		Visible: func(e *model.Event) (bool, error) {
+			now := time.Now()
+			ver := q.host.policyVersion.Load()
 			if allowAdmin && chat == "" && e.Type == "agent-memory" && e.AgentID != "" {
+				if c, ok := agentVisCache[e.AgentID]; ok && c.version == ver && now.Before(c.until) {
+					if c.visible {
+						e.NodeID = q.host.App.Store.DeviceID
+					}
+					return c.visible, nil
+				}
 				var visible string
 				err := q.host.App.Store.ReadDB().QueryRowContext(ctx,
 					"SELECT agent_id FROM peer_agents WHERE hub=?1 AND space=?2 AND agent_id=?3",
 					q.actor.scope.HubID, q.actor.scope.SpaceID, e.AgentID).Scan(&visible)
 				if errors.Is(err, sql.ErrNoRows) {
+					if len(agentVisCache) >= maxStreamVisibilityCache {
+						clear(agentVisCache)
+					}
+					agentVisCache[e.AgentID] = cachedVisibility{visible: false, until: now.Add(streamAuthCacheTTL), version: ver}
 					return false, nil
 				}
 				if err != nil {
 					return false, err
 				}
+				if len(agentVisCache) >= maxStreamVisibilityCache {
+					clear(agentVisCache)
+				}
+				agentVisCache[e.AgentID] = cachedVisibility{visible: true, until: now.Add(streamAuthCacheTTL), version: ver}
 				e.NodeID = q.host.App.Store.DeviceID
 				return true, nil
 			}
-			return q.host.peerEventVisible(ctx, q.actor.scope, works, chat, e)
+			if works && e.ChatID == "" && realtime.IsWorksEvent(e.Type) {
+				e.NodeID = q.host.App.Store.DeviceID
+				return true, nil
+			}
+			if e.ChatID == "" || (chat != "" && e.ChatID != chat) {
+				return false, nil
+			}
+			if c, ok := chatVisCache[e.ChatID]; ok && c.version == ver && now.Before(c.until) {
+				if c.visible {
+					e.NodeID = q.host.App.Store.DeviceID
+				}
+				return c.visible, nil
+			}
+			ok, err := q.host.peerEventVisible(ctx, q.actor.scope, works, chat, e)
+			if err == nil {
+				if len(chatVisCache) >= maxStreamVisibilityCache {
+					clear(chatVisCache)
+				}
+				chatVisCache[e.ChatID] = cachedVisibility{visible: ok, until: now.Add(streamAuthCacheTTL), version: ver}
+			}
+			return ok, err
 		},
 		Project: func(e *model.Event) {
 			projectPeerEvent(e, allowWorkspace)

@@ -167,6 +167,11 @@ func TestPeerAgentTopicsLazyStepsAndOverviewRequests(t *testing.T) {
 	if len(reqOnlyOv.Runs) != 0 {
 		t.Fatalf("expected ?requests=1 not to load full runs, got %d", len(reqOnlyOv.Runs))
 	}
+	var directory p.NodeOverview
+	raw = callPeer(t, host, actor, http.MethodGet, "/peer/v1/overview?requests=1&runs=1", nil, 200)
+	if err := json.Unmarshal(raw, &directory); err != nil || len(directory.Runs) != 1 || directory.Runs[0].ID != waiting.ID || directory.ActiveRuns != nil {
+		t.Fatalf("expected only visible live runs without step counts, got %+v (%v)", directory.Runs, err)
+	}
 }
 
 func TestPeerHistoryWindowRunIDsPrunesSupersededRuns(t *testing.T) {

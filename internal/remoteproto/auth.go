@@ -171,6 +171,11 @@ func HubTransport() *http.Transport {
 		TLSHandshakeTimeout:   8 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
 		TLSClientConfig:       HubTLSConfig(),
+		HTTP2: &http.HTTP2Config{
+			SendPingTimeout:  20 * time.Second,
+			PingTimeout:      10 * time.Second,
+			WriteByteTimeout: 15 * time.Second,
+		},
 	}
 }
 

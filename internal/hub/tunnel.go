@@ -163,30 +163,40 @@ func (h *Hub) peer(w http.ResponseWriter, r *http.Request, a principal) error {
 		return err
 	}
 	k := deviceKey{space, id}
+	route := r.PathValue("route")
+	streaming := route == "events" || r.Header.Get("Upgrade") != ""
+	longRunning := !streaming && isLongRunningPeerRoute(route, r.URL.RawQuery)
 	h.mu.Lock()
 	var session tunnelmux.Session
+	var transport *http.Transport
 	if l := h.links[k]; l != nil {
 		session = l.session
+		if !streaming {
+			transport = l.pooledTransport(longRunning)
+		}
 	}
 	h.mu.Unlock()
 	var n p.NodeDescriptor
 	if json.Unmarshal([]byte(raw), &n) != nil || !n.Supports(p.FeaturePeer) {
 		return problem{426, "target device needs a Lever upgrade"}
 	}
-	route := r.PathValue("route")
 	if session == nil {
 		return problem{503, "target device is offline"}
 	}
-	headerTimeout := 30 * time.Second
-	if isLongRunningPeerRoute(route, r.URL.RawQuery) {
-		headerTimeout = 100 * time.Second
+	if transport == nil {
+		headerTimeout := 30 * time.Second
+		if streaming {
+			headerTimeout = 0
+		} else if longRunning {
+			headerTimeout = 100 * time.Second
+		}
+		transport = ownerTransportWithTimeout(session, headerTimeout)
+		defer transport.CloseIdleConnections()
 	}
-	transport := ownerTransportWithTimeout(session, headerTimeout)
-	defer transport.CloseIdleConnections()
 	// Cut long-lived responses when their source session or device is revoked.
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
-	if route == "events" || r.Header.Get("Upgrade") != "" {
+	if streaming {
 		go h.watchPeerIdentity(ctx, cancel, a)
 	}
 	p.ProxyPeer(w, r.WithContext(ctx), route, func(out *http.Request) (*http.Response, error) {

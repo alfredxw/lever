@@ -577,3 +577,240 @@ func TestNodeProbeHubFailureAllowsLANRescueBeyondFastBudget(t *testing.T) {
 		t.Fatalf("expected LAN rescue when Hub /health fails, got %+v", st)
 	}
 }
+
+func TestNodeProbeUpgradesInitialHubToLANImmediatelyAndHoldsDegradedCooldown(t *testing.T) {
+	hostID := p.NewID()
+	hostPub, hostPriv, _ := ed25519.GenerateKey(rand.Reader)
+	hubPub, hubPriv, _ := ed25519.GenerateKey(rand.Reader)
+	ctrlPub, ctrlPriv, _ := ed25519.GenerateKey(rand.Reader)
+	ctrlID := p.NewID()
+	spaceID := "space-upgrade"
+
+	sn, _ := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	leaf := x509.Certificate{
+		SerialNumber: sn,
+		NotBefore:    time.Now().Add(-time.Minute),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, _ := x509.CreateCertificate(rand.Reader, &leaf, &leaf, hostPub, hostPriv)
+	tlsLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lanEnabled atomic.Bool
+	lanSrv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if !lanEnabled.Load() {
+			http.Error(w, "lan off", http.StatusServiceUnavailable)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(p.Device{
+			Identity: p.Identity{ID: hostID, PublicKey: hostPub},
+			SpaceID:  spaceID,
+			Name:     "Windows PC",
+			Platform: "windows",
+			Role:     p.Workstation,
+			Online:   true,
+			Node: &p.NodeDescriptor{
+				NodeID:                hostID,
+				PublicKey:             hostPub,
+				Name:                  "Windows PC",
+				Platform:              "windows",
+				ProtocolVersion:       p.Version,
+				MinCompatibleProtocol: p.Version,
+				Features:              []string{p.FeaturePeer, p.FeatureHealth},
+				AccessLevel:           p.AccessWorkspace,
+				Online:                true,
+			},
+		})
+	})}
+	go lanSrv.Serve(tls.NewListener(tlsLn, &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: hostPriv}},
+	}))
+	defer lanSrv.Close()
+
+	hubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/spaces/"+spaceID+"/nodes/"+hostID+"/health" {
+			_, _ = w.Write([]byte("true"))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer hubSrv.Close()
+
+	hubState := p.ClientState{
+		Origin: hubSrv.URL,
+		Key:    ctrlPriv,
+		Membership: p.Membership{
+			Hub:      p.Identity{ID: "hub-upgrade", PublicKey: hubPub},
+			SpaceID:  spaceID,
+			UserID:   "u1",
+			DeviceID: ctrlID,
+			Role:     p.Controller,
+			Token:    "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG",
+		},
+	}
+	grant := p.IssueGrant(p.Grant{
+		HubID:      hubState.Membership.Hub.ID,
+		SpaceID:    spaceID,
+		UserID:     "u1",
+		Controller: p.Identity{ID: ctrlID, PublicKey: ctrlPub},
+		Host:       p.Identity{ID: hostID, PublicKey: hostPub},
+		Policy:     1,
+		Expires:    time.Now().Add(4 * time.Minute).Unix(),
+	}, hubPriv)
+
+	lan := &lanclient.Client{
+		DiscoverAddrs: func(_ context.Context, _ string) ([]string, error) {
+			return []string{tlsLn.Addr().String()}, nil
+		},
+	}
+	lan.RememberHost(hubState, hostID, grant)
+	lan.RememberHostAddrs(hubState, hostID, []string{tlsLn.Addr().String()})
+
+	accounts := Accounts{ClientState: hubState}
+	dev := p.Device{
+		Identity: p.Identity{ID: hostID, PublicKey: hostPub},
+		SpaceID:  spaceID,
+		Name:     "Windows PC",
+		Platform: "windows",
+		Role:     p.Workstation,
+		Online:   true,
+		Node: &p.NodeDescriptor{
+			NodeID:                hostID,
+			PublicKey:             hostPub,
+			Name:                  "Windows PC",
+			Platform:              "windows",
+			ProtocolVersion:       p.Version,
+			MinCompatibleProtocol: p.Version,
+			Features:              []string{p.FeaturePeer, p.FeatureHealth},
+			AccessLevel:           p.AccessWorkspace,
+			Online:                true,
+		},
+	}
+
+	var dir MobileDirectory
+	// 1. Initial probe with LAN disabled lands cleanly on Hub.
+	devs := dir.Refresh(t.Context(), accounts, lan, []p.Device{dev})
+	if len(devs) != 1 || devs[0].Route != "hub" || devs[0].RTT <= 0 {
+		t.Fatalf("expected initial hub route with RTT, got %+v", devs)
+	}
+
+	// 2. Host enables LAN: because LAN never degraded, the very first refresh upgrades to LAN immediately.
+	lanEnabled.Store(true)
+	devs = dir.Refresh(t.Context(), accounts, lan, []p.Device{dev})
+	if len(devs) != 1 || devs[0].Route != "lan" || devs[0].RTT <= 0 {
+		t.Fatalf("expected immediate 1-probe upgrade from initial hub to lan, got %+v", devs)
+	}
+
+	// 3. Active LAN drops -> falls back to Hub and marks lanDegraded=true.
+	lanEnabled.Store(false)
+	devs = dir.Refresh(t.Context(), accounts, lan, []p.Device{dev})
+	if len(devs) != 1 || devs[0].Route != "hub" {
+		t.Fatalf("expected fallback to hub after LAN drop, got %+v", devs)
+	}
+
+	// 4. LAN immediately recovers within cooldown -> hysteresis holds Hub to prevent flapping.
+	lanEnabled.Store(true)
+	devs = dir.Refresh(t.Context(), accounts, lan, []p.Device{dev})
+	if len(devs) != 1 || devs[0].Route != "hub" {
+		t.Fatalf("expected degraded cooldown to hold hub briefly, got %+v", devs)
+	}
+
+	// 5. Explicit network change / manual sync resets hysteresis -> upgrades to LAN immediately.
+	dir.ResetRouteHysteresis()
+	devs = dir.Refresh(t.Context(), accounts, lan, []p.Device{dev})
+	if len(devs) != 1 || devs[0].Route != "lan" {
+		t.Fatalf("expected immediate upgrade to lan after ResetRouteHysteresis, got %+v", devs)
+	}
+}
+
+func TestNodeProbeHubTransientTimeoutHoldsRouteUntilThreshold(t *testing.T) {
+	hostID := p.NewID()
+	hostPub, _, _ := ed25519.GenerateKey(rand.Reader)
+
+	var mode atomic.Int32 // 0=ok, 1=stall(timeout), 2=http503
+	var calls atomic.Int32
+	hubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/spaces/space-probe/nodes/"+hostID+"/health" {
+			http.NotFound(w, r)
+			return
+		}
+		calls.Add(1)
+		switch mode.Load() {
+		case 0:
+			_, _ = w.Write([]byte("true"))
+		case 1:
+			<-r.Context().Done()
+		case 2:
+			http.Error(w, "target device is offline", http.StatusServiceUnavailable)
+		}
+	}))
+	defer hubSrv.Close()
+
+	lan := &lanclient.Client{}
+	lan.SetLANAvailable(false)
+	n := New(makeHubProbeTarget(t, hostID, hostPub, hubSrv.URL, nil), lan)
+	n.hubHealthTimeout = 80 * time.Millisecond
+	n.hubFailThreshold = 2
+
+	// 1. Establish healthy Hub route.
+	n.Probe(t.Context())
+	if st := n.Status(); !st.Online || st.Route != "hub" {
+		t.Fatalf("expected initial online hub route, got %+v", st)
+	}
+
+	// Force next probe to run /health.
+	n.mu.Lock()
+	n.lastPing = time.Now().Add(-time.Minute)
+	n.mu.Unlock()
+
+	// 2. Single transient /health timeout must hold the established Hub route.
+	mode.Store(1)
+	n.Probe(t.Context())
+	if st := n.Status(); !st.Online || st.Route != "hub" {
+		t.Fatalf("expected hub route to stay active after 1 transient timeout, got %+v", st)
+	}
+
+	// 3. Because lastPing was not refreshed, next probe re-checks /health and recovers cleanly.
+	mode.Store(0)
+	beforeRecoverCalls := calls.Load()
+	n.Probe(t.Context())
+	if calls.Load() <= beforeRecoverCalls {
+		t.Fatal("expected probe after held transient timeout to re-check /health")
+	}
+	if st := n.Status(); !st.Online || st.Route != "hub" {
+		t.Fatalf("expected recovered hub route, got %+v", st)
+	}
+
+	// 4. Two consecutive transient timeouts drop the route.
+	n.mu.Lock()
+	n.lastPing = time.Now().Add(-time.Minute)
+	n.mu.Unlock()
+	mode.Store(1)
+	n.Probe(t.Context())
+	if st := n.Status(); st.Route != "hub" {
+		t.Fatalf("expected 1st consecutive timeout to hold hub route, got %+v", st)
+	}
+	n.Probe(t.Context())
+	if st := n.Status(); st.Route != "" {
+		t.Fatalf("expected 2nd consecutive timeout to clear hub route, got %+v", st)
+	}
+
+	// 5. Re-establish Hub route, then verify definitive HTTP 503 drops immediately on 1st failure.
+	mode.Store(0)
+	n.Probe(t.Context())
+	if st := n.Status(); !st.Online || st.Route != "hub" {
+		t.Fatalf("expected re-established hub route, got %+v", st)
+	}
+	n.mu.Lock()
+	n.lastPing = time.Now().Add(-time.Minute)
+	n.mu.Unlock()
+	mode.Store(2)
+	n.Probe(t.Context())
+	if st := n.Status(); st.Route != "" {
+		t.Fatalf("expected definitive HTTP 503 to clear hub route immediately, got %+v", st)
+	}
+}

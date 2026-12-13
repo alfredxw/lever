@@ -89,7 +89,7 @@ func (h *Hub) handler(level string, next endpoint) http.HandlerFunc {
 				err = denied
 			} else {
 				var member bool
-				err = h.db.QueryRowContext(r.Context(), "SELECT EXISTS(SELECT 1 FROM memberships WHERE space_id=? AND user_id=?)", space, who.user).Scan(&member)
+				err = h.rdb().QueryRowContext(r.Context(), "SELECT EXISTS(SELECT 1 FROM memberships WHERE space_id=? AND user_id=?)", space, who.user).Scan(&member)
 				if err == nil && !member {
 					err = denied
 				}
@@ -233,7 +233,7 @@ func (h *Hub) authenticate(r *http.Request) (principal, error) {
 	if err != nil {
 		return a, unauth
 	}
-	err = h.db.QueryRowContext(r.Context(), "SELECT id,user_id FROM sessions WHERE token=? AND expires>?", p.Digest([]byte(c.Value)), time.Now().Unix()).Scan(&a.session, &a.user)
+	err = h.rdb().QueryRowContext(r.Context(), "SELECT id,user_id FROM sessions WHERE token=? AND expires>?", p.Digest([]byte(c.Value)), time.Now().Unix()).Scan(&a.session, &a.user)
 	if errors.Is(err, sql.ErrNoRows) {
 		return a, unauth
 	}
@@ -249,7 +249,7 @@ func (h *Hub) authenticateDevice(r *http.Request, body []byte) (principal, error
 	}
 	a.token = p.Digest([]byte(token))
 	var pub []byte
-	err := h.db.QueryRowContext(r.Context(), "SELECT space_id,id,user_id,role,pub FROM devices WHERE token=? AND revoked=0", a.token).Scan(&a.space, &a.device, &a.user, &a.role, &pub)
+	err := h.rdb().QueryRowContext(r.Context(), "SELECT space_id,id,user_id,role,pub FROM devices WHERE token=? AND revoked=0", a.token).Scan(&a.space, &a.device, &a.user, &a.role, &pub)
 	if errors.Is(err, sql.ErrNoRows) {
 		return a, revokedAuth
 	}
@@ -602,7 +602,7 @@ func (h *Hub) devices(w http.ResponseWriter, r *http.Request, a principal) error
 	var grant p.Grant
 	if r.URL.Query().Get("lan") == "1" && a.device != "" {
 		grant = p.Grant{HubID: h.identity.ID, SpaceID: space, UserID: a.user, Controller: p.Identity{ID: a.device}, Expires: time.Now().Add(5 * time.Minute).Unix()}
-		if err := h.db.QueryRowContext(r.Context(), "SELECT pub,policy FROM devices JOIN spaces ON spaces.id=devices.space_id WHERE space_id=? AND devices.id=? AND token=? AND revoked=0", space, a.device, a.token).Scan(&grant.Controller.PublicKey, &grant.Policy); err != nil {
+		if err := h.rdb().QueryRowContext(r.Context(), "SELECT pub,policy FROM devices JOIN spaces ON spaces.id=devices.space_id WHERE space_id=? AND devices.id=? AND token=? AND revoked=0", space, a.device, a.token).Scan(&grant.Controller.PublicKey, &grant.Policy); err != nil {
 			return err
 		}
 	}

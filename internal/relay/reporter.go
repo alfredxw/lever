@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 type usageDelta struct {
@@ -16,54 +17,62 @@ type usageDelta struct {
 	BytesOut int64
 }
 
+type accountUsageCounters struct {
+	bytesIn  atomic.Int64
+	bytesOut atomic.Int64
+}
+
 type usageTracker struct {
-	mu     sync.Mutex
-	totals map[string]usageDelta
+	accounts sync.Map // map[string]*accountUsageCounters
 }
 
 func newUsageTracker() *usageTracker {
-	return &usageTracker{totals: map[string]usageDelta{}}
+	return &usageTracker{}
+}
+
+func (u *usageTracker) countersFor(accountID string) *accountUsageCounters {
+	if v, ok := u.accounts.Load(accountID); ok {
+		return v.(*accountUsageCounters)
+	}
+	v, _ := u.accounts.LoadOrStore(accountID, &accountUsageCounters{})
+	return v.(*accountUsageCounters)
 }
 
 func (u *usageTracker) add(accountID string, in, out int64) {
 	if accountID == "" || (in <= 0 && out <= 0) {
 		return
 	}
-	u.mu.Lock()
-	cur := u.totals[accountID]
+	c := u.countersFor(accountID)
 	if in > 0 {
-		cur.BytesIn += in
+		c.bytesIn.Add(in)
 	}
 	if out > 0 {
-		cur.BytesOut += out
+		c.bytesOut.Add(out)
 	}
-	u.totals[accountID] = cur
-	u.mu.Unlock()
 }
 
 func (u *usageTracker) swap() map[string]usageDelta {
-	u.mu.Lock()
-	defer u.mu.Unlock()
-	if len(u.totals) == 0 {
-		return nil
-	}
-	out := u.totals
-	u.totals = map[string]usageDelta{}
+	var out map[string]usageDelta
+	u.accounts.Range(func(k, v any) bool {
+		c := v.(*accountUsageCounters)
+		in := c.bytesIn.Swap(0)
+		o := c.bytesOut.Swap(0)
+		if in == 0 && o == 0 {
+			return true
+		}
+		if out == nil {
+			out = make(map[string]usageDelta)
+		}
+		out[k.(string)] = usageDelta{BytesIn: in, BytesOut: o}
+		return true
+	})
 	return out
 }
 
 func (u *usageTracker) restore(failed map[string]usageDelta) {
-	if len(failed) == 0 {
-		return
-	}
-	u.mu.Lock()
 	for acc, d := range failed {
-		cur := u.totals[acc]
-		cur.BytesIn += d.BytesIn
-		cur.BytesOut += d.BytesOut
-		u.totals[acc] = cur
+		u.add(acc, d.BytesIn, d.BytesOut)
 	}
-	u.mu.Unlock()
 }
 
 // ReportUsage flushes accumulated per-account byte deltas and relay node health

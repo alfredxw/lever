@@ -14,9 +14,10 @@ import (
 )
 
 type ownerNode struct {
-	key    deviceKey
-	node   p.NodeDescriptor
-	tunnel tunnelmux.Session
+	key       deviceKey
+	node      p.NodeDescriptor
+	tunnel    tunnelmux.Session
+	transport *http.Transport
 }
 
 func (h *Hub) visibleOwners(ctx context.Context, a principal, space string) ([]ownerNode, error) {
@@ -42,6 +43,7 @@ func (h *Hub) visibleOwners(ctx context.Context, a principal, space string) ([]o
 		h.mu.Lock()
 		if l := h.links[owner.key]; l != nil {
 			owner.tunnel = l.session
+			owner.transport = l.pooledTransport(false)
 		}
 		h.mu.Unlock()
 		owner.node.Name = name
@@ -58,6 +60,16 @@ func ownerTransport(tunnel tunnelmux.Session) *http.Transport {
 
 func ownerTransportWithTimeout(tunnel tunnelmux.Session, headerTimeout time.Duration) *http.Transport {
 	return &http.Transport{DisableKeepAlives: true, ResponseHeaderTimeout: headerTimeout, DialContext: tunnelmux.SessionDialer(tunnel)}
+}
+
+func ownerPooledTransport(tunnel tunnelmux.Session, headerTimeout time.Duration, maxIdle int) *http.Transport {
+	return &http.Transport{
+		MaxIdleConns:          maxIdle,
+		MaxIdleConnsPerHost:   maxIdle,
+		IdleConnTimeout:       60 * time.Second,
+		ResponseHeaderTimeout: headerTimeout,
+		DialContext:           tunnelmux.SessionDialer(tunnel),
+	}
 }
 func ownerRequest(ctx context.Context, a principal, route string) (*http.Request, error) {
 	req, err := http.NewRequestWithContext(ctx, "GET", "http://owner/peer/v1/"+route, nil)
@@ -76,7 +88,12 @@ func (h *Hub) ownerView(ctx context.Context, a principal, owner ownerNode) (p.No
 		if e != nil {
 			return view, e
 		}
-		client := http.Client{Transport: ownerTransport(owner.tunnel), CheckRedirect: p.Client.CheckRedirect, Timeout: 5 * time.Second}
+		tr := owner.transport
+		if tr == nil {
+			tr = ownerTransport(owner.tunnel)
+			defer tr.CloseIdleConnections()
+		}
+		client := http.Client{Transport: tr, CheckRedirect: p.Client.CheckRedirect, Timeout: 5 * time.Second}
 		err = p.Exchange(&client, req, &view)
 	}
 	view.Node = owner.node

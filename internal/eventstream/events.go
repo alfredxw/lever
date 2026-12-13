@@ -164,11 +164,11 @@ func fromStore(ctx context.Context, st *store.Store, epoch string, cursor int64,
 				return err
 			}
 		}
+		if len(visible) > 0 && authorize != nil && !authorize() {
+			return nil
+		}
 		for _, e := range visible {
-			if authorize != nil && !authorize() {
-				return nil
-			}
-			if options.Signal || authorize != nil {
+			if options.Signal {
 				ok, err := canSee(&e)
 				if err != nil {
 					return err

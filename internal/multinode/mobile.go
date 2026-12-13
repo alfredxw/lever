@@ -62,6 +62,8 @@ func (d *MobileDirectory) Refresh(ctx context.Context, accounts Accounts, lan *l
 		n := d.nodes[id]
 		if n == nil {
 			n = New(t, lan)
+			n.upgradeSuccesses = 1
+			n.upgradeCooldown = 15 * time.Second
 		} else {
 			n.Update(t)
 		}
@@ -106,6 +108,8 @@ func (d *MobileDirectory) Refresh(ctx context.Context, accounts Accounts, lan *l
 				result[i].Online = st.Online
 				result[i].Name = st.Name
 				result[i].Platform = st.Platform
+				result[i].Route = st.Route
+				result[i].RTT = st.RTT
 				if st.Supports(p.FeaturePeer) {
 					result[i].Node = &st.NodeDescriptor
 				}
@@ -135,6 +139,20 @@ func (d *MobileDirectory) Refresh(ctx context.Context, accounts Accounts, lan *l
 	return result
 }
 func (d *MobileDirectory) Clear() { d.mu.Lock(); d.nodes = nil; d.refreshed = false; d.mu.Unlock() }
+
+// ResetRouteHysteresis clears post-degradation LAN cooldown on all tracked nodes
+// (used after explicit network changes or manual reconnect).
+func (d *MobileDirectory) ResetRouteHysteresis() {
+	d.mu.RLock()
+	nodes := make([]*Node, 0, len(d.nodes))
+	for _, n := range d.nodes {
+		nodes = append(nodes, n)
+	}
+	d.mu.RUnlock()
+	for _, n := range nodes {
+		n.ResetRouteHysteresis()
+	}
+}
 
 // HasRefreshed reports whether the directory has completed at least one Refresh
 // in the current process lifetime (false on cold start before /devices returns).

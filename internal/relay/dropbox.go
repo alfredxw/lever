@@ -36,10 +36,23 @@ type DropboxItem struct {
 
 // dropboxStore persists strictly opaque ciphertext blobs on the local filesystem
 // with zero SQLite dependency and zero knowledge of item plaintext.
+// Per-host mutexes serialize filesystem operations for a single host without
+// blocking concurrent Put/Get/List/Prune traffic belonging to other hosts.
 type dropboxStore struct {
-	root string
-	ttl  time.Duration
-	mu   sync.Mutex
+	root      string
+	ttl       time.Duration
+	hostLocks sync.Map // map[string]*sync.Mutex keyed by accountID+"\x00"+hostID
+}
+
+func (d *dropboxStore) lockHost(accountID, hostID string) func() {
+	key := accountID + "\x00" + hostID
+	v, ok := d.hostLocks.Load(key)
+	if !ok {
+		v, _ = d.hostLocks.LoadOrStore(key, &sync.Mutex{})
+	}
+	mu := v.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
 }
 
 func newDropboxStore(root string, ttl time.Duration) (*dropboxStore, error) {
@@ -99,8 +112,8 @@ func (d *dropboxStore) Put(accountID, hostID, senderDeviceID, kind string, ciphe
 		return DropboxItem{}, 0, errors.New("ciphertext must be 1 byte to 20 MiB")
 	}
 
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	unlock := d.lockHost(accountID, hostID)
+	defer unlock()
 
 	now := time.Now().UTC()
 	items, totalBytes := d.listHostLocked(accountID, hostID, now.Unix())
@@ -144,8 +157,8 @@ func (d *dropboxStore) Put(accountID, hostID, senderDeviceID, kind string, ciphe
 }
 
 func (d *dropboxStore) List(accountID, hostID string) []DropboxItem {
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	unlock := d.lockHost(accountID, hostID)
+	defer unlock()
 	items, _ := d.listHostLocked(accountID, hostID, time.Now().UTC().Unix())
 	return items
 }
@@ -161,8 +174,8 @@ func (d *dropboxStore) Get(accountID, hostID, itemID string) (DropboxItem, []byt
 	if !validDeviceID(accountID) || !validDeviceID(hostID) || !validDropboxID(itemID) {
 		return DropboxItem{}, nil, os.ErrNotExist
 	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	unlock := d.lockHost(accountID, hostID)
+	defer unlock()
 
 	metaRaw, err := os.ReadFile(d.metaPath(accountID, hostID, itemID))
 	if err != nil {
@@ -187,8 +200,8 @@ func (d *dropboxStore) Delete(accountID, hostID, itemID string) bool {
 	if !validDeviceID(accountID) || !validDeviceID(hostID) || !validDropboxID(itemID) {
 		return false
 	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	unlock := d.lockHost(accountID, hostID)
+	defer unlock()
 	_, err := os.Stat(d.metaPath(accountID, hostID, itemID))
 	d.removeItemLocked(accountID, hostID, itemID)
 	return err == nil
@@ -198,8 +211,6 @@ func (d *dropboxStore) PruneAll() {
 	if d == nil {
 		return
 	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
 	now := time.Now().UTC().Unix()
 	accounts, err := os.ReadDir(d.root)
 	if err != nil {
@@ -218,10 +229,12 @@ func (d *dropboxStore) PruneAll() {
 			if !h.IsDir() {
 				continue
 			}
+			unlock := d.lockHost(acc.Name(), h.Name())
 			items, _ := d.listHostLocked(acc.Name(), h.Name(), now)
 			if len(items) == 0 {
 				_ = os.Remove(filepath.Join(accPath, h.Name()))
 			}
+			unlock()
 		}
 		_ = os.Remove(accPath)
 	}

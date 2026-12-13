@@ -298,12 +298,13 @@ func (c *Client) pooledTransport(r route) *http.Transport {
 	}
 	idleTimeout := 60 * time.Second
 	if p.IsRelayAddr(r.address) {
-		// Keep E2EE Relay HTTP/1.1 Keep-Alive streams warm across brief background
-		// pauses to avoid re-minting connect tickets on every burst.
+		// Keep E2EE Relay HTTP/2 (or HTTP/1.1 Keep-Alive) streams warm across brief
+		// background pauses to avoid re-minting connect tickets on every burst.
 		idleTimeout = 180 * time.Second
 	}
 	tr := &http.Transport{
 		DialContext:           c.dialFuncFor(r),
+		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          12,
 		MaxIdleConnsPerHost:   6,
 		IdleConnTimeout:       idleTimeout,
@@ -776,9 +777,12 @@ func (c *Client) readRoute(ctx context.Context, st p.ClientState, host string, r
 				c.mu.Unlock()
 			}
 			if len(hintAddrs) > 0 {
-				if r.token == "" || renew {
+				needRenew := renew || (r.token != "" && r.grant.Grant.Expires <= time.Now().Unix()+30)
+				if r.token == "" || needRenew {
 					if err := c.ensureHubGrant(ctx, key, st, host, &r); err != nil {
-						return route{}, discovered, err
+						if r.token == "" || renew {
+							return route{}, discovered, err
+						}
 					}
 					renew = false
 				}
@@ -797,9 +801,12 @@ func (c *Client) readRoute(ctx context.Context, st p.ClientState, host string, r
 					}
 					return route{}, discovered, err
 				}
-				if r.token == "" || renew {
+				needRenew := renew || (r.token != "" && r.grant.Grant.Expires <= time.Now().Unix()+30)
+				if r.token == "" || needRenew {
 					if err := c.ensureHubGrant(ctx, key, st, host, &r); err != nil {
-						return route{}, discovered, err
+						if r.token == "" || renew {
+							return route{}, discovered, err
+						}
 					}
 					renew = false
 				}
@@ -812,9 +819,14 @@ func (c *Client) readRoute(ctx context.Context, st p.ClientState, host string, r
 			}
 		}
 	}
-	if !st.IsDirect() && (r.token == "" || renew) {
-		if err := c.ensureHubGrant(ctx, key, st, host, &r); err != nil {
-			return route{}, discovered, err
+	if !st.IsDirect() {
+		needRenew := renew || (r.token != "" && r.grant.Grant.Expires <= time.Now().Unix()+30)
+		if r.token == "" || needRenew {
+			if err := c.ensureHubGrant(ctx, key, st, host, &r); err != nil {
+				if r.token == "" || renew {
+					return route{}, discovered, err
+				}
+			}
 		}
 	}
 	c.mu.Lock()
@@ -875,10 +887,11 @@ func (c *Client) HostInfo(ctx context.Context, st p.ClientState, host string) (p
 // RealtimeTarget holds the resolved LAN Centrifuge WebSocket endpoint and
 // TLS/dial configuration pinned to the Host's Ed25519 leaf identity.
 type RealtimeTarget struct {
-	URL         string
-	TLSConfig   *tls.Config
-	DialContext func(ctx context.Context, network, addr string) (net.Conn, error)
-	Grant       string
+	URL          string
+	TLSConfig    *tls.Config
+	DialContext  func(ctx context.Context, network, addr string) (net.Conn, error)
+	Grant        string
+	GrantExpires int64
 }
 
 // DirectRealtimeTarget resolves the verified LAN address and Ed25519-pinned
@@ -907,10 +920,11 @@ func (c *Client) DirectRealtimeTarget(ctx context.Context, st p.ClientState, hos
 		wsURL += "?" + encoded
 	}
 	return RealtimeTarget{
-		URL:         wsURL,
-		TLSConfig:   tlsConfig(r.grant.Grant.Host.PublicKey),
-		DialContext: c.dialFuncFor(r),
-		Grant:       r.token,
+		URL:          wsURL,
+		TLSConfig:    tlsConfig(r.grant.Grant.Host.PublicKey),
+		DialContext:  c.dialFuncFor(r),
+		Grant:        r.token,
+		GrantExpires: r.grant.Grant.Expires,
 	}, nil
 }
 

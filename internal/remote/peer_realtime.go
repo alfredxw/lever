@@ -191,6 +191,18 @@ func (h *Host) clearPeerRealtimeHistory(nodeID string, inactiveOnly bool) {
 // perform a full resync instead of silently missing events.
 func (h *Host) runPeerRealtimeWatcher(ctx context.Context) {
 	nodeID := h.App.Store.DeviceID
+	const liveVisCacheTTL = 500 * time.Millisecond
+	const maxLiveVisCache = 512
+	type liveVisKey struct {
+		scope  model.SharedScope
+		chatID string
+	}
+	type liveVisEntry struct {
+		visible bool
+		until   time.Time
+		version uint64
+	}
+	liveVisCache := make(map[liveVisKey]liveVisEntry, 16)
 	realtime.WatchStore(
 		ctx,
 		h.App.Store,
@@ -199,12 +211,32 @@ func (h *Host) runPeerRealtimeWatcher(ctx context.Context) {
 			h.clearPeerRealtimeHistory(nodeID, false)
 		},
 		func(e model.Event) {
+			if e.ChatID == "" {
+				return
+			}
+			now := time.Now()
+			ver := h.policyVersion.Load()
 			for _, target := range h.activePeerBrokers() {
-				ev := e
-				ok, err := h.peerEventVisible(ctx, target.scope, false, "", &ev)
-				if err != nil || !ok {
+				key := liveVisKey{scope: target.scope, chatID: e.ChatID}
+				var visible bool
+				if c, ok := liveVisCache[key]; ok && c.version == ver && now.Before(c.until) {
+					visible = c.visible
+				} else {
+					probe := e
+					ok, err := h.peerEventVisible(ctx, target.scope, false, "", &probe)
+					if err != nil {
+						continue
+					}
+					visible = ok
+					if len(liveVisCache) >= maxLiveVisCache {
+						clear(liveVisCache)
+					}
+					liveVisCache[key] = liveVisEntry{visible: ok, until: now.Add(liveVisCacheTTL), version: ver}
+				}
+				if !visible {
 					continue
 				}
+				ev := e
 				ev.NodeID = nodeID
 				_, _ = target.broker.PublishNoHistory(realtime.NodeLiveChannel(nodeID, ev.ChatID), ev)
 			}
@@ -226,10 +258,32 @@ func (h *Host) runPeerRealtimeWatcher(ctx context.Context) {
 					continue
 				}
 				allowWorkspace := level.Allows(p.AccessWorkspace)
+				batchChatVis := make(map[string]bool, 4)
 				for _, e := range events {
 					ev := e
-					visible, err := h.peerEventVisible(ctx, target.scope, allowWorkspace, "", &ev)
-					if err != nil || !visible {
+					var visible bool
+					if ev.ChatID != "" {
+						if cached, hit := batchChatVis[ev.ChatID]; hit {
+							visible = cached
+							if visible {
+								ev.NodeID = nodeID
+							}
+						} else {
+							v, err := h.peerEventVisible(ctx, target.scope, allowWorkspace, "", &ev)
+							if err != nil {
+								continue
+							}
+							batchChatVis[ev.ChatID] = v
+							visible = v
+						}
+					} else {
+						v, err := h.peerEventVisible(ctx, target.scope, allowWorkspace, "", &ev)
+						if err != nil {
+							continue
+						}
+						visible = v
+					}
+					if !visible {
 						continue
 					}
 					projectPeerEvent(&ev, allowWorkspace)
@@ -286,7 +340,7 @@ func (h *Host) authenticateLANRealtimeTokenForScope(ctx context.Context, expecte
 	now := time.Now()
 	var policy int64
 	var raw string
-	if err := h.App.Store.DB.QueryRowContext(ctx, "SELECT credential,policy FROM remote_memberships WHERE hub=? AND space=? AND lan=1", g.HubID, g.SpaceID).Scan(&raw, &policy); err != nil {
+	if err := h.App.Store.ReadDB().QueryRowContext(ctx, "SELECT credential,policy FROM remote_memberships WHERE hub=? AND space=? AND lan=1", g.HubID, g.SpaceID).Scan(&raw, &policy); err != nil {
 		return "", errors.New("LAN disabled")
 	}
 	var m p.Membership
@@ -301,7 +355,7 @@ func (h *Host) authenticateLANRealtimeTokenForScope(ctx context.Context, expecte
 	}
 	if g.Expires <= now.Unix() {
 		var trusted bool
-		if err := h.App.Store.DB.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM remote_trusted_controllers WHERE hub=? AND space=? AND controller=? AND pub=?)", g.HubID, g.SpaceID, g.Controller.ID, g.Controller.PublicKey).Scan(&trusted); err != nil || !trusted || m.UserID != g.UserID {
+		if err := h.App.Store.ReadDB().QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM remote_trusted_controllers WHERE hub=? AND space=? AND controller=? AND pub=?)", g.HubID, g.SpaceID, g.Controller.ID, g.Controller.PublicKey).Scan(&trusted); err != nil || !trusted || m.UserID != g.UserID {
 			return "", errors.New("expired LAN grant")
 		}
 	} else if g.Expires > now.Add(5*time.Minute+5*time.Second).Unix() {
@@ -325,6 +379,7 @@ func (h *Host) disconnectPeerRealtime(hubID, spaceID, controllerID string) {
 	if h == nil || hubID == "" || spaceID == "" || controllerID == "" {
 		return
 	}
+	h.policyVersion.Add(1)
 	scope := model.SharedScope{HubID: hubID, SpaceID: spaceID}
 	h.closeWebE2EESessions(scope, controllerID, webE2EEGoAwayRevoked, "controller revoked")
 	h.rtMu.Lock()

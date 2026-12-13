@@ -11,6 +11,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -206,24 +207,40 @@ func (h *Host) nativeDelegationTargets(ctx context.Context, scope *model.SharedS
 		handled[status.NodeID] = true
 	}
 	h.nodesMu.RUnlock()
-	out := []model.RemoteAgentTarget{}
-	for _, n := range owners {
-		var rows []model.RemoteAgentTarget
+	perOwner := make([][]model.RemoteAgentTarget, len(owners))
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 8)
+	for idx, n := range owners {
 		if n.status.Online && n.status.Supports(p.FeatureDelegationTargets) {
-			quick, cancel := context.WithTimeout(ctx, 3*time.Second)
-			err := peerJSON(quick, n.router, http.MethodGet, "/delegation-targets", nil, &rows)
-			cancel()
-			if err != nil {
-				continue
-			}
-		} else {
-			for _, a := range n.agents {
-				if a.Profile.CanAcceptDelegations() {
-					rows = append(rows, targetSummary(a))
+			wg.Add(1)
+			go func(i int, o owner) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				var rows []model.RemoteAgentTarget
+				quick, cancel := context.WithTimeout(ctx, 3*time.Second)
+				err := peerJSON(quick, o.router, http.MethodGet, "/delegation-targets", nil, &rows)
+				cancel()
+				if err != nil {
+					return
 				}
+				identifyTargets(rows, o.binding, o.status.NodeID, o.status.Name, o.status.Online, o.status.Draining)
+				perOwner[i] = rows
+			}(idx, n)
+			continue
+		}
+		var rows []model.RemoteAgentTarget
+		for _, a := range n.agents {
+			if a.Profile.CanAcceptDelegations() {
+				rows = append(rows, targetSummary(a))
 			}
 		}
 		identifyTargets(rows, n.binding, n.status.NodeID, n.status.Name, n.status.Online, n.status.Draining)
+		perOwner[idx] = rows
+	}
+	wg.Wait()
+	out := []model.RemoteAgentTarget{}
+	for _, rows := range perOwner {
 		out = append(out, rows...)
 	}
 	return out, handled

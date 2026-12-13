@@ -17,7 +17,14 @@ import (
 	p "lever/internal/remoteproto"
 )
 
-const defaultHubLANFastBudget = 350 * time.Millisecond
+const (
+	defaultHubLANFastBudget = 600 * time.Millisecond
+	defaultUpgradeSuccesses = 2
+	defaultUpgradeCooldown  = 30 * time.Second
+	defaultHubHealthTimeout = 5 * time.Second
+	defaultHubFailThreshold = 2
+	defaultHubRouteGrace    = 20 * time.Second
+)
 
 type Target struct {
 	Info     p.Device
@@ -33,18 +40,30 @@ type Status struct {
 type Node struct {
 	probeMu                        sync.Mutex
 	lastRoute                      string
+	lanDegraded                    bool
 	mu                             sync.RWMutex
 	target                         Target
 	lan                            *lanclient.Client
 	status                         Status
 	lastSwitch, lastSeen, lastPing time.Time
 	successes                      int
+	hubConsecutiveFails            int
 	hubLANFastBudget               time.Duration
+	upgradeSuccesses               int
+	upgradeCooldown                time.Duration
+	hubHealthTimeout               time.Duration
+	hubFailThreshold               int
 }
 
 func New(t Target, lan *lanclient.Client) *Node { return &Node{target: t, lan: lan} }
 func (n *Node) Update(t Target)                 { n.mu.Lock(); n.target = t; n.mu.Unlock() }
 func (n *Node) Status() Status                  { n.mu.RLock(); defer n.mu.RUnlock(); return n.status }
+func (n *Node) ResetRouteHysteresis() {
+	n.mu.Lock()
+	n.lanDegraded = false
+	n.hubConsecutiveFails = 0
+	n.mu.Unlock()
+}
 
 // Probe is called by the single supervisor for this node. Only a verified LAN
 // identity can advance the recovery counter. The Hub directory supplies its
@@ -75,13 +94,30 @@ func (n *Node) Probe(ctx context.Context) {
 	n.mu.RLock()
 	t := n.target
 	lastRoute := n.lastRoute
+	lanDegraded := n.lanDegraded
 	lastSwitch := n.lastSwitch
 	lastPing := n.lastPing
 	successes := n.successes
 	fastBudget := n.hubLANFastBudget
+	upgradeSuccesses := n.upgradeSuccesses
+	upgradeCooldown := n.upgradeCooldown
+	healthTimeout := n.hubHealthTimeout
+	hubFailThreshold := n.hubFailThreshold
 	n.mu.RUnlock()
 	if fastBudget <= 0 {
 		fastBudget = defaultHubLANFastBudget
+	}
+	if upgradeSuccesses <= 0 {
+		upgradeSuccesses = defaultUpgradeSuccesses
+	}
+	if upgradeCooldown <= 0 {
+		upgradeCooldown = defaultUpgradeCooldown
+	}
+	if healthTimeout <= 0 {
+		healthTimeout = defaultHubHealthTimeout
+	}
+	if hubFailThreshold <= 0 {
+		hubFailThreshold = defaultHubFailThreshold
 	}
 	start := time.Now()
 	var direct p.Device
@@ -97,6 +133,7 @@ func (n *Node) Probe(ctx context.Context) {
 		(lastRoute != "hub" || t.Info.Node.RequireApproval || time.Since(lastPing) >= 30*time.Second)
 
 	hubOK := hubCandidate
+	var hubErr error
 	var hubRTT int64
 	var lanTime time.Duration
 
@@ -109,12 +146,12 @@ func (n *Node) Probe(ctx context.Context) {
 	case !tryLAN && !needHubPing:
 		lanTime = time.Since(start)
 	case !tryLAN && needHubPing:
-		ping, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+		ping, cancel := context.WithTimeout(ctx, healthTimeout)
 		timer := time.Now()
 		var healthy bool
-		err := t.Hub.Do(ping, "GET", t.Hub.SpacePath()+"/nodes/"+url.PathEscape(t.Info.ID)+"/health", nil, &healthy)
+		hubErr = t.Hub.Do(ping, "GET", t.Hub.SpacePath()+"/nodes/"+url.PathEscape(t.Info.ID)+"/health", nil, &healthy)
 		cancel()
-		hubOK = err == nil && healthy
+		hubOK = hubErr == nil && healthy
 		if hubOK {
 			hubRTT = max(1, time.Since(timer).Milliseconds())
 		}
@@ -136,6 +173,7 @@ func (n *Node) Probe(ctx context.Context) {
 		type hubOutcome struct {
 			ok  bool
 			rtt int64
+			err error
 		}
 
 		lanCtx, cancelLAN := context.WithTimeout(ctx, probeTimeout)
@@ -189,7 +227,7 @@ func (n *Node) Probe(ctx context.Context) {
 		if !needHubPing {
 			waitLANBounded(fastBudget)
 		} else {
-			hubCtx, cancelHub := context.WithTimeout(ctx, 2500*time.Millisecond)
+			hubCtx, cancelHub := context.WithTimeout(ctx, healthTimeout)
 			defer cancelHub()
 			hubCh := make(chan hubOutcome, 1)
 			go func() {
@@ -200,10 +238,11 @@ func (n *Node) Probe(ctx context.Context) {
 				if err == nil && healthy {
 					rtt = max(1, time.Since(timer).Milliseconds())
 				}
-				hubCh <- hubOutcome{ok: err == nil && healthy, rtt: rtt}
+				hubCh <- hubOutcome{ok: err == nil && healthy, rtt: rtt, err: err}
 			}()
 
-			lanCanWinImmediately := lastRoute != "hub" || (successes+1 >= 2 && time.Since(lastSwitch) >= 30*time.Second)
+			needUpgradeHysteresis := lastRoute == "hub" && lanDegraded
+			lanCanWinImmediately := !needUpgradeHysteresis || (successes+1 >= upgradeSuccesses && time.Since(lastSwitch) >= upgradeCooldown)
 			select {
 			case res := <-lanCh:
 				direct, directErr, lanTime = res.dev, res.err, res.elapsed
@@ -215,6 +254,7 @@ func (n *Node) Probe(ctx context.Context) {
 					case hres := <-hubCh:
 						hubOK = hres.ok
 						hubRTT = hres.rtt
+						hubErr = hres.err
 					case <-ctx.Done():
 						cancelHub()
 						hubOK = false
@@ -223,6 +263,7 @@ func (n *Node) Probe(ctx context.Context) {
 			case hres := <-hubCh:
 				hubOK = hres.ok
 				hubRTT = hres.rtt
+				hubErr = hres.err
 				if hubOK {
 					waitLANBounded(fastBudget - time.Since(start))
 				} else {
@@ -252,6 +293,28 @@ func (n *Node) Probe(ctx context.Context) {
 	} else {
 		n.successes = 0
 	}
+	var hubHTTPErr *p.HTTPError
+	hubTransientFailure := needHubPing && !hubOK && hubErr != nil && !errors.As(hubErr, &hubHTTPErr) && ctx.Err() == nil
+	if hubOK {
+		n.hubConsecutiveFails = 0
+	} else if hubTransientFailure {
+		n.hubConsecutiveFails++
+	} else {
+		n.hubConsecutiveFails = 0
+	}
+	// Hold an already-established Hub route across a single transient /health
+	// timeout when Hub still reports the device online, so brief overseas/proxy
+	// jitter does not tear down SSE streams or return 503. Definitive HTTP
+	// errors (e.g. 503 offline, 401/403) and approval-gated hosts still drop
+	// immediately.
+	holdHubRoute := !lanOK &&
+		hubTransientFailure &&
+		hubCandidate &&
+		n.lastRoute == "hub" &&
+		n.status.Route == "hub" &&
+		!t.Info.Node.RequireApproval &&
+		n.hubConsecutiveFails < hubFailThreshold &&
+		now.Sub(n.lastSeen) < defaultHubRouteGrace
 	route := ""
 	directRoute := "lan"
 	if st != nil && p.IsSSHAddr(st.LANAddr) {
@@ -260,10 +323,16 @@ func (n *Node) Probe(ctx context.Context) {
 		directRoute = "relay"
 	}
 	var descriptor *p.NodeDescriptor
-	if lanOK && (n.lastRoute != "hub" || !hubOK || n.successes >= 2 && now.Sub(n.lastSwitch) >= 30*time.Second) {
+	needHysteresis := n.lastRoute == "hub" && n.lanDegraded
+	canUseLAN := !needHysteresis || !hubOK || (n.successes >= upgradeSuccesses && now.Sub(n.lastSwitch) >= upgradeCooldown)
+	if lanOK && canUseLAN {
 		route = directRoute
 		descriptor = direct.Node
+		n.hubConsecutiveFails = 0
 	} else if hubOK {
+		route = "hub"
+		descriptor = t.Info.Node
+	} else if holdHubRoute {
 		route = "hub"
 		descriptor = t.Info.Node
 	}
@@ -271,10 +340,17 @@ func (n *Node) Probe(ctx context.Context) {
 	lanRevoked := t.LAN != nil && errors.As(directErr, &response) && response.Revoked
 	if route != "" {
 		if n.lastRoute != route {
+			if n.lastRoute == "lan" && route == "hub" {
+				n.lanDegraded = true
+			} else if route == "lan" {
+				n.lanDegraded = false
+			}
 			n.lastRoute = route
 			n.lastSwitch = now
 		}
-		n.lastSeen = now
+		if !holdHubRoute {
+			n.lastSeen = now
+		}
 		if hubRTT > 0 {
 			n.lastPing = now
 		} else if route == "hub" && n.status.Route == "hub" {
@@ -335,6 +411,9 @@ func (n *Node) Open(ctx context.Context, method, path string, body []byte, heade
 				return nil, err
 			}
 			n.mu.Lock()
+			if n.status.Route == "lan" || n.lastRoute == "lan" {
+				n.lanDegraded = true
+			}
 			n.status.Route = "hub"
 			n.lastRoute = "hub"
 			n.lastSwitch = time.Now()

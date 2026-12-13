@@ -74,6 +74,31 @@ func isLANIPv4(ip net.IP) bool {
 	return v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127
 }
 
+func classifyLANInterfaceName(rawName string) (isVirtual, isPhysicalName bool) {
+	name := strings.ToLower(strings.TrimSpace(rawName))
+	isVirtual = strings.HasPrefix(name, "utun") ||
+		strings.HasPrefix(name, "awdl") ||
+		strings.HasPrefix(name, "llw") ||
+		strings.HasPrefix(name, "bridge") ||
+		strings.HasPrefix(name, "docker") ||
+		strings.HasPrefix(name, "veth") ||
+		strings.HasPrefix(name, "anpi") ||
+		strings.Contains(name, "vmware") ||
+		strings.Contains(name, "vmnet") ||
+		strings.Contains(name, "virtualbox") ||
+		strings.Contains(name, "vbox") ||
+		strings.Contains(name, "hyper-v") ||
+		strings.Contains(name, "wsl")
+	isPhysicalName = strings.HasPrefix(name, "en") ||
+		strings.HasPrefix(name, "eth") ||
+		strings.HasPrefix(name, "ethernet") ||
+		strings.HasPrefix(name, "wl") ||
+		strings.HasPrefix(name, "wi-fi") ||
+		strings.HasPrefix(name, "以太网") ||
+		strings.HasPrefix(name, "本地连接")
+	return isVirtual, isPhysicalName
+}
+
 func collectLANIPs() []net.IP {
 	ifaces, err := net.Interfaces()
 	if err != nil {
@@ -88,16 +113,8 @@ func collectLANIPs() []net.IP {
 		if err != nil {
 			continue
 		}
-		name := strings.ToLower(iface.Name)
-		isVirtual := strings.HasPrefix(name, "utun") ||
-			strings.HasPrefix(name, "awdl") ||
-			strings.HasPrefix(name, "llw") ||
-			strings.HasPrefix(name, "bridge") ||
-			strings.HasPrefix(name, "docker") ||
-			strings.HasPrefix(name, "veth") ||
-			strings.HasPrefix(name, "anpi")
+		isVirtual, isPhysicalName := classifyLANInterfaceName(iface.Name)
 		isBroadcast := iface.Flags&net.FlagBroadcast != 0 && iface.Flags&net.FlagPointToPoint == 0
-		isPhysicalName := strings.HasPrefix(name, "en") || strings.HasPrefix(name, "eth") || strings.HasPrefix(name, "wl") || strings.HasPrefix(name, "wi-fi")
 		for _, addr := range addrs {
 			ip, _, err := net.ParseCIDR(addr.String())
 			if err != nil || !isLANIPv4(ip) {
@@ -224,7 +241,11 @@ func (h *Host) hostTLSConfig() (*tls.Config, error) {
 		}
 		return cachedCert, nil
 	}
-	return &tls.Config{MinVersion: tls.VersionTLS13, GetCertificate: getCert}, nil
+	return &tls.Config{
+		MinVersion:     tls.VersionTLS13,
+		NextProtos:     []string{"h2", "http/1.1"},
+		GetCertificate: getCert,
+	}, nil
 }
 
 func (h *Host) listenLAN() (*lanServer, error) {
@@ -268,8 +289,8 @@ func (h *Host) listenLAN() (*lanServer, error) {
 	if !actual.IP.IsLoopback() && len(ips) > 0 {
 		ad, _ = bonjour.Advertise(h.App.Store.DeviceID, actual.Port, ips)
 	}
-	s := &http.Server{Handler: http.HandlerFunc(h.ServeLAN), ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 8 * time.Second, WriteTimeout: 20 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10}
-	go s.Serve(tls.NewListener(l, tlsCfg))
+	s := &http.Server{Handler: http.HandlerFunc(h.ServeLAN), TLSConfig: tlsCfg, ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 8 * time.Second, WriteTimeout: 20 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10}
+	go s.ServeTLS(l, "", "")
 	return &lanServer{
 		ln:                l,
 		http:              s,
@@ -540,7 +561,7 @@ func saveLANController(tx *sql.Tx, scope model.SharedScope, controller p.Identit
 func (h *Host) ServeLAN(w http.ResponseWriter, r *http.Request) {
 	if r.Method == "GET" && r.URL.Path == "/identity" {
 		var pub []byte
-		if err := h.App.Store.DB.QueryRowContext(r.Context(), "SELECT substr(key,33,32) FROM remote_identity WHERE singleton=1").Scan(&pub); err != nil {
+		if err := h.App.Store.ReadDB().QueryRowContext(r.Context(), "SELECT substr(key,33,32) FROM remote_identity WHERE singleton=1").Scan(&pub); err != nil {
 			peerError(w, err)
 			return
 		}
@@ -592,12 +613,12 @@ func (h *Host) ServeLAN(w http.ResponseWriter, r *http.Request) {
 		var policy int64
 		var raw string
 		now := time.Now()
-		err = h.App.Store.DB.QueryRowContext(r.Context(), "SELECT credential,policy FROM remote_memberships WHERE hub=? AND space=? AND lan=1", g.HubID, g.SpaceID).Scan(&raw, &policy)
+		err = h.App.Store.ReadDB().QueryRowContext(r.Context(), "SELECT credential,policy FROM remote_memberships WHERE hub=? AND space=? AND lan=1", g.HubID, g.SpaceID).Scan(&raw, &policy)
 		if errors.Is(err, sql.ErrNoRows) && isDirect {
 			var lanFlag int
-			if qerr := h.App.Store.DB.QueryRowContext(r.Context(), "SELECT lan FROM remote_memberships WHERE hub=? AND space=?", g.HubID, g.SpaceID).Scan(&lanFlag); errors.Is(qerr, sql.ErrNoRows) {
+			if qerr := h.App.Store.ReadDB().QueryRowContext(r.Context(), "SELECT lan FROM remote_memberships WHERE hub=? AND space=?", g.HubID, g.SpaceID).Scan(&lanFlag); errors.Is(qerr, sql.ErrNoRows) {
 				var key []byte
-				if kerr := h.App.Store.DB.QueryRowContext(r.Context(), "SELECT key FROM remote_identity WHERE singleton=1").Scan(&key); kerr == nil && len(key) == ed25519.PrivateKeySize {
+				if kerr := h.App.Store.ReadDB().QueryRowContext(r.Context(), "SELECT key FROM remote_identity WHERE singleton=1").Scan(&key); kerr == nil && len(key) == ed25519.PrivateKeySize {
 					hostID := p.Identity{ID: h.App.Store.DeviceID, PublicKey: ed25519.PrivateKey(key).Public().(ed25519.PublicKey)}
 					if grant.Authentic(hostID, h.App.Store.DeviceID, h.App.Store.DeviceID) && p.Verify(r, g.Controller.PublicKey, body, now) && h.consumeLANNonce(r.Header.Get("X-Lever-Nonce"), now.Unix()) {
 						revoked = true
@@ -616,10 +637,10 @@ func (h *Host) ServeLAN(w http.ResponseWriter, r *http.Request) {
 		if err == nil {
 			if g.Expires <= now.Unix() {
 				var trusted bool
-				if err = h.App.Store.DB.QueryRowContext(r.Context(), "SELECT EXISTS(SELECT 1 FROM remote_trusted_controllers WHERE hub=? AND space=? AND controller=? AND pub=?)", g.HubID, g.SpaceID, g.Controller.ID, g.Controller.PublicKey).Scan(&trusted); err == nil && (!trusted || m.UserID != g.UserID) {
+				if err = h.App.Store.ReadDB().QueryRowContext(r.Context(), "SELECT EXISTS(SELECT 1 FROM remote_trusted_controllers WHERE hub=? AND space=? AND controller=? AND pub=?)", g.HubID, g.SpaceID, g.Controller.ID, g.Controller.PublicKey).Scan(&trusted); err == nil && (!trusted || m.UserID != g.UserID) {
 					var pending bool
 					if isDirect && m.UserID == g.UserID {
-						_ = h.App.Store.DB.QueryRowContext(r.Context(), "SELECT EXISTS(SELECT 1 FROM remote_pending_controllers WHERE hub=? AND space=? AND controller=? AND pub=?)", g.HubID, g.SpaceID, g.Controller.ID, g.Controller.PublicKey).Scan(&pending)
+						_ = h.App.Store.ReadDB().QueryRowContext(r.Context(), "SELECT EXISTS(SELECT 1 FROM remote_pending_controllers WHERE hub=? AND space=? AND controller=? AND pub=?)", g.HubID, g.SpaceID, g.Controller.ID, g.Controller.PublicKey).Scan(&pending)
 					}
 					if !(isUnpair && pending) {
 						err = errors.New("expired LAN grant")
@@ -732,18 +753,33 @@ func (h *Host) consumeLANNonce(nonce string, now int64) bool {
 	return true
 }
 
+const lanGzipMinBytes = 1024
+
+var lanGzipPool = sync.Pool{
+	New: func() any {
+		gz, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+		return gz
+	},
+}
+
 func writeLANJSON(w http.ResponseWriter, r *http.Request, v any) {
-	if strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return
+	}
+	if len(raw) >= lanGzipMinBytes && strings.Contains(strings.ToLower(r.Header.Get("Accept-Encoding")), "gzip") {
 		w.Header().Set("Content-Encoding", "gzip")
 		w.Header().Set("Vary", "Accept-Encoding")
-		gz, err := gzip.NewWriterLevel(w, gzip.BestSpeed)
-		if err == nil {
-			_ = json.NewEncoder(gz).Encode(v)
-			_ = gz.Close()
-			return
-		}
-		w.Header().Del("Content-Encoding")
+		gz := lanGzipPool.Get().(*gzip.Writer)
+		gz.Reset(w)
+		_, _ = gz.Write(raw)
+		_, _ = gz.Write([]byte{'\n'})
+		_ = gz.Close()
+		gz.Reset(io.Discard)
+		lanGzipPool.Put(gz)
+		return
 	}
-	_ = json.NewEncoder(w).Encode(v)
+	_, _ = w.Write(raw)
+	_, _ = w.Write([]byte{'\n'})
 }
 

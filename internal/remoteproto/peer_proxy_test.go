@@ -162,3 +162,37 @@ func TestProxyPeerHTMLPreviewRedirectAndWebAssets(t *testing.T) {
 		t.Fatalf("unexpected visualizations redirect: %d headers=%v", vizW.Code, vizW.Header())
 	}
 }
+
+func TestProxyPeerGzipPassthrough(t *testing.T) {
+	// Gzip-capable caller on normal JSON route gets end-to-end gzip preserved.
+	req := httptest.NewRequest(http.MethodGet, "/api/nodes/n1/overview", nil)
+	req.Header.Set("Accept-Encoding", "gzip, deflate, br")
+	w := httptest.NewRecorder()
+	ProxyPeer(w, req, "overview", func(out *http.Request) (*http.Response, error) {
+		if out.Header.Get("Accept-Encoding") != "gzip" {
+			t.Fatalf("expected Accept-Encoding=gzip forwarded, got %q", out.Header.Get("Accept-Encoding"))
+		}
+		h := http.Header{}
+		h.Set("Content-Type", "application/json")
+		h.Set("Content-Encoding", "gzip")
+		h.Set("Vary", "Accept-Encoding")
+		return &http.Response{StatusCode: http.StatusOK, Header: h, Body: io.NopCloser(strings.NewReader("fake-gzip-bytes"))}, nil
+	})
+	if w.Header().Get("Content-Encoding") != "gzip" || w.Header().Get("Vary") != "Accept-Encoding" {
+		t.Fatalf("expected gzip headers preserved, got %v", w.Header())
+	}
+
+	// SSE /events and Range requests must not forward Accept-Encoding: gzip.
+	dst := http.Header{}
+	src := http.Header{}
+	src.Set("Accept-Encoding", "gzip")
+	CopyPeerRequest(dst, src, "events")
+	if dst.Get("Accept-Encoding") != "" {
+		t.Fatalf("events must not forward Accept-Encoding, got %q", dst.Get("Accept-Encoding"))
+	}
+	src.Set("Range", "bytes=0-100")
+	CopyPeerRequest(dst, src, "attachments/a1")
+	if dst.Get("Accept-Encoding") != "" {
+		t.Fatalf("Range request must not forward Accept-Encoding, got %q", dst.Get("Accept-Encoding"))
+	}
+}

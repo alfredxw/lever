@@ -18,8 +18,29 @@ type link struct {
 	ended           chan struct{}
 	session         tunnelmux.Session
 	ctrl            *tunnelmux.ControlConn
+	transportMu     sync.Mutex
+	transport       *http.Transport
+	longTransport   *http.Transport
 	generation      int64
 	requireApproval atomic.Bool
+}
+
+func (l *link) pooledTransport(longRunning bool) *http.Transport {
+	if l == nil || l.session == nil {
+		return nil
+	}
+	l.transportMu.Lock()
+	defer l.transportMu.Unlock()
+	if longRunning {
+		if l.longTransport == nil {
+			l.longTransport = ownerPooledTransport(l.session, 100*time.Second, 4)
+		}
+		return l.longTransport
+	}
+	if l.transport == nil {
+		l.transport = ownerPooledTransport(l.session, 30*time.Second, 16)
+	}
+	return l.transport
 }
 
 func (l *link) send(f p.Frame) error {
@@ -32,6 +53,16 @@ func (l *link) send(f p.Frame) error {
 func (l *link) close() {
 	if l == nil {
 		return
+	}
+	l.transportMu.Lock()
+	tr, ltr := l.transport, l.longTransport
+	l.transport, l.longTransport = nil, nil
+	l.transportMu.Unlock()
+	if tr != nil {
+		tr.CloseIdleConnections()
+	}
+	if ltr != nil {
+		ltr.CloseIdleConnections()
 	}
 	if l.ctrl != nil {
 		_ = l.ctrl.Close()
@@ -133,7 +164,7 @@ func (h *Hub) serveLink(parent context.Context, a principal, session tunnelmux.S
 	}()
 
 	var spaceKind string
-	if err = h.db.QueryRow("SELECT policy, kind FROM spaces WHERE id=?", a.space).Scan(&hello.Policy, &spaceKind); err != nil {
+	if err = h.rdb().QueryRow("SELECT policy, kind FROM spaces WHERE id=?", a.space).Scan(&hello.Policy, &spaceKind); err != nil {
 		return
 	}
 	if l.send(hello) != nil {
@@ -255,7 +286,7 @@ func (h *Hub) serveLink(parent context.Context, a principal, session tunnelmux.S
 				until = time.Now().Add(50 * time.Second).Unix()
 			}
 			var prevUntil int64
-			_ = h.db.QueryRowContext(ctx, "SELECT desktop_active_until FROM devices WHERE space_id=? AND id=? AND generation=?", k.space, k.device, l.generation).Scan(&prevUntil)
+			_ = h.rdb().QueryRowContext(ctx, "SELECT desktop_active_until FROM devices WHERE space_id=? AND id=? AND generation=?", k.space, k.device, l.generation).Scan(&prevUntil)
 			if _, err := h.db.ExecContext(ctx, "UPDATE devices SET desktop_active_until=?,seen=? WHERE space_id=? AND id=? AND generation=?", until, time.Now().Unix(), k.space, k.device, l.generation); err == nil {
 				nowUnix := time.Now().Unix()
 				if (prevUntil > nowUnix) != f.DesktopActive {
@@ -288,7 +319,7 @@ func (h *Hub) pulse(ctx context.Context, k deviceKey, l *link, _ p.Role) {
 			}
 		case <-changed:
 			var revision int64
-			if err := h.db.QueryRowContext(ctx, "SELECT policy FROM spaces WHERE id=?", k.space).Scan(&revision); err != nil {
+			if err := h.rdb().QueryRowContext(ctx, "SELECT policy FROM spaces WHERE id=?", k.space).Scan(&revision); err != nil {
 				return
 			}
 			if l.send(p.Frame{Type: "refresh", SpaceID: k.space, DeviceID: k.device, Policy: revision}) != nil {
@@ -666,7 +697,7 @@ func (h *Hub) syncClearedCursorsToHost(ctx context.Context, a principal, l *link
 	}
 	var watermark int64
 	var pending []p.ClearMark
-	tx, err := h.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	tx, err := h.rdb().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return
 	}

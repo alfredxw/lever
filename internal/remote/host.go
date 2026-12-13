@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/rand/v2"
 	"net/http"
 	"net/url"
@@ -35,6 +36,7 @@ type Host struct {
 	nodesMu                   sync.RWMutex
 	nodes                     map[string]*connectedNode
 	hubDirectories            map[model.SharedScope][]p.Device
+	hubDirectoryFails         map[model.SharedScope]int
 	nodesChanged              chan struct{}
 	peerOnce                  sync.Once
 	peerMux                   http.Handler
@@ -63,6 +65,7 @@ type Host struct {
 	push                      *pushclient.Providers
 	pushWake                  chan struct{}
 	directNoticeSeq           atomic.Int64
+	policyVersion             atomic.Uint64
 	App                       *app.App
 	ctx                       context.Context
 	cancel                    context.CancelFunc
@@ -205,6 +208,7 @@ func (h *Host) Close() {
 }
 
 func (h *Host) notifyHubPolicy(scope model.SharedScope, controllerID string) {
+	h.policyVersion.Add(1)
 	h.mu.Lock()
 	c := h.clients[scope]
 	h.mu.Unlock()
@@ -218,6 +222,7 @@ func (h *Host) notifyHubPolicy(scope model.SharedScope, controllerID string) {
 }
 
 func (h *Host) notifyHubPolicyAll(controllerID string) {
+	h.policyVersion.Add(1)
 	h.mu.Lock()
 	conns := make([]*connection, 0, len(h.clients))
 	for _, c := range h.clients {
@@ -235,6 +240,7 @@ func (h *Host) notifyHubPolicyAll(controllerID string) {
 	}
 }
 func (h *Host) reload() {
+	h.policyVersion.Add(1)
 	select {
 	case h.nodesChanged <- struct{}{}:
 	default:
@@ -248,10 +254,10 @@ func (h *Host) reload() {
 func stateFor(ctx context.Context, s *store.Store, scope model.SharedScope) (p.ClientState, error) {
 	var st p.ClientState
 	var key []byte
-	if err := s.DB.QueryRowContext(ctx, "SELECT origin,key FROM remote_memberships,remote_identity WHERE hub=? AND space=?", scope.HubID, scope.SpaceID).Scan(&st.Origin, &key); err != nil {
+	if err := s.ReadDB().QueryRowContext(ctx, "SELECT origin,key FROM remote_memberships,remote_identity WHERE hub=? AND space=?", scope.HubID, scope.SpaceID).Scan(&st.Origin, &key); err != nil {
 		return st, err
 	}
-	m, err := store.Get[p.Membership](ctx, s.DB, "SELECT credential FROM remote_memberships WHERE hub=? AND space=?", scope.HubID, scope.SpaceID)
+	m, err := store.Get[p.Membership](ctx, s.ReadDB(), "SELECT credential FROM remote_memberships WHERE hub=? AND space=?", scope.HubID, scope.SpaceID)
 	st.Membership = m
 	st.Key = key
 	return st, err
@@ -498,6 +504,9 @@ func (h *Host) run(ctx context.Context, c *connection) {
 	for ctx.Err() == nil {
 		start := time.Now()
 		err := h.sync(ctx, c)
+		if err != nil && ctx.Err() == nil {
+			slog.Warn("hub tunnel disconnected", "origin", c.state.Origin, "hub", c.state.Membership.Hub.ID, "retryIn", retry, "error", err)
+		}
 		h.mu.Lock()
 		c.online = false
 		if err != nil {
@@ -653,6 +662,8 @@ func (h *Host) sync(ctx context.Context, c *connection) error {
 				lastDescriptor = data
 			}
 		}
+		var pendingNotices []p.PushNoticeEvent
+		var pendingNoticeSeq int64
 		if supportsPushNotices {
 			if inFlightNoticeSeq > 0 && time.Since(inFlightSentAt) > 30*time.Second {
 				inFlightNoticeSeq = 0
@@ -666,11 +677,8 @@ func (h *Host) sync(ctx context.Context, c *connection) error {
 					}
 				} else if notices, nextSeq, err := collectPushNoticesSince(ctx, h.App.Store.ReadDB(), m.Hub.ID, m.SpaceID, lastNoticeSeq); err == nil {
 					if len(notices) > 0 {
-						if err = send(p.Frame{Type: "push_notices", PushNotices: notices, Version: nextSeq}); err != nil {
-							return err
-						}
-						inFlightNoticeSeq = nextSeq
-						inFlightSentAt = time.Now()
+						pendingNotices = notices
+						pendingNoticeSeq = nextSeq
 					} else if nextSeq > lastNoticeSeq {
 						saveNoticeSeq(nextSeq)
 					}
@@ -705,13 +713,27 @@ func (h *Host) sync(ctx context.Context, c *connection) error {
 			}
 		}
 		storeDirty = false
-		active := h.App.DesktopActive()
-		if !force && active == lastPresenceSent && (!active || time.Since(lastPresenceAt) < 20*time.Second) {
-			return nil
+		var active bool
+		if len(pendingNotices) > 0 {
+			active = h.App.DesktopActiveFresh()
+		} else {
+			active = h.App.DesktopActive()
 		}
-		lastPresenceSent = active
-		lastPresenceAt = time.Now()
-		return send(p.Frame{Type: "desktop_presence", DesktopActive: active})
+		if force || active != lastPresenceSent || (active && time.Since(lastPresenceAt) >= 20*time.Second) {
+			if err = send(p.Frame{Type: "desktop_presence", DesktopActive: active}); err != nil {
+				return err
+			}
+			lastPresenceSent = active
+			lastPresenceAt = time.Now()
+		}
+		if len(pendingNotices) > 0 {
+			if err = send(p.Frame{Type: "push_notices", PushNotices: pendingNotices, Version: pendingNoticeSeq}); err != nil {
+				return err
+			}
+			inFlightNoticeSeq = pendingNoticeSeq
+			inFlightSentAt = time.Now()
+		}
+		return nil
 	}
 	if err = sendPresence(true); err != nil {
 		return err
@@ -919,9 +941,14 @@ func PairStore(ctx context.Context, s *store.Store, in PairConfig) (model.Shared
 			expose = *in.ExposeAll && m.Role.Executes()
 		}
 		allowDelegation := personalExec && existing.AllowDelegation
+		var hasPersonalHub bool
+		_ = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM remote_memberships
+			WHERE origin<>'' AND coalesce(json_extract(credential,'$.spaceKind'),'personal')='personal'
+			AND json_extract(credential,'$.role') IN ('workstation','executor'))`).Scan(&hasPersonalHub)
+		enableLAN := personalExec && (existing.LAN || !hasPersonalHub)
 		result, err := tx.Exec(`INSERT INTO remote_memberships(hub,space,origin,credential,epoch,expose_all,allow_delegation,lan,last_notice_seq) VALUES(?,?,?,?,?,?,?,?,COALESCE((SELECT MAX(sequence) FROM events),0))
 			ON CONFLICT(hub,space) DO UPDATE SET origin=excluded.origin,credential=excluded.credential,epoch=excluded.epoch
-			WHERE json_extract(remote_memberships.credential,'$.hub.publicKey')=json_extract(excluded.credential,'$.hub.publicKey') AND json_extract(remote_memberships.credential,'$.userId')=json_extract(excluded.credential,'$.userId')`, scope.HubID, scope.SpaceID, state.Origin, store.JSON(m), p.NewID(), expose, allowDelegation, personalExec && existing.LAN)
+			WHERE json_extract(remote_memberships.credential,'$.hub.publicKey')=json_extract(excluded.credential,'$.hub.publicKey') AND json_extract(remote_memberships.credential,'$.userId')=json_extract(excluded.credential,'$.userId')`, scope.HubID, scope.SpaceID, state.Origin, store.JSON(m), p.NewID(), expose, allowDelegation, enableLAN)
 		if err != nil {
 			return err
 		}

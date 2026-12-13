@@ -214,7 +214,7 @@ func (m *relayCloudManager) wake() {
 
 func (m *relayCloudManager) hostIdentity(ctx context.Context) (string, ed25519.PrivateKey, ed25519.PublicKey, error) {
 	var raw []byte
-	if err := m.host.App.Store.DB.QueryRowContext(ctx, "SELECT key FROM remote_identity WHERE singleton=1").Scan(&raw); err != nil {
+	if err := m.host.App.Store.ReadDB().QueryRowContext(ctx, "SELECT key FROM remote_identity WHERE singleton=1").Scan(&raw); err != nil {
 		return "", nil, nil, err
 	}
 	if len(raw) != ed25519.PrivateKeySize {
@@ -227,7 +227,7 @@ func (m *relayCloudManager) hostIdentity(ctx context.Context) (string, ed25519.P
 func (m *relayCloudManager) loadRelayConfig(ctx context.Context) RelayConfig {
 	var raw string
 	var cfg RelayConfig
-	if err := m.host.App.Store.DB.QueryRowContext(ctx, "SELECT value FROM settings WHERE key=?", relayConfigSettingKey).Scan(&raw); err == nil && raw != "" {
+	if err := m.host.App.Store.ReadDB().QueryRowContext(ctx, "SELECT value FROM settings WHERE key=?", relayConfigSettingKey).Scan(&raw); err == nil && raw != "" {
 		_ = json.Unmarshal([]byte(raw), &cfg)
 	}
 	return cfg
@@ -261,7 +261,7 @@ func (m *relayCloudManager) saveRelayConfig(ctx context.Context, cfg RelayConfig
 func (m *relayCloudManager) loadCloudConfigLocked(ctx context.Context) CloudConfig {
 	var raw string
 	cfg := CloudConfig{ControlPlaneURL: defaultCloudControlPlaneURL}
-	if err := m.host.App.Store.DB.QueryRowContext(ctx, "SELECT value FROM settings WHERE key=?", cloudConfigSettingKey).Scan(&raw); err == nil && raw != "" {
+	if err := m.host.App.Store.ReadDB().QueryRowContext(ctx, "SELECT value FROM settings WHERE key=?", cloudConfigSettingKey).Scan(&raw); err == nil && raw != "" {
 		_ = json.Unmarshal([]byte(raw), &cfg)
 	}
 	if strings.TrimSpace(cfg.ControlPlaneURL) == "" {
@@ -806,16 +806,16 @@ func (m *relayCloudManager) serveHostConnOverLAN(ctx context.Context, hc *relay.
 		return err
 	}
 	ln := newRelayStreamListener(hc)
-	tlsLn := tls.NewListener(ln, tlsCfg)
 	httpSrv := &http.Server{
 		Handler:           http.HandlerFunc(m.host.ServeLAN),
+		TLSConfig:         tlsCfg,
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       180 * time.Second,
 		MaxHeaderBytes:    16 << 10,
 	}
 	serveErr := make(chan error, 1)
 	go func() {
-		serveErr <- httpSrv.Serve(tlsLn)
+		serveErr <- httpSrv.ServeTLS(ln, "", "")
 	}()
 
 	// Demultiplex incoming Relay streams by protocol preamble asynchronously so
@@ -1548,20 +1548,52 @@ func (m *relayCloudManager) CloudStatus(ctx context.Context) CloudStatus {
 	}
 	if cfg.Enabled && cfg.AccessToken != "" {
 		if cli, err := m.cloudClientFor(ctx, cfg); err == nil {
-			if _, freshEnt, err := cli.Me(ctx); err == nil {
+			var (
+				wg       sync.WaitGroup
+				freshEnt cloudclient.Entitlements
+				entOK    bool
+				views    []CloudDeviceView
+				viewsOK  bool
+				ids      []cloudclient.AuthIdentity
+				idsOK    bool
+			)
+			wg.Add(3)
+			go func() {
+				defer wg.Done()
+				if _, entRes, err := cli.Me(ctx); err == nil {
+					freshEnt = entRes
+					entOK = true
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				if v, err := m.SyncCloudDevices(ctx); err == nil {
+					views = v
+					viewsOK = true
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				if res, err := cli.ListIdentities(ctx); err == nil {
+					ids = res
+					idsOK = true
+				}
+			}()
+			wg.Wait()
+			if entOK {
 				st.Entitlements = &freshEnt
 				m.mu.Lock()
 				m.lastEntitlements = &freshEnt
 				m.mu.Unlock()
 			}
-			if views, err := m.SyncCloudDevices(ctx); err == nil {
+			if viewsOK {
 				st.Devices = views
 				cfg = m.loadCloudConfig(ctx)
 				st.Endorsed = cfg.Endorsed
 				st.IsRoot = cfg.IsRoot
 				st.PolicyVersion = cfg.PolicyVersion
 			}
-			if ids, err := cli.ListIdentities(ctx); err == nil {
+			if idsOK {
 				st.Identities = ids
 			}
 		}

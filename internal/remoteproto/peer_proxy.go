@@ -22,7 +22,12 @@ func CopyPeerRequest(dst, src http.Header, path string) {
 			}
 		}
 	}
-	if peerWebSocketRoute(path) && strings.EqualFold(src.Get("Upgrade"), "websocket") {
+	isUpgrade := peerWebSocketRoute(path) && strings.EqualFold(src.Get("Upgrade"), "websocket")
+	cleanPath := strings.TrimPrefix(strings.TrimPrefix(path, "/peer/v1/"), "/")
+	if !isUpgrade && src.Get("Range") == "" && cleanPath != "events" && !strings.HasSuffix(cleanPath, "/events") && strings.Contains(strings.ToLower(src.Get("Accept-Encoding")), "gzip") {
+		dst.Set("Accept-Encoding", "gzip")
+	}
+	if isUpgrade {
 		dst.Set("Connection", "Upgrade")
 		dst.Set("Upgrade", "websocket")
 		dst.Set("Sec-WebSocket-Key", src.Get("Sec-WebSocket-Key"))
@@ -173,6 +178,11 @@ func ProxyPeer(w http.ResponseWriter, r *http.Request, route string, transport P
 				}
 			} else {
 				copyPeerHeaders(safe, resp.Header, asset, htmlPreview)
+				if strings.Contains(strings.ToLower(r.Header.Get("Accept-Encoding")), "gzip") &&
+					strings.EqualFold(strings.TrimSpace(resp.Header.Get("Content-Encoding")), "gzip") {
+					safe.Set("Content-Encoding", "gzip")
+					safe.Set("Vary", "Accept-Encoding")
+				}
 				if htmlPreview {
 					w.Header().Del("Content-Security-Policy")
 				}

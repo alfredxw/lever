@@ -497,3 +497,108 @@ func TestVerifyAndPinDirectAddrChecksIdentityAndPinsRoute(t *testing.T) {
 		t.Fatalf("HostInfo after VerifyAndPinDirectAddr failed: dev=%+v err=%v", dev2, err)
 	}
 }
+
+func TestDirectRealtimeTargetRenewsExpiringHubGrant(t *testing.T) {
+	hubID := p.NewID()
+	hubPub, hubPriv, _ := ed25519.GenerateKey(rand.Reader)
+	hostID := p.NewID()
+	hostPub, hostPriv, _ := ed25519.GenerateKey(rand.Reader)
+	ctrlPub, ctrlPriv, _ := ed25519.GenerateKey(rand.Reader)
+	ctrlID := p.NewID()
+	spaceID := p.NewID()
+
+	liveAddr, closeLive := startFakeLANHost(t, hostID, hostPriv, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(p.Device{
+			Identity: p.Identity{ID: hostID, PublicKey: hostPub},
+			Online:   true,
+		})
+	}))
+	defer closeLive()
+
+	var renewCalls atomic.Int32
+	freshExp := time.Now().Add(4 * time.Minute).Unix()
+	freshGrant := p.IssueGrant(p.Grant{
+		HubID:      hubID,
+		SpaceID:    spaceID,
+		UserID:     "u1",
+		Controller: p.Identity{ID: ctrlID, PublicKey: ctrlPub},
+		Host:       p.Identity{ID: hostID, PublicKey: hostPub},
+		Policy:     1,
+		Expires:    freshExp,
+	}, hubPriv)
+
+	var hubOnline atomic.Bool
+	hubOnline.Store(true)
+	hubLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hubSrv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !hubOnline.Load() {
+			http.Error(w, "down", http.StatusServiceUnavailable)
+			return
+		}
+		if r.URL.Path == "/api/spaces/"+spaceID+"/devices/"+hostID+"/lan" {
+			renewCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]string{"grant": freshGrant})
+			return
+		}
+		http.NotFound(w, r)
+	})}
+	go hubSrv.Serve(hubLn)
+	defer hubSrv.Close()
+
+	st := p.ClientState{
+		Origin: "http://" + hubLn.Addr().String(),
+		Key:    ctrlPriv,
+		Membership: p.Membership{
+			Hub:      p.Identity{ID: hubID, PublicKey: hubPub},
+			SpaceID:  spaceID,
+			UserID:   "u1",
+			DeviceID: ctrlID,
+			Role:     p.Controller,
+			Token:    "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG",
+		},
+	}
+
+	// Seed an almost-expired Hub grant (expires in 5s <= 30s renewal threshold).
+	expiringGrant := p.IssueGrant(p.Grant{
+		HubID:      hubID,
+		SpaceID:    spaceID,
+		UserID:     "u1",
+		Controller: p.Identity{ID: ctrlID, PublicKey: ctrlPub},
+		Host:       p.Identity{ID: hostID, PublicKey: hostPub},
+		Policy:     1,
+		Expires:    time.Now().Add(5 * time.Second).Unix(),
+	}, hubPriv)
+
+	client := &Client{
+		DiscoverAddrs: func(_ context.Context, _ string) ([]string, error) {
+			return nil, errors.New("mdns blocked")
+		},
+	}
+	client.RememberHost(st, hostID, expiringGrant)
+	client.RememberHostAddrs(st, hostID, []string{liveAddr})
+
+	target, err := client.DirectRealtimeTarget(t.Context(), st, hostID)
+	if err != nil {
+		t.Fatalf("DirectRealtimeTarget failed: %v", err)
+	}
+	if renewCalls.Load() != 1 || target.Grant != freshGrant || target.GrantExpires != freshExp {
+		t.Fatalf("expected proactive grant renewal (calls=%d exp=%d want=%d)", renewCalls.Load(), target.GrantExpires, freshExp)
+	}
+
+	// If Hub goes down while grant is expiring, keep cached grant rather than failing LAN realtime.
+	hubOnline.Store(false)
+	key := routeKey(st, hostID)
+	client.mu.Lock()
+	r := client.routes[key]
+	r.grant.Grant.Expires = time.Now().Add(5 * time.Second).Unix()
+	client.routes[key] = r
+	client.mu.Unlock()
+
+	fallbackTarget, err := client.DirectRealtimeTarget(t.Context(), st, hostID)
+	if err != nil || fallbackTarget.Grant != freshGrant {
+		t.Fatalf("expected graceful fallback to cached grant when Hub offline, got target=%+v err=%v", fallbackTarget, err)
+	}
+}

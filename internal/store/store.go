@@ -77,6 +77,9 @@ func OpenWithOptions(dir string, opts OpenOptions) (*Store, error) {
 	s := &Store{DB: db, Dir: dir, lock: lock, watchers: make(map[chan struct{}]struct{})}
 	ctx := context.Background()
 	if err = sqlitedb.Migrate(ctx, db, storeMigrateOptions(dbPath, opts.OnMigrationProgress)); err == nil {
+		_, err = db.ExecContext(ctx, perfIndexesDDL)
+	}
+	if err == nil {
 		err = s.loadRemoteIdentity(ctx)
 	}
 	if err == nil {

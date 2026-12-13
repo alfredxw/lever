@@ -185,6 +185,7 @@ func (s ClientState) HTTP1StreamingClient() *http.Client {
 	if tr, ok := base.(*http.Transport); ok {
 		cloned := tr.Clone()
 		cloned.ForceAttemptHTTP2 = false
+		cloned.HTTP2 = nil
 		cloned.TLSNextProto = make(map[string]func(string, *tls.Conn) http.RoundTripper)
 		if cloned.TLSClientConfig != nil {
 			cfg := cloned.TLSClientConfig.Clone()

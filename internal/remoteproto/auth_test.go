@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
@@ -163,5 +164,22 @@ func TestDirectAddrLinkAndReconnectTargets(t *testing.T) {
 	// Hub link is rejected cleanly.
 	if _, err := ResolveReconnectTargets("leverdevice://pair?hub=https://hub.example.com&code=123456", "node-1"); err == nil {
 		t.Fatal("expected Hub pair link to be rejected for direct reconnect")
+	}
+}
+
+func TestHubTransportConfiguresHTTP2Keepalive(t *testing.T) {
+	tr := HubTransport()
+	if !tr.ForceAttemptHTTP2 {
+		t.Fatal("expected HubTransport ForceAttemptHTTP2=true")
+	}
+	if tr.HTTP2 == nil || tr.HTTP2.SendPingTimeout <= 0 || tr.HTTP2.PingTimeout <= 0 || tr.HTTP2.WriteByteTimeout <= 0 {
+		t.Fatalf("expected HTTP2 keepalive/write timeouts configured, got %+v", tr.HTTP2)
+	}
+	http1Tr, ok := (ClientState{}).HTTP1StreamingClient().Transport.(*http.Transport)
+	if !ok {
+		t.Fatal("expected *http.Transport from HTTP1StreamingClient")
+	}
+	if http1Tr.ForceAttemptHTTP2 || http1Tr.HTTP2 != nil {
+		t.Fatalf("expected HTTP1StreamingClient to disable HTTP/2, got ForceAttemptHTTP2=%v HTTP2=%+v", http1Tr.ForceAttemptHTTP2, http1Tr.HTTP2)
 	}
 }

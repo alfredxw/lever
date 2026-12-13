@@ -815,3 +815,162 @@ func TestLANRealtimeEnforcesScopeSanitizationAndInvalidation(t *testing.T) {
 		t.Fatal("expected active LAN client to receive DisconnectInvalidated (3014)")
 	}
 }
+
+func TestClassifyLANInterfaceNameWindowsAndVirtual(t *testing.T) {
+	cases := []struct {
+		name         string
+		wantVirtual  bool
+		wantPhysical bool
+	}{
+		{name: "WLAN", wantVirtual: false, wantPhysical: true},
+		{name: "Wi-Fi", wantVirtual: false, wantPhysical: true},
+		{name: "以太网", wantVirtual: false, wantPhysical: true},
+		{name: "Ethernet", wantVirtual: false, wantPhysical: true},
+		{name: "en0", wantVirtual: false, wantPhysical: true},
+		{name: "vEthernet (Default Switch)", wantVirtual: true, wantPhysical: false},
+		{name: "vEthernet (WSL)", wantVirtual: true, wantPhysical: false},
+		{name: "VMware Network Adapter VMnet8", wantVirtual: true, wantPhysical: false},
+		{name: "VirtualBox Host-Only Network", wantVirtual: true, wantPhysical: false},
+		{name: "utun3", wantVirtual: true, wantPhysical: false},
+		{name: "docker0", wantVirtual: true, wantPhysical: false},
+	}
+	for _, tc := range cases {
+		gotVirtual, gotPhysical := classifyLANInterfaceName(tc.name)
+		if gotVirtual != tc.wantVirtual || gotPhysical != tc.wantPhysical {
+			t.Errorf("classifyLANInterfaceName(%q) = (virtual=%v, physical=%v), want (virtual=%v, physical=%v)",
+				tc.name, gotVirtual, gotPhysical, tc.wantVirtual, tc.wantPhysical)
+		}
+	}
+}
+
+func TestPairStoreDefaultsLANForFirstPersonalHub(t *testing.T) {
+	s, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx := t.Context()
+
+	// Unpaired store must still report LAN=false so UI never shows LAN enabled prematurely.
+	if p0 := readLocalPolicy(ctx, s.DB); p0.LAN {
+		t.Fatalf("expected unpaired readLocalPolicy.LAN=false, got true")
+	}
+
+	makeHub := func(spaceKind string) (*httptest.Server, string) {
+		hubID := p.NewID()
+		hubPub, _, _ := ed25519.GenerateKey(rand.Reader)
+		spaceID := p.NewID()
+		userID := p.NewID()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/api/pair" {
+				http.NotFound(w, r)
+				return
+			}
+			var in p.PairInput
+			if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+				http.Error(w, err.Error(), 400)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(p.Membership{
+				Hub:       p.Identity{ID: hubID, PublicKey: hubPub},
+				SpaceID:   spaceID,
+				SpaceKind: spaceKind,
+				UserID:    userID,
+				DeviceID:  in.ID,
+				Role:      in.Role,
+				Token:     p.Token(),
+			})
+		}))
+		t.Cleanup(srv.Close)
+		return srv, spaceID
+	}
+
+	// 1. First personal workstation Hub pairing enables LAN by default.
+	hub1, _ := makeHub("personal")
+	scope1, err := PairStore(ctx, s, PairConfig{Hub: hub1.URL, Code: "code-1", Role: p.Workstation})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lan1 bool
+	if err := s.DB.QueryRow("SELECT lan FROM remote_memberships WHERE hub=? AND space=?", scope1.HubID, scope1.SpaceID).Scan(&lan1); err != nil || !lan1 {
+		t.Fatalf("expected first personal Hub pairing to enable lan=1, got lan=%v err=%v", lan1, err)
+	}
+
+	// 2. Non-personal (team/shared) Hub space keeps lan=0 by default.
+	teamHub, _ := makeHub("team")
+	teamScope, err := PairStore(ctx, s, PairConfig{Hub: teamHub.URL, Code: "code-team", Role: p.Workstation})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lanTeam bool
+	if err := s.DB.QueryRow("SELECT lan FROM remote_memberships WHERE hub=? AND space=?", teamScope.HubID, teamScope.SpaceID).Scan(&lanTeam); err != nil || lanTeam {
+		t.Fatalf("expected team Hub pairing to keep lan=0, got lan=%v err=%v", lanTeam, err)
+	}
+
+	// 3. Explicitly disabling LAN on existing personal Hub is respected by a subsequent personal Hub pairing.
+	if _, err := s.DB.Exec("UPDATE remote_memberships SET lan=0 WHERE hub=? AND space=?", scope1.HubID, scope1.SpaceID); err != nil {
+		t.Fatal(err)
+	}
+	hub2, _ := makeHub("personal")
+	scope2, err := PairStore(ctx, s, PairConfig{Hub: hub2.URL, Code: "code-2", Role: p.Workstation})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lan2 bool
+	if err := s.DB.QueryRow("SELECT lan FROM remote_memberships WHERE hub=? AND space=?", scope2.HubID, scope2.SpaceID).Scan(&lan2); err != nil || lan2 {
+		t.Fatalf("expected explicit lan=0 preference to be preserved on second personal Hub, got lan=%v err=%v", lan2, err)
+	}
+}
+
+func TestLANHTTP2Multiplexing(t *testing.T) {
+	ctx := t.Context()
+	s, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	h := &Host{
+		App:           &app.App{Store: s},
+		ctx:           ctx,
+		configChanged: make(chan struct{}, 1),
+		lanTickets:    map[string]int64{},
+		listenAddr:    "127.0.0.1:0",
+	}
+	t.Cleanup(func() {
+		_, _ = h.syncLAN(false)
+		h.closePeerRealtime()
+	})
+
+	ticket, err := h.IssueLANTicket(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	params, _, err := p.ParseDirectPairLink(ticket.Link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientPub, clientKey, _ := ed25519.GenerateKey(rand.Reader)
+	st, receipt, err := p.PairDirect(ctx, params, p.PairInput{
+		Identity: p.Identity{ID: p.NewID(), PublicKey: clientPub},
+		Name:     "H2Client",
+		Platform: "darwin",
+		Role:     p.Controller,
+	}, clientKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.DirectGrant = receipt.Grant
+
+	lan := &lanclient.Client{}
+	resp, err := lan.OpenPeer(ctx, st, s.DeviceID, http.MethodGet, "/peer/v1/health", nil, nil)
+	if err != nil {
+		t.Fatalf("OpenPeer health: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("health status = %d, want 200", resp.StatusCode)
+	}
+	if resp.ProtoMajor != 2 {
+		t.Fatalf("expected HTTP/2 over LAN pooled transport, got %s", resp.Proto)
+	}
+}

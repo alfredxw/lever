@@ -41,8 +41,14 @@ func storeMigrateOptions(dbPath string, onProgress func(sqlitedb.MigrationProgre
 	}
 }
 
+const perfIndexesDDL = `CREATE INDEX IF NOT EXISTS chats_agent ON chats(agent_id);
+CREATE INDEX IF NOT EXISTS sessions_activity ON sessions(chat_id) WHERE activity IS NOT NULL;`
+
 func initFreshStore(ctx context.Context, tx *sql.Tx) error {
 	if _, err := tx.ExecContext(ctx, freshStoreDDL+lateCoreTablesDDL); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, perfIndexesDDL); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, remoteCoreSchema); err != nil {
@@ -95,6 +101,9 @@ func migrateV06UnifiedStorage(ctx context.Context, tx *sql.Tx) error {
 		return err
 	}
 	if err := initRemoteSchemaTx(ctx, tx); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, perfIndexesDDL); err != nil {
 		return err
 	}
 	if err := extractToolOutputsTx(ctx, tx); err != nil {

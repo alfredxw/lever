@@ -9,6 +9,7 @@ import (
 	"path"
 	"path/filepath"
 	"slices"
+	"sync"
 	"time"
 
 	"lever/internal/app"
@@ -20,7 +21,7 @@ import (
 func (q *peerRequest) git(_ http.ResponseWriter, r *http.Request) (any, error) {
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
-	a, err := store.Get[model.Agent](ctx, q.host.App.Store.DB, "SELECT data FROM agents WHERE id=?", r.PathValue("id"))
+	a, err := store.Get[model.Agent](ctx, q.host.App.Store.ReadDB(), "SELECT data FROM agents WHERE id=?", r.PathValue("id"))
 	if err != nil {
 		return nil, err
 	}
@@ -30,24 +31,55 @@ func (q *peerRequest) git(_ http.ResponseWriter, r *http.Request) (any, error) {
 	}
 	route := path.Base(r.URL.Path)
 	if route == "git-roots" || route == "git-summary" {
-		roots := []model.Root{}
-		summaries := []model.GitRootSummary{}
-		for _, root := range a.Profile.Roots {
+		type rootResult struct {
+			ok      bool
+			root    model.Root
+			summary model.GitRootSummary
+			err     error
+		}
+		results := make([]rootResult, len(a.Profile.Roots))
+		sem := make(chan struct{}, 4)
+		var wg sync.WaitGroup
+		for idx, root := range a.Profile.Roots {
 			if !workspace.PeerAllowsRoot(root.Path, dataDir) {
 				continue
 			}
-			if _, err := workspace.CheckoutRoot(ctx, root.Path); errors.Is(err, workspace.ErrNotRepository) {
-				continue
-			} else if err != nil {
-				return nil, err
-			}
-			roots = append(roots, root)
-			if route == "git-summary" {
-				summary, err := workspace.GitSummary(ctx, root)
-				if err != nil {
-					return nil, err
+			wg.Add(1)
+			go func(i int, r model.Root) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				if _, err := workspace.CheckoutRoot(ctx, r.Path); errors.Is(err, workspace.ErrNotRepository) {
+					return
+				} else if err != nil {
+					results[i].err = err
+					return
 				}
-				summaries = append(summaries, summary)
+				if route == "git-summary" {
+					summary, err := workspace.GitSummary(ctx, r)
+					if err != nil {
+						results[i].err = err
+						return
+					}
+					results[i].summary = summary
+				}
+				results[i].root = r
+				results[i].ok = true
+			}(idx, root)
+		}
+		wg.Wait()
+		roots := []model.Root{}
+		summaries := []model.GitRootSummary{}
+		for _, res := range results {
+			if res.err != nil {
+				return nil, res.err
+			}
+			if !res.ok {
+				continue
+			}
+			roots = append(roots, res.root)
+			if route == "git-summary" {
+				summaries = append(summaries, res.summary)
 			}
 		}
 		if route == "git-roots" {
@@ -77,7 +109,7 @@ func (q *peerRequest) git(_ http.ResponseWriter, r *http.Request) (any, error) {
 		}
 		runID := params.Get("run")
 		var allowed string
-		err := q.host.App.Store.DB.QueryRowContext(ctx,
+		err := q.host.App.Store.ReadDB().QueryRowContext(ctx,
 			`SELECT r.id FROM runs r JOIN peer_chats c ON c.chat_id=r.chat_id
 			WHERE r.agent_id=?1 AND c.hub=?2 AND c.space=?3 AND (?4='' OR r.id=?4) AND (?5='' OR r.session_id=?5)
 			AND (?4<>'' OR r.status IN ('completed','failed','interrupted')) ORDER BY r.sequence DESC LIMIT 1`,
