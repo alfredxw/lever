@@ -52,6 +52,29 @@ data class PendingScriptDecisionItem(
 }
 
 @Immutable
+data class PendingAttentionRequestItem(
+    val deviceId: String,
+    val deviceName: String,
+    val readOnly: Boolean,
+    val canControl: Boolean,
+    val canClarify: Boolean,
+    val agentId: String,
+    val agentName: String,
+    val agentAvatar: String?,
+    val agentAvatarSpec: AvatarSpec?,
+    val chatId: String,
+    val isPrivate: Boolean,
+    val sessionId: String,
+    val isTopicSession: Boolean,
+    val topicTitle: String?,
+    val request: ArchiveRecord,
+) {
+    val id: String get() = "$deviceId:${request.id}"
+    val isQuestion: Boolean get() = request.type == "question" || !request.questions.isNullOrEmpty()
+    val createdTimestamp: Double get() = LeverDate.timestamp(request.createdAt ?: request.updatedAt)
+}
+
+@Immutable
 data class LeverUiState(
     val bootstrapped: Boolean = false,
     val coreStatus: CoreStatus = CoreStatus(),
@@ -101,6 +124,7 @@ data class LeverUiState(
     val lastSyncAtMs: Long = 0L,
     val scriptDecisionsByDevice: Map<String, List<ScriptDecision>> = emptyMap(),
     val busyScriptDecisionIds: Set<String> = emptySet(),
+    val pendingAttentionRequests: List<PendingAttentionRequestItem> = emptyList(),
 ) {
     val isPaired: Boolean get() = coreStatus.paired
     val isDemoMode: Boolean get() = coreStatus.demo == true
@@ -135,12 +159,21 @@ class LeverStore(context: Context) {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private val _state = MutableStateFlow(loadInitialPrefsState())
+    private val _pendingOAuthCallback = MutableStateFlow<CloudOAuthCallbackEvent?>(null)
+    val pendingOAuthCallback: StateFlow<CloudOAuthCallbackEvent?> = _pendingOAuthCallback.asStateFlow()
+
+    fun consumePendingOAuthCallback(): CloudOAuthCallbackEvent? {
+        val current = _pendingOAuthCallback.value
+        _pendingOAuthCallback.value = null
+        return current
+    }
     val state: StateFlow<LeverUiState> = _state.asStateFlow()
 
     val worksStore: WorksStore by lazy { WorksStore(this) }
 
     // Internal indexed caches
     private val indexByDevice = mutableMapOf<String, List<ArchiveRecord>>()
+    private val overviewRequestsByDevice = mutableMapOf<String, List<ArchiveRecord>>()
     private val chatRecordsByKey = mutableMapOf<String, List<ArchiveRecord>>()
     private val queuedRunsByKey = mutableMapOf<String, List<ArchiveRecord>>()
     private val comparisonsByKey = mutableMapOf<String, List<ComparisonRecord>>()
@@ -377,10 +410,13 @@ class LeverStore(context: Context) {
             persisted.add(rec)
             changed = true
         }
+        var requestUpdated = false
         ev.request?.toRecord()?.let { rec ->
             val i = list.indexOfFirst { it.kind == "request" && it.id == rec.id }
             if (i >= 0) list[i] = rec else list.add(rec)
             persisted.add(rec)
+            applyOverviewRequestUpdate(env.nodeId, rec)
+            requestUpdated = true
             changed = true
         }
         ev.conversation?.toRecord()?.let { rec ->
@@ -411,7 +447,11 @@ class LeverStore(context: Context) {
                 val toPersist = persisted.toList()
                 scope.launch { db.upsertRecords("chat:$key", toPersist) }
             }
-            rebuildActiveTimeline()
+            if (requestUpdated) {
+                rebuildProjections()
+            } else {
+                rebuildActiveTimeline()
+            }
         }
     }
 
@@ -559,6 +599,8 @@ class LeverStore(context: Context) {
         )
         val rec = updated.toRecord()
         upsertRecordInCaches(deviceId, chatId, isPrivate, rec)
+        applyOverviewRequestUpdate(deviceId, rec)
+        rebuildProjections()
         rec
     }
 
@@ -811,6 +853,7 @@ class LeverStore(context: Context) {
     private suspend fun resetAfterUnpair(banner: String?) {
         workspaceRevision++
         indexByDevice.clear()
+        overviewRequestsByDevice.clear()
         chatRecordsByKey.clear()
         queuedRunsByKey.clear()
         comparisonsByKey.clear()
@@ -841,6 +884,8 @@ class LeverStore(context: Context) {
                 composerDrafts = emptyMap(),
                 usageByDevice = emptyMap(),
                 outboxPendingCount = 0,
+                scriptDecisionsByDevice = emptyMap(),
+                pendingAttentionRequests = emptyList(),
             )
         }
         banner?.let { showBanner(it) }
@@ -960,6 +1005,9 @@ class LeverStore(context: Context) {
             val resp = LeverBridge.requestWithSource<PeerIndex>("GET", "$spacePath/nodes/$deviceId/overview?progress=1")
             val records = resp.value.toRecords()
             indexByDevice[deviceId] = records
+            overviewRequestsByDevice[deviceId] = resp.value.requests.orEmpty()
+                .map { it.toRecord() }
+                .filter { it.status == "pending" }
             db.replaceScopeRecords("index:$deviceId", records)
             true
         }.getOrDefault(false)
@@ -1517,6 +1565,12 @@ class LeverStore(context: Context) {
         scope.launch {
             runCatching {
                 enqueueDurableCommand(intent, space)
+                if (allowRun) {
+                    removeOverviewRequests(deviceId, runId = request.runId)
+                } else {
+                    removeOverviewRequests(deviceId, requestId = request.id)
+                }
+                rebuildProjections()
                 showBanner(if (allowRun) L("已允许本轮后续审批", "Approved remaining requests in this run") else L("已提交响应", "Response submitted"))
                 val tid = _state.value.activeTopicRoute?.topicId
                 if (tid != null && tid == request.sessionId) {
@@ -1587,6 +1641,15 @@ class LeverStore(context: Context) {
         scope.launch {
             runCatching {
                 enqueueDurableCommand(intent, space)
+                val list = overviewRequestsByDevice[deviceId]?.toMutableList()
+                if (list != null) {
+                    val idx = list.indexOfFirst { it.id == request.id }
+                    if (idx >= 0) {
+                        list[idx] = list[idx].copy(expiresAt = null)
+                        overviewRequestsByDevice[deviceId] = list
+                        rebuildProjections()
+                    }
+                }
                 showBanner(L("已取消自动超时", "Timeout paused"))
                 val tid = _state.value.activeTopicRoute?.topicId
                 if (tid != null && tid == request.sessionId) refreshTopic(deviceId, chatId, isPrivate, tid)
@@ -2453,6 +2516,15 @@ class LeverStore(context: Context) {
             return
         }
         when (uri.host) {
+            "oauth-callback" -> {
+                _pendingOAuthCallback.value = CloudOAuthCallbackEvent(
+                    code = uri.getQueryParameter("oauth_code")?.trim()?.ifBlank { null },
+                    error = uri.getQueryParameter("oauth_error")?.trim()?.ifBlank { null },
+                    provider = uri.getQueryParameter("provider")?.trim()?.ifBlank { null },
+                    intent = uri.getQueryParameter("intent")?.trim()?.ifBlank { null },
+                    state = uri.getQueryParameter("state")?.trim()?.ifBlank { null },
+                )
+            }
             "open" -> {
                 val dev = uri.getQueryParameter("device").orEmpty()
                 val agent = uri.getQueryParameter("agent").orEmpty()
@@ -2485,6 +2557,122 @@ class LeverStore(context: Context) {
 
     // MARK: - Projections & Live Progress Notification
 
+    private fun applyOverviewRequestUpdate(deviceId: String, record: ArchiveRecord) {
+        val list = overviewRequestsByDevice[deviceId].orEmpty().toMutableList()
+        if (record.status == "pending") {
+            val idx = list.indexOfFirst { it.id == record.id }
+            if (idx >= 0) list[idx] = record else list.add(record)
+        } else {
+            list.removeAll { it.id == record.id }
+        }
+        overviewRequestsByDevice[deviceId] = list
+    }
+
+    private fun removeOverviewRequests(deviceId: String, requestId: String? = null, runId: String? = null) {
+        val existing = overviewRequestsByDevice[deviceId] ?: return
+        val next = when {
+            !runId.isNullOrEmpty() -> existing.filterNot { it.runId == runId }
+            !requestId.isNullOrEmpty() -> existing.filterNot { it.id == requestId }
+            else -> existing
+        }
+        if (next.size != existing.size) {
+            overviewRequestsByDevice[deviceId] = next
+        }
+    }
+
+    private fun buildPendingAttentionRequests(devices: List<DeviceInfo>): List<PendingAttentionRequestItem> {
+        val out = mutableListOf<PendingAttentionRequestItem>()
+        val seen = mutableSetOf<String>()
+
+        for (dev in devices) {
+            if ((dev.role != "workstation" && dev.role != "executor") || dev.revoked || !dev.online) continue
+
+            val idxRecords = indexByDevice[dev.id].orEmpty()
+            val agentsById = mutableMapOf<String, ArchiveRecord>()
+            val chatsById = mutableMapOf<String, ArchiveRecord>()
+            val sessionsById = mutableMapOf<String, ArchiveRecord>()
+            for (rec in idxRecords) {
+                when (rec.kind) {
+                    "agent" -> agentsById[rec.id] = rec
+                    "chat" -> chatsById[rec.id] = rec
+                    "session" -> sessionsById[rec.id] = rec
+                }
+            }
+
+            val resolvedIds = mutableSetOf<String>()
+            val chatPendingById = mutableMapOf<String, ArchiveRecord>()
+            val prefix = "${dev.id}|"
+            for ((cKey, records) in chatRecordsByKey) {
+                if (!cKey.startsWith(prefix)) continue
+                for (rec in records) {
+                    if (rec.kind != "request") continue
+                    if (rec.status == "pending") {
+                        chatPendingById[rec.id] = rec
+                    } else {
+                        resolvedIds.add(rec.id)
+                    }
+                }
+            }
+
+            val merged = mutableListOf<ArchiveRecord>()
+            for (req in overviewRequestsByDevice[dev.id].orEmpty()) {
+                if (req.status != "pending" || req.id in resolvedIds) continue
+                merged.add(chatPendingById.remove(req.id) ?: req)
+            }
+            for ((_, req) in chatPendingById) {
+                if (req.id !in resolvedIds) merged.add(req)
+            }
+
+            val readOnly = dev.node?.readOnlyFs == true
+            val canControl = !dev.draining && !readOnly
+            val canClarify = canControl && hasNativeOwner(dev.id)
+
+            for (req in merged) {
+                val dedupeKey = "${dev.id}:${req.id}"
+                if (!seen.add(dedupeKey)) continue
+
+                val sessionId = req.sessionId.orEmpty()
+                val session = sessionsById[sessionId]
+                val chatId = req.chatId?.takeIf { it.isNotEmpty() } ?: session?.chatId.orEmpty()
+                val chat = chatsById[chatId]
+                val agentId = session?.agentId ?: chat?.agentId.orEmpty()
+                val agent = agentsById[agentId]
+                val isTopicSession = session?.type == "topic"
+                val topicTitle = if (isTopicSession) {
+                    session?.title?.takeIf { it.isNotBlank() } ?: L("未命名话题", "Untitled topic")
+                } else null
+
+                out.add(
+                    PendingAttentionRequestItem(
+                        deviceId = dev.id,
+                        deviceName = dev.name.ifBlank { dev.id },
+                        readOnly = readOnly,
+                        canControl = canControl,
+                        canClarify = canClarify,
+                        agentId = agentId,
+                        agentName = agent?.title?.takeIf { it.isNotBlank() } ?: agentId.ifBlank { "Agent" },
+                        agentAvatar = agent?.avatar,
+                        agentAvatarSpec = agent?.avatarSpec,
+                        chatId = chatId,
+                        isPrivate = session?.isPrivate ?: chat?.isPrivate ?: false,
+                        sessionId = sessionId,
+                        isTopicSession = isTopicSession,
+                        topicTitle = topicTitle,
+                        request = req,
+                    ),
+                )
+            }
+        }
+
+        out.sortWith(
+            compareBy<PendingAttentionRequestItem>(
+                { if (it.createdTimestamp == 0.0) Double.MAX_VALUE else it.createdTimestamp },
+                { it.id },
+            ),
+        )
+        return out
+    }
+
     fun rebuildProjections() {
         val st = _state.value
         val rows = LeverStoreProjections.buildFeedRows(
@@ -2503,12 +2691,14 @@ class LeverStore(context: Context) {
             pinnedAgentKeys = st.pinnedAgentKeys,
             manualOrder = st.manualAgentOrder,
         )
+        val attentionRequests = buildPendingAttentionRequests(st.devices)
         _state.update {
             it.copy(
                 feedRows = rows,
                 totalUnread = rows.sumOf { r -> r.unreadSessionCount },
-                totalPending = rows.sumOf { r -> r.pendingApprovalCount },
+                totalPending = maxOf(rows.sumOf { r -> r.pendingApprovalCount }, attentionRequests.size),
                 totalRunning = rows.count { r -> r.isRunning },
+                pendingAttentionRequests = attentionRequests,
             )
         }
         rebuildActiveDrawer()

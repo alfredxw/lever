@@ -15,9 +15,11 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.ClickableText
+import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.OpenInNew
+import androidx.compose.material.icons.automirrored.outlined.WrapText
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -32,12 +34,19 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.toggleableState
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -478,6 +487,7 @@ private fun CodeBlockCard(
     val clipboard = LocalClipboardManager.current
     val view = LocalView.current
     var copied by remember { mutableStateOf(false) }
+    var wrapLines by remember { mutableStateOf(false) }
     var showPreview by remember(language, code) { mutableStateOf(false) }
     val isMermaid = language == "mermaid"
     val isHtml = language == "html" || language == "htm" || language == "svg"
@@ -490,50 +500,98 @@ private fun CodeBlockCard(
             .background(colors.surfaceInset)
             .border(0.5.dp, colors.hairline, RoundedCornerShape(12.dp)),
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(colors.surfaceElevated)
-                .padding(horizontal = 11.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = language.ifEmpty { "text" },
-                fontFamily = MonoCodeFamily,
-                fontSize = 11.5.sp,
-                color = colors.inkTertiary,
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                if (canPreview) {
-                    Text(
-                        text = if (showPreview) L("源码", "Source") else if (isMermaid) L("预览图表", "Preview Diagram") else L("预览 HTML", "Preview HTML"),
-                        fontSize = 11.5.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = colors.inkPrimary,
-                        modifier = Modifier.iosPressClickable { showPreview = !showPreview },
-                    )
-                }
+        DisableSelection {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(colors.surfaceElevated)
+                    .padding(horizontal = 11.dp, vertical = 5.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = language.ifEmpty { "text" },
+                    fontFamily = MonoCodeFamily,
+                    fontSize = 11.5.sp,
+                    color = colors.inkTertiary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
                 Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(3.dp),
-                    modifier = Modifier.iosPressClickable {
-                        LeverHaptics.light(view)
-                        clipboard.setText(AnnotatedString(code))
-                        copied = true
-                    },
                 ) {
-                    Icon(
-                        imageVector = if (copied) Icons.Outlined.Check else Icons.Outlined.ContentCopy,
-                        contentDescription = L("复制代码", "Copy code"),
-                        tint = if (copied) colors.runningEmerald else colors.inkSecondary,
-                        modifier = Modifier.size(13.dp),
-                    )
-                    Text(
-                        text = if (copied) L("已复制", "Copied") else L("复制", "Copy"),
-                        fontSize = 11.5.sp,
-                        color = if (copied) colors.runningEmerald else colors.inkSecondary,
-                    )
+                    if (canPreview) {
+                        Text(
+                            text = if (showPreview) L("源码", "Source") else if (isMermaid) L("预览图表", "Preview Diagram") else L("预览 HTML", "Preview HTML"),
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = colors.inkPrimary,
+                            modifier = Modifier
+                                .iosPressClickable { showPreview = !showPreview }
+                                .padding(vertical = 2.dp),
+                        )
+                    }
+                    if (!(canPreview && showPreview)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(if (wrapLines) colors.glassControlFill else Color.Transparent)
+                                .semantics(mergeDescendants = true) {
+                                    role = Role.Switch
+                                    toggleableState = ToggleableState(wrapLines)
+                                    contentDescription = if (wrapLines) {
+                                        L("关闭自动换行", "Disable word wrap")
+                                    } else {
+                                        L("开启自动换行", "Enable word wrap")
+                                    }
+                                }
+                                .iosPressClickable {
+                                    LeverHaptics.light(view)
+                                    wrapLines = !wrapLines
+                                }
+                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Outlined.WrapText,
+                                contentDescription = null,
+                                tint = if (wrapLines) colors.inkPrimary else colors.inkSecondary,
+                                modifier = Modifier.size(13.dp),
+                            )
+                            Text(
+                                text = L("换行", "Wrap"),
+                                fontSize = 11.5.sp,
+                                fontWeight = if (wrapLines) FontWeight.Medium else FontWeight.Normal,
+                                color = if (wrapLines) colors.inkPrimary else colors.inkSecondary,
+                            )
+                        }
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                        modifier = Modifier
+                            .iosPressClickable {
+                                LeverHaptics.light(view)
+                                clipboard.setText(AnnotatedString(code))
+                                copied = true
+                            }
+                            .padding(vertical = 2.dp),
+                    ) {
+                        Icon(
+                            imageVector = if (copied) Icons.Outlined.Check else Icons.Outlined.ContentCopy,
+                            contentDescription = L("复制代码", "Copy code"),
+                            tint = if (copied) colors.runningEmerald else colors.inkSecondary,
+                            modifier = Modifier.size(13.dp),
+                        )
+                        Text(
+                            text = if (copied) L("已复制", "Copied") else L("复制", "Copy"),
+                            fontSize = 11.5.sp,
+                            color = if (copied) colors.runningEmerald else colors.inkSecondary,
+                        )
+                    }
                 }
             }
         }
@@ -547,10 +605,11 @@ private fun CodeBlockCard(
             val highlighted = remember(code, language, colors.isDark) {
                 highlightCodeMonochrome(code, isDiff, colors)
             }
+            val codeScrollState = rememberScrollState()
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
+                    .then(if (wrapLines) Modifier else Modifier.horizontalScroll(codeScrollState))
                     .padding(horizontal = 11.dp, vertical = 10.dp),
             ) {
                 Text(
@@ -558,6 +617,8 @@ private fun CodeBlockCard(
                     fontFamily = MonoCodeFamily,
                     fontSize = 12.5.sp,
                     lineHeight = 18.sp,
+                    softWrap = wrapLines,
+                    modifier = if (wrapLines) Modifier.fillMaxWidth() else Modifier,
                 )
             }
         }

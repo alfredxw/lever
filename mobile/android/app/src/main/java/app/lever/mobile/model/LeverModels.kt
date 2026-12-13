@@ -1577,6 +1577,48 @@ data class CloudDeviceView(
 
 @Immutable
 @Serializable
+data class CloudAuthProviderInfo(
+    val id: String = "",
+    val name: String = "",
+    val webFlow: Boolean = false,
+    val nativeIos: Boolean = false,
+)
+
+@Immutable
+@Serializable
+data class CloudAuthProvidersResponse(
+    val emailOtp: Boolean = true,
+    val oauth: List<CloudAuthProviderInfo> = emptyList(),
+)
+
+@Immutable
+@Serializable
+data class CloudAuthIdentity(
+    val provider: String = "",
+    val email: String = "",
+    val createdAt: String = "",
+)
+
+@Immutable
+@Serializable
+data class CloudOAuthStartResponse(
+    val loginId: String = "",
+    val provider: String = "",
+    val authUrl: String = "",
+    val expiresAt: String = "",
+)
+
+@Immutable
+data class CloudOAuthCallbackEvent(
+    val code: String? = null,
+    val error: String? = null,
+    val provider: String? = null,
+    val intent: String? = null,
+    val state: String? = null,
+)
+
+@Immutable
+@Serializable
 data class CloudStatusResponse(
     val enabled: Boolean = false,
     val signedIn: Boolean = false,
@@ -1589,6 +1631,7 @@ data class CloudStatusResponse(
     val endorsed: Boolean = false,
     val entitlements: CloudEntitlements? = null,
     val devices: List<CloudDeviceView> = emptyList(),
+    val identities: List<CloudAuthIdentity> = emptyList(),
 )
 
 @Immutable
@@ -1605,6 +1648,10 @@ data class RelayConfigStatus(
 @Immutable
 @Serializable
 data class CloudVerifyResponse(
+    val ok: Boolean = false,
+    val intent: String = "",
+    val provider: String = "",
+    val email: String = "",
     val registered: Boolean = false,
     val isRoot: Boolean = false,
     val endorsed: Boolean = false,
@@ -1676,6 +1723,7 @@ data class PeerIndex(
     val conversations: List<Session>? = null,
     val activeRuns: List<ArchiveRecord>? = null,
     val runs: List<PeerHistory.Run>? = null,
+    val requests: List<PeerHistory.Request>? = null,
     val cursor: Long? = null,
     val syncCursor: SyncCursor? = null,
 ) {
@@ -2013,6 +2061,8 @@ data class PeerHistory(
         val expiresAt: String? = null,
         val autoAnswered: Boolean? = null,
         val clarifications: List<RequestClarification>? = null,
+        val createdAt: String? = null,
+        val updatedAt: String? = null,
     ) {
         fun toRecord(): ArchiveRecord = ArchiveRecord(
             kind = "request",
@@ -2034,6 +2084,8 @@ data class PeerHistory(
             expiresAt = expiresAt,
             autoAnswered = autoAnswered,
             clarifications = clarifications,
+            createdAt = createdAt,
+            updatedAt = updatedAt,
         )
     }
 

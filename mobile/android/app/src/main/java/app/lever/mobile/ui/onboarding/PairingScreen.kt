@@ -41,7 +41,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import app.lever.mobile.core.LeverBridge
-import app.lever.mobile.core.LeverJson
+import app.lever.mobile.model.LeverJson
 import app.lever.mobile.i18n.L
 import app.lever.mobile.store.LeverStore
 import app.lever.mobile.ui.settings.CloudRelaySheet

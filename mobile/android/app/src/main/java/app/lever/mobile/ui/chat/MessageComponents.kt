@@ -1,6 +1,8 @@
 package app.lever.mobile.ui.chat
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
@@ -20,15 +22,21 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.SubcomposeLayout
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.roundToInt
 import app.lever.mobile.i18n.L
 import app.lever.mobile.model.*
 import app.lever.mobile.store.LeverStore
@@ -92,14 +100,16 @@ fun RunTurnView(
                         MessageAttachmentsView(userAtts, device, spaceId, store, inverted = true)
                     }
                     if (userText.isNotEmpty()) {
-                        MarkdownContentView(
-                            text = userText,
-                            isStreaming = false,
-                            inverted = true,
-                            spaceId = spaceId,
-                            deviceId = device?.id,
-                            imageLoader = store.imagePipeline.imageLoader,
-                        )
+                        CollapsibleUserBubbleContent(messageKey = run.id) {
+                            MarkdownContentView(
+                                text = userText,
+                                isStreaming = false,
+                                inverted = true,
+                                spaceId = spaceId,
+                                deviceId = device?.id,
+                                imageLoader = store.imagePipeline.imageLoader,
+                            )
+                        }
                     }
                 }
                 if (run.status != "sending" && run.status != "queued" && userText.isNotEmpty()) {
@@ -587,6 +597,7 @@ fun InteractiveRequestCard(
     onSubmitAnswer: (answer: RequestAnswer?, allowRun: Boolean) -> Unit,
     onCancelTimeout: (() -> Unit)? = null,
     onClarify: (suspend (String) -> Result<ArchiveRecord>)? = null,
+    disabled: Boolean = false,
 ) {
     val colors = LeverTheme.colors
     val view = LocalView.current
@@ -740,7 +751,7 @@ fun InteractiveRequestCard(
             }
         }
 
-        if (!isPending) return@Column
+        if (!isPending || disabled) return@Column
 
         if (isQuestion && !request.questions.isNullOrEmpty()) {
             val answersMap = remember(request.id) { mutableStateMapOf<String, MutableList<String>>() }
@@ -1468,6 +1479,141 @@ fun InheritedContextCardView(
                 HorizontalDivider(modifier = Modifier.weight(1f), thickness = 0.5.dp, color = colors.hairline)
                 Text(L("从此处分叉", "Forked here"), fontSize = 11.sp, color = colors.inkTertiary)
                 HorizontalDivider(modifier = Modifier.weight(1f), thickness = 0.5.dp, color = colors.hairline)
+            }
+        }
+    }
+}
+
+@Composable
+fun CollapsibleUserBubbleContent(
+    messageKey: String,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit,
+) {
+    val colors = LeverTheme.colors
+    val density = LocalDensity.current
+    val view = LocalView.current
+
+    var expanded by remember(messageKey) { mutableStateOf(false) }
+    val expandProgress by animateFloatAsState(
+        targetValue = if (expanded) 1f else 0f,
+        animationSpec = tween(durationMillis = 200),
+        label = "userBubbleExpand",
+    )
+
+    // ~6 visible lines at 15sp * 1.48 lineHeight; require ~1.6+ extra lines before folding.
+    val collapsedHeightPx = with(density) { 136.sp.roundToPx() }
+    val overflowThresholdPx = with(density) { 172.sp.roundToPx() }
+    val fadeHeightPx = with(density) { 56.sp.roundToPx() }
+    val expandedGapPx = with(density) { 2.dp.roundToPx() }
+    val minCollapsibleWidthPx = with(density) { 48.dp.roundToPx() }
+
+    val pillFill = colors.userBubbleInk.copy(alpha = if (colors.isDark) 0.10f else 0.18f)
+    val pillBorder = colors.userBubbleInk.copy(alpha = if (colors.isDark) 0.14f else 0.16f)
+    val iconTint = colors.userBubbleInk.copy(alpha = if (colors.isDark) 0.84f else 0.92f)
+
+    SubcomposeLayout(modifier = modifier.clipToBounds()) { constraints ->
+        val contentConstraints = constraints.copy(
+            minWidth = 0,
+            minHeight = 0,
+            maxHeight = Constraints.Infinity,
+        )
+        val contentPlaceables = subcompose("content", content).map {
+            it.measure(contentConstraints)
+        }
+        val naturalWidth = contentPlaceables.maxOfOrNull { it.width } ?: 0
+        val naturalHeight = contentPlaceables.maxOfOrNull { it.height } ?: 0
+        val canCollapse = naturalHeight > overflowThresholdPx
+
+        if (!canCollapse) {
+            val width = naturalWidth.coerceIn(constraints.minWidth, constraints.maxWidth)
+            val height = naturalHeight.coerceIn(constraints.minHeight, constraints.maxHeight)
+            return@SubcomposeLayout layout(width, height) {
+                contentPlaceables.forEach { it.placeRelative(0, 0) }
+            }
+        }
+
+        val p = expandProgress.coerceIn(0f, 1f)
+        val layoutWidth = maxOf(naturalWidth, minCollapsibleWidthPx)
+            .coerceIn(constraints.minWidth, constraints.maxWidth)
+        val collapsedH = collapsedHeightPx.coerceAtMost(naturalHeight)
+        val viewportHeight = (collapsedH + (naturalHeight - collapsedH) * p).roundToInt()
+
+        val toggleConstraints = Constraints(
+            minWidth = 0,
+            maxWidth = layoutWidth.coerceAtLeast(0),
+            minHeight = 0,
+            maxHeight = Constraints.Infinity,
+        )
+        val togglePlaceables = subcompose("toggle") {
+            Box(
+                modifier = Modifier
+                    .iosPressClickable {
+                        LeverHaptics.light(view)
+                        expanded = !expanded
+                    }
+                    .padding(start = 8.dp, top = if (expanded) 4.dp else 8.dp),
+                contentAlignment = Alignment.BottomEnd,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(width = 34.dp, height = 22.dp)
+                        .clip(CircleShape)
+                        .background(pillFill)
+                        .border(0.5.dp, pillBorder, CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.ExpandMore,
+                        contentDescription = if (expanded) {
+                            L("收起消息", "Collapse message")
+                        } else {
+                            L("展开完整消息", "Expand full message")
+                        },
+                        tint = iconTint,
+                        modifier = Modifier
+                            .size(15.dp)
+                            .rotate(p * 180f),
+                    )
+                }
+            }
+        }.map { it.measure(toggleConstraints) }
+        val toggleWidth = togglePlaceables.maxOfOrNull { it.width } ?: 0
+        val toggleHeight = togglePlaceables.maxOfOrNull { it.height } ?: 0
+
+        val footerExtra = ((expandedGapPx + toggleHeight) * p).roundToInt()
+        val totalHeight = (viewportHeight + footerExtra)
+            .coerceIn(constraints.minHeight, constraints.maxHeight)
+
+        val fadeAlpha = (1f - p * 1.5f).coerceIn(0f, 1f)
+        val fadeH = fadeHeightPx.coerceAtMost(totalHeight).coerceAtLeast(0)
+        val fadePlaceables = if (fadeAlpha > 0.01f && layoutWidth > 0 && fadeH > 0) {
+            subcompose("fade") {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(
+                            Brush.verticalGradient(
+                                0.0f to colors.userBubbleBg.copy(alpha = 0f),
+                                0.42f to colors.userBubbleBg.copy(alpha = 0.45f * fadeAlpha),
+                                0.78f to colors.userBubbleBg.copy(alpha = 0.88f * fadeAlpha),
+                                1.0f to colors.userBubbleBg.copy(alpha = fadeAlpha),
+                            ),
+                        ),
+                )
+            }.map { it.measure(Constraints.fixed(layoutWidth, fadeH)) }
+        } else {
+            emptyList()
+        }
+
+        layout(layoutWidth, totalHeight) {
+            contentPlaceables.forEach { it.placeRelative(0, 0) }
+            fadePlaceables.forEach { it.placeRelative(0, (totalHeight - fadeH).coerceAtLeast(0)) }
+            togglePlaceables.forEach {
+                it.placeRelative(
+                    x = (layoutWidth - toggleWidth).coerceAtLeast(0),
+                    y = (totalHeight - toggleHeight).coerceAtLeast(0),
+                )
             }
         }
     }

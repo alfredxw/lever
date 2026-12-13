@@ -1,6 +1,9 @@
 package app.lever.mobile.ui.settings
 
+import android.content.Intent
+import android.net.Uri
 import android.os.Build
+import androidx.browser.customtabs.CustomTabsIntent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
@@ -17,7 +20,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
+import java.net.URLEncoder
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -46,12 +51,16 @@ fun CloudRelaySheet(
     dismissOnPair: Boolean = false,
 ) {
     val colors = LeverTheme.colors
+    val context = LocalContext.current
     val view = LocalView.current
     val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
+    val pendingOAuth by store.pendingOAuthCallback.collectAsState()
 
     var cloudStatus by remember { mutableStateOf<CloudStatusResponse?>(null) }
     var relayStatus by remember { mutableStateOf<RelayConfigStatus?>(null) }
+    var authProviders by remember { mutableStateOf<List<CloudAuthProviderInfo>>(emptyList()) }
+    var activeOAuthProvider by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
     var bannerText by remember { mutableStateOf<String?>(null) }
     var errorText by remember { mutableStateOf<String?>(null) }
@@ -79,14 +88,30 @@ fun CloudRelaySheet(
     var relayTlsPin by remember { mutableStateOf("") }
     var relayFormLoaded by remember { mutableStateOf(false) }
 
+    suspend fun loadProviders(cpOverride: String = controlPlaneInput) {
+        val cp = cpOverride.trim()
+        val path = if (cp.isNotEmpty()) {
+            "/native/cloud/providers?controlPlaneUrl=${URLEncoder.encode(cp, "UTF-8")}"
+        } else {
+            "/native/cloud/providers"
+        }
+        runCatching { LeverBridge.request<CloudAuthProvidersResponse>("GET", path) }
+            .onSuccess { res ->
+                authProviders = res.oauth.filter { it.webFlow }
+            }
+    }
+
     suspend fun loadAll() {
+        var cpForProviders = controlPlaneInput
         runCatching { LeverBridge.request<CloudStatusResponse>("GET", "/native/cloud/status") }
             .onSuccess { st ->
                 cloudStatus = st
                 if (controlPlaneInput.isBlank() && st.controlPlaneUrl.isNotBlank()) {
                     controlPlaneInput = st.controlPlaneUrl
+                    cpForProviders = st.controlPlaneUrl
                 }
             }
+        loadProviders(cpForProviders)
         runCatching { LeverBridge.request<RelayConfigStatus>("GET", "/native/relay/config") }
             .onSuccess { rs ->
                 relayStatus = rs
@@ -100,8 +125,88 @@ fun CloudRelaySheet(
             }
     }
 
+    fun startOAuth(providerId: String, intent: String) {
+        scope.launch {
+            busy = true
+            activeOAuthProvider = providerId
+            errorText = null
+            bannerText = null
+            val body = LeverJson.encodeToString(buildJsonObject {
+                put("provider", providerId)
+                put("intent", intent)
+                if (intent == "login" && controlPlaneInput.trim().isNotEmpty()) {
+                    put("controlPlaneUrl", controlPlaneInput.trim())
+                }
+            })
+            runCatching { LeverBridge.request<CloudOAuthStartResponse>("POST", "/native/cloud/oauth/start", body) }
+                .onSuccess { started ->
+                    val uri = Uri.parse(started.authUrl)
+                    val launched = runCatching {
+                        CustomTabsIntent.Builder().setShowTitle(true).build().launchUrl(context, uri)
+                        true
+                    }.getOrElse { false }
+                    if (!launched) {
+                        runCatching {
+                            context.startActivity(Intent(Intent.ACTION_VIEW, uri))
+                        }.onFailure {
+                            errorText = it.message ?: L("无法打开系统浏览器", "Unable to open browser")
+                        }
+                    }
+                }
+                .onFailure { errorText = it.message }
+            busy = false
+            activeOAuthProvider = null
+        }
+    }
+
     LaunchedEffect(Unit) {
         loadAll()
+    }
+
+    LaunchedEffect(pendingOAuth) {
+        val cb = pendingOAuth ?: return@LaunchedEffect
+        store.consumePendingOAuthCallback()
+        if (!cb.error.isNullOrBlank()) {
+            errorText = cb.error
+            return@LaunchedEffect
+        }
+        val code = cb.code.orEmpty()
+        if (code.isBlank()) {
+            errorText = L("授权回调缺少一次性授权码", "Authorization callback missing code")
+            return@LaunchedEffect
+        }
+        busy = true
+        activeOAuthProvider = cb.provider
+        errorText = null
+        bannerText = null
+        val body = LeverJson.encodeToString(buildJsonObject {
+            put("code", code)
+            if (!cb.state.isNullOrBlank()) put("loginId", cb.state)
+            put("deviceName", Build.MODEL.orEmpty().ifBlank { "Android" })
+        })
+        runCatching { LeverBridge.request<CloudVerifyResponse>("POST", "/native/cloud/oauth/exchange", body) }
+            .onSuccess { res ->
+                if (res.intent == "link" || cb.intent == "link") {
+                    val label = cloudProviderLabel(res.provider.ifBlank { cb.provider.orEmpty() })
+                    bannerText = L("已关联 $label 登录", "Linked $label")
+                    LeverHaptics.confirm(view)
+                    loadAll()
+                } else {
+                    if (!res.recoveryKey.isNullOrBlank()) {
+                        recoveryKeyBanner = res.recoveryKey
+                    }
+                    bannerText = L("已登录 Lever Cloud", "Signed in to Lever Cloud")
+                    LeverHaptics.confirm(view)
+                    loadAll()
+                    store.reloadAfterCloudOrRelayChange()
+                    if (dismissOnPair && store.state.value.isPaired && recoveryKeyBanner.isBlank()) {
+                        onDismiss()
+                    }
+                }
+            }
+            .onFailure { errorText = it.message }
+        busy = false
+        activeOAuthProvider = null
     }
 
     val fieldColors = OutlinedTextFieldDefaults.colors(
@@ -424,6 +529,84 @@ fun CloudRelaySheet(
                         }
                     }
 
+                    val linkedIds = st.identities
+                    val linkedSet = linkedIds.map { it.provider }.toSet()
+                    val linkable = authProviders.filter { !linkedSet.contains(it.id) }
+                    if (linkedIds.isNotEmpty() || linkable.isNotEmpty()) {
+                        HorizontalDivider(color = colors.hairline, thickness = 0.5.dp)
+                        Text(
+                            L("已关联登录方式", "Linked Sign-In Methods"),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = colors.inkSecondary,
+                        )
+                        linkedIds.forEach { identity ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = cloudProviderLabel(identity.provider),
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = colors.inkPrimary,
+                                    )
+                                    if (identity.email.isNotBlank()) {
+                                        Text(
+                                            text = identity.email,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = colors.inkTertiary,
+                                        )
+                                    }
+                                }
+                                if (linkedIds.size > 1) {
+                                    Text(
+                                        text = L("解绑", "Unlink"),
+                                        fontSize = 12.sp,
+                                        color = colors.unreadRed,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(colors.surfaceInset)
+                                            .iosPressClickable(enabled = !busy) {
+                                                scope.launch {
+                                                    busy = true; errorText = null; bannerText = null
+                                                    runCatching { LeverBridge.requestVoid("DELETE", "/native/cloud/identities/${identity.provider}") }
+                                                        .onSuccess {
+                                                            bannerText = L("已解绑 ${cloudProviderLabel(identity.provider)} 登录", "Unlinked ${cloudProviderLabel(identity.provider)}")
+                                                            loadAll()
+                                                        }
+                                                        .onFailure { errorText = it.message }
+                                                    busy = false
+                                                }
+                                            }
+                                            .padding(horizontal = 9.dp, vertical = 5.dp),
+                                    )
+                                }
+                            }
+                        }
+                        if (linkable.isNotEmpty()) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                linkable.forEach { p ->
+                                    OutlinedButton(
+                                        enabled = !busy,
+                                        onClick = { startOAuth(p.id, "link") },
+                                        modifier = Modifier.weight(1f),
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                                    ) {
+                                        Text(
+                                            text = L("关联 ${cloudProviderLabel(p.id)}", "Link ${cloudProviderLabel(p.id)}"),
+                                            fontSize = 12.sp,
+                                            maxLines = 1,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     HorizontalDivider(color = colors.hairline, thickness = 0.5.dp)
                     TextButton(
                         enabled = !busy,
@@ -433,10 +616,52 @@ fun CloudRelaySheet(
                     }
                 } else {
                     Text(
-                        text = L("使用邮箱验证码登录即可跨网端到端自动连接名下电脑，并自动配置推送通知。", "Sign in with email OTP to connect to your computers E2EE across networks with push notifications."),
+                        text = if (authProviders.isEmpty()) {
+                            L("使用邮箱验证码登录即可跨网端到端自动连接名下电脑，并自动配置推送通知。", "Sign in with email OTP to connect to your computers E2EE across networks with push notifications.")
+                        } else {
+                            L("支持 Google、GitHub、Apple 一键登录或邮箱验证码登录，自动发现名下电脑并启用加密推送。", "Sign in with Google, GitHub, Apple, or email OTP to connect E2EE with push notifications.")
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.inkSecondary,
                     )
+                    if (authProviders.isNotEmpty()) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            authProviders.forEach { provider ->
+                                OutlinedButton(
+                                    enabled = !busy,
+                                    onClick = { startOAuth(provider.id, "login") },
+                                    modifier = Modifier.fillMaxWidth().height(44.dp),
+                                    shape = RoundedCornerShape(10.dp),
+                                ) {
+                                    if (activeOAuthProvider == provider.id) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(16.dp),
+                                            strokeWidth = 2.dp,
+                                            color = colors.inkPrimary,
+                                        )
+                                        Spacer(Modifier.width(8.dp))
+                                    }
+                                    Text(
+                                        text = L("使用 ${cloudProviderLabel(provider.id)} 登录", "Continue with ${cloudProviderLabel(provider.id)}"),
+                                        color = colors.inkPrimary,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                }
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            HorizontalDivider(modifier = Modifier.weight(1f), color = colors.hairline, thickness = 0.5.dp)
+                            Text(L("或使用邮箱验证码", "Or continue with email"), style = MaterialTheme.typography.labelSmall, color = colors.inkTertiary)
+                            HorizontalDivider(modifier = Modifier.weight(1f), color = colors.hairline, thickness = 0.5.dp)
+                        }
+                    }
                     OutlinedTextField(
                         value = emailInput,
                         onValueChange = { emailInput = it },
@@ -546,15 +771,27 @@ fun CloudRelaySheet(
                         modifier = Modifier.iosPressClickable { showAdvancedCloud = !showAdvancedCloud },
                     )
                     if (showAdvancedCloud) {
-                        OutlinedTextField(
-                            value = controlPlaneInput,
-                            onValueChange = { controlPlaneInput = it },
-                            placeholder = { Text("https://api.lever.wang", color = colors.inkTertiary) },
-                            singleLine = true,
+                        Row(
                             modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(10.dp),
-                            colors = fieldColors,
-                        )
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            OutlinedTextField(
+                                value = controlPlaneInput,
+                                onValueChange = { controlPlaneInput = it },
+                                placeholder = { Text("https://api.lever.wang", color = colors.inkTertiary) },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(10.dp),
+                                colors = fieldColors,
+                            )
+                            TextButton(
+                                enabled = !busy,
+                                onClick = { scope.launch { loadProviders(controlPlaneInput) } },
+                            ) {
+                                Text(L("刷新", "Refresh"), color = colors.inkSecondary)
+                            }
+                        }
                     }
                 }
             }
@@ -816,6 +1053,14 @@ fun CloudRelaySheet(
             },
         )
     }
+}
+
+private fun cloudProviderLabel(provider: String): String = when (provider.lowercase(Locale.US)) {
+    "google" -> "Google"
+    "github" -> "GitHub"
+    "apple" -> "Apple"
+    "email" -> L("邮箱验证码", "Email OTP")
+    else -> provider
 }
 
 private fun formatCloudBytes(bytes: Long): String {

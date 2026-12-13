@@ -4,11 +4,9 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -47,14 +45,31 @@ fun FeedScreen(
     val view = LocalView.current
     var showSortMenu by remember { mutableStateOf(false) }
     var showReorderSheet by remember { mutableStateOf(false) }
+    var showAttentionSheet by remember { mutableStateOf(false) }
     val canCreateAgent = remember(state.hostDevices) {
         state.hostDevices.any { it.online && !it.draining && it.node?.supportsAgentManage == true }
     }
 
-    val filteredRows = remember(state.feedRows, state.selectedDeviceFilter) {
-        val dev = state.selectedDeviceFilter
+    val hosts = state.hostDevices
+    val selectedHost = hosts.firstOrNull { it.id == state.selectedDeviceFilter }
+    LaunchedEffect(selectedHost, state.selectedDeviceFilter, hosts.size) {
+        if (state.selectedDeviceFilter != null && (selectedHost == null || hosts.size < 2)) {
+            store.selectDeviceFilter(null)
+        }
+    }
+    val filteredRows = remember(state.feedRows, selectedHost) {
+        val dev = selectedHost?.id
         if (dev == null) state.feedRows else state.feedRows.filter { it.device.id == dev }
     }
+    val filteredAttentionRequests = remember(state.pendingAttentionRequests, selectedHost) {
+        val dev = selectedHost?.id
+        if (dev == null) state.pendingAttentionRequests else state.pendingAttentionRequests.filter { it.deviceId == dev }
+    }
+    val filteredAttentionScripts = remember(state.pendingScriptDecisions, selectedHost) {
+        val dev = selectedHost?.id
+        if (dev == null) state.pendingScriptDecisions else state.pendingScriptDecisions.filter { it.deviceId == dev }
+    }
+    val totalAttentionCount = filteredAttentionRequests.size + filteredAttentionScripts.size
 
     Column(
         modifier = Modifier
@@ -83,9 +98,9 @@ fun FeedScreen(
                         color = colors.inkTertiary,
                     )
                 }
-                if (state.totalPending > 0) {
+                if (totalAttentionCount > 0) {
                     Text(
-                        text = L("${state.totalPending} 待审批", "${state.totalPending} pending"),
+                        text = L("$totalAttentionCount 待处理", "$totalAttentionCount pending"),
                         fontSize = 11.5.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = colors.approvalAmber,
@@ -93,6 +108,10 @@ fun FeedScreen(
                         modifier = Modifier
                             .clip(RoundedCornerShape(10.dp))
                             .background(colors.approvalAmberSoft)
+                            .iosPressClickable {
+                                LeverHaptics.light(view)
+                                showAttentionSheet = true
+                            }
                             .padding(horizontal = 8.dp, vertical = 3.dp),
                     )
                 }
@@ -140,13 +159,37 @@ fun FeedScreen(
                                 showSortMenu = true
                             },
                     ) {
-                        Icon(Icons.Outlined.SwapVert, contentDescription = L("排序方式", "Sort"), tint = colors.inkPrimary, modifier = Modifier.size(19.dp))
+                        Icon(
+                            if (selectedHost == null) Icons.Outlined.SwapVert else Icons.Outlined.FilterAlt,
+                            contentDescription = L("排序与筛选", "Sort and filter") + (selectedHost?.let { " · " + it.name } ?: ""),
+                            tint = colors.inkPrimary,
+                            modifier = Modifier.size(19.dp),
+                        )
                     }
                     DropdownMenu(
                         expanded = showSortMenu,
                         onDismissRequest = { showSortMenu = false },
                         containerColor = colors.surfaceElevated,
                     ) {
+                        if (hosts.size > 1) {
+                            (listOf(null) + hosts).forEach { host ->
+                                val label = if (host == null) L("全部设备", "All Devices")
+                                    else host.name.ifBlank { host.id } + if (host.online) "" else L(" · 离线", " · Offline")
+                                DropdownMenuItem(
+                                    text = { Text(label, color = colors.inkPrimary) },
+                                    trailingIcon = {
+                                        if (selectedHost?.id == host?.id) {
+                                            Icon(Icons.Outlined.Check, contentDescription = null, tint = colors.inkPrimary, modifier = Modifier.size(16.dp))
+                                        }
+                                    },
+                                    onClick = {
+                                        showSortMenu = false
+                                        store.selectDeviceFilter(host?.id)
+                                    },
+                                )
+                            }
+                            HorizontalDivider(color = colors.hairline)
+                        }
                         AgentSortPreference.entries.forEach { pref ->
                             DropdownMenuItem(
                                 text = {
@@ -180,33 +223,6 @@ fun FeedScreen(
             }
         }
 
-        // Device Filter Pills (shown when >1 workstation paired)
-        if (state.hostDevices.size > 1) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp, vertical = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                DeviceFilterPill(
-                    label = L("全部设备", "All Devices"),
-                    online = null,
-                    selected = state.selectedDeviceFilter == null,
-                    onClick = { store.selectDeviceFilter(null) },
-                )
-                state.hostDevices.forEach { dev ->
-                    DeviceFilterPill(
-                        label = dev.name.ifBlank { dev.id },
-                        online = dev.online,
-                        selected = state.selectedDeviceFilter == dev.id,
-                        onClick = { store.selectDeviceFilter(dev.id) },
-                    )
-                }
-            }
-            Spacer(Modifier.height(4.dp))
-        }
-
         // Offline / Error status strip
         state.errorMessage?.let { err ->
             Row(
@@ -227,6 +243,17 @@ fun FeedScreen(
                     modifier = Modifier.iosPressClickable { store.refreshAll(silent = false, forceReconnect = true) },
                 )
             }
+        }
+
+        // Unified Attention Entry Bar (only visible when pending approvals/questions/script decisions exist)
+        if (totalAttentionCount > 0) {
+            FeedAttentionBanner(
+                requestCount = filteredAttentionRequests.size,
+                scriptCount = filteredAttentionScripts.size,
+                leadTitle = filteredAttentionRequests.firstOrNull()?.agentName
+                    ?: filteredAttentionScripts.firstOrNull()?.decision?.title.orEmpty(),
+                onOpen = { showAttentionSheet = true },
+            )
         }
 
         // Pull-to-refresh Agent Feed
@@ -328,40 +355,13 @@ fun FeedScreen(
             },
         )
     }
-}
 
-@Composable
-private fun DeviceFilterPill(
-    label: String,
-    online: Boolean?,
-    selected: Boolean,
-    onClick: () -> Unit,
-) {
-    val colors = LeverTheme.colors
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(5.dp),
-        modifier = Modifier
-            .clip(RoundedCornerShape(16.dp))
-            .background(if (selected) colors.userBubbleBg else colors.surface)
-            .border(0.5.dp, if (selected) colors.userBubbleBg else colors.hairline, RoundedCornerShape(16.dp))
-            .iosPressClickable { onClick() }
-            .padding(horizontal = 12.dp, vertical = 6.dp),
-    ) {
-        if (online != null) {
-            Box(
-                modifier = Modifier
-                    .size(6.dp)
-                    .clip(CircleShape)
-                    .background(if (online) colors.runningEmerald else colors.inkTertiary),
-            )
-        }
-        Text(
-            text = label,
-            fontSize = 12.5.sp,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-            color = if (selected) colors.userBubbleInk else colors.inkSecondary,
-            maxLines = 1,
+    if (showAttentionSheet) {
+        AttentionInboxSheet(
+            store = store,
+            state = state,
+            deviceIdFilter = selectedHost?.id,
+            onDismiss = { showAttentionSheet = false },
         )
     }
 }
