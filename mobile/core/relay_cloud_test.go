@@ -380,3 +380,169 @@ func TestMobileCoreCloudEmailLoginAndLogout(t *testing.T) {
 		t.Fatalf("expected signedIn=false after logout, got: %s", string(statusAfter))
 	}
 }
+
+func TestMobileDialRelayPeerPreservesCloudError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, `{"error":"cloud token revoked"}`, http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+
+	c := newCore()
+	if err := c.saveMobileCloudConfig(mobileCloudConfig{
+		Enabled:         true,
+		ControlPlaneURL: srv.URL,
+		AccountID:       "acc-1",
+		AccessToken:     "expired-tok",
+		Registered:      true,
+		Endorsed:        true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := c.dialRelayPeer(t.Context(), "target-host-1", p.RelayAddrPrefix+"target-host-1")
+	if err == nil {
+		t.Fatal("expected dialRelayPeer to fail")
+	}
+	if !strings.Contains(err.Error(), "cloud token revoked") {
+		t.Fatalf("expected real Cloud error to be preserved, got: %v", err)
+	}
+}
+
+func TestMobileCoreCloudOAuthAndAppleNative(t *testing.T) {
+	var lastChallenge string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		now := time.Now().UTC()
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/auth/providers":
+			_ = json.NewEncoder(w).Encode(cloudclient.AuthProvidersResult{
+				EmailOTP: true,
+				OAuth: []cloudclient.AuthProviderInfo{
+					{ID: "google", Name: "Google", WebFlow: true},
+					{ID: "github", Name: "GitHub", WebFlow: true},
+					{ID: "apple", Name: "Apple", WebFlow: true, NativeIOS: true},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/auth/oauth/google/start":
+			var in cloudclient.OAuthStartInput
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			lastChallenge = in.CodeChallenge
+			if in.HandoffMode != "redirect" || in.ReturnURL != "leverdevice://oauth-callback" || in.CodeChallenge == "" {
+				http.Error(w, `{"error":"invalid mobile oauth start"}`, http.StatusBadRequest)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(cloudclient.OAuthStartResult{
+				LoginID:     "mob-login-1",
+				Provider:    "google",
+				AuthURL:     "https://accounts.google.com/o/oauth2/v2/auth?state=mob1",
+				HandoffMode: "redirect",
+				ExpiresAt:   now.Add(5 * time.Minute),
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/auth/oauth/exchange":
+			var in struct {
+				Code         string `json:"code"`
+				CodeVerifier string `json:"codeVerifier"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			if in.Code != "ex-code-1" || in.CodeVerifier == "" || lastChallenge == "" {
+				http.Error(w, `{"error":"invalid exchange"}`, http.StatusUnauthorized)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(cloudclient.OAuthCompletionResult{
+				Status:       "completed",
+				Intent:       "login",
+				Provider:     "google",
+				Account:      &cloudclient.Account{ID: "acc-mob-oauth", Email: "alice@example.com", Status: "active"},
+				Session:      &cloudclient.SessionTokens{SessionID: "s1", AccessToken: "at-mob-g", RefreshToken: "rt-mob-g", AccessExpiresAt: now.Add(time.Hour), RefreshExpiresAt: now.Add(24 * time.Hour)},
+				Entitlements: &cloudclient.Entitlements{AccountID: "acc-mob-oauth", Plan: "free", Status: "active"},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/auth/oauth/apple/native":
+			var in map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			if in["intent"] == "link" {
+				if r.Header.Get("Authorization") != "Bearer at-mob-g" {
+					http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "intent": "link", "provider": "apple"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(cloudclient.AuthResult{
+				Account:      cloudclient.Account{ID: "acc-mob-apple", Email: "ios-apple@example.com", Status: "active"},
+				Session:      cloudclient.SessionTokens{SessionID: "s2", AccessToken: "at-mob-a", RefreshToken: "rt-mob-a", AccessExpiresAt: now.Add(time.Hour), RefreshExpiresAt: now.Add(24 * time.Hour)},
+				Entitlements: cloudclient.Entitlements{AccountID: "acc-mob-apple", Plan: "free", Status: "active"},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/devices":
+			var in struct {
+				ID        string `json:"id"`
+				Name      string `json:"name"`
+				Platform  string `json:"platform"`
+				Role      string `json:"role"`
+				PublicKey []byte `json:"publicKey"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"device":      cloudclient.Device{ID: in.ID, AccountID: "acc-mob-oauth", Name: in.Name, Platform: in.Platform, Role: in.Role, PublicKey: in.PublicKey, IsRoot: true},
+				"endorsed":    true,
+				"recoveryKey": "lvrec_mobile_oauth_root",
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/me":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"account":      cloudclient.Account{ID: "acc-mob-oauth", Email: "alice@example.com", Status: "active"},
+				"entitlements": cloudclient.Entitlements{AccountID: "acc-mob-oauth", Plan: "free", Status: "active"},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/devices":
+			_ = json.NewEncoder(w).Encode(map[string]any{"devices": []cloudclient.Device{}, "policyVersion": 1})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/auth/identities":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"identities": []cloudclient.AuthIdentity{
+					{Provider: "google", Email: "alice@example.com"},
+					{Provider: "apple", Email: "ios-apple@example.com"},
+				},
+			})
+		case r.Method == http.MethodDelete && r.URL.Path == "/v1/auth/identities/apple":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c := newCore()
+	provRaw, _, err := c.request(0, http.MethodGet, "/native/cloud/providers?controlPlaneUrl="+srv.URL, "")
+	if err != nil || !strings.Contains(string(provRaw), `"nativeIos":true`) {
+		t.Fatalf("providers failed: raw=%s err=%v", string(provRaw), err)
+	}
+
+	startBody, _ := json.Marshal(map[string]any{"provider": "google", "controlPlaneUrl": srv.URL})
+	startRaw, _, err := c.request(0, http.MethodPost, "/native/cloud/oauth/start", string(startBody))
+	if err != nil || !strings.Contains(string(startRaw), "mob-login-1") {
+		t.Fatalf("oauth start failed: raw=%s err=%v", string(startRaw), err)
+	}
+
+	// Simulate Android process restart clearing in-memory pendingOAuth map: keystore fallback must still succeed!
+	c.oauthMu.Lock()
+	c.pendingOAuth = nil
+	c.oauthMu.Unlock()
+
+	exRaw, _, err := c.request(0, http.MethodPost, "/native/cloud/oauth/exchange", `{"code":"ex-code-1","loginId":"mob-login-1","deviceName":"Pixel 9"}`)
+	if err != nil || !strings.Contains(string(exRaw), "lvrec_mobile_oauth_root") {
+		t.Fatalf("oauth exchange failed: raw=%s err=%v", string(exRaw), err)
+	}
+
+	// Link Apple via native iOS route while signed in.
+	linkRaw, _, err := c.request(0, http.MethodPost, "/native/cloud/oauth/apple/native", `{"idToken":"tok","authorizationCode":"ac","rawNonce":"rn","intent":"link"}`)
+	if err != nil || !strings.Contains(string(linkRaw), `"intent":"link"`) {
+		t.Fatalf("apple native link failed: raw=%s err=%v", string(linkRaw), err)
+	}
+
+	// Status includes identities, and unlink works.
+	statusRaw, _, err := c.request(0, http.MethodGet, "/native/cloud/status", "")
+	if err != nil || !strings.Contains(string(statusRaw), `"identities"`) {
+		t.Fatalf("cloud status missing identities: raw=%s err=%v", string(statusRaw), err)
+	}
+	if _, _, err := c.request(0, http.MethodDelete, "/native/cloud/identities/apple", ""); err != nil {
+		t.Fatalf("unlink apple failed: %v", err)
+	}
+}

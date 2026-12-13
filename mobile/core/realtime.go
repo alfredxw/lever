@@ -111,6 +111,7 @@ func newMobileRealtime(c *core, st p.ClientState) *mobileRealtime {
 
 	client := cgo.NewJsonClient(wsURL, cgo.Config{
 		TLSConfig:         st.TLSConfig(),
+		NetDialContext:    p.HubDialContext,
 		HandshakeTimeout:  8 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      5 * time.Second,
@@ -120,14 +121,19 @@ func newMobileRealtime(c *core, st p.ClientState) *mobileRealtime {
 			return realtime.SignDeviceToken(st.Membership.Token, st.Membership.SpaceID, st.Key)
 		},
 	})
+	var everConnected atomic.Bool
 	var needsResync atomic.Bool
 	client.OnConnecting(func(e cgo.ConnectingEvent) {
-		if e.Code == realtime.DisconnectInvalidated.Code {
+		if e.Code == realtime.DisconnectInvalidated.Code || everConnected.Load() {
 			needsResync.Store(true)
 		}
 	})
+	client.OnError(func(_ cgo.ErrorEvent) {
+		needsResync.Store(true)
+	})
 	client.OnConnected(func(_ cgo.ConnectedEvent) {
-		if needsResync.Swap(false) {
+		everConnected.Store(true)
+		if needsResync.Swap(false) || c.lastHubDevicesFailed.Load() {
 			c.emit("refresh", "")
 			mr.mu.Lock()
 			activeKey := mr.chatKey

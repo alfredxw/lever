@@ -6,10 +6,13 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"math/big"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -203,5 +206,113 @@ func TestReconcileRealtimeRoutesDualPairedFailover(t *testing.T) {
 	}
 	if dr.chatID != "" || dr.overviewActive {
 		t.Fatalf("expected direct peer deactivated after failover, got chatID=%q overviewActive=%v", dr.chatID, dr.overviewActive)
+	}
+}
+
+func TestColdStartHubPeerGETAndLocalePushSync(t *testing.T) {
+	c := newCore()
+	hostID := p.NewID()
+	directOnlyID := p.NewID()
+	hubPub, _, _ := ed25519.GenerateKey(rand.Reader)
+	_, ctrlPriv, _ := ed25519.GenerateKey(rand.Reader)
+	ctrlID := p.NewID()
+	spaceID := "space-cold"
+
+	var overviewHits atomic.Int32
+	var pushPatchHits atomic.Int32
+	hubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/spaces/"+spaceID+"/nodes/"+hostID+"/overview":
+			overviewHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"agents":[],"chats":[],"sessions":[]}`))
+		case r.Method == http.MethodPatch && r.URL.Path == "/api/spaces/"+spaceID+"/push":
+			pushPatchHits.Add(1)
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer hubSrv.Close()
+
+	acc := multinode.Accounts{
+		ClientState: p.ClientState{
+			Origin: hubSrv.URL,
+			Key:    ctrlPriv,
+			Membership: p.Membership{
+				Hub:      p.Identity{ID: "hub-cold", PublicKey: hubPub},
+				SpaceID:  spaceID,
+				UserID:   "user-1",
+				DeviceID: ctrlID,
+				Role:     p.Controller,
+				Token:    strings.Repeat("b", 43),
+			},
+		},
+		Peers: []p.ClientState{
+			{
+				Direct: true,
+				Key:    ctrlPriv,
+				Membership: p.Membership{
+					Hub:      p.Identity{ID: directOnlyID},
+					SpaceID:  directOnlyID,
+					UserID:   "local",
+					DeviceID: ctrlID,
+					Role:     p.Controller,
+				},
+			},
+		},
+	}
+	rawAcc, _ := json.Marshal(acc)
+	if err := c.secretSet(accountKey, rawAcc); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Cold-start /native/locale initialization (prev == "") must not spam PATCH /push.
+	if _, _, err := c.request(0, "POST", "/native/locale", `{"locale":"zh-Hans"}`); err != nil {
+		t.Fatalf("cold-start /native/locale failed: %v", err)
+	}
+	time.Sleep(40 * time.Millisecond)
+	if pushPatchHits.Load() != 0 {
+		t.Fatalf("expected 0 PATCH /push calls on cold-start locale init, got %d", pushPatchHits.Load())
+	}
+
+	// Runtime locale change must sync push locale to Hub.
+	if _, _, err := c.request(0, "POST", "/native/locale", `{"locale":"en-US"}`); err != nil {
+		t.Fatalf("runtime /native/locale failed: %v", err)
+	}
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for pushPatchHits.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if pushPatchHits.Load() != 1 {
+		t.Fatalf("expected 1 PATCH /push call on runtime locale change, got %d", pushPatchHits.Load())
+	}
+
+	// 2. Cold-start GET /nodes/{hubHost}/overview before /devices succeeds directly via Hub in 1 RTT.
+	raw, _, err := c.request(0, "GET", "/api/spaces/"+spaceID+"/nodes/"+hostID+"/overview?progress=1", "")
+	if err != nil {
+		t.Fatalf("expected cold-start Hub peer GET to succeed before /devices, got %v", err)
+	}
+	if overviewHits.Load() != 1 || !strings.Contains(string(raw), `"agents"`) {
+		t.Fatalf("unexpected cold-start overview response: hits=%d raw=%s", overviewHits.Load(), raw)
+	}
+
+	// 3. Cold-start 404 from Hub maps to "unknown device" so iOS won't wipe cache prematurely.
+	_, _, err = c.request(0, "GET", "/api/spaces/"+spaceID+"/nodes/missing-node/overview", "")
+	var he *p.HTTPError
+	if !errors.As(err, &he) || he.Status != http.StatusNotFound || he.Message != "unknown device" {
+		t.Fatalf("expected 404 unknown device for cold-start missing node, got %v", err)
+	}
+
+	// 4. Cold-start direct-only peer does not hit Hub.
+	_, _, err = c.request(0, "GET", "/api/spaces/"+spaceID+"/nodes/"+directOnlyID+"/overview", "")
+	if !errors.As(err, &he) || he.Status != http.StatusNotFound || he.Message != "unknown device" {
+		t.Fatalf("expected 404 unknown device for unrefreshed direct-only peer, got %v", err)
+	}
+
+	// 5. Cold-start writes never bypass MobileDirectory.
+	_, _, err = c.request(0, "POST", "/api/spaces/"+spaceID+"/nodes/"+hostID+"/messages", `{}`)
+	if !errors.As(err, &he) || he.Status != http.StatusNotFound || he.Message != "unknown device" {
+		t.Fatalf("expected cold-start POST to require refreshed directory, got %v", err)
 	}
 }

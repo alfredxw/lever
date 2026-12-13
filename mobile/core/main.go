@@ -58,14 +58,17 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
 	"lever/internal/bonjour"
+	"lever/internal/cloudclient"
 	"lever/internal/lanclient"
 	"lever/internal/markdownpreview"
 	"lever/internal/model"
 	"lever/internal/multinode"
+	"lever/internal/relay"
 	p "lever/internal/remoteproto"
 	"lever/web/hubassets"
 )
@@ -102,9 +105,21 @@ type core struct {
 	chatWatchMu    sync.Mutex
 	chatWatchKey   string
 	chatWatchRoute string
-	reconcileMu    sync.Mutex
-	lastHubDevices []p.Device
-	demo           *demoState
+	reconcileMu          sync.Mutex
+	lastHubDevices       []p.Device
+	lastHubDevicesFailed atomic.Bool
+	demo                 *demoState
+
+	secretCacheMu sync.RWMutex
+	secretCache   map[string][]byte
+
+	cloudCfgMu    sync.Mutex
+	cloudCliMu    sync.Mutex
+	cloudCli      *cloudclient.Client
+	cloudCliBase  string
+	cloudCliDevID string
+	oauthMu       sync.Mutex
+	pendingOAuth  map[string]mobilePendingOAuth
 
 	cbMu         sync.RWMutex
 	getFn        C.lever_secret_get_fn
@@ -148,7 +163,7 @@ func (c *core) tr(zh, en string) string {
 	return en
 }
 
-func (c *core) setLocale(raw string) string {
+func (c *core) setLocale(raw string, syncPush *bool) string {
 	loc := normalizeCoreLocale(raw)
 	c.cbMu.Lock()
 	prev := c.locale
@@ -165,7 +180,13 @@ func (c *core) setLocale(raw string) string {
 		} else {
 			c.mu.Unlock()
 		}
-		go c.syncPushLocale(loc)
+		shouldSync := prev != ""
+		if syncPush != nil {
+			shouldSync = *syncPush
+		}
+		if shouldSync {
+			go c.syncPushLocale(loc)
+		}
 	}
 	return loc
 }
@@ -200,10 +221,15 @@ func (c *core) syncPushLocale(loc string) {
 var instance = newCore()
 
 func newCore() *core {
-	c := &core{memStore: map[string]string{}, reqCancels: map[uint64]context.CancelFunc{}}
+	c := &core{
+		memStore:    map[string]string{},
+		secretCache: map[string][]byte{},
+		reqCancels:  map[uint64]context.CancelFunc{},
+	}
 	c.lan.LoadGrant = c.loadGrant
 	c.lan.SaveGrant = c.saveGrant
 	c.lan.OnAddressResolved = c.rememberDirectAddr
+	c.lan.OnNetworkChanged = relay.ResetTransportHints
 	c.lan.DialCustom = c.dialRelayPeer
 	c.lan.CanDialRelay = c.canDialRelayPeer
 	c.directory.OnRevoked = c.handleDirectRevoked
@@ -255,6 +281,13 @@ func (c *core) secretGet(key string) ([]byte, error) {
 		}
 		return []byte(v), nil
 	}
+	c.secretCacheMu.RLock()
+	if cached, ok := c.secretCache[key]; ok {
+		out := append([]byte(nil), cached...)
+		c.secretCacheMu.RUnlock()
+		return out, nil
+	}
+	c.secretCacheMu.RUnlock()
 	ck := C.CString(key)
 	defer C.free(unsafe.Pointer(ck))
 	out := C.lever_call_secret_get(fn, ck)
@@ -267,7 +300,14 @@ func (c *core) secretGet(key string) ([]byte, error) {
 	} else {
 		C.free(unsafe.Pointer(out))
 	}
-	return []byte(val), nil
+	raw := []byte(val)
+	c.secretCacheMu.Lock()
+	if c.secretCache == nil {
+		c.secretCache = map[string][]byte{}
+	}
+	c.secretCache[key] = append([]byte(nil), raw...)
+	c.secretCacheMu.Unlock()
+	return raw, nil
 }
 
 func (c *core) secretSet(key string, val []byte) error {
@@ -287,6 +327,12 @@ func (c *core) secretSet(key string, val []byte) error {
 	if C.lever_call_secret_set(fn, ck, cv) != 0 {
 		return errors.New(c.tr("无法保存凭证到系统钥匙串", "Unable to save credentials to system keychain"))
 	}
+	c.secretCacheMu.Lock()
+	if c.secretCache == nil {
+		c.secretCache = map[string][]byte{}
+	}
+	c.secretCache[key] = append([]byte(nil), val...)
+	c.secretCacheMu.Unlock()
 	return nil
 }
 
@@ -305,6 +351,9 @@ func (c *core) secretDelete(key string) error {
 	if C.lever_call_secret_del(fn, ck) != 0 {
 		return errors.New(c.tr("无法从系统钥匙串移除凭证", "Unable to remove credentials from system keychain"))
 	}
+	c.secretCacheMu.Lock()
+	delete(c.secretCache, key)
+	c.secretCacheMu.Unlock()
 	return nil
 }
 
@@ -664,9 +713,12 @@ func (c *core) pair(link, deviceName string) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	discover := c.lan.DiscoverAddrs
-	if discover == nil {
-		discover = bonjour.DiscoverAddrs
+	discover := func(dctx context.Context, host string) ([]string, error) {
+		c.callDiscoveryHook()
+		if c.lan.DiscoverAddrs != nil {
+			return c.lan.DiscoverAddrs(dctx, host)
+		}
+		return bonjour.DiscoverAddrs(dctx, host)
 	}
 	if err = a.PairWithDiscover(ctx, link, name, c.clientPlatform(), discover); err != nil {
 		return err
@@ -869,15 +921,93 @@ func requestTimeout(method, path string) time.Duration {
 	return 30 * time.Second
 }
 
+// tryColdHubPeerGET lets cold-start read-only node requests (e.g. /overview,
+// /chats, /tasks) reach the Hub in the very first RTT concurrently with
+// GET /devices, before MobileDirectory has finished its initial Refresh().
+// Hub still enforces full Ed25519 device auth, membership, revocation, and
+// Host-side access/approval checks.
+func (c *core) tryColdHubPeerGET(
+	ctx context.Context,
+	accounts multinode.Accounts,
+	method, path string,
+	dirErr error,
+) (json.RawMessage, string, bool, error) {
+	if method != http.MethodGet || accounts.IsDirect() || accounts.Origin == "" || c.directory.HasRefreshed() {
+		return nil, "", false, nil
+	}
+	var he *p.HTTPError
+	if !errors.As(dirErr, &he) || he.Status != http.StatusNotFound || he.Message != "unknown device" {
+		return nil, "", false, nil
+	}
+	suffix, matched := strings.CutPrefix(path, accounts.SpacePath()+"/nodes/")
+	if !matched {
+		suffix, matched = strings.CutPrefix(path, "/api/nodes/")
+	}
+	if !matched {
+		return nil, "", false, nil
+	}
+	nodeID, route, okSplit := strings.Cut(suffix, "/")
+	if !okSplit || nodeID == "" || route == "" {
+		return nil, "", false, nil
+	}
+	if _, isDirect := accounts.DirectPeer(nodeID); isDirect {
+		return nil, "", false, nil
+	}
+	hubTarget := accounts.SpacePath() + "/nodes/" + url.PathEscape(nodeID) + "/" + route
+	req, err := accounts.ClientState.Request(ctx, http.MethodGet, hubTarget, nil)
+	if err != nil {
+		return nil, "", true, err
+	}
+	req.Header.Set("Accept-Language", c.currentLocale())
+	httpClient := accounts.ClientState.HTTPClient()
+	if requestTimeout(method, path) > 30*time.Second {
+		httpClient = accounts.ClientState.StreamingClient()
+	}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return nil, "", true, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		msg := strings.TrimSpace(string(b))
+		revoked := resp.Header.Get(p.HeaderRevoked) == "1"
+		if resp.StatusCode == http.StatusUnauthorized && (revoked || !strings.Contains(msg, "clock skew")) {
+			var unpaired bool
+			c.accountMu.Lock()
+			current, readErr := c.paired()
+			if readErr == nil && current.Membership.Token == accounts.ClientState.Membership.Token {
+				removed, ferr := c.forget(accounts.ClientState)
+				unpaired = ferr == nil && removed
+			}
+			c.accountMu.Unlock()
+			if unpaired {
+				c.emit("unpaired", "")
+			}
+		}
+		if resp.StatusCode == http.StatusNotFound {
+			// Defer authoritative deletion/cache-eviction to GET /devices.
+			return nil, "", true, &p.HTTPError{Status: http.StatusNotFound, Message: "unknown device"}
+		}
+		return nil, "", true, &p.HTTPError{Status: resp.StatusCode, Message: msg, Revoked: revoked}
+	}
+	var raw json.RawMessage
+	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
+		return nil, "", true, err
+	}
+	return raw, resp.Header.Get("X-Lever-Source"), true, nil
+}
+
 func (c *core) request(reqID uint64, method, path, body string) (json.RawMessage, string, error) {
 	if method == "POST" && path == "/native/locale" {
 		var args struct {
-			Locale string `json:"locale"`
+			Locale   string `json:"locale"`
+			SyncPush *bool  `json:"syncPush,omitempty"`
 		}
 		if err := json.Unmarshal([]byte(body), &args); err != nil {
 			return nil, "", err
 		}
-		loc := c.setLocale(args.Locale)
+		loc := c.setLocale(args.Locale, args.SyncPush)
 		raw, err := json.Marshal(map[string]string{"locale": loc})
 		return raw, "", err
 	}
@@ -1096,6 +1226,11 @@ func (c *core) request(reqID uint64, method, path, body string) (json.RawMessage
 		return raw, "", e
 	}
 	if raw, source, ok, e := c.directory.Request(ctx, accounts.SpacePath(), method, path, body); ok {
+		if e != nil {
+			if coldRaw, coldSource, handled, coldErr := c.tryColdHubPeerGET(ctx, accounts, method, path, e); handled {
+				return coldRaw, coldSource, coldErr
+			}
+		}
 		if e != nil && isOfflineTransportError(e) {
 			suffix, matched := strings.CutPrefix(path, accounts.SpacePath()+"/nodes/")
 			if !matched {
@@ -1163,6 +1298,7 @@ func (c *core) request(reqID uint64, method, path, body string) (json.RawMessage
 			return nil, "", err
 		}
 		if directory {
+			c.lastHubDevicesFailed.Store(true)
 			c.mu.Lock()
 			cachedHub := append([]p.Device(nil), c.lastHubDevices...)
 			c.mu.Unlock()
@@ -1204,6 +1340,7 @@ func (c *core) request(reqID uint64, method, path, body string) (json.RawMessage
 		}
 	}
 	if directory {
+		c.lastHubDevicesFailed.Store(false)
 		var entries []struct {
 			p.Device
 			LANProof string `json:"lanProof"`
@@ -1594,44 +1731,85 @@ func (c *core) handlePushRequest(ctx context.Context, accounts multinode.Account
 				LiveActivityMode:         "always",
 				LiveActivitySilence:      false,
 			}
-			haveBase := false
+			// Probe Hub, direct peers, and Lever Cloud push config concurrently,
+			// then merge in deterministic priority order (Hub -> peers -> Cloud).
+			type pushResult struct {
+				ok bool
+				s  p.PushSettings
+			}
+			var hubRes pushResult
+			peerRes := make([]pushResult, len(directPeers))
+			cloudAvailable := false
+			cloudFirebase := merged.Firebase
+			ccfg := c.loadMobileCloudConfig()
+			wantCloud := ccfg.Enabled && ccfg.AccessToken != "" && ccfg.Registered
+
+			var wg sync.WaitGroup
 			if !accounts.IsDirect() {
-				var s p.PushSettings
-				if err := accounts.ClientState.Do(ctx, http.MethodGet, accounts.SpacePath()+"/push", nil, &s); err == nil {
-					merged = s
-					haveBase = true
-				}
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					tctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+					defer cancel()
+					var s p.PushSettings
+					if err := accounts.ClientState.Do(tctx, http.MethodGet, accounts.SpacePath()+"/push", nil, &s); err == nil {
+						hubRes = pushResult{ok: true, s: s}
+					}
+				}()
 			}
-			for _, peer := range directPeers {
-				tctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-				var s p.PushSettings
-				err := c.directPeerPush(tctx, peer, http.MethodGet, "/push", nil, &s)
-				cancel()
-				if err != nil {
-					continue
-				}
-				if !haveBase || (!merged.Available && s.Available) {
-					merged = s
-					haveBase = true
-				} else {
-					merged.Available = merged.Available || s.Available
-					merged.Enabled = merged.Enabled || s.Enabled
-				}
+			for i, peer := range directPeers {
+				wg.Add(1)
+				go func(idx int, peer p.ClientState) {
+					defer wg.Done()
+					tctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+					defer cancel()
+					var s p.PushSettings
+					if err := c.directPeerPush(tctx, peer, http.MethodGet, "/push", nil, &s); err == nil {
+						peerRes[idx] = pushResult{ok: true, s: s}
+					}
+				}(i, peer)
 			}
-			if ccfg := c.loadMobileCloudConfig(); ccfg.Enabled && ccfg.AccessToken != "" && ccfg.Registered {
-				tctx, cancel := context.WithTimeout(ctx, 4*time.Second)
-				if cli, err := c.mobileCloudClient(ccfg); err == nil {
-					if pc, err := cli.GetPushConfig(tctx); err == nil && pc.Available {
-						plat := c.clientPlatform()
-						if (plat == "android" && pc.Android) || (plat != "android" && pc.IOS) {
-							merged.Available = true
-							if merged.Firebase == nil && pc.Firebase != nil {
-								merged.Firebase = pc.Firebase
+			if wantCloud {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					tctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+					defer cancel()
+					if cli, err := c.mobileCloudClient(ccfg); err == nil {
+						if pc, err := cli.GetPushConfig(tctx); err == nil && pc.Available {
+							plat := c.clientPlatform()
+							if (plat == "android" && pc.Android) || (plat != "android" && pc.IOS) {
+								cloudAvailable = true
+								cloudFirebase = pc.Firebase
 							}
 						}
 					}
+				}()
+			}
+			wg.Wait()
+
+			haveBase := false
+			if hubRes.ok {
+				merged = hubRes.s
+				haveBase = true
+			}
+			for _, pr := range peerRes {
+				if !pr.ok {
+					continue
 				}
-				cancel()
+				if !haveBase || (!merged.Available && pr.s.Available) {
+					merged = pr.s
+					haveBase = true
+				} else {
+					merged.Available = merged.Available || pr.s.Available
+					merged.Enabled = merged.Enabled || pr.s.Enabled
+				}
+			}
+			if cloudAvailable {
+				merged.Available = true
+				if merged.Firebase == nil && cloudFirebase != nil {
+					merged.Firebase = cloudFirebase
+				}
 			}
 			raw, err := json.Marshal(merged)
 			return raw, true, err
@@ -2078,6 +2256,9 @@ func LeverCore_Init(
 	instance.eventFn = eventFn
 	instance.freeFn = freeFn
 	instance.cbMu.Unlock()
+	instance.secretCacheMu.Lock()
+	clear(instance.secretCache)
+	instance.secretCacheMu.Unlock()
 }
 
 //export LeverCore_SetPlatform
@@ -2098,17 +2279,9 @@ func LeverCore_SetDiscoveryHook(fn C.lever_discover_hook_fn) {
 	instance.discoverFn = fn
 	instance.cbMu.Unlock()
 	if fn != nil {
-		instance.lan.Discover = func(ctx context.Context, host string) (string, error) {
-			instance.callDiscoveryHook()
-			return bonjour.Discover(ctx, host)
-		}
-		instance.lan.DiscoverAddrs = func(ctx context.Context, host string) ([]string, error) {
-			instance.callDiscoveryHook()
-			return bonjour.DiscoverAddrs(ctx, host)
-		}
+		instance.lan.OnDiscover = instance.callDiscoveryHook
 	} else {
-		instance.lan.Discover = nil
-		instance.lan.DiscoverAddrs = nil
+		instance.lan.OnDiscover = nil
 	}
 }
 
