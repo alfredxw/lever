@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -366,11 +367,43 @@ func (c *core) handleRelayCloudRequest(reqID uint64, method, path, body string) 
 		}
 		if cfg.Enabled && cfg.AccessToken != "" {
 			if cli, err := c.mobileCloudClient(cfg); err == nil {
-				if _, ent, err := cli.Me(ctx); err == nil {
+				var (
+					wg      sync.WaitGroup
+					ent     cloudclient.Entitlements
+					entOK   bool
+					devRes  cloudclient.DevicesResult
+					devOK   bool
+					ids     []cloudclient.AuthIdentity
+					idsOK   bool
+				)
+				wg.Add(3)
+				go func() {
+					defer wg.Done()
+					if _, e, err := cli.Me(ctx); err == nil {
+						ent = e
+						entOK = true
+					}
+				}()
+				go func() {
+					defer wg.Done()
+					if res, err := cli.ListDevices(ctx); err == nil {
+						devRes = res
+						devOK = true
+					}
+				}()
+				go func() {
+					defer wg.Done()
+					if res, err := cli.ListIdentities(ctx); err == nil {
+						ids = res
+						idsOK = true
+					}
+				}()
+				wg.Wait()
+				if entOK {
 					out["entitlements"] = ent
 				}
-				if res, err := cli.ListDevices(ctx); err == nil {
-					verified := cloudclient.VerifyEndorsementChain(cfg.AccountID, res.Devices, ed25519.PublicKey(cfg.PinnedRootPub), time.Now().UTC())
+				if devOK {
+					verified := cloudclient.VerifyEndorsementChain(cfg.AccountID, devRes.Devices, ed25519.PublicKey(cfg.PinnedRootPub), time.Now().UTC())
 					if me, ok := verified[id.ID]; ok {
 						cfg.Endorsed = true
 						cfg.IsRoot = me.IsRoot
@@ -383,8 +416,8 @@ func (c *core) handleRelayCloudRequest(reqID uint64, method, path, body string) 
 						VerifiedEndorsed bool `json:"verifiedEndorsed"`
 						Current          bool `json:"current"`
 					}
-					views := make([]mobileCloudDeviceView, 0, len(res.Devices))
-					for _, d := range res.Devices {
+					views := make([]mobileCloudDeviceView, 0, len(devRes.Devices))
+					for _, d := range devRes.Devices {
 						_, isVer := verified[d.ID]
 						views = append(views, mobileCloudDeviceView{
 							Device:           d,
@@ -394,7 +427,7 @@ func (c *core) handleRelayCloudRequest(reqID uint64, method, path, body string) 
 					}
 					out["devices"] = views
 				}
-				if ids, err := cli.ListIdentities(ctx); err == nil {
+				if idsOK {
 					out["identities"] = ids
 				}
 			}
@@ -1118,52 +1151,87 @@ func (c *core) syncMobileCloudHosts(ctx context.Context) (int, error) {
 		myName = "Lever Mobile"
 	}
 
+	c.accountMu.Lock()
+	existingAccounts, existingErr := c.accounts()
+	c.accountMu.Unlock()
+	pairedPeers := make(map[string]p.ClientState)
+	if existingErr == nil {
+		for _, peer := range existingAccounts.DirectPeers() {
+			if peer.Membership.Hub.ID != "" {
+				pairedPeers[peer.Membership.Hub.ID] = peer
+			}
+		}
+	}
+
 	targets := make([]cloudclient.Device, 0, len(verified))
+	hintUpdates := make([]cloudclient.Device, 0)
+	alreadyPaired := 0
 	for _, dev := range verified {
 		if dev.ID == id.ID || (dev.Role != "workstation" && dev.Role != "executor") {
 			continue
 		}
+		if peer, ok := pairedPeers[dev.ID]; ok && peer.DirectGrant != "" && bytes.Equal(peer.Membership.Hub.PublicKey, dev.PublicKey) {
+			alreadyPaired++
+			if !slices.Equal(peer.LANAddrs, dev.LANHints) {
+				hintUpdates = append(hintUpdates, dev)
+			}
+			continue
+		}
 		targets = append(targets, dev)
 	}
-	if len(targets) == 0 {
-		return 0, nil
+	if len(targets) == 0 && len(hintUpdates) == 0 {
+		return alreadyPaired, nil
 	}
 
-	// Run zero-code handshakes concurrently (bounded) instead of serially so
-	// multiple hosts do not stack 10s timeouts end-to-end.
+	// Run zero-code handshakes concurrently (bounded) only for newly discovered
+	// or un-paired hosts instead of re-handshaking already-paired hosts over Relay.
 	type handshakeOutcome struct {
 		dev     cloudclient.Device
 		receipt p.DirectPairReceipt
 		ok      bool
 	}
 	outcomes := make([]handshakeOutcome, len(targets))
-	const maxConcurrentHandshakes = 6
-	sem := make(chan struct{}, maxConcurrentHandshakes)
-	var wg sync.WaitGroup
-	for i, dev := range targets {
-		wg.Add(1)
-		go func(idx int, dev cloudclient.Device) {
-			defer wg.Done()
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-			case <-ctx.Done():
-				return
-			}
-			receipt, err := c.mobileCloudHandshake(ctx, cfg.AccountID, id, myName, dev)
-			if err != nil {
-				return
-			}
-			outcomes[idx] = handshakeOutcome{dev: dev, receipt: receipt, ok: true}
-		}(i, dev)
+	if len(targets) > 0 {
+		const maxConcurrentHandshakes = 6
+		sem := make(chan struct{}, maxConcurrentHandshakes)
+		var wg sync.WaitGroup
+		for i, dev := range targets {
+			wg.Add(1)
+			go func(idx int, dev cloudclient.Device) {
+				defer wg.Done()
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-ctx.Done():
+					return
+				}
+				receipt, err := c.mobileCloudHandshake(ctx, cfg.AccountID, id, myName, dev)
+				if err != nil {
+					return
+				}
+				outcomes[idx] = handshakeOutcome{dev: dev, receipt: receipt, ok: true}
+			}(i, dev)
+		}
+		wg.Wait()
 	}
-	wg.Wait()
 
-	synced := 0
+	newlySynced := 0
+	hintsChanged := false
 	c.accountMu.Lock()
 	accounts, accErr := c.accounts()
 	if accErr != nil {
 		accounts = multinode.Accounts{}
+	}
+	for _, dev := range hintUpdates {
+		for _, peer := range accounts.DirectPeers() {
+			if peer.Membership.Hub.ID == dev.ID && bytes.Equal(peer.Membership.Hub.PublicKey, dev.PublicKey) {
+				peer.LANAddrs = dev.LANHints
+				if accounts.UpsertDirectPeer(peer) == nil {
+					hintsChanged = true
+				}
+				break
+			}
+		}
 	}
 	for _, out := range outcomes {
 		if !out.ok {
@@ -1188,18 +1256,18 @@ func (c *core) syncMobileCloudHosts(ctx context.Context) (int, error) {
 		if err := accounts.UpsertDirectPeer(peerState); err != nil {
 			continue
 		}
-		synced++
+		newlySynced++
 	}
-	if synced > 0 {
+	if newlySynced > 0 || hintsChanged {
 		raw, _ := json.Marshal(accounts)
 		_ = c.secretSet(accountKey, raw)
 	}
 	c.accountMu.Unlock()
-	if synced > 0 {
+	if newlySynced > 0 || hintsChanged {
 		c.lan.ClearDiscoveryBackoff()
 		c.emit("refresh", "")
 	}
-	return synced, nil
+	return alreadyPaired + newlySynced, nil
 }
 
 func (c *core) mobileCloudHandshake(ctx context.Context, accountID string, id mobileDeviceIdentity, myName string, target cloudclient.Device) (p.DirectPairReceipt, error) {

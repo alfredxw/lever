@@ -241,13 +241,15 @@ func (mr *mobileRealtime) WatchChat(nodeID, chatID string) bool {
 }
 
 // directPeerRealtime maintains a single Ed25519 TLS-pinned Centrifuge WebSocket
-// directly to a paired LAN Host's `/peer/v1/realtime` endpoint. It supervises
-// address discovery, IP changes, Wi-Fi transitions, and revocation detection,
+// directly to a LAN Host's `/peer/v1/realtime` endpoint (supporting both direct-
+// paired hosts and Hub-paired hosts reachable over the same LAN). It supervises
+// address discovery, IP changes, Wi-Fi transitions, and grant renewal,
 // multiplexing overview, works, active chat, and ephemeral live frames on one socket.
 type directPeerRealtime struct {
 	core      *core
 	st        p.ClientState
 	nodeID    string
+	hubScoped bool
 	connected atomic.Bool
 
 	mu             sync.Mutex
@@ -261,12 +263,17 @@ type directPeerRealtime struct {
 	reconnect      chan struct{}
 }
 
-func newDirectPeerRealtime(c *core, st p.ClientState) *directPeerRealtime {
+func newDirectPeerRealtime(c *core, st p.ClientState, nodeID string) *directPeerRealtime {
+	if nodeID == "" {
+		nodeID = st.Membership.Hub.ID
+	}
+	hubScoped := !st.IsDirect()
 	return &directPeerRealtime{
 		core:           c,
 		st:             st,
-		nodeID:         st.Membership.Hub.ID,
-		overviewActive: true,
+		nodeID:         nodeID,
+		hubScoped:      hubScoped,
+		overviewActive: !hubScoped,
 		reconnect:      make(chan struct{}, 1),
 	}
 }
@@ -362,16 +369,21 @@ func (dr *directPeerRealtime) WatchChat(chatID string) {
 
 func (dr *directPeerRealtime) supervise(ctx context.Context) {
 	var wasDisconnected atomic.Bool
-	wasDisconnected.Store(true)
+	wasDisconnected.Store(!dr.hubScoped)
 	for delay := time.Second; ctx.Err() == nil; delay = min(delay*2, 15*time.Second) {
+		if dr.hubScoped && dr.core.directory.Route(dr.nodeID) != "lan" {
+			return
+		}
 		probeCtx, probeCancel := context.WithTimeout(ctx, 3500*time.Millisecond)
 		info, err := dr.core.lan.HostInfo(probeCtx, dr.st, dr.nodeID)
 		probeCancel()
 		if err != nil {
-			var he *p.HTTPError
-			if errors.As(err, &he) && he.Revoked {
-				dr.core.handleDirectRevoked(dr.st)
-				return
+			if !dr.hubScoped {
+				var he *p.HTTPError
+				if errors.As(err, &he) && he.Revoked {
+					dr.core.handleDirectRevoked(dr.st)
+					return
+				}
 			}
 			wasDisconnected.Store(true)
 			if !dr.waitRetry(ctx, delay) {
@@ -406,6 +418,10 @@ func (dr *directPeerRealtime) supervise(ctx context.Context) {
 			}
 		}
 
+		var grantMu sync.Mutex
+		currentGrant := target.Grant
+		currentExp := target.GrantExpires
+
 		var errCount atomic.Int32
 		client := cgo.NewJsonClient(target.URL, cgo.Config{
 			TLSConfig:         target.TLSConfig,
@@ -416,7 +432,23 @@ func (dr *directPeerRealtime) supervise(ctx context.Context) {
 			MinReconnectDelay: 500 * time.Millisecond,
 			MaxReconnectDelay: 10 * time.Second,
 			GetToken: func(_ cgo.ConnectionTokenEvent) (string, error) {
-				return realtime.SignLANToken(target.Grant, dr.st.Key)
+				grantMu.Lock()
+				g := currentGrant
+				exp := currentExp
+				grantMu.Unlock()
+				if dr.hubScoped && (g == "" || (exp > 0 && exp <= time.Now().Unix()+30)) {
+					rCtx, rCancel := context.WithTimeout(ctx, 5*time.Second)
+					fresh, rErr := dr.core.lan.DirectRealtimeTarget(rCtx, dr.st, dr.nodeID)
+					rCancel()
+					if rErr == nil && fresh.Grant != "" {
+						grantMu.Lock()
+						currentGrant = fresh.Grant
+						currentExp = fresh.GrantExpires
+						g = fresh.Grant
+						grantMu.Unlock()
+					}
+				}
+				return realtime.SignLANToken(g, dr.st.Key)
 			},
 		})
 		client.OnConnecting(func(e cgo.ConnectingEvent) {
