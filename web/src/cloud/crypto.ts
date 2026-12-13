@@ -8,10 +8,7 @@ const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
 export function utf8Bytes(str: string): Uint8Array<ArrayBuffer> {
-  const encoded = textEncoder.encode(str);
-  const copy = new Uint8Array(new ArrayBuffer(encoded.byteLength));
-  copy.set(encoded);
-  return copy;
+  return textEncoder.encode(str) as Uint8Array<ArrayBuffer>;
 }
 
 export function concatBytes(...chunks: Uint8Array[]): Uint8Array<ArrayBuffer> {
@@ -147,6 +144,33 @@ export async function signEd25519(
   return new Uint8Array(sig);
 }
 
+const MAX_ED25519_VERIFY_KEY_CACHE = 256;
+const ed25519VerifyKeyCache = new Map<string, Promise<CryptoKey>>();
+
+function getEd25519VerifyKey(publicKeyRaw: Uint8Array<ArrayBuffer>): Promise<CryptoKey> {
+  const cacheKey = b64Encode(publicKeyRaw);
+  const cached = ed25519VerifyKeyCache.get(cacheKey);
+  if (cached) {
+    ed25519VerifyKeyCache.delete(cacheKey);
+    ed25519VerifyKeyCache.set(cacheKey, cached);
+    return cached;
+  }
+  const promise = crypto.subtle
+    .importKey("raw", publicKeyRaw, { name: "Ed25519" }, false, ["verify"])
+    .catch((err) => {
+      if (ed25519VerifyKeyCache.get(cacheKey) === promise) {
+        ed25519VerifyKeyCache.delete(cacheKey);
+      }
+      throw err;
+    });
+  if (ed25519VerifyKeyCache.size >= MAX_ED25519_VERIFY_KEY_CACHE) {
+    const oldest = ed25519VerifyKeyCache.keys().next().value;
+    if (oldest !== undefined) ed25519VerifyKeyCache.delete(oldest);
+  }
+  ed25519VerifyKeyCache.set(cacheKey, promise);
+  return promise;
+}
+
 export async function verifyEd25519(
   publicKeyRaw: Uint8Array<ArrayBuffer>,
   message: Uint8Array<ArrayBuffer>,
@@ -154,7 +178,7 @@ export async function verifyEd25519(
 ): Promise<boolean> {
   if (publicKeyRaw.byteLength !== 32 || signature.byteLength !== 64) return false;
   try {
-    const key = await crypto.subtle.importKey("raw", publicKeyRaw, { name: "Ed25519" }, false, ["verify"]);
+    const key = await getEd25519VerifyKey(publicKeyRaw);
     return await crypto.subtle.verify({ name: "Ed25519" }, key, signature, message);
   } catch {
     return false;
@@ -237,44 +261,63 @@ export async function verifyEndorsementChain<T extends EndorsableCloudDevice>(
     }
   }
 
-  const verified = new Map<string, T>();
-  const verifyOne = async (startId: string): Promise<boolean> => {
-    let curId = startId;
-    const visited = new Set<string>();
-    for (let depth = 0; depth < 16; depth++) {
-      if (visited.has(curId)) return false;
-      visited.add(curId);
-      const entry = byId.get(curId);
-      if (!entry) return false;
-      const { dev, pub } = entry;
-      if (dev.isRoot) {
-        return pinnedRootPub && pinnedRootPub.byteLength === 32 ? bytesEqual(pub, pinnedRootPub) : true;
-      }
-      if (!dev.endorsedBy || !dev.endorsementSig) return false;
-      let expUnix = 0;
-      if (dev.endorsementExp) {
-        const expMs = Date.parse(dev.endorsementExp);
-        if (!Number.isFinite(expMs) || expMs <= nowMs) return false;
-        expUnix = Math.floor(expMs / 1000);
-      }
-      const parent = byId.get(dev.endorsedBy);
-      if (!parent) return false;
-      let sig: Uint8Array<ArrayBuffer>;
-      try {
-        sig = b64Decode(dev.endorsementSig);
-      } catch {
-        return false;
-      }
-      const msg = endorsementMessage(accountId, dev.id, b64urlEncode(pub), dev.role, expUnix);
-      const ok = await verifyEd25519(parent.pub, msg, sig);
-      if (!ok) return false;
-      curId = parent.dev.id;
-    }
-    return false;
-  };
+  // Verify every device's single parent endorsement edge at most once, in parallel,
+  // then walk chains up to depth 16 to confirm cycle-free anchorage on pinnedRootPub.
+  const validEdge = new Map<string, string>();
+  const edgeChecks: Array<Promise<void>> = [];
 
   for (const [id, entry] of byId.entries()) {
-    if (await verifyOne(id)) {
+    const { dev, pub } = entry;
+    if (dev.isRoot) continue;
+    if (!dev.endorsedBy || !dev.endorsementSig) continue;
+    let expUnix = 0;
+    if (dev.endorsementExp) {
+      const expMs = Date.parse(dev.endorsementExp);
+      if (!Number.isFinite(expMs) || expMs <= nowMs) continue;
+      expUnix = Math.floor(expMs / 1000);
+    }
+    const parent = byId.get(dev.endorsedBy);
+    if (!parent) continue;
+    let sig: Uint8Array<ArrayBuffer>;
+    try {
+      sig = b64Decode(dev.endorsementSig);
+    } catch {
+      continue;
+    }
+    const msg = endorsementMessage(accountId, dev.id, b64urlEncode(pub), dev.role, expUnix);
+    edgeChecks.push(
+      verifyEd25519(parent.pub, msg, sig).then((ok) => {
+        if (ok) validEdge.set(id, parent.dev.id);
+      }),
+    );
+  }
+
+  if (edgeChecks.length > 0) {
+    await Promise.all(edgeChecks);
+  }
+
+  const verified = new Map<string, T>();
+  for (const [id, entry] of byId.entries()) {
+    let curId = id;
+    const visited = new Set<string>();
+    let anchored = false;
+    for (let depth = 0; depth < 16; depth++) {
+      if (visited.has(curId)) break;
+      visited.add(curId);
+      const cur = byId.get(curId);
+      if (!cur) break;
+      if (cur.dev.isRoot) {
+        anchored =
+          pinnedRootPub && pinnedRootPub.byteLength === 32
+            ? bytesEqual(cur.pub, pinnedRootPub)
+            : true;
+        break;
+      }
+      const nextId = validEdge.get(curId);
+      if (!nextId) break;
+      curId = nextId;
+    }
+    if (anchored) {
       verified.set(id, entry.dev);
     }
   }
@@ -385,11 +428,15 @@ export async function generateEphemeralP256(): Promise<{
   };
 }
 
+const WEB_E2EE_INFO_C2S_BYTES = utf8Bytes(WEB_E2EE_INFO_C2S);
+const WEB_E2EE_INFO_S2C_BYTES = utf8Bytes(WEB_E2EE_INFO_S2C);
+
 export async function deriveWebE2EEKeys(
   myEphPriv: CryptoKey,
   peerEphPubRaw: Uint8Array<ArrayBuffer>,
   fullTranscript: Uint8Array<ArrayBuffer>,
 ): Promise<{ c2sKey: CryptoKey; s2cKey: CryptoKey }> {
+  const saltPromise = sha256(fullTranscript);
   const peerPub = await crypto.subtle.importKey(
     "raw",
     peerEphPubRaw,
@@ -402,19 +449,21 @@ export async function deriveWebE2EEKeys(
     myEphPriv,
     256,
   );
-  const hkdfBase = await crypto.subtle.importKey("raw", sharedBits, "HKDF", false, ["deriveKey"]);
-  const salt = await sha256(fullTranscript);
+  const [hkdfBase, salt] = await Promise.all([
+    crypto.subtle.importKey("raw", sharedBits, "HKDF", false, ["deriveKey"]),
+    saltPromise,
+  ]);
 
   const [c2sKey, s2cKey] = await Promise.all([
     crypto.subtle.deriveKey(
-      { name: "HKDF", hash: "SHA-256", salt, info: utf8Bytes(WEB_E2EE_INFO_C2S) },
+      { name: "HKDF", hash: "SHA-256", salt, info: WEB_E2EE_INFO_C2S_BYTES },
       hkdfBase,
       { name: "AES-GCM", length: 256 },
       false,
       ["encrypt", "decrypt"],
     ),
     crypto.subtle.deriveKey(
-      { name: "HKDF", hash: "SHA-256", salt, info: utf8Bytes(WEB_E2EE_INFO_S2C) },
+      { name: "HKDF", hash: "SHA-256", salt, info: WEB_E2EE_INFO_S2C_BYTES },
       hkdfBase,
       { name: "AES-GCM", length: 256 },
       false,

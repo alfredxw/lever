@@ -17,6 +17,7 @@ interface PoolEntry {
   >;
   refCount: number;
   cleanupWindow: () => void;
+  disposed: boolean;
 }
 
 const pool = new Map<string, PoolEntry>();
@@ -27,6 +28,18 @@ export type RealtimeWebSocketCtor = new (
 ) => WebSocket;
 
 let wsFactory: RealtimeWebSocketCtor | null = null;
+
+function teardownPoolEntry(entry: PoolEntry) {
+  if (entry.disposed) return;
+  entry.disposed = true;
+  entry.cleanupWindow();
+  for (const { sub } of entry.subs.values()) {
+    sub.unsubscribe();
+    entry.client.removeSubscription(sub);
+  }
+  entry.subs.clear();
+  entry.client.disconnect();
+}
 
 /**
  * Overrides the WebSocket constructor used by Centrifuge (e.g. Cloud Web
@@ -40,19 +53,30 @@ export function setRealtimeWebSocketFactory(
   if (wsFactory === factory) return;
   wsFactory = factory;
   for (const entry of pool.values()) {
-    entry.cleanupWindow();
-    for (const { sub } of entry.subs.values()) {
-      sub.unsubscribe();
-      entry.client.removeSubscription(sub);
-    }
-    entry.subs.clear();
-    entry.client.disconnect();
+    teardownPoolEntry(entry);
   }
   pool.clear();
 }
 
+/**
+ * Disconnects and removes a single pooled Centrifuge connection by its HTTP
+ * realtime path (e.g. `/api/spaces/<hostId>/realtime`) without affecting other
+ * pooled host connections.
+ */
+export function disconnectRealtimePath(wsPath: string) {
+  const wsUrl = toWebSocketUrl(wsPath);
+  const entry = pool.get(wsUrl);
+  if (!entry) return;
+  pool.delete(wsUrl);
+  teardownPoolEntry(entry);
+}
+
 export function toWebSocketUrl(httpPath: string): string {
-  const url = new URL(httpPath, window.location.href);
+  const base =
+    typeof window !== "undefined"
+      ? window.location.href
+      : "https://lever.invalid/";
+  const url = new URL(httpPath, base);
   url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
   return url.toString();
 }
@@ -76,6 +100,7 @@ function acquirePool(wsPath: string): PoolEntry {
     subs: new Map(),
     refCount: 1,
     cleanupWindow: () => {},
+    disposed: false,
   };
 
   let terminalDisconnect = false;
@@ -136,13 +161,7 @@ function releasePool(wsPath: string, entry: PoolEntry) {
   if (pool.get(wsUrl) === entry) {
     pool.delete(wsUrl);
   }
-  entry.cleanupWindow();
-  for (const { sub } of entry.subs.values()) {
-    sub.unsubscribe();
-    entry.client.removeSubscription(sub);
-  }
-  entry.subs.clear();
-  entry.client.disconnect();
+  teardownPoolEntry(entry);
 }
 
 /**
