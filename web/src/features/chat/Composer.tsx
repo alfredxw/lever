@@ -184,6 +184,113 @@ export type TopicLauncherToggle = {
   onToggle: () => void;
 };
 
+type ComposerProps = {
+  agentId: string;
+  agents?: Agent[];
+  chatId: string;
+  draftAgentId?: string;
+  sharedScope?: SendInput["sharedScope"];
+  session?: Session;
+  profile: Profile;
+  reply?: boolean;
+  fixedSession?: boolean;
+  topicLauncher?: { topicId: string };
+  newTopicToggle?: TopicLauncherToggle;
+  activeRun?: Run;
+  resumableRun?: Run;
+  queuedRuns?: Run[];
+  hasActiveDelegations?: boolean;
+  hasHistory?: boolean;
+  archived?: boolean;
+  autoFocus?: boolean;
+  visible?: boolean;
+  onSent: (result: Run | Comparison, launchedFromTopicId?: string) => void;
+  onOpenHandoffTopic?: (run: Run) => void;
+};
+
+function shallowEqualRecord<T extends object>(a?: T, b?: T): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  const recA = a as Record<string, unknown>;
+  const recB = b as Record<string, unknown>;
+  const keysA = Object.keys(recA);
+  const keysB = Object.keys(recB);
+  if (keysA.length !== keysB.length) return false;
+  for (const key of keysA) {
+    if (!Object.is(recA[key], recB[key])) return false;
+  }
+  return true;
+}
+
+// Composer and QueuedMessages only read run control/routing metadata from
+// activeRun, never streaming run.items. Ignore item-text mutations so typing
+// during 60fps streaming does not re-render Composer on every animation frame.
+function sameComposerActiveRun(a?: Run, b?: Run): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.id === b.id &&
+    a.chatId === b.chatId &&
+    a.sessionId === b.sessionId &&
+    a.status === b.status &&
+    a.channel === b.channel &&
+    a.canPause === b.canPause &&
+    a.pauseRequested === b.pauseRequested &&
+    a.canSteer === b.canSteer &&
+    a.steerPending === b.steerPending &&
+    a.permissionMutable === b.permissionMutable &&
+    a.allowApprovals === b.allowApprovals &&
+    shallowEqualRecord(a.selection, b.selection)
+  );
+}
+
+function sameRunRefs(a?: Run[], b?: Run[]): boolean {
+  if (a === b) return true;
+  const lenA = a?.length ?? 0;
+  const lenB = b?.length ?? 0;
+  if (lenA !== lenB) return false;
+  if (lenA === 0) return true;
+  for (let i = 0; i < lenA; i += 1) {
+    if (a![i] !== b![i]) return false;
+  }
+  return true;
+}
+
+export function areComposerPropsEqual(
+  prev: ComposerProps,
+  next: ComposerProps,
+): boolean {
+  return (
+    prev.agentId === next.agentId &&
+    prev.agents === next.agents &&
+    prev.chatId === next.chatId &&
+    prev.draftAgentId === next.draftAgentId &&
+    shallowEqualRecord(prev.sharedScope, next.sharedScope) &&
+    prev.session === next.session &&
+    prev.profile === next.profile &&
+    prev.reply === next.reply &&
+    prev.fixedSession === next.fixedSession &&
+    prev.topicLauncher?.topicId === next.topicLauncher?.topicId &&
+    (prev.newTopicToggle === next.newTopicToggle ||
+      (Boolean(prev.newTopicToggle) &&
+        Boolean(next.newTopicToggle) &&
+        prev.newTopicToggle!.active === next.newTopicToggle!.active &&
+        prev.newTopicToggle!.hasOtherDraft ===
+          next.newTopicToggle!.hasOtherDraft &&
+        prev.newTopicToggle!.onToggle === next.newTopicToggle!.onToggle)) &&
+    sameComposerActiveRun(prev.activeRun, next.activeRun) &&
+    prev.resumableRun === next.resumableRun &&
+    sameRunRefs(prev.queuedRuns, next.queuedRuns) &&
+    prev.hasActiveDelegations === next.hasActiveDelegations &&
+    prev.hasHistory === next.hasHistory &&
+    prev.archived === next.archived &&
+    prev.autoFocus === next.autoFocus &&
+    prev.visible === next.visible &&
+    prev.onSent === next.onSent &&
+    prev.onOpenHandoffTopic === next.onOpenHandoffTopic
+  );
+}
+
 export const Composer = memo(function Composer({
   agentId,
   agents = [],
@@ -206,29 +313,7 @@ export const Composer = memo(function Composer({
   visible,
   onSent,
   onOpenHandoffTopic,
-}: {
-  agentId: string;
-  agents?: Agent[];
-  chatId: string;
-  draftAgentId?: string;
-  sharedScope?: SendInput["sharedScope"];
-  session?: Session;
-  profile: Profile;
-  reply?: boolean;
-  fixedSession?: boolean;
-  topicLauncher?: { topicId: string };
-  newTopicToggle?: TopicLauncherToggle;
-  activeRun?: Run;
-  resumableRun?: Run;
-  queuedRuns?: Run[];
-  hasActiveDelegations?: boolean;
-  hasHistory?: boolean;
-  archived?: boolean;
-  autoFocus?: boolean;
-  visible?: boolean;
-  onSent: (result: Run | Comparison, launchedFromTopicId?: string) => void;
-  onOpenHandoffTopic?: (run: Run) => void;
-}) {
+}: ComposerProps) {
   const { t } = useTranslation();
   const composer = useContext(ComposerContext);
   const keepOpen = useContext(KeepConversationOpen);
@@ -2716,4 +2801,4 @@ export const Composer = memo(function Composer({
       </InputGroup>
     </div>
   );
-});
+}, areComposerPropsEqual);

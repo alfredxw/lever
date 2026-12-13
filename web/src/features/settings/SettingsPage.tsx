@@ -1539,6 +1539,7 @@ export function SettingsPage({
       case "remoteDevices":
         return (
           <RemoteDevices
+            visible={visible && (!!query || section === "remoteDevices")}
             title={t("settings.remoteDevices")}
             titleId="settings-section-remoteDevices"
             agents={overview.data?.agents ?? []}

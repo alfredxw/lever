@@ -138,8 +138,10 @@ export function UsageStatsPage({
   const [focusId, setFocusId] = useState<string | null>(null);
 
   const statsQuery = useLocalStats(period, scope, timeZone, visible);
-  const { subscriptions, refreshAll: refreshLimits } =
-    useSubscriptionUsage(providers);
+  const { subscriptions, refreshAll: refreshLimits } = useSubscriptionUsage(
+    providers,
+    visible,
+  );
   const [refreshingLimits, setRefreshingLimits] = useState(false);
 
   const stats = statsQuery.data;

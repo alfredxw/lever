@@ -81,11 +81,39 @@ export function useAgentChatsOverview(agentId: string, enabled: boolean) {
           conversations: overview.conversations.filter(
             (conversation) => conversation.agentId === agentId,
           ),
-          runs: overview.runs.filter((run) => run.agentId === agentId),
+          // Project only chat-strip status metadata so streaming run.items
+          // updates in background chats of the same agent do not re-render Chat.
+          runs: overview.runs
+            .filter((run) => run.agentId === agentId)
+            .map((run) => ({
+              chatId: run.chatId,
+              sessionId: run.sessionId,
+              status: run.status,
+              waiting:
+                run.status === "queued" && Boolean(run.waitingOn?.length),
+              waitingBlocked: Boolean(run.waitingOn?.some((d) => d.blocked)),
+              quiet: run.quiet,
+              localDelegation: run.localDelegation,
+            })),
           requests: overview.requests.filter((req) => chatIds.has(req.chatId)),
           delegationSettings: overview.delegationSettings,
         };
       },
+      [agentId],
+    ),
+  });
+}
+
+export function useAgentLiveRuns(agentId: string, enabled: boolean) {
+  return useQuery({
+    queryKey: ["overview"],
+    queryFn: fetchLocalOverview,
+    staleTime: Infinity,
+    enabled,
+    subscribed: enabled,
+    select: useCallback(
+      (overview: Overview) =>
+        overview.runs.filter((run) => run.agentId === agentId),
       [agentId],
     ),
   });

@@ -233,29 +233,33 @@ function DeviceIcon({ platform, role }: { platform?: string; role?: string }) {
   return <Laptop className="size-4 text-muted-foreground" />;
 }
 
-export function useRemoteBindings() {
+export function useRemoteBindings(visible = true) {
   return useQuery({
     queryKey: ["remote", "bindings"],
     queryFn: () => api<Binding[]>("/remote", { action: "status" }),
-    refetchInterval: 8000,
+    enabled: visible,
+    refetchInterval: visible ? 8000 : false,
   });
 }
 
 export function RemoteDevices({
+  visible = true,
   title = "远程与设备",
   titleId = "settings-section-remoteDevices",
   agents,
 }: {
+  visible?: boolean;
   title?: string;
   titleId?: string;
   agents: Agent[];
   chats?: Chat[];
 }) {
-  const bindings = useRemoteBindings();
+  const bindings = useRemoteBindings(visible);
   const localInfo = useQuery({
     queryKey: ["remote", "local-info"],
     queryFn: () => api<LocalInfo>("/remote", { action: "local_info" }),
-    refetchInterval: 10000,
+    enabled: visible,
+    refetchInterval: visible ? 10000 : false,
   });
   const loginStatus = useQuery({
     queryKey: ["remote", "login-status"],
@@ -263,6 +267,7 @@ export function RemoteDevices({
       api<{ login: boolean; loginSupported: boolean }>("/remote", {
         action: "login_status",
       }),
+    enabled: visible,
     refetchInterval: false,
   });
   const qc = useQueryClient();
@@ -348,7 +353,7 @@ export function RemoteDevices({
 
   const browseRoots = useQuery({
     queryKey: ["remote", "browse-roots"],
-    enabled: effectivePolicy.accessLevel === "admin",
+    enabled: visible && effectivePolicy.accessLevel === "admin",
     queryFn: () =>
       api<{ id: string; path: string }[]>("/remote", {
         action: "browse_roots",
@@ -357,26 +362,30 @@ export function RemoteDevices({
 
   const pairedPeers = useQuery({
     queryKey: ["remote", "peers"],
+    enabled: visible,
     queryFn: () => localApi<PairedPeer[]>("/remote", { action: "peers" }),
-    refetchInterval: 6000,
+    refetchInterval: visible ? 6000 : false,
   });
 
   const sshPeers = useQuery({
     queryKey: ["remote", "ssh"],
+    enabled: visible,
     queryFn: () => localApi<SSHPeerConfig[]>("/remote", { action: "ssh_list" }),
-    refetchInterval: 8000,
+    refetchInterval: visible ? 8000 : false,
   });
 
   const remoteNodes = useQuery({
     queryKey: ["remote", "nodes"],
+    enabled: visible,
     queryFn: () => localApi<NodeOverview[]>("/nodes"),
-    refetchInterval: 6000,
+    refetchInterval: visible ? 6000 : false,
   });
 
   const screenShare = useQuery({
     queryKey: ["screen-share", "local"],
+    enabled: visible,
     queryFn: () => api<ScreenShareStatus>("/screen-share"),
-    refetchInterval: 10000,
+    refetchInterval: visible ? 10000 : false,
   });
 
   const screenShareMutation = useMutation({
@@ -393,8 +402,8 @@ export function RemoteDevices({
 
   const pendingDirect = useQuery({
     queryKey: ["remote", "pending-controllers", directScope?.spaceId],
-    enabled: !!directScope,
-    refetchInterval: 5000,
+    enabled: visible && !!directScope,
+    refetchInterval: visible ? 5000 : false,
     queryFn: () =>
       api<TrustedController[]>("/remote", {
         action: "pending_controllers",
@@ -404,18 +413,18 @@ export function RemoteDevices({
 
   const directTrusted = useQuery({
     queryKey: ["remote", "trusted", directScope?.hubId, directScope?.spaceId],
-    enabled: !!directScope,
+    enabled: visible && !!directScope,
     queryFn: () =>
       api<TrustedController[]>("/remote", {
         action: "trusted",
         scope: directScope,
       }),
-    refetchInterval: pairModalOpen ? 2500 : 6000,
+    refetchInterval: visible ? (pairModalOpen ? 2500 : 6000) : false,
   });
 
   const hubTrusted = useQuery({
     queryKey: ["remote", "trusted", hubScope?.hubId, hubScope?.spaceId],
-    enabled: !!hubScope && primaryHubBinding?.role !== "controller",
+    enabled: visible && !!hubScope && primaryHubBinding?.role !== "controller",
     queryFn: () =>
       api<TrustedController[]>("/remote", {
         action: "trusted",
@@ -426,12 +435,13 @@ export function RemoteDevices({
   const hubDevices = useQuery({
     queryKey: ["remote", "devices", hubScope?.hubId, hubScope?.spaceId],
     enabled:
+      visible &&
       !!hubScope &&
       !!primaryHubBinding?.online &&
       primaryHubBinding.role !== "executor",
     queryFn: () =>
       api<Device[]>("/remote", { action: "devices", scope: hubScope }),
-    refetchInterval: pairModalOpen ? 3000 : 12000,
+    refetchInterval: visible ? (pairModalOpen ? 3000 : 12000) : false,
   });
 
   const mutation = useMutation({
@@ -715,7 +725,7 @@ export function RemoteDevices({
       )}
 
       {/* 0. Lever Cloud 与独立盲中继 */}
-      <CloudRelaySection />
+      <CloudRelaySection visible={visible} />
 
       {/* 1. Lever Hub 连接 */}
       <SettingsGroup title="Lever Hub 连接">

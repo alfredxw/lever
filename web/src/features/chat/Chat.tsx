@@ -128,6 +128,7 @@ import {
   prefetchTopic,
   sessionQuery,
   useAgentChatsOverview,
+  useAgentLiveRuns,
   useChatActivity,
 } from "./queries";
 import type { OpenRun } from "./DelegatedTasks";
@@ -448,25 +449,7 @@ function ChatContent(props: ChatProps) {
     (lastChatRef.current?.id === chatId ? lastChatRef.current : undefined);
   const channel = chatMeta?.channel;
   const botChat = channel === "feishu";
-  const chatHistoryOverview = useMemo(
-    () =>
-      agentOverview
-        ? {
-            ...agentOverview,
-            runs: agentOverview.runs.map((run) => ({
-              chatId: run.chatId,
-              sessionId: run.sessionId,
-              status: run.status,
-              waiting:
-                run.status === "queued" && Boolean(run.waitingOn?.length),
-              waitingBlocked: Boolean(run.waitingOn?.some((d) => d.blocked)),
-              quiet: run.quiet,
-              localDelegation: run.localDelegation,
-            })),
-          }
-        : undefined,
-    [agentOverview],
-  );
+  const chatHistoryOverview = agentOverview;
   const stripCurrentChatId =
     !standalone && (effectiveMode === "all" || draftActive) ? "" : chatId;
   const chatHistoryEntries = useMemo(() => {
@@ -605,6 +588,10 @@ function ChatContent(props: ChatProps) {
     if (isAggregate404) setUnsupportedAgentId(agent.id);
   }, [isAggregate404, agent.id]);
   const aggregateAll = wantAggregate && !isAggregate404;
+  const { data: agentLiveRuns } = useAgentLiveRuns(
+    agent.id,
+    enabled && aggregateAll,
+  );
   const temporaryChatId = useMemo(() => {
     if (
       standalone ||
@@ -706,7 +693,7 @@ function ChatContent(props: ChatProps) {
     [overview?.runs],
   );
   const activeLiveRunsList = aggregateAll
-    ? (agentOverview?.runs ?? overview?.runs ?? emptyRuns)
+    ? (agentLiveRuns ?? overview?.runs ?? emptyRuns)
     : (overview?.runs ?? emptyRuns);
   const activeRunsBySession = useMemo(() => {
     const map = new Map<string, Run[]>();
@@ -1295,10 +1282,10 @@ function ChatContent(props: ChatProps) {
   const composerLiveRunsList = useMemo(
     () =>
       usingAlternateSendChat
-        ? (agentOverview?.runs.filter((run) => run.chatId === sendChatId) ??
+        ? (agentLiveRuns?.filter((run) => run.chatId === sendChatId) ??
           emptyRuns)
         : (overview?.runs ?? emptyRuns),
-    [usingAlternateSendChat, agentOverview?.runs, sendChatId, overview?.runs],
+    [usingAlternateSendChat, agentLiveRuns, sendChatId, overview?.runs],
   );
   const composerMainRuns = useMemo(() => {
     if (!usingAlternateSendChat) return mainRuns;
