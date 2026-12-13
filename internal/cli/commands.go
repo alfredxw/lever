@@ -25,7 +25,7 @@ const (
 	agentURLEnv       = "LEVER_AGENT_URL"
 )
 
-const UsageText = `Usage: lever [server flags]
+var UsageText = workspaceHelp(`Usage: lever [server flags]
        lever serve [--listen HOST:PORT] [--advertise HOST:PORT] [--stdio] [--json]
        lever version [--json|--short]
        lever agent list|get|create|update [flags]
@@ -43,12 +43,14 @@ const UsageText = `Usage: lever [server flags]
        lever transfer list|send|fetch [flags]
        lever automations list|get|create|update|enable|disable|archive|run|history|emit|import-codex [flags]
        lever issues list|get|create|update|delete|dispatch [flags]
+       lever task-sources types|list|get|create|update|enable|disable|sync|delete|inspect|preview|lark-preview [flags]
        lever notes list|get|create|update|append [flags]
        lever events tail [flags]
        lever ask QUESTION [--url URL] [--secret] [--write-file] [--confirm] [--options a,b,c] [--timeout 10m] [flags]
        lever notify TITLE [BODY] [--error] [--strict] [flags]
        lever decision raise|get|list|withdraw [flags]
-       lever remote pair|ticket|status|devices|peers|forget-peer|access|agents|browse-roots|lan|inbox|accept|decline|unpair|expose|forward|ssh-proxy|cp [flags]`
+       lever remote relay|cloud|bootstrap|ssh|trusted|trust|untrust|delegation|pair|ticket|status|devices|peers|forget-peer|access|agents|browse-roots|lan|inbox|accept|decline|unpair|expose|forward|ssh-proxy|cp [flags]
+       lever request approve|deny|answer [flags]`)
 
 func Run(args []string, dataDir string, out, errOut io.Writer) (bool, error) {
 	return RunWithInput(args, dataDir, os.Stdin, out, errOut)
@@ -57,6 +59,9 @@ func Run(args []string, dataDir string, out, errOut io.Writer) (bool, error) {
 func RunWithInput(args []string, dataDir string, in io.Reader, out, errOut io.Writer) (bool, error) {
 	if len(args) == 0 {
 		return false, nil
+	}
+	if handled, err := workspaceCommand(args, dataDir, in, out, errOut); handled {
+		return true, err
 	}
 	switch args[0] {
 	case "remote":
@@ -76,7 +81,7 @@ func RunWithInput(args []string, dataDir string, in io.Reader, out, errOut io.Wr
 	case "evidence":
 		return true, runEvidence(args[1:], dataDir, out, errOut)
 	case "run":
-		return true, runRun(args[1:], dataDir, out, errOut)
+		return true, runRun(args[1:], dataDir, in, out, errOut)
 	case "watch":
 		return true, runWatch(args[1:], dataDir, in, out, errOut)
 	case "context":
@@ -93,6 +98,10 @@ func RunWithInput(args []string, dataDir string, in io.Reader, out, errOut io.Wr
 		return true, runIssues(args[1:], dataDir, out, errOut, false)
 	case "work-items":
 		return true, runIssues(args[1:], dataDir, out, errOut, true)
+	case "task-sources":
+		return true, runTaskSources(args[1:], dataDir, in, out, errOut, "task-sources")
+	case "sources":
+		return true, runTaskSources(args[1:], dataDir, in, out, errOut, "sources")
 	case "notes":
 		return true, runNotes(args[1:], dataDir, in, out, errOut)
 	case "events":
@@ -314,9 +323,15 @@ func requestDecode(ctx context.Context, dataDir, method, path, token string, hea
 	return json.Unmarshal(raw, dst)
 }
 
+var errWaitTimeout = errors.New("wait timed out")
+
 func requestRaw(ctx context.Context, dataDir, method, path, token string, headers map[string]string, input any, timeout time.Duration) (json.RawMessage, error) {
 	var body io.Reader
-	if input != nil {
+	contentType := "application/json"
+	if upload, ok := input.(*messageUpload); ok {
+		body = upload
+		contentType = upload.contentType
+	} else if input != nil {
 		data, err := json.Marshal(input)
 		if err != nil {
 			return nil, err
@@ -358,7 +373,7 @@ func requestRaw(ctx context.Context, dataDir, method, path, token string, header
 		return nil, err
 	}
 	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Content-Type", contentType)
 	}
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
@@ -375,6 +390,9 @@ func requestRaw(ctx context.Context, dataDir, method, path, token string, header
 	if res.StatusCode != http.StatusOK {
 		var payload struct{ Error string }
 		if decoder.Decode(&payload) == nil && payload.Error != "" {
+			if res.StatusCode == http.StatusRequestTimeout && strings.Contains(path, "/wait") {
+				return nil, fmt.Errorf("%w: %s", errWaitTimeout, payload.Error)
+			}
 			return nil, fmt.Errorf("Lever: %s", payload.Error)
 		}
 		return nil, fmt.Errorf("Lever: %s", res.Status)

@@ -306,7 +306,7 @@ func (e *execution) delegationRuleFor(deviceID, agentID string) (model.Delegatio
 	}
 }
 
-func runOutputText(run model.Run) string {
+func RunOutputText(run model.Run) string {
 	var parts []string
 	for _, item := range run.Items {
 		if item.Kind == "text" && strings.TrimSpace(item.Text) != "" {
@@ -1085,7 +1085,7 @@ func (a *App) delegateWait(ctx context.Context, owner *execution, in delegateWai
 			items = append(items, delegationWaitItem{
 				Delegation: d,
 				Run:        run,
-				Output:     runOutputText(run),
+				Output:     RunOutputText(run),
 				Finished:   finished,
 			})
 		}
@@ -1193,7 +1193,7 @@ ORDER BY COALESCE(json_extract(r.data,'$.createdAt'),'')`, owner.session.ID, own
 			return nil, err
 		}
 		turn := max(1, max(d.Turn, len(d.RunIDs)))
-		summary := truncateRunes(runOutputText(run), 240)
+		summary := truncateRunes(RunOutputText(run), 240)
 		if summary == "" && run.Error != "" {
 			summary = truncateRunes(run.Error, 240)
 		}
@@ -1660,7 +1660,7 @@ ORDER BY dr.created_at`, parentSessionID)
 		if err := json.Unmarshal([]byte(row.childRaw), &child); err != nil {
 			continue
 		}
-		output := runOutputText(child)
+		output := RunOutputText(child)
 		summary := truncateRunes(output, 240)
 		if summary == "" && child.Error != "" {
 			summary = truncateRunes(child.Error, 240)
@@ -1942,7 +1942,7 @@ ORDER BY COALESCE(json_extract(r.data,'$.createdAt'),'') DESC`, sessionID, sessi
 			if agentName == "" {
 				agentName = run.AgentID
 			}
-			summary := truncateRunes(runOutputText(run), 120)
+			summary := truncateRunes(RunOutputText(run), 120)
 			if summary == "" && run.Error != "" {
 				summary = truncateRunes(run.Error, 120)
 			}

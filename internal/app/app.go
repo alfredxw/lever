@@ -915,7 +915,24 @@ func (a *App) Send(ctx context.Context, input model.SendInput) (model.Run, error
 	return a.sendLocked(ctx, input, sendOrigin{})
 }
 
+// Uploaded files get a fresh storage ID on each attempt. Bind idempotency to
+// the ordered file names and content hashes, keeping ordinary send semantics.
+type CLIUpload struct {
+	Name   string
+	SHA256 [32]byte
+}
+
+func (a *App) SendCLI(ctx context.Context, input model.SendInput, uploads []CLIUpload) (model.Run, error) {
+	if len(uploads) > len(input.AttachmentIDs) {
+		return model.Run{}, invalid("Invalid upload count")
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.sendLocked(ctx, input, sendOrigin{cliUploads: uploads})
+}
+
 type sendOrigin struct {
+	cliUploads             []CLIUpload // Metadata only. Does not change isZero or scheduling.
 	remote                 *remoteOrigin
 	remoteDelegation       *p.DelegationOrigin
 	idleCompaction         bool
@@ -1023,7 +1040,14 @@ func (a *App) sendLocked(ctx context.Context, input model.SendInput, origin send
 		return run, err
 	}
 	digest := hash(input)
-	if origin.remote != nil {
+	if len(origin.cliUploads) > 0 {
+		stable := input
+		stable.AttachmentIDs = stable.AttachmentIDs[:len(stable.AttachmentIDs)-len(origin.cliUploads)]
+		digest = hash(struct {
+			Input model.SendInput
+			Files []CLIUpload
+		}{stable, origin.cliUploads})
+	} else if origin.remote != nil {
 		digest = origin.remote.digest
 	} else if origin.channel != nil {
 		// Redelivery keeps its identity even when the channel's Agent changes.

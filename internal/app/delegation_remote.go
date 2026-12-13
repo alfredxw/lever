@@ -999,7 +999,7 @@ func remoteProgress(ctx context.Context, rc RemoteCollaborator, scope model.Shar
 		ReadRemoteRun(context.Context, model.SharedScope, string, string) (model.Run, []model.Request, bool, error)
 	}); ok {
 		if run, requests, used, err := modern.ReadRemoteRun(ctx, scope, row.DeviceID, row.RunID); used || err != nil {
-			return run.Status, runOutputText(run), run.Error, requests, err
+			return run.Status, RunOutputText(run), run.Error, requests, err
 		}
 	}
 	records, err := rc.ReadRemoteChat(ctx, scope, row.DeviceID, row.ChatID)

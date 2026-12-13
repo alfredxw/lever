@@ -347,6 +347,9 @@ func runNotify(args []string, dir string, out, errOut io.Writer) error {
 	isErr := fs.Bool("error", false, "mark notification as an error alert")
 	strict := fs.Bool("strict", false, "return non-zero exit code if Lever is unreachable")
 	if err := fs.Parse(reorderFlagsFirst(args, fs, map[string]bool{"error": true, "strict": true})); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
 		return &ExitError{Code: 2, Err: err}
 	}
 	if fs.NArg() < 1 {
@@ -414,6 +417,9 @@ func runDecision(args []string, dir string, in io.Reader, out, errOut io.Writer)
 		optionsCSV := fs.String("options", "", "comma-separated option labels")
 		timeout := fs.Duration("timeout", 0, "optional expiry duration")
 		if err := fs.Parse(reorderFlagsFirst(args, fs, nil)); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return nil
+			}
 			return &ExitError{Code: 2, Err: err}
 		}
 		timeoutSecs, err := durationToCeilSeconds(*timeout)
@@ -468,6 +474,9 @@ func runDecision(args []string, dir string, in io.Reader, out, errOut io.Writer)
 		fs.SetOutput(errOut)
 		fs.StringVar(&dir, "data-dir", dir, "Host data directory")
 		if err := fs.Parse(reorderFlagsFirst(args, fs, nil)); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return nil
+			}
 			return &ExitError{Code: 2, Err: err}
 		}
 		if fs.NArg() != 1 {
@@ -485,6 +494,9 @@ func runDecision(args []string, dir string, in io.Reader, out, errOut io.Writer)
 		fs.StringVar(&dir, "data-dir", dir, "Host data directory")
 		status := fs.String("status", "pending", "pending, answered, withdrawn, expired, or all")
 		if err := fs.Parse(reorderFlagsFirst(args, fs, nil)); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return nil
+			}
 			return &ExitError{Code: 2, Err: err}
 		}
 		var list []model.ScriptDecision
@@ -498,6 +510,9 @@ func runDecision(args []string, dir string, in io.Reader, out, errOut io.Writer)
 		fs.SetOutput(errOut)
 		fs.StringVar(&dir, "data-dir", dir, "Host data directory")
 		if err := fs.Parse(reorderFlagsFirst(args, fs, nil)); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return nil
+			}
 			return &ExitError{Code: 2, Err: err}
 		}
 		if fs.NArg() != 1 {

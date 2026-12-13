@@ -125,27 +125,14 @@ func (a *App) AuthorizeOperatorCLIWrite(ctx context.Context, authHeader string, 
 	owner.cliApprovalMu.Lock()
 	defer owner.cliApprovalMu.Unlock()
 
-	owner.mu.Lock()
-	changing := owner.permissionChange != nil
-	accepts := owner.acceptsPermissionChanges()
-	run, prov, scope, sessionID, unattended := owner.run, owner.provider, owner.session.Scope, owner.session.ID, owner.unattended
-	owner.mu.Unlock()
-
-	if changing {
-		return conflict("Permissions are changing; retry once the update finishes")
+	identity, err := a.cliWritePolicy(ctx, owner)
+	if err != nil {
+		return err
 	}
-	if run.MemoryReview != "" || a.isReadOnlyRun(ctx, prov, scope, run) {
-		return &Error{Status: http.StatusForbidden, Message: "This Lever CLI write operation is disabled in read-only mode"}
-	}
-	if a.isFullAccessRun(ctx, prov, scope, run) {
+	if identity.Writes == "allowed" {
 		return nil
 	}
-	if unattended || !accepts {
-		return &Error{Status: http.StatusForbidden, Message: "This Lever CLI write operation requires full_access permission in unattended runs or interactive user approval"}
-	}
-	if a.hasCLISessionGrant(sessionID) {
-		return nil
-	}
+	sessionID := identity.SessionID
 
 	title := strings.TrimSpace(action.Title)
 	if title == "" {
@@ -157,8 +144,8 @@ func (a *App) AuthorizeOperatorCLIWrite(ctx context.Context, authHeader string, 
 	}
 	ans, err := owner.Ask(ctx, model.Request{
 		ID:        ID(),
-		RunID:     run.ID,
-		ChatID:    run.ChatID,
+		RunID:     identity.RunID,
+		ChatID:    identity.ChatID,
 		SessionID: sessionID,
 		Kind:      "approval",
 		Title:     title,

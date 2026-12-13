@@ -15,7 +15,6 @@ import (
 	"strings"
 	"time"
 
-	"lever/internal/analytics"
 	"lever/internal/app"
 	"lever/internal/localipc"
 	"lever/internal/model"
@@ -25,6 +24,17 @@ import (
 type cliRunView struct {
 	model.Run
 	PendingRequests []model.Request `json:"pendingRequests,omitempty"`
+}
+
+type cliTaskSourceType struct {
+	PluginID       string `json:"pluginId"`
+	PluginName     string `json:"pluginName"`
+	PluginEnabled  bool   `json:"pluginEnabled"`
+	ContributionID string `json:"contributionId"`
+	Name           string `json:"name"`
+	Driver         string `json:"driver,omitempty"`
+	MultiInstance  bool   `json:"multiInstance,omitempty"`
+	CustomName     bool   `json:"customName,omitempty"`
 }
 
 func (s *Server) requireOperatorAuth(w http.ResponseWriter, r *http.Request, requireExec bool, message string) bool {
@@ -224,6 +234,7 @@ func (s *Server) mountAgentCLIRoutes(mux *http.ServeMux) {
 
 func (s *Server) mountSharedCLIRoutes(mux *http.ServeMux, requireExec bool) {
 	a := s.App
+	s.mountWorkspaceCLI(mux, requireExec)
 	requireExecCap := func(w http.ResponseWriter, r *http.Request, missingMsg string) (string, bool) {
 		auth := strings.TrimSpace(r.Header.Get("Authorization"))
 		if requireExec {
@@ -807,6 +818,192 @@ FROM agents WHERE json_extract(data,'$.archived') IS NOT 1 ORDER BY json_extract
 		respond(w, res, err)
 	})
 
+	// Task sources CLI routes.
+	mux.HandleFunc("GET /task-sources/types", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireOperatorAuth(w, r, requireExec, "Task source commands require a local operator") {
+			return
+		}
+		plugins, err := a.Plugins(r.Context())
+		if err != nil {
+			respond(w, nil, err)
+			return
+		}
+		types := make([]cliTaskSourceType, 0)
+		for _, p := range plugins {
+			if !p.Installed {
+				continue
+			}
+			for _, ts := range p.Manifest.Contributes.TaskSources {
+				types = append(types, cliTaskSourceType{
+					PluginID:       p.ID,
+					PluginName:     p.Manifest.Name,
+					PluginEnabled:  p.Enabled,
+					ContributionID: ts.ID,
+					Name:           ts.Name,
+					Driver:         ts.Driver,
+					MultiInstance:  ts.MultiInstance,
+					CustomName:     ts.CustomName,
+				})
+			}
+		}
+		respond(w, types, nil)
+	})
+	mux.HandleFunc("GET /task-sources", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireOperatorAuth(w, r, requireExec, "Task source commands require a local operator") {
+			return
+		}
+		items, err := a.TaskSources(r.Context())
+		if err != nil {
+			respond(w, nil, err)
+			return
+		}
+		pluginID := strings.TrimSpace(r.URL.Query().Get("plugin"))
+		contributionID := strings.TrimSpace(r.URL.Query().Get("contribution"))
+		enabledRaw := strings.TrimSpace(r.URL.Query().Get("enabled"))
+		var filterEnabled *bool
+		if enabledRaw != "" {
+			v, err := strconv.ParseBool(enabledRaw)
+			if err != nil {
+				respond(w, nil, &app.Error{Status: http.StatusBadRequest, Message: "enabled must be true or false"})
+				return
+			}
+			filterEnabled = &v
+		}
+		if pluginID != "" || contributionID != "" || filterEnabled != nil {
+			filtered := make([]model.TaskSource, 0, len(items))
+			for _, item := range items {
+				if pluginID != "" && item.PluginID != pluginID {
+					continue
+				}
+				if contributionID != "" && item.ContributionID != contributionID {
+					continue
+				}
+				if filterEnabled != nil && item.Enabled != *filterEnabled {
+					continue
+				}
+				filtered = append(filtered, item)
+			}
+			items = filtered
+		}
+		respond(w, items, nil)
+	})
+	mux.HandleFunc("GET /task-sources/lark-preview", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireOperatorAuth(w, r, requireExec, "Task source commands require a local operator") {
+			return
+		}
+		preview, err := a.LarkTaskPreview(r.Context(), strings.TrimSpace(r.URL.Query().Get("sourceId")))
+		respond(w, preview, err)
+	})
+	mux.HandleFunc("POST /task-sources/inspect", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireOperatorAuth(w, r, requireExec, "Task source commands require a local operator") {
+			return
+		}
+		var input model.TaskSourceInspectRequest
+		if err := readLimit(w, r, &input, 512<<10); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		result, err := a.InspectTaskSource(r.Context(), input)
+		respond(w, result, err)
+	})
+	mux.HandleFunc("POST /task-sources/preview", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireOperatorAuth(w, r, requireExec, "Task source commands require a local operator") {
+			return
+		}
+		var input model.TaskSourcePreviewRequest
+		if err := readLimit(w, r, &input, 512<<10); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		result, err := a.PreviewTaskSource(r.Context(), input)
+		respond(w, result, err)
+	})
+	mux.HandleFunc("GET /task-sources/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireOperatorAuth(w, r, requireExec, "Task source commands require a local operator") {
+			return
+		}
+		source, err := a.TaskSource(r.Context(), r.PathValue("id"))
+		respond(w, source, err)
+	})
+	mux.HandleFunc("POST /task-sources", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireOperatorAuth(w, r, requireExec, "Task source commands require a local operator") {
+			return
+		}
+		var input model.TaskSourceCreate
+		if err := readLimit(w, r, &input, 512<<10); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		detail := fmt.Sprintf("Add task source %s/%s", strings.TrimSpace(input.PluginID), strings.TrimSpace(input.ContributionID))
+		if target := strings.TrimSpace(input.Target); target != "" {
+			detail += fmt.Sprintf(" (%s)", target)
+		} else if name := strings.TrimSpace(input.Name); name != "" {
+			detail += fmt.Sprintf(" (%s)", name)
+		}
+		if !s.requireOperatorWriteApproval(w, r, app.CLIAccessAction{
+			Title:  "Add task source",
+			Detail: detail,
+		}) {
+			return
+		}
+		source, err := a.AddTaskSource(r.Context(), input)
+		respond(w, source, err)
+	})
+	mux.HandleFunc("PUT /task-sources/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireOperatorAuth(w, r, requireExec, "Task source commands require a local operator") {
+			return
+		}
+		var input model.TaskSourceUpdate
+		if err := readLimit(w, r, &input, 512<<10); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		id := r.PathValue("id")
+		if !s.requireOperatorWriteApproval(w, r, app.CLIAccessAction{
+			Title:  "Update task source",
+			Detail: fmt.Sprintf("Update task source %s", id),
+		}) {
+			return
+		}
+		if err := a.UpdateTaskSource(r.Context(), id, input); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		updated, err := a.TaskSource(r.Context(), id)
+		respond(w, updated, err)
+	})
+	mux.HandleFunc("POST /task-sources/{id}/sync", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireOperatorAuth(w, r, requireExec, "Task source commands require a local operator") {
+			return
+		}
+		id := r.PathValue("id")
+		if !s.requireOperatorWriteApproval(w, r, app.CLIAccessAction{
+			Title:  "Sync task source",
+			Detail: fmt.Sprintf("Trigger sync for task source %s", id),
+		}) {
+			return
+		}
+		if err := a.RequestTaskSync(r.Context(), id); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		source, err := a.TaskSource(r.Context(), id)
+		respond(w, source, err)
+	})
+	mux.HandleFunc("DELETE /task-sources/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireOperatorAuth(w, r, requireExec, "Task source commands require a local operator") {
+			return
+		}
+		id := r.PathValue("id")
+		if !s.requireOperatorWriteApproval(w, r, app.CLIAccessAction{
+			Title:  "Delete task source",
+			Detail: fmt.Sprintf("Remove task source %s", id),
+		}) {
+			return
+		}
+		respond(w, map[string]bool{"deleted": true}, a.RemoveTaskSource(r.Context(), id))
+	})
+
 	// Notes CLI routes.
 	mux.HandleFunc("GET /notes", func(w http.ResponseWriter, r *http.Request) {
 		if !s.requireOperatorAuth(w, r, requireExec, "Notes commands require a local operator") {
@@ -1143,7 +1340,9 @@ FROM agents WHERE json_extract(data,'$.archived') IS NOT 1 ORDER BY json_extract
 'updatedAt',COALESCE(json_extract(c.data,'$.updatedAt'),'')
 ) FROM chats c LEFT JOIN agents a ON a.id=c.agent_id
 WHERE (?='' OR c.agent_id=?)
-ORDER BY json_extract(c.data,'$.updatedAt') DESC, c.rowid DESC LIMIT ?`, agentID, agentID, limit)
+AND (?3='' OR (json_extract(c.data,'$.updatedAt'),c.rowid) <
+ (SELECT json_extract(data,'$.updatedAt'),rowid FROM chats WHERE id=?3))
+ORDER BY json_extract(c.data,'$.updatedAt') DESC, c.rowid DESC LIMIT ?4`, agentID, agentID, r.URL.Query().Get("before"), limit)
 		respond(w, items, err)
 	})
 	mux.HandleFunc("POST /chats", func(w http.ResponseWriter, r *http.Request) {
@@ -1171,23 +1370,7 @@ ORDER BY json_extract(c.data,'$.updatedAt') DESC, c.rowid DESC LIMIT ?`, agentID
 		if !s.requireOperatorAuth(w, r, requireExec, "Sending messages via CLI requires a local operator") {
 			return
 		}
-		var in model.SendInput
-		if err := read(w, r, &in); err != nil {
-			respond(w, nil, err)
-			return
-		}
-		target := strings.TrimSpace(in.ChatID)
-		if target == "" {
-			target = strings.TrimSpace(in.AgentID)
-		}
-		if !s.requireOperatorWriteApproval(w, r, app.CLIAccessAction{
-			Title:  "Send message via Lever CLI",
-			Detail: fmt.Sprintf("Send message to %s", target),
-		}) {
-			return
-		}
-		v, err := a.Send(app.WithAnalyticsSurface(r.Context(), analytics.SurfaceCLI), in)
-		respond(w, v, err)
+		s.sendCLIMessage(w, r)
 	})
 	mux.HandleFunc("GET /runs/{id}", func(w http.ResponseWriter, r *http.Request) {
 		if !s.requireOperatorAuth(w, r, requireExec, "Run commands require a local operator") {
@@ -1222,6 +1405,12 @@ ORDER BY json_extract(c.data,'$.updatedAt') DESC, c.rowid DESC LIMIT ?`, agentID
 			if err != nil {
 				respond(w, nil, err)
 				return
+			}
+			// A confirmed Steer belongs to its target turn. Unknown delivery
+			// must not be retried or reported as successful.
+			if view.Status == "steered" && view.Error == "" && view.SteerRunID != "" && view.SteerRunID != runID && runID == r.PathValue("id") {
+				runID = view.SteerRunID
+				continue
 			}
 			if isCLIWaitDone(view) {
 				respond(w, view, nil)
@@ -1293,6 +1482,26 @@ ORDER BY json_extract(c.data,'$.updatedAt') DESC, c.rowid DESC LIMIT ?`, agentID
 			return
 		}
 		id := r.PathValue("id")
+		pending, err := store.Get[model.Request](r.Context(), a.Store.ReadDB(), "SELECT data FROM requests WHERE id=?", id)
+		if err != nil {
+			respond(w, nil, err)
+			return
+		}
+		if pending.Kind != "question" && len(v.Answers) > 0 {
+			respond(w, nil, cliInvalid("Permission requests require an explicit approve or deny"))
+			return
+		}
+		if auth := strings.TrimSpace(r.Header.Get("Authorization")); auth != "" {
+			identity, err := a.CLIIdentity(r.Context(), auth)
+			if err != nil {
+				respond(w, nil, err)
+				return
+			}
+			if identity.RunID == pending.RunID {
+				respond(w, nil, &app.Error{Status: 403, Message: "An execution cannot answer its own request"})
+				return
+			}
+		}
 		if !s.requireOperatorWriteApproval(w, r, app.CLIAccessAction{
 			Title:  "Answer pending request",
 			Detail: fmt.Sprintf("Answer request %s (allow=%v)", id, v.Allow),
@@ -1676,7 +1885,7 @@ ORDER BY json_extract(c.data,'$.updatedAt') DESC, c.rowid DESC LIMIT ?`, agentID
 
 func isCLIWaitDone(view cliRunView) bool {
 	switch view.Status {
-	case "completed", "failed", "interrupted", "paused", "cancelled", "unknown":
+	case "completed", "failed", "interrupted", "paused", "cancelled", "unknown", "steered":
 		return true
 	case "waiting_user":
 		return len(view.PendingRequests) > 0

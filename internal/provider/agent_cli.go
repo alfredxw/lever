@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"lever/internal/cliops"
 )
 
 type agentCLIEnvSpec struct {
@@ -63,8 +65,12 @@ func allowedAgentCLIRoute(method, path string) bool {
 	if !strings.HasPrefix(path, "/") || strings.Contains(path, "..") || strings.ContainsRune(path, '\x00') {
 		return false
 	}
+	if key, ok := strings.CutPrefix(path, "/ops/"); ok {
+		c, exists := cliops.Find(key)
+		return exists && method == c.Method()
+	}
 	switch path {
-	case "/topics", "/automations", "/agents", "/chats", "/notes", "/watches", "/script/decisions":
+	case "/topics", "/automations", "/agents", "/projects", "/chats", "/notes", "/watches", "/script/decisions", "/issues", "/task-sources":
 		return method == http.MethodGet || method == http.MethodPost
 	case "/evidences":
 		return method == http.MethodGet || method == http.MethodPut || method == http.MethodDelete
@@ -79,8 +85,6 @@ func allowedAgentCLIRoute(method, path string) bool {
 		return method == http.MethodPost
 	case "/resources", "/memory", "/transfer/nodes", "/providers", "/automation-runs", "/events", "/ports", "/nodes":
 		return method == http.MethodGet
-	case "/issues":
-		return method == http.MethodGet || method == http.MethodPost
 	}
 	if rest, ok := strings.CutPrefix(path, "/watches/"); ok {
 		return singlePathSegment(rest) && (method == http.MethodPatch || method == http.MethodDelete)
@@ -104,6 +108,24 @@ func allowedAgentCLIRoute(method, path string) bool {
 			return method == http.MethodGet || method == http.MethodPut
 		}
 		if id, suffix, ok := strings.Cut(rest, "/"); ok && id != "" && suffix == "issues" {
+			return method == http.MethodPost
+		}
+		return false
+	}
+	if rest, ok := strings.CutPrefix(path, "/projects/"); ok {
+		return singlePathSegment(rest) && (method == http.MethodGet || method == http.MethodPut || method == http.MethodDelete)
+	}
+	if rest, ok := strings.CutPrefix(path, "/task-sources/"); ok {
+		switch rest {
+		case "types", "lark-preview":
+			return method == http.MethodGet
+		case "inspect", "preview":
+			return method == http.MethodPost
+		}
+		if singlePathSegment(rest) {
+			return method == http.MethodGet || method == http.MethodPut || method == http.MethodDelete
+		}
+		if id, suffix, ok := strings.Cut(rest, "/"); ok && id != "" && suffix == "sync" {
 			return method == http.MethodPost
 		}
 		return false

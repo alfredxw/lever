@@ -35,18 +35,19 @@ import (
 )
 
 type Server struct {
-	OnStop         context.CancelFunc
-	Remote         *remote.Host
-	Realtime       *realtime.Broker
-	realtimeCancel context.CancelFunc
-	Works          http.Handler // Works and Automations routes shared with paired devices.
-	App        *app.App
-	HTTP       *http.Server
-	URL, Token string
-	listener    net.Listener
-	renderer    atomic.Pointer[devRenderer]
+	OnStop           context.CancelFunc
+	Remote           *remote.Host
+	Realtime         *realtime.Broker
+	realtimeCancel   context.CancelFunc
+	Works            http.Handler // Works and Automations routes shared with paired devices.
+	App              *app.App
+	HTTP             *http.Server
+	URL, Token       string
+	listener         net.Listener
+	renderer         atomic.Pointer[devRenderer]
 	localCLI         *http.Server
 	cliOperatorToken string
+	cliAPI           *http.ServeMux
 	pluginViews      *pluginViewServer
 }
 
@@ -160,6 +161,7 @@ func New(a *app.App, address, devOrigin string, assets fs.FS) (*Server, error) {
 		})
 	}
 	s.routes(api)
+	s.cliAPI = api
 	s.channelRoutes(api)
 	s.resourceRoutes(api)
 	s.analyticsRoutes(api)

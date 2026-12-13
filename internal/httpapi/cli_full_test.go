@@ -525,6 +525,8 @@ cwds = ["`+filepath.ToSlash(missingRepo)+`"]
 		{"run", "get", "--id", waited.ID},
 		{"automations", "get", "--id", byCodex["newdir"].id},
 		{"work-items", "list"},
+		{"task-sources", "types"},
+		{"task-sources", "list"},
 		{"notes", "list"},
 	} {
 		if _, err := runCLI("", blocked, nil); err == nil {

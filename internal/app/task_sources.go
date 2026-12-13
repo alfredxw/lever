@@ -110,6 +110,20 @@ func (a *App) TaskSources(ctx context.Context) ([]model.TaskSource, error) {
 	return rows, nil
 }
 
+func (a *App) TaskSource(ctx context.Context, id string) (model.TaskSource, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	row, err := taskSource(ctx, a.Store.DB, id)
+	if err != nil {
+		return model.TaskSource{}, err
+	}
+	out := row.TaskSource
+	if a.taskSync != nil && out.ID == a.taskSync.sourceID {
+		out.SyncPending = true
+	}
+	return out, nil
+}
+
 func taskSource(ctx context.Context, q store.Queryer, id string) (taskSubscription, error) {
 	return store.Get[taskSubscription](ctx, q, taskSourceSelect+" WHERE s.id=? AND s.status<>'removed'", id)
 }
