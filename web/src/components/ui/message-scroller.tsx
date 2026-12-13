@@ -591,54 +591,75 @@ export function MessageTimeline<Item>({
     },
     getViewport: () => viewport.current,
     scrollRangeIntoView: (range, topInset = 64) => {
-      const node = viewport.current;
-      if (!node) return;
-      const rects = range.getClientRects();
-      const rect = rects[0] ?? range.getBoundingClientRect();
-      if (!rect || (!rect.width && !rect.height)) return;
-      const box = node.getBoundingClientRect();
-      const visibleBottomInset = 28 + bottomInsetRef.current;
-      const visibleTop = box.top + topInset;
-      const visibleBottom = box.bottom - visibleBottomInset;
-      if (rect.top < visibleTop || rect.bottom > visibleBottom) {
-        markManualInteraction();
-        const usableHeight = Math.max(40, visibleBottom - visibleTop);
-        const targetTop = visibleTop + usableHeight * 0.4;
-        const delta = rect.top + rect.height / 2 - targetTop;
-        const nextTop = Math.max(
-          0,
-          Math.min(
-            node.scrollHeight - node.clientHeight,
-            node.scrollTop + delta,
-          ),
-        );
-        node.scrollTop = nextTop;
-        syncScrollPosition(node);
-      }
-      let container: Node | null = range.startContainer;
-      if (container.nodeType === Node.TEXT_NODE)
-        container = container.parentElement;
-      while (container instanceof HTMLElement && container !== node) {
-        if (container.scrollWidth > container.clientWidth + 1) {
-          const style = getComputedStyle(container);
-          if (style.overflowX === "auto" || style.overflowX === "scroll") {
-            const cBox = container.getBoundingClientRect();
-            if (rect.left < cBox.left + 16 || rect.right > cBox.right - 16) {
-              const deltaX =
-                rect.left + rect.width / 2 - (cBox.left + cBox.width / 2);
-              container.scrollLeft = Math.max(
-                0,
-                Math.min(
-                  container.scrollWidth - container.clientWidth,
-                  container.scrollLeft + deltaX,
-                ),
-              );
-            }
-            break;
-          }
+      const scrollNow = () => {
+        const node = viewport.current;
+        if (!node || !range.startContainer.isConnected) return;
+        const rects = range.getClientRects();
+        const rect = rects[0] ?? range.getBoundingClientRect();
+        if (!rect || (!rect.width && !rect.height)) return;
+        const box = node.getBoundingClientRect();
+        const visibleBottomInset = 28 + bottomInsetRef.current;
+        const visibleTop = box.top + topInset;
+        const visibleBottom = box.bottom - visibleBottomInset;
+        if (rect.top < visibleTop || rect.bottom > visibleBottom) {
+          markManualInteraction();
+          const usableHeight = Math.max(40, visibleBottom - visibleTop);
+          const targetTop = visibleTop + usableHeight * 0.4;
+          const delta = rect.top + rect.height / 2 - targetTop;
+          const nextTop = Math.max(
+            0,
+            Math.min(
+              node.scrollHeight - node.clientHeight,
+              node.scrollTop + delta,
+            ),
+          );
+          node.scrollTop = nextTop;
+          syncScrollPosition(node);
         }
-        container = container.parentElement;
+        let container: Node | null = range.startContainer;
+        if (container.nodeType === Node.TEXT_NODE)
+          container = container.parentElement;
+        while (container instanceof HTMLElement && container !== node) {
+          if (container.scrollWidth > container.clientWidth + 1) {
+            const style = getComputedStyle(container);
+            if (style.overflowX === "auto" || style.overflowX === "scroll") {
+              const cBox = container.getBoundingClientRect();
+              if (rect.left < cBox.left + 16 || rect.right > cBox.right - 16) {
+                const deltaX =
+                  rect.left + rect.width / 2 - (cBox.left + cBox.width / 2);
+                container.scrollLeft = Math.max(
+                  0,
+                  Math.min(
+                    container.scrollWidth - container.clientWidth,
+                    container.scrollLeft + deltaX,
+                  ),
+                );
+              }
+              break;
+            }
+          }
+          container = container.parentElement;
+        }
+      };
+
+      const startEl =
+        range.startContainer.nodeType === Node.ELEMENT_NODE
+          ? (range.startContainer as Element)
+          : range.startContainer.parentElement;
+      const collapsed = startEl?.closest<HTMLElement>(
+        '[data-user-message-collapsed="true"]',
+      );
+      if (collapsed) {
+        const rects = range.getClientRects();
+        const rect = rects[0] ?? range.getBoundingClientRect();
+        const clipBox = collapsed.getBoundingClientRect();
+        if (!rect || rect.bottom > clipBox.bottom - 52) {
+          collapsed.dispatchEvent(new CustomEvent("lever:expand-user-message"));
+          requestAnimationFrame(scrollNow);
+          return;
+        }
       }
+      scrollNow();
     },
   }));
 

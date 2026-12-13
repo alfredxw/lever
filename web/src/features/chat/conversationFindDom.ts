@@ -694,7 +694,23 @@ export function flashClipHighlight(
       range.startContainer.nodeType === Node.ELEMENT_NODE
         ? (range.startContainer as Element)
         : range.startContainer.parentElement;
-    startEl?.scrollIntoView({ block: "center", behavior: "auto" });
+    const collapsed = startEl?.closest<HTMLElement>(
+      '[data-user-message-collapsed="true"]',
+    );
+    const rangeRect = range.getClientRects()[0] ?? range.getBoundingClientRect();
+    if (
+      collapsed &&
+      (!rangeRect || rangeRect.bottom > collapsed.getBoundingClientRect().bottom - 52)
+    ) {
+      collapsed.dispatchEvent(new CustomEvent("lever:expand-user-message"));
+      requestAnimationFrame(() => {
+        if (startEl?.isConnected) {
+          startEl.scrollIntoView({ block: "center", behavior: "auto" });
+        }
+      });
+    } else {
+      startEl?.scrollIntoView({ block: "center", behavior: "auto" });
+    }
 
     if (
       typeof CSS !== "undefined" &&

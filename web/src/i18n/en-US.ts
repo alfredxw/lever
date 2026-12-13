@@ -4076,6 +4076,8 @@ export const enUS = {
   "chat.topicCreated": "Topic created",
   "chat.expandTopic": "Expand topic in this chat",
   "chat.collapseTopic": "Back to message list",
+  "chat.expandUserMessage": "Expand full message",
+  "chat.collapseUserMessage": "Collapse message",
   "chat.replyAction": "Reply",
   "chat.message": "Message",
   "chat.replyPlaceholder":

@@ -9,6 +9,7 @@ import { MessageScrollerItem } from "@/components/ui/message-scroller";
 import { cn } from "@/lib/utils";
 import { ImageAttachment } from "./Attachments";
 import { MessageInput } from "./References";
+import { CollapsibleUserMessageBody } from "./UserMessage";
 import { RunActivityItem } from "./RunActivity";
 import { formatDuration, RunWorkDetails } from "./RunWork";
 import { ChatMarkdown, type ChatFiles } from "./ChatResponse";
@@ -164,10 +165,12 @@ export const SharedTurn = memo(function SharedTurn({
             {prompt.text && (
               <Bubble align="end" variant="muted">
                 <BubbleContent>
-                  <MessageInput
-                    text={prompt.text}
-                    previewEndpoint={`/api${path}/preview`}
-                  />
+                  <CollapsibleUserMessageBody messageKey={prompt.id}>
+                    <MessageInput
+                      text={prompt.text}
+                      previewEndpoint={`/api${path}/preview`}
+                    />
+                  </CollapsibleUserMessageBody>
                 </BubbleContent>
               </Bubble>
             )}

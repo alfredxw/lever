@@ -115,7 +115,21 @@ function findFirstVisibleRange(
         const ranges = rangesByEntry.get(id);
         if (ranges) {
           for (let j = 0; j < ranges.length; j++) {
-            const r = ranges[j].getBoundingClientRect();
+            const range = ranges[j];
+            const r = range.getBoundingClientRect();
+            const startEl =
+              range.startContainer.nodeType === Node.ELEMENT_NODE
+                ? (range.startContainer as Element)
+                : range.startContainer.parentElement;
+            const collapsed = startEl?.closest<HTMLElement>(
+              '[data-user-message-collapsed="true"]',
+            );
+            if (
+              collapsed &&
+              r.bottom > collapsed.getBoundingClientRect().bottom - 52
+            ) {
+              continue;
+            }
             if (r.bottom > topEdge && r.top < bottomEdge) {
               visibleMatch = { entryId: id, occurrenceIndex: j };
               break;

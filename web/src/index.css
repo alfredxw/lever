@@ -2189,6 +2189,119 @@ button:focus-visible,
 .user-message [data-slot="bubble-content"] {
   font-size: var(--chat-font-size, 14px);
 }
+.user-message-body {
+  position: relative;
+  min-width: 0;
+}
+.user-message-body[data-collapsible="true"] {
+  min-width: 3rem;
+}
+.user-message-body-viewport {
+  min-width: 0;
+}
+.user-message-body-viewport[data-animating="true"] {
+  overflow: hidden;
+  transition: height 220ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+.user-message-body[data-collapsed="true"] .user-message-body-viewport {
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    #000 0%,
+    #000 calc(100% - 3.6em),
+    rgb(0 0 0 / 0.45) calc(100% - 1.65em),
+    transparent 100%
+  );
+  mask-image: linear-gradient(
+    to bottom,
+    #000 0%,
+    #000 calc(100% - 3.6em),
+    rgb(0 0 0 / 0.45) calc(100% - 1.65em),
+    transparent 100%
+  );
+}
+.user-message-body[data-collapsed="true"]
+  .user-message-body-viewport:not([data-animating="true"]) {
+  max-height: 9.75em;
+}
+.user-message-toggle-wrap {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 6px;
+}
+.user-message-body[data-collapsed="true"] .user-message-toggle-wrap {
+  position: absolute;
+  inset-inline-end: 0;
+  inset-block-end: 0;
+  margin-top: 0;
+  pointer-events: none;
+}
+.user-message-toggle {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 22px;
+  padding: 0;
+  border-radius: 9999px;
+  border: 1px solid color-mix(in srgb, var(--foreground) 10%, transparent);
+  background: color-mix(in srgb, var(--background) 88%, transparent);
+  color: color-mix(in srgb, var(--foreground) 72%, transparent);
+  box-shadow: 0 1px 2px oklch(0 0 0 / 6%);
+  backdrop-filter: blur(4px);
+  cursor: pointer;
+  user-select: none;
+  transition:
+    background-color 150ms ease,
+    border-color 150ms ease,
+    color 150ms ease;
+}
+.dark .user-message-toggle {
+  border-color: color-mix(in srgb, var(--foreground) 12%, transparent);
+  background: color-mix(in srgb, var(--foreground) 12%, var(--muted));
+  color: color-mix(in srgb, var(--foreground) 84%, transparent);
+  box-shadow: 0 1px 3px oklch(0 0 0 / 28%);
+}
+.user-message-toggle:hover {
+  background: var(--background);
+  border-color: color-mix(in srgb, var(--foreground) 16%, transparent);
+  color: var(--foreground);
+}
+.dark .user-message-toggle:hover {
+  background: color-mix(in srgb, var(--foreground) 18%, var(--muted));
+  border-color: color-mix(in srgb, var(--foreground) 18%, transparent);
+  color: var(--foreground);
+}
+.user-message-toggle:focus-visible {
+  outline: none;
+  box-shadow: none;
+  background: var(--control-focus);
+  border-color: color-mix(in srgb, var(--foreground) 20%, transparent);
+  color: var(--foreground);
+}
+.dark .user-message-toggle:focus-visible {
+  outline: none;
+  box-shadow: none;
+  background: color-mix(in srgb, var(--foreground) 22%, var(--muted));
+  border-color: color-mix(in srgb, var(--foreground) 24%, transparent);
+  color: var(--foreground);
+}
+.user-message-toggle-icon {
+  width: 14px;
+  height: 14px;
+  transition: transform 180ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+.user-message-toggle[aria-expanded="true"] .user-message-toggle-icon {
+  transform: rotate(180deg);
+}
+@media (prefers-reduced-motion: reduce) {
+  .user-message-body-viewport[data-animating="true"],
+  .user-message-toggle,
+  .user-message-toggle-icon {
+    transition: none;
+  }
+}
 .message-body {
   display: flex;
   flex-direction: column;
