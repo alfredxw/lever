@@ -1,7 +1,8 @@
 import { createContext, useContext, useMemo } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
-import { api, queryClient } from "@/api/client";
+import { clientApi } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import type {
   ChangeAction,
   ChangeActionMode,
@@ -29,6 +30,7 @@ export {
   resolveGlobalChangeActions,
   runHasVisibleChanges,
   type ChangeActionPromptContext,
+  type ChangeActionRepoTarget,
   type ResolvedChangeAction,
 } from "./changeActionsLogic";
 
@@ -95,18 +97,26 @@ export function useDefaultChangeActions(): ChangeAction[] {
 export function useChangeActionSettings(enabled = true) {
   return useQuery({
     queryKey: ["change-actions-settings"],
-    queryFn: () => api<ChangeActionSettings>("/settings/change-actions"),
+    queryFn: ({ client, signal }) =>
+      clientApi<ChangeActionSettings>(
+        client,
+        "/settings/change-actions",
+        undefined,
+        undefined,
+        signal,
+      ),
     enabled,
   });
 }
 
 export function useSaveChangeActionSettings() {
+  const host = useHost();
   return useMutation({
     mutationFn: (settings: ChangeActionSettings) =>
-      api<ChangeActionSettings>("/settings/change-actions", settings, "PUT"),
+      host.api<ChangeActionSettings>("/settings/change-actions", settings, "PUT"),
     onSuccess: (saved) => {
-      queryClient.setQueryData(["change-actions-settings"], saved);
-      queryClient.setQueryData<Overview>(["overview"], (current) =>
+      host.client.setQueryData(["change-actions-settings"], saved);
+      host.client.setQueryData<Overview>(["overview"], (current) =>
         current ? { ...current, changeActionSettings: saved } : current,
       );
     },

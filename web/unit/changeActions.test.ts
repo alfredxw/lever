@@ -101,6 +101,26 @@ test("formatChangeActionPrompt stays verbatim for single root and handles tokens
     }),
     "Commit lever changes",
   );
+  assert.equal(
+    formatChangeActionPrompt("Commit all changes", {
+      multiRoot: true,
+      repos: [
+        { name: "lever", path: "/code/lever" },
+        { name: "lever-cloud", path: "/code/lever-cloud" },
+      ],
+    }),
+    "[lever, lever-cloud] Commit all changes",
+  );
+  assert.equal(
+    formatChangeActionPrompt("Check {{repo}} at {{path}}", {
+      multiRoot: true,
+      repos: [
+        { name: "lever", path: "/code/lever" },
+        { name: "lever-cloud", path: "/code/lever-cloud" },
+      ],
+    }),
+    "Check lever, lever-cloud at /code/lever, /code/lever-cloud",
+  );
 });
 
 test("findLatestChangeRunId skips running, empty, errored, and unreported native runs", () => {

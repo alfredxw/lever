@@ -5,11 +5,17 @@ import type {
   Run,
 } from "../../api/types.gen.ts";
 
+export interface ChangeActionRepoTarget {
+  name: string;
+  path?: string;
+}
+
 export interface ChangeActionPromptContext {
   multiRoot?: boolean;
   repoName?: string;
   rootPath?: string;
   branch?: string;
+  repos?: readonly ChangeActionRepoTarget[];
 }
 
 export interface ResolvedChangeAction extends ChangeAction {
@@ -91,8 +97,26 @@ export function formatChangeActionPrompt(
 ): string {
   const trimmed = rawPrompt.trim();
   if (!trimmed) return "";
-  const repoName = context?.repoName?.trim();
-  const rootPath = context?.rootPath?.trim();
+  const targets = (context?.repos ?? [])
+    .map((item) => ({
+      name: item.name.trim(),
+      path: item.path?.trim() ?? "",
+    }))
+    .filter((item) => item.name.length > 0);
+  const repoNames =
+    targets.length > 0
+      ? targets.map((item) => item.name)
+      : context?.repoName?.trim()
+        ? [context.repoName.trim()]
+        : [];
+  const repoPaths =
+    targets.length > 0
+      ? targets.map((item) => item.path).filter(Boolean)
+      : context?.rootPath?.trim()
+        ? [context.rootPath.trim()]
+        : [];
+  const repoName = repoNames.join(", ");
+  const rootPath = repoPaths.join(", ");
   const branch = context?.branch?.trim();
   const usedRepoToken =
     trimmed.includes("{{repo}}") || trimmed.includes("{{path}}");
@@ -102,11 +126,13 @@ export function formatChangeActionPrompt(
   if (rootPath) text = text.replaceAll("{{path}}", rootPath);
   if (branch) text = text.replaceAll("{{branch}}", branch);
 
+  const alreadyMentionsAll =
+    repoNames.length > 0 && repoNames.every((name) => text.includes(name));
   if (
-    context?.multiRoot &&
+    (context?.multiRoot || repoNames.length > 1) &&
     repoName &&
     !usedRepoToken &&
-    !text.includes(repoName)
+    !alreadyMentionsAll
   ) {
     return `[${repoName}] ${text}`;
   }
