@@ -144,6 +144,8 @@ data class DeviceInfo(
     val revoked: Boolean = false,
     val lastSeen: Long = 0L,
     val version: Long = 0L,
+    val route: String? = null,
+    val rttMs: Long? = null,
     val node: PeerNodeInfo? = null,
 ) {
     val isDesktopActive: Boolean get() = online && desktopActive == true
@@ -159,6 +161,7 @@ data class DeviceInfo(
             desktopActive == other.desktopActive &&
             draining == other.draining &&
             revoked == other.revoked &&
+            route == other.route &&
             node == other.node
 }
 
@@ -2818,6 +2821,7 @@ fun formatEffortLabel(raw: String): String = when (raw.trim().lowercase(Locale.R
     "xhigh", "extra_high", "extra-high", "extra high" -> "XHigh"
     "max" -> "Max"
     "ultra" -> "Ultra"
+    "persistent" -> "Persistent"
     else -> raw.replaceFirstChar { it.titlecase(Locale.ROOT) }
 }
 

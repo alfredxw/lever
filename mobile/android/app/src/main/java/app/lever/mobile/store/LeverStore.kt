@@ -90,6 +90,8 @@ data class LeverUiState(
     val bannerMessage: String? = null,
     val selectedTab: MainTab = MainTab.CHATS,
     val selectedDeviceFilter: String? = null,
+    val excludedFeedDeviceIds: Set<String> = emptySet(),
+    val hiddenAgentKeys: Set<String> = emptySet(),
     val activeChatRoute: ChatRoute? = null,
     val activeTopicRoute: TopicRoute? = null,
     val activeTimeline: TimelineSnapshot = TimelineSnapshot(),
@@ -133,6 +135,16 @@ data class LeverUiState(
     val spacePath: String? get() = spaceId?.takeIf { it.isNotEmpty() }?.let { "/api/spaces/$it" }
     val hostDevices: List<DeviceInfo>
         get() = devices.filter { (it.role == "workstation" || it.role == "executor") && !it.revoked }
+    val activeFeedDeviceIds: Set<String>
+        get() {
+            val hosts = hostDevices
+            if (hosts.size <= 1) return hosts.mapTo(LinkedHashSet()) { it.id }
+            return hosts.asSequence().map { it.id }.filter { it !in excludedFeedDeviceIds }.toSet()
+        }
+    val isFeedDeviceFiltered: Boolean
+        get() = hostDevices.size > 1 && activeFeedDeviceIds.size < hostDevices.size
+    val singleActiveFeedDeviceId: String?
+        get() = activeFeedDeviceIds.singleOrNull()
     val pendingScriptDecisions: List<PendingScriptDecisionItem>
         get() = buildList {
             for (dev in devices) {
@@ -204,7 +216,9 @@ class LeverStore(context: Context) {
         liveProgressMode = LiveProgressMode.fromRaw(prefs.getString("live_progress_mode", null)),
         pushDisplayMode = LeverPushCrypto.readDisplayMode(appContext),
         deadlineRemindersEnabled = prefs.getBoolean("deadline_reminders", true),
-        pinnedAgentKeys = prefs.getStringSet("pinned_agents", emptySet()).orEmpty(),
+        pinnedAgentKeys = prefs.getStringSet("pinned_agents", emptySet()).orEmpty().toSet(),
+        hiddenAgentKeys = prefs.getStringSet("hidden_agents", emptySet()).orEmpty().toSet(),
+        excludedFeedDeviceIds = prefs.getStringSet("excluded_feed_devices", emptySet()).orEmpty().toSet(),
         manualAgentOrder = prefs.getString("manual_order", "")?.split(",")?.filter { it.isNotEmpty() }.orEmpty(),
     )
 
@@ -1023,7 +1037,35 @@ class LeverStore(context: Context) {
     }
 
     fun selectDeviceFilter(deviceId: String?) {
-        _state.update { it.copy(selectedDeviceFilter = deviceId) }
+        if (deviceId == null) {
+            selectAllFeedDevices()
+        } else {
+            val excluded = _state.value.hostDevices.asSequence().map { it.id }.filter { it != deviceId }.toSet()
+            prefs.edit().putStringSet("excluded_feed_devices", HashSet(excluded)).apply()
+            _state.update { it.copy(selectedDeviceFilter = deviceId, excludedFeedDeviceIds = excluded) }
+        }
+    }
+
+    fun toggleFeedDeviceFilter(deviceId: String) {
+        val next = _state.value.excludedFeedDeviceIds.toMutableSet()
+        if (!next.add(deviceId)) next.remove(deviceId)
+        if (next.isEmpty()) {
+            prefs.edit().remove("excluded_feed_devices").apply()
+        } else {
+            prefs.edit().putStringSet("excluded_feed_devices", HashSet(next)).apply()
+        }
+        val active = _state.value.hostDevices.map { it.id }.filter { it !in next }
+        _state.update {
+            it.copy(
+                excludedFeedDeviceIds = next,
+                selectedDeviceFilter = active.singleOrNull(),
+            )
+        }
+    }
+
+    fun selectAllFeedDevices() {
+        prefs.edit().remove("excluded_feed_devices").apply()
+        _state.update { it.copy(excludedFeedDeviceIds = emptySet(), selectedDeviceFilter = null) }
     }
 
     fun openChat(route: ChatRoute) {
@@ -1921,9 +1963,46 @@ class LeverStore(context: Context) {
     fun togglePinAgent(agentRowId: String) {
         val next = _state.value.pinnedAgentKeys.toMutableSet()
         if (!next.add(agentRowId)) next.remove(agentRowId)
-        prefs.edit().putStringSet("pinned_agents", next).apply()
+        prefs.edit().putStringSet("pinned_agents", HashSet(next)).apply()
         _state.update { it.copy(pinnedAgentKeys = next) }
         rebuildProjections()
+    }
+
+    fun hideAgent(agentRowId: String, name: String? = null) {
+        if (agentRowId.isEmpty() || agentRowId in _state.value.hiddenAgentKeys) return
+        val next = _state.value.hiddenAgentKeys.toMutableSet()
+        next.add(agentRowId)
+        prefs.edit().putStringSet("hidden_agents", HashSet(next)).apply()
+        _state.update { it.copy(hiddenAgentKeys = next) }
+        if (!name.isNullOrBlank()) {
+            showBanner(L("已在本设备隐藏「$name」", "Hidden \"$name\" on this device"))
+        } else {
+            showBanner(L("已在本设备隐藏该 Agent", "Hidden agent on this device"))
+        }
+    }
+
+    fun unhideAgent(agentRowId: String) {
+        if (agentRowId !in _state.value.hiddenAgentKeys) return
+        val next = _state.value.hiddenAgentKeys.toMutableSet()
+        next.remove(agentRowId)
+        if (next.isEmpty()) {
+            prefs.edit().remove("hidden_agents").apply()
+        } else {
+            prefs.edit().putStringSet("hidden_agents", HashSet(next)).apply()
+        }
+        _state.update { it.copy(hiddenAgentKeys = next) }
+    }
+
+    fun unhideAgents(agentRowIds: Collection<String>) {
+        if (agentRowIds.isEmpty()) return
+        val next = _state.value.hiddenAgentKeys.toMutableSet()
+        if (!next.removeAll(agentRowIds.toSet())) return
+        if (next.isEmpty()) {
+            prefs.edit().remove("hidden_agents").apply()
+        } else {
+            prefs.edit().putStringSet("hidden_agents", HashSet(next)).apply()
+        }
+        _state.update { it.copy(hiddenAgentKeys = next) }
     }
 
     fun setManualAgentOrder(order: List<String>) {

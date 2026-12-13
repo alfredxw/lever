@@ -46,28 +46,41 @@ fun FeedScreen(
     var showSortMenu by remember { mutableStateOf(false) }
     var showReorderSheet by remember { mutableStateOf(false) }
     var showAttentionSheet by remember { mutableStateOf(false) }
+    var showHiddenAgents by remember { mutableStateOf(false) }
     val canCreateAgent = remember(state.hostDevices) {
         state.hostDevices.any { it.online && !it.draining && it.node?.supportsAgentManage == true }
     }
 
     val hosts = state.hostDevices
-    val selectedHost = hosts.firstOrNull { it.id == state.selectedDeviceFilter }
-    LaunchedEffect(selectedHost, state.selectedDeviceFilter, hosts.size) {
-        if (state.selectedDeviceFilter != null && (selectedHost == null || hosts.size < 2)) {
-            store.selectDeviceFilter(null)
-        }
+    val activeDeviceIds = remember(hosts, state.excludedFeedDeviceIds) {
+        if (hosts.size <= 1) hosts.mapTo(LinkedHashSet()) { it.id }
+        else hosts.asSequence().map { it.id }.filter { it !in state.excludedFeedDeviceIds }.toSet()
     }
-    val filteredRows = remember(state.feedRows, selectedHost) {
-        val dev = selectedHost?.id
-        if (dev == null) state.feedRows else state.feedRows.filter { it.device.id == dev }
+    val isDeviceFiltered = hosts.size > 1 && activeDeviceIds.size < hosts.size
+    val showDeviceTag = hosts.size > 1 && activeDeviceIds.size != 1
+
+    val deviceScopedRows = remember(state.feedRows, hosts.size, activeDeviceIds) {
+        if (hosts.size <= 1) state.feedRows else state.feedRows.filter { it.device.id in activeDeviceIds }
     }
-    val filteredAttentionRequests = remember(state.pendingAttentionRequests, selectedHost) {
-        val dev = selectedHost?.id
-        if (dev == null) state.pendingAttentionRequests else state.pendingAttentionRequests.filter { it.deviceId == dev }
+    val filteredRows = remember(deviceScopedRows, state.hiddenAgentKeys) {
+        deviceScopedRows.filter { it.id !in state.hiddenAgentKeys }
     }
-    val filteredAttentionScripts = remember(state.pendingScriptDecisions, selectedHost) {
-        val dev = selectedHost?.id
-        if (dev == null) state.pendingScriptDecisions else state.pendingScriptDecisions.filter { it.deviceId == dev }
+    val hiddenRows = remember(deviceScopedRows, state.hiddenAgentKeys) {
+        deviceScopedRows.filter { it.id in state.hiddenAgentKeys }
+    }
+
+    // Option A: Hidden agents still surface pending approvals/questions in Attention Inbox
+    // so background agents never stall waiting for user confirmation.
+    val attentionDeviceFilter = remember(isDeviceFiltered, activeDeviceIds) {
+        if (!isDeviceFiltered || activeDeviceIds.isEmpty()) null else activeDeviceIds
+    }
+    val filteredAttentionRequests = remember(state.pendingAttentionRequests, attentionDeviceFilter) {
+        if (attentionDeviceFilter == null) state.pendingAttentionRequests
+        else state.pendingAttentionRequests.filter { it.deviceId in attentionDeviceFilter }
+    }
+    val filteredAttentionScripts = remember(state.pendingScriptDecisions, attentionDeviceFilter) {
+        if (attentionDeviceFilter == null) state.pendingScriptDecisions
+        else state.pendingScriptDecisions.filter { it.deviceId in attentionDeviceFilter }
     }
     val totalAttentionCount = filteredAttentionRequests.size + filteredAttentionScripts.size
 
@@ -160,8 +173,8 @@ fun FeedScreen(
                             },
                     ) {
                         Icon(
-                            if (selectedHost == null) Icons.Outlined.SwapVert else Icons.Outlined.FilterAlt,
-                            contentDescription = L("排序与筛选", "Sort and filter") + (selectedHost?.let { " · " + it.name } ?: ""),
+                            if (!isDeviceFiltered) Icons.Outlined.SwapVert else Icons.Outlined.FilterAlt,
+                            contentDescription = L("排序与筛选", "Sort and filter") + if (isDeviceFiltered) " (${activeDeviceIds.size}/${hosts.size})" else "",
                             tint = colors.inkPrimary,
                             modifier = Modifier.size(19.dp),
                         )
@@ -172,19 +185,38 @@ fun FeedScreen(
                         containerColor = colors.surfaceElevated,
                     ) {
                         if (hosts.size > 1) {
-                            (listOf(null) + hosts).forEach { host ->
-                                val label = if (host == null) L("全部设备", "All Devices")
-                                    else host.name.ifBlank { host.id } + if (host.online) "" else L(" · 离线", " · Offline")
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        L("全部设备", "All Devices"),
+                                        color = colors.inkPrimary,
+                                        fontWeight = if (!isDeviceFiltered) FontWeight.SemiBold else FontWeight.Normal,
+                                    )
+                                },
+                                trailingIcon = {
+                                    if (!isDeviceFiltered) {
+                                        Icon(Icons.Outlined.Check, contentDescription = null, tint = colors.inkPrimary, modifier = Modifier.size(16.dp))
+                                    }
+                                },
+                                onClick = {
+                                    store.selectAllFeedDevices()
+                                },
+                            )
+                            hosts.forEach { host ->
+                                val included = host.id in activeDeviceIds
+                                val label = host.name.ifBlank { host.id } + if (host.online) "" else L(" · 离线", " · Offline")
                                 DropdownMenuItem(
                                     text = { Text(label, color = colors.inkPrimary) },
-                                    trailingIcon = {
-                                        if (selectedHost?.id == host?.id) {
-                                            Icon(Icons.Outlined.Check, contentDescription = null, tint = colors.inkPrimary, modifier = Modifier.size(16.dp))
-                                        }
+                                    leadingIcon = {
+                                        Icon(
+                                            if (included) Icons.Outlined.CheckBox else Icons.Outlined.CheckBoxOutlineBlank,
+                                            contentDescription = null,
+                                            tint = if (included) colors.inkPrimary else colors.inkTertiary,
+                                            modifier = Modifier.size(18.dp),
+                                        )
                                     },
                                     onClick = {
-                                        showSortMenu = false
-                                        store.selectDeviceFilter(host?.id)
+                                        store.toggleFeedDeviceFilter(host.id)
                                     },
                                 )
                             }
@@ -265,27 +297,50 @@ fun FeedScreen(
             },
             modifier = Modifier.weight(1f),
         ) {
-            if (filteredRows.isEmpty()) {
+            val noDevicesSelected = hosts.size > 1 && activeDeviceIds.isEmpty()
+            val allHidden = !noDevicesSelected && filteredRows.isEmpty() && hiddenRows.isNotEmpty()
+            if (filteredRows.isEmpty() && hiddenRows.isEmpty()) {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(32.dp)) {
                         Icon(
-                            Icons.Outlined.Forum,
+                            if (noDevicesSelected) Icons.Outlined.FilterAlt else Icons.Outlined.Forum,
                             contentDescription = null,
                             tint = colors.inkTertiary,
                             modifier = Modifier.size(38.dp),
                         )
                         Spacer(Modifier.height(10.dp))
                         Text(
-                            text = if (state.hostDevices.isEmpty()) L("等待设备上线", "Waiting for devices") else L("暂无已开放的 Agent", "No shared agents yet"),
+                            text = when {
+                                noDevicesSelected -> L("未选择任何设备", "No devices selected")
+                                state.hostDevices.isEmpty() -> L("等待设备上线", "Waiting for devices")
+                                else -> L("暂无已开放的 Agent", "No shared agents yet")
+                            },
                             style = MaterialTheme.typography.titleSmall,
                             color = colors.inkPrimary,
                         )
                         Spacer(Modifier.height(4.dp))
                         Text(
-                            text = L("请在电脑端「设置 → 远程与设备」中开放需要控制的 Agent，下拉即可刷新。", "Enable agents in Desktop Settings → Remote & Devices, then pull to refresh."),
+                            text = if (noDevicesSelected) {
+                                L("在右上角筛选菜单中勾选需要显示的设备", "Select one or more devices in the filter menu above")
+                            } else {
+                                L("请在电脑端「设置 → 远程与设备」中开放需要控制的 Agent，下拉即可刷新。", "Enable agents in Desktop Settings → Remote & Devices, then pull to refresh.")
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = colors.inkTertiary,
                         )
+                        if (isDeviceFiltered) {
+                            Spacer(Modifier.height(12.dp))
+                            Text(
+                                text = L("查看全部设备", "Show All Devices"),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = colors.inkPrimary,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .background(colors.surfaceInset)
+                                    .iosPressClickable { store.selectAllFeedDevices() }
+                                    .padding(horizontal = 14.dp, vertical = 7.dp),
+                            )
+                        }
                     }
                 }
             } else {
@@ -294,6 +349,49 @@ fun FeedScreen(
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
+                    if (allHidden) {
+                        item(key = "all-hidden-banner") {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 28.dp, horizontal = 16.dp),
+                            ) {
+                                Icon(
+                                    Icons.Outlined.VisibilityOff,
+                                    contentDescription = null,
+                                    tint = colors.inkTertiary,
+                                    modifier = Modifier.size(30.dp),
+                                )
+                                Spacer(Modifier.height(8.dp))
+                                Text(
+                                    text = L("当前范围的 Agent 均已隐藏", "All agents in this view are hidden"),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = colors.inkPrimary,
+                                )
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    text = L("隐藏仅影响当前设备列表；审批提醒仍会正常送达", "Hiding only affects this device; pending approvals still notify you"),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.inkTertiary,
+                                )
+                                Spacer(Modifier.height(10.dp))
+                                Text(
+                                    text = L("全部恢复显示", "Show All Hidden"),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = colors.inkPrimary,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(16.dp))
+                                        .background(colors.surfaceInset)
+                                        .iosPressClickable {
+                                            LeverHaptics.light(view)
+                                            store.unhideAgents(hiddenRows.map { it.id })
+                                        }
+                                        .padding(horizontal = 14.dp, vertical = 7.dp),
+                                )
+                            }
+                        }
+                    }
                     items(filteredRows, key = { it.id }) { row ->
                         val isPinned = row.id in state.pinnedAgentKeys
                         SwipeableAgentRow(
@@ -307,10 +405,11 @@ fun FeedScreen(
                             AgentFeedCard(
                                 row = row,
                                 spaceId = state.spaceId,
-                                showDeviceTag = state.hostDevices.size > 1,
+                                showDeviceTag = showDeviceTag,
                                 isPinned = isPinned,
                                 store = store,
                                 onTogglePin = { store.togglePinAgent(row.id) },
+                                onHide = { store.hideAgent(row.id, row.name) },
                                 onMarkRead = { store.markSessionsRead(row.device.id, row.unreadSessionMarks) },
                                 onClear = { store.clearSessions(row.device.id, row.clearableMarks, row.clearableReadMarks) },
                                 onOpenAgent = {
@@ -339,6 +438,137 @@ fun FeedScreen(
                             )
                         }
                     }
+                    if (hiddenRows.isNotEmpty()) {
+                        item(key = "hidden-agents-section") {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .iosPressClickable {
+                                                LeverHaptics.light(view)
+                                                showHiddenAgents = !showHiddenAgents
+                                            }
+                                            .padding(horizontal = 4.dp, vertical = 4.dp),
+                                    ) {
+                                        Icon(
+                                            if (showHiddenAgents) Icons.Outlined.ExpandMore else Icons.Outlined.ChevronRight,
+                                            contentDescription = null,
+                                            tint = colors.inkTertiary,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                        Icon(
+                                            Icons.Outlined.VisibilityOff,
+                                            contentDescription = null,
+                                            tint = colors.inkTertiary,
+                                            modifier = Modifier.size(14.dp),
+                                        )
+                                        Text(
+                                            text = L("已隐藏 (${hiddenRows.size})", "Hidden (${hiddenRows.size})"),
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = colors.inkTertiary,
+                                        )
+                                    }
+                                    if (showHiddenAgents) {
+                                        Text(
+                                            text = L("全部恢复", "Restore All"),
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = colors.inkSecondary,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .iosPressClickable {
+                                                    LeverHaptics.light(view)
+                                                    store.unhideAgents(hiddenRows.map { it.id })
+                                                    showHiddenAgents = false
+                                                }
+                                                .padding(horizontal = 6.dp, vertical = 4.dp),
+                                        )
+                                    }
+                                }
+
+                                if (showHiddenAgents) {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(colors.surface)
+                                            .border(0.5.dp, colors.hairline, RoundedCornerShape(12.dp)),
+                                    ) {
+                                        hiddenRows.forEachIndexed { idx, row ->
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                            ) {
+                                                AgentAvatarView(
+                                                    name = row.name,
+                                                    avatar = row.avatar,
+                                                    avatarSpec = row.avatarSpec,
+                                                    spaceId = state.spaceId,
+                                                    deviceId = row.device.id,
+                                                    imageLoader = store.imagePipeline.imageLoader,
+                                                    size = 30.dp,
+                                                )
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text(
+                                                        text = row.name,
+                                                        style = MaterialTheme.typography.bodyMedium,
+                                                        color = colors.inkSecondary,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                    )
+                                                    if (showDeviceTag) {
+                                                        Text(
+                                                            text = row.device.name,
+                                                            fontSize = 11.sp,
+                                                            color = colors.inkTertiary,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis,
+                                                        )
+                                                    }
+                                                }
+                                                Text(
+                                                    text = L("显示", "Show"),
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = colors.inkPrimary,
+                                                    modifier = Modifier
+                                                        .clip(RoundedCornerShape(12.dp))
+                                                        .background(colors.surfaceInset)
+                                                        .iosPressClickable {
+                                                            LeverHaptics.light(view)
+                                                            store.unhideAgent(row.id)
+                                                        }
+                                                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                                                )
+                                            }
+                                            if (idx < hiddenRows.lastIndex) {
+                                                HorizontalDivider(
+                                                    color = colors.hairline,
+                                                    thickness = 0.5.dp,
+                                                    modifier = Modifier.padding(start = 52.dp),
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     item { Spacer(Modifier.height(16.dp)) }
                 }
             }
@@ -347,7 +577,7 @@ fun FeedScreen(
 
     if (showReorderSheet) {
         AgentReorderModal(
-            rows = state.feedRows,
+            rows = filteredRows,
             onDismiss = { showReorderSheet = false },
             onSave = { newOrder ->
                 store.setManualAgentOrder(newOrder)
@@ -360,7 +590,7 @@ fun FeedScreen(
         AttentionInboxSheet(
             store = store,
             state = state,
-            deviceIdFilter = selectedHost?.id,
+            includedDeviceIds = attentionDeviceFilter,
             onDismiss = { showAttentionSheet = false },
         )
     }
@@ -375,6 +605,7 @@ private fun AgentFeedCard(
     isPinned: Boolean,
     store: LeverStore,
     onTogglePin: () -> Unit,
+    onHide: () -> Unit,
     onMarkRead: () -> Unit,
     onClear: () -> Unit,
     onOpenAgent: () -> Unit,
@@ -615,6 +846,15 @@ private fun AgentFeedCard(
                     },
                 )
             }
+            HorizontalDivider(color = colors.hairline)
+            DropdownMenuItem(
+                text = { Text(L("在本设备隐藏", "Hide on This Device"), color = colors.inkPrimary) },
+                leadingIcon = { Icon(Icons.Outlined.VisibilityOff, contentDescription = null, tint = colors.inkSecondary, modifier = Modifier.size(18.dp)) },
+                onClick = {
+                    showContextMenu = false
+                    onHide()
+                },
+            )
         }
     }
 }

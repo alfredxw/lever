@@ -255,7 +255,7 @@ fun RootContainer(store: LeverStore) {
         if (adminDevices.isNotEmpty()) {
             CreateAgentSheet(
                 devices = adminDevices,
-                initialDeviceId = duplicateAgentTemplate?.first ?: state.selectedDeviceFilter,
+                initialDeviceId = duplicateAgentTemplate?.first ?: state.singleActiveFeedDeviceId,
                 initialTemplate = duplicateAgentTemplate?.second,
                 store = store,
                 onDismiss = {

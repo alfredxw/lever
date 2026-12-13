@@ -1,5 +1,6 @@
 package app.lever.mobile.store
 
+import android.content.Context
 import androidx.compose.runtime.Immutable
 import app.lever.mobile.core.LeverBridge
 import app.lever.mobile.core.LeverCoreException
@@ -32,6 +33,8 @@ data class WorksUiState(
     val noteDrafts: Map<String, NoteDraft> = emptyMap(),
     val isSyncing: Boolean = false,
     val selectedDeviceFilter: String? = null,
+    val worksDeviceFilter: String? = null,
+    val automationsDeviceFilter: String? = null,
     val noteConflict: NoteConflictState? = null,
 )
 
@@ -51,7 +54,13 @@ data class NoteConflictState(
  * mirroring iOS WorksStore.swift.
  */
 class WorksStore(private val parent: LeverStore) {
-    private val _state = MutableStateFlow(WorksUiState())
+    private val prefs = parent.appContext.getSharedPreferences("lever_prefs_v1", Context.MODE_PRIVATE)
+    private val _state = MutableStateFlow(
+        WorksUiState(
+            worksDeviceFilter = prefs.getString("works_device_filter", null),
+            automationsDeviceFilter = prefs.getString("automations_device_filter", null),
+        ),
+    )
     val state: StateFlow<WorksUiState> = _state.asStateFlow()
 
     private val outboxChanges = mutableListOf<WorkChange>()
@@ -84,7 +93,22 @@ class WorksStore(private val parent: LeverStore) {
     }
 
     fun selectDeviceFilter(deviceId: String?) {
-        _state.update { it.copy(selectedDeviceFilter = deviceId) }
+        selectWorksDeviceFilter(deviceId)
+        selectAutomationsDeviceFilter(deviceId)
+    }
+
+    fun selectWorksDeviceFilter(deviceId: String?) {
+        val clean = deviceId?.takeIf { it.isNotBlank() }
+        if (clean == null) prefs.edit().remove("works_device_filter").apply()
+        else prefs.edit().putString("works_device_filter", clean).apply()
+        _state.update { it.copy(worksDeviceFilter = clean, selectedDeviceFilter = clean) }
+    }
+
+    fun selectAutomationsDeviceFilter(deviceId: String?) {
+        val clean = deviceId?.takeIf { it.isNotBlank() }
+        if (clean == null) prefs.edit().remove("automations_device_filter").apply()
+        else prefs.edit().putString("automations_device_filter", clean).apply()
+        _state.update { it.copy(automationsDeviceFilter = clean) }
     }
 
     fun refreshAll(silent: Boolean = false) {

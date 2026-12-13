@@ -90,7 +90,9 @@ fun WorksScreen(
     var removingSourceTarget by remember { mutableStateOf<Pair<String, TaskSource>?>(null) }
     var selectedTask by remember { mutableStateOf<UnifiedTaskItem?>(null) }
 
-    val deviceFilter = worksState.selectedDeviceFilter
+    val deviceFilter = remember(worksState.worksDeviceFilter, state.hostDevices) {
+        worksState.worksDeviceFilter?.takeIf { id -> state.hostDevices.any { it.id == id } }
+    }
     val agentNamesByKey = remember(state.feedRows) {
         state.feedRows.associate { "${it.device.id}:${it.agentId}" to it.name }
     }
@@ -301,9 +303,9 @@ fun WorksScreen(
                     .padding(horizontal = 16.dp, vertical = 6.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                SmallFilterChip(L("全部设备", "All Devices"), deviceFilter == null) { worksStore.selectDeviceFilter(null) }
+                SmallFilterChip(L("全部设备", "All Devices"), deviceFilter == null) { worksStore.selectWorksDeviceFilter(null) }
                 state.hostDevices.forEach { dev ->
-                    SmallFilterChip(dev.name.ifBlank { dev.id }, deviceFilter == dev.id) { worksStore.selectDeviceFilter(dev.id) }
+                    SmallFilterChip(dev.name.ifBlank { dev.id }, deviceFilter == dev.id) { worksStore.selectWorksDeviceFilter(dev.id) }
                 }
             }
         }

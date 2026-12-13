@@ -151,8 +151,22 @@ fun SettingsScreen(
                             Text(dev.name.ifBlank { dev.id }, style = MaterialTheme.typography.titleSmall, color = colors.inkPrimary)
                             val level = dev.node?.accessLevel ?: "chat"
                             val statusText = if (dev.online) L("在线", "Online") else L("离线", "Offline")
+                            val route = dev.route?.trim().orEmpty()
+                            val routeText = if (dev.online && route.isNotEmpty()) {
+                                val label = when (route) {
+                                    "lan" -> L("局域网", "LAN")
+                                    "hub" -> "Hub"
+                                    "relay" -> L("盲中继", "Relay")
+                                    "ssh" -> "SSH"
+                                    else -> route.uppercase()
+                                }
+                                val rtt = dev.rttMs?.takeIf { it > 0L }?.let { " ${it}ms" }.orEmpty()
+                                " · $label$rtt"
+                            } else {
+                                ""
+                            }
                             Text(
-                                text = L("$statusText · 权限：$level", "$statusText · Access: $level") + (dev.node?.leverVersion?.let { " · v$it" }.orEmpty()),
+                                text = L("$statusText$routeText · 权限：$level", "$statusText$routeText · Access: $level") + (dev.node?.leverVersion?.let { " · v$it" }.orEmpty()),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = colors.inkTertiary,
                             )

@@ -159,7 +159,7 @@ private data class ResolvedAttentionReceipt(
 fun AttentionInboxSheet(
     store: LeverStore,
     state: LeverUiState,
-    deviceIdFilter: String?,
+    includedDeviceIds: Set<String>? = null,
     onDismiss: () -> Unit,
 ) {
     val colors = LeverTheme.colors
@@ -172,12 +172,12 @@ fun AttentionInboxSheet(
     var armedDangerOptionKey by remember { mutableStateOf<String?>(null) }
     val resolvedItems = remember { mutableStateListOf<ResolvedAttentionReceipt>() }
 
-    val entries = remember(state.pendingAttentionRequests, state.pendingScriptDecisions, deviceIdFilter) {
+    val entries = remember(state.pendingAttentionRequests, state.pendingScriptDecisions, includedDeviceIds) {
         val reqs = state.pendingAttentionRequests
-            .filter { deviceIdFilter == null || it.deviceId == deviceIdFilter }
+            .filter { includedDeviceIds == null || it.deviceId in includedDeviceIds }
             .map { UnifiedAttentionEntry.Request(it) }
         val scripts = state.pendingScriptDecisions
-            .filter { deviceIdFilter == null || it.deviceId == deviceIdFilter }
+            .filter { includedDeviceIds == null || it.deviceId in includedDeviceIds }
             .map { UnifiedAttentionEntry.Script(it) }
         (reqs + scripts).sortedWith(
             compareBy<UnifiedAttentionEntry>(

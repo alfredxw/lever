@@ -64,7 +64,9 @@ fun AutomationsScreen(
     var editingPlan by remember { mutableStateOf<Pair<String, Automation?>?>(null) }
     var memoryPlan by remember { mutableStateOf<Pair<String, Automation>?>(null) }
 
-    val deviceFilter = worksState.selectedDeviceFilter
+    val deviceFilter = remember(worksState.automationsDeviceFilter, state.hostDevices) {
+        worksState.automationsDeviceFilter?.takeIf { id -> state.hostDevices.any { it.id == id } }
+    }
 
     val runs = remember(worksState.automationsByDevice, deviceFilter) {
         buildList {
@@ -143,7 +145,7 @@ fun AutomationsScreen(
                                 .clip(RoundedCornerShape(14.dp))
                                 .background(if (picked) colors.userBubbleBg else colors.surface)
                                 .border(0.5.dp, colors.hairline, RoundedCornerShape(14.dp))
-                                .iosPressClickable { worksStore.selectDeviceFilter(id) }
+                                .iosPressClickable { worksStore.selectAutomationsDeviceFilter(id) }
                                 .padding(horizontal = 11.dp, vertical = 5.dp),
                         )
                     }
