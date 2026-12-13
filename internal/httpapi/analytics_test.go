@@ -70,29 +70,27 @@ func TestAnalyticsSettingsAndEventsAPI(t *testing.T) {
 	// Trigger an allowlisted API validation error (400) and confirm lever_app_error is captured.
 	f.request("PUT", "/settings/permissions", map[string]string{"defaultMode": "invalid"}, 400, nil)
 
+	var names []string
+	var sawAPIError bool
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		mu.Lock()
-		n := len(captured)
+		names = names[:0]
+		sawAPIError = false
+		for _, item := range captured {
+			name, _ := item["event"].(string)
+			names = append(names, name)
+			props, _ := item["properties"].(map[string]any)
+			if name == "lever_app_error" && props["error_source"] == "api" && props["operation"] == "settings_update" && props["status_code"] == float64(400) {
+				sawAPIError = true
+			}
+		}
 		mu.Unlock()
-		if n >= 8 {
+		if sawAPIError {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-
-	mu.Lock()
-	names := make([]string, 0, len(captured))
-	var sawAPIError bool
-	for _, item := range captured {
-		name, _ := item["event"].(string)
-		names = append(names, name)
-		props, _ := item["properties"].(map[string]any)
-		if name == "lever_app_error" && props["error_source"] == "api" && props["operation"] == "settings_update" && props["status_code"] == float64(400) {
-			sawAPIError = true
-		}
-	}
-	mu.Unlock()
 
 	if !sawAPIError {
 		t.Fatalf("expected lever_app_error for settings_update 400, got events: %v", names)

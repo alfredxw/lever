@@ -776,10 +776,25 @@ func (r *Relay) handleConnectWS(w http.ResponseWriter, req *http.Request) {
 	}
 	defer ws.CloseNow()
 
-	clientConn := websocket.NetConn(req.Context(), ws, websocket.MessageBinary)
+	clientConn := &wsBridgeConn{
+		Conn: websocket.NetConn(req.Context(), ws, websocket.MessageBinary),
+		ws:   ws,
+	}
 	if err := r.bridgeClientToHost(req.Context(), p, host, clientConn); err != nil {
 		_ = ws.Close(websocket.StatusGoingAway, err.Error())
 	}
+}
+
+type wsBridgeConn struct {
+	net.Conn
+	ws *websocket.Conn
+}
+
+// CloseWrite sends a WebSocket NormalClosure frame before netConn.Close cancels
+// the reader context, preventing an abrupt TCP close race when the host closes
+// its stream cleanly after sending a response.
+func (c *wsBridgeConn) CloseWrite() error {
+	return c.ws.Close(websocket.StatusNormalClosure, "")
 }
 
 // --- QUIC Listener & Connection Handler ---
