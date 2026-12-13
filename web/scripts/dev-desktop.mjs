@@ -78,9 +78,10 @@ try {
     );
   }
   const electronBin = resolveElectronBinary();
+  // Keep the Vite URL inside its option for Electron's Windows argument parser.
   const child = spawn(
     electronBin,
-    [desktopDir, "--sidecar", sidecar, "--dev-origin", origin, ...args],
+    [desktopDir, "--sidecar", sidecar, `--dev-origin=${origin}`, ...args],
     {
       cwd: root,
       stdio: "inherit",
