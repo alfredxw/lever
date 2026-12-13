@@ -124,8 +124,20 @@ export interface NotificationTarget {
   chatId?: string;
   topicId?: string;
   runId?: string;
+  requestId?: string;
+  nodeId?: string;
   taskId?: string;
   section?: string;
+}
+
+export interface NotificationInlineApproval {
+  requestId: string;
+  nodeId?: string;
+  detail?: string;
+  canControl?: boolean;
+  hasCustomOptions?: boolean;
+  allowLabel?: string;
+  denyLabel?: string;
 }
 
 export interface TrayPreferences {
@@ -214,6 +226,7 @@ export const ALLOWED_METHODS = new Set<string>([
   "Dialogs.ShowContextMenu",
   "Dialogs.ShowItemInFolder",
   "Dialogs.WriteClipboard",
+  "Notifications.Dismiss",
   "Notifications.Show",
   "Notifications.Supported",
   "Notifications.TakeClick",

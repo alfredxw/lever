@@ -38,6 +38,7 @@ mac:
   artifactName: lever-${version}-macos-${arch}.${ext}
   extendInfo:
     NSLocalNetworkUsageDescription: 发现并连接已授权的 Lever 设备
+    NSUserNotificationAlertStyle: alert
     NSBonjourServices:
       - _lever._tcp
   target:

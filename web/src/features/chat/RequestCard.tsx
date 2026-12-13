@@ -33,14 +33,20 @@ export function RequestCard({
   request,
   title = request.title,
   source,
+  disabled = false,
   onSubmit,
+  onClarify,
   onCancelTimeout,
+  onAnswered,
 }: {
   request: Request;
   title?: string;
   source?: string;
+  disabled?: boolean;
   onSubmit?: (value: Answer | "allow-run") => Promise<unknown>;
+  onClarify?: (question: string) => Promise<Request>;
   onCancelTimeout?: () => Promise<unknown>;
+  onAnswered?: (value: Answer | "allow-run") => void;
 }) {
   const { t } = useTranslation();
   const keepOpen = useContext(KeepConversationOpen);
@@ -54,8 +60,10 @@ export function RequestCard({
         : value === "allow-run"
           ? api(`/runs/${request.runId}/approvals`, { allow: true })
           : api(`/requests/${request.id}/answer`, value),
-    onSuccess: () => {
+    onSuccess: (_data, value) => {
+      onAnswered?.(value);
       void queryClient.invalidateQueries({ queryKey: ["overview"] });
+      void queryClient.invalidateQueries({ queryKey: ["nodes"] });
       if (onSubmit) {
         void queryClient.invalidateQueries({ queryKey: ["delegations"] });
       }
@@ -64,7 +72,9 @@ export function RequestCard({
   const clarify = useMutation({
     onMutate: () => keepOpen?.(),
     mutationFn: (question: string) =>
-      api<Request>(`/requests/${request.id}/clarify`, { question }),
+      onClarify
+        ? onClarify(question)
+        : api<Request>(`/requests/${request.id}/clarify`, { question }),
     onSuccess: (updated) => {
       setClarifyDraft("");
       queryClient.setQueryData<Overview>(["overview"], (old) =>
@@ -78,6 +88,7 @@ export function RequestCard({
           : old,
       );
       void queryClient.invalidateQueries({ queryKey: ["overview"] });
+      void queryClient.invalidateQueries({ queryKey: ["nodes"] });
       void queryClient.invalidateQueries({ queryKey: ["chat", request.chatId] });
       void queryClient.invalidateQueries({
         queryKey: ["session", request.sessionId],
@@ -93,13 +104,31 @@ export function RequestCard({
         title={title}
         source={source}
         variant="card"
-        onSubmit={onSubmit}
+        onSubmit={
+          disabled
+            ? async () => undefined
+            : onSubmit
+              ? async (value) => {
+                  const res = await onSubmit(value);
+                  onAnswered?.(value);
+                  return res;
+                }
+              : onAnswered
+                ? async (value) => {
+                    const res = await api(`/requests/${request.id}/answer`, value);
+                    onAnswered(value);
+                    return res;
+                  }
+                : undefined
+        }
         onCancelTimeout={onCancelTimeout}
       />
     );
   }
 
   const approval = request.kind === "approval";
+  const canClarify = !disabled && (!onSubmit || Boolean(onClarify));
+  const actionDisabled = disabled || answer.isPending;
   return (
     <Item
       id={`hub-record-${request.id}`}
@@ -165,7 +194,7 @@ export function RequestCard({
             ))}
           </div>
         )}
-        {clarifyOpen && !onSubmit && (
+        {clarifyOpen && canClarify && (
           <form
             className="mt-2 flex items-center gap-1.5"
             onSubmit={(event) => {
@@ -202,12 +231,12 @@ export function RequestCard({
         {answer.error && <ErrorNotice error={answer.error} />}
       </ItemContent>
       <ItemFooter className="justify-between gap-2">
-        {!onSubmit ? (
+        {canClarify ? (
           <Button
             type="button"
             variant="ghost"
             size="sm"
-            disabled={answer.isPending}
+            disabled={actionDisabled}
             onClick={() => setClarifyOpen((prev) => !prev)}
           >
             <MessageCircleQuestion data-icon="inline-start" />
@@ -222,7 +251,7 @@ export function RequestCard({
               key={option.id}
               variant={option.allow ? "default" : "outline"}
               size="sm"
-              disabled={answer.isPending}
+              disabled={actionDisabled}
               onClick={() =>
                 answer.mutate({
                   allow: option.allow,
@@ -238,7 +267,7 @@ export function RequestCard({
             <Button
               variant="outline"
               size="sm"
-              disabled={answer.isPending}
+              disabled={actionDisabled}
               onClick={() => answer.mutate({ allow: false, answers: {} })}
             >
               <X data-icon="inline-start" />
@@ -249,7 +278,7 @@ export function RequestCard({
             <Button
               variant="outline"
               size="sm"
-              disabled={answer.isPending}
+              disabled={actionDisabled}
               title={t("permissions.allowRunHint")}
               onClick={() => answer.mutate("allow-run")}
             >
@@ -259,7 +288,7 @@ export function RequestCard({
           {!request.options?.length && (
             <Button
               size="sm"
-              disabled={answer.isPending}
+              disabled={actionDisabled}
               onClick={() => answer.mutate({ allow: true, answers: {} })}
             >
               {answer.isPending ? (

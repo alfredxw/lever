@@ -21,7 +21,7 @@ func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
 	}
 	id := s.App.Store.DeviceID
 	name, _ := os.Hostname()
-	localView := p.NodeOverview{Node: p.NodeDescriptor{NodeID: id, Name: name, Platform: runtime.GOOS, Online: true, CanControl: true, ProtocolVersion: p.Version, MinCompatibleProtocol: p.Version, AccessLevel: p.AccessAdmin}, Agents: local.Agents, Chats: local.Chats, Conversations: local.Conversations}
+	localView := p.NodeOverview{Node: p.NodeDescriptor{NodeID: id, Name: name, Platform: runtime.GOOS, Online: true, CanControl: true, ProtocolVersion: p.Version, MinCompatibleProtocol: p.Version, AccessLevel: p.AccessAdmin}, Agents: local.Agents, Chats: local.Chats, Conversations: local.Conversations, Requests: local.Requests}
 	localView.TagResources()
 	nodes := []p.NodeDescriptor{localView.Node}
 	if r.URL.Query().Get("scope") != "local" {

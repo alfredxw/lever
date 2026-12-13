@@ -7,6 +7,7 @@ import {
   type BrowserImportSourceId,
   type BrowserViewport,
   type ContextMenuItem,
+  type NotificationInlineApproval,
   type NotificationTarget,
   type TrayPreferences,
   type UpdatePreferences,
@@ -107,6 +108,9 @@ export function registerDesktopIpc(deps: IpcHandlersDeps): void {
           );
           return undefined;
 
+        case "Notifications.Dismiss":
+          deps.notifications.dismiss(String(args[0] ?? ""));
+          return undefined;
         case "Notifications.Show":
           deps.notifications.show(
             event.sender,
@@ -114,6 +118,9 @@ export function registerDesktopIpc(deps: IpcHandlersDeps): void {
             (args[1] as NotificationTarget) ?? {},
             String(args[2] ?? ""),
             String(args[3] ?? ""),
+            args[4] && typeof args[4] === "object"
+              ? (args[4] as NotificationInlineApproval)
+              : undefined,
           );
           return undefined;
         case "Notifications.Supported":

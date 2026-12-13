@@ -1191,7 +1191,7 @@ button:focus-visible,
   transition: opacity 120ms ease-out;
 }
 @media (hover: hover) {
-  .agent-contact[data-layout="single"][data-has-status="true"]:not(
+  .agent-contact[data-layout="single"]:is([data-has-status="true"], [data-remote]):not(
       :hover,
       :has(:focus-visible)
     )

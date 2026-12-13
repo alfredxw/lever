@@ -58,6 +58,8 @@ import {
   type SessionWatchSummary,
 } from "@/features/chat/sessionWatchModel";
 import { conversationIntent } from "@/features/chat/queries";
+import type { DirectoryRow } from "./useAgentOrder";
+import type { OpenDevice } from "./AgentSidebar";
 import { PressStableList } from "./PressStableList";
 
 type RecentDraftSource = {
@@ -79,6 +81,8 @@ type RecentTarget = Extract<
 const sharedRefreshInterval = 3000;
 const eagerRows = 24;
 type RecentEntry = {
+  otherDevice?: DirectoryRow;
+  deviceName?: string;
   source: Conversation | SharedConversation | RecentDraftSource;
   id: string;
   draftKey: string;
@@ -114,6 +118,9 @@ function createRowObserver() {
 }
 
 export function RecentConversations({
+  rows,
+  showActive,
+  onOpenDevice,
   overview,
   visible,
   selected,
@@ -129,6 +136,9 @@ export function RecentConversations({
   recent,
   onMenu,
 }: {
+  rows: DirectoryRow[];
+  showActive: boolean;
+  onOpenDevice: OpenDevice;
   overview?: WorkbenchOverview;
   visible: boolean;
   recent: ReturnType<typeof useRecentState>;
@@ -174,7 +184,7 @@ export function RecentConversations({
         "GET",
         signal,
       ),
-    enabled: visible,
+    enabled: visible && showActive,
     subscribed: visible,
     refetchOnWindowFocus: true,
     refetchInterval: visible ? sharedRefreshInterval : false,
@@ -188,7 +198,8 @@ export function RecentConversations({
       else onNewChat(target.agentId);
     } else onConversation(target.conversation);
   });
-  const { agents, chats, conversations, runs, requests } = overview ?? {};
+  const { agents, chats, conversations, runs, requests } =
+    (showActive && overview) || {};
   const { groups, priority, eagerIds } = useMemo(() => {
     const agentsById = new Map(agents?.map((agent) => [agent.id, agent]));
     const chatsById = new Map(chats?.map((chat) => [chat.id, chat]));
@@ -284,11 +295,11 @@ export function RecentConversations({
     }
     // A pinned native conversation can age out of the native recent list.
     const shared = new Map<string, SharedConversation>();
-    for (const pin of pins) {
+    for (const pin of showActive ? pins : []) {
       if (typeof pin !== "string")
         shared.set(sharedConversationKey(pin), { ...pin, activity: undefined });
     }
-    for (const session of sources.data?.conversations ?? [])
+    for (const session of showActive ? (sources.data?.conversations ?? []) : [])
       shared.set(sharedConversationKey(session), session);
     for (const [id, session] of shared) {
       const directory = session.cwd.split(/[\\/]/).filter(Boolean).at(-1) ?? "";
@@ -306,6 +317,37 @@ export function RecentConversations({
         ),
         status: session.activity?.status,
       });
+    }
+    const deviceName = rows.find((row) => !row.snapshot)?.node?.name;
+    if (deviceName) for (const entry of entries) entry.deviceName = deviceName;
+    for (const row of rows) {
+      if (!row.snapshot) continue;
+      const chats = new Map(row.snapshot.chats.map((chat) => [chat.id, chat]));
+      for (const item of row.snapshot.conversations) {
+        const chat = chats.get(item.chatId);
+        if (!chat || item.backgroundOnly) continue;
+        const topic = item.kind === "topic";
+        entries.push({
+          otherDevice: row,
+          deviceName: row.node?.name,
+          id: JSON.stringify([row.key, item.id]),
+          source: item,
+          draftKey: "",
+          hasDraft: false,
+          title: topic
+            ? item.title || t("chat.topic")
+            : displayChatTitle(chat, t),
+          origin: topic
+            ? row.agent.name + " · " + displayChatTitle(chat, t)
+            : row.agent.name,
+          updatedAt: latestIsoTimestamp(
+            item.finishedAt,
+            item.messageAt || chat.updatedAt,
+          ),
+          finishedAt: item.finishedAt,
+          sequence: item.unreadSequence,
+        });
+      }
     }
     const entryTime = (entry: RecentEntry) =>
       Date.parse(entry.updatedAt) ||
@@ -381,6 +423,8 @@ export function RecentConversations({
       eagerIds,
     };
   }, [
+    rows,
+    showActive,
     agents,
     chats,
     conversations,
@@ -398,8 +442,12 @@ export function RecentConversations({
     t,
   ]);
   const isUnread = (entry: RecentEntry) =>
-    (entry.sequence ?? 0) > (readCursors[entry.id] ?? 0);
+    (entry.sequence ?? 0) >
+    (entry.otherDevice && "readSequence" in entry.source
+      ? (entry.source.readSequence ?? 0)
+      : (readCursors[entry.id] ?? 0));
   const clearable = priority.flatMap((entry) =>
+    !entry.otherDevice &&
     !entry.hasDraft &&
     !entry.status &&
     !entry.watchSummary?.hasActive &&
@@ -412,7 +460,9 @@ export function RecentConversations({
   const clearLabel = t("agents.clearReadChats");
   const list = (
     <TooltipProvider delayDuration={350}>
-      {!overview || (sources.isLoading && !groups.length) ? <Loading /> : null}
+      {showActive && !groups.length && (!overview || sources.isLoading) && (
+        <Loading />
+      )}
       {groups.map(({ id, title, entries }) => (
         <section key={id} aria-label={title} className="not-first:mt-3">
           <div className="flex h-8 items-center justify-between gap-2 px-2 text-muted-foreground">
@@ -443,6 +493,9 @@ export function RecentConversations({
                 key={entry.id}
                 observe={eagerIds.has(entry.id) ? undefined : observeRow}
                 t={t}
+                otherDevice={entry.otherDevice}
+                deviceName={entry.deviceName}
+                onOpenDevice={onOpenDevice}
                 id={entry.id}
                 draftKey={entry.draftKey}
                 hasDraft={entry.hasDraft}
@@ -469,13 +522,13 @@ export function RecentConversations({
       {overview && !sources.isLoading && !groups.length && (
         <p className="sidebar-empty">{t("shared.empty")}</p>
       )}
-      {sources.error && (
+      {showActive && sources.error && (
         <ErrorNotice
           error={sources.error}
           retry={() => void sources.refetch()}
         />
       )}
-      {!!sources.data?.unavailable.length && (
+      {showActive && !!sources.data?.unavailable.length && (
         <p role="status" className="sidebar-empty">
           {t("shared.sourceUnavailable", {
             sources: sources.data.unavailable.join(", "),
@@ -488,6 +541,9 @@ export function RecentConversations({
 }
 
 const RecentConversationRow = memo(function RecentConversationRow({
+  otherDevice,
+  deviceName,
+  onOpenDevice,
   observe,
   t,
   id,
@@ -509,12 +565,15 @@ const RecentConversationRow = memo(function RecentConversationRow({
   | "id"
   | "draftKey"
   | "hasDraft"
+  | "otherDevice"
+  | "deviceName"
   | "source"
   | "title"
   | "origin"
   | "status"
   | "watchSummary"
 > & {
+  onOpenDevice: OpenDevice;
   observe?: ReturnType<typeof createRowObserver>;
   t: TFunction;
   selected: boolean;
@@ -613,6 +672,7 @@ const RecentConversationRow = memo(function RecentConversationRow({
             ? undefined
             : [
                 title,
+                deviceName,
                 (hasDraft || source.preview) && origin,
                 watchLabel,
                 draftTitle,
@@ -636,20 +696,33 @@ const RecentConversationRow = memo(function RecentConversationRow({
         title={[
           title,
           target.kind === "shared" ? target.session.cwd || origin : origin,
+          deviceName,
           watchLabel,
           draftTitle,
         ]
           .filter(Boolean)
           .join("\n")}
-        {...rowMenuHandlers((anchor) => onMenu(anchor, target))}
-        {...(target.kind === "conversation" &&
+        {...(!otherDevice &&
+          rowMenuHandlers((anchor) => onMenu(anchor, target)))}
+        {...(!otherDevice &&
+          target.kind === "conversation" &&
           conversationIntent(
             target.conversation.chatId,
             target.conversation.kind === "topic"
               ? target.conversation.id
               : undefined,
           ))}
-        onClick={() => onOpen(target)}
+        onClick={() => {
+          if (!otherDevice) return onOpen(target);
+          if (target.kind === "conversation") {
+            const item = target.conversation;
+            onOpenDevice(otherDevice.node, {
+              agentId: item.agentId,
+              chatId: item.chatId,
+              topicId: item.kind === "topic" ? item.id : undefined,
+            });
+          }
+        }}
       >
         {detailed ? (
           <span className="conversation-content">
@@ -672,6 +745,11 @@ const RecentConversationRow = memo(function RecentConversationRow({
                   </span>
                 )}
               </span>
+              {deviceName && (
+                <span className="max-w-[45%] shrink-0 truncate text-[11px] font-normal text-muted-foreground">
+                  {deviceName}
+                </span>
+              )}
               {watchSummary && (
                 <Radio
                   className={cn(
@@ -735,7 +813,7 @@ const RecentConversationRow = memo(function RecentConversationRow({
           </span>
         )}
       </button>
-      {!isDraftOnly && (
+      {!otherDevice && !isDraftOnly && (
         <Toggle
           id={pinButtonId}
           size="sm"

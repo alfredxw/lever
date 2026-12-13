@@ -1,3 +1,4 @@
+import { createAgentSidebarState } from "@/features/agents/useAgentOrder";
 import {
   queryClient,
   setPeerNode,
@@ -62,11 +63,12 @@ import {
   type NavigationSizing,
 } from "@/components/workbench/PrimaryNavigation";
 import { SecondarySidebar } from "@/components/workbench/SecondarySidebar";
+import { useEventCallback } from "@/hooks/useEventCallback";
 import { usePreferences } from "@/features/settings/Preferences";
 import { useTheme, type Theme } from "@/hooks/useTheme";
 import { cn } from "@/lib/utils";
 import type { Device, NodeDescriptor } from "@/api/hub.gen";
-import { canUsePeerChat } from "@/features/nodes/nodes";
+import { canUsePeerChat, type NodeOverview } from "@/features/nodes/nodes";
 import {
   clearSaved,
   readLocal,
@@ -711,80 +713,42 @@ function Workbench({
     ],
   );
 
-  const deviceSelector = useMemo(() => {
-    if (!activePeerDevice) return undefined;
-    if (
-      peerDevices.length <= 1 &&
-      activePeerDevice.online &&
-      !activePeerDevice.draining
-    ) {
-      return undefined;
-    }
-    return (
-      <div className="mx-(--sidebar-gutter) mb-1 flex flex-col gap-1">
-        {peerDevices.length > 1 ? (
-          <Select
-            value={activePeerDevice.id}
-            onValueChange={(nextId) => {
-              setSavedDeviceId(nextId);
-              if (isConversationRoute) go("agents");
-            }}
-          >
-            <SelectTrigger
-              size="sm"
-              className="h-8 w-full text-xs"
-              aria-label={t("hub.nav.switchDevice")}
-            >
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              {peerDevices.map((d) => (
-                <SelectItem key={d.id} value={d.id}>
-                  <span className="inline-flex items-center gap-1.5">
-                    <span
-                      className={cn(
-                        "size-1.5 rounded-full",
-                        d.online && !d.draining
-                          ? "bg-emerald-500"
-                          : d.draining
-                            ? "bg-amber-500"
-                            : "bg-muted-foreground/45",
-                      )}
-                    />
-                    <span>{d.name}</span>
-                  </span>
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-        ) : (
-          <div className="flex items-center gap-1.5 rounded-md border border-(--surface-border) bg-muted/40 px-2.5 py-1 text-[11px] text-muted-foreground">
-            <span
-              className={cn(
-                "size-1.5 shrink-0 rounded-full",
-                activePeerDevice.draining
-                  ? "bg-amber-500"
-                  : "bg-muted-foreground/50",
-              )}
-            />
-            <span className="truncate">
-              {activePeerDevice.name} ·{" "}
-              {activePeerDevice.draining
-                ? t("hub.device.status.draining")
-                : t("hub.device.status.offline")}
-            </span>
-          </div>
-        )}
-      </div>
+  // The aggregate may include other workstations. Only expose peers available
+  // to the current space and session, using the same allowlist as navigation.
+  const directory = useQuery({
+    queryKey: [key, "agent-directory"],
+    queryFn: () => transport.request<NodeOverview[]>("/api/nodes"),
+    enabled: section === "agents" && peerDevices.length > 1,
+    refetchInterval: 5000,
+    retry: false,
+  });
+  const nodeDirectory = useMemo(() => {
+    const byId = new Map(
+      directory.data?.map((entry) => [entry.node.nodeId, entry]),
     );
-  }, [
-    activePeerDevice,
-    peerDevices,
-    setSavedDeviceId,
-    isConversationRoute,
-    go,
-    t,
-  ]);
+    return peerDevices.map((device) => {
+      const node = {
+        ...device.node!,
+        name: device.name,
+        online: device.online,
+        draining: device.draining,
+      };
+      const entry = byId.get(device.id);
+      return entry
+        ? { ...entry, node }
+        : { node, agents: [], chats: [], conversations: [], cursor: 0 };
+    });
+  }, [directory.data, peerDevices]);
+  const [sidebarState] = useState(createAgentSidebarState);
+  const [nodeFilter, setNodeFilter] = useState("all");
+  useEffect(() => {
+    if (!peerDevices.some((device) => device.id === nodeFilter))
+      setNodeFilter("all");
+  }, [nodeFilter, peerDevices]);
+  const switchDevice = useEventCallback((nodeId: string) => {
+    setSavedDeviceId(nodeId);
+    if (isConversationRoute) go("agents");
+  });
 
   const renderHubPage = useCallback(
     (page: Exclude<HubPrimaryPage, "agents" | "tasks">) => (
@@ -1079,7 +1043,20 @@ function Workbench({
       page: section,
       onPageChange: handlePageChange,
       activeNode: activeNodeDescriptor,
-      deviceSelector,
+      directory: {
+        nodeDirectory,
+        sidebarState,
+        nodeFilter,
+        onNodeFilterChange: setNodeFilter,
+        onSelectRemote(node, target) {
+          switchDevice(node.nodeId);
+          setNavigateTarget({ ...target, key: ++navKeyRef.current });
+        },
+      },
+      onSwitchDevice: switchDevice,
+      onNavigateHandled(id) {
+        setNavigateTarget(current => current?.key === id ? undefined : current);
+      },
       renderNavigation,
       renderPage: renderHubPage,
       navigateTarget,
@@ -1089,7 +1066,10 @@ function Workbench({
     activePeerDevice,
     section,
     handlePageChange,
-    deviceSelector,
+    nodeDirectory,
+    sidebarState,
+    nodeFilter,
+    switchDevice,
     renderNavigation,
     renderHubPage,
     navigateTarget,

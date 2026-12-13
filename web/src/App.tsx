@@ -195,9 +195,6 @@ import {
   type AutoClearEvaluation,
 } from "@/features/agents/autoClear";
 import {
-  LocalAgentsDirectory,
-  NodeDirectory,
-  NodeFilter,
   RemoteWorkbenchBanner,
   useNodeDirectory,
   type RemoteOpenTarget,
@@ -212,6 +209,7 @@ import { SSHHostConnectDialog } from "@/features/settings/SSHHostDialog";
 import { AgentSidebar } from "@/features/agents/AgentSidebar";
 import {
   AgentOrderContext,
+  type AgentSidebarState,
   useAgentOrder,
 } from "@/features/agents/useAgentOrder";
 import type { OpenConversationMode } from "@/features/agents/AgentSidebarMenus";
@@ -250,6 +248,12 @@ import { useEventCallback } from "@/hooks/useEventCallback";
 import { Browser as NativeBrowser } from "@/api/desktop";
 import type { BrowserContext } from "@/features/browser/BrowserPanel";
 import { ScriptDecisionsBanner } from "@/features/chat/ScriptDecisionsBanner";
+import { AttentionInbox } from "@/features/inbox/AttentionInbox";
+import {
+  selectAttentionItems,
+  type ResolvedAttentionEntry,
+} from "@/features/inbox/attentionModel";
+import { usePendingScriptDecisions } from "@/features/inbox/usePendingScriptDecisions";
 import { HtmlPreviewHost, HtmlPreviewPanel } from "@/features/chat/HtmlPreview";
 import type { HtmlPreview } from "@/features/chat/chatFileLinks";
 const SettingsPage = lazy(() =>
@@ -326,6 +330,7 @@ const WorkspaceNotes = lazy(() => import("@/features/tasks/WorkspaceNotes"));
 const BrowserPanel = lazy(() => import("@/features/browser/BrowserPanel"));
 const windowsDesktop = isDesktop && desktopRuntime().platform === "win32";
 const noAgents: Agent[] = [];
+const noNodes: NodeOverview[] = [];
 const noAutoClearPlan = {
   warnings: new Map<string, AutoClearEvaluation>() as ReadonlyMap<
     string,
@@ -636,25 +641,33 @@ export type HubNavigateTarget = {
   key: number;
 };
 
+type AgentDirectoryHost = {
+  nodeDirectory: NodeOverview[];
+  nodeFilter: string;
+  sidebarState: AgentSidebarState;
+  onNodeFilterChange: (next: string) => void;
+  onSelectRemote: (node: NodeDescriptor, target: RemoteOpenTarget) => void;
+};
+
 export type HubWorkbenchHost = {
+  // Cloud opens one encrypted tunnel at a time.
+  deviceSelector?: ReactNode;
+  directory?: AgentDirectoryHost;
   page: HubPrimaryPage;
   onPageChange: (page: HubPrimaryPage) => void;
   activeNode: NodeDescriptor;
-  deviceSelector?: ReactNode;
+  onSwitchDevice?: (nodeId: string) => void;
   renderNavigation: (navigation: NavigationSizing) => ReactNode;
   renderPage: (page: Exclude<HubPrimaryPage, "agents" | "tasks">) => ReactNode;
   navigateTarget?: HubNavigateTarget;
   onNavigateHandled?: (key: number) => void;
 };
 
-export type DesktopRemoteHost = {
+export type DesktopRemoteHost = AgentDirectoryHost & {
   activeNode: NodeDescriptor | null;
   route?: string;
   rttMs?: number;
   localOverview?: Overview;
-  nodeDirectory: NodeOverview[];
-  nodeFilter: string;
-  onNodeFilterChange: (next: string) => void;
   page: PrimaryPage;
   initialSettingsSection?: "usage";
   onPageChange: (page: PrimaryPage, settingsSection?: "usage") => void;
@@ -670,7 +683,6 @@ export type DesktopRemoteHost = {
     openCreate?: boolean;
     createDraft?: CreateAgentDraftSeed;
   }) => void;
-  onSelectRemote: (node: NodeDescriptor, target: RemoteOpenTarget) => void;
   onReconnectSSH?: (nodeId: string) => Promise<void>;
 };
 
@@ -705,7 +717,7 @@ export default function App({
       selectAgentActivity(overview.data, recentState.pinnedIds, draftKeys),
     [overview.data, recentState.pinnedIds, draftKeys],
   );
-  const agentOrder = useAgentOrder(agentActivity, draftActivity);
+
   useEffect(() => {
     if (pendingRequests) pruneQuestionDrafts(pendingRequests);
   }, [pendingRequests]);
@@ -756,20 +768,65 @@ export default function App({
   const availableConnections = providers.data?.filter((p) => p.available);
   const needsConnection = providers.isSuccess && !availableConnections?.length;
   const ownNodeDirectory = useNodeDirectory(!isHub && !desktopRemote);
-  const effectiveNodes = desktopRemote
-    ? desktopRemote.nodeDirectory
-    : (ownNodeDirectory.data ?? []);
+  const directoryHost = desktopRemote ?? hub?.directory;
+  const effectiveNodes =
+    directoryHost?.nodeDirectory ??
+    (isHub ? noNodes : ownNodeDirectory.data) ??
+    noNodes;
   const [ownNodeFilter, setOwnNodeFilter] = useState("all");
-  const nodeFilter = desktopRemote ? desktopRemote.nodeFilter : ownNodeFilter;
-  const setNodeFilter = desktopRemote
-    ? desktopRemote.onNodeFilterChange
-    : setOwnNodeFilter;
+  const nodeFilter = directoryHost?.nodeFilter ?? ownNodeFilter;
+  const setNodeFilter = directoryHost?.onNodeFilterChange ?? setOwnNodeFilter;
+  const agentOrder = useAgentOrder(
+    agentActivity,
+    draftActivity,
+    effectiveNodes,
+    directoryHost ? activeRemoteNode : undefined,
+    desktopRemote?.localOverview,
+  );
   const nodeRoutes = useMemo(
     () => new Map(effectiveNodes.map((n) => [n.node.nodeId, n.route ?? ""])),
     [effectiveNodes],
   );
   const adminNodes = effectiveNodes.map(({ node }) => node).filter(canManage);
   const [sshConnectOpen, setSshConnectOpen] = useState(false);
+  const [attentionOpen, setAttentionOpen] = useState(false);
+  const [attentionFocus, setAttentionFocus] = useState<{
+    requestId?: string;
+    agentId?: string;
+    nonce: number;
+  }>({ nonce: 0 });
+  const [resolvedAttention, setResolvedAttention] = useState<
+    ResolvedAttentionEntry[]
+  >([]);
+  const pendingScriptDecisions = usePendingScriptDecisions(overview.isSuccess);
+  const attentionItems = useMemo(
+    () =>
+      selectAttentionItems({
+        overview: overview.data,
+        localOverview: desktopRemote?.localOverview,
+        remoteNodes: effectiveNodes,
+        scriptDecisions: pendingScriptDecisions.data,
+        localNodeId: (overview.data as { localNodeId?: string } | undefined)
+          ?.localNodeId,
+        activeRemoteNode,
+        fallbackTopicTitle: t("chat.topic"),
+        cliSourceFallback: t("script.cliRequest"),
+      }),
+    [
+      overview.data,
+      desktopRemote?.localOverview,
+      effectiveNodes,
+      pendingScriptDecisions.data,
+      activeRemoteNode,
+      t,
+    ],
+  );
+  const recordResolvedAttention = useCallback(
+    (entry: ResolvedAttentionEntry) => {
+      setResolvedAttention((prev) => [entry, ...prev].slice(0, 50));
+    },
+    [],
+  );
   const agentStorageKey = hub
     ? `lever:hub:agent:${hub.activeNode.nodeId}`
     : desktopRemote?.activeNode
@@ -818,6 +875,27 @@ export default function App({
     },
     [hub, desktopRemote],
   );
+  const openAttentionInbox = useCallback(
+    (target?: { requestId?: string; agentId?: string }) => {
+      setPage("agents");
+      setAttentionOpen(true);
+      if (target?.requestId || target?.agentId) {
+        setAttentionFocus((prev) => ({
+          requestId: target.requestId,
+          agentId: target.agentId,
+          nonce: prev.nonce + 1,
+        }));
+      }
+    },
+    [setPage],
+  );
+  const toggleAttentionInbox = useCallback(() => {
+    if (page === "agents" && attentionOpen) {
+      setAttentionOpen(false);
+    } else {
+      openAttentionInbox();
+    }
+  }, [page, attentionOpen, openAttentionInbox]);
   const resumeAgents = () => {
     if (desktopRemote) desktopRemote.onResumeAgents();
     else setPage("agents");
@@ -1132,6 +1210,13 @@ export default function App({
       document.hasFocus();
     if (windowFocused) {
       if (
+        isAttentionNoticeKind(notice.kind) &&
+        page === "agents" &&
+        attentionOpen
+      ) {
+        return;
+      }
+      if (
         !shouldShowInAppNotice(notice, {
           windowFocused,
           conversationVisible: isNoticeVisibleRef.current(notice.target),
@@ -1180,11 +1265,24 @@ export default function App({
       return;
     }
     if (!hasDesktopNotifications || !preferences.desktopNotifications) return;
+    const inlineApproval =
+      notice.kind === "approval" && notice.requestId
+        ? {
+            requestId: notice.requestId,
+            nodeId: notice.nodeId,
+            detail: notice.requestDetail,
+            canControl: activeRemoteNode ? activeRemoteNode.canControl !== false : true,
+            hasCustomOptions: notice.requestHasCustomOptions,
+            allowLabel: t("chat.allow"),
+            denyLabel: t("chat.deny"),
+          }
+        : undefined;
     void Notifications.show(
       notice.id,
       notice.target,
       title,
       description || agentName || "",
+      inlineApproval,
     ).catch((error: unknown) => console.warn("Agent notification", error));
   });
   useEffect(() => {
@@ -1212,6 +1310,12 @@ export default function App({
           toast.dismiss(toastId);
           requestNoticeToastsRef.current.delete(event.request.id);
         }
+        if (hasDesktopNotifications) {
+          void Notifications.dismiss(event.request.id).catch(() => undefined);
+        }
+      }
+      if (event.type === "script-decision") {
+        void queryClient.invalidateQueries({ queryKey: ["script-decisions"] });
       }
       if (event.type === "task-reminder" && event.taskReminder) {
         notifyTaskReminder(event.taskReminder);
@@ -2797,7 +2901,19 @@ export default function App({
     return openedTabId;
   }
   const openNotifiedConversation = useEffectEvent(
-    async ({ kind, taskId, chatId, topicId, runId, section }: NotificationTarget) => {
+    async ({
+      kind,
+      taskId,
+      chatId,
+      topicId,
+      runId,
+      requestId,
+      section,
+    }: NotificationTarget) => {
+      if (kind === "inbox") {
+        openAttentionInbox({ requestId });
+        return;
+      }
       if (kind === "settings") {
         if (section === "usage") {
           openUsageStats();
@@ -3726,6 +3842,9 @@ export default function App({
       );
       if (command) {
         switch (command) {
+          case "openAttentionInbox":
+            toggleAttentionInbox();
+            return true;
           case "openSettings":
             openSettings();
             return true;
@@ -4596,82 +4715,23 @@ export default function App({
                 label={t(sidebar ? "agents.hideList" : "agents.showList")}
               >
                 <AgentSidebar
-                  localRowsBefore={
-                    desktopRemote?.activeNode &&
-                    (nodeFilter === "all" || nodeFilter === "local") ? (
-                      <LocalAgentsDirectory
-                        overview={desktopRemote.localOverview}
-                        onSelectLocal={(target) =>
-                          desktopRemote.onSelectLocal(target)
-                        }
-                      />
-                    ) : undefined
-                  }
-                  directoryHeader={
-                    desktopRemote?.activeNode ? (
-                      <div className="mx-(--sidebar-gutter) flex items-center gap-1.5 px-2 pt-1 pb-0.5 text-[11px] font-medium text-muted-foreground">
-                        <span
-                          className={
-                            desktopRemote.activeNode.online
-                              ? "size-1.5 shrink-0 rounded-full bg-emerald-500"
-                              : "size-1.5 shrink-0 rounded-full bg-muted-foreground/50"
-                          }
-                        />
-                        <span className="min-w-0 truncate">
-                          {desktopRemote.activeNode.name}
-                        </span>
-                        {desktopRemote.route && (
-                          <span className="shrink-0 text-[10px] text-muted-foreground/80">
-                            ·{" "}
-                            {desktopRemote.route === "ssh"
-                              ? "SSH"
-                              : desktopRemote.route === "lan"
-                                ? "局域网"
-                                : "Hub"}
-                          </span>
-                        )}
-                      </div>
-                    ) : undefined
-                  }
-                  showLocal={
-                    isHub
-                      ? true
-                      : desktopRemote?.activeNode
-                        ? nodeFilter === "all" ||
-                          nodeFilter === desktopRemote.activeNode.nodeId
-                        : nodeFilter === "all" ||
-                          nodeFilter === "local" ||
-                          !effectiveNodes.length
-                  }
-                  deviceFilter={
-                    hub
-                      ? hub.deviceSelector
-                      : !!effectiveNodes.length && (
-                          <NodeFilter
-                            nodes={effectiveNodes}
-                            value={nodeFilter}
-                            onChange={setNodeFilter}
-                          />
-                        )
-                  }
-                  remoteRows={
-                    isHub
-                      ? undefined
-                      : !!effectiveNodes.length && (
-                          <NodeDirectory
-                            nodes={effectiveNodes}
-                            filter={nodeFilter}
-                            selected={selected}
-                            excludeNodeId={desktopRemote?.activeNode?.nodeId}
-                            onOpen={(node, target) => {
-                              if (desktopRemote) {
-                                desktopRemote.onSelectRemote(node, target);
-                              } else {
-                                choose(nodeAgentKey(node.nodeId, target.agentId));
-                              }
-                            }}
-                          />
-                        )
+                  connectionControl={hub?.deviceSelector}
+                  hubSwitchDevice={hub?.onSwitchDevice}
+                  sidebarState={directoryHost?.sidebarState}
+                  nodes={effectiveNodes}
+                  nodeFilter={nodeFilter}
+                  setNodeFilter={setNodeFilter}
+                  onOpenDevice={(node, target) => {
+                    setAttentionOpen(false);
+                    if (!node) desktopRemote?.onSelectLocal(target);
+                    else if (directoryHost)
+                      directoryHost.onSelectRemote(node, target);
+                    else choose(nodeAgentKey(node.nodeId, target.agentId));
+                  }}
+                  attentionCount={attentionItems.length}
+                  attentionOpen={attentionOpen}
+                  onOpenAttention={(agentId) =>
+                    openAttentionInbox(agentId ? { agentId } : undefined)
                   }
                   overview={overview}
                   activity={agentActivity}
@@ -4684,18 +4744,22 @@ export default function App({
                   markRead={markConversationsRead}
                   canSplit={!compactWorkbench}
                   tabState={conversationTabState}
-                  onNewChat={(agentId) => newChat(agentId, "main")}
-                  onOpenChat={(chatId, mode) =>
+                  onNewChat={(agentId) => {
+                    setAttentionOpen(false);
+                    newChat(agentId, "main");
+                  }}
+                  onOpenChat={(chatId, mode) => {
+                    setAttentionOpen(false);
                     openConversation(chatId, undefined, undefined, {
                       mode,
                       fromSidebar: true,
-                    })
-                  }
-                  onLocate={(item) =>
-                    item.comparison
-                      ? locateComparison(item.comparison, item.id)
-                      : locateTopic(item.chatId, item.id)
-                  }
+                    });
+                  }}
+                  onLocate={(item) => {
+                    setAttentionOpen(false);
+                    if (item.comparison) locateComparison(item.comparison, item.id);
+                    else locateTopic(item.chatId, item.id);
+                  }}
                   selectedSessionId={selectedSessionId}
                   selectedDraftKey={selectedDraftKey}
                   visible={page === "agents" && sidebar}
@@ -4708,7 +4772,8 @@ export default function App({
                   onSearch={(event) =>
                     showWorkspaceSearch({ trigger: event.currentTarget })
                   }
-                  onConversation={(conversation, mode) =>
+                  onConversation={(conversation, mode) => {
+                    setAttentionOpen(false);
                     openConversation(
                       conversation.chatId,
                       conversation.kind === "topic"
@@ -4716,8 +4781,8 @@ export default function App({
                         : undefined,
                       undefined,
                       { mode, fromSidebar: true },
-                    )
-                  }
+                    );
+                  }}
                   onCreate={
                     hub
                       ? canManage(hub.activeNode)
@@ -4742,16 +4807,60 @@ export default function App({
                   onDuplicate={(source) =>
                     setCreate({ defaultAgent: agent, source })
                   }
-                  onChoose={switchAgent}
+                  onChoose={(agentId) => {
+                    setAttentionOpen(false);
+                    switchAgent(agentId);
+                  }}
                   onPreview={prefetchAgent}
-                  onChat={openAgentChat}
+                  onChat={(a) => {
+                    setAttentionOpen(false);
+                    openAgentChat(a);
+                  }}
                   onOpen={(tab, agentId) => {
+                    setAttentionOpen(false);
                     openTab(tab, agentId);
                     choose(agentId);
                   }}
                 />
               </SecondarySidebar>
               <main className="workbench" ref={workbench}>
+                {attentionOpen && (
+                  <AttentionInbox
+                    items={attentionItems}
+                    resolved={resolvedAttention}
+                    focusRequestId={attentionFocus.requestId}
+                    focusAgentId={attentionFocus.agentId}
+                    focusNonce={attentionFocus.nonce}
+                    onRecordResolved={recordResolvedAttention}
+                    onClose={() => setAttentionOpen(false)}
+                    onOpenConversation={({ nodeId, agentId, chatId, topicId }) => {
+                      setAttentionOpen(false);
+                      if (nodeId && directoryHost) {
+                        const targetNode = effectiveNodes.find(
+                          (entry) => entry.node.nodeId === nodeId,
+                        )?.node;
+                        if (targetNode && agentId) {
+                          directoryHost.onSelectRemote(targetNode, {
+                            agentId,
+                            chatId,
+                            topicId,
+                          });
+                          return;
+                        }
+                      }
+                      if (chatId) {
+                        void openConversation(chatId, topicId);
+                      } else if (agentId) {
+                        switchAgent(agentId);
+                      }
+                    }}
+                  />
+                )}
+                <div
+                  className="flex min-h-0 flex-1 flex-col"
+                  hidden={attentionOpen}
+                  inert={attentionOpen}
+                >
                 {desktopRemote?.activeNode && (
                   <RemoteWorkbenchBanner
                     node={desktopRemote.activeNode}
@@ -5631,6 +5740,7 @@ export default function App({
                     </div>
                   </WorkspaceLayout>
                 </WorkspaceDrag>}
+                </div>
               </main>
             </div>
           </MotionConfig>
@@ -5658,6 +5768,7 @@ export default function App({
                 canReopenTab: closedTabs.current.length > 0,
                 pluginWorkspaceTabs: pluginViews.workspaceTabs,
                 pluginPrimaryViews: pluginViews.primary,
+                attentionCount: attentionItems.length,
                 automations: paletteAutomations.data,
                 automationsLoading: paletteAutomations.isPending,
                 composer:
@@ -5686,12 +5797,15 @@ export default function App({
                 actions: {
                   setPage: (nextPage) => {
                     if (nextPage === "agents") {
+                      setAttentionOpen(false);
                       resumeAgents();
                       return;
                     }
                     if (nextPage === "tasks") setTasksOpened(true);
+                    setAttentionOpen(false);
                     setPage(nextPage);
                   },
+                  openAttentionInbox: () => openAttentionInbox(),
                   openPluginPrimary: (item) =>
                     setPage(pluginPrimaryPage(item.pluginId, item.view.id)),
                   openPluginWorkspace: (item) =>
@@ -6167,7 +6281,7 @@ export default function App({
           workbenchContent
         )}
       </AgentOrderContext>
-      <ScriptDecisionsBanner />
+      <ScriptDecisionsBanner hidden={attentionOpen} />
     </TooltipProvider>
   );
 }

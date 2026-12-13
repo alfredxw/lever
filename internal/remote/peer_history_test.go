@@ -152,6 +152,21 @@ func TestPeerAgentTopicsLazyStepsAndOverviewRequests(t *testing.T) {
 	if len(ov.Requests) != 1 || ov.Requests[0].ID != visibleReq.ID {
 		t.Fatalf("expected only visible pending request in overview, got %+v", ov.Requests)
 	}
+	if ov.Requests[0].NodeID != host.App.Store.DeviceID {
+		t.Fatalf("expected request tagged with nodeId %q, got %q", host.App.Store.DeviceID, ov.Requests[0].NodeID)
+	}
+
+	var reqOnlyOv p.NodeOverview
+	raw = callPeer(t, host, actor, http.MethodGet, "/peer/v1/overview?requests=1", nil, 200)
+	if err := json.Unmarshal(raw, &reqOnlyOv); err != nil {
+		t.Fatal(err)
+	}
+	if len(reqOnlyOv.Requests) != 1 || reqOnlyOv.Requests[0].ID != visibleReq.ID || reqOnlyOv.Requests[0].NodeID != host.App.Store.DeviceID {
+		t.Fatalf("expected tagged pending request on ?requests=1, got %+v", reqOnlyOv.Requests)
+	}
+	if len(reqOnlyOv.Runs) != 0 {
+		t.Fatalf("expected ?requests=1 not to load full runs, got %d", len(reqOnlyOv.Runs))
+	}
 }
 
 func TestPeerHistoryWindowRunIDsPrunesSupersededRuns(t *testing.T) {

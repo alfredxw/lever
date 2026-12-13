@@ -1272,6 +1272,7 @@ type RequestClarification struct {
 }
 
 type Request struct {
+	NodeID            string                 `json:"nodeId,omitempty"`
 	AnsweredByUserID  string                 `json:"answeredByUserId,omitempty"`
 	ID                string                 `json:"id"`
 	RunID             string                 `json:"runId"`

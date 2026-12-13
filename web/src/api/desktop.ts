@@ -119,8 +119,20 @@ export interface NotificationTarget {
   chatId?: string;
   topicId?: string;
   runId?: string;
+  requestId?: string;
+  nodeId?: string;
   taskId?: string;
   section?: string;
+}
+
+export interface NotificationInlineApproval {
+  requestId: string;
+  nodeId?: string;
+  detail?: string;
+  canControl?: boolean;
+  hasCustomOptions?: boolean;
+  allowLabel?: string;
+  denyLabel?: string;
 }
 
 /** TrayPreferences configures Lever's menu bar / system tray presence and window lifecycle. */
@@ -314,13 +326,16 @@ export const Dialogs = {
 } as const;
 
 export const Notifications = {
+  dismiss: (id: string): Promise<void> =>
+    invoke<void>("Notifications.Dismiss", id),
   show: (
     id: string,
     target: NotificationTarget,
     title: string,
     body: string,
+    inlineApproval?: NotificationInlineApproval,
   ): Promise<void> =>
-    invoke<void>("Notifications.Show", id, target, title, body),
+    invoke<void>("Notifications.Show", id, target, title, body, inlineApproval),
   supported: (): Promise<boolean> => invoke<boolean>("Notifications.Supported"),
   takeClick: (): Promise<NotificationTarget | null> =>
     invoke<NotificationTarget | null>("Notifications.TakeClick"),

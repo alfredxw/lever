@@ -1,25 +1,19 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Terminal, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { api, getPeerNode } from "@/api/client";
 import type { ScriptDecision, ScriptDecisionAnswer } from "@/api/types.gen";
 import { Button } from "@/components/ui/button";
+import { usePendingScriptDecisions } from "@/features/inbox/usePendingScriptDecisions";
 
-export function ScriptDecisionsBanner() {
+export function ScriptDecisionsBanner({ hidden = false }: { hidden?: boolean }) {
   const { t } = useTranslation();
   const qc = useQueryClient();
   const peer = getPeerNode();
-  const nodeKey = peer?.nodeId ?? "local";
   const online = peer ? peer.node.online : true;
 
-  const query = useQuery({
-    queryKey: ["script-decisions", nodeKey],
-    queryFn: () => api<ScriptDecision[]>("/script/decisions?status=pending"),
-    enabled: online,
-    refetchInterval: online ? 30_000 : false,
-    retry: false,
-  });
+  const query = usePendingScriptDecisions(!hidden);
 
   const answer = useMutation({
     mutationFn: ({ id, body }: { id: string; body: ScriptDecisionAnswer }) =>
@@ -48,7 +42,7 @@ export function ScriptDecisionsBanner() {
   });
 
   const items = query.data ?? [];
-  if (!online || items.length === 0) return null;
+  if (hidden || !online || items.length === 0) return null;
 
   return (
     <div

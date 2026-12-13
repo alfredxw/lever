@@ -1,3 +1,4 @@
+import { createAgentSidebarState } from "@/features/agents/useAgentOrder";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { toast } from "sonner";
@@ -28,6 +29,7 @@ function clearDesktopWorkbenchQueries() {
 
 export function DesktopApp() {
   const nodeDirectory = useNodeDirectory(true);
+  const [sidebarState] = useState(createAgentSidebarState);
   const [nodeFilter, setNodeFilter] = useState("all");
   const [page, setPage] = useState<PrimaryPage>("agents");
   const [agentsNode, setAgentsNode] = useState<NodeDescriptor | null>(null);
@@ -111,7 +113,7 @@ export function DesktopApp() {
   const nextNodeId = activeNode ? activeNode.nodeId : null;
   if (nextNodeId !== prevNodeIdRef.current) {
     // Snapshot local overview right before switching away from local so
-    // LocalAgentsDirectory renders with zero flicker.
+    // the directory renders with zero flicker.
     if (prevNodeIdRef.current === null && nextNodeId !== null) {
       const currentLocal = queryClient.getQueryData<Overview>(["overview"]);
       if (currentLocal) {
@@ -268,6 +270,7 @@ export function DesktopApp() {
       rttMs: liveNodeEntry?.rttMs,
       localOverview: localOverview.data,
       nodeDirectory: nodeDirectory.data ?? [],
+      sidebarState,
       nodeFilter,
       onNodeFilterChange: setNodeFilter,
       page,
@@ -287,6 +290,7 @@ export function DesktopApp() {
       liveNodeEntry?.rttMs,
       localOverview.data,
       nodeDirectory.data,
+      sidebarState,
       nodeFilter,
       page,
       initialSettingsSection,

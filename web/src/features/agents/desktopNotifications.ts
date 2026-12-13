@@ -15,6 +15,9 @@ export type AgentNotice = {
   agentId: string;
   requestId?: string;
   requestTitle?: string;
+  requestDetail?: string;
+  requestHasCustomOptions?: boolean;
+  nodeId?: string;
   sessionTitle?: string;
   target: NotificationTarget;
 };
@@ -24,7 +27,9 @@ export function isAttentionNoticeKind(kind: AgentNotice["kind"]): boolean {
 }
 
 export function agentNoticeConversationKey(target: NotificationTarget): string {
-  if (target.kind !== "chat" || !target.chatId) return "";
+  if ((target.kind !== "chat" && target.kind !== "inbox") || !target.chatId) {
+    return "";
+  }
   return `${target.chatId}:${target.topicId ?? "main"}`;
 }
 
@@ -53,11 +58,17 @@ export function observeAgentNotifications(
     let kind: AgentNotice["kind"];
     let requestId: string | undefined;
     let requestTitle: string | undefined;
+    let requestDetail: string | undefined;
+    let requestHasCustomOptions: boolean | undefined;
+    let nodeId: string | undefined;
     if (event.type === "request" && request?.status === "pending") {
       id = request.id;
       runId = request.runId;
       requestId = request.id;
       requestTitle = request.title?.trim() || undefined;
+      requestDetail = request.detail?.trim() || undefined;
+      requestHasCustomOptions = Boolean(request.options?.length);
+      nodeId = request.nodeId || event.nodeId || undefined;
       kind = request.kind === "approval" ? "approval" : "input";
     } else if (
       event.type === "run" &&
@@ -78,18 +89,24 @@ export function observeAgentNotifications(
     // same outcome or request. Remember it even if alerts are disabled now.
     if (seen.has(id)) return;
     seen.add(id);
+    const isAttention = kind === "approval" || kind === "input";
     deliver({
       id,
       kind,
       agentId: conversation.agentId,
       requestId,
       requestTitle,
+      requestDetail,
+      requestHasCustomOptions,
+      nodeId,
       sessionTitle: conversation.title?.trim() || undefined,
       target: {
-        kind: "chat",
+        kind: isAttention ? "inbox" : "chat",
         chatId: conversation.chatId,
         topicId: conversation.kind === "topic" ? conversation.id : undefined,
         runId,
+        requestId: isAttention ? requestId : undefined,
+        nodeId: isAttention ? nodeId : undefined,
       },
     });
   };

@@ -103,6 +103,9 @@ func (v *NodeOverview) TagResources() {
 	for i := range v.Conversations {
 		v.Conversations[i].NodeID = v.Node.NodeID
 	}
+	for i := range v.Requests {
+		v.Requests[i].NodeID = v.Node.NodeID
+	}
 }
 
 type PeerComparison struct {

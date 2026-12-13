@@ -2667,6 +2667,7 @@ export interface RequestClarification {
   answeredAt?: string;
 }
 export interface Request {
+  nodeId?: string;
   answeredByUserId?: string;
   id: string;
   runId: string;

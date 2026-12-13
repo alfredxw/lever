@@ -50,6 +50,7 @@ export type WorkbenchCommandInput = {
   canReopenTab: boolean;
   pluginWorkspaceTabs: readonly PluginViewDescriptor[];
   pluginPrimaryViews: readonly PluginViewDescriptor[];
+  attentionCount?: number;
   automations?: readonly Automation[];
   automationsLoading?: boolean;
   composer?: ComposerCommandHandle;
@@ -65,6 +66,7 @@ export type WorkbenchCommandInput = {
   shortcutWhenOverrides: ShortcutWhenOverrides;
   actions: {
     setPage: (page: BuiltinPrimaryPage) => void;
+    openAttentionInbox?: () => void;
     openPluginPrimary: (item: PluginViewDescriptor) => void;
     openPluginWorkspace: (item: PluginViewDescriptor) => void;
     openSettings: () => void;
@@ -929,6 +931,21 @@ export function buildWorkbenchCommands(
   );
 
   // Navigation
+  if (actions.openAttentionInbox) {
+    commands.push({
+      id: "openAttentionInbox",
+      title: t("settings.shortcut.openAttentionInbox"),
+      group: groups.navigation,
+      keywords: "inbox attention pending approval question decision queue",
+      icon: "nav",
+      badge:
+        input.attentionCount && input.attentionCount > 0
+          ? String(input.attentionCount)
+          : undefined,
+      shortcut: keyHint("openAttentionInbox"),
+      run: actions.openAttentionInbox,
+    });
+  }
   commands.push({
     id: "goAgents",
     title: t("settings.shortcut.goAgents"),

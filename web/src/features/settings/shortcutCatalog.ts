@@ -322,6 +322,13 @@ export const shortcutCatalog = [
 
   // Navigation & preferences
   {
+    id: "openAttentionInbox",
+    group: "navigation",
+    defaultWhen: "true",
+    contextTag: "global",
+    defaultBinding: (env) => `${modOf(env)}+.`,
+  },
+  {
     id: "openSettings",
     group: "navigation",
     defaultWhen: "true",

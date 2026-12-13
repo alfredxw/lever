@@ -452,6 +452,8 @@ func (q *peerRequest) overview(_ http.ResponseWriter, r *http.Request) (any, err
 			runs[i].Items = nil
 		}
 		out.Runs = runs
+	}
+	if r.URL.Query().Get("progress") == "1" || r.URL.Query().Get("requests") == "1" {
 		requests, err := store.List[model.Request](ctx, tx, "SELECT data FROM requests WHERE status='pending' AND chat_id IN "+visible+" ORDER BY rowid", args...)
 		if err != nil {
 			return nil, err

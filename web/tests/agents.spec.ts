@@ -70,7 +70,7 @@ async function createAgent(page: Page, name: string, scope = context().scope) {
   await dialog.getByLabel("名称", { exact: true }).fill(name);
   await dialog.getByRole("textbox", { name: "工作范围目录" }).fill(scope);
   await dialog
-    .getByLabel("职责（选填）", { exact: true })
+    .getByLabel("职责简介", { exact: true })
     .fill("Keep changes small and explain the result.");
   await dialog.getByRole("button", { name: "创建 Agent", exact: true }).click();
   await expect(dialog).not.toBeVisible();
@@ -2543,6 +2543,116 @@ test("remote history loads steps and tool bodies only on expansion", async ({
     .toBe(40);
 });
 
+test("unified sidebar keeps equal Agent IDs distinct across device switches", async ({
+  page,
+}) => {
+  const node = {
+    nodeId: "other-machine",
+    name: "MacBook",
+    online: true,
+    accessLevel: "admin",
+    features: ["peer_v1"],
+  };
+  const agent = {
+    id: "same-id",
+    name: "Notes",
+    createdAt: "2026-01-01T00:00:00Z",
+    profile: { provider: "codex", model: "test", roots: [], primaryRootId: "" },
+  };
+  const chat = {
+    id: "remote-chat",
+    agentId: agent.id,
+    title: "远端笔记",
+    updatedAt: "2026-01-02T00:00:00Z",
+  };
+  const session = {
+    id: "remote-main",
+    agentId: agent.id,
+    chatId: chat.id,
+    kind: "main",
+    messageAt: chat.updatedAt,
+    preview: "设备记录",
+    unreadSequence: 1,
+  };
+  const remote = {
+    node,
+    agents: [agent],
+    chats: [chat],
+    conversations: [session],
+    cursor: 1,
+  };
+  await page.route("**/api/overview?scope=local*", async (route) => {
+    const response = await route.fetch();
+    const data = await response.json();
+    await route.fulfill({
+      json: {
+        ...data,
+        agents: [agent, { ...agent, id: "first", name: "Alpha" }],
+        chats: [],
+        conversations: [],
+        runs: [],
+        requests: [],
+      },
+    });
+  });
+  await page.route("**/api/nodes", (route) =>
+    route.fulfill({ json: [remote] }),
+  );
+  await page.route("**/api/nodes/other-machine/overview*", (route) =>
+    route.fulfill({ json: remote }),
+  );
+  await page.route("**/api/nodes/other-machine/chats/remote-chat*", (route) =>
+    route.fulfill({ json: { runs: [], sessions: [], requests: [] } }),
+  );
+  await page.goto(context().url);
+  const sidebar = page.locator("#agent-sidebar");
+  const names = sidebar.locator(".agent-select:visible");
+  const menu = sidebar.getByRole("button", { name: "排序与筛选" });
+  const local = sidebar.getByRole("button", { name: "Notes", exact: true });
+  const peer = sidebar.getByRole("button", {
+    name: "Notes · MacBook",
+    exact: true,
+  });
+  await expect(names).toHaveText(["NotesMacBook", "Alpha", "Notes"]);
+  await menu.click();
+  await page.getByRole("menuitemradio", { name: "名称", exact: true }).click();
+  await expect(names).toHaveText(["Alpha", "Notes", "NotesMacBook"]);
+  await sidebar.getByRole("tab", { name: "最近" }).click();
+  await expect(
+    sidebar.locator(".recent-row").getByText("远端笔记", { exact: true }),
+  ).toBeVisible();
+  await menu.click();
+  await page.getByRole("menuitemradio", { name: "本机", exact: true }).click();
+  await expect(
+    sidebar.locator(".recent-row").getByText("远端笔记", { exact: true }),
+  ).toBeHidden();
+  await sidebar.getByRole("button", { name: "全部设备", exact: true }).click();
+  await sidebar.getByRole("tab", { name: "全部", exact: true }).click();
+  const toggle = sidebar.getByRole("button", {
+    name: "展开或收起 Notes · MacBook 的活动会话",
+  });
+  await toggle.click();
+  await expect(toggle).toHaveAttribute("aria-expanded", "false");
+  await peer.press("Space");
+  await expect(sidebar.locator(".agent-group.dragging")).toHaveCount(1);
+  await page.keyboard.press("ArrowUp");
+  await expect(
+    page.locator('[id^="DndLiveRegion-"]').filter({
+      hasText: "droppable area same-id",
+    }),
+  ).toHaveCount(1);
+  await page.keyboard.press("Space");
+  await expect(names).toHaveText(["Alpha", "NotesMacBook", "Notes"]);
+  await peer.click();
+  await expect(peer).toHaveAttribute("aria-current", "true");
+  await expect(toggle).toHaveAttribute("aria-expanded", "false");
+  await expect(local).not.toHaveAttribute("aria-current", "true");
+  await expect(names).toHaveText(["Alpha", "NotesMacBook", "Notes"]);
+  await local.click();
+  await expect(local).toHaveAttribute("aria-current", "true");
+  await expect(peer).not.toHaveAttribute("aria-current", "true");
+});
+
 test("desktop returns from Plugins to the selected SSH device and Topic", async ({
   page,
 }) => {
@@ -2559,7 +2669,12 @@ test("desktop returns from Plugins to the selected SSH device and Topic", async 
     profile: { provider: "codex", model: "test", roots: [], primaryRootId: "" },
   };
   const chat = { id: "ssh-chat", agentId: agent.id, title: "远端对话" };
-  const selection = { provider: "codex", model: "test", effort: "", fast: false };
+  const selection = {
+    provider: "codex",
+    model: "test",
+    effort: "",
+    fast: false,
+  };
   const topic = {
     id: "ssh-topic",
     kind: "topic",
@@ -2598,9 +2713,7 @@ test("desktop returns from Plugins to the selected SSH device and Topic", async 
     models: [{ id: selection.model, name: "Test" }],
   };
   let devices = [remote, other];
-  await page.route("**/api/nodes", (route) =>
-    route.fulfill({ json: devices }),
-  );
+  await page.route("**/api/nodes", (route) => route.fulfill({ json: devices }));
   await page.route(`**/api/nodes/${node.nodeId}/**`, (route) => {
     const path = new URL(route.request().url()).pathname;
     if (path.endsWith("/overview")) return route.fulfill({ json: remote });
@@ -2622,22 +2735,28 @@ test("desktop returns from Plugins to the selected SSH device and Topic", async 
   });
   await page.goto(context().url);
 
-  const filter = page.getByRole("combobox", { name: "按设备筛选" });
+  const sortMenu = page.getByRole("button", { name: "排序与筛选" });
+  const filter = page.getByRole("button", { name: "全部设备", exact: true });
   const nav = page.getByRole("navigation", { name: "主导航" });
   const agents = nav.getByRole("button", { name: "智能体", exact: true });
   const openPlugins = async () => {
     await nav.getByRole("button", { name: "插件", exact: true }).click();
     await expect(page.getByRole("main", { name: "插件" })).toBeVisible();
   };
-  await filter.click();
-  await page.getByRole("option", { name: /测试工作机/ }).click();
+  await expect(page.getByRole("combobox", { name: "按设备筛选" })).toHaveCount(
+    0,
+  );
+  await sortMenu.click();
+  await page.getByRole("menuitemradio", { name: /测试工作机/ }).click();
   await openPlugins();
   await agents.click();
   await expect(filter).toContainText(node.name);
   await expect(page.getByRole("button", { name: "切回本机" })).toHaveCount(0);
 
-  await page.getByRole("button", { name: "展开对话", exact: true }).click();
-  await page.getByRole("button", { name: `# ${topic.title}`, exact: true }).click();
+  await page
+    .locator(".agent-activity-item")
+    .filter({ hasText: topic.title })
+    .click();
   const reply = page.getByRole("textbox", { name: "回复话题", exact: true });
   await expect(reply).toBeVisible();
   await openPlugins();
@@ -2646,7 +2765,8 @@ test("desktop returns from Plugins to the selected SSH device and Topic", async 
   await expect(reply).toBeVisible();
   await reply.fill("请接着处理");
   const sent = page.waitForRequest(
-    (request) => request.method() === "POST" && request.url().endsWith("/messages"),
+    (request) =>
+      request.method() === "POST" && request.url().endsWith("/messages"),
   );
   await page
     .locator(".topic-composer-wrap:visible")
@@ -2663,9 +2783,10 @@ test("desktop returns from Plugins to the selected SSH device and Topic", async 
 
   await openPlugins();
   node.online = false;
-  await page.waitForResponse(async (response) =>
-    response.url().endsWith("/api/nodes") &&
-    (await response.json())[0]?.node.online === false,
+  await page.waitForResponse(
+    async (response) =>
+      response.url().endsWith("/api/nodes") &&
+      (await response.json())[0]?.node.online === false,
   );
   await agents.click();
   await expect(filter).toContainText(node.name);
@@ -2673,12 +2794,14 @@ test("desktop returns from Plugins to the selected SSH device and Topic", async 
 
   await openPlugins();
   devices = [other];
-  await page.waitForResponse(async (response) =>
-    response.url().endsWith("/api/nodes") &&
-    (await response.json())[0]?.node.nodeId === other.node.nodeId,
+  await page.waitForResponse(
+    async (response) =>
+      response.url().endsWith("/api/nodes") &&
+      (await response.json())[0]?.node.nodeId === other.node.nodeId,
   );
   await agents.click();
-  await expect(filter).toContainText("全部设备");
+  await expect(filter).toHaveCount(0);
+  await expect(sortMenu).toBeVisible();
   await expect(page.getByRole("button", { name: "切回本机" })).toHaveCount(0);
 });
 

@@ -466,6 +466,33 @@ async function boot(): Promise<void> {
     () => tray.getMainWindow(),
     (onShown) => tray.showMainWindow(onShown),
   );
+  notifications.setRuntimeHooks({
+    getLocale: () => activeLocale,
+    onLog: writeLog,
+    answerRequest: async (requestId, allow, nodeId) => {
+      const current = backend;
+      if (!current?.url || !requestId) return false;
+      const base = new URL(current.url).origin;
+      const endpoint = nodeId
+        ? `${base}/api/nodes/${encodeURIComponent(nodeId)}/requests/${encodeURIComponent(requestId)}/answer`
+        : `${base}/api/requests/${encodeURIComponent(requestId)}/answer`;
+      try {
+        const res = await fetch(endpoint, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Lever-Surface": "desktop",
+          },
+          body: JSON.stringify({ allow, answers: {} }),
+          signal: AbortSignal.timeout(8_000),
+        });
+        return res.ok;
+      } catch (err) {
+        writeLog(`inline notification answer failed: ${String(err)}`);
+        return false;
+      }
+    },
+  });
 
   const updates = new UpdatesService({
     dataDir: attached.dataDir || dataDir,

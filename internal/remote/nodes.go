@@ -363,7 +363,7 @@ func (h *Host) followNode(ctx context.Context, n *connectedNode) {
 		}
 		if wantOverview {
 			timeout, cancel := context.WithTimeout(ctx, 5*time.Second)
-			resp, err := n.router.Open(timeout, "GET", "/overview", nil, nil)
+			resp, err := n.router.Open(timeout, "GET", "/overview?requests=1", nil, nil)
 			var view NodeOverview
 			discard := false
 			if err == nil {
@@ -537,6 +537,11 @@ func (h *Host) Nodes() []NodeView {
 		v.Node = status.NodeDescriptor
 		if n.customName != "" {
 			v.Node.Name = n.customName
+		}
+		if !v.Node.Online {
+			v.Requests = nil
+		} else {
+			v.TagResources()
 		}
 		out = append(out, NodeView{NodeOverview: v, Route: status.Route, RTT: status.RTT})
 	}
