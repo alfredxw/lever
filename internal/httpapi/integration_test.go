@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -171,6 +172,9 @@ func (f *fixture) request(method, path string, value any, status int, out any) {
 		f.t.Fatalf("%s %s: got %d, want %d: %s", method, path, response.StatusCode, status, b)
 	}
 	if out != nil {
+		if rv := reflect.ValueOf(out); rv.Kind() == reflect.Pointer && !rv.IsNil() {
+			rv.Elem().SetZero()
+		}
 		if err = json.Unmarshal(b, out); err != nil {
 			f.t.Fatal(err)
 		}
