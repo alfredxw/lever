@@ -460,7 +460,7 @@ func (a *App) CreateSkillWithOptions(name, description, template string) (model.
 		}
 		return model.Skill{}, err
 	}
-	a.evictRuntimeSessions(provider.EvictFilter{All: true})
+	a.evictRuntimeSessionsAsync(provider.EvictFilter{All: true})
 	skill := describeSkill(skillAt(path, true))
 	return skill, nil
 }
@@ -496,7 +496,7 @@ func (a *App) AddSkillDirectory(ctx context.Context, directory string) (model.Sk
 		return store.Event(tx, model.Event{Type: "skills"})
 	})
 	if err == nil {
-		a.evictRuntimeSessions(provider.EvictFilter{All: true})
+		a.evictRuntimeSessionsAsync(provider.EvictFilter{All: true})
 	}
 	return skill, err
 }

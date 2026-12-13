@@ -31,7 +31,7 @@ func (a *App) pluginViewCacheDir(installID string) string {
 }
 
 func (a *App) PluginView(ctx context.Context, installID, viewID string) (model.Plugin, model.ViewContribution, error) {
-	p, err := installedPlugin(ctx, a.Store.DB, installID)
+	p, err := installedPlugin(ctx, a.Store.ReadDB(), installID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return model.Plugin{}, model.ViewContribution{}, notFound("Plugin is not installed")
 	}
@@ -51,7 +51,7 @@ func (a *App) PluginView(ctx context.Context, installID, viewID string) (model.P
 }
 
 func (a *App) PluginViewIconSVG(ctx context.Context, installID, viewID string) (string, error) {
-	p, err := installedPlugin(ctx, a.Store.DB, installID)
+	p, err := installedPlugin(ctx, a.Store.ReadDB(), installID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", notFound("Plugin is not installed")
 	}
@@ -103,7 +103,7 @@ func (a *App) InvokePluginViewAction(ctx context.Context, installID, viewID, act
 		viewCtx.SessionID = strings.TrimSpace(req.Context.SessionID)
 	}
 	if viewCtx.AgentID != "" {
-		agent, err := store.Get[model.Agent](ctx, a.Store.DB, "SELECT data FROM agents WHERE id=?", viewCtx.AgentID)
+		agent, err := store.Get[model.Agent](ctx, a.Store.ReadDB(), "SELECT data FROM agents WHERE id=?", viewCtx.AgentID)
 		if err == nil {
 			paths := make([]string, 0, len(agent.Profile.Roots))
 			for _, root := range agent.Profile.Roots {
@@ -147,7 +147,7 @@ func pluginAllowsStorage(p model.Plugin) bool {
 }
 
 func (a *App) requirePluginStorage(ctx context.Context, installID string) error {
-	p, err := installedPlugin(ctx, a.Store.DB, installID)
+	p, err := installedPlugin(ctx, a.Store.ReadDB(), installID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return notFound("Plugin is not installed")
 	}
@@ -177,9 +177,9 @@ func (a *App) PluginStorageList(ctx context.Context, installID, prefix string) (
 	var rows *sql.Rows
 	var err error
 	if prefix == "" {
-		rows, err = a.Store.DB.QueryContext(ctx, "SELECT key, value, updated_at FROM plugin_kv WHERE plugin_id=? ORDER BY key", installID)
+		rows, err = a.Store.ReadDB().QueryContext(ctx, "SELECT key, value, updated_at FROM plugin_kv WHERE plugin_id=? ORDER BY key", installID)
 	} else {
-		rows, err = a.Store.DB.QueryContext(ctx, "SELECT key, value, updated_at FROM plugin_kv WHERE plugin_id=? AND substr(key,1,?)=? ORDER BY key", installID, len(prefix), prefix)
+		rows, err = a.Store.ReadDB().QueryContext(ctx, "SELECT key, value, updated_at FROM plugin_kv WHERE plugin_id=? AND substr(key,1,?)=? ORDER BY key", installID, len(prefix), prefix)
 	}
 	if err != nil {
 		return nil, err
@@ -204,7 +204,7 @@ func (a *App) PluginStorageGet(ctx context.Context, installID, key string) (*mod
 		return nil, err
 	}
 	var entry model.PluginStorageEntry
-	err := a.Store.DB.QueryRowContext(ctx, "SELECT key, value, updated_at FROM plugin_kv WHERE plugin_id=? AND key=?", installID, key).Scan(&entry.Key, &entry.Value, &entry.UpdatedAt)
+	err := a.Store.ReadDB().QueryRowContext(ctx, "SELECT key, value, updated_at FROM plugin_kv WHERE plugin_id=? AND key=?", installID, key).Scan(&entry.Key, &entry.Value, &entry.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -265,7 +265,7 @@ func (a *App) PluginStorageDelete(ctx context.Context, installID, key string) er
 }
 
 func (a *App) ClearPluginStorage(ctx context.Context, installID string) error {
-	if _, err := installedPlugin(ctx, a.Store.DB, installID); err != nil {
+	if _, err := installedPlugin(ctx, a.Store.ReadDB(), installID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return notFound("Plugin is not installed")
 		}

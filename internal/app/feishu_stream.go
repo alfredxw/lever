@@ -167,6 +167,16 @@ func (m *feishuStreamManager) getOrAttach(runID, originMsgID string, meta feishu
 	return s
 }
 
+func (m *feishuStreamManager) hasTrackedRun(runID string) bool {
+	if m == nil || runID == "" {
+		return false
+	}
+	m.mu.Lock()
+	_, ok := m.active[runID]
+	m.mu.Unlock()
+	return ok
+}
+
 func (m *feishuStreamManager) trackedRunIDs() map[string]bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -261,16 +271,22 @@ func (a *App) runFeishuStreams(runtime *channelRuntime) {
 			a.pollFeishuStreams(runtime, bindingID)
 		}
 
-		select {
-		case <-runtime.ctx.Done():
-			return
-		case <-changed:
-		case ev := <-liveCh:
-			// Wake promptly when a tracked run emits live text/reasoning/tool progress.
-			if ev.RunID != "" && runtime.streams.trackedRunIDs()[ev.RunID] {
-				continue
+	waitLoop:
+		for {
+			select {
+			case <-runtime.ctx.Done():
+				return
+			case <-changed:
+				break waitLoop
+			case ev := <-liveCh:
+				// Wake promptly only when a tracked Feishu run emits live text/reasoning/tool progress.
+				// Ignore unrelated local-chat streaming frames so we do not lock App.mu or query SQLite at 20Hz.
+				if runtime.streams.hasTrackedRun(ev.RunID) {
+					break waitLoop
+				}
+			case <-tick.C:
+				break waitLoop
 			}
-		case <-tick.C:
 		}
 	}
 }

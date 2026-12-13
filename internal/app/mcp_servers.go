@@ -463,7 +463,7 @@ func (a *App) saveMCPServer(ctx context.Context, input model.MCPServerInput, cre
 		return model.MCPServer{}, err
 	}
 	if creating || connectionChanged || (prior != nil && (prior.Enabled != srv.Enabled || effectiveMCPServerAgentScope(*prior) != effectiveMCPServerAgentScope(srv))) {
-		a.evictRuntimeSessions(provider.EvictFilter{All: true})
+		a.evictRuntimeSessionsAsync(provider.EvictFilter{All: true})
 	}
 	return srv, nil
 }
@@ -498,7 +498,7 @@ func (a *App) SetMCPServerEnabled(ctx context.Context, id string, enabled bool) 
 		return store.Event(tx, model.Event{Type: "mcp-servers"})
 	})
 	if err == nil && changed {
-		a.evictRuntimeSessions(provider.EvictFilter{All: true})
+		a.evictRuntimeSessionsAsync(provider.EvictFilter{All: true})
 	}
 	srv.AgentScope = effectiveMCPServerAgentScope(srv)
 	return srv, err
@@ -539,7 +539,7 @@ func (a *App) SetMCPServerAgentScope(ctx context.Context, id, rawScope string) (
 		return store.Event(tx, model.Event{Type: "mcp-servers"})
 	})
 	if err == nil && changed {
-		a.evictRuntimeSessions(provider.EvictFilter{All: true})
+		a.evictRuntimeSessionsAsync(provider.EvictFilter{All: true})
 	}
 	return srv, err
 }
@@ -591,7 +591,7 @@ func (a *App) DeleteMCPServer(ctx context.Context, id string) error {
 		return err
 	}
 	a.removeMCPSecrets(normID)
-	a.evictRuntimeSessions(provider.EvictFilter{All: true})
+	a.evictRuntimeSessionsAsync(provider.EvictFilter{All: true})
 	return nil
 }
 

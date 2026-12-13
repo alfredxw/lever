@@ -486,23 +486,27 @@ func (e *execution) commitItemsLocked(now time.Time, durable bool) error {
 }
 
 func (e *execution) pollItems(now time.Time) error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if tripped := e.guardrail.tick(now, e.guardrailPausedLocked()); tripped != nil {
-		e.tripGuardrailLocked(tripped)
-	}
-	if !e.dirty && !e.itemsChanged {
-		return nil
-	}
-	if e.dirty || (!e.checkpointAt.IsZero() && now.Sub(e.checkpointAt) >= checkpointInterval) {
-		return e.commitItemsLocked(now, false)
-	}
 	type progressUpdate struct {
 		id     string
 		seq    int64
 		append string
 	}
 	var updates []progressUpdate
+	var runSnap model.Run
+
+	e.mu.Lock()
+	if tripped := e.guardrail.tick(now, e.guardrailPausedLocked()); tripped != nil {
+		e.tripGuardrailLocked(tripped)
+	}
+	if !e.dirty && !e.itemsChanged {
+		e.mu.Unlock()
+		return nil
+	}
+	if e.dirty || (!e.checkpointAt.IsZero() && now.Sub(e.checkpointAt) >= checkpointInterval) {
+		err := e.commitItemsLocked(now, false)
+		e.mu.Unlock()
+		return err
+	}
 	needCheckpoint := len(e.run.Items) != len(e.checkpoints)
 	if !needCheckpoint {
 		for _, item := range e.run.Items {
@@ -511,7 +515,11 @@ func (e *execution) pollItems(now time.Time) error {
 				needCheckpoint = true
 				break
 			}
-			if reflect.DeepEqual(base.Item, item) {
+			if !sameItemExceptText(base.Item, item) {
+				needCheckpoint = true
+				break
+			}
+			if item.Text == base.Text {
 				continue
 			}
 			if !item.StreamsText() || base.seq == 0 {
@@ -519,9 +527,7 @@ func (e *execution) pollItems(now time.Time) error {
 				break
 			}
 			suffix, extends := strings.CutPrefix(item.Text, base.Text)
-			check := base.Item
-			check.Text = item.Text
-			if !extends || !reflect.DeepEqual(check, item) {
+			if !extends {
 				needCheckpoint = true
 				break
 			}
@@ -531,15 +537,55 @@ func (e *execution) pollItems(now time.Time) error {
 		}
 	}
 	if needCheckpoint {
-		return e.commitItemsLocked(now, false)
+		err := e.commitItemsLocked(now, false)
+		e.mu.Unlock()
+		return err
 	}
-	if e.ctx.Err() == nil && e.run.Status == "running" {
-		for _, u := range updates {
-			e.app.Store.LiveText.Publish(e.run, u.id, u.seq, u.append)
-		}
+	shouldPublish := e.ctx.Err() == nil && e.run.Status == "running" && len(updates) > 0
+	if shouldPublish {
+		runSnap = e.run
 	}
 	e.itemsChanged = false
+	e.mu.Unlock()
+
+	// Publish outside e.mu so external LiveText hook subscribers never block
+	// execution item ingestion, cancellation, or periodic checkpoints.
+	if shouldPublish {
+		for _, u := range updates {
+			e.app.Store.LiveText.Publish(runSnap, u.id, u.seq, u.append)
+		}
+	}
 	return nil
+}
+
+// sameItemExceptText compares all fields of model.Item except Text without
+// reflection on the common streaming path (where only Text grows).
+func sameItemExceptText(a, b model.Item) bool {
+	if a.ID != b.ID ||
+		a.Kind != b.Kind ||
+		a.Phase != b.Phase ||
+		a.Title != b.Title ||
+		a.Status != b.Status ||
+		a.ToolAction != b.ToolAction ||
+		a.ToolInput != b.ToolInput {
+		return false
+	}
+	if a.ExitCode != b.ExitCode && (a.ExitCode == nil || b.ExitCode == nil || *a.ExitCode != *b.ExitCode) {
+		return false
+	}
+	if a.Subagent != b.Subagent && (a.Subagent == nil || b.Subagent == nil || *a.Subagent != *b.Subagent) {
+		return false
+	}
+	if !slices.Equal(a.ImageFiles, b.ImageFiles) || !slices.Equal(a.DetailIDs, b.DetailIDs) {
+		return false
+	}
+	if (len(a.Citations) != 0 || len(b.Citations) != 0) && !reflect.DeepEqual(a.Citations, b.Citations) {
+		return false
+	}
+	if a.Message != b.Message && !reflect.DeepEqual(a.Message, b.Message) {
+		return false
+	}
+	return true
 }
 
 func appendTimelineQuestionItem(items []model.Item, r model.Request) []model.Item {
@@ -705,7 +751,7 @@ func (e *execution) execute() error {
 	plan, cleanup, err := e.app.prepareSkillPlan(e.ctx, e.session.Scope, e.profile, e.provider, assets, includeBuiltinSkills)
 	defer cleanup()
 	if plan.Changed && e.session.ID != "" {
-		e.app.evictRuntimeSessions(provider.EvictFilter{SessionID: e.session.ID})
+		e.app.evictRuntimeSessionsAsync(provider.EvictFilter{SessionID: e.session.ID})
 	}
 	task := e.run.Task
 	if task != nil && task.Record == "" {
@@ -777,7 +823,7 @@ func (e *execution) execute() error {
 		if err == nil && input.Provider.Type == "antigravity" {
 			err = e.app.prepareAntigravitySkillReferences(e.ctx, &input)
 			if input.Skills.Changed && e.session.ID != "" {
-				e.app.evictRuntimeSessions(provider.EvictFilter{SessionID: e.session.ID})
+				e.app.evictRuntimeSessionsAsync(provider.EvictFilter{SessionID: e.session.ID})
 			}
 		}
 		if err == nil {
@@ -833,7 +879,7 @@ func (e *execution) runEmbedded(input provider.Input) error {
 	sessionID := e.session.ID
 	e.mu.Unlock()
 	if evict && sessionID != "" {
-		e.app.evictRuntimeSessions(provider.EvictFilter{SessionID: sessionID})
+		e.app.evictRuntimeSessionsAsync(provider.EvictFilter{SessionID: sessionID})
 	}
 	return err
 }

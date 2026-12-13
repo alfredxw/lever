@@ -171,6 +171,6 @@ func (a *App) removeSkillDirectory(ctx context.Context, removal skillRemoval) (m
 			result.RemainingDirectory = filepath.Join(root, staged)
 		}
 	}
-	a.evictRuntimeSessions(provider.EvictFilter{All: true})
+	a.evictRuntimeSessionsAsync(provider.EvictFilter{All: true})
 	return result, nil
 }

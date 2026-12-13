@@ -83,7 +83,7 @@ ON CONFLICT(key) DO UPDATE SET value=excluded.value`, delegationSettingsKey, sto
 		return store.Event(tx, model.Event{Type: "delegation-settings"})
 	})
 	if err == nil {
-		a.evictRuntimeSessions(provider.EvictFilter{All: true})
+		a.evictRuntimeSessionsAsync(provider.EvictFilter{All: true})
 	}
 	return input, err
 }

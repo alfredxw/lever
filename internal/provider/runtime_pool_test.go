@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -149,5 +150,79 @@ func TestACPSinkSnapshotSafeWhenParkingConcurrently(t *testing.T) {
 				t.Fatalf("unexpected handle error: %v", err)
 			}
 		})
+	}
+}
+
+type slowCloseResident struct {
+	idleWatcher
+	delay  time.Duration
+	closed atomic.Bool
+	count  *atomic.Int32
+}
+
+func (r *slowCloseResident) kind() string          { return "claude" }
+func (r *slowCloseResident) boundNativeID() string { return "native-1" }
+func (r *slowCloseResident) matchesSpec(any) bool  { return true }
+func (r *slowCloseResident) matches(f EvictFilter) bool {
+	return f.All || f.PathPrefix != ""
+}
+func (r *slowCloseResident) alive() bool { return !r.closed.Load() }
+func (r *slowCloseResident) startIdle(func(), time.Duration) {
+}
+func (r *slowCloseResident) stopIdle() bool { return true }
+func (r *slowCloseResident) close() {
+	time.Sleep(r.delay)
+	r.closed.Store(true)
+	if r.count != nil {
+		r.count.Add(1)
+	}
+}
+
+func TestRuntimePoolEvictParallelAndAsyncWait(t *testing.T) {
+	pool := &runtimePool{entries: map[runtimePoolKey]resident{}}
+	const dir = "/tmp/pool-evict-test"
+
+	// 1. Synchronous evict closes multiple residents in parallel.
+	var closedCount atomic.Int32
+	for i := range 4 {
+		pool.entries[runtimePoolKey{stateDir: dir, sessionID: "sync-" + string(rune('a'+i))}] = &slowCloseResident{
+			delay: 80 * time.Millisecond,
+			count: &closedCount,
+		}
+	}
+	start := time.Now()
+	if got := pool.evict(dir, EvictFilter{All: true}); got != 4 {
+		t.Fatalf("evict returned %d, want 4", got)
+	}
+	if elapsed := time.Since(start); elapsed >= 260*time.Millisecond {
+		t.Fatalf("parallel evict took %v, expected < 260ms (4x80ms serial would be >=320ms)", elapsed)
+	}
+	if closedCount.Load() != 4 {
+		t.Fatalf("sync evict closed %d residents, want 4", closedCount.Load())
+	}
+
+	// 2. Async evict detaches immediately without blocking on slow close, and
+	// a subsequent sync All/PathPrefix evict waits for in-flight async closes.
+	closedCount.Store(0)
+	for i := range 4 {
+		pool.entries[runtimePoolKey{stateDir: dir, sessionID: "async-" + string(rune('a'+i))}] = &slowCloseResident{
+			delay: 100 * time.Millisecond,
+			count: &closedCount,
+		}
+	}
+	asyncStart := time.Now()
+	if got := pool.evictAsync(dir, EvictFilter{All: true}); got != 4 {
+		t.Fatalf("evictAsync returned %d, want 4", got)
+	}
+	if elapsed := time.Since(asyncStart); elapsed >= 50*time.Millisecond {
+		t.Fatalf("evictAsync blocked for %v, expected immediate return", elapsed)
+	}
+	if pool.has(dir, "async-a", "claude") {
+		t.Fatal("evictAsync left detached resident visible via has()")
+	}
+	// Sync barrier (like CloseRuntimeSessions or worktree delete) must drain async closes.
+	pool.evict(dir, EvictFilter{All: true})
+	if closedCount.Load() != 4 {
+		t.Fatalf("sync evict barrier did not wait for async closes: got %d, want 4", closedCount.Load())
 	}
 }

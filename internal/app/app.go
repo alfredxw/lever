@@ -281,6 +281,10 @@ func (a *App) evictRuntimeSessions(filter provider.EvictFilter) {
 	provider.EvictRuntimeSessions(a.Store.Dir, filter)
 }
 
+func (a *App) evictRuntimeSessionsAsync(filter provider.EvictFilter) {
+	provider.EvictRuntimeSessionsAsync(a.Store.Dir, filter)
+}
+
 func (a *App) RunningCount() int {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -646,7 +650,7 @@ func (a *App) saveAgentLocked(ctx context.Context, agent model.Agent, afterSave 
 	})
 	if err == nil {
 		if profileChanged {
-			a.evictRuntimeSessions(provider.EvictFilter{AgentID: agent.ID})
+			a.evictRuntimeSessionsAsync(provider.EvictFilter{AgentID: agent.ID})
 		}
 		if visibilityChanged {
 			a.notifyVisibilityChanged()

@@ -25,13 +25,22 @@ func (a *App) checkIdleCompactions() {
 }
 
 func (a *App) compactDueSessions(ctx context.Context, at time.Time) error {
-	// Start with opted-in providers. Only a completed native turn can own
-	// a cache window. A newer message, pending work, or a handoff revokes it.
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.closed {
+	// Fast path off App.mu: avoid acquiring the global lock or running the
+	// multi-table join when no enabled Claude provider opts into idle compaction.
+	var optedIn bool
+	if err := a.Store.ReadDB().QueryRowContext(ctx, `SELECT EXISTS(
+SELECT 1 FROM providers p JOIN plugins pl ON pl.id=p.data->>'pluginId'
+WHERE p.data->>'type'='claude' AND p.data->>'idleCompaction'='beforeCacheExpires'
+AND p.data->>'enabled' AND pl.data->>'enabled' AND pl.data->>'installed')`).Scan(&optedIn); err != nil {
+		return err
+	}
+	if !optedIn {
 		return nil
 	}
+
+	// Start with opted-in providers. Only a completed native turn can own
+	// a cache window. A newer message, pending work, or a handoff revokes it.
+	// Run the read-only scan off App.mu so interactive traffic never waits on it.
 	type candidate struct{ Run, Chat, Session, Kind string }
 	due, err := store.List[candidate](ctx, a.Store.ReadDB(), `SELECT json_object('run',r.id,'chat',s.chat_id,'session',s.id,'kind',s.kind)
 FROM providers p JOIN plugins pl ON pl.id=p.data->>'pluginId'
@@ -51,11 +60,25 @@ AND r.sequence=(SELECT MAX(sequence) FROM runs WHERE session_id=s.id)
 AND NOT EXISTS(SELECT 1 FROM runs b WHERE b.session_id=s.id AND b.status IN ('queued','starting','running','waiting_user','unknown','steering','cancelling'))
 AND NOT EXISTS(SELECT 1 FROM json_each(r.data,'$.items') WHERE value->>'kind'='subagent' AND value->>'status' NOT IN ('completed','failed','cancelled','interrupted'))`,
 		at.UnixMilli()+1, at.Add(2*time.Minute).UnixMilli())
-	if err != nil {
+	if err != nil || len(due) == 0 {
 		return err
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closed {
+		return nil
 	}
 	for _, item := range due {
 		if a.hasActiveSessionLocked(item.Session) {
+			continue
+		}
+		// Re-check under App.mu that no newer run was accepted for this session
+		// while the read-only scan ran outside the lock.
+		var latestRunID string
+		if err := a.Store.ReadDB().QueryRowContext(ctx,
+			`SELECT id FROM runs WHERE session_id=? ORDER BY sequence DESC LIMIT 1`,
+			item.Session,
+		).Scan(&latestRunID); err != nil || latestRunID != item.Run {
 			continue
 		}
 		operation := "main"

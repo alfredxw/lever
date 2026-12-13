@@ -394,13 +394,13 @@ func (a *App) saveProviderLocked(ctx context.Context, input ProviderInput, creat
 			a.invalidateProviderCatalogsLocked(config.ID, false)
 			a.invalidateProviderUsageLocked(config.ID, false)
 		}
-		a.evictRuntimeSessions(provider.EvictFilter{ProviderID: config.ID})
+		a.evictRuntimeSessionsAsync(provider.EvictFilter{ProviderID: config.ID})
 	}
 	if err == nil && !config.Enabled {
 		a.cancelProviderSetupLocked(config.ID)
 		a.invalidateProviderCatalogsLocked(config.ID, false)
 		a.invalidateProviderUsageLocked(config.ID, true)
-		a.evictRuntimeSessions(provider.EvictFilter{ProviderID: config.ID})
+		a.evictRuntimeSessionsAsync(provider.EvictFilter{ProviderID: config.ID})
 	}
 	return config, err
 }
@@ -470,7 +470,7 @@ func (a *App) DeleteProvider(ctx context.Context, id string) error {
 		a.invalidateProviderCatalogsLocked(id, false)
 		a.invalidateProviderUsageLocked(id, true)
 		err = provider.SetAntigravityKey(provider.WithStateDir(ctx, a.Store.Dir), id, "")
-		a.evictRuntimeSessions(provider.EvictFilter{ProviderID: id})
+		a.evictRuntimeSessionsAsync(provider.EvictFilter{ProviderID: id})
 	}
 	return err
 }

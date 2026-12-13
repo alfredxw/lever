@@ -162,6 +162,7 @@ func runtimePoolEnabled(kind string) bool {
 type runtimePool struct {
 	mu      sync.Mutex
 	entries map[runtimePoolKey]resident
+	closing map[string]map[chan struct{}]struct{}
 }
 
 var defaultRuntimePool = &runtimePool{entries: map[runtimePoolKey]resident{}}
@@ -280,9 +281,9 @@ func (p *runtimePool) has(stateDir, sessionID, kind string) bool {
 	return kind == "" || r.kind() == kind
 }
 
-func (p *runtimePool) evict(stateDir string, filter EvictFilter) int {
+func (p *runtimePool) detach(stateDir string, filter EvictFilter) []resident {
 	if stateDir == "" || filter.empty() {
-		return 0
+		return nil
 	}
 	var victims []resident
 	p.mu.Lock()
@@ -300,9 +301,88 @@ func (p *runtimePool) evict(stateDir string, filter EvictFilter) int {
 		victims = append(victims, r)
 	}
 	p.mu.Unlock()
-	for _, v := range victims {
-		v.close()
+	return victims
+}
+
+func closeResidents(victims []resident) {
+	switch len(victims) {
+	case 0:
+		return
+	case 1:
+		victims[0].close()
+		return
 	}
+	var wg sync.WaitGroup
+	wg.Add(len(victims))
+	for _, v := range victims {
+		go func(r resident) {
+			defer wg.Done()
+			r.close()
+		}(v)
+	}
+	wg.Wait()
+}
+
+func (p *runtimePool) waitClosing(stateDir string) {
+	if stateDir == "" {
+		return
+	}
+	for {
+		p.mu.Lock()
+		set := p.closing[stateDir]
+		if len(set) == 0 {
+			p.mu.Unlock()
+			return
+		}
+		pending := make([]chan struct{}, 0, len(set))
+		for ch := range set {
+			pending = append(pending, ch)
+		}
+		p.mu.Unlock()
+		for _, ch := range pending {
+			<-ch
+		}
+	}
+}
+
+func (p *runtimePool) evict(stateDir string, filter EvictFilter) int {
+	victims := p.detach(stateDir, filter)
+	closeResidents(victims)
+	if filter.All || filter.PathPrefix != "" {
+		p.waitClosing(stateDir)
+	}
+	return len(victims)
+}
+
+func (p *runtimePool) evictAsync(stateDir string, filter EvictFilter) int {
+	victims := p.detach(stateDir, filter)
+	if len(victims) == 0 {
+		return 0
+	}
+	done := make(chan struct{})
+	p.mu.Lock()
+	if p.closing == nil {
+		p.closing = map[string]map[chan struct{}]struct{}{}
+	}
+	if p.closing[stateDir] == nil {
+		p.closing[stateDir] = map[chan struct{}]struct{}{}
+	}
+	p.closing[stateDir][done] = struct{}{}
+	p.mu.Unlock()
+	go func() {
+		defer func() {
+			p.mu.Lock()
+			if set := p.closing[stateDir]; set != nil {
+				delete(set, done)
+				if len(set) == 0 {
+					delete(p.closing, stateDir)
+				}
+			}
+			p.mu.Unlock()
+			close(done)
+		}()
+		closeResidents(victims)
+	}()
 	return len(victims)
 }
 
@@ -422,6 +502,13 @@ func CloseRuntimeSessions(stateDir string) {
 // EvictRuntimeSessions closes idle resident provider processes matching filter.
 func EvictRuntimeSessions(stateDir string, filter EvictFilter) int {
 	return defaultRuntimePool.evict(stateDir, filter)
+}
+
+// EvictRuntimeSessionsAsync synchronously detaches matching idle resident
+// provider processes from the pool so subsequent runs never reuse them, then
+// terminates the detached processes asynchronously off the caller's critical path.
+func EvictRuntimeSessionsAsync(stateDir string, filter EvictFilter) int {
+	return defaultRuntimePool.evictAsync(stateDir, filter)
 }
 
 // HasResidentSession reports whether an idle resident process is parked for
