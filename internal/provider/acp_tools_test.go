@@ -16,11 +16,12 @@ import (
 )
 
 type recordingSink struct {
-	mu      sync.Mutex
-	items   []model.Item
-	byID    map[string]model.Item
-	titles  []string
-	runtime model.SessionRuntime
+	mu            sync.Mutex
+	items         []model.Item
+	byID          map[string]model.Item
+	titles        []string
+	runtime       model.SessionRuntime
+	finishWaiting func() error
 }
 
 func newRecordingSink() *recordingSink {
@@ -48,6 +49,16 @@ func (s *recordingSink) Usage([]model.UsageWindow) error                        
 func (s *recordingSink) Title(title string) error                                    { s.titles = append(s.titles, title); return nil }
 func (s *recordingSink) TurnDiff(string) error                                       { return nil }
 func (s *recordingSink) EnablePermissionChanges(func(context.Context, string) error) {}
+func (s *recordingSink) SetFinishWaiting(fn func() error) {
+	s.mu.Lock()
+	s.finishWaiting = fn
+	s.mu.Unlock()
+}
+func (s *recordingSink) getFinishWaiting() func() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.finishWaiting
+}
 func (s *recordingSink) SetSteerState(SteerState) error                              { return nil }
 func (s *recordingSink) SetIdleExempt(bool)                                          {}
 func (s *recordingSink) NextSteer() (*Input, error)                                  { return nil, nil }

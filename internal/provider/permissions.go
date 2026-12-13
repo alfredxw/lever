@@ -298,7 +298,10 @@ func ResolveSelectionWithDefault(selection, fallback model.Selection, config mod
 		return selection, errors.New("Unsupported permission policy for this provider")
 	}
 	efforts := []string{"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"}
-	if config.Type == "pi" {
+	switch config.Type {
+	case "codex":
+		efforts = append(efforts, "persistent")
+	case "pi":
 		efforts = piThinkingLevels
 	}
 	if !isACP && selection.Effort != "" && !slices.Contains(efforts, selection.Effort) {

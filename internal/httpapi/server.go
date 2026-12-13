@@ -713,14 +713,30 @@ func (s *Server) routes(mux *http.ServeMux) {
 		q := r.URL.Query()
 		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 		defer cancel()
-		v, err := a.SearchMessages(ctx, q.Get("query"), q.Get("agentId"), q.Get("chatId"), q.Get("kind"))
-		if err == nil && (q.Get("includeNodes") == "true" || q.Get("scope") == "all") && q.Get("agentId") == "" && q.Get("chatId") == "" && s.Remote != nil {
-			remoteMatches := s.Remote.SearchMessagesAcrossNodes(ctx, q.Get("query"), q.Get("kind"))
-			if len(remoteMatches) > 0 {
-				v = append(v, remoteMatches...)
-				if len(v) > 60 {
-					v = v[:60]
-				}
+		query := q.Get("query")
+		agentID := q.Get("agentId")
+		chatID := q.Get("chatId")
+		kind := q.Get("kind")
+		searchRemote := (q.Get("includeNodes") == "true" || q.Get("scope") == "all") && agentID == "" && chatID == "" && s.Remote != nil
+		var (
+			remoteMatches []model.MessageMatch
+			remoteDone    chan struct{}
+		)
+		if searchRemote {
+			remoteDone = make(chan struct{})
+			go func() {
+				defer close(remoteDone)
+				remoteMatches = s.Remote.SearchMessagesAcrossNodes(ctx, query, kind)
+			}()
+		}
+		v, err := a.SearchMessages(ctx, query, agentID, chatID, kind)
+		if remoteDone != nil {
+			<-remoteDone
+		}
+		if err == nil && len(remoteMatches) > 0 {
+			v = append(v, remoteMatches...)
+			if len(v) > 60 {
+				v = v[:60]
 			}
 		}
 		respond(w, v, err)
@@ -1107,6 +1123,9 @@ func (s *Server) routes(mux *http.ServeMux) {
 	})
 	mux.HandleFunc("POST /api/runs/{id}/stop", func(w http.ResponseWriter, r *http.Request) {
 		respond(w, map[string]bool{"accepted": true}, a.Stop(r.Context(), r.PathValue("id")))
+	})
+	mux.HandleFunc("POST /api/runs/{id}/finish-waiting", func(w http.ResponseWriter, r *http.Request) {
+		respond(w, map[string]bool{"accepted": true}, a.FinishWaiting(r.Context(), r.PathValue("id")))
 	})
 	mux.HandleFunc("POST /api/runs/{id}/pause", func(w http.ResponseWriter, r *http.Request) {
 		respond(w, map[string]bool{"accepted": true}, a.Pause(r.Context(), r.PathValue("id")))

@@ -271,6 +271,7 @@ func (s *clarifySink) Usage([]model.UsageWindow) error                          
 func (s *clarifySink) Title(string) error                                         { return nil }
 func (s *clarifySink) TurnDiff(string) error                                      { return nil }
 func (s *clarifySink) EnablePermissionChanges(func(context.Context, string) error) {}
+func (s *clarifySink) SetFinishWaiting(func() error)                                 {}
 func (s *clarifySink) SetSteerState(provider.SteerState) error                    { return nil }
 func (s *clarifySink) SetIdleExempt(bool)                                         {}
 func (s *clarifySink) NextSteer() (*provider.Input, error)                        { return nil, nil }

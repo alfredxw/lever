@@ -60,6 +60,7 @@ type execution struct {
 	skills             provider.SkillPlan
 	requests           map[string]chan model.Answer
 	setPermission      func(context.Context, string) error
+	finishWaiting      func() error
 	permissionChange   chan struct{}
 	token              string
 	contextToken       string
@@ -304,6 +305,17 @@ func (e *execution) SetIdleExempt(exempt bool) {
 	e.mu.Lock()
 	e.guardrail.setIdleExempt(exempt, time.Now())
 	e.mu.Unlock()
+}
+
+func (e *execution) SetFinishWaiting(fn func() error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.finishWaiting = fn
+	enabled := fn != nil
+	if e.run.CanFinishWaiting != enabled {
+		e.run.CanFinishWaiting = enabled
+		e.dirty = true
+	}
 }
 
 func (e *execution) guardrailPausedLocked() bool {
@@ -837,6 +849,7 @@ func (e *execution) execute() error {
 	}
 	e.mu.Lock()
 	e.setPermission = nil
+	e.finishWaiting = nil
 	permissionChange := e.permissionChange
 	e.mu.Unlock()
 	if permissionChange != nil {
@@ -892,6 +905,7 @@ func (e *execution) isFinished() bool {
 
 func finalizeRunItems(run *model.Run) {
 	run.CanPause, run.PauseRequested = false, false
+	run.CanFinishWaiting = false
 	run.PermissionMutable, run.CanSteer, run.SteerPending = false, false, false
 	for i := range run.Items {
 		if run.Items[i].Status == "running" {
@@ -954,6 +968,7 @@ func (e *execution) finalizeOutcome(err error) {
 	e.finished = true
 	pauseRequested := e.run.PauseRequested
 	e.run.CanPause, e.run.PauseRequested = false, false
+	e.run.CanFinishWaiting = false
 	e.run.ResumeAfterShutdown = false
 	switch {
 	case e.recovery != nil && !e.recovery.ResumeFailed && e.run.Status == "starting" && e.ctx.Err() != nil:

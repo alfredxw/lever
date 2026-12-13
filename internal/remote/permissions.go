@@ -165,7 +165,7 @@ func (h *Host) delegationAllowed(ctx context.Context, scope model.SharedScope, i
 		if i.Delegation == nil || i.Delegation.DeviceID != i.OriginDeviceID {
 			return false, nil
 		}
-	case "stop", "answer", "cancel_request_timeout", "allow_run":
+	case "stop", "finish_waiting", "answer", "cancel_request_timeout", "allow_run":
 	default:
 		return false, nil
 	}
@@ -193,7 +193,7 @@ func (h *Host) delegationAllowed(ctx context.Context, scope model.SharedScope, i
 				AND (m.expose_all=1 OR EXISTS(SELECT 1 FROM hub_exposed_agents e WHERE e.hub=m.hub AND e.space=m.space AND e.agent_id=a.id)))`,
 				scope.HubID, scope.SpaceID, i.ChatID, scope.HubID, scope.SpaceID, i.OriginDeviceID).Scan(&ok)
 		}
-	case "stop", "allow_run":
+	case "stop", "finish_waiting", "allow_run":
 		err = h.App.Store.DB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM chats c
 			JOIN runs r ON r.chat_id=c.id AND r.id=?
 			JOIN sessions s ON s.id=r.session_id
@@ -201,7 +201,7 @@ func (h *Host) delegationAllowed(ctx context.Context, scope model.SharedScope, i
 			JOIN remote_memberships m ON m.hub=? AND m.space=?
 			WHERE c.id=? AND (json_type(c.data,'$.sharedScope') IS NULL OR (json_extract(c.data,'$.sharedScope.hubId')=? AND json_extract(c.data,'$.sharedScope.spaceId')=?))
 			AND json_extract(s.data,'$.delegatedFrom.deviceId')=?
-			AND (?='stop' OR (coalesce(json_extract(a.data,'$.archived'),0)=0 AND coalesce(json_extract(a.data,'$.localOnly'),0)=0
+			AND (? IN ('stop','finish_waiting') OR (coalesce(json_extract(a.data,'$.archived'),0)=0 AND coalesce(json_extract(a.data,'$.localOnly'),0)=0
 				AND (m.expose_all=1 OR EXISTS(SELECT 1 FROM hub_exposed_agents e WHERE e.hub=m.hub AND e.space=m.space AND e.agent_id=a.id)))))`,
 			i.RunID, scope.HubID, scope.SpaceID, i.ChatID, scope.HubID, scope.SpaceID, i.OriginDeviceID, i.Kind).Scan(&ok)
 	case "answer", "cancel_request_timeout":

@@ -267,19 +267,172 @@ func probeAntigravityBackgroundSteps(ctx context.Context, db *sql.DB, latestIdx 
 	return antigravityProbeIdle
 }
 
-// antigravityStepToolCall extracts the tool name and JSON arguments from a
-// native step's protobuf metadata (metadata.tool_call = field 4: name = 2, arguments = 3).
-func antigravityStepToolCall(metadata []byte) (name, argsJSON string, ok bool) {
+// antigravityStepToolCallInfo extracts the tool call ID, name, and JSON
+// arguments from a native step's protobuf metadata
+// (metadata.tool_call = field 4: id = 1, name = 2, arguments = 3).
+func antigravityStepToolCallInfo(metadata []byte) (id, name, argsJSON string, ok bool) {
 	toolCall, found := protoFieldBytes(metadata, 4)
 	if !found {
-		return "", "", false
+		return "", "", "", false
 	}
 	nameBytes, hasName := protoFieldBytes(toolCall, 2)
 	if !hasName {
-		return "", "", false
+		return "", "", "", false
 	}
+	idBytes, _ := protoFieldBytes(toolCall, 1)
 	argsBytes, _ := protoFieldBytes(toolCall, 3)
-	return string(nameBytes), string(argsBytes), true
+	return string(idBytes), string(nameBytes), string(argsBytes), true
+}
+
+func antigravityStepToolCall(metadata []byte) (name, argsJSON string, ok bool) {
+	_, name, argsJSON, ok = antigravityStepToolCallInfo(metadata)
+	return name, argsJSON, ok
+}
+
+type antigravityCommandStatus struct {
+	done           bool
+	terminalStatus string
+	hasLog         bool
+	logSize        int64
+	logModTime     time.Time
+}
+
+type antigravityCommandProbe func(context.Context, []string) map[string]antigravityCommandStatus
+
+func antigravityNativeTerminalStatus(status int) string {
+	switch status {
+	case 3:
+		return "completed"
+	case 6:
+		return "interrupted"
+	case 4, 7:
+		return "failed"
+	default:
+		return "unknown"
+	}
+}
+
+func (s *antigravitySessionDB) watchCommands(parent string) antigravityCommandProbe {
+	if s == nil || !antigravitySessionID.MatchString(parent) {
+		return nil
+	}
+	before := s.regular()
+	startStep := -1
+	if before != nil {
+		if idx, ok := s.latestStepIndex(); ok {
+			startStep = idx
+		}
+	} else if _, err := os.Lstat(s.path); !errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	stepByCall := map[string]int{}
+	return func(ctx context.Context, callIDs []string) map[string]antigravityCommandStatus {
+		if len(callIDs) == 0 {
+			return nil
+		}
+		after := s.regular()
+		if after == nil || (before != nil && !os.SameFile(before, after)) {
+			return nil
+		}
+		db, err := s.open()
+		if err != nil {
+			return nil
+		}
+		defer db.Close()
+		readCtx, cancel := context.WithTimeout(ctx, antigravitySettleTimeout)
+		defer cancel()
+
+		missing := false
+		for _, id := range callIDs {
+			if _, ok := stepByCall[id]; !ok {
+				missing = true
+				break
+			}
+		}
+		statusByIdx := map[int]int{}
+		if missing {
+			rows, err := db.QueryContext(readCtx,
+				"SELECT idx, status, CASE WHEN length(metadata) <= 262144 THEN metadata END FROM steps WHERE idx > ? AND step_type = 132 ORDER BY idx DESC LIMIT 512",
+				startStep,
+			)
+			if err == nil {
+				for rows.Next() {
+					var idx, status int
+					var metadata []byte
+					if err := rows.Scan(&idx, &status, &metadata); err != nil {
+						break
+					}
+					if callID, _, _, ok := antigravityStepToolCallInfo(metadata); ok && callID != "" {
+						if _, known := stepByCall[callID]; !known {
+							stepByCall[callID] = idx
+						}
+						statusByIdx[idx] = status
+					}
+				}
+				_ = rows.Close()
+			}
+		}
+
+		var root, tasksDir *os.Root
+		defer func() {
+			if tasksDir != nil {
+				_ = tasksDir.Close()
+			}
+			if root != nil {
+				_ = root.Close()
+			}
+		}()
+		openTasksDir := func() *os.Root {
+			if tasksDir != nil {
+				return tasksDir
+			}
+			if root != nil {
+				return nil
+			}
+			r, err := os.OpenRoot(s.dataDir)
+			if err != nil {
+				return nil
+			}
+			root = r
+			d, err := openManagedSubdir(root, "brain", parent, ".system_generated", "tasks")
+			if err != nil {
+				return nil
+			}
+			tasksDir = d
+			return tasksDir
+		}
+
+		out := make(map[string]antigravityCommandStatus, len(callIDs))
+		for _, id := range callIDs {
+			idx, ok := stepByCall[id]
+			if !ok {
+				continue
+			}
+			status, haveStatus := statusByIdx[idx]
+			if !haveStatus {
+				if err := db.QueryRowContext(readCtx, "SELECT status FROM steps WHERE idx = ?", idx).Scan(&status); err != nil {
+					continue
+				}
+			}
+			if status != 1 && status != 2 && status != 8 {
+				out[id] = antigravityCommandStatus{
+					done:           true,
+					terminalStatus: antigravityNativeTerminalStatus(status),
+				}
+				continue
+			}
+			st := antigravityCommandStatus{}
+			if dir := openTasksDir(); dir != nil {
+				if info, err := dir.Lstat(fmt.Sprintf("task-%d.log", idx)); err == nil && info.Mode().IsRegular() {
+					st.hasLog = true
+					st.logSize = info.Size()
+					st.logModTime = info.ModTime()
+				}
+			}
+			out[id] = st
+		}
+		return out
+	}
 }
 
 func protoFieldBytes(data []byte, target uint64) ([]byte, bool) {

@@ -2164,6 +2164,32 @@ func (a *App) Pause(ctx context.Context, runID string) error {
 	return a.stopLocked(ctx, runID, true)
 }
 
+func (a *App) FinishWaiting(ctx context.Context, runID string) error {
+	a.mu.Lock()
+	e := a.active[runID]
+	a.mu.Unlock()
+	if e == nil {
+		if _, err := store.Get[model.Run](ctx, a.Store.DB, "SELECT data FROM runs WHERE id=?", runID); err != nil {
+			return err
+		}
+		return conflict("This reply is not waiting on background commands")
+	}
+	e.mu.Lock()
+	fn := e.finishWaiting
+	active := !e.finished && e.run.Status == "running"
+	e.mu.Unlock()
+	if !active || fn == nil {
+		return conflict("This reply is not waiting on background commands")
+	}
+	if err := fn(); err != nil {
+		if errors.Is(err, provider.ErrNotWaitingBackground) {
+			return conflict("This reply is not waiting on background commands")
+		}
+		return err
+	}
+	return nil
+}
+
 func (a *App) stopLocked(ctx context.Context, runID string, pause bool) error {
 	e := a.active[runID]
 	if e == nil {

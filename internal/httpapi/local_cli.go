@@ -1439,6 +1439,19 @@ ORDER BY json_extract(c.data,'$.updatedAt') DESC, c.rowid DESC LIMIT ?4`, agentI
 		}
 		respond(w, map[string]bool{"accepted": true}, a.Stop(r.Context(), id))
 	})
+	mux.HandleFunc("POST /runs/{id}/finish-waiting", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireOperatorAuth(w, r, requireExec, "Run commands require a local operator") {
+			return
+		}
+		id := r.PathValue("id")
+		if !s.requireOperatorWriteApproval(w, r, app.CLIAccessAction{
+			Title:  "Finish waiting on background commands",
+			Detail: fmt.Sprintf("Finish waiting on run %s", id),
+		}) {
+			return
+		}
+		respond(w, map[string]bool{"accepted": true}, a.FinishWaiting(r.Context(), id))
+	})
 	mux.HandleFunc("POST /runs/{id}/pause", func(w http.ResponseWriter, r *http.Request) {
 		if !s.requireOperatorAuth(w, r, requireExec, "Run commands require a local operator") {
 			return

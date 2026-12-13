@@ -55,6 +55,7 @@ type acpRuntime struct {
 	disabledSkills     []string
 	commandUpdate         chan struct{}
 	background            *antigravityBackground
+	orphanedBackground    bool
 	promptReplyOpen       bool
 	pendingSteerID        string
 	pendingSteerWaitUsage bool
@@ -597,6 +598,7 @@ func (c *acpRuntime) resetTurnState(config model.Provider, sink Sink, assets, ru
 	c.runID = runID
 	c.active = false
 	c.modeTouched = false
+	c.orphanedBackground = false
 	c.promptStarted = nil
 	c.compacted = false
 	c.items = map[string]model.Item{}
@@ -769,8 +771,10 @@ func runACP(ctx context.Context, in Input, sink Sink) (err error) {
 		stopWatch()
 		c.mu.Lock()
 		modeTouched := c.modeTouched
+		orphaned := c.orphanedBackground
+		session := c.session
 		c.mu.Unlock()
-		if poolEnabled && canPark && err == nil && ctx.Err() == nil && !interrupted.Load() && !modeTouched && res.nativeID != "" && res.alive() {
+		if poolEnabled && canPark && err == nil && ctx.Err() == nil && !interrupted.Load() && !modeTouched && !orphaned && res.nativeID != "" && res.alive() {
 			c.mu.Lock()
 			c.active = false
 			c.sink = nil
@@ -783,6 +787,24 @@ func runACP(ctx context.Context, in Input, sink Sink) (err error) {
 			}
 			defaultRuntimePool.park(stateDir, in.Session.ID, res)
 			return
+		}
+		if orphaned {
+			c.mu.Lock()
+			c.active = false
+			c.sink = nil
+			c.mu.Unlock()
+			if c.conn != nil && session != "" {
+				cancelCtx, stopCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+				_ = c.conn.SendNotification(cancelCtx, "session/cancel", acp.CancelNotification{SessionId: session})
+				stopCancel()
+				timer := time.NewTimer(200 * time.Millisecond)
+				select {
+				case <-c.conn.Done():
+				case <-c.process.Done:
+				case <-timer.C:
+				}
+				timer.Stop()
+			}
 		}
 		res.close()
 	}()
@@ -1000,6 +1022,7 @@ func runACP(ctx context.Context, in Input, sink Sink) (err error) {
 			c.mu.Lock()
 			c.background.probe = sessionDB.watchBackground()
 			c.background.childProbe = sessionDB.watchSubagents(native)
+			c.background.commandProbe = sessionDB.watchCommands(native)
 			c.mu.Unlock()
 		}
 	}

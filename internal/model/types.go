@@ -1124,6 +1124,7 @@ type Run struct {
 	// An empty ID records a continuation whose delivery has yet to be confirmed.
 	NativeTurnID          *string             `json:"nativeTurnId,omitempty"`
 	CanPause              bool                `json:"canPause,omitempty"`
+	CanFinishWaiting      bool                `json:"canFinishWaiting,omitempty"`
 	CanSteer              bool                `json:"canSteer,omitempty"`
 	SteerPending          bool                `json:"steerPending,omitempty"`
 	PauseRequested        bool                `json:"pauseRequested,omitempty"`

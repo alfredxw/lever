@@ -167,7 +167,7 @@ func (a *App) ApplyPeer(ctx context.Context, scope model.SharedScope, i p.Intent
 			return tx.QueryRow("SELECT id FROM requests WHERE id=? AND chat_id=?", i.RequestID, chat.ID).Scan(&id)
 		case "cancel_request_timeout":
 			return tx.QueryRow("SELECT id FROM requests WHERE id=? AND chat_id=?", i.RequestID, chat.ID).Scan(&id)
-		case "allow_run", "set_permission", "stop", "resolve_unknown", "retry", "resume", "pause", "queue_action":
+		case "allow_run", "set_permission", "stop", "finish_waiting", "resolve_unknown", "retry", "resume", "pause", "queue_action":
 			return tx.QueryRow("SELECT id FROM runs WHERE id=? AND chat_id=?", i.RunID, chat.ID).Scan(&id)
 		case "resume_queue":
 			return tx.QueryRow("SELECT id FROM sessions WHERE id=? AND chat_id=?", i.SessionID, chat.ID).Scan(&id)
@@ -206,6 +206,8 @@ func (a *App) ApplyPeer(ctx context.Context, scope model.SharedScope, i p.Intent
 		err = a.Pause(ctx, i.RunID)
 	case "stop":
 		err = a.Stop(ctx, i.RunID)
+	case "finish_waiting":
+		err = a.FinishWaiting(ctx, i.RunID)
 	case "allow_run":
 		allow := true
 		if i.AllowApprovals != nil {

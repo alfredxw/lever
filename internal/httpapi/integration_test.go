@@ -413,7 +413,7 @@ func TestComposerRuntimeAndAttachments(t *testing.T) {
 	command.CommandID = app.ID()
 	command.Text = "[wire] change model"
 	command.Selection.Model = "gpt-review"
-	command.Selection.Effort = "low"
+	command.Selection.Effort = "persistent"
 	command.AttachmentIDs = nil
 	var second model.Run
 	f.request("POST", "/messages", command, 200, &second)
@@ -422,6 +422,13 @@ func TestComposerRuntimeAndAttachments(t *testing.T) {
 	if v2["native"] != value["native"] || v2["tier"] != "default" || v2["model"] != "gpt-review" {
 		t.Fatal("model switch reset session or retained Fast", v2)
 	}
+	if v2["effort"] != "persistent" || second.Selection.Effort != "persistent" {
+		t.Fatal("Codex did not preserve persistent effort", v2, second.Selection)
+	}
+	f.request("POST", "/messages", model.SendInput{
+		CommandID: app.ID(), ChatID: chat.ID, Operation: "main", Text: "invalid claude effort",
+		Selection: &model.Selection{Provider: "claude", Model: "default", Effort: "persistent"},
+	}, 400, nil)
 	command.CommandID = app.ID()
 	command.Text = "[wire] enable ultrafast"
 	command.Selection = &model.Selection{Provider: "codex", Model: "gpt-review", Effort: "high", Speed: model.SpeedUltrafast}

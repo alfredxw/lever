@@ -836,3 +836,201 @@ func TestAntigravitySessionDBBackgroundProbe(t *testing.T) {
 		t.Fatalf("read high-priority message should return to idle, got %v", got)
 	}
 }
+
+func TestAntigravityBackgroundCommandProbeSilenceAndLiveness(t *testing.T) {
+	t.Run("pre-boundary silent orphan expires after grace while active log stays alive", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var rgLogTime time.Time
+			var buildSize atomic.Int64
+			var buildLogTime atomic.Int64
+
+			peer := startConfiguredAntigravityPrompt(t, func(context.Context) antigravityProbeState {
+				return antigravityProbeIdle
+			}, func(rt *acpRuntime, _ *recordingSink) <-chan struct{} {
+				rt.background.commandProbe = func(_ context.Context, ids []string) map[string]antigravityCommandStatus {
+					out := map[string]antigravityCommandStatus{}
+					for _, id := range ids {
+						switch id {
+						case "hung-rg":
+							out[id] = antigravityCommandStatus{hasLog: true, logSize: 575, logModTime: rgLogTime}
+						case "build":
+							out[id] = antigravityCommandStatus{
+								hasLog:     true,
+								logSize:    buildSize.Load(),
+								logModTime: time.Unix(0, buildLogTime.Load()),
+							}
+						}
+					}
+					return out
+				}
+				return nil
+			})
+
+			peer.command("hung-rg", "in_progress", false)
+			rgLogTime = time.Now()
+			// Agent moves on for 8 minutes while hung-rg writes nothing.
+			time.Sleep(8 * time.Minute)
+			peer.command("build", "in_progress", false)
+			buildSize.Store(100)
+			buildLogTime.Store(time.Now().UnixNano())
+			peer.update(object{"sessionUpdate": "agent_message_chunk", "content": object{"type": "text", "text": "Implementation done; build still running."}})
+			peer.usage()
+			peer.endPrompt()
+			peer.checkRunning()
+
+			// After grace, hung-rg is expired as unknown, while build keeps running because its log grows.
+			for range 3 {
+				time.Sleep(antigravityCommandPollInterval)
+				buildSize.Add(200)
+				buildLogTime.Store(time.Now().UnixNano())
+			}
+			peer.checkRunning()
+			if got := peer.sink.byID["tool-hung-rg"].Status; got != "unknown" {
+				t.Fatalf("expected silent hung-rg released as unknown, got %q", got)
+			}
+			if got := peer.sink.byID["tool-build"].Status; got != "running" {
+				t.Fatalf("expected active build still running, got %q", got)
+			}
+			if !peer.runtime.orphanedBackground {
+				t.Fatal("expected orphanedBackground set after silent orphan release")
+			}
+
+			// Active log growth keeps build alive even past the 30m fallback hold window.
+			for range 7 {
+				time.Sleep(antigravityCommandSilentTimeout - time.Minute)
+				buildSize.Add(100)
+				buildLogTime.Store(time.Now().UnixNano())
+				peer.checkRunning()
+			}
+
+			peer.exitCommand("build")
+			peer.update(object{"sessionUpdate": "agent_message_chunk", "content": object{"type": "text", "text": "Build passed."}})
+			peer.usage()
+			peer.settle()
+			peer.checkResult(nil)
+		})
+	})
+
+	t.Run("native DB terminal command releases hold without ACP update", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			peer := startConfiguredAntigravityPrompt(t, func(context.Context) antigravityProbeState {
+				return antigravityProbeIdle
+			}, func(rt *acpRuntime, _ *recordingSink) <-chan struct{} {
+				rt.background.commandProbe = func(_ context.Context, ids []string) map[string]antigravityCommandStatus {
+					out := map[string]antigravityCommandStatus{}
+					for _, id := range ids {
+						out[id] = antigravityCommandStatus{done: true, terminalStatus: "completed"}
+					}
+					return out
+				}
+				return nil
+			})
+			peer.command("missed-exit", "in_progress", false)
+			peer.update(object{"sessionUpdate": "agent_message_chunk", "content": object{"type": "text", "text": "All done."}})
+			peer.usage()
+			peer.endPrompt()
+			peer.checkRunning()
+
+			time.Sleep(antigravityCommandPollInterval + antigravitySettleTimeout)
+			peer.checkResult(nil)
+			if got := peer.sink.byID["tool-missed-exit"].Status; got != "completed" {
+				t.Fatalf("expected terminal DB status applied, got %q", got)
+			}
+			if peer.runtime.orphanedBackground {
+				t.Fatal("naturally completed DB step should not mark orphanedBackground")
+			}
+		})
+	})
+}
+
+func TestAntigravityBackgroundManualFinishWaiting(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		peer := startAntigravityPrompt(t)
+		peer.command("hung-rg", "in_progress", false)
+		peer.usage()
+		peer.endPrompt()
+		peer.checkRunning()
+
+		// No post-tool reply yet -> FinishWaiting must stay disabled.
+		if fn := peer.sink.getFinishWaiting(); fn != nil {
+			t.Fatal("expected finishWaiting disabled before any post-tool reply")
+		}
+
+		// Once a post-tool reply is settled, FinishWaiting becomes available.
+		peer.update(object{"sessionUpdate": "agent_message_chunk", "content": object{"type": "text", "text": "All builds passed."}})
+		peer.usage()
+		peer.checkRunning()
+		fn := peer.sink.getFinishWaiting()
+		if fn == nil {
+			t.Fatal("expected finishWaiting enabled after post-tool reply")
+		}
+		if err := fn(); err != nil {
+			t.Fatalf("finishWaiting returned error: %v", err)
+		}
+		peer.checkResult(nil)
+
+		if peer.sink.getFinishWaiting() != nil {
+			t.Fatal("expected finishWaiting cleared after exit")
+		}
+		if !peer.runtime.orphanedBackground {
+			t.Fatal("expected orphanedBackground marked so runtime process closes instead of parking")
+		}
+		if got := peer.sink.byID["tool-hung-rg"].Status; got != "interrupted" {
+			t.Fatalf("expected manually released background command marked interrupted, got %q", got)
+		}
+		last := peer.sink.items[len(peer.sink.items)-1]
+		if last.Text != "All builds passed." || last.Status != "completed" || last.Phase != model.ItemPhaseFinal {
+			t.Fatalf("expected completed final reply preserved: %+v", last)
+		}
+	})
+}
+
+func TestAntigravitySessionDBCommandProbe(t *testing.T) {
+	geminiHome := t.TempDir()
+	t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", "")
+	t.Setenv("GEMINI_HOME", geminiHome)
+	dbPath := filepath.Join(geminiHome, "antigravity-cli", "conversations", "sess-cmd.db")
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0700); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`PRAGMA journal_mode=WAL; CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB);`); err != nil {
+		t.Fatal(err)
+	}
+
+	config := model.Provider{ID: "antigravity", Type: "antigravity", Command: "agy"}
+	sessionDB := openAntigravitySessionDB(context.Background(), config, "sess-cmd")
+	probe := sessionDB.watchCommands("sess-cmd")
+	if probe == nil {
+		t.Fatal("expected command probe")
+	}
+
+	tasksDir := filepath.Join(geminiHome, "antigravity-cli", "brain", "sess-cmd", ".system_generated", "tasks")
+	if err := os.MkdirAll(tasksDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	logPath := filepath.Join(tasksDir, "task-10.log")
+	if err := os.WriteFile(logPath, []byte("initial output\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	metaRun := encodeTestToolMetadata("call_run", "run_command", `{"CommandLine":"rg foo"}`)
+	metaCancel := encodeTestToolMetadata("call_cancel", "run_command", `{"CommandLine":"rg bar"}`)
+	if _, err := db.Exec(`INSERT INTO steps(idx, step_type, status, metadata) VALUES (10, 132, 2, ?), (11, 132, 6, ?)`, metaRun, metaCancel); err != nil {
+		t.Fatal(err)
+	}
+
+	got := probe(context.Background(), []string{"call_run", "call_cancel", "call_missing"})
+	if st := got["call_run"]; st.done || !st.hasLog || st.logSize != int64(len("initial output\n")) || st.logModTime.IsZero() {
+		t.Fatalf("unexpected running command probe: %+v", st)
+	}
+	if st := got["call_cancel"]; !st.done || st.terminalStatus != "interrupted" {
+		t.Fatalf("unexpected canceled command probe: %+v", st)
+	}
+	if _, exists := got["call_missing"]; exists {
+		t.Fatalf("expected missing call omitted (fail-open), got %+v", got["call_missing"])
+	}
+}

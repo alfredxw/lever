@@ -2536,6 +2536,7 @@ export interface Run {
    */
   nativeTurnId?: string;
   canPause?: boolean;
+  canFinishWaiting?: boolean;
   canSteer?: boolean;
   steerPending?: boolean;
   pauseRequested?: boolean;

@@ -231,7 +231,7 @@ func (a *App) restartSuspendedFreshLocked(runID string) error {
 		profile = agent.Profile
 		run.Status, run.Error, run.FinishedAt = "starting", "", ""
 		run.Items, run.StepCount = []model.Item{}, 0
-		run.NativeTurnID, run.CanPause = nil, false
+		run.NativeTurnID, run.CanPause, run.CanFinishWaiting = nil, false, false
 		run.ResumeAfterShutdown = false
 		if err := initRunSteerState(tx, &run, session, config); err != nil {
 			return err

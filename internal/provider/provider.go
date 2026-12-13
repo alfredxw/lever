@@ -32,6 +32,10 @@ var ErrPaused = errors.New("execution paused")
 // A native rejection confirms this input was not accepted, so it may be queued.
 var ErrSteerRejected = errors.New("runtime rejected steering message")
 
+// ErrNotWaitingBackground indicates the turn is not currently parked waiting
+// only on background commands after a reply.
+var ErrNotWaitingBackground = errors.New("not waiting on background commands")
+
 // ManagedMCPServer is a resolved Lever-managed MCP server (including secrets)
 // injected into provider runtimes for a single execution.
 type ManagedMCPServer struct {
@@ -217,6 +221,7 @@ type Sink interface {
 	TurnDiff(string) error
 	Ask(context.Context, model.Request) (model.Answer, error)
 	EnablePermissionChanges(func(context.Context, string) error)
+	SetFinishWaiting(func() error)
 	SetSteerState(SteerState) error
 	SetIdleExempt(bool)
 	NextSteer() (*Input, error)
