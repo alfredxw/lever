@@ -445,12 +445,14 @@ struct RunTurnView: View, Equatable {
                                     QuotedMessageBannerView(quote: q, isOnUserBubble: true)
                                 }
                                 if !userText.isEmpty {
-                                    MarkdownTextView(
-                                        text: userText,
-                                        foreground: LeverTheme.userBubbleInk,
-                                        isUserBubble: true,
-                                        enableTextMenu: false
-                                    )
+                                    CollapsibleUserBubbleContent(messageId: run.id) {
+                                        MarkdownTextView(
+                                            text: userText,
+                                            foreground: LeverTheme.userBubbleInk,
+                                            isUserBubble: true,
+                                            enableTextMenu: false
+                                        )
+                                    }
                                 }
                             }
                                 .padding(.horizontal, 14)
@@ -666,13 +668,15 @@ struct RunTurnView: View, Equatable {
                                             AttachmentPreviewViews(attachments: steerAtts, device: device, store: store, alignment: .leading)
                                         }
                                         if !steerText.isEmpty {
-                                            MarkdownTextView(
-                                                text: steerText,
-                                                foreground: LeverTheme.userBubbleInk,
-                                                isUserBubble: true,
-                                                enableTextMenu: false
-                                            )
-                                            .equatable()
+                                            CollapsibleUserBubbleContent(messageId: "\(run.id):\(item.id)") {
+                                                MarkdownTextView(
+                                                    text: steerText,
+                                                    foreground: LeverTheme.userBubbleInk,
+                                                    isUserBubble: true,
+                                                    enableTextMenu: false
+                                                )
+                                                .equatable()
+                                            }
                                                 .padding(.horizontal, 12)
                                                 .padding(.vertical, 8)
                                                 .background(LeverTheme.userBubbleBg)
@@ -2626,6 +2630,172 @@ private struct LiveTopicPreviewTextView: View {
             .font(.system(size: 13))
             .foregroundStyle(LeverTheme.inkSecondary)
             .lineLimit(1)
+    }
+}
+
+/// Environment callback allowing inline HTML previews inside a user bubble to temporarily
+/// suppress auto-collapse while expanded.
+extension EnvironmentValues {
+    @Entry var leverUserBubbleInlinePreviewCountChange: ((Int) -> Void)? = nil
+}
+
+/// Measures a user message body at its natural unconstrained vertical height while clipping
+/// overflowing messages synchronously on frame 1 (preventing UICollectionView cell height bounces).
+private struct CollapsibleUserBubbleLayout: Layout {
+    let collapsed: Bool
+    let maxCollapsedHeight: CGFloat
+    let overflowThreshold: CGFloat
+
+    func sizeThatFits(
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) -> CGSize {
+        guard let subview = subviews.first else { return .zero }
+        let natural = subview.sizeThatFits(
+            ProposedViewSize(width: proposal.width, height: nil)
+        )
+        let overflows = natural.height > overflowThreshold
+        let height = (collapsed && overflows) ? maxCollapsedHeight : natural.height
+        let minWidth: CGFloat = overflows ? 48 : 0
+        let width: CGFloat
+        if let proposedWidth = proposal.width {
+            width = min(proposedWidth, max(natural.width, minWidth))
+        } else {
+            width = max(natural.width, minWidth)
+        }
+        return CGSize(width: width, height: height)
+    }
+
+    func placeSubviews(
+        in bounds: CGRect,
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) {
+        guard let subview = subviews.first else { return }
+        let natural = subview.sizeThatFits(
+            ProposedViewSize(width: bounds.width, height: nil)
+        )
+        subview.place(
+            at: bounds.origin,
+            anchor: .topLeading,
+            proposal: ProposedViewSize(width: bounds.width, height: natural.height)
+        )
+    }
+}
+
+/// Auto-collapses long sent user messages (~6 visible lines) with a smooth bottom fade into
+/// `LeverTheme.userBubbleBg` and a bottom-right capsule chevron button to expand/collapse.
+struct CollapsibleUserBubbleContent<Content: View>: View {
+    let messageId: String
+    var maxCollapsedHeight: CGFloat = 136
+    var overflowTolerance: CGFloat = 36
+    var fadeHeight: CGFloat = 56
+    @ViewBuilder let content: () -> Content
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.leverTimelineBeginInlineResize) private var beginInlineResize
+
+    @State private var isExpanded = false
+    @State private var isOverflowing = false
+    @State private var activeInlinePreviewCount = 0
+
+    private var overflowThreshold: CGFloat {
+        maxCollapsedHeight + overflowTolerance
+    }
+
+    private var canCollapse: Bool {
+        isOverflowing && activeInlinePreviewCount <= 0
+    }
+
+    private var isCollapsed: Bool {
+        canCollapse && !isExpanded
+    }
+
+    var body: some View {
+        VStack(alignment: .trailing, spacing: 0) {
+            CollapsibleUserBubbleLayout(
+                collapsed: !isExpanded && activeInlinePreviewCount <= 0,
+                maxCollapsedHeight: maxCollapsedHeight,
+                overflowThreshold: overflowThreshold
+            ) {
+                content()
+                    .onGeometryChange(for: Bool.self) { proxy in
+                        proxy.size.height > overflowThreshold
+                    } action: { overflows in
+                        if isOverflowing != overflows {
+                            isOverflowing = overflows
+                        }
+                    }
+            }
+            .clipped()
+            .contentShape(Rectangle())
+            .overlay(alignment: .bottom) {
+                if isCollapsed {
+                    LinearGradient(
+                        stops: [
+                            .init(color: LeverTheme.userBubbleBg.opacity(0), location: 0.0),
+                            .init(color: LeverTheme.userBubbleBg.opacity(0.45), location: 0.42),
+                            .init(color: LeverTheme.userBubbleBg.opacity(0.88), location: 0.78),
+                            .init(color: LeverTheme.userBubbleBg, location: 1.0),
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .frame(height: fadeHeight)
+                    .allowsHitTesting(false)
+                }
+            }
+            .overlay(alignment: .bottomTrailing) {
+                if isCollapsed {
+                    toggleButton
+                }
+            }
+
+            if canCollapse && isExpanded {
+                toggleButton
+                    .padding(.top, 6)
+            }
+        }
+        .environment(\.leverUserBubbleInlinePreviewCountChange) { delta in
+            let next = max(0, activeInlinePreviewCount + delta)
+            if next != activeInlinePreviewCount {
+                activeInlinePreviewCount = next
+            }
+        }
+        .onChange(of: messageId) { _, _ in
+            isExpanded = false
+            activeInlinePreviewCount = 0
+        }
+    }
+
+    private var toggleButton: some View {
+        let pillFill = LeverTheme.userBubbleInk.opacity(colorScheme == .dark ? 0.10 : 0.18)
+        let pillBorder = LeverTheme.userBubbleInk.opacity(colorScheme == .dark ? 0.14 : 0.16)
+        let iconColor = LeverTheme.userBubbleInk.opacity(colorScheme == .dark ? 0.84 : 0.92)
+        return Button {
+            Haptics.light()
+            beginInlineResize()
+            isExpanded.toggle()
+        } label: {
+            Image(systemName: "chevron.down")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(iconColor)
+                .rotationEffect(.degrees(isExpanded ? 180 : 0))
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: isExpanded)
+                .frame(width: 34, height: 22)
+                .background(Capsule().fill(pillFill))
+                .overlay(Capsule().strokeBorder(pillBorder, lineWidth: 0.5))
+                .padding(.top, 8)
+                .padding(.leading, 8)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.top, -8)
+        .padding(.leading, -8)
+        .accessibilityLabel(isExpanded ? L("收起消息", "Collapse message") : L("展开完整消息", "Expand full message"))
     }
 }
 

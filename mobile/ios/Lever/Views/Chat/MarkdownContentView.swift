@@ -957,6 +957,125 @@ private enum DirectMarkdownBuilder {
     }
 }
 
+/// Crisp monochrome wrap-text icon matching Desktop's Lucide `WrapText` glyph.
+struct CodeBlockWrapIcon: Shape {
+    func path(in rect: CGRect) -> Path {
+        let sx = rect.width / 24.0
+        let sy = rect.height / 24.0
+        func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+            CGPoint(x: rect.minX + x * sx, y: rect.minY + y * sy)
+        }
+        var p = Path()
+        p.move(to: pt(3, 5))
+        p.addLine(to: pt(21, 5))
+
+        p.move(to: pt(3, 12))
+        p.addLine(to: pt(17.5, 12))
+        p.addArc(
+            center: pt(17.5, 15.5),
+            radius: 3.5 * min(sx, sy),
+            startAngle: .degrees(-90),
+            endAngle: .degrees(90),
+            clockwise: false
+        )
+        p.addLine(to: pt(13, 19))
+
+        p.move(to: pt(16, 16))
+        p.addLine(to: pt(13, 19))
+        p.addLine(to: pt(16, 22))
+
+        p.move(to: pt(3, 19))
+        p.addLine(to: pt(9, 19))
+        return p
+    }
+}
+
+struct CodeBlockWrapToggleButton: View {
+    @Binding var isWrapped: Bool
+    var onBeforeToggle: (() -> Void)? = nil
+
+    var body: some View {
+        Button {
+            Haptics.light()
+            onBeforeToggle?()
+            isWrapped.toggle()
+        } label: {
+            HStack(spacing: 3.5) {
+                CodeBlockWrapIcon()
+                    .stroke(style: StrokeStyle(lineWidth: 1.35, lineCap: .round, lineJoin: .round))
+                    .frame(width: 11.5, height: 11.5)
+                Text(L("换行", "Wrap"))
+                    .font(.system(size: 11, weight: isWrapped ? .semibold : .medium))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(isWrapped ? LeverTheme.inkPrimary : LeverTheme.inkSecondary)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2.5)
+            .background(
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .fill(isWrapped ? LeverTheme.glassControlFill : .clear)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+        .accessibilityLabel(isWrapped ? L("关闭自动换行", "Disable word wrap") : L("开启自动换行", "Enable word wrap"))
+        .accessibilityValue(isWrapped ? L("已开启", "On") : L("已关闭", "Off"))
+        .accessibilityAddTraits(isWrapped ? [.isButton, .isSelected] : .isButton)
+    }
+}
+
+private struct CodeBlockHeaderBar: View {
+    let language: String
+    @Binding var wrapLines: Bool
+    let copied: Bool
+    var onBeforeWrapToggle: (() -> Void)? = nil
+    let onCopy: () -> Void
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Text(language)
+                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                .foregroundStyle(LeverTheme.inkTertiary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+            Spacer(minLength: 4)
+            CodeBlockWrapToggleButton(
+                isWrapped: $wrapLines,
+                onBeforeToggle: onBeforeWrapToggle
+            )
+            Button(action: onCopy) {
+                HStack(spacing: 4) {
+                    Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                        .font(.system(size: 10.5, weight: .medium))
+                    Text(copied ? L("已复制", "Copied") : L("复制", "Copy"))
+                        .font(.system(size: 11, weight: .medium))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(copied ? LeverTheme.runningEmerald : LeverTheme.inkSecondary)
+                .padding(.vertical, 2.5)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .fixedSize()
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 5)
+        .background(LeverTheme.surfacePill.opacity(0.68))
+    }
+}
+
+private struct CodeBlockWrapDidChangeKey: EnvironmentKey {
+    static let defaultValue: (() -> Void)? = nil
+}
+
+private extension EnvironmentValues {
+    var leverCodeBlockWrapDidChange: (() -> Void)? {
+        get { self[CodeBlockWrapDidChangeKey.self] }
+        set { self[CodeBlockWrapDidChangeKey.self] = newValue }
+    }
+}
+
 private struct DirectCodeBlockCard: View, Equatable {
     let language: String
     let code: String
@@ -964,7 +1083,9 @@ private struct DirectCodeBlockCard: View, Equatable {
     var allowInlineSelection: Bool = false
     var prebuiltCodeKey: String? = nil
     var prebuiltAttributedCode: SendableAttributedString? = nil
+    @Environment(\.leverTimelineBeginInlineResize) private var beginInlineResize
     @State private var copied = false
+    @State private var wrapLines = false
 
     static func == (lhs: DirectCodeBlockCard, rhs: DirectCodeBlockCard) -> Bool {
         lhs.language == rhs.language
@@ -976,66 +1097,37 @@ private struct DirectCodeBlockCard: View, Equatable {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Text(language)
-                    .font(.system(size: 11, weight: .medium, design: .monospaced))
-                    .foregroundStyle(LeverTheme.inkTertiary)
-                Spacer()
-                Button {
+            CodeBlockHeaderBar(
+                language: language,
+                wrapLines: $wrapLines,
+                copied: copied,
+                onBeforeWrapToggle: {
+                    beginInlineResize()
+                },
+                onCopy: {
                     UIPasteboard.general.string = code
                     Haptics.light()
                     copied = true
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
                         copied = false
                     }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                            .font(.system(size: 10.5, weight: .medium))
-                        Text(copied ? L("已复制", "Copied") : L("复制", "Copy"))
-                            .font(.system(size: 11, weight: .medium))
-                    }
-                    .foregroundStyle(copied ? LeverTheme.runningEmerald : LeverTheme.inkSecondary)
                 }
-                .buttonStyle(.plain)
-            }
-            .padding(.horizontal, 11)
-            .padding(.vertical, 7)
-            .background(LeverTheme.surfacePill.opacity(0.68))
+            )
 
             Rectangle()
                 .fill(LeverTheme.hairline)
                 .frame(height: 0.5)
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                if allowInlineSelection, !code.isEmpty {
-                    let entry: (key: String, text: NSAttributedString) = {
-                        if let prebuiltCodeKey, let prebuiltAttributedCode {
-                            return (prebuiltCodeKey, prebuiltAttributedCode.value)
-                        }
-                        return InlineMarkdownBlockCache.shared.codeAttributed(code: code)
-                    }()
-                    InlineSelectableTextView(
-                        cacheKey: entry.key,
-                        attributedText: entry.text,
-                        isUserBubble: false,
-                        wrapsLines: false,
-                        shrinkToFitWidth: true,
-                        copyWholeActionTitle: L("复制代码", "Copy Code"),
-                        copyWholeTextOverride: code
-                    )
-                    .padding(11)
-                } else {
-                    Text(verbatim: code)
-                        .font(.system(size: 12.6, design: .monospaced))
-                        .lineSpacing(12.6 * 0.24)
-                        .foregroundStyle(LeverTheme.inkPrimary)
-                        .multilineTextAlignment(.leading)
-                        .padding(11)
+            if wrapLines {
+                codeBody(wrapped: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    codeBody(wrapped: false)
                 }
+                .fixedSize(horizontal: false, vertical: true)
+                .clipped()
             }
-            .fixedSize(horizontal: false, vertical: true)
-            .clipped()
         }
         .background(isUserBubble ? LeverTheme.surfaceElevated : LeverTheme.surfaceInset)
         .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
@@ -1043,6 +1135,37 @@ private struct DirectCodeBlockCard: View, Equatable {
             RoundedRectangle(cornerRadius: 11, style: .continuous)
                 .strokeBorder(LeverTheme.hairlineStrong, lineWidth: 0.5)
         )
+    }
+
+    @ViewBuilder
+    private func codeBody(wrapped: Bool) -> some View {
+        if allowInlineSelection, !code.isEmpty {
+            let entry: (key: String, text: NSAttributedString) = {
+                if let prebuiltCodeKey, let prebuiltAttributedCode {
+                    return (prebuiltCodeKey, prebuiltAttributedCode.value)
+                }
+                return InlineMarkdownBlockCache.shared.codeAttributed(code: code)
+            }()
+            InlineSelectableTextView(
+                cacheKey: entry.key,
+                attributedText: entry.text,
+                isUserBubble: false,
+                wrapsLines: wrapped,
+                shrinkToFitWidth: !wrapped,
+                copyWholeActionTitle: L("复制代码", "Copy Code"),
+                copyWholeTextOverride: code
+            )
+            .padding(11)
+        } else {
+            Text(verbatim: code)
+                .font(.system(size: 12.6, design: .monospaced))
+                .lineSpacing(12.6 * 0.24)
+                .foregroundStyle(LeverTheme.inkPrimary)
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: !wrapped, vertical: true)
+                .frame(maxWidth: wrapped ? .infinity : nil, alignment: .leading)
+                .padding(11)
+        }
     }
 }
 
@@ -1357,6 +1480,7 @@ private struct SingleChunkMarkdownView: View {
     var forceStructuredText: Bool = false
     @State private var prepared: PreparedMarkdown?
     @State private var containerWidth: CGFloat = 0
+    @State private var hasDynamicCodeWrap = false
     @State private var streamCoordinator = StreamingMarkdownCoordinator()
     @Environment(\.leverMarkdownMedia) private var media
     private static let emptyEmojiLoader = MarkdownMediaLoader()
@@ -1456,20 +1580,23 @@ private struct SingleChunkMarkdownView: View {
                         .equatable()
                         .modifier(StreamingFallbackEditMenuModifier(text: text, isUserBubble: isUserBubble, isStreaming: streaming))
                 } else {
-                    let reservedHeight = (!streaming && !forceStructuredText && containerWidth > 0)
+                    let reservedHeight = (!streaming && !forceStructuredText && !hasDynamicCodeWrap && containerWidth > 0)
                         ? MarkdownHeightCache.shared.height(for: text, isUserBubble: isUserBubble, width: containerWidth)
                         : nil
                     StructuredText(current.source, parser: current)
                         .textual.imageAttachmentLoader(media)
                         .textual.emojiAttachmentLoader(Self.emptyEmojiLoader)
                         .textual.highlighterTheme(Self.theme)
+                        .environment(\.leverCodeBlockWrapDidChange) {
+                            hasDynamicCodeWrap = true
+                        }
                         .frame(minHeight: reservedHeight, alignment: .topLeading)
                         .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
                             guard !streaming && !forceStructuredText else { return }
                             if abs(containerWidth - size.width) > 1 {
                                 containerWidth = size.width
                             }
-                            if size.width > 10 && size.height > 8 {
+                            if !hasDynamicCodeWrap && size.width > 10 && size.height > 8 {
                                 MarkdownHeightCache.shared.record(size.height, for: text, isUserBubble: isUserBubble, width: size.width)
                             }
                         }
@@ -2495,7 +2622,8 @@ private final class EditMenuAnchorUIView: UIView, UIGestureRecognizerDelegate, U
         var current: UIView? = view
         while let candidate = current {
             if candidate === attachedContainer { break }
-            if candidate is UIControl || candidate is UITextView || candidate is UITextField {
+            // Textual uses a custom UITextInput for selection inside scrollable tables.
+            if candidate is UIControl || candidate is UITextInput {
                 return true
             }
             if NSStringFromClass(type(of: candidate)).hasPrefix("WK") {
@@ -4205,6 +4333,7 @@ private struct InlineSelectableTextView: UIViewRepresentable {
             coordinator.lastWrapsLines = wrapsLines
             configureWrapping(on: textView)
             coordinator.invalidateMeasuredSize()
+            textView.invalidateIntrinsicContentSize()
         }
 
         if coordinator.lastCacheKey != cacheKey || textView.currentContentKey != cacheKey {
@@ -4298,6 +4427,7 @@ private struct InlineSelectableTextView: UIViewRepresentable {
             return hit
         }
 
+        configureWrapping(on: uiView)
         let fit = uiView.sizeThatFits(
             CGSize(width: proposedWidth, height: CGFloat.greatestFiniteMagnitude)
         )
@@ -4321,7 +4451,7 @@ private struct InlineSelectableTextView: UIViewRepresentable {
         textView.textContainer.widthTracksTextView = wrapsLines
         if wrapsLines {
             textView.textContainer.size = CGSize(
-                width: 0,
+                width: textView.bounds.width > 0 ? textView.bounds.width : 0,
                 height: CGFloat.greatestFiniteMagnitude
             )
         } else {
@@ -4330,6 +4460,10 @@ private struct InlineSelectableTextView: UIViewRepresentable {
                 height: CGFloat.greatestFiniteMagnitude
             )
         }
+        textView.layoutManager.textContainerChangedGeometry(textView.textContainer)
+        textView.invalidateIntrinsicContentSize()
+        textView.setNeedsLayout()
+        textView.setNeedsDisplay()
     }
 
     private func applyTheme(to textView: InlineSelectableUITextView) {
@@ -4729,6 +4863,7 @@ private struct InlineSelectableFallbackBlockView: View {
     @Environment(\.leverMarkdownMenuContext) private var menuContext
     @Environment(\.leverTimelineBeginInlineResize) private var beginInlineResize
     @State private var containerWidth: CGFloat = 0
+    @State private var hasDynamicCodeWrap = false
     @State private var isSelectingInline = false
     @State private var initialSelectAll = false
     @State private var fallbackAttributed: NSAttributedString?
@@ -4781,20 +4916,24 @@ private struct InlineSelectableFallbackBlockView: View {
                 }
             }
         } else {
-            let reservedHeight = containerWidth > 0
+            let reservedHeight = (!hasDynamicCodeWrap && containerWidth > 0)
                 ? MarkdownHeightCache.shared.height(for: cacheKey, isUserBubble: isUserBubble, width: containerWidth)
                 : nil
             let copyText = (menuContext?.messageText.isEmpty == false) ? menuContext!.messageText : plainFallback
             StructuredText(prepared.source, parser: prepared)
+                .textual.tableStyle(LeverTableStyle(isUserBubble: isUserBubble, selectable: true))
                 .textual.imageAttachmentLoader(media)
                 .textual.emojiAttachmentLoader(emptyEmojiLoader)
                 .textual.highlighterTheme(theme)
+                .environment(\.leverCodeBlockWrapDidChange) {
+                    hasDynamicCodeWrap = true
+                }
                 .frame(minHeight: reservedHeight, alignment: .topLeading)
                 .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
                     if abs(containerWidth - size.width) > 1 {
                         containerWidth = size.width
                     }
-                    if size.width > 10 && size.height > 8 {
+                    if !hasDynamicCodeWrap && size.width > 10 && size.height > 8 {
                         MarkdownHeightCache.shared.record(size.height, for: cacheKey, isUserBubble: isUserBubble, width: size.width)
                     }
                 }
@@ -4924,51 +5063,57 @@ struct LeverCodeBlockStyle: StructuredText.CodeBlockStyle {
 private struct LeverCodeBlockBody: View {
     let configuration: StructuredText.CodeBlockStyleConfiguration
     let isUserBubble: Bool
+    @Environment(\.leverTimelineBeginInlineResize) private var beginInlineResize
+    @Environment(\.leverCodeBlockWrapDidChange) private var onCodeBlockWrapDidChange
     @State private var copied = false
+    @State private var wrapLines = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Text(languageLabel)
-                    .font(.system(size: 11, weight: .medium, design: .monospaced))
-                    .foregroundStyle(LeverTheme.inkTertiary)
-                Spacer()
-                Button {
+            CodeBlockHeaderBar(
+                language: languageLabel,
+                wrapLines: $wrapLines,
+                copied: copied,
+                onBeforeWrapToggle: {
+                    onCodeBlockWrapDidChange?()
+                    beginInlineResize()
+                },
+                onCopy: {
                     configuration.codeBlock.copyToPasteboard()
                     Haptics.light()
                     copied = true
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
                         copied = false
                     }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                            .font(.system(size: 10.5, weight: .medium))
-                        Text(copied ? L("已复制", "Copied") : L("复制", "Copy"))
-                            .font(.system(size: 11, weight: .medium))
-                    }
-                    .foregroundStyle(copied ? LeverTheme.runningEmerald : LeverTheme.inkSecondary)
                 }
-                .buttonStyle(.plain)
-            }
-            .padding(.horizontal, 11)
-            .padding(.vertical, 7)
-            .background(LeverTheme.surfacePill.opacity(0.68))
+            )
 
             Rectangle()
                 .fill(LeverTheme.hairline)
                 .frame(height: 0.5)
 
-            MeasuredHorizontalScrollView(showsIndicators: false) { containerWidth in
+            if wrapLines {
                 configuration.label
                     .textual.lineSpacing(.fontScaled(0.24))
                     .textual.fontScale(0.84)
                     .monospaced()
                     .foregroundStyle(LeverTheme.inkPrimary)
                     .multilineTextAlignment(.leading)
-                    .fixedSize(horizontal: true, vertical: true)
-                    .frame(minWidth: containerWidth, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(11)
+            } else {
+                MeasuredHorizontalScrollView(showsIndicators: false) { containerWidth in
+                    configuration.label
+                        .textual.lineSpacing(.fontScaled(0.24))
+                        .textual.fontScale(0.84)
+                        .monospaced()
+                        .foregroundStyle(LeverTheme.inkPrimary)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: true, vertical: true)
+                        .frame(minWidth: containerWidth, alignment: .leading)
+                        .padding(11)
+                }
             }
         }
         .background(isUserBubble ? LeverTheme.surfaceElevated : LeverTheme.surfaceInset)
@@ -4985,17 +5130,12 @@ private struct LeverCodeBlockBody: View {
     }
 }
 
-/// Horizontal scroll container that explicitly binds its outer height to the measured height of
-/// its content. Unlike `Textual.Overflow` (which relies on an inner `Color.clear.frame(minHeight:)`
-/// inside a `ZStack` inside `ScrollView(.horizontal)`), locking `.frame(height: contentHeight)`
-/// directly on the outer `ScrollView(.horizontal)` ensures `BlockVStackLayout`, `VStack`, and
-/// `UIHostingConfiguration` always reserve the exact rendered height after multi-pass cell
-/// wrapping or width updates, preventing tables and code blocks from overlapping following prose.
+/// Overflow keeps selection in scrolling content coordinates. Bind the measured height
+/// to the outer view as well so wrapped rows reserve space in self-sizing timeline cells.
 private struct MeasuredHorizontalScrollView<Content: View>: View {
     let showsIndicators: Bool
     @ViewBuilder let content: (_ containerWidth: CGFloat?) -> Content
 
-    @State private var containerWidth: CGFloat?
     @State private var contentHeight: CGFloat?
 
     init(
@@ -5007,8 +5147,8 @@ private struct MeasuredHorizontalScrollView<Content: View>: View {
     }
 
     var body: some View {
-        ScrollView(.horizontal, showsIndicators: showsIndicators) {
-            content(containerWidth)
+        Overflow { state in
+            content(state.containerWidth)
                 .fixedSize(horizontal: false, vertical: true)
                 .onGeometryChange(for: CGFloat.self, of: \.size.height) { newHeight in
                     let rounded = ceil(newHeight)
@@ -5017,14 +5157,10 @@ private struct MeasuredHorizontalScrollView<Content: View>: View {
                     }
                 }
         }
+        .scrollIndicators(showsIndicators ? .automatic : .hidden, axes: .horizontal)
         .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
         .frame(height: contentHeight, alignment: .top)
         .clipped()
-        .onGeometryChange(for: CGFloat.self, of: \.size.width) { newWidth in
-            if newWidth > 1, abs((containerWidth ?? 0) - newWidth) > 0.5 {
-                containerWidth = newWidth
-            }
-        }
     }
 }
 
@@ -5115,10 +5251,12 @@ struct LeverTableCellStyle: StructuredText.TableCellStyle {
 
 struct LeverTableStyle: StructuredText.TableStyle {
     let isUserBubble: Bool
+    var selectable = false
     private static let borderWidth: CGFloat = 0.5
 
+    @ViewBuilder
     func makeBody(configuration: Configuration) -> some View {
-        MeasuredHorizontalScrollView { containerWidth in
+        let table = MeasuredHorizontalScrollView { containerWidth in
             // Bound individual cells rather than capping total table width so multi-column
             // tables stay readable and scroll horizontally instead of crushing columns.
             // Default to a standard iPhone message column width (~326pt -> 212pt max cell width)
@@ -5160,5 +5298,11 @@ struct LeverTableStyle: StructuredText.TableStyle {
         }
         .textual.tableCellSpacing(horizontal: Self.borderWidth, vertical: Self.borderWidth)
         .textual.blockSpacing(.init(top: 4, bottom: 12))
+
+        if selectable {
+            table.textual.textSelection(.enabled)
+        } else {
+            table
+        }
     }
 }

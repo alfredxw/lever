@@ -318,12 +318,14 @@ struct ComparisonCardView: View {
                             AttachmentPreviewViews(attachments: attachments, device: device, store: store)
                         }
                         if !userText.isEmpty {
-                            MarkdownTextView(
-                                text: userText,
-                                foreground: LeverTheme.userBubbleInk,
-                                isUserBubble: true,
-                                enableTextMenu: false
-                            )
+                            CollapsibleUserBubbleContent(messageId: comparison.id) {
+                                MarkdownTextView(
+                                    text: userText,
+                                    foreground: LeverTheme.userBubbleInk,
+                                    isUserBubble: true,
+                                    enableTextMenu: false
+                                )
+                            }
                                 .padding(.horizontal, 14)
                                 .padding(.vertical, 10)
                                 .background(LeverTheme.userBubbleBg)

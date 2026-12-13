@@ -351,10 +351,6 @@ struct ModelPickerSheetView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 10) {
-                        if !searchFocused && searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            subscriptionLimitsStrip
-                        }
-
                         if let err = refreshError, !err.isEmpty {
                             refreshErrorBanner(err)
                         }
@@ -426,9 +422,12 @@ struct ModelPickerSheetView: View {
                 }
             }
 
-            if !searchFocused && !suppressDockDuringDismiss && hasDockControls {
-                pinnedControlsDock
-                    .transition(.opacity)
+            if !searchFocused && !suppressDockDuringDismiss {
+                pinnedBottomDock(
+                    providers: currentProviders,
+                    activeProvider: currentActiveProvider
+                )
+                .transition(.opacity)
             }
         }
         .animation(suppressDockDuringDismiss ? nil : .easeInOut(duration: 0.16), value: searchFocused)
@@ -784,151 +783,160 @@ struct ModelPickerSheetView: View {
         }
     }
 
-    // MARK: - Compact Subscription Limits Strip (Zero-Height When Unavailable)
+    // MARK: - Compact Subscription Limits Footer (Pinned Bottom, Zero-Height When Unavailable)
 
-    @ViewBuilder
-    private var subscriptionLimitsStrip: some View {
-        TimelineView(.periodic(from: .now, by: 60)) { context in
-            let now = context.date
-            switch activeTab {
-            case .favorites:
-                favoritesLimitsRow(now: now)
-            case .provider(let pid):
-                let tabProv = providers.first(where: { $0.id == pid }) ?? activeProvider
-                let targetId = tabProv?.id ?? pid
-                if let sub = store.subscriptionUsage(
-                    deviceId: deviceId,
-                    providerId: targetId,
-                    providerType: tabProv?.type,
-                    now: now
-                ) {
-                    let windows = sub.liveWindows(at: now)
-                    if !windows.isEmpty {
-                        providerLimitsCard(sub: sub, windows: windows, now: now)
-                    }
+    private enum UsageFooterContent {
+        case favorites([(PeerProviderUsage, UsageWindow, UsageWindowPace)])
+        case provider(sub: PeerProviderUsage, windows: [UsageWindow], isStale: Bool)
+    }
+
+    private func resolveUsageFooter(
+        providers: [ProviderCatalog],
+        activeProvider: ProviderCatalog?,
+        now: Date
+    ) -> UsageFooterContent? {
+        switch activeTab {
+        case .favorites:
+            let subs = store.deviceLiveSubscriptions(deviceId, now: now)
+                .compactMap { sub -> (PeerProviderUsage, UsageWindow, UsageWindowPace)? in
+                    guard let lead = UsageDisplay.leadWindow(for: sub, now: now) else { return nil }
+                    return (sub, lead, UsageWindowPace.compute(for: lead, now: now))
                 }
+            return subs.isEmpty ? nil : .favorites(subs)
+        case .provider(let pid):
+            let tabProv = providers.first(where: { $0.id == pid }) ?? activeProvider
+            let targetId = tabProv?.id ?? pid
+            guard let sub = store.subscriptionUsage(
+                deviceId: deviceId,
+                providerId: targetId,
+                providerType: tabProv?.type,
+                now: now
+            ) else {
+                return nil
             }
+            let windows = sub.liveWindows(at: now)
+            guard !windows.isEmpty else { return nil }
+            let isStale = sub.stale == true || store.hostDevices.first(where: { $0.id == deviceId })?.online == false
+            return .provider(sub: sub, windows: windows, isStale: isStale)
         }
     }
 
     @ViewBuilder
-    private func favoritesLimitsRow(now: Date) -> some View {
-        let subs = store.deviceLiveSubscriptions(deviceId, now: now)
-            .compactMap { sub -> (PeerProviderUsage, UsageWindow, UsageWindowPace)? in
-                guard let lead = UsageDisplay.leadWindow(for: sub, now: now) else { return nil }
-                return (sub, lead, UsageWindowPace.compute(for: lead, now: now))
+    private func subscriptionLimitsFooter(
+        _ content: UsageFooterContent,
+        providers: [ProviderCatalog],
+        now: Date
+    ) -> some View {
+        switch content {
+        case .favorites(let subs):
+            favoritesLimitsFooter(subs: subs, providers: providers, now: now)
+        case .provider(let sub, let windows, let isStale):
+            providerLimitsFooter(sub: sub, windows: windows, isStale: isStale, now: now)
+        }
+    }
+
+    private func compactFooterWindowTag(_ win: UsageWindow, for sub: PeerProviderUsage) -> String {
+        if let group = win.group?.trimmingCharacters(in: .whitespacesAndNewlines), !group.isEmpty {
+            let normalized = group.lowercased()
+            let matchesProvider = normalized == sub.providerId.lowercased()
+                || normalized == sub.type.lowercased()
+                || normalized == sub.name.lowercased()
+            if matchesProvider {
+                return UsageDisplay.windowLabel(win)
             }
-        if !subs.isEmpty {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 7) {
-                    ForEach(subs, id: \.0.id) { sub, win, pace in
-                        let targetProviderId = providers.first(where: {
-                            sub.matches(providerId: $0.id, providerType: $0.type)
-                        })?.id ?? sub.providerId
-                        Button {
-                            Haptics.light()
-                            withAnimation(.easeInOut(duration: 0.16)) {
-                                activeTab = .provider(targetProviderId)
-                            }
-                        } label: {
-                            HStack(spacing: 5) {
-                                ProviderIconView(
-                                    providerId: sub.providerId,
-                                    providerType: sub.type,
-                                    pluginId: sub.pluginId,
-                                    size: 12.5
-                                )
-                                .foregroundStyle(LeverTheme.inkPrimary)
+        }
+        return UsageDisplay.compactWindowTag(win)
+    }
 
-                                Text(UsageDisplay.compactWindowTag(win))
-                                    .font(.system(size: 11.5, weight: .medium))
-                                    .foregroundStyle(LeverTheme.inkSecondary)
-                                    .lineLimit(1)
+    private func favoritesLimitsFooter(
+        subs: [(PeerProviderUsage, UsageWindow, UsageWindowPace)],
+        providers: [ProviderCatalog],
+        now: Date
+    ) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(subs, id: \.0.id) { sub, win, pace in
+                    let targetProviderId = providers.first(where: {
+                        sub.matches(providerId: $0.id, providerType: $0.type)
+                    })?.id ?? sub.providerId
+                    let warningStroke: Color = pace.remainingPercent <= 10
+                        ? LeverTheme.unreadRed.opacity(0.42)
+                        : (pace.remainingPercent <= 25 ? LeverTheme.approvalAmber.opacity(0.42) : .clear)
 
-                                Text("\(pace.remainingPercent)%")
-                                    .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
-                                    .foregroundStyle(UsageDisplay.remainingColor(for: pace))
-
-                                if subs.count <= 2,
-                                   let countdown = UsageDisplay.resetCountdown(until: win.resetDate, now: now) {
-                                    Text("· \(countdown)")
-                                        .font(.system(size: 11).monospacedDigit())
-                                        .foregroundStyle(LeverTheme.inkTertiary)
-                                        .lineLimit(1)
-                                }
-                            }
-                            .padding(.horizontal, 10)
-                            .frame(height: 29)
-                            .background(LeverTheme.surface)
-                            .clipShape(Capsule())
-                            .overlay(
-                                Capsule()
-                                    .strokeBorder(
-                                        pace.remainingPercent <= 10
-                                            ? LeverTheme.unreadRed.opacity(0.45)
-                                            : (pace.remainingPercent <= 25 ? LeverTheme.approvalAmber.opacity(0.45) : LeverTheme.hairline),
-                                        lineWidth: 0.5
-                                    )
-                            )
+                    Button {
+                        Haptics.light()
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            activeTab = .provider(targetProviderId)
                         }
-                        .buttonStyle(.plain)
+                    } label: {
+                        HStack(spacing: 4) {
+                            ProviderIconView(
+                                providerId: sub.providerId,
+                                providerType: sub.type,
+                                pluginId: sub.pluginId,
+                                size: 11.5
+                            )
+                            .foregroundStyle(LeverTheme.inkPrimary)
+
+                            Text(compactFooterWindowTag(win, for: sub))
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(LeverTheme.inkSecondary)
+                                .lineLimit(1)
+
+                            Text("\(pace.remainingPercent)%")
+                                .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                                .foregroundStyle(UsageDisplay.remainingColor(for: pace))
+                                .lineLimit(1)
+
+                            if subs.count <= 2,
+                               let countdown = UsageDisplay.resetCountdown(until: win.resetDate, now: now) {
+                                Text("· \(countdown)")
+                                    .font(.system(size: 10.5).monospacedDigit())
+                                    .foregroundStyle(LeverTheme.inkTertiary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .padding(.horizontal, 8)
+                        .frame(height: 22)
+                        .background(LeverTheme.surfaceInset)
+                        .clipShape(Capsule())
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(warningStroke, lineWidth: 0.5)
+                        )
                     }
+                    .buttonStyle(.plain)
                 }
             }
+            .padding(.horizontal, 14)
         }
     }
 
     @ViewBuilder
-    private func providerLimitsCard(sub: PeerProviderUsage, windows: [UsageWindow], now: Date) -> some View {
-        let isStale = sub.stale == true || store.hostDevices.first(where: { $0.id == deviceId })?.online == false
-        if windows.count <= 2 {
-            HStack(spacing: 0) {
-                ForEach(Array(windows.enumerated()), id: \.element.id) { idx, win in
-                    if idx > 0 {
-                        Rectangle()
-                            .fill(LeverTheme.hairline)
-                            .frame(width: 0.5, height: 24)
-                            .padding(.horizontal, 10)
-                    }
-                    compactWindowGauge(win: win, now: now, showStaleTag: isStale && idx == windows.count - 1)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(LeverTheme.surface)
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(LeverTheme.hairline, lineWidth: 0.5)
-            )
-        } else {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(Array(windows.enumerated()), id: \.element.id) { idx, win in
-                        compactWindowGauge(win: win, now: now, showStaleTag: isStale && idx == 0)
-                            .frame(width: 148, alignment: .leading)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
-                            .background(LeverTheme.surface)
-                            .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                                    .strokeBorder(LeverTheme.hairline, lineWidth: 0.5)
-                            )
-                    }
-                }
-            }
+    private func providerLimitsFooter(
+        sub: PeerProviderUsage,
+        windows: [UsageWindow],
+        isStale: Bool,
+        now: Date
+    ) -> some View {
+        let canFitTwoInline = windows.count == 2 && windows.allSatisfy { win in
+            compactFooterWindowTag(win, for: sub).count <= 4
         }
-    }
 
-    private func compactWindowGauge(win: UsageWindow, now: Date, showStaleTag: Bool) -> some View {
-        let pace = UsageWindowPace.compute(for: win, now: now)
-        let countdown = UsageDisplay.resetCountdown(until: win.resetDate, now: now)
-        return VStack(alignment: .leading, spacing: 3.5) {
-            HStack(alignment: .firstTextBaseline, spacing: 4) {
-                Text(UsageDisplay.compactWindowTag(win))
-                    .font(.system(size: 11.5, weight: .medium))
+        if windows.count == 1, let win = windows.first {
+            let pace = UsageWindowPace.compute(for: win, now: now)
+            let countdown = UsageDisplay.resetCountdown(until: win.resetDate, now: now)
+            HStack(spacing: 6) {
+                ProviderIconView(
+                    providerId: sub.providerId,
+                    providerType: sub.type,
+                    pluginId: sub.pluginId,
+                    size: 12
+                )
+                .foregroundStyle(LeverTheme.inkPrimary)
+
+                Text(compactFooterWindowTag(win, for: sub))
+                    .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(LeverTheme.inkSecondary)
                     .lineLimit(1)
 
@@ -937,21 +945,141 @@ struct ModelPickerSheetView: View {
                         .font(.system(size: 10.5).monospacedDigit())
                         .foregroundStyle(LeverTheme.inkTertiary)
                         .lineLimit(1)
-                } else if showStaleTag {
+                        .fixedSize(horizontal: true, vertical: false)
+                } else if isStale {
                     Text(L("缓存", "Cached"))
                         .font(.system(size: 10))
                         .foregroundStyle(LeverTheme.inkTertiary)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
 
-                Spacer(minLength: 4)
+                Spacer(minLength: 6)
+
+                UsagePaceBarView(pace: pace, height: 3)
+                    .frame(width: 56)
+                    .accessibilityHidden(true)
 
                 Text(L("剩 \(pace.remainingPercent)%", "\(pace.remainingPercent)% left"))
-                    .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                    .font(.system(size: 11, weight: .semibold).monospacedDigit())
                     .foregroundStyle(UsageDisplay.remainingColor(for: pace))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            .accessibilityElement(children: .combine)
+            .frame(minHeight: 20)
+            .padding(.horizontal, 14)
+        } else if canFitTwoInline {
+            HStack(spacing: 0) {
+                ProviderIconView(
+                    providerId: sub.providerId,
+                    providerType: sub.type,
+                    pluginId: sub.pluginId,
+                    size: 12
+                )
+                .foregroundStyle(LeverTheme.inkPrimary)
+                .padding(.trailing, 6)
+
+                ForEach(Array(windows.enumerated()), id: \.element.id) { idx, win in
+                    if idx > 0 {
+                        Rectangle()
+                            .fill(LeverTheme.hairline)
+                            .frame(width: 0.5, height: 11)
+                            .padding(.horizontal, 8)
+                    }
+                    compactInlineWindow(
+                        win: win,
+                        tag: compactFooterWindowTag(win, for: sub),
+                        now: now,
+                        showStaleTag: isStale && idx == windows.count - 1,
+                        fixedBarWidth: nil
+                    )
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            .frame(minHeight: 20)
+            .padding(.horizontal, 14)
+        } else {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 0) {
+                    ProviderIconView(
+                        providerId: sub.providerId,
+                        providerType: sub.type,
+                        pluginId: sub.pluginId,
+                        size: 12
+                    )
+                    .foregroundStyle(LeverTheme.inkPrimary)
+                    .padding(.trailing, 6)
+
+                    ForEach(Array(windows.enumerated()), id: \.element.id) { idx, win in
+                        if idx > 0 {
+                            Rectangle()
+                                .fill(LeverTheme.hairline)
+                                .frame(width: 0.5, height: 11)
+                                .padding(.horizontal, 8)
+                        }
+                        compactInlineWindow(
+                            win: win,
+                            tag: compactFooterWindowTag(win, for: sub),
+                            now: now,
+                            showStaleTag: isStale && idx == 0,
+                            fixedBarWidth: 36
+                        )
+                    }
+                }
+                .frame(minHeight: 20)
+                .padding(.horizontal, 14)
+            }
+        }
+    }
+
+    private func compactInlineWindow(
+        win: UsageWindow,
+        tag: String,
+        now: Date,
+        showStaleTag: Bool,
+        fixedBarWidth: CGFloat?
+    ) -> some View {
+        let pace = UsageWindowPace.compute(for: win, now: now)
+        let countdown = UsageDisplay.resetCountdown(until: win.resetDate, now: now)
+        return HStack(spacing: 4) {
+            Text(tag)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(LeverTheme.inkSecondary)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+
+            if let fixedBarWidth {
+                UsagePaceBarView(pace: pace, height: 3)
+                    .frame(width: fixedBarWidth)
+                    .accessibilityHidden(true)
+            } else {
+                UsagePaceBarView(pace: pace, height: 3)
+                    .frame(minWidth: 20, maxWidth: .infinity)
+                    .accessibilityHidden(true)
             }
 
-            UsagePaceBarView(pace: pace, height: 3.5)
+            Text(L("剩 \(pace.remainingPercent)%", "\(pace.remainingPercent)%"))
+                .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                .foregroundStyle(UsageDisplay.remainingColor(for: pace))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+
+            if let countdown {
+                Text(countdown)
+                    .font(.system(size: 10).monospacedDigit())
+                    .foregroundStyle(LeverTheme.inkTertiary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+            } else if showStaleTag {
+                Text(L("缓存", "Cached"))
+                    .font(.system(size: 10))
+                    .foregroundStyle(LeverTheme.inkTertiary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
         }
+        .accessibilityElement(children: .combine)
     }
 
     // MARK: - Model Row (With Provider Icon in Favorites + Synced Star Toggle)
@@ -965,25 +1093,54 @@ struct ModelPickerSheetView: View {
         return isSingleFamily ? entry.model.compactDisplayName : entry.model.displayName
     }
 
-    // MARK: - Pinned Bottom Controls Dock (Always Visible Without Scrolling)
+    // MARK: - Pinned Bottom Dock (Controls + Ultra-Compact Usage Footnote)
 
-    private var pinnedControlsDock: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            if !availableEfforts.isEmpty {
-                effortSection
+    @ViewBuilder
+    private func pinnedBottomDock(
+        providers: [ProviderCatalog],
+        activeProvider: ProviderCatalog?
+    ) -> some View {
+        TimelineView(.periodic(from: .now, by: 60)) { context in
+            let now = context.date
+            let usageFooter = resolveUsageFooter(
+                providers: providers,
+                activeProvider: activeProvider,
+                now: now
+            )
+            if hasDockControls || usageFooter != nil {
+                VStack(alignment: .leading, spacing: 0) {
+                    if hasDockControls {
+                        VStack(alignment: .leading, spacing: 10) {
+                            if !availableEfforts.isEmpty {
+                                effortSection
+                            }
+                            if !availableSpeeds.isEmpty {
+                                speedSection
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.top, 11)
+                        .padding(.bottom, usageFooter != nil ? 10 : 12)
+                    }
+
+                    if let usageFooter {
+                        if hasDockControls {
+                            Rectangle()
+                                .fill(LeverTheme.hairline)
+                                .frame(height: 0.5)
+                        }
+                        subscriptionLimitsFooter(usageFooter, providers: providers, now: now)
+                            .padding(.top, hasDockControls ? 6.5 : 8)
+                            .padding(.bottom, 7.5)
+                    }
+                }
+                .background(LeverTheme.surface, ignoresSafeAreaEdges: .bottom)
+                .overlay(alignment: .top) {
+                    Rectangle()
+                        .fill(LeverTheme.hairline)
+                        .frame(height: 0.5)
+                }
             }
-            if !availableSpeeds.isEmpty {
-                speedSection
-            }
-        }
-        .padding(.horizontal, 14)
-        .padding(.top, 11)
-        .padding(.bottom, 12)
-        .background(LeverTheme.surface, ignoresSafeAreaEdges: .bottom)
-        .overlay(alignment: .top) {
-            Rectangle()
-                .fill(LeverTheme.hairline)
-                .frame(height: 0.5)
         }
     }
 

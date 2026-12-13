@@ -523,9 +523,11 @@ struct MermaidDiagramCard: View {
     var isIncomplete: Bool = false
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.leverTimelineBeginInlineResize) private var beginInlineResize
     @State private var rendered: MermaidRenderedDiagram?
     @State private var failed = false
     @State private var showSource = false
+    @State private var wrapSource = false
     @State private var copied = false
     @State private var showZoomSheet = false
     @State private var retryCount = 0
@@ -641,6 +643,7 @@ struct MermaidDiagramCard: View {
             if !isIncomplete && hasRendered {
                 Button {
                     Haptics.light()
+                    beginInlineResize()
                     withAnimation(.easeInOut(duration: 0.16)) {
                         showSource.toggle()
                     }
@@ -682,6 +685,15 @@ struct MermaidDiagramCard: View {
                 .accessibilityLabel(L("重试渲染", "Retry rendering"))
             }
 
+            if isIncomplete || showSource || failed {
+                CodeBlockWrapToggleButton(
+                    isWrapped: $wrapSource,
+                    onBeforeToggle: {
+                        beginInlineResize()
+                    }
+                )
+            }
+
             Button {
                 UIPasteboard.general.string = code
                 Haptics.light()
@@ -695,13 +707,17 @@ struct MermaidDiagramCard: View {
                         .font(.system(size: 10.5, weight: .medium))
                     Text(copied ? L("已复制", "Copied") : L("复制", "Copy"))
                         .font(.system(size: 11, weight: .medium))
+                        .lineLimit(1)
                 }
                 .foregroundStyle(copied ? LeverTheme.runningEmerald : LeverTheme.inkSecondary)
+                .padding(.vertical, 2.5)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .fixedSize()
         }
         .padding(.horizontal, 11)
-        .padding(.vertical, 7)
+        .padding(.vertical, 5)
         .background(LeverTheme.surfacePill.opacity(0.68))
     }
 
@@ -791,15 +807,27 @@ struct MermaidDiagramCard: View {
         }
     }
 
+    @ViewBuilder
     private var sourceCodeView: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
+        if wrapSource {
             Text(verbatim: code)
                 .font(.system(size: 12.5, design: .monospaced))
                 .foregroundStyle(LeverTheme.inkPrimary)
                 .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(11)
+                .background(isUserBubble ? LeverTheme.surfaceElevated : LeverTheme.surfaceInset)
+        } else {
+            ScrollView(.horizontal, showsIndicators: false) {
+                Text(verbatim: code)
+                    .font(.system(size: 12.5, design: .monospaced))
+                    .foregroundStyle(LeverTheme.inkPrimary)
+                    .multilineTextAlignment(.leading)
+                    .padding(11)
+            }
+            .background(isUserBubble ? LeverTheme.surfaceElevated : LeverTheme.surfaceInset)
         }
-        .background(isUserBubble ? LeverTheme.surfaceElevated : LeverTheme.surfaceInset)
     }
 }
 

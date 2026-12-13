@@ -1836,6 +1836,7 @@ struct InlineHTMLStandaloneView: View {
 
     @Environment(\.leverMarkdownMedia) private var media
     @Environment(\.openURL) private var openURL
+    @Environment(\.leverUserBubbleInlinePreviewCountChange) private var onUserBubbleInlinePreviewCountChange
     @State private var isExpanded = false
     @State private var showFullScreen = false
 
@@ -1866,6 +1867,15 @@ struct InlineHTMLStandaloneView: View {
             }
         }
         .padding(.leading, CGFloat(indentLevel) * 16)
+        .onChange(of: isExpanded) { oldValue, newValue in
+            guard isUserBubble, oldValue != newValue else { return }
+            onUserBubbleInlinePreviewCountChange?(newValue ? 1 : -1)
+        }
+        .onDisappear {
+            if isUserBubble && isExpanded {
+                onUserBubbleInlinePreviewCountChange?(-1)
+            }
+        }
         .fullScreenCover(isPresented: $showFullScreen) {
             FullScreenHTMLPreviewSheet(
                 link: link,
