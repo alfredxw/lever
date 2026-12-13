@@ -56,7 +56,7 @@ export function TaskSidebarItems<T extends { id: string }>({
   matches,
   children,
 }: {
-  scope: "groups" | "views" | "notes" | "sources";
+  scope: "groups" | "views" | "notes" | "sources" | `notes:${string}`;
   items: readonly T[];
   matches?: (item: T) => boolean;
   children: (item: T, drag: TaskDragTrigger) => ReactNode;

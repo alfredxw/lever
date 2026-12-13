@@ -2,7 +2,8 @@ import { useMutation, useQuery } from "@tanstack/react-query";
 import { ArrowUp, LoaderCircle } from "lucide-react";
 import { useCallback, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { api, APIError, queryClient } from "@/api/client";
+import { APIError } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import type { SharedHistory } from "@/api/types.gen";
 import { ErrorNotice, Loading } from "@/components/common";
 import {
@@ -26,7 +27,7 @@ import { hostFileSource } from "@/features/files/fileSource";
 import { resolveChatFile } from "./chatFileLinks";
 import type { ChatFileSelection, ChatFiles } from "./ChatResponse";
 import { sharedExchanges, SharedTurn } from "./SharedTranscript";
-import { useComposerDraft } from "./composerDraft";
+import { useComposerDraft, useDraftScope } from "./composerDraft";
 import { isLeverReference, serializePrompt, textPrompt } from "./prompt";
 import {
   sharedConversationKey,
@@ -97,6 +98,7 @@ function SharedChatContent({
   onFindHandled?: (key: number) => void;
 }) {
   const { t } = useTranslation();
+  const host = useHost();
   const preview = useImagePreview();
   const scroller = useMessageScroller();
   const [composerDockRef, composerDockHeight] =
@@ -110,15 +112,16 @@ function SharedChatContent({
   const history = useQuery({
     queryKey: [...queryKey, limit],
     queryFn: ({ signal }) =>
-      api<SharedHistory>(`${path}?limit=${limit}`, undefined, "GET", signal),
+      host.api<SharedHistory>(`${path}?limit=${limit}`, undefined, "GET", signal),
     initialData: () =>
-      queryClient.getQueryData<SharedHistory>([...queryKey, limit - pageSize]),
+      host.client.getQueryData<SharedHistory>([...queryKey, limit - pageSize]),
     staleTime: 0,
     refetchInterval: 2000,
     refetchOnWindowFocus: true,
     retry: false,
   });
-  const [draft, setDraft] = useComposerDraft(key);
+  const scope = useDraftScope();
+  const [draft, setDraft] = useComposerDraft(scope + key);
   const textbox = useRef<ComposerInputHandle>(null);
   const prompt = serializePrompt(draft.content);
   const input = prompt.text.trim();
@@ -184,7 +187,7 @@ function SharedChatContent({
     hasNewer: false,
   });
   const send = useMutation({
-    mutationFn: (text: string) => api(path, { text }),
+    mutationFn: (text: string) => host.api(path, { text }),
     onSuccess: (_, text) => {
       if (preview.file) preview.close({ restoreFocus: false });
       setDraft((current) =>
@@ -192,8 +195,8 @@ function SharedChatContent({
           ? { ...current, content: textPrompt("") }
           : current,
       );
-      void queryClient.invalidateQueries({ queryKey });
-      void queryClient.invalidateQueries({
+      void host.client.invalidateQueries({ queryKey });
+      void host.client.invalidateQueries({
         queryKey: ["shared-conversations"],
       });
       scroller.current?.scrollToEnd();

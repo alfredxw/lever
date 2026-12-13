@@ -14,7 +14,9 @@ import {
   X,
 } from "lucide-react";
 import { toast } from "sonner";
-import { api, isPeerMode, queryClient } from "@/api/client";
+import type { QueryClient } from "@tanstack/react-query";
+import { clientApi, localQueryClient } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import type { SessionEvidence, SessionEvidenceInput } from "@/api/types.gen";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -126,14 +128,15 @@ export function deriveEvidenceLabel(raw?: string): string {
 async function invalidateSessionEvidenceQueries(
   sessionId: string,
   chatId?: string,
+  client: QueryClient = localQueryClient,
 ) {
   const tasks: Promise<unknown>[] = [
-    queryClient.invalidateQueries({ queryKey: ["overview"] }),
-    queryClient.invalidateQueries({ queryKey: ["agent-topics"] }),
-    queryClient.invalidateQueries({ queryKey: ["session", sessionId] }),
+    client.invalidateQueries({ queryKey: ["overview"] }),
+    client.invalidateQueries({ queryKey: ["agent-topics"] }),
+    client.invalidateQueries({ queryKey: ["session", sessionId] }),
   ];
   if (chatId) {
-    tasks.push(queryClient.invalidateQueries({ queryKey: ["chat", chatId] }));
+    tasks.push(client.invalidateQueries({ queryKey: ["chat", chatId] }));
   }
   await Promise.all(tasks);
 }
@@ -142,13 +145,15 @@ export async function upsertSessionEvidence(
   sessionId: string,
   chatId: string | undefined,
   input: SessionEvidenceInput,
+  client: QueryClient = localQueryClient,
 ): Promise<SessionEvidence[]> {
-  const result = await api<SessionEvidence[]>(
+  const result = await clientApi<SessionEvidence[]>(
+    client,
     `/sessions/${encodeURIComponent(sessionId)}/evidences`,
     input,
     "PUT",
   );
-  await invalidateSessionEvidenceQueries(sessionId, chatId);
+  await invalidateSessionEvidenceQueries(sessionId, chatId, client);
   return result;
 }
 
@@ -156,13 +161,15 @@ export async function removeSessionEvidence(
   sessionId: string,
   chatId: string | undefined,
   key: string,
+  client: QueryClient = localQueryClient,
 ): Promise<SessionEvidence[]> {
-  const result = await api<SessionEvidence[]>(
+  const result = await clientApi<SessionEvidence[]>(
+    client,
     `/sessions/${encodeURIComponent(sessionId)}/evidences?key=${encodeURIComponent(key)}`,
     undefined,
     "DELETE",
   );
-  await invalidateSessionEvidenceQueries(sessionId, chatId);
+  await invalidateSessionEvidenceQueries(sessionId, chatId, client);
   return result;
 }
 
@@ -260,26 +267,32 @@ function EvidenceDetailBody({
   onClose: () => void;
 }) {
   const { t } = useTranslation();
+  const host = useHost();
   const [removing, setRemoving] = useState(false);
   const [updatingStatus, setUpdatingStatus] = useState(false);
   const status = item.status ?? "info";
   const httpUrl = isHttpEvidenceUrl(item.url);
-  const remoteLocalhost = isPeerMode() && isLocalhostEvidenceUrl(item.url);
+  const remoteLocalhost = host.isRemote && isLocalhostEvidenceUrl(item.url);
   const age = formatUpdatedAt(item.updatedAt, t("chat.evidence.justNow"));
 
   const handleStatusChange = async (next: string) => {
     if (!next || next === status || updatingStatus) return;
     setUpdatingStatus(true);
     try {
-      await upsertSessionEvidence(sessionId, chatId, {
-        key: item.key,
-        kind: item.kind,
-        label: item.label,
-        status: next as EvidenceStatus,
-        summary: item.summary,
-        url: item.url,
-        source: item.source,
-      });
+      await upsertSessionEvidence(
+        sessionId,
+        chatId,
+        {
+          key: item.key,
+          kind: item.kind,
+          label: item.label,
+          status: next as EvidenceStatus,
+          summary: item.summary,
+          url: item.url,
+          source: item.source,
+        },
+        host.client,
+      );
     } catch (error) {
       toast.error(error instanceof Error ? error.message : String(error));
     } finally {
@@ -290,7 +303,7 @@ function EvidenceDetailBody({
   const handleRemove = async () => {
     setRemoving(true);
     try {
-      await removeSessionEvidence(sessionId, chatId, item.key);
+      await removeSessionEvidence(sessionId, chatId, item.key, host.client);
       onClose();
     } catch (error) {
       toast.error(error instanceof Error ? error.message : String(error));
@@ -655,6 +668,7 @@ export function PinEvidencePopover({
   align?: "start" | "center" | "end";
 }) {
   const { t } = useTranslation();
+  const host = useHost();
   const [open, setOpen] = useState(false);
   const [url, setUrl] = useState("");
   const [label, setLabel] = useState("");
@@ -689,12 +703,17 @@ export function PinEvidencePopover({
     setSaving(true);
     setError("");
     try {
-      await upsertSessionEvidence(sessionId, chatId, {
-        label: trimmedLabel,
-        url: trimmedUrl || undefined,
-        status,
-        summary: summary.trim() || undefined,
-      });
+      await upsertSessionEvidence(
+        sessionId,
+        chatId,
+        {
+          label: trimmedLabel,
+          url: trimmedUrl || undefined,
+          status,
+          summary: summary.trim() || undefined,
+        },
+        host.client,
+      );
       reset();
       setOpen(false);
     } catch (err) {

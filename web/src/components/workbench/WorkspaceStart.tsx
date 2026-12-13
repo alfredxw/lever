@@ -16,6 +16,7 @@ import {
   chatSourceBadgeLabel,
 } from "./ChatSourceIcon";
 import { classifyChatSource, type ChatSourceBadge } from "./chatHistoryModel";
+import type { WorkspaceTool } from "@/features/settings/Preferences";
 import { toolTab } from "./WorkspaceActions";
 import { tabIcons } from "./WorkspaceTabs";
 import type { WorkspaceTab } from "./useWorkspaces";
@@ -82,6 +83,7 @@ export function WorkspaceStart({
   conversations,
   visible,
   hasDraft,
+  allowedTools,
   onFocus,
   onOpenDraft,
   onConversation,
@@ -94,6 +96,7 @@ export function WorkspaceStart({
   conversations: Conversation[];
   visible: boolean;
   hasDraft: boolean;
+  allowedTools?: readonly WorkspaceTool[];
   onFocus: () => void;
   onOpenDraft: () => void;
   onConversation: (chatId: string, topicId?: string) => void;
@@ -101,6 +104,9 @@ export function WorkspaceStart({
   onSent: (chatId: string) => void;
 }) {
   const { t } = useTranslation();
+  const visibleTools = allowedTools
+    ? tools.filter((kind) => allowedTools.includes(kind))
+    : tools;
   const openDraft = !agent.archived && hasDraft;
   const [limit, setLimit] = useState(recentPageSize);
   const list = useRef<HTMLUListElement>(null);
@@ -156,7 +162,7 @@ export function WorkspaceStart({
                   {t("workspace.openDraft")}
                 </Button>
               )}
-              {tools.map((kind) => {
+              {visibleTools.map((kind) => {
                 const Icon = tabIcons[kind];
                 const label = t(`workspace.${kind}`);
                 return (

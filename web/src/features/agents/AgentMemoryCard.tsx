@@ -32,7 +32,7 @@ import {
   type MemorySuggestion,
   type MemorySuggestionAction,
 } from "@/api/types.gen";
-import { api, queryClient } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import { Dialogs } from "@/api/desktop";
 import { Loading } from "@/components/common";
 import { Button } from "@/components/ui/button";
@@ -168,6 +168,8 @@ export function AgentMemoryCard({
   className?: string;
 }) {
   const { t, i18n } = useTranslation();
+  const host = useHost();
+  const queryClient = host.client;
   const dark = useDocumentDark();
   const [editorOpen, setEditorOpen] = useState(false);
   const [draft, setDraft] = useState("");
@@ -186,7 +188,7 @@ export function AgentMemoryCard({
     [agentId, nodeId],
   );
   const canLoad = !creating && !!agentId;
-  const canManageReview = canLoad && !nodeId && !!onOpenAutomation;
+  const canManageReview = canLoad && !nodeId && !host.isRemote && !!onOpenAutomation;
   const memoryBasePath = agentId
     ? nodeId
       ? `/nodes/${encodeURIComponent(nodeId)}/agents/${encodeURIComponent(agentId)}/memory`
@@ -195,12 +197,14 @@ export function AgentMemoryCard({
   const memoryPost = (subpath: string, body: unknown) =>
     postMemory
       ? postMemory(subpath, body)
-      : api<AgentMemory>(`${memoryBasePath}${subpath}`, body, "POST");
+      : host.api<AgentMemory>(`${memoryBasePath}${subpath}`, body, "POST");
   const memoryQuery = useQuery({
     queryKey,
     enabled: canLoad,
-    queryFn: () =>
-      fetchMemory ? fetchMemory() : api<AgentMemory>(memoryBasePath),
+    queryFn: ({ signal }) =>
+      fetchMemory
+        ? fetchMemory()
+        : host.api<AgentMemory>(memoryBasePath, undefined, undefined, signal),
     retry: false,
   });
   const automationsListQuery = useQuery({
@@ -267,7 +271,7 @@ export function AgentMemoryCard({
     mutationFn: (content: string) =>
       saveMemory
         ? saveMemory({ content })
-        : api<AgentMemory>(
+        : host.api<AgentMemory>(
             nodeId
               ? `/nodes/${encodeURIComponent(nodeId)}/agents/${encodeURIComponent(agentId!)}/memory`
               : `/agents/${encodeURIComponent(agentId!)}/memory`,
@@ -299,7 +303,7 @@ export function AgentMemoryCard({
 
   const createReviewMutation = useMutation({
     mutationFn: (mode: MemoryReviewPresetMode) =>
-      api<Automation>(
+      host.api<Automation>(
         automationPath,
         buildMemoryReviewAutomation(agentId!, agentName, mode, isZh),
         "POST",
@@ -337,7 +341,7 @@ export function AgentMemoryCard({
           isZh,
         ),
       });
-      return api<Automation>(`${automationPath}/${plan.id}`, input, "PUT");
+      return host.api<Automation>(`${automationPath}/${plan.id}`, input, "PUT");
     },
     onSuccess: (saved) => {
       queryClient.setQueryData<Automation[]>(
@@ -356,7 +360,7 @@ export function AgentMemoryCard({
 
   const runReviewNowMutation = useMutation({
     mutationFn: (planId: string) =>
-      api(
+      host.api(
         `${automationPath}/${encodeURIComponent(planId)}/run`,
         { commandId: crypto.randomUUID() },
         "POST",
@@ -464,7 +468,7 @@ export function AgentMemoryCard({
   };
 
   const memoryDir =
-    desktop && !nodeId && memoryQuery.data?.path && storedBytes > 0
+    desktop && !nodeId && !host.isRemote && memoryQuery.data?.path && storedBytes > 0
       ? parentDirectory(memoryQuery.data.path)
       : "";
 

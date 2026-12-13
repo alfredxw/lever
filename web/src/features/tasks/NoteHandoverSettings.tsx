@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
-import { api, queryClient } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import type { Agent, Chat, NoteHandover, TaskNote } from "@/api/types.gen";
 import { ErrorNotice } from "@/components/common";
 import { Button } from "@/components/ui/button";
@@ -82,6 +82,8 @@ function SettingsForm({
   initial: NoteHandover;
 }) {
   const { t } = useTranslation();
+  const host = useHost();
+  const queryClient = host.client;
   const [agentId, setAgent] = useState(initial.agentId ?? "");
   const [chatId, setChat] = useState(initial.chatId ?? "");
   const [mode, setMode] = useState(initial.chatId ? "existing" : "dedicated");
@@ -94,7 +96,7 @@ function SettingsForm({
   const autoSave = useAutoSave<NoteHandover, NoteHandover>({
     initialSignature: initialSig,
     save: (settings) =>
-      api<NoteHandover>(`/tasks/notes/${noteId}/handover`, settings, "PUT"),
+      host.api<NoteHandover>(`/tasks/notes/${noteId}/handover`, settings, "PUT"),
     onSaved: (settings) => {
       const sig = handoverSignature(settings);
       if (sig !== prevInitialSig.current) pendingOwnEchoes.current.push(sig);

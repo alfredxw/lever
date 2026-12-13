@@ -14,6 +14,7 @@ export type AttentionItemKind = "approval" | "question" | "script";
 
 export interface AttentionItem {
   id: string;
+  hostId: string;
   kind: AttentionItemKind;
   title: string;
   subtitle: string;
@@ -38,6 +39,7 @@ export interface AttentionItem {
 
 export interface ResolvedAttentionEntry {
   id: string;
+  hostId?: string;
   kind: AttentionItemKind;
   title: string;
   agent?: Agent;
@@ -51,6 +53,14 @@ export interface ResolvedAttentionEntry {
   resolvedAtMs: number;
   chatId?: string;
   topicId?: string;
+}
+
+export interface AttentionHostSource {
+  hostId: string;
+  overview?: WorkbenchOverview | Overview;
+  node?: NodeDescriptor;
+  isRemote: boolean;
+  scriptDecisions?: readonly ScriptDecision[];
 }
 
 export type RemoteNodeSnapshot = NodeOverview & {
@@ -82,6 +92,7 @@ function canControlNode(node?: NodeDescriptor): boolean {
 }
 
 export function selectAttentionItems(params: {
+  hosts?: readonly AttentionHostSource[];
   overview?: WorkbenchOverview | Overview;
   localOverview?: WorkbenchOverview | Overview;
   remoteNodes?: readonly RemoteNodeSnapshot[];
@@ -92,6 +103,7 @@ export function selectAttentionItems(params: {
   cliSourceFallback?: string;
 }): AttentionItem[] {
   const {
+    hosts,
     overview,
     localOverview,
     remoteNodes = [],
@@ -106,6 +118,7 @@ export function selectAttentionItems(params: {
   const seenRequestKeys = new Set<string>();
 
   function collectFromSource(
+    hostId: string,
     source: WorkbenchOverview | Overview | NodeOverview | undefined,
     node: NodeDescriptor | undefined,
     isRemote: boolean,
@@ -125,7 +138,7 @@ export function selectAttentionItems(params: {
 
     for (const request of source.requests) {
       if (request.status !== "pending") continue;
-      const reqNodeId = request.nodeId || nodeId || localNodeId || "local";
+      const reqNodeId = request.nodeId || nodeId || localNodeId || hostId;
       const dedupeKey = `${reqNodeId}:${request.id}`;
       if (seenRequestKeys.has(dedupeKey)) continue;
       seenRequestKeys.add(dedupeKey);
@@ -159,6 +172,7 @@ export function selectAttentionItems(params: {
 
       items.push({
         id: `req:${dedupeKey}`,
+        hostId,
         kind,
         title,
         subtitle,
@@ -182,45 +196,81 @@ export function selectAttentionItems(params: {
     }
   }
 
-  // 1. Primary active workbench overview (local desktop, or currently active remote/hub node)
-  collectFromSource(
-    overview,
-    activeRemoteNode,
-    Boolean(activeRemoteNode && activeRemoteNode.nodeId !== localNodeId),
-  );
-
-  // 2. When desktop is currently viewing a remote peer, also include the local machine's pending requests
-  if (activeRemoteNode && localOverview && localOverview !== overview) {
-    collectFromSource(localOverview, undefined, false);
+  function collectScriptDecisions(
+    hostId: string,
+    decisions: readonly ScriptDecision[] | undefined,
+    node: NodeDescriptor | undefined,
+    isRemote: boolean,
+  ) {
+    if (!decisions?.length) return;
+    for (const decision of decisions) {
+      if (decision.status !== "pending") continue;
+      const sourceLabel = decision.source?.trim() || cliSourceFallback;
+      items.push({
+        id: isRemote ? `script:${hostId}:${decision.id}` : `script:${decision.id}`,
+        hostId,
+        kind: "script",
+        title: decision.title?.trim() || sourceLabel,
+        subtitle: decision.body?.trim() || sourceLabel,
+        agentName: sourceLabel,
+        topicTitle: decision.ref?.trim() || cliSourceFallback,
+        nodeId: isRemote ? node?.nodeId : undefined,
+        nodeName: node?.name,
+        node,
+        isRemote,
+        online: node ? Boolean(node.online) : true,
+        canControl: canControlNode(node),
+        createdAtMs: parseMs(decision.createdAt),
+        scriptDecision: decision,
+      });
+    }
   }
 
-  // 3. All other connected remote peer nodes (from /api/nodes -> effectiveNodes)
-  for (const entry of remoteNodes) {
-    if (!entry.node?.nodeId) continue;
-    if (entry.node.nodeId === localNodeId) continue;
-    if (!entry.node.online) continue;
-    collectFromSource(entry, entry.node, true);
-  }
+  if (hosts) {
+    for (const host of hosts) {
+      if (host.isRemote && host.node && !host.node.online) continue;
+      collectFromSource(host.hostId, host.overview, host.node, host.isRemote);
+      collectScriptDecisions(
+        host.hostId,
+        host.scriptDecisions,
+        host.node,
+        host.isRemote,
+      );
+    }
+  } else {
+    // 1. Primary active workbench overview (local desktop, or currently active remote/hub node)
+    const primaryIsRemote = Boolean(
+      activeRemoteNode && activeRemoteNode.nodeId !== localNodeId,
+    );
+    const primaryHostId =
+      primaryIsRemote && activeRemoteNode ? activeRemoteNode.nodeId : "local";
+    collectFromSource(
+      primaryHostId,
+      overview,
+      activeRemoteNode,
+      primaryIsRemote,
+    );
 
-  // 4. External CLI / script decision cards (lever decision)
-  for (const decision of scriptDecisions) {
-    if (decision.status !== "pending") continue;
-    const sourceLabel = decision.source?.trim() || cliSourceFallback;
-    items.push({
-      id: `script:${decision.id}`,
-      kind: "script",
-      title: decision.title?.trim() || sourceLabel,
-      subtitle: decision.body?.trim() || sourceLabel,
-      agentName: sourceLabel,
-      topicTitle: decision.ref?.trim() || cliSourceFallback,
-      nodeName: activeRemoteNode?.name,
-      node: activeRemoteNode,
-      isRemote: Boolean(activeRemoteNode && activeRemoteNode.nodeId !== localNodeId),
-      online: activeRemoteNode ? Boolean(activeRemoteNode.online) : true,
-      canControl: canControlNode(activeRemoteNode),
-      createdAtMs: parseMs(decision.createdAt),
-      scriptDecision: decision,
-    });
+    // 2. When desktop is currently viewing a remote peer, also include the local machine's pending requests
+    if (activeRemoteNode && localOverview && localOverview !== overview) {
+      collectFromSource("local", localOverview, undefined, false);
+    }
+
+    // 3. All other connected remote peer nodes (from /api/nodes -> effectiveNodes)
+    for (const entry of remoteNodes) {
+      if (!entry.node?.nodeId) continue;
+      if (entry.node.nodeId === localNodeId) continue;
+      if (!entry.node.online) continue;
+      collectFromSource(entry.node.nodeId, entry, entry.node, true);
+    }
+
+    // 4. External CLI / script decision cards (lever decision)
+    collectScriptDecisions(
+      primaryHostId,
+      scriptDecisions,
+      activeRemoteNode,
+      primaryIsRemote,
+    );
   }
 
   // Sort oldest-first so longest-waiting blocked tasks stay at the top

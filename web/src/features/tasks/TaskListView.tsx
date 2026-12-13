@@ -16,6 +16,12 @@ import {
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
+import {
+  HostProvider,
+  useHost,
+  useHostRegistry,
+  type HostId,
+} from "@/api/hostContext";
 import type {
   Agent,
   TaskDeadlineInput,
@@ -46,7 +52,7 @@ import {
   formatSnoozeUntilLabel,
   isTaskSnoozed,
 } from "./taskTriageLogic";
-import { batchChangeTaskWorkflow } from "./taskWorkflow";
+import { batchChangeTaskWorkflowMultiHost } from "./taskWorkflow";
 import {
   canHandOffTask,
   compareTasksByDeadline,
@@ -59,8 +65,15 @@ import {
   type BoardTask,
 } from "./taskBoardModel";
 import type { TaskStatus } from "./taskDocument";
-import { batchEnqueueTasks, undoBatchEnqueue } from "./useTaskAiTriage";
+import {
+  batchEnqueueTasksMultiHost,
+  undoBatchEnqueueMultiHost,
+} from "./useTaskAiTriage";
 import type { TaskDispatchTarget } from "./useTaskDispatch";
+
+function taskKey(task: Pick<BoardTask, "id" | "hostId">): string {
+  return task.hostId ? `${task.hostId}::${task.id}` : task.id;
+}
 
 type Group = TaskView["group"];
 
@@ -92,6 +105,8 @@ export function TaskListView({
   agentMetrics,
   reminderSettings = defaultReminderSettings,
   selectedTaskId,
+  selectedTaskHostId,
+  showHostBadge = false,
   activeDrag,
   nowMs,
   onOpen,
@@ -108,6 +123,8 @@ export function TaskListView({
   agentMetrics: Map<string, AgentQueueMetrics>;
   reminderSettings?: TaskReminderSettings;
   selectedTaskId?: string;
+  selectedTaskHostId?: HostId;
+  showHostBadge?: boolean;
   activeDrag?: ActiveListDrag;
   nowMs: number;
   onOpen: (task: TaskDispatchTarget, trigger: HTMLButtonElement) => void;
@@ -118,6 +135,11 @@ export function TaskListView({
   onAiTriage?: (tasks: BoardTask[]) => void;
 }) {
   const { t, i18n } = useTranslation();
+  const host = useHost();
+  const registry = useHostRegistry();
+  const resolveHost = (hostId?: string) =>
+    (hostId && registry.getHost(hostId)) || host;
+  const resolveClient = (hostId?: string) => resolveHost(hostId).client;
   const activeAgents = useMemo(
     () => agents.filter((agent) => !agent.archived),
     [agents],
@@ -128,9 +150,12 @@ export function TaskListView({
   const [batchBusy, setBatchBusy] = useState(false);
   const lastClickedIdRef = useRef<string | undefined>(undefined);
 
-  const visibleIds = useMemo(() => new Set(tasks.map((item) => item.id)), [tasks]);
+  const visibleIds = useMemo(
+    () => new Set(tasks.map((item) => taskKey(item))),
+    [tasks],
+  );
   const selectedTasks = useMemo(
-    () => tasks.filter((item) => selectedIds.has(item.id)),
+    () => tasks.filter((item) => selectedIds.has(taskKey(item))),
     [tasks, selectedIds],
   );
   const allChecked =
@@ -142,6 +167,21 @@ export function TaskListView({
     (item) => item.status === "unconfirmed",
   );
   const dispatchableSelected = selectedTasks.filter(canHandOffTask);
+  const dispatchableHostIds = useMemo(
+    () => new Set(dispatchableSelected.map((item) => item.hostId ?? host.id)),
+    [dispatchableSelected, host.id],
+  );
+  const singleDispatchHostId =
+    dispatchableHostIds.size === 1 ? [...dispatchableHostIds][0] : undefined;
+  const singleDispatchHost = singleDispatchHostId
+    ? resolveHost(singleDispatchHostId)
+    : undefined;
+  const batchEnqueueAgents = useMemo(() => {
+    if (!singleDispatchHostId) return [];
+    const hostAgents =
+      registry.overviews.get(singleDispatchHostId)?.data?.agents ?? agents;
+    return hostAgents.filter((agent) => !agent.archived);
+  }, [agents, registry.overviews, singleDispatchHostId]);
   const queuedSelected = selectedTasks.filter((item) => !!item.queue);
   const completableSelected = selectedTasks.filter(
     (item) => item.status === "todo" || item.status === "review",
@@ -163,6 +203,8 @@ export function TaskListView({
         key: string;
         label: string;
         agent?: Agent;
+        hostId?: HostId;
+        hostName?: string;
         statusDot?: string;
         items: BoardTask[];
       }
@@ -173,7 +215,7 @@ export function TaskListView({
         group === "status"
           ? listStatusGroup(task.status)
           : group === "agent"
-            ? (task.agentId ?? "")
+            ? `${task.hostId ?? ""}::${task.agentId ?? ""}`
             : task.project;
       let bucket = map.get(key);
       if (!bucket) {
@@ -186,6 +228,8 @@ export function TaskListView({
                 ? (task.agent?.name ?? t("tasks.unassigned"))
                 : task.project || t("tasks.noProject"),
           agent: group === "agent" ? task.agent : undefined,
+          hostId: group === "agent" ? task.hostId : undefined,
+          hostName: group === "agent" ? task.hostName : undefined,
           statusDot: group === "status" ? key : undefined,
           items: [],
         };
@@ -232,7 +276,7 @@ export function TaskListView({
   }, [tasks, group, sort, t]);
 
   const orderedIds = useMemo(
-    () => grouped.flatMap((bucket) => bucket.items.map((item) => item.id)),
+    () => grouped.flatMap((bucket) => bucket.items.map((item) => taskKey(item))),
     [grouped],
   );
 
@@ -259,15 +303,18 @@ export function TaskListView({
     setSelectedIds((prev) => {
       const next = new Set([...prev].filter((item) => visibleIds.has(item)));
       for (const item of items) {
-        if (checked) next.add(item.id);
-        else next.delete(item.id);
+        const key = taskKey(item);
+        if (checked) next.add(key);
+        else next.delete(key);
       }
       return next;
     });
   }
 
   function toggleAll(checked: boolean) {
-    setSelectedIds(checked ? new Set(tasks.map((item) => item.id)) : new Set());
+    setSelectedIds(
+      checked ? new Set(tasks.map((item) => taskKey(item))) : new Set(),
+    );
   }
 
   async function batchAccept() {
@@ -275,7 +322,11 @@ export function TaskListView({
     const targets = [...unconfirmedSelected];
     setBatchBusy(true);
     try {
-      const result = await batchChangeTaskWorkflow(targets, "accept");
+      const result = await batchChangeTaskWorkflowMultiHost(
+        targets,
+        "accept",
+        resolveClient,
+      );
       if (result.updated > 0) {
         const updatedIds = new Set(
           result.results
@@ -291,9 +342,11 @@ export function TaskListView({
           action: {
             label: t("tasks.undo"),
             onClick: () => {
-              void batchChangeTaskWorkflow(appliedTargets, "unaccept").catch(
-                (error: Error) => toast.error(error.message),
-              );
+              void batchChangeTaskWorkflowMultiHost(
+                appliedTargets,
+                "unaccept",
+                resolveClient,
+              ).catch((error: Error) => toast.error(error.message));
             },
           },
         });
@@ -313,12 +366,13 @@ export function TaskListView({
     setEnqueueOpen(false);
     setBatchBusy(true);
     try {
-      const outcome = await batchEnqueueTasks(
+      const outcome = await batchEnqueueTasksMultiHost(
         dispatchableSelected.map((task) => ({ task, agentId: agent.id })),
         {
           sourceRemoved: t("tasks.sourceRemoved"),
           imagesChanged: t("tasks.dispatchImagesChanged"),
         },
+        resolveClient,
       );
       if (outcome.applied.length > 0) {
         const appliedSnapshot = outcome.applied;
@@ -337,7 +391,7 @@ export function TaskListView({
             action: {
               label: t("tasks.undo"),
               onClick: () => {
-                void undoBatchEnqueue(appliedSnapshot)
+                void undoBatchEnqueueMultiHost(appliedSnapshot, resolveClient)
                   .then((undone) => {
                     if (undone.alreadyStarted.length > 0) {
                       toast(
@@ -372,7 +426,11 @@ export function TaskListView({
       const targets = queuedSelected
         .filter((task) => !!task.queue)
         .map((task) => ({ ...task, queueId: task.queue!.id }));
-      const result = await batchChangeTaskWorkflow(targets, "withdraw");
+      const result = await batchChangeTaskWorkflowMultiHost(
+        targets,
+        "withdraw",
+        resolveClient,
+      );
       if (result.updated > 0) {
         setSelectedIds(new Set());
       }
@@ -391,7 +449,12 @@ export function TaskListView({
     setBatchBusy(true);
     try {
       for (const task of completableSelected) {
-        await setTaskDoneState(task, true, t("tasks.sourceRemoved"));
+        await setTaskDoneState(
+          task,
+          true,
+          t("tasks.sourceRemoved"),
+          resolveClient(task.hostId),
+        );
       }
       setSelectedIds(new Set());
     } catch (error) {
@@ -407,9 +470,12 @@ export function TaskListView({
     setSnoozeOpen(false);
     setBatchBusy(true);
     try {
-      const result = await batchChangeTaskWorkflow(targets, "snooze", {
-        snoozedUntil: untilMs,
-      });
+      const result = await batchChangeTaskWorkflowMultiHost(
+        targets,
+        "snooze",
+        resolveClient,
+        { snoozedUntil: untilMs },
+      );
       if (result.updated > 0) {
         const updatedIds = new Set(
           result.results
@@ -439,9 +505,11 @@ export function TaskListView({
             action: {
               label: t("tasks.undo"),
               onClick: () => {
-                void batchChangeTaskWorkflow(appliedTargets, "unsnooze").catch(
-                  (error: Error) => toast.error(error.message),
-                );
+                void batchChangeTaskWorkflowMultiHost(
+                  appliedTargets,
+                  "unsnooze",
+                  resolveClient,
+                ).catch((error: Error) => toast.error(error.message));
               },
             },
           },
@@ -462,7 +530,11 @@ export function TaskListView({
     const targets = [...archivableSelected];
     setBatchBusy(true);
     try {
-      const result = await batchChangeTaskWorkflow(targets, "close");
+      const result = await batchChangeTaskWorkflowMultiHost(
+        targets,
+        "close",
+        resolveClient,
+      );
       if (result.updated > 0) {
         const updatedIds = new Set(
           result.results
@@ -478,9 +550,11 @@ export function TaskListView({
           action: {
             label: t("tasks.undo"),
             onClick: () => {
-              void batchChangeTaskWorkflow(appliedTargets, "reopen").catch(
-                (error: Error) => toast.error(error.message),
-              );
+              void batchChangeTaskWorkflowMultiHost(
+                appliedTargets,
+                "reopen",
+                resolveClient,
+              ).catch((error: Error) => toast.error(error.message));
             },
           },
         });
@@ -500,7 +574,11 @@ export function TaskListView({
     const targets = [...closedSelected];
     setBatchBusy(true);
     try {
-      const result = await batchChangeTaskWorkflow(targets, "reopen");
+      const result = await batchChangeTaskWorkflowMultiHost(
+        targets,
+        "reopen",
+        resolveClient,
+      );
       if (result.updated > 0) {
         const updatedIds = new Set(
           result.results
@@ -516,9 +594,11 @@ export function TaskListView({
           action: {
             label: t("tasks.undo"),
             onClick: () => {
-              void batchChangeTaskWorkflow(appliedTargets, "close").catch(
-                (error: Error) => toast.error(error.message),
-              );
+              void batchChangeTaskWorkflowMultiHost(
+                appliedTargets,
+                "close",
+                resolveClient,
+              ).catch((error: Error) => toast.error(error.message));
             },
           },
         });
@@ -569,10 +649,15 @@ export function TaskListView({
         </div>
         {grouped.map((bucket) => {
           const metrics = bucket.agent
-            ? agentMetrics.get(bucket.agent.id)
+            ? agentMetrics.get(
+                bucket.hostId
+                  ? `${bucket.hostId}::${bucket.agent.id}`
+                  : bucket.agent.id,
+              ) ?? agentMetrics.get(bucket.agent.id)
             : undefined;
+          const bucketHost = resolveHost(bucket.hostId);
           const groupSelectedCount = bucket.items.filter((item) =>
-            selectedIds.has(item.id),
+            selectedIds.has(taskKey(item)),
           ).length;
           const groupAllChecked =
             bucket.items.length > 0 &&
@@ -609,7 +694,9 @@ export function TaskListView({
                       aria-hidden="true"
                     />
                   ) : bucket.agent ? (
-                    <AgentAvatar agent={bucket.agent} size="sm" />
+                    <HostProvider host={bucketHost}>
+                      <AgentAvatar agent={bucket.agent} size="sm" />
+                    </HostProvider>
                   ) : group === "agent" ? (
                     <UserRound
                       className="size-3.5 shrink-0 text-muted-foreground"
@@ -622,6 +709,11 @@ export function TaskListView({
                     />
                   )}
                   <span className="truncate">{bucket.label}</span>
+                  {showHostBadge && bucket.hostName && (
+                    <span className="task-list-tag task-host-tag shrink-0">
+                      {bucket.hostName}
+                    </span>
+                  )}
                   <span className="task-list-group-count tabular-nums">
                     {bucket.items.length}
                   </span>
@@ -638,33 +730,43 @@ export function TaskListView({
               </div>
 
               <ul className="task-list-rows" role="list">
-                {bucket.items.map((task) => (
-                  <TaskListRow
-                    key={task.id}
-                    task={task}
-                    group={group}
-                    nowMs={nowMs}
-                    reminderSettings={reminderSettings}
-                    checked={selectedIds.has(task.id)}
-                    selected={task.id === selectedTaskId}
-                    activeDrag={activeDrag}
-                    waitState={queueWaitState(
-                      task.queue,
-                      task.queue
-                        ? agentMetrics.get(task.queue.agentId)
-                        : undefined,
-                      nowMs,
-                    )}
-                    onToggleCheck={(value, shiftKey) =>
-                      toggleOne(task.id, value, shiftKey)
-                    }
-                    onOpen={onOpen}
-                    onAssign={onAssign}
-                    onAccept={onAccept}
-                    onQuickComplete={onQuickComplete}
-                    onChangeDeadline={onChangeDeadline}
-                  />
-                ))}
+                {bucket.items.map((task) => {
+                  const key = taskKey(task);
+                  const rowMetrics = task.queue
+                    ? agentMetrics.get(
+                        task.hostId
+                          ? `${task.hostId}::${task.queue.agentId}`
+                          : task.queue.agentId,
+                      ) ?? agentMetrics.get(task.queue.agentId)
+                    : undefined;
+                  return (
+                    <TaskListRow
+                      key={key}
+                      task={task}
+                      group={group}
+                      showHostBadge={showHostBadge}
+                      nowMs={nowMs}
+                      reminderSettings={reminderSettings}
+                      checked={selectedIds.has(key)}
+                      selected={
+                        task.id === selectedTaskId &&
+                        (!selectedTaskHostId ||
+                          !task.hostId ||
+                          task.hostId === selectedTaskHostId)
+                      }
+                      activeDrag={activeDrag}
+                      waitState={queueWaitState(task.queue, rowMetrics, nowMs)}
+                      onToggleCheck={(value, shiftKey) =>
+                        toggleOne(key, value, shiftKey)
+                      }
+                      onOpen={onOpen}
+                      onAssign={onAssign}
+                      onAccept={onAccept}
+                      onQuickComplete={onQuickComplete}
+                      onChangeDeadline={onChangeDeadline}
+                    />
+                  );
+                })}
               </ul>
             </section>
           );
@@ -710,40 +812,44 @@ export function TaskListView({
                 {t("tasks.batchAccept")}
               </Button>
             )}
-            {dispatchableSelected.length > 0 && activeAgents.length > 0 && (
-              <Popover open={enqueueOpen} onOpenChange={setEnqueueOpen}>
-                <PopoverTrigger asChild>
-                  <Button
-                    size="xs"
-                    variant={
-                      unconfirmedSelected.length > 0 ? "outline" : "default"
-                    }
-                    disabled={batchBusy}
-                  >
-                    <ArrowUpRight data-icon="inline-start" />
-                    {t("tasks.batchEnqueue")}
-                  </Button>
-                </PopoverTrigger>
-                <PopoverContent
-                  align="center"
-                  side="top"
-                  aria-label={t("tasks.batchEnqueue")}
-                  className="task-quick-popover w-52 p-1"
-                >
-                  {activeAgents.map((agent) => (
-                    <button
-                      key={agent.id}
-                      type="button"
-                      className="task-quick-option"
-                      onClick={() => void batchEnqueueTo(agent)}
+            {dispatchableSelected.length > 0 &&
+              batchEnqueueAgents.length > 0 &&
+              singleDispatchHost && (
+                <Popover open={enqueueOpen} onOpenChange={setEnqueueOpen}>
+                  <PopoverTrigger asChild>
+                    <Button
+                      size="xs"
+                      variant={
+                        unconfirmedSelected.length > 0 ? "outline" : "default"
+                      }
+                      disabled={batchBusy}
                     >
-                      <AgentAvatar agent={agent} size="sm" />
-                      <span className="truncate">{agent.name}</span>
-                    </button>
-                  ))}
-                </PopoverContent>
-              </Popover>
-            )}
+                      <ArrowUpRight data-icon="inline-start" />
+                      {t("tasks.batchEnqueue")}
+                    </Button>
+                  </PopoverTrigger>
+                  <PopoverContent
+                    align="center"
+                    side="top"
+                    aria-label={t("tasks.batchEnqueue")}
+                    className="task-quick-popover w-52 p-1"
+                  >
+                    <HostProvider host={singleDispatchHost}>
+                      {batchEnqueueAgents.map((agent) => (
+                        <button
+                          key={agent.id}
+                          type="button"
+                          className="task-quick-option"
+                          onClick={() => void batchEnqueueTo(agent)}
+                        >
+                          <AgentAvatar agent={agent} size="sm" />
+                          <span className="truncate">{agent.name}</span>
+                        </button>
+                      ))}
+                    </HostProvider>
+                  </PopoverContent>
+                </Popover>
+              )}
             {queuedSelected.length > 0 && (
               <Button
                 size="xs"
@@ -824,6 +930,7 @@ export function TaskListView({
 function TaskListRow({
   task,
   group,
+  showHostBadge = false,
   nowMs,
   reminderSettings,
   checked,
@@ -839,6 +946,7 @@ function TaskListRow({
 }: {
   task: BoardTask;
   group: Group;
+  showHostBadge?: boolean;
   nowMs: number;
   reminderSettings: TaskReminderSettings;
   checked: boolean;
@@ -853,8 +961,13 @@ function TaskListRow({
   onChangeDeadline?: (task: BoardTask, next: TaskDeadlineInput | null) => void;
 }) {
   const { t, i18n } = useTranslation();
+  const host = useHost();
+  const registry = useHostRegistry();
+  const taskHost = (task.hostId && registry.getHost(task.hostId)) || host;
   const shiftPressedRef = useRef(false);
-  const dragId = task.queue?.id ?? `card:${task.id}`;
+  const dragId = task.queue
+    ? `${task.hostId ?? ""}::${task.queue.id}`
+    : `card:${taskKey(task)}`;
   const draggable =
     task.record !== "automation" &&
     (task.status === "todo" ||
@@ -989,6 +1102,14 @@ function TaskListRow({
             >
               {task.title}
             </span>
+            {showHostBadge && task.hostName && (
+              <span
+                className="task-list-tag task-host-tag shrink-0"
+                title={task.hostName}
+              >
+                {task.hostName}
+              </span>
+            )}
             {contextTag && (
               <span className="task-list-tag truncate" title={contextTag}>
                 {contextTag}
@@ -1059,7 +1180,9 @@ function TaskListRow({
             )}
           </span>
           <span className="task-list-row-owner">
-            <TaskAssignee agent={task.agent} assigned={!!task.agentId} />
+            <HostProvider host={taskHost}>
+              <TaskAssignee agent={task.agent} assigned={!!task.agentId} />
+            </HostProvider>
           </span>
           <span className="task-list-row-meta tabular-nums">
             {waitText ? (

@@ -20,7 +20,7 @@ import {
   X,
 } from "lucide-react";
 import { toast } from "sonner";
-import { api, isPeerMode } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import type { LaunchConfig } from "@/api/types.gen";
 import { registerTerminalHandle } from "@/components/workbench/commandBridge";
 import { Button } from "@/components/ui/button";
@@ -115,20 +115,24 @@ const Terminal = memo(function Terminal({
   onClose: () => void;
 }) {
   const { t } = useTranslation();
+  const host = useHost();
   const panel = useRef<HTMLElement>(null);
   const focusInput = useRef<() => void>(null);
   const [selection, setSelected] = useState<string>();
   const [closing, setClosing] = useState(false);
   const pendingCommands = useRef(new Map<string, string>());
-  const peerMode = isPeerMode();
+  const peerMode = host.isRemote;
   const launchQuery = useQuery({
     queryKey: ["launch-configs", session.agentId, session.sessionId ?? ""],
-    queryFn: () => {
+    queryFn: ({ signal }) => {
       const base = `/agents/${encodeURIComponent(session.agentId)}/launch-configs`;
-      return api<LaunchConfig[]>(
+      return host.api<LaunchConfig[]>(
         session.sessionId
           ? `${base}?sessionId=${encodeURIComponent(session.sessionId)}`
           : base,
+        undefined,
+        undefined,
+        signal,
       );
     },
     enabled: focused && !peerMode && !!session.agentId,
@@ -138,7 +142,7 @@ const Terminal = memo(function Terminal({
   const launchConfigs = launchQuery.data ?? [];
   const activeTerminalsQuery = useQuery({
     queryKey: ["active-terminals", session.agentId, session.sessionId ?? ""],
-    queryFn: () => listTerminals(session.agentId, session.sessionId),
+    queryFn: ({ client }) => listTerminals(session.agentId, session.sessionId, client),
     enabled: focused && !!session.agentId,
     staleTime: 10_000,
     retry: false,
@@ -207,7 +211,7 @@ const Terminal = memo(function Terminal({
     setClosing(true);
     try {
       pendingCommands.current.delete(selected);
-      await closeTerminals(session.agentId, session.sessionId, [selected]);
+      await closeTerminals(session.agentId, session.sessionId, [selected], host.client);
       onLayoutChange(
         (current) => replacePane(current, selected, () => null) ?? current,
       );
@@ -302,7 +306,7 @@ const Terminal = memo(function Terminal({
               )
             }
             onRestart={async () => {
-              await closeTerminals(session.agentId, session.sessionId, [id]);
+              await closeTerminals(session.agentId, session.sessionId, [id], host.client);
               const next = crypto.randomUUID();
               onLayoutChange(
                 (current) =>
@@ -398,6 +402,7 @@ const Terminal = memo(function Terminal({
                         session.agentId,
                         session.sessionId,
                         [item.id],
+                        host.client,
                       ).then(
                         () => void activeTerminalsQuery.refetch(),
                         (error) => toast.error(String(error)),

@@ -28,7 +28,8 @@ import { isDesktopApp, desktopRuntime } from "@/api/desktop";
 import { toast } from "sonner";
 import type { Root, Scope } from "@/api/types.gen";
 import { Dialogs } from "@/api/desktop";
-import { APIError, apiUrl, hasNodeBlobFetcher } from "@/api/client";
+import { APIError, hasNodeBlobFetcher } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import { downloadApiFile, useResolvedApiUrl } from "@/api/mediaUrl";
 import { copyTextToClipboard } from "@/lib/clipboard";
 import { cn } from "@/lib/utils";
@@ -371,6 +372,7 @@ function FilePreview({
   onOpenExternalFile?: (file: ExternalFileSelection) => void;
 }) {
   const { t } = useTranslation();
+  const hostRuntime = useHost();
   const queryClient = useQueryClient();
   const source = useFileSource();
   const host = source.kind === "host";
@@ -389,7 +391,7 @@ function FilePreview({
   const previewKey = `${root.id}:${root.path}:${path}`;
   const activePreviewHash =
     previewHash?.key === previewKey ? previewHash.hash : "";
-  const resource = apiUrl(fileURL(target));
+  const resource = hostRuntime.apiUrl(fileURL(target));
   const rawAssetUrl = !editable ? `${resource}&raw=true&revision=${revision}` : undefined;
   const resolvedAssetUrl = useResolvedApiUrl(rawAssetUrl);
   const content = useQuery({
@@ -483,7 +485,7 @@ function FilePreview({
     }
   };
   const fullPath = (host ? data?.path : undefined) || absoluteFilePath(file);
-  const canOpenNative = native && !fullPath.startsWith("~");
+  const canOpenNative = native && !hostRuntime.isRemote && !fullPath.startsWith("~");
   const readOnly = isDirectory
     ? fileReadOnly(source)
     : !writable || !!data?.truncated;

@@ -32,7 +32,8 @@ import {
 import { Dialog as DialogPrimitive } from "radix-ui";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import { active, api, queryClient } from "@/api/client";
+import { active, clientApi } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import type {
   Agent,
   Issue,
@@ -57,6 +58,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { AgentAvatar } from "@/features/agents/AgentAvatar";
 import type { OpenRun } from "@/features/chat/DelegatedTasks";
 import { RequestCard } from "@/features/chat/RequestCard";
+import { HostBadge } from "@/features/nodes/HostScopeMenu";
 import { TaskActivity } from "./TaskActivity";
 import { TaskBoardActions, type TaskBoardActionKind } from "./TaskBoardActions";
 import { TaskAssignee } from "./TaskAssignee";
@@ -128,6 +130,7 @@ export function BoardTaskDetail({
   reminderSettings = defaultReminderSettings,
   nowMs = Date.now(),
   embedded = false,
+  showHostBadge = false,
   snoozeOpen,
   onSnoozeOpenChange,
   assignTriggerRef,
@@ -150,6 +153,7 @@ export function BoardTaskDetail({
   reminderSettings?: TaskReminderSettings;
   nowMs?: number;
   embedded?: boolean;
+  showHostBadge?: boolean;
   snoozeOpen?: boolean;
   onSnoozeOpenChange?: (open: boolean) => void;
   assignTriggerRef?: MutableRefObject<(() => void) | null>;
@@ -182,6 +186,8 @@ export function BoardTaskDetail({
   const [assigneeOpen, setAssigneeOpen] = useState(false);
   const [projectDraft, setProjectDraft] = useState("");
   const [localNoteDraft, setLocalNoteDraft] = useState("");
+  const host = useHost();
+  const queryClient = host.client;
   const localNoteFocusedRef = useRef(false);
   const dispatch = useTaskDispatch();
   const pendingDispatch = usePendingDispatch();
@@ -195,8 +201,8 @@ export function BoardTaskDetail({
       : undefined;
   const issueQuery = useQuery({
     queryKey: ["issues", id],
-    queryFn: ({ signal }) =>
-      api<Issue>("/tasks/issues/" + id, undefined, "GET", signal),
+    queryFn: ({ client, signal }) =>
+      clientApi<Issue>(client, "/tasks/issues/" + id, undefined, "GET", signal),
     initialData: () =>
       queryClient.getQueryData<Issue[]>(["issues"])?.find((item) => item.id === id),
     enabled: record !== "automation",
@@ -412,11 +418,11 @@ export function BoardTaskDetail({
 
   const update = useMutation({
     mutationFn: (done: boolean) =>
-      setTaskDoneState(target, done, t("tasks.sourceRemoved")),
+      setTaskDoneState(target, done, t("tasks.sourceRemoved"), queryClient),
   });
 
   const updateIssueMutation = useMutation({
-    mutationFn: (patch: IssueUpdate) => patchIssue(id, patch),
+    mutationFn: (patch: IssueUpdate) => patchIssue(id, patch, queryClient),
     onError: (err) => toast.error(err.message),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["issues", id] });
@@ -433,7 +439,7 @@ export function BoardTaskDetail({
   const sendFollowup = useMutation({
     mutationFn: async (text: string) => {
       if (!execution) return;
-      await api("/messages", {
+      await host.api("/messages", {
         commandId: crypto.randomUUID(),
         chatId: execution.chatId,
         sessionId: execution.topic ? execution.sessionId : undefined,
@@ -461,7 +467,7 @@ export function BoardTaskDetail({
   const retryRun = useMutation({
     mutationFn: async () => {
       if (!execution?.runId) return;
-      await api(`/runs/${execution.runId}/retry`, {
+      await host.api(`/runs/${execution.runId}/retry`, {
         commandId: crypto.randomUUID(),
       });
     },
@@ -610,6 +616,7 @@ export function BoardTaskDetail({
             )}
           </span>
         )}
+        {showHostBadge && <HostBadge host={host} />}
         <div className="ml-auto flex shrink-0 items-center gap-1 empty:hidden">
           {(onPrev || onNext) && (
             <>
@@ -1198,9 +1205,12 @@ export function BoardTaskDetail({
                               action: {
                                 label: t("tasks.undo"),
                                 onClick: () => {
-                                  void changeTaskWorkflow(target, "snooze", {
-                                    snoozedUntil: prev,
-                                  }).catch((err: Error) =>
+                                  void changeTaskWorkflow(
+                                    target,
+                                    "snooze",
+                                    { snoozedUntil: prev },
+                                    queryClient,
+                                  ).catch((err: Error) =>
                                     toast.error(err.message),
                                   );
                                 },
@@ -1274,6 +1284,8 @@ export function BoardTaskDetail({
                                     void changeTaskWorkflow(
                                       target,
                                       "unsnooze",
+                                      undefined,
+                                      queryClient,
                                     ).catch((err: Error) =>
                                       toast.error(err.message),
                                     );
@@ -1598,6 +1610,8 @@ export function BoardTaskDetail({
                                 void changeTaskWorkflow(
                                   target,
                                   "unaccept",
+                                  undefined,
+                                  queryClient,
                                 ).catch((err: Error) =>
                                   toast.error(err.message),
                                 );

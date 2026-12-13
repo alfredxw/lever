@@ -16,7 +16,7 @@ import {
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { cn } from "cn";
-import { api, queryClient } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import type { Answer, Request } from "@/api/types.gen";
 import { MessageResponse } from "@/components/ai-elements/message-response";
 import { ErrorNotice } from "@/components/common";
@@ -147,6 +147,7 @@ export function QuestionPrompt({
   onCancelTimeout?: () => Promise<unknown>;
 }) {
   const { t } = useTranslation();
+  const host = useHost();
   const keepOpen = useContext(KeepConversationOpen);
   const reduceMotion = useReducedMotion();
   const panelRef = useRef<HTMLElement>(null);
@@ -174,11 +175,11 @@ export function QuestionPrompt({
     mutationFn: (value: Answer) =>
       onSubmit
         ? onSubmit(value)
-        : api(`/requests/${request.id}/answer`, value),
+        : host.api(`/requests/${request.id}/answer`, value),
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ["overview"] });
+      void host.client.invalidateQueries({ queryKey: ["overview"] });
       if (onSubmit) {
-        void queryClient.invalidateQueries({ queryKey: ["delegations"] });
+        void host.client.invalidateQueries({ queryKey: ["delegations"] });
       }
     },
   });
@@ -189,9 +190,9 @@ export function QuestionPrompt({
     mutationFn: () =>
       onCancelTimeout
         ? onCancelTimeout()
-        : api(`/requests/${request.id}/cancel-timeout`, {}),
+        : host.api(`/requests/${request.id}/cancel-timeout`, {}),
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ["overview"] });
+      void host.client.invalidateQueries({ queryKey: ["overview"] });
     },
     onError: () => {
       timeoutPausedRef.current = false;

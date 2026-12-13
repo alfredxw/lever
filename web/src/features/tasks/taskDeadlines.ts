@@ -1,5 +1,6 @@
-import { useMutation, useQuery } from "@tanstack/react-query";
-import { api, queryClient } from "@/api/client";
+import { useMutation, useQuery, type QueryClient } from "@tanstack/react-query";
+import { clientApi } from "@/api/client";
+import { useHost, useHostRegistry, type HostId } from "@/api/hostContext";
 import type {
   Issue,
   IssueUpdate,
@@ -12,8 +13,9 @@ export * from "./taskDeadlineLogic";
 export function taskReminderSettingsQuery(enabled = true) {
   return {
     queryKey: ["task-reminder-settings"] as const,
-    queryFn: ({ signal }: { signal: AbortSignal }) =>
-      api<TaskReminderSettings>(
+    queryFn: ({ client, signal }: { client: QueryClient; signal: AbortSignal }) =>
+      clientApi<TaskReminderSettings>(
+        client,
         "/settings/task-reminders",
         undefined,
         "GET",
@@ -29,62 +31,84 @@ export function useTaskReminderSettings(enabled = true) {
 }
 
 export function useSaveTaskDeadline() {
+  const host = useHost();
+  const registry = useHostRegistry();
   return useMutation({
     mutationFn: ({
       taskId,
       input,
+      hostId,
     }: {
       taskId: string;
       input: TaskDeadlineInput;
-    }) =>
-      api<Issue>(
+      hostId?: HostId;
+    }) => {
+      const targetHost = (hostId && registry.getHost(hostId)) || host;
+      return targetHost.api<Issue>(
         `/tasks/issues/${taskId}`,
         { deadline: input } satisfies IssueUpdate,
         "PATCH",
-      ),
-    onSuccess: (_saved, { taskId }) => {
-      void queryClient.invalidateQueries({ queryKey: ["issues"] });
-      void queryClient.invalidateQueries({ queryKey: ["issues", taskId] });
+      );
+    },
+    onSuccess: (_saved, { taskId, hostId }) => {
+      const targetHost = (hostId && registry.getHost(hostId)) || host;
+      void targetHost.client.invalidateQueries({ queryKey: ["issues"] });
+      void targetHost.client.invalidateQueries({ queryKey: ["issues", taskId] });
     },
   });
 }
 
 export function useClearTaskDeadline() {
+  const host = useHost();
+  const registry = useHostRegistry();
   return useMutation({
-    mutationFn: (taskId: string) =>
-      api<Issue>(
+    mutationFn: (arg: string | { taskId: string; hostId?: HostId }) => {
+      const taskId = typeof arg === "string" ? arg : arg.taskId;
+      const hostId = typeof arg === "string" ? undefined : arg.hostId;
+      const targetHost = (hostId && registry.getHost(hostId)) || host;
+      return targetHost.api<Issue>(
         `/tasks/issues/${taskId}`,
         { clearDeadline: true } satisfies IssueUpdate,
         "PATCH",
-      ),
-    onSuccess: (_saved, taskId) => {
-      void queryClient.invalidateQueries({ queryKey: ["issues"] });
-      void queryClient.invalidateQueries({ queryKey: ["issues", taskId] });
+      );
+    },
+    onSuccess: (_saved, arg) => {
+      const taskId = typeof arg === "string" ? arg : arg.taskId;
+      const hostId = typeof arg === "string" ? undefined : arg.hostId;
+      const targetHost = (hostId && registry.getHost(hostId)) || host;
+      void targetHost.client.invalidateQueries({ queryKey: ["issues"] });
+      void targetHost.client.invalidateQueries({ queryKey: ["issues", taskId] });
     },
   });
 }
 
 export function useSnoozeTaskDeadline() {
+  const host = useHost();
   return useMutation({
     mutationFn: ({ taskId, minutes }: { taskId: string; minutes: number }) =>
-      api<Issue>(
+      host.api<Issue>(
         `/tasks/issues/${taskId}/remind-snooze`,
         { minutes },
         "POST",
       ),
     onSuccess: (_saved, { taskId }) => {
-      void queryClient.invalidateQueries({ queryKey: ["issues"] });
-      void queryClient.invalidateQueries({ queryKey: ["issues", taskId] });
+      void host.client.invalidateQueries({ queryKey: ["issues"] });
+      void host.client.invalidateQueries({ queryKey: ["issues", taskId] });
     },
   });
 }
 
 export function useSaveTaskReminderSettings() {
+  const host = useHost();
   return useMutation({
     mutationFn: (settings: TaskReminderSettings) =>
-      api<TaskReminderSettings>("/settings/task-reminders", settings, "PUT"),
+      host.api<TaskReminderSettings>(
+        "/settings/task-reminders",
+        settings,
+        "PUT",
+      ),
     onSuccess: (saved) => {
-      queryClient.setQueryData(["task-reminder-settings"], saved);
+      host.client.setQueryData(["task-reminder-settings"], saved);
     },
   });
 }

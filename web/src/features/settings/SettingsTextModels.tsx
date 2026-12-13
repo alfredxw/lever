@@ -11,7 +11,7 @@ import {
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import { getPeerNode, isPeerMode, queryClient } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import type {
   TextGenerationSettings,
   TextGenerator,
@@ -85,8 +85,10 @@ export function SettingsTextModels({
   headingId?: string;
 }) {
   const { t } = useTranslation();
-  const peer = isPeerMode();
-  const peerNode = getPeerNode();
+  const host = useHost();
+  const peer = host.isRemote;
+  const peerNode = host.peer;
+  const queryClient = host.client;
   const canEditRoutes = !peer || peerNode?.node.accessLevel === "admin";
   const canManageConnections = !peer;
 
@@ -123,7 +125,8 @@ export function SettingsTextModels({
   const autoLoadedModelsRef = useRef<Set<string>>(new Set());
 
   const saveSettings = useMutation({
-    mutationFn: saveTextGenerationSettings,
+    mutationFn: (next: TextGenerationSettings) =>
+      saveTextGenerationSettings(next, queryClient),
     onSuccess: (saved) => {
       queryClient.setQueryData(textGenerationSettingsQuery.queryKey, saved);
     },
@@ -134,7 +137,7 @@ export function SettingsTextModels({
 
   const toggleEnabled = useMutation({
     mutationFn: ({ id, enabled }: { id: string; enabled: boolean }) =>
-      setTextGeneratorEnabled(id, enabled),
+      setTextGeneratorEnabled(id, enabled, queryClient),
     onSuccess: (updated) => {
       void queryClient.invalidateQueries({
         queryKey: textGeneratorsQuery.queryKey,
@@ -154,7 +157,7 @@ export function SettingsTextModels({
   });
 
   const removeGenerator = useMutation({
-    mutationFn: deleteTextGenerator,
+    mutationFn: (id: string) => deleteTextGenerator(id, queryClient),
     onSuccess: (_, id) => {
       const removed = generators.find((item) => item.id === id);
       setDeleting(null);

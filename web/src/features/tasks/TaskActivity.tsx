@@ -2,7 +2,7 @@ import { useId } from "react";
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { ArrowUpRight } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { active, api } from "@/api/client";
+import { active, clientApi } from "@/api/client";
 import type { Agent, Run, TaskExecution } from "@/api/types.gen";
 import { MessageResponse } from "@/components/ai-elements/message-response";
 import { ErrorNotice, Loading } from "@/components/common";
@@ -68,8 +68,8 @@ function LinkedTaskActivity({
   });
   const exactRun = useQuery({
     queryKey: ["run", execution.runId],
-    queryFn: ({ signal }) =>
-      api<Run>("/runs/" + execution.runId, undefined, "GET", signal),
+    queryFn: ({ client, signal }) =>
+      clientApi<Run>(client, "/runs/" + execution.runId, undefined, "GET", signal),
     enabled: automated,
   });
   const query = automated ? exactRun : history;

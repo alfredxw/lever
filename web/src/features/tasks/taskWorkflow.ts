@@ -1,6 +1,7 @@
 import { useMemo } from "react";
-import { useMutation, useQuery } from "@tanstack/react-query";
-import { api, queryClient } from "@/api/client";
+import { useMutation, useQuery, type QueryClient } from "@tanstack/react-query";
+import { clientApi } from "@/api/client";
+import { useHost, useHostRegistry } from "@/api/hostContext";
 import type {
   Issue,
   IssueBatchItemResult,
@@ -10,6 +11,7 @@ import type {
   TaskExecution,
   TaskQueueEntry,
 } from "@/api/types.gen";
+import { getActiveNoteClient } from "./noteAsset";
 import type { TaskTarget } from "./useTaskDispatch";
 
 export type TaskWorkflow = {
@@ -55,6 +57,7 @@ export function issueToTaskWorkflow(issue: Issue): TaskWorkflow {
 async function invalidateIssueWorkflowQueries(
   action: TaskWorkflowAction,
   id?: string,
+  client: QueryClient = getActiveNoteClient(),
 ) {
   await Promise.all(
     [
@@ -66,7 +69,7 @@ async function invalidateIssueWorkflowQueries(
       action === "reopen"
         ? [["automation-runs"]]
         : []),
-    ].map((queryKey) => queryClient.invalidateQueries({ queryKey })),
+    ].map((queryKey) => client.invalidateQueries({ queryKey })),
   );
 }
 
@@ -74,13 +77,14 @@ export async function changeTaskWorkflow(
   target: TaskTarget,
   action: TaskWorkflowAction,
   queueOrOptions?: string | TaskWorkflowActionOptions,
+  client: QueryClient = getActiveNoteClient(),
 ) {
   const options: TaskWorkflowActionOptions =
     typeof queueOrOptions === "string"
       ? { queueId: queueOrOptions }
       : (queueOrOptions ?? {});
   if (action === "delete") {
-    await api("/tasks/issues/" + target.id, undefined, "DELETE");
+    await clientApi(client, "/tasks/issues/" + target.id, undefined, "DELETE");
   } else {
     let patch: IssueUpdate;
     switch (action) {
@@ -105,9 +109,9 @@ export async function changeTaskWorkflow(
         patch = { action, queueId: options.queueId };
         break;
     }
-    await api<Issue>("/tasks/issues/" + target.id, patch, "PATCH");
+    await clientApi<Issue>(client, "/tasks/issues/" + target.id, patch, "PATCH");
   }
-  await invalidateIssueWorkflowQueries(action, target.id);
+  await invalidateIssueWorkflowQueries(action, target.id, client);
 }
 
 function mapBatchAction(action: TaskWorkflowAction): IssueBatchUpdate["action"] {
@@ -127,8 +131,10 @@ export async function batchChangeTaskWorkflow(
   targets: (TaskTarget & { queueId?: string })[],
   action: TaskWorkflowAction,
   options?: { snoozedUntil?: number },
+  client: QueryClient = getActiveNoteClient(),
 ): Promise<TaskWorkflowBatchResult> {
-  const raw = await api<IssueBatchResult>(
+  const raw = await clientApi<IssueBatchResult>(
+    client,
     "/tasks/issues/batch",
     {
       ids: targets.map((target) => target.id),
@@ -143,9 +149,35 @@ export async function batchChangeTaskWorkflow(
     results: raw.results ?? [],
   };
   if (result.updated > 0) {
-    await invalidateIssueWorkflowQueries(action);
+    await invalidateIssueWorkflowQueries(action, undefined, client);
   }
   return result;
+}
+
+export async function batchChangeTaskWorkflowMultiHost(
+  targets: (TaskTarget & { queueId?: string })[],
+  action: TaskWorkflowAction,
+  resolveClient: (hostId?: string) => QueryClient,
+  options?: { snoozedUntil?: number },
+): Promise<TaskWorkflowBatchResult> {
+  if (!targets.length) return { updated: 0, skipped: 0, results: [] };
+  const byClient = new Map<QueryClient, (TaskTarget & { queueId?: string })[]>();
+  for (const target of targets) {
+    const client = resolveClient(target.hostId);
+    const list = byClient.get(client);
+    if (list) list.push(target);
+    else byClient.set(client, [target]);
+  }
+  const partials = await Promise.all(
+    [...byClient.entries()].map(([client, group]) =>
+      batchChangeTaskWorkflow(group, action, options, client),
+    ),
+  );
+  return {
+    updated: partials.reduce((sum, item) => sum + item.updated, 0),
+    skipped: partials.reduce((sum, item) => sum + item.skipped, 0),
+    results: partials.flatMap((item) => item.results),
+  };
 }
 
 export type TaskWorkflowMutationInput =
@@ -160,15 +192,24 @@ export function useTaskWorkflowUpdate(
   target: TaskTarget | undefined,
   queueId?: string,
 ) {
+  const host = useHost();
+  const registry = useHostRegistry();
   return useMutation({
     mutationFn: (input: TaskWorkflowMutationInput) => {
+      const targetHost =
+        (target?.hostId && registry.getHost(target.hostId)) || host;
       if (typeof input === "string") {
-        return changeTaskWorkflow(target!, input, { queueId });
+        return changeTaskWorkflow(target!, input, { queueId }, targetHost.client);
       }
-      return changeTaskWorkflow(target!, input.action, {
-        queueId: input.queueId ?? queueId,
-        snoozedUntil: input.snoozedUntil,
-      });
+      return changeTaskWorkflow(
+        target!,
+        input.action,
+        {
+          queueId: input.queueId ?? queueId,
+          snoozedUntil: input.snoozedUntil,
+        },
+        targetHost.client,
+      );
     },
   });
 }
@@ -176,8 +217,8 @@ export function useTaskWorkflowUpdate(
 export function useTaskActivity(visible: boolean) {
   const issuesQuery = useQuery({
     queryKey: ["issues"],
-    queryFn: ({ signal }) =>
-      api<Issue[]>("/tasks/issues", undefined, "GET", signal),
+    queryFn: ({ client, signal }) =>
+      clientApi<Issue[]>(client, "/tasks/issues", undefined, "GET", signal),
     enabled: visible,
     refetchOnWindowFocus: true,
   });

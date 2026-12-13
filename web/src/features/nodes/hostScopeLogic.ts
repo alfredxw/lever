@@ -1,0 +1,117 @@
+export function parseStringList(raw: string | null): string[] {
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const item of parsed) {
+      if (typeof item === "string" && item.length > 0 && !seen.has(item)) {
+        seen.add(item);
+        out.push(item);
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+export function toggleListKey(
+  list: readonly string[],
+  key: string,
+  prepend = false,
+): string[] {
+  if (list.includes(key)) {
+    return list.filter((item) => item !== key);
+  }
+  return prepend ? [key, ...list] : [...list, key];
+}
+
+export interface HostScopeProjection {
+  readonly includedIds: string[];
+  readonly excludedSet: ReadonlySet<string>;
+  readonly isFiltered: boolean;
+  readonly singleIncludedId: string | undefined;
+}
+
+export function computeHostScope(
+  hostIds: readonly string[],
+  excludedIds: readonly string[],
+): HostScopeProjection {
+  const excludedSet = new Set(excludedIds);
+  const includedIds: string[] = [];
+  let hasExcludedVisibleHost = false;
+  for (const id of hostIds) {
+    if (excludedSet.has(id)) {
+      hasExcludedVisibleHost = true;
+    } else {
+      includedIds.push(id);
+    }
+  }
+  return {
+    includedIds,
+    excludedSet,
+    isFiltered: hostIds.length > 1 && hasExcludedVisibleHost,
+    singleIncludedId:
+      hostIds.length > 1 && includedIds.length === 1
+        ? includedIds[0]
+        : undefined,
+  };
+}
+
+export function toggleHostExclusion(
+  hostId: string,
+  excludedIds: readonly string[],
+): string[] {
+  return toggleListKey(excludedIds, hostId);
+}
+
+export function excludeAllExcept(
+  targetHostId: string,
+  allHostIds: readonly string[],
+): string[] {
+  return allHostIds.filter((id) => id !== targetHostId);
+}
+
+export interface SidebarAgentLike {
+  readonly key: string;
+  readonly hostId: string;
+  readonly agent: { readonly archived?: boolean };
+}
+
+export function partitionSidebarAgents<T extends SidebarAgentLike>(
+  rows: readonly T[],
+  options: {
+    readonly includedHostIds: ReadonlySet<string>;
+    readonly hiddenKeys: ReadonlySet<string>;
+    readonly pinnedKeys: ReadonlySet<string>;
+    readonly pinnedOnly: boolean;
+  },
+): {
+  readonly visibleRows: T[];
+  readonly hiddenRows: T[];
+  readonly pinnedCount: number;
+} {
+  const inScope: T[] = [];
+  const hiddenRows: T[] = [];
+  let pinnedCount = 0;
+
+  for (const row of rows) {
+    if (row.agent.archived) continue;
+    if (!options.includedHostIds.has(row.hostId)) continue;
+    if (options.hiddenKeys.has(row.key)) {
+      hiddenRows.push(row);
+      continue;
+    }
+    if (options.pinnedKeys.has(row.key)) pinnedCount += 1;
+    inScope.push(row);
+  }
+
+  const visibleRows =
+    options.pinnedOnly && pinnedCount > 0
+      ? inScope.filter((row) => options.pinnedKeys.has(row.key))
+      : inScope;
+
+  return { visibleRows, hiddenRows, pinnedCount };
+}

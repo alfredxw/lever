@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { beforeEach, test } from "node:test";
 import {
   clearComposerDraft,
+  migrateDeviceDrafts,
+  deviceDraftPrefix,
   clearSubmission,
   conversationDraftKey,
   formatDraftPreview,
@@ -58,6 +60,27 @@ function emptyDraft(overrides: Partial<Draft> = {}): Draft {
 beforeEach(() => {
   storage.clear();
   syncAllComposerDrafts();
+});
+
+test("legacy drafts move only to an unambiguous device without replacing newer input", () => {
+  const prefix = deviceDraftPrefix("mac");
+  const directory = (...ids: string[]) => ({
+    agents: [], chats: ids.map((id) => ({ id })), conversations: [],
+  }) as Parameters<typeof migrateDeviceDrafts>[1];
+  for (const id of ["local", "remote", "both", "existing", prefix + "existing"]) {
+    saveComposerDraft(id, emptyDraft({ content: textPrompt(id) }));
+  }
+  const previous = readComposerDraftSummary("remote");
+  const existing = readComposerDraftSummary(prefix + "existing");
+  migrateDeviceDrafts("mac", directory("remote", "both", "existing"), [
+    directory("local", "both"),
+  ]);
+  assert.deepEqual(readComposerDraftSummary(prefix + "remote"), previous);
+  assert.deepEqual(readComposerDraftSummary(prefix + "existing"), existing);
+  assert.equal(hasStoredComposerInput("remote"), false);
+  assert.equal(hasStoredComposerInput("local"), true);
+  assert.equal(hasStoredComposerInput("both"), true);
+  assert.equal(hasStoredComposerInput(prefix + "both"), false);
 });
 
 test("conversationDraftKey maps main conversations to chatId and topics to session id", () => {

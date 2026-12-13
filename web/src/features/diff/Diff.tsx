@@ -58,7 +58,7 @@ import type {
   Root,
   TurnReview,
 } from "@/api/types.gen";
-import { api, queryClient } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -208,6 +208,7 @@ export default function Diff({
   ) => Promise<void>;
 }) {
   const { t, i18n } = useTranslation();
+  const host = useHost();
   const sessionId = useContext(WorkspaceSession);
   const resource = nodeId ? nodeId + "/" + agent.id : agent.id;
   const base = (nodeId ? "/nodes/" + encodeURIComponent(nodeId) : "") + "/agents/" + encodeURIComponent(agent.id);
@@ -247,7 +248,7 @@ export default function Diff({
     queryKey: ["changes", resource, sessionId, initialTurn?.runId, canReview],
     enabled: canReview && reviewingTurn && (!!initialTurn || !latestReview),
     queryFn: ({ signal }) =>
-      api<TurnReview>(
+      host.api<TurnReview>(
         `${base}/changes?${new URLSearchParams({ ...scopeParams(sessionId), run: initialTurn?.runId ?? "" })}`,
         undefined,
         "GET",
@@ -290,7 +291,7 @@ export default function Diff({
     queryKey: ["branches", resource, root?.id, root?.path, sessionId],
     enabled: !!root && mode === "branch",
     queryFn: ({ signal }) =>
-      api<GitBranches>(
+      host.api<GitBranches>(
         `${base}/branches?${new URLSearchParams({ root: root!.id, ...scopeParams(sessionId) })}`,
         undefined,
         "GET",
@@ -314,7 +315,7 @@ export default function Diff({
     queryKey: ["commits", resource, root?.id, root?.path, sessionId],
     enabled: false,
     queryFn: ({ signal }) =>
-      api<GitCommit[]>(
+      host.api<GitCommit[]>(
         `${base}/commits?${new URLSearchParams({ root: root!.id, ...scopeParams(sessionId) })}`,
         undefined,
         "GET",
@@ -350,7 +351,7 @@ export default function Diff({
     sessionId,
   ];
   function fetchDiff(signal: AbortSignal, path = "") {
-    return api<DiffResult>(
+    return host.api<DiffResult>(
       `${base}/diff?${new URLSearchParams({ ...diffParams, ...scopeParams(sessionId), path })}`,
       undefined,
       "GET",
@@ -976,8 +977,8 @@ export default function Diff({
     setFilter("");
     setSelected("");
     setCollapsed(new Set());
-    void queryClient.invalidateQueries({ queryKey: ["diff", resource] });
-  }, [target, agent.id]);
+    void host.client.invalidateQueries({ queryKey: ["diff", resource] });
+  }, [target, agent.id, host.client, resource]);
   function reveal(path: string) {
     pendingReveal.current = path;
     setSelected(path);
@@ -998,7 +999,7 @@ export default function Diff({
   function refresh() {
     if (!reviewingTurn) {
       void gitRoots.refetch();
-      void queryClient.invalidateQueries({
+      void host.client.invalidateQueries({
         queryKey: ["git-summary", resource],
       });
     } else if (canReview)

@@ -2,7 +2,8 @@ import { useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Ellipsis, Folders, Plus } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { api } from "@/api/client";
+import { clientApi } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import type { Agent, CopyCheckout, WorkingCopy } from "@/api/types.gen";
 import { ErrorNotice, Loading } from "@/components/common";
 import { Button } from "@/components/ui/button";
@@ -52,6 +53,7 @@ export function WorkingCopies({
   setupFields?: ReactNode;
 }) {
   const { t } = useTranslation();
+  const host = useHost();
   const client = useQueryClient();
   const groups = useWorkingCopies(
     agentId,
@@ -61,7 +63,8 @@ export function WorkingCopies({
   );
   const worktrees = useQuery({
     queryKey: worktreeKey(agentId, owner),
-    queryFn: () => api<CopyCheckout[]>(worktreePath(agentId, owner)),
+    queryFn: ({ client: qc, signal }) =>
+      clientApi<CopyCheckout[]>(qc, worktreePath(agentId, owner), undefined, undefined, signal),
     enabled: tab === "worktree" && !!agentId,
   });
   const agentsById = agents
@@ -75,14 +78,14 @@ export function WorkingCopies({
     mutationFn: async (action: Action) => {
       if ("group" in action) {
         const path = `${copyPath(agentId, owner)}/${action.group.id}`;
-        if (action.kind === "prepareGroup") await api(`${path}/prepare`, {});
+        if (action.kind === "prepareGroup") await host.api(`${path}/prepare`, {});
         else if (action.kind === "archive")
-          await api(path, { archived: !action.group.archived }, "PATCH");
-        else await api(path, {}, "DELETE");
+          await host.api(path, { archived: !action.group.archived }, "PATCH");
+        else await host.api(path, {}, "DELETE");
       } else {
         const path = `${worktreePath(agentId, owner)}/${action.checkout.id}`;
-        if (action.kind === "prepareWorktree") await api(`${path}/prepare`, {});
-        else await api(path, {}, "DELETE");
+        if (action.kind === "prepareWorktree") await host.api(`${path}/prepare`, {});
+        else await host.api(path, {}, "DELETE");
       }
     },
     onSuccess: (_, action) => {

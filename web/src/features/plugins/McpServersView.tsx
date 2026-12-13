@@ -21,7 +21,7 @@ import {
   X,
 } from "lucide-react";
 import { toast } from "sonner";
-import { api, isPeerMode, queryClient } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import type {
   Agent,
   DiscoveredMCPServer,
@@ -104,9 +104,11 @@ export function McpServersView({
   onOpenBrowserComputerSettings?: () => void;
 }) {
   const { t } = useTranslation();
-  const peer = isPeerMode();
+  const host = useHost();
+  const peer = host.isRemote;
+  const queryClient = host.client;
   const serversQuery = useQuery(mcpServersQuery);
-  const discoveredQuery = useQuery(discoveredMcpServersQuery(!peer));
+  const discoveredQuery = useQuery(discoveredMcpServersQuery(!peer, host.id));
   const servers = serversQuery.data ?? [];
   const discovered = discoveredQuery.data ?? [];
 
@@ -200,7 +202,7 @@ export function McpServersView({
 
   const toggleMutation = useMutation({
     mutationFn: ({ id, enabled }: { id: string; enabled: boolean }) =>
-      setMcpServerEnabled(id, enabled),
+      setMcpServerEnabled(id, enabled, queryClient),
     onSuccess: (updated) => {
       queryClient.setQueryData<MCPServer[]>(mcpServersQuery.queryKey, (prev) =>
         prev?.map((item) => (item.id === updated.id ? updated : item)),
@@ -219,7 +221,7 @@ export function McpServersView({
     }: {
       id: string;
       agentScope: "all" | "selected";
-    }) => setMcpServerAgentScope(id, agentScope),
+    }) => setMcpServerAgentScope(id, agentScope, queryClient),
     onSuccess: (updated) => {
       queryClient.setQueryData<MCPServer[]>(mcpServersQuery.queryKey, (prev) =>
         prev?.map((item) => (item.id === updated.id ? updated : item)),
@@ -232,7 +234,7 @@ export function McpServersView({
   });
 
   const deleteMutation = useMutation({
-    mutationFn: (id: string) => deleteMcpServer(id),
+    mutationFn: (id: string) => deleteMcpServer(id, queryClient),
     onSuccess: (_, id) => {
       queryClient.setQueryData<MCPServer[]>(mcpServersQuery.queryKey, (prev) =>
         prev?.filter((item) => item.id !== id),
@@ -250,7 +252,7 @@ export function McpServersView({
   });
 
   const probeMutation = useMutation({
-    mutationFn: (id: string) => probeMcpServer(id),
+    mutationFn: (id: string) => probeMcpServer(id, queryClient),
     onMutate: (id) => {
       setProbingIds((prev) => new Set(prev).add(id));
     },
@@ -283,12 +285,15 @@ export function McpServersView({
 
   const importMutation = useMutation({
     mutationFn: (item: DiscoveredMCPServer) =>
-      importDiscoveredMcpServer({
-        source: item.source,
-        key: item.key,
-        id: item.suggestedId,
-        name: item.name,
-      }),
+      importDiscoveredMcpServer(
+        {
+          source: item.source,
+          key: item.key,
+          id: item.suggestedId,
+          name: item.name,
+        },
+        queryClient,
+      ),
     onMutate: (item) => {
       setImportingKey(`${item.source}:${item.key}`);
     },
@@ -317,10 +322,13 @@ export function McpServersView({
 
   const addPresetMutation = useMutation({
     mutationFn: (preset: RecommendedMcpPreset) =>
-      createMcpServer({
-        ...preset.input,
-        description: t(preset.descriptionKey),
-      }),
+      createMcpServer(
+        {
+          ...preset.input,
+          description: t(preset.descriptionKey),
+        },
+        queryClient,
+      ),
     onMutate: (preset) => {
       setAddingPresetId(preset.input.id);
     },
@@ -362,7 +370,7 @@ export function McpServersView({
           ? current
           : [...current, serverId]
         : current.filter((item) => item !== serverId);
-      return api<Agent>(
+      return host.api<Agent>(
         `/agents/${encodeURIComponent(agent.id)}`,
         {
           ...agent,

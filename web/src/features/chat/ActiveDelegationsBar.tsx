@@ -12,7 +12,7 @@ import {
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import { api, queryClient } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import type {
   Agent,
   Answer,
@@ -94,6 +94,7 @@ export function ActiveDelegationsBar({
   onOpenRun: OpenRun;
 }) {
   const { t } = useTranslation();
+  const host = useHost();
   const reduceMotion = useReducedMotion();
   const [expanded, setExpanded] = useState(false);
   const [remoteTarget, setRemoteTarget] =
@@ -140,24 +141,24 @@ export function ActiveDelegationsBar({
     activeCount > 0 && latestSessionRun?.status === "interrupted";
 
   const invalidate = () => {
-    void queryClient.invalidateQueries({
+    void host.client.invalidateQueries({
       queryKey: ["chat-delegations", chatId],
     });
-    void queryClient.invalidateQueries({ queryKey: ["overview"] });
+    void host.client.invalidateQueries({ queryKey: ["overview"] });
     if (sessionId) {
-      void queryClient.invalidateQueries({ queryKey: ["session", sessionId] });
+      void host.client.invalidateQueries({ queryKey: ["session", sessionId] });
     }
   };
 
   const stopOne = useMutation({
     mutationFn: (run: DelegatedRun) => {
       if (run.delegationId) {
-        return api(`/delegations/${run.delegationId}/stop`, {});
+        return host.api(`/delegations/${run.delegationId}/stop`, {});
       }
       if (run.remoteRowId) {
-        return api(`/delegations/remote/${run.remoteRowId}/stop`, {});
+        return host.api(`/delegations/remote/${run.remoteRowId}/stop`, {});
       }
-      return api(`/runs/${run.runId}/stop`, {});
+      return host.api(`/runs/${run.runId}/stop`, {});
     },
     onSuccess: invalidate,
     onError: (error) => toast.error(error.message),
@@ -166,7 +167,7 @@ export function ActiveDelegationsBar({
   const stopAll = useMutation({
     mutationFn: () => {
       if (!sessionId) return Promise.resolve();
-      return api(`/sessions/${sessionId}/delegations/stop`, {});
+      return host.api(`/sessions/${sessionId}/delegations/stop`, {});
     },
     onSuccess: invalidate,
     onError: (error) => toast.error(error.message),
@@ -455,7 +456,7 @@ export function ActiveDelegationsBar({
                             onSubmit={
                               isRemote && run.remoteRowId
                                 ? (value: Answer | "allow-run") =>
-                                    api(
+                                    host.api(
                                       `/delegations/remote/${run.remoteRowId}/answer`,
                                       value === "allow-run"
                                         ? {

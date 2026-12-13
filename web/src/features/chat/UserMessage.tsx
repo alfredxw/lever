@@ -9,7 +9,7 @@ import {
 } from "react";
 import { ChevronDown } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { apiBaseUrl } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import type { Message as MessageData } from "@/api/types.gen";
 import { Bubble, BubbleContent } from "@/components/ui/bubble";
 import { Message, MessageContent } from "@/components/ui/message";
@@ -204,7 +204,7 @@ export function CollapsibleUserMessageBody({
 export function UserMessage({
   sessionId,
   message: run,
-  apiBase = apiBaseUrl(),
+  apiBase,
   showAttachments = true,
   previewFiles = true,
   archived,
@@ -227,6 +227,8 @@ export function UserMessage({
   onEdit?: () => void;
 } & MessageActionHandlers) {
   const { t } = useTranslation();
+  const host = useHost();
+  const resolvedApiBase = apiBase ?? host.apiBaseUrl();
   const clipSessionId = sessionId;
   const hasPromptContent = Boolean(run.input || run.references?.length);
   return (
@@ -243,7 +245,7 @@ export function UserMessage({
         {showAttachments && (
           <Attachments
             files={run.attachments ?? []}
-            apiBase={apiBase}
+            apiBase={resolvedApiBase}
             previewHTML={previewFiles}
           />
         )}
@@ -257,7 +259,7 @@ export function UserMessage({
                     text={run.input}
                     previewEndpoint={
                       previewFiles
-                        ? `${apiBase}/runs/${encodeURIComponent(run.id)}/preview`
+                        ? `${resolvedApiBase}/runs/${encodeURIComponent(run.id)}/preview`
                         : undefined
                     }
                     references={run.references}

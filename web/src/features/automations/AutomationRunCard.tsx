@@ -7,9 +7,11 @@ import {
   Zap,
 } from "lucide-react";
 import { useMutation } from "@tanstack/react-query";
+import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import { active, api, queryClient } from "@/api/client";
+import { active } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import type {
   Agent,
   Automation,
@@ -81,9 +83,10 @@ export function LinkedWorkItemsList({
   onDispatch: OpenAutomationDispatch;
 }) {
   const { t } = useTranslation();
+  const host = useHost();
   const workflowAction = useMutation({
     mutationFn: ({ id, action }: { id: string; action: "accept" | "close" }) =>
-      api<Issue>(
+      host.api<Issue>(
         "/tasks/issues/" + id,
         (action === "accept"
           ? { action: "accept" }
@@ -91,7 +94,7 @@ export function LinkedWorkItemsList({
         "PATCH",
       ),
     onSuccess: (_result, { action }) => {
-      void queryClient.invalidateQueries({ queryKey: ["issues"] });
+      void host.client.invalidateQueries({ queryKey: ["issues"] });
       toast.success(
         t(
           action === "accept"
@@ -226,6 +229,7 @@ export function AutomationRunCard({
   run,
   plan,
   agent,
+  hostBadge,
   selected,
   pendingRequests,
   workItems,
@@ -241,6 +245,7 @@ export function AutomationRunCard({
   run: AutomationRun;
   plan?: Automation;
   agent?: Agent;
+  hostBadge?: ReactNode;
   selected: boolean;
   pendingRequests: Request[];
   workItems: Issue[];
@@ -300,6 +305,7 @@ export function AutomationRunCard({
           >
             {name}
           </button>
+          {hostBadge}
           {agent && (
             <span className="automation-agent-chip">
               <AgentAvatar agent={agent} size="xs" />
@@ -351,6 +357,7 @@ export function AutomationRunCard({
         <span className="automation-run-title" title={name}>
           {name}
         </span>
+        {hostBadge}
         {agent && (
           <span className="automation-pill automation-pill--agent">
             <AgentAvatar agent={agent} size="xs" />

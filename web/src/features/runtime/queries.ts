@@ -1,6 +1,6 @@
 import { createContext, useContext } from "react";
-import { queryOptions, useQuery } from "@tanstack/react-query";
-import { api, APIError, queryClient } from "@/api/client";
+import { queryOptions, useQuery, type QueryClient } from "@tanstack/react-query";
+import { APIError, clientApi, localQueryClient } from "@/api/client";
 import type {
   Agent,
   Catalog,
@@ -21,8 +21,8 @@ export function useRuntimeProbesEnabled() {
 
 export const providersQuery = queryOptions({
   queryKey: ["providers"],
-  queryFn: ({ signal }) =>
-    api<ProviderInfo[]>("/providers", undefined, "GET", signal),
+  queryFn: ({ client, signal }) =>
+    clientApi<ProviderInfo[]>(client, "/providers", undefined, "GET", signal),
   staleTime: 60_000,
   refetchOnWindowFocus: true,
 });
@@ -36,28 +36,37 @@ export function useProviders(enabled = true) {
 export const connectionsQuery = queryOptions({
   ...providersQuery,
   queryKey: ["providers", "connections"],
-  queryFn: ({ signal }) =>
-    api<ProviderInfo[]>("/providers?login=true", undefined, "GET", signal),
-  placeholderData: () => queryClient.getQueryData(providersQuery.queryKey),
+  queryFn: ({ client, signal }) =>
+    clientApi<ProviderInfo[]>(
+      client,
+      "/providers?login=true",
+      undefined,
+      "GET",
+      signal,
+    ),
+  placeholderData: (_prev, prevQuery) =>
+    prevQuery?.state.data ?? localQueryClient.getQueryData(providersQuery.queryKey),
   refetchOnWindowFocus: "always" as const,
 });
 
 export const providerCandidatesQuery = queryOptions({
   queryKey: ["providers", "candidates"],
-  queryFn: ({ signal }) =>
-    discoveryRequest<ProviderCandidate[]>("/provider-candidates", signal),
+  queryFn: ({ client, signal }) =>
+    discoveryRequest<ProviderCandidate[]>(client, "/provider-candidates", signal),
   refetchOnWindowFocus: "always" as const,
 });
 
 // A desktop can reconnect to an older backend while that backend owns live runs.
 // Only discovery's missing routes mean "unavailable on this backend".
 async function discoveryRequest<T>(
+  client: QueryClient,
   path: string,
   signal?: AbortSignal,
   body?: object,
 ) {
   try {
-    return await api<T>(
+    return await clientApi<T>(
+      client,
       path,
       body,
       body === undefined ? "GET" : "POST",
@@ -74,10 +83,11 @@ async function discoveryRequest<T>(
   }
 }
 
-export async function scanLocalProviders() {
-  if ((await queryClient.fetchQuery(providerCandidatesQuery)) === null)
+export async function scanLocalProviders(client: QueryClient = localQueryClient) {
+  if ((await client.fetchQuery(providerCandidatesQuery)) === null)
     return null;
   return discoveryRequest<{ connected: boolean }>(
+    client,
     "/provider-candidates/scan",
     undefined,
     {},
@@ -88,8 +98,10 @@ export async function setModelVisibility(
   provider: string,
   models: string[],
   visible: boolean,
+  client: QueryClient = localQueryClient,
 ) {
-  const saved = await api<Provider>(
+  const saved = await clientApi<Provider>(
+    client,
     `/providers/${encodeURIComponent(provider)}/models/visibility`,
     { models, visible },
     "PATCH",
@@ -100,8 +112,8 @@ export async function setModelVisibility(
         ? { ...item, hiddenModels: saved.hiddenModels }
         : item,
     );
-  queryClient.setQueryData<ProviderInfo[]>(providersQuery.queryKey, update);
-  queryClient.setQueryData<ProviderInfo[]>(connectionsQuery.queryKey, update);
+  client.setQueryData<ProviderInfo[]>(providersQuery.queryKey, update);
+  client.setQueryData<ProviderInfo[]>(connectionsQuery.queryKey, update);
 }
 
 const catalogRetryMs = 30_000;
@@ -115,9 +127,13 @@ export function isAntigravityCLIAuthRequired(error: unknown) {
 export function modelsQuery(provider: string, cwd = "") {
   return queryOptions({
     queryKey: ["models", provider, cwd],
-    queryFn: () =>
-      api<Catalog | null>(
+    queryFn: ({ client, signal }) =>
+      clientApi<Catalog | null>(
+        client,
         `/providers/${provider}/models?cwd=${encodeURIComponent(cwd)}`,
+        undefined,
+        "GET",
+        signal,
       ),
     staleTime: (query) => {
       const catalog = query.state.data;
@@ -144,22 +160,41 @@ export function useModels(provider: string, cwd = "", enabled = true) {
   });
 }
 
-export function refreshModels(provider: string, cwd = "") {
-  return queryClient.fetchQuery({
+export function refreshModels(
+  provider: string,
+  cwd = "",
+  client: QueryClient = localQueryClient,
+) {
+  return client.fetchQuery({
     ...modelsQuery(provider, cwd),
-    queryFn: () =>
-      api<Catalog | null>(
+    queryFn: ({ client: qc, signal }) =>
+      clientApi<Catalog | null>(
+        qc,
         `/providers/${provider}/models?refresh=true&cwd=${encodeURIComponent(cwd)}`,
+        undefined,
+        "GET",
+        signal,
       ),
     staleTime: 0,
   });
 }
 
-const agentSelectionSeq = new Map<string, number>();
+const agentSelectionSeq = new WeakMap<QueryClient, Map<string, number>>();
+function nextSelectionSeq(client: QueryClient, agentId: string) {
+  let map = agentSelectionSeq.get(client);
+  if (!map) {
+    map = new Map();
+    agentSelectionSeq.set(client, map);
+  }
+  const seq = (map.get(agentId) ?? 0) + 1;
+  map.set(agentId, seq);
+  return { map, seq };
+}
 
 export async function persistAgentSelection(
   agentId: string,
   selection: Pick<Selection, "provider" | "model" | "effort" | "fast" | "speed">,
+  client: QueryClient = localQueryClient,
 ) {
   if (!agentId || !selection.provider) return;
   const speed = selectionSpeed(selection);
@@ -172,9 +207,8 @@ export async function persistAgentSelection(
     },
     speed,
   );
-  const seq = (agentSelectionSeq.get(agentId) ?? 0) + 1;
-  agentSelectionSeq.set(agentId, seq);
-  queryClient.setQueryData<Overview>(["overview"], (current) => {
+  const { map, seq } = nextSelectionSeq(client, agentId);
+  client.setQueryData<Overview>(["overview"], (current) => {
     if (!current) return current;
     return {
       ...current,
@@ -197,13 +231,14 @@ export async function persistAgentSelection(
     };
   });
   try {
-    const saved = await api<Agent>(
+    const saved = await clientApi<Agent>(
+      client,
       `/agents/${encodeURIComponent(agentId)}/selection`,
       clean,
       "PUT",
     );
-    if (agentSelectionSeq.get(agentId) !== seq) return;
-    queryClient.setQueryData<Overview>(["overview"], (current) => {
+    if (map.get(agentId) !== seq) return;
+    client.setQueryData<Overview>(["overview"], (current) => {
       if (!current) return current;
       return {
         ...current,
@@ -214,8 +249,8 @@ export async function persistAgentSelection(
       };
     });
   } catch {
-    if (agentSelectionSeq.get(agentId) === seq) {
-      void queryClient.invalidateQueries({ queryKey: ["overview"] });
+    if (map.get(agentId) === seq) {
+      void client.invalidateQueries({ queryKey: ["overview"] });
     }
   }
 }

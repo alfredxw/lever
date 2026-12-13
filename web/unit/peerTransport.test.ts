@@ -1,11 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  apiBaseUrl,
-  apiUrl,
   peerApi,
+  peerApiBaseUrl,
+  peerApiUrl,
   peerRealtimeConfig,
-  setPeerNode,
 } from "../src/api/peerTransport.ts";
 
 const sampleNode = {
@@ -19,52 +18,48 @@ const sampleNode = {
 };
 
 test("peerRealtimeConfig uses local /api/realtime when spaceId is empty (Desktop SSH/LAN mode)", () => {
-  try {
-    setPeerNode({
-      nodeId: sampleNode.nodeId,
-      node: sampleNode,
-      spaceId: "",
-    });
-    const cfg = peerRealtimeConfig();
-    assert.equal(cfg.wsPath, "/api/realtime");
-    assert.equal(cfg.overviewChannel, "node:node-ssh-1:overview");
-    assert.equal(cfg.worksChannel, "node:node-ssh-1:works");
-    assert.equal(cfg.chatChannel("c1"), "node:node-ssh-1:chat:c1");
-    assert.equal(cfg.liveChannel("c1"), "node:node-ssh-1:live:c1");
-    assert.equal(apiBaseUrl(), "/api/nodes/node-ssh-1");
-    assert.equal(apiUrl("/avatars/abc"), "/api/nodes/node-ssh-1/avatars/abc");
-    assert.equal(
-      apiUrl("/nodes/other/overview"),
-      "/api/nodes/other/overview",
-    );
-  } finally {
-    setPeerNode(null);
-  }
+  const peer = {
+    nodeId: sampleNode.nodeId,
+    node: sampleNode,
+    spaceId: "",
+  };
+  const cfg = peerRealtimeConfig(peer);
+  assert.equal(cfg.wsPath, "/api/realtime");
+  assert.equal(cfg.overviewChannel, "node:node-ssh-1:overview");
+  assert.equal(cfg.worksChannel, "node:node-ssh-1:works");
+  assert.equal(cfg.chatChannel("c1"), "node:node-ssh-1:chat:c1");
+  assert.equal(cfg.liveChannel("c1"), "node:node-ssh-1:live:c1");
+  assert.equal(peerApiBaseUrl(peer), "/api/nodes/node-ssh-1");
+  assert.equal(
+    peerApiUrl(peer, "/avatars/abc"),
+    "/api/nodes/node-ssh-1/avatars/abc",
+  );
+  assert.equal(
+    peerApiUrl(peer, "/nodes/other/overview"),
+    "/api/nodes/other/overview",
+  );
 });
 
 test("peerRealtimeConfig uses space realtime endpoint when spaceId is set (Hub mode)", () => {
-  try {
-    setPeerNode({
-      nodeId: sampleNode.nodeId,
-      node: sampleNode,
-      spaceId: "space-42",
-    });
-    const cfg = peerRealtimeConfig();
-    assert.equal(cfg.wsPath, "/api/spaces/space-42/realtime");
-    assert.equal(cfg.overviewChannel, "node:node-ssh-1:overview");
-  } finally {
-    setPeerNode(null);
-  }
+  const peer = {
+    nodeId: sampleNode.nodeId,
+    node: sampleNode,
+    spaceId: "space-42",
+  };
+  const cfg = peerRealtimeConfig(peer);
+  assert.equal(cfg.wsPath, "/api/spaces/space-42/realtime");
+  assert.equal(cfg.overviewChannel, "node:node-ssh-1:overview");
 });
 
-test("peerRealtimeConfig falls back to local channels when no peer is active", () => {
-  setPeerNode(null);
-  const cfg = peerRealtimeConfig();
+test("peerRealtimeConfig falls back to local channels when no peer is given", () => {
+  const cfg = peerRealtimeConfig(null);
   assert.equal(cfg.wsPath, "/api/realtime");
   assert.equal(cfg.overviewChannel, "local:overview");
   assert.equal(cfg.worksChannel, "local:works");
   assert.equal(cfg.chatChannel("c1"), "local:chat:c1");
   assert.equal(cfg.liveChannel("c1"), "local:live:c1");
+  assert.equal(peerApiBaseUrl(null), "/api");
+  assert.equal(peerApiUrl(null, "/avatars/abc"), "/api/avatars/abc");
 });
 
 test("peerApi forwards DELETE /agents/{id}/terminal and tolerates 404/405 on legacy hosts", async () => {
@@ -127,83 +122,78 @@ test("peerApi GET /providers/{id}/models?refresh=true triggers live remote refre
     spaceId: "space-1",
   };
   const calls: string[] = [];
-  try {
-    setPeerNode(modernPeer);
-    const cat = await peerApi<{ provider: string; models: Array<{ id: string }> }>(
-      modernPeer,
-      "/providers/codex/models?refresh=true&cwd=%2Frepo",
-      undefined,
-      "GET",
-      undefined,
-      async (path) => {
-        calls.push(path);
-        return {
-          providers: [
-            {
-              id: "codex",
-              name: "Codex",
-              type: "codex",
-              models: [{ id: "gpt-6-new", name: "GPT-6 New" }],
-            },
-          ],
-          starredModels: {},
-          skills: [],
-        } as never;
-      },
-      fakeQC,
-    );
-    assert.deepEqual(calls, [
-      "/nodes/node-ssh-1/agents/agent-1/composer?provider=codex&refresh=true",
-    ]);
-    assert.equal(cat.provider, "codex");
-    assert.deepEqual(
-      cat.models.map((m) => m.id),
-      ["gpt-6-new"],
-    );
-
-    // Offline node fails fast with 503.
-    const offlinePeer = {
-      ...modernPeer,
-      node: { ...modernPeer.node, online: false },
-    };
-    await assert.rejects(
-      () =>
-        peerApi(
-          offlinePeer,
-          "/providers/codex/models?refresh=true",
-          undefined,
-          "GET",
-          undefined,
-          async () => {
-            throw new Error("should not call remote");
+  const cat = await peerApi<{ provider: string; models: Array<{ id: string }> }>(
+    modernPeer,
+    "/providers/codex/models?refresh=true&cwd=%2Frepo",
+    undefined,
+    "GET",
+    undefined,
+    async (path) => {
+      calls.push(path);
+      return {
+        providers: [
+          {
+            id: "codex",
+            name: "Codex",
+            type: "codex",
+            models: [{ id: "gpt-6-new", name: "GPT-6 New" }],
           },
-          fakeQC,
-        ),
-      (err: Error & { status?: number }) => err.status === 503,
-    );
+        ],
+        starredModels: {},
+        skills: [],
+      } as never;
+    },
+    fakeQC,
+  );
+  assert.deepEqual(calls, [
+    "/nodes/node-ssh-1/agents/agent-1/composer?provider=codex&refresh=true",
+  ]);
+  assert.equal(cat.provider, "codex");
+  assert.deepEqual(
+    cat.models.map((m) => m.id),
+    ["gpt-6-new"],
+  );
 
-    // Legacy desktop without model_refresh_v1 fails fast with 426.
-    const legacyPeer = {
-      ...modernPeer,
-      node: { ...sampleNode },
-    };
-    await assert.rejects(
-      () =>
-        peerApi(
-          legacyPeer,
-          "/providers/codex/models?refresh=true",
-          undefined,
-          "GET",
-          undefined,
-          async () => {
-            throw new Error("should not call remote");
-          },
-          fakeQC,
-        ),
-      (err: Error & { status?: number; code?: string }) =>
-        err.status === 426 && err.code === "model_refresh_unsupported",
-    );
-  } finally {
-    setPeerNode(null);
-  }
+  // Offline node fails fast with 503.
+  const offlinePeer = {
+    ...modernPeer,
+    node: { ...modernPeer.node, online: false },
+  };
+  await assert.rejects(
+    () =>
+      peerApi(
+        offlinePeer,
+        "/providers/codex/models?refresh=true",
+        undefined,
+        "GET",
+        undefined,
+        async () => {
+          throw new Error("should not call remote");
+        },
+        fakeQC,
+      ),
+    (err: Error & { status?: number }) => err.status === 503,
+  );
+
+  // Legacy desktop without model_refresh_v1 fails fast with 426.
+  const legacyPeer = {
+    ...modernPeer,
+    node: { ...sampleNode },
+  };
+  await assert.rejects(
+    () =>
+      peerApi(
+        legacyPeer,
+        "/providers/codex/models?refresh=true",
+        undefined,
+        "GET",
+        undefined,
+        async () => {
+          throw new Error("should not call remote");
+        },
+        fakeQC,
+      ),
+    (err: Error & { status?: number; code?: string }) =>
+      err.status === 426 && err.code === "model_refresh_unsupported",
+  );
 });

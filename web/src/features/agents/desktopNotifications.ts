@@ -30,7 +30,8 @@ export function agentNoticeConversationKey(target: NotificationTarget): string {
   if ((target.kind !== "chat" && target.kind !== "inbox") || !target.chatId) {
     return "";
   }
-  return `${target.chatId}:${target.topicId ?? "main"}`;
+  const base = `${target.chatId}:${target.topicId ?? "main"}`;
+  return target.nodeId ? `${target.nodeId}:${base}` : base;
 }
 
 export function shouldShowInAppNotice(
@@ -47,6 +48,7 @@ export function shouldShowInAppNotice(
 
 export function observeAgentNotifications(
   deliver: (notice: AgentNotice) => void,
+  defaultNodeId?: string,
 ) {
   const seen = new Set<string>();
   return (event: Event) => {
@@ -60,7 +62,7 @@ export function observeAgentNotifications(
     let requestTitle: string | undefined;
     let requestDetail: string | undefined;
     let requestHasCustomOptions: boolean | undefined;
-    let nodeId: string | undefined;
+    let nodeId: string | undefined = defaultNodeId;
     if (event.type === "request" && request?.status === "pending") {
       id = request.id;
       runId = request.runId;
@@ -68,7 +70,7 @@ export function observeAgentNotifications(
       requestTitle = request.title?.trim() || undefined;
       requestDetail = request.detail?.trim() || undefined;
       requestHasCustomOptions = Boolean(request.options?.length);
-      nodeId = request.nodeId || event.nodeId || undefined;
+      nodeId = request.nodeId || event.nodeId || defaultNodeId || undefined;
       kind = request.kind === "approval" ? "approval" : "input";
     } else if (
       event.type === "run" &&
@@ -80,6 +82,7 @@ export function observeAgentNotifications(
     ) {
       id = run.status === "unknown" ? run.id + ":unknown" : run.id;
       runId = run.id;
+      nodeId = event.nodeId || defaultNodeId || undefined;
       kind = run.status;
     } else {
       return;
@@ -106,7 +109,7 @@ export function observeAgentNotifications(
         topicId: conversation.kind === "topic" ? conversation.id : undefined,
         runId,
         requestId: isAttention ? requestId : undefined,
-        nodeId: isAttention ? nodeId : undefined,
+        nodeId,
       },
     });
   };

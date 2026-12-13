@@ -9,7 +9,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { api } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import type {
   Agent,
   Answer,
@@ -58,6 +58,7 @@ export function DelegatedTasks({
   onOpenRun: OpenRun;
 }) {
   const { t } = useTranslation();
+  const host = useHost();
   const [remoteTarget, setRemoteTarget] =
     useState<RemoteDelegationTarget | null>(null);
   if (!runs?.length && !approvals.length) return null;
@@ -212,7 +213,7 @@ export function DelegatedTasks({
                     onSubmit={
                       isRemote && run.remoteRowId
                         ? (value: Answer | "allow-run") =>
-                            api(
+                            host.api(
                               `/delegations/remote/${run.remoteRowId}/answer`,
                               value === "allow-run"
                                 ? { requestId: request.id, allowRun: true }

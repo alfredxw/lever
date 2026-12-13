@@ -4,7 +4,7 @@ import { Copy, Play, Plus, X } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import { api, queryClient } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import type {
   Agent,
   Automation,
@@ -41,6 +41,7 @@ import {
   automationMemorySupported,
   automationPath,
   automationsQuery,
+  canEditHostAutomations,
   deliveryModeOf,
   eventSourceKey,
   notifyPolicyOf,
@@ -105,6 +106,8 @@ export function AutomationConfigView({
   onSaved: () => void;
 }) {
   const { t } = useTranslation();
+  const host = useHost();
+  const canEdit = canEditHostAutomations(host);
   const reducedMotion = usePrefersReducedMotion();
 
   const [name, setName] = useState(plan.name);
@@ -207,16 +210,17 @@ export function AutomationConfigView({
   const path = `${automationPath}/${plan.id}`;
 
   const savePlan = useMutation({
-    mutationFn: (input: AutomationInput) => api<Automation>(path, input, "PUT"),
+    mutationFn: (input: AutomationInput) =>
+      host.api<Automation>(path, input, "PUT"),
     onSuccess: (saved) => {
-      queryClient.setQueryData<Automation[]>(
+      host.client.setQueryData<Automation[]>(
         automationsQuery.queryKey,
         (cached) =>
           cached?.map((item) =>
             item.id === saved.id ? { ...item, ...saved } : item,
           ),
       );
-      void queryClient.invalidateQueries({
+      void host.client.invalidateQueries({
         queryKey: automationsQuery.queryKey,
       });
       onSaved();
@@ -357,7 +361,9 @@ export function AutomationConfigView({
         item.selection ??
         (idx === 0
           ? (selection ??
-            (primaryAgent ? snapshotAgentSelection(primaryAgent) : undefined))
+            (primaryAgent
+              ? snapshotAgentSelection(primaryAgent, undefined, host.client)
+              : undefined))
           : undefined),
     }));
     const nextTargets: AutomationTarget[] = [
@@ -367,7 +373,9 @@ export function AutomationConfigView({
         agentId: pendingAgentId,
         enabled: true,
         prompt: "",
-        selection: addedAgent ? snapshotAgentSelection(addedAgent) : undefined,
+        selection: addedAgent
+          ? snapshotAgentSelection(addedAgent, undefined, host.client)
+          : undefined,
       },
     ];
     setTargets(nextTargets);
@@ -400,7 +408,10 @@ export function AutomationConfigView({
 
   return (
     <div className="automation-config-scroll">
-      <div className="automation-config-inner">
+      <fieldset
+        disabled={!canEdit}
+        className="automation-config-inner min-w-0 border-0 p-0"
+      >
         {/* 1. Basics & Instructions */}
         <section
           id="automation-cfg-prompt"
@@ -535,7 +546,11 @@ export function AutomationConfigView({
                           (item) => item.id === agentId,
                         );
                         const locked = nextAgent
-                          ? snapshotAgentSelection(nextAgent)
+                          ? snapshotAgentSelection(
+                              nextAgent,
+                              undefined,
+                              host.client,
+                            )
                           : undefined;
                         const nextTargets: AutomationTarget[] = [
                           {
@@ -992,6 +1007,11 @@ export function AutomationConfigView({
                       <p className="automation-cfg-desc">
                         {t("automations.eventHint")}
                       </p>
+                      {host.isRemote && (
+                        <p className="automation-cfg-desc">
+                          {t("hub.devices.remoteWebhookLoopbackHint")}
+                        </p>
+                      )}
                       <div className="flex flex-wrap gap-1.5">
                         <Button
                           size="xs"
@@ -1240,7 +1260,7 @@ export function AutomationConfigView({
             </div>
           </div>
         </section>
-      </div>
+      </fieldset>
     </div>
   );
 }

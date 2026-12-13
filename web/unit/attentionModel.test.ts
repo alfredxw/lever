@@ -162,3 +162,85 @@ test("formatWaitDuration formats Chinese and English durations cleanly", () => {
   assert.equal(formatWaitDuration(now - 9 * 60_000, now, true), "9 分钟前");
   assert.equal(formatWaitDuration(now - 2 * 3600_000, now, false), "2h ago");
 });
+
+test("selectAttentionItems multi-host mode attributes hostId across equal agent/request IDs and excludes offline hosts", () => {
+  const sharedAgent = makeAgent("shared-agent", "Notes");
+  const sharedChat = makeChat("shared-chat", "shared-agent", "Main");
+  const sharedConv = makeConv("shared-sess", "shared-chat", "shared-agent", "Deploy");
+  const sharedReq = makeReq({
+    id: "req-1",
+    chatId: "shared-chat",
+    sessionId: "shared-sess",
+    kind: "approval",
+    title: "Run deploy",
+  });
+  const sharedOverview = {
+    agents: [sharedAgent],
+    chats: [sharedChat],
+    conversations: [sharedConv],
+    runs: [
+      {
+        id: "run-1",
+        chatId: "shared-chat",
+        sessionId: "shared-sess",
+        agentId: "shared-agent",
+        status: "waiting_user",
+        startedAt: "2026-12-12T10:10:00Z",
+      } as unknown as Run,
+    ],
+    requests: [sharedReq],
+  } as unknown as Overview;
+
+  const result = selectAttentionItems({
+    hosts: [
+      {
+        hostId: "local",
+        isRemote: false,
+        overview: sharedOverview,
+        scriptDecisions: [
+          {
+            id: "dec-local",
+            title: "Local confirm",
+            source: "local.sh",
+            status: "pending",
+            createdAt: "2026-12-12T09:50:00Z",
+          } as ScriptDecision,
+        ],
+      },
+      {
+        hostId: "MacBook",
+        isRemote: true,
+        node: {
+          nodeId: "MacBook",
+          name: "MacBook",
+          online: true,
+          canControl: true,
+          draining: false,
+        } as NodeDescriptor,
+        overview: sharedOverview,
+      },
+      {
+        hostId: "OfflineBox",
+        isRemote: true,
+        node: {
+          nodeId: "OfflineBox",
+          name: "OfflineBox",
+          online: false,
+          canControl: true,
+          draining: false,
+        } as NodeDescriptor,
+        overview: sharedOverview,
+      },
+    ],
+  });
+
+  assert.equal(result.length, 3);
+  assert.equal(result[0].hostId, "local");
+  assert.equal(result[0].kind, "script");
+  const reqHosts = result.slice(1).map((item) => item.hostId).sort();
+  assert.deepEqual(reqHosts, ["MacBook", "local"]);
+  const remoteItem = result.find((item) => item.hostId === "MacBook")!;
+  assert.equal(remoteItem.isRemote, true);
+  assert.equal(remoteItem.nodeName, "MacBook");
+  assert.equal(remoteItem.canControl, true);
+});

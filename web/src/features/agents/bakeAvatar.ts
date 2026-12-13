@@ -2,7 +2,13 @@ import { createElement } from "react";
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import type { LucideIcon } from "lucide-react";
-import { api, apiBaseUrl } from "@/api/client";
+import type { QueryClient } from "@tanstack/react-query";
+import {
+  clientApi,
+  clientApiBaseUrl,
+  clientApiUrl,
+  localQueryClient,
+} from "@/api/client";
 import type { Agent, Avatar, AvatarSource } from "@/api/types.gen";
 import { initials } from "@/components/common";
 import { avatarImageSrc } from "./AgentAvatar";
@@ -249,6 +255,7 @@ async function bakeAndUpload(
   source: AvatarSource,
   agentName: string,
   agentId: string,
+  client: QueryClient = localQueryClient,
 ): Promise<string> {
   const normalized: AvatarSource = {
     kind: source.kind,
@@ -261,7 +268,7 @@ async function bakeAndUpload(
       : normalized.value;
   const hueKey = normalized.color ? "" : String(seedHue(agentId || "lever"));
   const cacheKey = JSON.stringify([
-    apiBaseUrl(),
+    clientApiBaseUrl(client),
     normalized.kind,
     resolvedGlyph,
     normalized.color ?? "",
@@ -274,8 +281,10 @@ async function bakeAndUpload(
     const file = await bakeAvatarFile(normalized, agentName, agentId);
     const form = new FormData();
     form.append("file", file);
-    const uploaded = await api<Avatar>("/avatars", form);
-    const serverSrc = avatarImageSrc(uploaded);
+    const uploaded = await clientApi<Avatar>(client, "/avatars", form);
+    const serverSrc = avatarImageSrc(uploaded, undefined, false, (p) =>
+      clientApiUrl(client, p),
+    );
     if (serverSrc) {
       const preload = new Image();
       preload.src = serverSrc;
@@ -305,6 +314,7 @@ async function bakeAndUpload(
 export async function resolveBakedAvatar(
   agent: Agent,
   previous?: Agent,
+  client: QueryClient = localQueryClient,
 ): Promise<Agent> {
   const { avatar } = agent;
   if (!avatar) return agent;
@@ -339,7 +349,12 @@ export async function resolveBakedAvatar(
   if (!sourceToBake) return agent;
 
   try {
-    const imageId = await bakeAndUpload(sourceToBake, agent.name, agent.id);
+    const imageId = await bakeAndUpload(
+      sourceToBake,
+      agent.name,
+      agent.id,
+      client,
+    );
     return {
       ...agent,
       avatar: {

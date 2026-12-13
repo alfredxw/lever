@@ -12,7 +12,7 @@ import {
   RefreshCw,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { api } from "@/api/client";
+import { clientApi } from "@/api/client";
 import type { Agent, GitCommit, GitRootSummary } from "@/api/types.gen";
 import { Button } from "@/components/ui/button";
 import {
@@ -128,8 +128,9 @@ export function GitStatusControl({
       sessionId,
     ],
     enabled: enabled && open && !!activeRepo && !activeRepo.error,
-    queryFn: ({ signal }) =>
-      api<GitCommit[]>(
+    queryFn: ({ client, signal }) =>
+      clientApi<GitCommit[]>(
+        client,
         `/agents/${encodeURIComponent(agent.id)}/commits?${new URLSearchParams({
           root: activeRepo!.root.id,
           ...scopeParams(sessionId),

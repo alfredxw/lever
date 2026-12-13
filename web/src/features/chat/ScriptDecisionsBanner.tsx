@@ -1,48 +1,77 @@
+import { useMemo } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { Terminal, X } from "lucide-react";
+import { Laptop, Terminal, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import { api, getPeerNode } from "@/api/client";
+import { useHostRegistry, type HostRuntime } from "@/api/hostContext";
 import type { ScriptDecision, ScriptDecisionAnswer } from "@/api/types.gen";
 import { Button } from "@/components/ui/button";
-import { usePendingScriptDecisions } from "@/features/inbox/usePendingScriptDecisions";
+import { useAllPendingScriptDecisions } from "@/features/inbox/usePendingScriptDecisions";
 
 export function ScriptDecisionsBanner({ hidden = false }: { hidden?: boolean }) {
   const { t } = useTranslation();
-  const qc = useQueryClient();
-  const peer = getPeerNode();
-  const online = peer ? peer.node.online : true;
+  const registry = useHostRegistry();
+  const shellClient = useQueryClient();
+  const decisionsByHost = useAllPendingScriptDecisions(registry, !hidden);
 
-  const query = usePendingScriptDecisions(!hidden);
+  const items = useMemo(() => {
+    const out: Array<{ host: HostRuntime; decision: ScriptDecision }> = [];
+    for (const host of registry.hosts) {
+      if (!host.capabilities.online || !host.capabilities.canControl) continue;
+      const list = decisionsByHost.get(host.id);
+      if (!list?.length) continue;
+      for (const decision of list) {
+        out.push({ host, decision });
+      }
+    }
+    return out;
+  }, [registry.hosts, decisionsByHost]);
 
   const answer = useMutation({
-    mutationFn: ({ id, body }: { id: string; body: ScriptDecisionAnswer }) =>
-      api<ScriptDecision>(
+    mutationFn: ({
+      host,
+      id,
+      body,
+    }: {
+      host: HostRuntime;
+      id: string;
+      body: ScriptDecisionAnswer;
+    }) =>
+      host.api<ScriptDecision>(
         `/script/decisions/${encodeURIComponent(id)}/answer`,
         body,
         "POST",
       ),
-    onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: ["script-decisions"] });
+    onSuccess: (_data, { host }) => {
+      void host.client.invalidateQueries({ queryKey: ["script-decisions"] });
+      if (shellClient !== host.client) {
+        void shellClient.invalidateQueries({
+          queryKey: ["script-decisions", host.id],
+        });
+      }
     },
     onError: (err: Error) => toast.error(err.message),
   });
 
   const withdraw = useMutation({
-    mutationFn: (id: string) =>
-      api<ScriptDecision>(
+    mutationFn: ({ host, id }: { host: HostRuntime; id: string }) =>
+      host.api<ScriptDecision>(
         `/script/decisions/${encodeURIComponent(id)}/withdraw`,
         {},
         "POST",
       ),
-    onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: ["script-decisions"] });
+    onSuccess: (_data, { host }) => {
+      void host.client.invalidateQueries({ queryKey: ["script-decisions"] });
+      if (shellClient !== host.client) {
+        void shellClient.invalidateQueries({
+          queryKey: ["script-decisions", host.id],
+        });
+      }
     },
     onError: (err: Error) => toast.error(err.message),
   });
 
-  const items = query.data ?? [];
-  if (hidden || !online || items.length === 0) return null;
+  if (hidden || items.length === 0) return null;
 
   return (
     <div
@@ -50,9 +79,9 @@ export function ScriptDecisionsBanner({ hidden = false }: { hidden?: boolean }) 
       role="region"
       aria-label={t("script.pendingDecisions")}
     >
-      {items.slice(0, 3).map((item) => (
+      {items.slice(0, 3).map(({ host, decision: item }) => (
         <div
-          key={item.id}
+          key={`${host.id}:${item.id}`}
           className="floating-surface pointer-events-auto rounded-lg p-3"
         >
           <div className="flex items-start justify-between gap-2">
@@ -61,6 +90,12 @@ export function ScriptDecisionsBanner({ hidden = false }: { hidden?: boolean }) 
               <span className="truncate">
                 {item.source || t("script.cliRequest")}
               </span>
+              {host.isRemote && host.node?.name && (
+                <span className="inline-flex shrink-0 items-center gap-1 text-[11px]">
+                  <Laptop size={11} className="shrink-0" aria-hidden="true" />
+                  <span className="max-w-28 truncate">{host.node.name}</span>
+                </span>
+              )}
             </div>
             <Button
               type="button"
@@ -70,7 +105,7 @@ export function ScriptDecisionsBanner({ hidden = false }: { hidden?: boolean }) 
               disabled={withdraw.isPending}
               title={t("script.dismiss")}
               aria-label={t("script.dismiss")}
-              onClick={() => withdraw.mutate(item.id)}
+              onClick={() => withdraw.mutate({ host, id: item.id })}
             >
               <X size={13} />
             </Button>
@@ -100,6 +135,7 @@ export function ScriptDecisionsBanner({ hidden = false }: { hidden?: boolean }) 
                   disabled={answer.isPending}
                   onClick={() =>
                     answer.mutate({
+                      host,
                       id: item.id,
                       body: { allow: true, selected: opt.id },
                     })
@@ -116,7 +152,11 @@ export function ScriptDecisionsBanner({ hidden = false }: { hidden?: boolean }) 
                   variant="outline"
                   disabled={answer.isPending}
                   onClick={() =>
-                    answer.mutate({ id: item.id, body: { allow: false } })
+                    answer.mutate({
+                      host,
+                      id: item.id,
+                      body: { allow: false },
+                    })
                   }
                 >
                   {t("chat.deny")}
@@ -126,7 +166,11 @@ export function ScriptDecisionsBanner({ hidden = false }: { hidden?: boolean }) 
                   size="sm"
                   disabled={answer.isPending}
                   onClick={() =>
-                    answer.mutate({ id: item.id, body: { allow: true } })
+                    answer.mutate({
+                      host,
+                      id: item.id,
+                      body: { allow: true },
+                    })
                   }
                 >
                   {t("script.approve")}

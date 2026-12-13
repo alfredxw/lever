@@ -14,7 +14,8 @@ import {
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { cn } from "cn";
-import { api, APIError } from "@/api/client";
+import { APIError, clientApi } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import type {
   TaskSource,
   TaskSourceField,
@@ -213,6 +214,7 @@ export function ExternalSourceScope({
     [settledConfig],
   );
 
+  const host = useHost();
   const inspect = useQuery({
     queryKey: [
       "external-task-source-inspect",
@@ -222,8 +224,9 @@ export function ExternalSourceScope({
       settledSig,
       refreshToken,
     ],
-    queryFn: ({ signal }) =>
-      api<TaskSourceInspect>(
+    queryFn: ({ client, signal }) =>
+      clientApi<TaskSourceInspect>(
+        client,
         "/tasks/sources/inspect",
         {
           pluginId,
@@ -263,19 +266,20 @@ export function ExternalSourceScope({
     if (!remoteSearch || !remoteSearch.query.trim()) return;
     const controller = new AbortController();
     const timer = window.setTimeout(() => {
-      void api<TaskSourceInspect>(
-        "/tasks/sources/inspect",
-        {
-          pluginId,
-          contributionId,
-          sourceId,
-          config: effectiveConfig,
-          searchField: remoteSearch.field,
-          searchQuery: remoteSearch.query.trim(),
-        },
-        "POST",
-        controller.signal,
-      )
+      void host
+        .api<TaskSourceInspect>(
+          "/tasks/sources/inspect",
+          {
+            pluginId,
+            contributionId,
+            sourceId,
+            config: effectiveConfig,
+            searchField: remoteSearch.field,
+            searchQuery: remoteSearch.query.trim(),
+          },
+          "POST",
+          controller.signal,
+        )
         .then((res) => {
           const field = res.fields?.find((f) => f.key === remoteSearch.field);
           if (field?.options) {
@@ -315,8 +319,9 @@ export function ExternalSourceScope({
       previewConfigSig,
       refreshToken,
     ],
-    queryFn: ({ signal }) =>
-      api<TaskSourcePreview>(
+    queryFn: ({ client, signal }) =>
+      clientApi<TaskSourcePreview>(
+        client,
         "/tasks/sources/preview",
         {
           pluginId,

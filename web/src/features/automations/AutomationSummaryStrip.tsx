@@ -2,7 +2,7 @@ import { useMutation } from "@tanstack/react-query";
 import { ArrowRight, BellOff } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import { api, queryClient } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import type { Agent, Automation, Selection } from "@/api/types.gen";
 import { ErrorNotice } from "@/components/common";
 import { Button } from "@/components/ui/button";
@@ -22,6 +22,7 @@ import {
   automationInputFromPlan,
   automationPath,
   automationsQuery,
+  canEditHostAutomations,
   deliveryModeOf,
   notifyPolicyOf,
   planTargets,
@@ -81,6 +82,8 @@ export function AutomationSummaryStrip({
   onSaved: () => void;
 }) {
   const { t, i18n } = useTranslation();
+  const host = useHost();
+  const canEdit = canEditHostAutomations(host);
   const {
     targets,
     isMultiTarget,
@@ -96,20 +99,20 @@ export function AutomationSummaryStrip({
 
   const quickFixPermission = useMutation({
     mutationFn: (selection: Selection) =>
-      api<Automation>(
+      host.api<Automation>(
         `${automationPath}/${plan.id}`,
         automationInputFromPlan(plan, { selection }),
         "PUT",
       ),
     onSuccess: (saved) => {
-      queryClient.setQueryData<Automation[]>(
+      host.client.setQueryData<Automation[]>(
         automationsQuery.queryKey,
         (cached) =>
           cached?.map((item) =>
             item.id === saved.id ? { ...item, ...saved } : item,
           ),
       );
-      void queryClient.invalidateQueries({
+      void host.client.invalidateQueries({
         queryKey: automationsQuery.queryKey,
       });
       onSaved();
@@ -286,9 +289,9 @@ export function AutomationSummaryStrip({
                     )
                   : undefined
               }
-              disabled={quickFixPermission.isPending}
+              disabled={!canEdit || quickFixPermission.isPending}
               onSwitch={
-                primaryRuntime.recommended && primaryAgent
+                canEdit && primaryRuntime.recommended && primaryAgent
                   ? () => {
                       const nextSel: Selection = withSpeed(
                         {

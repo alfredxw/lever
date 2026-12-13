@@ -1,7 +1,8 @@
 import { useMemo, useState, type ReactNode } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
-import { api, apiUrl } from "@/api/client";
+import { toast } from "sonner";
+import { useHost } from "@/api/hostContext";
 import type { Agent, Item, Request, Run, Session } from "@/api/types.gen";
 import { ErrorNotice, Loading } from "@/components/common";
 import { useProviders } from "@/features/runtime/queries";
@@ -79,6 +80,7 @@ export function useRunResponse({
   userLeadingAction,
 }: RunResponseProps) {
   const { t } = useTranslation();
+  const host = useHost();
   const providers = useProviders();
   const provider = providers.data?.find(
     (item) => item.id === run.selection.provider,
@@ -131,10 +133,14 @@ export function useRunResponse({
   const shouldRenderWork = workOpen || defaultWorkOpen;
 
   const runPath = `/runs/${encodeURIComponent(run.id)}`;
+  const finishWaiting = useMutation({
+    mutationFn: () => host.api(`${runPath}/finish-waiting`, {}),
+    onError: (error) => toast.error(error.message),
+  });
   const fullSteps = useQuery({
     queryKey: ["run-steps", run.id],
     queryFn: ({ signal }) =>
-      api<Run>(`${runPath}?toolOutput=lazy`, undefined, "GET", signal),
+      host.api<Run>(`${runPath}?toolOutput=lazy`, undefined, "GET", signal),
     enabled: needsLazySteps && shouldRenderWork,
     staleTime: Infinity,
   });
@@ -219,7 +225,7 @@ export function useRunResponse({
     ? partitionCompletedResponseParts(parts, run.continued)
     : { workParts: [], visibleParts: parts };
   const hasWorkParts = workParts.length > 0 || needsLazySteps;
-  const previewEndpoint = apiUrl(`${runPath}/preview`);
+  const previewEndpoint = host.apiUrl(`${runPath}/preview`);
   const renderPart = (part: Item | Item[]) =>
     Array.isArray(part) ? (
       <RunActivity
@@ -328,6 +334,10 @@ export function useRunResponse({
           runningSubagents={runningSubagents}
           runningBackgroundCommands={repliedWithBackgroundCommands.length}
           backgroundCommand={repliedWithBackgroundCommands.at(-1)}
+          onFinishWaiting={
+            run.canFinishWaiting ? () => finishWaiting.mutate() : undefined
+          }
+          finishingWaiting={finishWaiting.isPending}
           thinking
         />
       )}

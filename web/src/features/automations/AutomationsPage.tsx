@@ -14,7 +14,14 @@ import {
 import { motion } from "motion/react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import { active, api, queryClient } from "@/api/client";
+import { active } from "@/api/client";
+import {
+  HostProvider,
+  useHost,
+  useHostRegistry,
+  type HostId,
+  type HostRuntime,
+} from "@/api/hostContext";
 import type {
   Agent,
   Automation,
@@ -38,6 +45,13 @@ import {
   InputGroupAddon,
   InputGroupInput,
 } from "@/components/ui/input-group";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent } from "@/components/ui/tabs";
 import {
@@ -47,21 +61,34 @@ import {
 import { AgentAvatar } from "@/features/agents/AgentAvatar";
 import type { OpenChatFile } from "@/features/chat/ChatResponse";
 import type { OpenRun } from "@/features/chat/DelegatedTasks";
+import {
+  HostBadge,
+  HostIcon,
+  HostScopeFilterControl,
+} from "@/features/nodes/HostScopeMenu";
+import { hostDisplayName, useHostScope } from "@/features/nodes/useHostScope";
 import { useCompactPanel } from "@/hooks/useCompactPanel";
 import { usePrefersReducedMotion } from "@/hooks/usePrefersReducedMotion";
-import { pluginsQuery } from "@/features/plugins/pluginsQuery";
 import { TaskDispatchPanel } from "@/features/tasks/TaskDispatchPanel";
-import { useTaskActivity } from "@/features/tasks/taskWorkflow";
+import type { TaskWorkflow } from "@/features/tasks/taskWorkflow";
 import { useTaskDispatch } from "@/features/tasks/useTaskDispatch";
 import { primaryDirectory } from "@/features/worktrees/scope";
 import { AutomationConfigView } from "./AutomationConfigView";
 import { AutomationEditor } from "./AutomationEditor";
+import { FormRow } from "./AutomationFormControls";
 import { AutomationMemoryView } from "./AutomationMemoryView";
-import { AutomationMonitor } from "./AutomationMonitor";
+import {
+  AutomationMonitor,
+  type MonitorPlanRow,
+  type MonitorRunItem,
+} from "./AutomationMonitor";
 import { AutomationPlanHeader } from "./AutomationPlanHeader";
 import { AutomationPlanIcon } from "./AutomationPlanIcon";
 import { AutomationRunCard } from "./AutomationRunCard";
-import { createFindingWorkItem, type AutomationDispatchTarget } from "./AutomationRunOutput";
+import {
+  createFindingWorkItem,
+  type AutomationDispatchTarget,
+} from "./AutomationRunOutput";
 import { AutomationRunReader } from "./AutomationRunReader";
 import { AutomationSparkline } from "./AutomationSparkline";
 import {
@@ -74,7 +101,7 @@ import {
   automationPath,
   automationRunsFeedQuery,
   automationsQuery,
-  automationWorkItemsQuery,
+  canEditHostAutomations,
   dayGroupLabel,
   eventSourceKey,
   isAutomationRunDismissible,
@@ -88,9 +115,32 @@ import {
   type AutomationPlanTab,
   type EventSourceOption,
 } from "./automationsQuery";
+import {
+  MultiHostAutomationBridges,
+  useMultiHostAutomationStore,
+} from "./useMultiHostAutomations";
 import "./automations.css";
 
 type WorkbenchView = "inbox" | "attention" | "monitor";
+
+export type AutomationSelection = { hostId: HostId; id: string };
+
+const emptyAgents: Agent[] = [];
+const emptyChats: Chat[] = [];
+const emptyRequests: Request[] = [];
+
+function planAddress(hostId: HostId, planId: string) {
+  return `${hostId}:${planId}`;
+}
+
+function runAddress(hostId: HostId, runId: string) {
+  return `${hostId}:${runId}`;
+}
+
+function runTimestampMs(run: AutomationRun): number {
+  if (run.plannedAt) return run.plannedAt * 1000;
+  return Date.parse(run.createdAt) || 0;
+}
 
 function resolveRunAgent(
   run: AutomationRun,
@@ -120,12 +170,35 @@ function resolveRunAgent(
   return undefined;
 }
 
+type PlanRow = Omit<MonitorPlanRow, "agents"> & {
+  agent?: Agent;
+  agents: Agent[];
+  chats: Chat[];
+  requests: Request[];
+  eventSources: EventSourceOption[];
+  workItemsById: ReadonlyMap<string, Issue>;
+  executions: ReadonlyMap<string, TaskExecution>;
+  workflows: ReadonlyMap<string, TaskWorkflow>;
+};
+
+type FeedRunItem = {
+  key: string;
+  planKey: string;
+  host: HostRuntime;
+  run: AutomationRun;
+  plan?: Automation;
+  agents: Agent[];
+  chats: Chat[];
+  requests: Request[];
+  workItemsById: ReadonlyMap<string, Issue>;
+  executions: ReadonlyMap<string, TaskExecution>;
+  workflows: ReadonlyMap<string, TaskWorkflow>;
+};
+
 export default function AutomationsPage({
-  agents,
+  defaultHostId,
   defaultAgentId,
-  chats,
-  requests = [],
-  selectedId,
+  selectedTarget,
   onSelect,
   onOpenChat,
   onOpenFile,
@@ -133,26 +206,50 @@ export default function AutomationsPage({
   onOpenAgent,
   onForward,
 }: {
-  agents: Agent[];
+  defaultHostId?: HostId;
   defaultAgentId?: string;
-  chats: Chat[];
-  requests?: Request[];
-  selectedId?: string;
-  onSelect: (id?: string) => void;
-  onOpenChat: (run: TaskExecution, title: string) => void;
-  onOpenFile: OpenChatFile;
-  onOpenRun: OpenRun;
-  onOpenAgent: (id: string) => void;
-  onForward: (message: MessageQuote) => void;
+  selectedTarget?: AutomationSelection;
+  onSelect: (target?: AutomationSelection) => void;
+  onOpenChat: (hostId: HostId, run: TaskExecution, title: string) => void;
+  onOpenFile: (hostId: HostId, ...args: Parameters<OpenChatFile>) => void;
+  onOpenRun: (hostId: HostId, ...args: Parameters<OpenRun>) => void;
+  onOpenAgent: (hostId: HostId, id: string) => void;
+  onForward: (hostId: HostId, message: MessageQuote) => void;
 }) {
   const { t, i18n } = useTranslation();
+  const registry = useHostRegistry();
+  const isHub = registry.localHost === null;
+  const eligibleHosts = useMemo(
+    () => registry.hosts.filter((host) => host.capabilities.automations),
+    [registry.hosts],
+  );
+  const hostScope = useHostScope(
+    isHub ? "lever:hub:scope:automations" : "lever:scope:automations",
+    eligibleHosts,
+  );
+  const { store, dataByHost } = useMultiHostAutomationStore(
+    hostScope.activeHosts,
+  );
+
+  // If caller jumps directly to an automation on an excluded device, include it.
+  useEffect(() => {
+    if (
+      selectedTarget &&
+      eligibleHosts.some((host) => host.id === selectedTarget.hostId) &&
+      !hostScope.isIncluded(selectedTarget.hostId)
+    ) {
+      hostScope.toggleHost(selectedTarget.hostId);
+    }
+  }, [selectedTarget, eligibleHosts, hostScope]);
+
   const { compact, sidebar, setSidebar } = useSecondarySidebarState();
   const [view, setView] = useState<WorkbenchView>("inbox");
   const [search, setSearch] = useState("");
   const [showSessionWatches, setShowSessionWatches] = useState(false);
   const [creating, setCreating] = useState(false);
+  const [createHostId, setCreateHostId] = useState<HostId | undefined>();
   const [showSilentInInbox, setShowSilentInInbox] = useState(false);
-  const [selectedRunId, setSelectedRunId] = useState<string>();
+  const [selectedRunKey, setSelectedRunKey] = useState<string>();
   const [readerClosed, setReaderClosed] = useState(false);
   const stage = useRef<HTMLElement>(null);
   const narrowStage = useCompactPanel(stage, 760);
@@ -163,14 +260,23 @@ export default function AutomationsPage({
     section: AutomationConfigSection;
     seq: number;
   }>();
-  const [dispatchTarget, setDispatchTarget] = useState<AutomationDispatchTarget>();
-  const [pendingDoneIds, setPendingDoneIds] = useState<string[]>([]);
+  const [dispatchState, setDispatchState] = useState<{
+    host: HostRuntime;
+    agents: Agent[];
+    target: AutomationDispatchTarget;
+  }>();
+  const [pendingDoneKeys, setPendingDoneKeys] = useState<string[]>([]);
   const dispatchTrigger = useRef<HTMLButtonElement | null>(null);
   const [now, setNow] = useState(Date.now);
 
-  function openDispatch(target: AutomationDispatchTarget, trigger: HTMLButtonElement) {
+  function openDispatch(
+    host: HostRuntime,
+    hostAgents: Agent[],
+    target: AutomationDispatchTarget,
+    trigger: HTMLButtonElement,
+  ) {
     dispatchTrigger.current = trigger;
-    setDispatchTarget(target);
+    setDispatchState({ host, agents: hostAgents, target });
   }
 
   useEffect(() => {
@@ -182,39 +288,39 @@ export default function AutomationsPage({
     return () => window.clearInterval(timer);
   }, []);
 
-  const plans = useQuery({ ...automationsQuery, refetchOnWindowFocus: true });
-  const plugins = useQuery(pluginsQuery);
-  const feed = useQuery({
-    ...automationRunsFeedQuery,
-    refetchOnWindowFocus: true,
-    refetchInterval: (query) => {
-      const items = query.state.data;
-      if (items?.some((run) => run.status === "queued" || active(run.status)))
-        return 2500;
-      return false;
-    },
-  });
-  const planHistory = useQuery({
-    ...automationHistoryQuery(selectedId ?? ""),
-    enabled: !!selectedId,
-    refetchOnWindowFocus: true,
-    refetchInterval: (query) => {
-      const items = query.state.data;
-      if (items?.some((run) => run.status === "queued" || active(run.status)))
-        return 2000;
-      return false;
-    },
-  });
-  const workItemsQuery = useQuery({
-    ...automationWorkItemsQuery,
-    refetchOnWindowFocus: true,
-  });
-  const { executions, workflows } = useTaskActivity(true);
-  const dispatch = useTaskDispatch();
+  const showHostBadge = hostScope.activeHosts.length > 1;
+  const creatableHosts = useMemo(() => {
+    const scoped = hostScope.activeHosts.filter(canEditHostAutomations);
+    return scoped.length ? scoped : eligibleHosts.filter(canEditHostAutomations);
+  }, [hostScope.activeHosts, eligibleHosts]);
+
+  function openCreateDialog() {
+    if (!creatableHosts.length) return;
+    const preferred =
+      (hostScope.singleActiveHost &&
+      canEditHostAutomations(hostScope.singleActiveHost)
+        ? hostScope.singleActiveHost
+        : undefined) ??
+      (defaultHostId
+        ? creatableHosts.find((host) => host.id === defaultHostId)
+        : undefined) ??
+      creatableHosts.find((host) => !host.isRemote) ??
+      creatableHosts[0];
+    setCreateHostId(preferred?.id);
+    setCreating(true);
+  }
 
   const runNow = useMutation({
-    mutationFn: ({ planId, targetId }: { planId: string; targetId?: string }) =>
-      api(
+    mutationFn: ({
+      host,
+      planId,
+      targetId,
+    }: {
+      host: HostRuntime;
+      planId: string;
+      targetId?: string;
+    }) =>
+      host.api(
         `${automationPath}/${planId}/run`,
         {
           commandId: crypto.randomUUID(),
@@ -222,23 +328,27 @@ export default function AutomationsPage({
         },
         "POST",
       ),
-    onSuccess: (_result, { planId }) => {
-      void queryClient.invalidateQueries({
+    onSuccess: (_result, { host, planId }) => {
+      void host.client.invalidateQueries({
         queryKey: automationsQuery.queryKey,
       });
-      void queryClient.invalidateQueries({
+      void host.client.invalidateQueries({
         queryKey: automationRunsFeedQuery.queryKey,
       });
-      void queryClient.invalidateQueries({
+      void host.client.invalidateQueries({
         queryKey: ["automation-runs", planId],
       });
     },
     onError: (error) => toast.error(error.message),
   });
 
-  function updateRunsDoneCache(ids: readonly string[], done: boolean) {
+  function updateRunsDoneCache(
+    host: HostRuntime,
+    ids: readonly string[],
+    done: boolean,
+  ) {
     const idSet = new Set(ids);
-    queryClient.setQueriesData<AutomationRun[]>(
+    host.client.setQueriesData<AutomationRun[]>(
       { queryKey: automationRunsFeedQuery.queryKey },
       (cached) =>
         cached?.map((item) =>
@@ -253,31 +363,40 @@ export default function AutomationsPage({
             : item,
         ),
     );
-    void queryClient.invalidateQueries({
+    void host.client.invalidateQueries({
       queryKey: automationRunsFeedQuery.queryKey,
     });
-    void queryClient.invalidateQueries({
+    void host.client.invalidateQueries({
       queryKey: automationsQuery.queryKey,
     });
-    void queryClient.invalidateQueries({ queryKey: ["issues"] });
+    void host.client.invalidateQueries({ queryKey: ["issues"] });
   }
 
   const setRunDone = useMutation({
-    mutationFn: async ({ id, done }: { id: string; done: boolean }) => {
-      setPendingDoneIds((old) => (old.includes(id) ? old : [...old, id]));
+    mutationFn: async ({
+      host,
+      id,
+      done,
+    }: {
+      host: HostRuntime;
+      id: string;
+      done: boolean;
+    }) => {
+      const key = runAddress(host.id, id);
+      setPendingDoneKeys((old) => (old.includes(key) ? old : [...old, key]));
       try {
-        await api(`/tasks/automation-runs/${id}`, { done }, "PATCH");
+        await host.api(`/tasks/automation-runs/${id}`, { done }, "PATCH");
       } finally {
-        setPendingDoneIds((old) => old.filter((item) => item !== id));
+        setPendingDoneKeys((old) => old.filter((item) => item !== key));
       }
     },
-    onSuccess: (_result, { id, done }) => {
-      updateRunsDoneCache([id], done);
+    onSuccess: (_result, { host, id, done }) => {
+      updateRunsDoneCache(host, [id], done);
       if (done) {
         toast.success(t("automations.runMarkedHandled"), {
           action: {
             label: t("common.undo"),
-            onClick: () => setRunDone.mutate({ id, done: false }),
+            onClick: () => setRunDone.mutate({ host, id, done: false }),
           },
         });
       } else {
@@ -288,148 +407,241 @@ export default function AutomationsPage({
   });
 
   const markAllHandled = useMutation({
-    mutationFn: async (ids: string[]) => {
-      setPendingDoneIds((old) => [...new Set([...old, ...ids])]);
+    mutationFn: async (items: { host: HostRuntime; id: string }[]) => {
+      const keys = items.map((item) => runAddress(item.host.id, item.id));
+      setPendingDoneKeys((old) => [...new Set([...old, ...keys])]);
       try {
         await Promise.all(
-          ids.map((id) =>
-            api(`/tasks/automation-runs/${id}`, { done: true }, "PATCH"),
+          items.map(({ host, id }) =>
+            host.api(`/tasks/automation-runs/${id}`, { done: true }, "PATCH"),
           ),
         );
       } finally {
-        const idSet = new Set(ids);
-        setPendingDoneIds((old) => old.filter((item) => !idSet.has(item)));
+        const keySet = new Set(keys);
+        setPendingDoneKeys((old) => old.filter((item) => !keySet.has(item)));
       }
-      return ids;
+      return items;
     },
-    onSuccess: (ids) => {
-      updateRunsDoneCache(ids, true);
-      toast.success(t("automations.runsMarkedHandled", { count: ids.length }), {
-        action: {
-          label: t("common.undo"),
-          onClick: () => {
-            void Promise.all(
-              ids.map((id) =>
-                api(`/tasks/automation-runs/${id}`, { done: false }, "PATCH"),
-              ),
-            )
-              .then(() => updateRunsDoneCache(ids, false))
-              .catch((error: Error) => toast.error(error.message));
+    onSuccess: (items) => {
+      const byHost = new Map<HostId, { host: HostRuntime; ids: string[] }>();
+      for (const item of items) {
+        const existing = byHost.get(item.host.id);
+        if (existing) existing.ids.push(item.id);
+        else byHost.set(item.host.id, { host: item.host, ids: [item.id] });
+      }
+      for (const { host, ids } of byHost.values()) {
+        updateRunsDoneCache(host, ids, true);
+      }
+      toast.success(
+        t("automations.runsMarkedHandled", { count: items.length }),
+        {
+          action: {
+            label: t("common.undo"),
+            onClick: () => {
+              void Promise.all(
+                items.map(({ host, id }) =>
+                  host.api(
+                    `/tasks/automation-runs/${id}`,
+                    { done: false },
+                    "PATCH",
+                  ),
+                ),
+              )
+                .then(() => {
+                  for (const { host, ids } of byHost.values()) {
+                    updateRunsDoneCache(host, ids, false);
+                  }
+                })
+                .catch((error: Error) => toast.error(error.message));
+            },
           },
         },
-      });
+      );
     },
     onError: (error) => {
-      void queryClient.invalidateQueries({
-        queryKey: automationRunsFeedQuery.queryKey,
-      });
+      for (const host of hostScope.activeHosts) {
+        void host.client.invalidateQueries({
+          queryKey: automationRunsFeedQuery.queryKey,
+        });
+      }
       toast.error(error.message);
     },
   });
 
-  const sources: EventSourceOption[] = useMemo(
+  // Assemble merged rows & runs across all active scoped hosts.
+  const { rows, allFeedItems, plansPending, firstPlansError, runsPending, firstRunsError } =
+    useMemo(() => {
+      const nextRows: PlanRow[] = [];
+      const nextRuns: FeedRunItem[] = [];
+      let anyPlansPending = false;
+      let anyRunsPending = false;
+      let firstPlanErr: { host: HostRuntime; error: Error; refetch: () => Promise<unknown> } | undefined;
+      let firstRunErr: { host: HostRuntime; error: Error; refetch: () => Promise<unknown> } | undefined;
+
+      for (const host of hostScope.activeHosts) {
+        const entry = dataByHost.get(host.id);
+        const overview = registry.overviews.get(host.id)?.data;
+        const agents = overview?.agents ?? emptyAgents;
+        const chats = overview?.chats ?? emptyChats;
+        const requests = overview?.requests ?? emptyRequests;
+        if (entry?.plansPending) anyPlansPending = true;
+        if (entry?.runsPending) anyRunsPending = true;
+        if (entry?.plansError && !firstPlanErr) {
+          firstPlanErr = {
+            host,
+            error: entry.plansError,
+            refetch: entry.refetchPlans,
+          };
+        }
+        if (entry?.runsError && !firstRunErr) {
+          firstRunErr = {
+            host,
+            error: entry.runsError,
+            refetch: entry.refetchRuns,
+          };
+        }
+
+        const hostSources: EventSourceOption[] = (
+          entry?.eventSources ?? []
+        ).map((item) => ({
+          ...item,
+          label: t(
+            "plugins.eventType." + item.pluginId + "/" + item.contribution.id,
+            { defaultValue: item.label || item.contribution.name },
+          ),
+        }));
+        const workItemsById = new Map<string, Issue>(
+          (entry?.workItems ?? []).map((item) => [item.id, item]),
+        );
+        const executions = entry?.executions ?? new Map<string, TaskExecution>();
+        const workflows = entry?.workflows ?? new Map<string, TaskWorkflow>();
+        const hostPlansById = new Map<string, Automation>();
+
+        for (const plan of entry?.plans ?? []) {
+          hostPlansById.set(plan.id, plan);
+          const chat = chats.find(
+            (item) => item.id === (plan.destination.chatId || plan.boundChatId),
+          );
+          const agent = agents.find(
+            (item) => item.id === (plan.destination.agentId || chat?.agentId),
+          );
+          const source = plan.trigger.source;
+          const kind =
+            plan.trigger.kind === "schedule"
+              ? t("automations.schedule")
+              : source
+                ? (hostSources.find(
+                    ({ pluginId, contribution }) =>
+                      pluginId + "/" + contribution.id ===
+                      eventSourceKey(source),
+                  )?.label ?? source.contributionId)
+                : t("automations.webhook");
+          const timing = triggerLabel(plan, t);
+          const next = nextLabel(plan, t, i18n.language, now);
+          nextRows.push({
+            key: planAddress(host.id, plan.id),
+            host,
+            plan,
+            agent,
+            agents,
+            chats,
+            requests,
+            eventSources: hostSources,
+            workItemsById,
+            executions,
+            workflows,
+            kind,
+            timing,
+            next,
+          });
+        }
+
+        for (const run of entry?.runs ?? []) {
+          nextRuns.push({
+            key: runAddress(host.id, run.id),
+            planKey: planAddress(host.id, run.automationId),
+            host,
+            run,
+            plan: hostPlansById.get(run.automationId),
+            agents,
+            chats,
+            requests,
+            workItemsById,
+            executions,
+            workflows,
+          });
+        }
+      }
+
+      nextRuns.sort((a, b) => runTimestampMs(b.run) - runTimestampMs(a.run));
+
+      return {
+        rows: nextRows,
+        allFeedItems: nextRuns,
+        plansPending: anyPlansPending && nextRows.length === 0,
+        firstPlansError: firstPlanErr,
+        runsPending: anyRunsPending && nextRuns.length === 0,
+        firstRunsError: firstRunErr,
+      };
+    }, [hostScope.activeHosts, dataByHost, registry.overviews, t, i18n.language, now]);
+
+  const attentionItems = useMemo(
     () =>
-      (plugins.data ?? []).flatMap((plugin) =>
-        (plugin.manifest.contributes.eventSources ?? []).map(
-          (contribution) => ({
-            pluginId: plugin.id,
-            contribution,
-            enabled: plugin.enabled && plugin.installed,
-            label: t("plugins.eventType." + plugin.id + "/" + contribution.id, {
-              defaultValue:
-                plugin.builtin || plugin.manifest.name === contribution.name
-                  ? contribution.name
-                  : `${plugin.manifest.name} · ${contribution.name}`,
-            }),
-          }),
+      allFeedItems.filter((item) =>
+        runNeedsAttention(
+          item.run,
+          item.requests,
+          item.workItemsById,
+          item.workflows,
+          item.executions,
         ),
       ),
-    [plugins.data, t],
+    [allFeedItems],
   );
 
-  const rows = useMemo(
-    () =>
-      (plans.data ?? []).map((plan) => {
-        const chat = chats.find(
-          (item) => item.id === (plan.destination.chatId || plan.boundChatId),
-        );
-        const agent = agents.find(
-          (item) => item.id === (plan.destination.agentId || chat?.agentId),
-        );
-        const source = plan.trigger.source;
-        const kind =
-          plan.trigger.kind === "schedule"
-            ? t("automations.schedule")
-            : source
-              ? (sources.find(
-                  ({ pluginId, contribution }) =>
-                    pluginId + "/" + contribution.id === eventSourceKey(source),
-                )?.label ?? source.contributionId)
-              : t("automations.webhook");
-        const timing = triggerLabel(plan, t);
-        const next = nextLabel(plan, t, i18n.language, now);
-        return { plan, agent, chat, kind, timing, next };
-      }),
-    [plans.data, chats, agents, sources, t, i18n.language, now],
-  );
-
-  const plansById = useMemo(
-    () => new Map(rows.map((row) => [row.plan.id, row.plan])),
-    [rows],
-  );
-  const workItemsById = useMemo(
-    () => new Map((workItemsQuery.data ?? []).map((item) => [item.id, item])),
-    [workItemsQuery.data],
-  );
-
-  const allFeedRuns = useMemo(() => feed.data ?? [], [feed.data]);
-
-  const attentionRuns = useMemo(
-    () =>
-      allFeedRuns.filter((run) =>
-        runNeedsAttention(run, requests, workItemsById, workflows, executions),
-      ),
-    [allFeedRuns, requests, workItemsById, workflows, executions],
-  );
-
-  const attentionPlanIds = useMemo(() => {
-    const ids = new Set<string>();
-    for (const run of attentionRuns) {
-      if (run.automationId) ids.add(run.automationId);
+  const attentionPlanKeys = useMemo(() => {
+    const keys = new Set<string>();
+    for (const item of attentionItems) {
+      if (item.run.automationId) keys.add(item.planKey);
     }
-    for (const { plan } of rows) {
-      if (plan.error || plan.sourceError || plan.sourceDisabled)
-        ids.add(plan.id);
+    for (const row of rows) {
+      if (row.plan.error || row.plan.sourceError || row.plan.sourceDisabled) {
+        keys.add(row.key);
+      }
     }
-    return ids;
-  }, [attentionRuns, rows]);
+    return keys;
+  }, [attentionItems, rows]);
 
-  const nonSilentRuns = useMemo(
+  const nonSilentItems = useMemo(
     () =>
-      allFeedRuns.filter(
-        (run) => !isSilentOutcome(run, plansById.get(run.automationId)),
+      allFeedItems.filter(
+        (item) => !isSilentOutcome(item.run, item.plan),
       ),
-    [allFeedRuns, plansById],
+    [allFeedItems],
   );
-  const silentRunsCount = allFeedRuns.length - nonSilentRuns.length;
+  const silentRunsCount = allFeedItems.length - nonSilentItems.length;
 
-  const firstId =
-    rows.find(({ plan }) => plan.enabled)?.plan.id ?? rows[0]?.plan.id;
-  const selectedRow = selectedId
-    ? rows.find(({ plan }) => plan.id === selectedId)
+  const firstRow =
+    rows.find(({ plan }) => plan.enabled) ?? rows[0];
+  const selectedKey = selectedTarget
+    ? planAddress(selectedTarget.hostId, selectedTarget.id)
+    : undefined;
+  const selectedRow = selectedKey
+    ? rows.find((row) => row.key === selectedKey)
     : undefined;
 
   const term = search.trim().toLocaleLowerCase();
-  const metadataRows = rows.filter(({ plan, agent, kind, timing }) =>
+  const metadataRows = rows.filter((row) =>
     [
-      plan.name,
-      agent?.name,
-      ...planTargets(plan).map(
-        (target) => agents.find((a) => a.id === target.agentId)?.name,
+      row.plan.name,
+      hostDisplayName(row.host, t),
+      row.agent?.name,
+      ...planTargets(row.plan).map(
+        (target) => row.agents.find((a) => a.id === target.agentId)?.name,
       ),
-      t("automations." + plan.trigger.kind),
-      kind,
-      timing,
+      t("automations." + row.plan.trigger.kind),
+      row.kind,
+      row.timing,
     ]
       .join(" ")
       .toLocaleLowerCase()
@@ -437,6 +649,7 @@ export default function AutomationsPage({
   );
 
   function selectPlan(
+    hostId: HostId,
     id: string,
     tab: AutomationPlanTab = "runs",
     section?: AutomationConfigSection,
@@ -445,8 +658,8 @@ export default function AutomationsPage({
     setPlanTab(tab);
     setTabSwitchCount(0);
     setConfigJump(section ? { section, seq: Date.now() } : undefined);
-    setSelectedRunId(undefined);
-    onSelect(id);
+    setSelectedRunKey(undefined);
+    onSelect({ hostId, id });
     if (compact) setSidebar(false);
   }
 
@@ -467,91 +680,69 @@ export default function AutomationsPage({
 
   function selectWorkbench(nextView: WorkbenchView) {
     setView(nextView);
-    setSelectedRunId(undefined);
+    setSelectedRunKey(undefined);
     onSelect(undefined);
     if (compact) setSidebar(false);
   }
 
-  // Visible runs for whichever feed is active (Inbox / Attention / Single Plan)
-  const selectedPlanTargets = useMemo(
-    () => (selectedRow ? planTargets(selectedRow.plan) : []),
-    [selectedRow],
-  );
-  const rawPlanRuns = useMemo(() => {
-    if (!selectedRow) return [];
-    if (planHistory.data) return planHistory.data;
-    return allFeedRuns.filter(
-      (run) => run.automationId === selectedRow.plan.id,
-    );
-  }, [selectedRow, planHistory.data, allFeedRuns]);
-
-  const feedRuns = useMemo(() => {
-    if (selectedRow) {
-      if (scopeFilter === "all" || selectedPlanTargets.length <= 1)
-        return rawPlanRuns;
-      return rawPlanRuns.filter((run) => {
-        if (run.targetId) return run.targetId === scopeFilter;
-        const target = selectedPlanTargets.find(
-          (item) => (item.id || item.agentId) === scopeFilter,
-        );
-        return target ? run.agentId === target.agentId : false;
-      });
-    }
-    if (view === "attention") return attentionRuns;
-    if (view === "inbox") {
-      return showSilentInInbox ? allFeedRuns : nonSilentRuns;
-    }
-    return [];
-  }, [
-    selectedRow,
-    scopeFilter,
-    selectedPlanTargets,
-    rawPlanRuns,
-    view,
-    attentionRuns,
-    showSilentInInbox,
-    allFeedRuns,
-    nonSilentRuns,
-  ]);
-
-  const matchedPlanIds = new Set(metadataRows.map(({ plan }) => plan.id));
-  function matchesOutput(run: AutomationRun) {
+  const matchedPlanKeys = new Set(metadataRows.map((row) => row.key));
+  function matchesOutput(item: FeedRunItem) {
     return (
       !term ||
-      matchedPlanIds.has(run.automationId) ||
+      matchedPlanKeys.has(item.planKey) ||
       [
-        run.name,
-        run.summary,
-        run.error,
-        run.scopePath,
-        resolveRunAgent(run, plansById.get(run.automationId), agents, chats)
-          ?.name,
-        ...(run.reportItems ?? []),
-        ...(run.pullRequests ?? []).map(
+        item.run.name,
+        hostDisplayName(item.host, t),
+        item.run.summary,
+        item.run.error,
+        item.run.scopePath,
+        resolveRunAgent(item.run, item.plan, item.agents, item.chats)?.name,
+        ...(item.run.reportItems ?? []),
+        ...(item.run.pullRequests ?? []).map(
           (pr) =>
             `${pr.repository}#${pr.number} PR #${pr.number} ${pr.label ?? ""}`,
         ),
-        ...(run.workItemIds ?? []).map((id) => workItemsById.get(id)?.title),
+        ...(item.run.workItemIds ?? []).map(
+          (id) => item.workItemsById.get(id)?.title,
+        ),
       ].some((value) => value?.toLocaleLowerCase().includes(term))
     );
   }
-  const searchedRuns = term ? allFeedRuns.filter(matchesOutput) : allFeedRuns;
-  const visibleRuns = term ? feedRuns.filter(matchesOutput) : feedRuns;
-  const dismissibleAttentionRuns = useMemo(
+
+  const searchedFeedItems = term
+    ? allFeedItems.filter(matchesOutput)
+    : allFeedItems;
+
+  const workbenchFeedItems = useMemo(() => {
+    if (view === "attention") return attentionItems;
+    if (view === "inbox") {
+      return showSilentInInbox ? allFeedItems : nonSilentItems;
+    }
+    return [];
+  }, [view, attentionItems, showSilentInInbox, allFeedItems, nonSilentItems]);
+
+  const visibleWorkbenchItems = term
+    ? workbenchFeedItems.filter(matchesOutput)
+    : workbenchFeedItems;
+
+  const dismissibleAttentionItems = useMemo(
     () =>
       !selectedRow && view === "attention"
-        ? visibleRuns.filter((run) =>
-            isAutomationRunDismissible(run, workflows),
+        ? visibleWorkbenchItems.filter((item) =>
+            isAutomationRunDismissible(item.run, item.workflows),
           )
         : [],
-    [selectedRow, view, visibleRuns, workflows],
+    [selectedRow, view, visibleWorkbenchItems],
   );
-  const outputPlanIds = new Set(
-    [...searchedRuns, ...visibleRuns].map((run) => run.automationId),
+
+  const outputPlanKeys = new Set(
+    [...searchedFeedItems, ...visibleWorkbenchItems].map(
+      (item) => item.planKey,
+    ),
   );
   const shownRows = term
     ? rows.filter(
-        ({ plan }) => matchedPlanIds.has(plan.id) || outputPlanIds.has(plan.id),
+        (row) => matchedPlanKeys.has(row.key) || outputPlanKeys.has(row.key),
       )
     : rows;
 
@@ -560,89 +751,139 @@ export default function AutomationsPage({
   const includeWatches =
     showSessionWatches || Boolean(term) || Boolean(selectedRow?.plan.sessionBound);
 
-  const activeRun = useMemo(() => {
-    if (readerClosed || visibleRuns.length === 0) return undefined;
-    if (selectedRunId) {
-      const exact = visibleRuns.find((run) => run.id === selectedRunId);
+  const activeWorkbenchRun = useMemo(() => {
+    if (readerClosed || visibleWorkbenchItems.length === 0) return undefined;
+    if (selectedRunKey) {
+      const exact = visibleWorkbenchItems.find(
+        (item) => item.key === selectedRunKey,
+      );
       if (exact) return exact;
     }
-    return narrowStage ? undefined : visibleRuns[0];
-  }, [readerClosed, visibleRuns, selectedRunId, narrowStage]);
+    return narrowStage ? undefined : visibleWorkbenchItems[0];
+  }, [readerClosed, visibleWorkbenchItems, selectedRunKey, narrowStage]);
 
-  const groupedVisibleRuns = useMemo(() => {
-    if (!selectedRow && view === "monitor") return [];
-    const groups: { label: string; runs: AutomationRun[] }[] = [];
-    const byLabel = new Map<string, AutomationRun[]>();
-    for (const run of visibleRuns) {
-      const ts = run.plannedAt
-        ? new Date(run.plannedAt * 1000).toISOString()
-        : run.createdAt;
+  const groupedWorkbenchRuns = useMemo(() => {
+    if (selectedRow || view === "monitor") return [];
+    const groups: { label: string; items: FeedRunItem[] }[] = [];
+    const byLabel = new Map<string, FeedRunItem[]>();
+    for (const item of visibleWorkbenchItems) {
+      const ts = item.run.plannedAt
+        ? new Date(item.run.plannedAt * 1000).toISOString()
+        : item.run.createdAt;
       const label = dayGroupLabel(ts, i18n.language);
       let list = byLabel.get(label);
       if (!list) {
         list = [];
         byLabel.set(label, list);
-        groups.push({ label, runs: list });
+        groups.push({ label, items: list });
       }
-      list.push(run);
+      list.push(item);
     }
     return groups;
-  }, [selectedRow, view, visibleRuns, i18n.language]);
+  }, [selectedRow, view, visibleWorkbenchItems, i18n.language]);
 
-  const activeRunPlan = activeRun
-    ? (selectedRow?.plan ?? plansById.get(activeRun.automationId))
-    : undefined;
-  const activeRunAgent = activeRun
-    ? resolveRunAgent(activeRun, activeRunPlan, agents, chats)
-    : undefined;
-  const activeRunWorkItems = useMemo(() => {
-    if (!activeRun?.workItemIds?.length) return [] as Issue[];
-    return activeRun.workItemIds
-      .map((id) => workItemsById.get(id))
-      .filter((item): item is Issue => !!item);
-  }, [activeRun, workItemsById]);
-
-  function openRun(run: AutomationRun) {
-    setSelectedRunId(run.id);
+  function openRunItem(key: string) {
+    setSelectedRunKey(key);
     setReaderClosed(false);
   }
 
-  function renderRunCard(run: AutomationRun) {
-    const plan = selectedRow?.plan ?? plansById.get(run.automationId);
-    const agent = resolveRunAgent(run, plan, agents, chats);
-    const runPendingRequests = run.execution?.runId
-      ? requests.filter((req) => req.runId === run.execution?.runId)
+  function renderRunCardItem(
+    item: FeedRunItem,
+    isSelected: boolean,
+    onSelectRun: () => void,
+    showBadge: boolean,
+  ) {
+    const agent = resolveRunAgent(item.run, item.plan, item.agents, item.chats);
+    const runPendingRequests = item.run.execution?.runId
+      ? item.requests.filter((req) => req.runId === item.run.execution?.runId)
       : [];
-    const runWorkItems = (run.workItemIds ?? [])
-      .map((id) => workItemsById.get(id))
-      .filter((item): item is Issue => !!item);
+    const runWorkItems = (item.run.workItemIds ?? [])
+      .map((id) => item.workItemsById.get(id))
+      .filter((wi): wi is Issue => !!wi);
     return (
-      <AutomationRunCard
-        key={run.id}
-        run={run}
-        plan={plan}
-        agent={agent}
-        selected={activeRun?.id === run.id}
-        pendingRequests={runPendingRequests}
-        workItems={runWorkItems}
-        workflows={workflows}
-        executions={executions}
-        donePending={pendingDoneIds.includes(run.id)}
-        onSelect={() => openRun(run)}
-        onEditRule={
-          plan
-            ? () => {
-                if (selectedId !== plan.id)
-                  selectPlan(plan.id, "config", "prompt");
-                else switchPlanTab("config", "prompt");
-                setSelectedRunId(run.id);
-              }
-            : undefined
-        }
-        onSetDone={(done) => setRunDone.mutate({ id: run.id, done })}
-        onOpenChat={onOpenChat}
-        onDispatchWorkItem={openDispatch}
-      />
+      <HostProvider key={item.key} host={item.host}>
+        <AutomationRunCard
+          run={item.run}
+          plan={item.plan}
+          agent={agent}
+          hostBadge={showBadge ? <HostBadge host={item.host} /> : undefined}
+          selected={isSelected}
+          pendingRequests={runPendingRequests}
+          workItems={runWorkItems}
+          workflows={item.workflows}
+          executions={item.executions}
+          donePending={pendingDoneKeys.includes(item.key)}
+          onSelect={onSelectRun}
+          onEditRule={
+            item.plan
+              ? () => {
+                  if (selectedKey !== item.planKey) {
+                    selectPlan(item.host.id, item.plan!.id, "config", "prompt");
+                  } else {
+                    switchPlanTab("config", "prompt");
+                  }
+                  setSelectedRunKey(item.key);
+                }
+              : undefined
+          }
+          onSetDone={(done) =>
+            setRunDone.mutate({ host: item.host, id: item.run.id, done })
+          }
+          onOpenChat={(exec, title) => onOpenChat(item.host.id, exec, title)}
+          onDispatchWorkItem={(target, trigger) =>
+            openDispatch(item.host, item.agents, target, trigger)
+          }
+        />
+      </HostProvider>
+    );
+  }
+
+  const monitorRuns = useMemo<MonitorRunItem[]>(
+    () =>
+      searchedFeedItems.map((item) => ({
+        hostId: item.host.id,
+        planKey: item.planKey,
+        run: item.run,
+      })),
+    [searchedFeedItems],
+  );
+
+  const createHost =
+    (createHostId
+      ? creatableHosts.find((host) => host.id === createHostId)
+      : undefined) ?? creatableHosts[0];
+  const createHostOverview = createHost
+    ? registry.overviews.get(createHost.id)?.data
+    : undefined;
+  const createHostData = createHost ? dataByHost.get(createHost.id) : undefined;
+  const createHostEventSources: EventSourceOption[] = useMemo(
+    () =>
+      (createHostData?.eventSources ?? []).map((item) => ({
+        ...item,
+        label: t(
+          "plugins.eventType." + item.pluginId + "/" + item.contribution.id,
+          { defaultValue: item.label || item.contribution.name },
+        ),
+      })),
+    [createHostData?.eventSources, t],
+  );
+
+  if (!eligibleHosts.length) {
+    return (
+      <section
+        className="workspace-frame automations-page items-center justify-center"
+        aria-label={t("nav.automations")}
+      >
+        <Empty>
+          <EmptyMedia variant="icon">
+            <InfinityIcon />
+          </EmptyMedia>
+          <EmptyTitle>{t("nav.automations")}</EmptyTitle>
+          <EmptyDescription>
+            {t("hub.devices.noAutomationsAccess")}
+          </EmptyDescription>
+        </Empty>
+      </section>
     );
   }
 
@@ -652,6 +893,11 @@ export default function AutomationsPage({
       data-sidebar={sidebar}
       aria-label={t("nav.automations")}
     >
+      <MultiHostAutomationBridges
+        hosts={hostScope.activeHosts}
+        store={store}
+        enabled
+      />
       <SecondarySidebar
         id="automation-sidebar"
         open={sidebar}
@@ -660,15 +906,17 @@ export default function AutomationsPage({
       >
         <header className="sidebar-heading">
           <h1>{t("nav.automations")}</h1>
-          <Button
-            variant="ghost"
-            size="icon-sm"
-            aria-label={t("automations.create")}
-            title={t("automations.create")}
-            onClick={() => setCreating(true)}
-          >
-            <Plus />
-          </Button>
+          {creatableHosts.length > 0 && (
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              aria-label={t("automations.create")}
+              title={t("automations.create")}
+              onClick={openCreateDialog}
+            >
+              <Plus />
+            </Button>
+          )}
         </header>
         <div className="automation-search">
           <InputGroup className="sidebar-search-control">
@@ -684,13 +932,19 @@ export default function AutomationsPage({
             />
           </InputGroup>
         </div>
+        {hostScope.hasMultipleHosts && (
+          <HostScopeFilterControl
+            scope={hostScope}
+            className="px-(--sidebar-gutter) pb-2"
+          />
+        )}
         <nav className="automation-nav" aria-label={t("automations.plans")}>
           <div className="automation-workbench-nav">
             <Button
               variant="ghost"
               className="sidebar-nav-item automation-wb-item"
               aria-current={
-                !selectedId && view === "inbox" ? "page" : undefined
+                !selectedTarget && view === "inbox" ? "page" : undefined
               }
               onClick={() => selectWorkbench("inbox")}
             >
@@ -699,14 +953,14 @@ export default function AutomationsPage({
                 {t("automations.inbox")}
               </span>
               <span className="automation-nav-badge tabular-nums">
-                {nonSilentRuns.length}
+                {nonSilentItems.length}
               </span>
             </Button>
             <Button
               variant="ghost"
               className="sidebar-nav-item automation-wb-item"
               aria-current={
-                !selectedId && view === "attention" ? "page" : undefined
+                !selectedTarget && view === "attention" ? "page" : undefined
               }
               onClick={() => selectWorkbench("attention")}
             >
@@ -717,12 +971,12 @@ export default function AutomationsPage({
               <span className="min-w-0 flex-1 truncate">
                 {t("automations.attention")}
               </span>
-              {attentionRuns.length > 0 && (
+              {attentionItems.length > 0 && (
                 <span
                   className="automation-nav-badge tabular-nums"
                   data-tone="attention"
                 >
-                  {attentionRuns.length}
+                  {attentionItems.length}
                 </span>
               )}
             </Button>
@@ -730,7 +984,7 @@ export default function AutomationsPage({
               variant="ghost"
               className="sidebar-nav-item automation-wb-item"
               aria-current={
-                !selectedId && view === "monitor" ? "page" : undefined
+                !selectedTarget && view === "monitor" ? "page" : undefined
               }
               onClick={() => selectWorkbench("monitor")}
             >
@@ -744,7 +998,7 @@ export default function AutomationsPage({
             </Button>
           </div>
 
-          {plans.isPending ? (
+          {plansPending ? (
             <div className="grid gap-3 px-2 py-3" aria-hidden="true">
               <Skeleton className="h-4 w-20" />
               <Skeleton className="h-8 w-full" />
@@ -772,25 +1026,36 @@ export default function AutomationsPage({
                         <span className="tabular-nums">{group.length}</span>
                       </h2>
                       <ul aria-label={label}>
-                        {group.map(({ plan, agent, kind, timing }) => {
-                          const targets = planTargets(plan);
+                        {group.map((row) => {
+                          const targets = planTargets(row.plan);
                           const ownerLabel =
                             targets.length > 1
                               ? t("automations.targetCount", {
                                   count: targets.length,
                                 })
-                              : (agent?.name ?? kind);
+                              : (row.agent?.name ?? row.kind);
                           const when =
-                            plan.trigger.kind === "schedule" ? timing : kind;
-                          const sub = `${ownerLabel} · ${when}`;
+                            row.plan.trigger.kind === "schedule"
+                              ? row.timing
+                              : row.kind;
+                          const devicePrefix = showHostBadge
+                            ? `${hostDisplayName(row.host, t)} · `
+                            : "";
+                          const offlineSuffix =
+                            row.host.isRemote && !row.host.capabilities.online
+                              ? ` · ${t("hub.device.status.offline")}`
+                              : "";
+                          const sub = `${devicePrefix}${ownerLabel} · ${when}${offlineSuffix}`;
                           return (
                             <AutomationNavItem
-                              key={plan.id}
-                              plan={plan}
+                              key={row.key}
+                              plan={row.plan}
                               subtitle={sub}
-                              selected={selectedRow?.plan.id === plan.id}
-                              hasAttention={attentionPlanIds.has(plan.id)}
-                              onSelect={(id) => selectPlan(id, "runs")}
+                              selected={selectedRow?.key === row.key}
+                              hasAttention={attentionPlanKeys.has(row.key)}
+                              onSelect={() =>
+                                selectPlan(row.host.id, row.plan.id, "runs")
+                              }
                             />
                           );
                         })}
@@ -812,16 +1077,21 @@ export default function AutomationsPage({
                   </button>
                   {includeWatches && (
                     <ul aria-label={t("automations.sessionWatches")}>
-                      {watchRows.map(({ plan, agent, kind, timing }) => {
-                        const sub = `${agent?.name ?? kind} · ${timing}`;
+                      {watchRows.map((row) => {
+                        const devicePrefix = showHostBadge
+                          ? `${hostDisplayName(row.host, t)} · `
+                          : "";
+                        const sub = `${devicePrefix}${row.agent?.name ?? row.kind} · ${row.timing}`;
                         return (
                           <AutomationNavItem
-                            key={plan.id}
-                            plan={plan}
+                            key={row.key}
+                            plan={row.plan}
                             subtitle={sub}
-                            selected={selectedRow?.plan.id === plan.id}
-                            hasAttention={attentionPlanIds.has(plan.id)}
-                            onSelect={(id) => selectPlan(id, "runs")}
+                            selected={selectedRow?.key === row.key}
+                            hasAttention={attentionPlanKeys.has(row.key)}
+                            onSelect={() =>
+                              selectPlan(row.host.id, row.plan.id, "runs")
+                            }
                           />
                         );
                       })}
@@ -831,7 +1101,7 @@ export default function AutomationsPage({
               )}
             </>
           )}
-          {term && plans.data && !shownRows.length && (
+          {term && !plansPending && !shownRows.length && (
             <p className="automation-no-matches">{t("tasks.noMatches")}</p>
           )}
         </nav>
@@ -842,211 +1112,134 @@ export default function AutomationsPage({
         className="automation-content"
         inert={compact && sidebar}
       >
-        {plans.isPending ? (
+        {hostScope.activeHosts.length === 0 ? (
+          <Empty>
+            <EmptyMedia variant="icon">
+              <InfinityIcon />
+            </EmptyMedia>
+            <EmptyTitle>{t("agents.noDevicesSelected")}</EmptyTitle>
+            <Button variant="outline" size="sm" onClick={hostScope.selectAll}>
+              {t("hub.devices.showAll")}
+            </Button>
+          </Empty>
+        ) : plansPending ? (
           <Loading />
-        ) : plans.error && !plans.data ? (
-          <ErrorNotice error={plans.error} retry={() => void plans.refetch()} />
-        ) : selectedId && !selectedRow ? (
+        ) : firstPlansError && rows.length === 0 ? (
+          <ErrorNotice
+            error={firstPlansError.error}
+            retry={() => void firstPlansError.refetch()}
+          />
+        ) : selectedTarget && !selectedRow ? (
           <Empty>
             <EmptyMedia variant="icon">
               <InfinityIcon />
             </EmptyMedia>
             <EmptyTitle>{t("automations.unavailable")}</EmptyTitle>
-            {firstId ? (
+            {firstRow ? (
               <Button
                 variant="outline"
                 size="sm"
-                onClick={() => selectPlan(firstId)}
+                onClick={() => selectPlan(firstRow.host.id, firstRow.plan.id)}
               >
                 {t("automations.otherPlans")}
               </Button>
             ) : (
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => setCreating(true)}
-              >
-                <Plus data-icon="inline-start" />
-                {t("automations.create")}
-              </Button>
+              creatableHosts.length > 0 && (
+                <Button variant="outline" size="sm" onClick={openCreateDialog}>
+                  <Plus data-icon="inline-start" />
+                  {t("automations.create")}
+                </Button>
+              )
             )}
           </Empty>
         ) : selectedRow ? (
-          <AutomationPlanArticle
-            key={selectedRow.plan.id}
-            plan={selectedRow.plan}
-            agents={agents}
-            chats={chats}
-            eventSources={sources}
-            kind={selectedRow.kind}
-            timing={selectedRow.timing}
-            next={selectedRow.next}
-            tab={planTab}
-            tabSwitchCount={tabSwitchCount}
-            configJump={configJump}
-            runCount={rawPlanRuns.length}
-            busy={runNow.isPending}
-            onTabChange={(nextTab) => switchPlanTab(nextTab)}
-            onOpenSection={(section) => switchPlanTab("config", section)}
-            onRunNow={(targetId) => {
-              runNow.mutate({ planId: selectedRow.plan.id, targetId });
-              if (planTab !== "runs") switchPlanTab("runs");
-            }}
-            onArchived={() => {
-              queryClient.setQueryData<Automation[]>(
-                automationsQuery.queryKey,
-                (cached) =>
-                  cached?.filter(({ id }) => id !== selectedRow.plan.id),
-              );
-              void queryClient.invalidateQueries({
-                queryKey: automationRunsFeedQuery.queryKey,
-              });
-              onSelect(undefined);
-            }}
-          >
-            {selectedPlanTargets.length > 1 && (
-              <div className="automation-scope-bar">
-                <span className="automation-scope-label">
-                  {t("automations.scopeFilterLabel")}
-                </span>
-                <button
-                  type="button"
-                  className="automation-scope-chip"
-                  aria-pressed={scopeFilter === "all"}
-                  onClick={() => setScopeFilter("all")}
-                >
-                  {t("automations.allScopes")}
-                  <span className="tabular-nums">({rawPlanRuns.length})</span>
-                </button>
-                {selectedPlanTargets.map((target) => {
-                  const key = target.id || target.agentId;
-                  const targetAgent = agents.find(
-                    (a) => a.id === target.agentId,
-                  );
-                  const dir = targetAgent
-                    ? primaryDirectory(targetAgent.profile)
-                    : "";
-                  return (
-                    <button
-                      key={key}
-                      type="button"
-                      className="automation-scope-chip"
-                      title={dir || targetAgent?.name}
-                      aria-pressed={scopeFilter === key}
-                      onClick={() => setScopeFilter(key)}
-                    >
-                      {targetAgent && (
-                        <AgentAvatar agent={targetAgent} size="xs" />
-                      )}
-                      <span className="truncate">
-                        {targetAgent?.name ?? t("tasks.unassigned")}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-
-            <div className="automation-workbench">
-              <section
-                className="automation-feed-pane"
-                inert={narrowStage && !!activeRun}
-                aria-label={t("automations.history")}
-              >
-                {planHistory.isPending && !rawPlanRuns.length ? (
-                  <Loading />
-                ) : planHistory.error && !rawPlanRuns.length ? (
-                  <ErrorNotice
-                    error={planHistory.error}
-                    retry={() => void planHistory.refetch()}
-                  />
-                ) : visibleRuns.length === 0 ? (
-                  <div className="automation-feed-inner">
-                    <div className="automation-no-runs">
-                      <Sparkles aria-hidden="true" />
-                      <span>
-                        {t(term ? "tasks.noMatches" : "automations.noRuns")}
-                      </span>
-                    </div>
-                  </div>
-                ) : (
-                  <div className="automation-feed-inner">
-                    {groupedVisibleRuns.map((group) => (
-                      <div key={group.label} className="automation-day-group">
-                        {group.label && (
-                          <div className="automation-day-label">
-                            {t("automations.dayRuns", {
-                              day: group.label,
-                              count: group.runs.length,
-                            })}
-                          </div>
-                        )}
-                        {group.runs.map(renderRunCard)}
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </section>
-
-              {activeRun && (
-                <AutomationRunReader
-                  key={activeRun.id}
-                  run={activeRun}
-                  plan={selectedRow.plan}
-                  agent={activeRunAgent}
-                  agents={agents}
-                  requests={requests}
-                  workItems={activeRunWorkItems}
-                  workflows={workflows}
-                  executions={executions}
-                  donePending={pendingDoneIds.includes(activeRun.id)}
-                  onClose={() => setReaderClosed(true)}
-                  onSetDone={(done) =>
-                    setRunDone.mutate({ id: activeRun.id, done })
-                  }
-                  onOpenChat={onOpenChat}
-                  onOpenFile={onOpenFile}
-                  onOpenRun={onOpenRun}
-                  onOpenAgent={onOpenAgent}
-                  onForward={onForward}
-                  onDispatchWorkItem={openDispatch}
-                />
-              )}
-            </div>
-          </AutomationPlanArticle>
+          <HostProvider key={selectedRow.key} host={selectedRow.host}>
+            <SelectedPlanView
+              row={selectedRow}
+              fallbackRuns={allFeedItems
+                .filter((item) => item.planKey === selectedRow.key)
+                .map((item) => item.run)}
+              showHostBadge={hostScope.hasMultipleHosts}
+              term={term}
+              narrowStage={narrowStage}
+              scopeFilter={scopeFilter}
+              onScopeFilterChange={setScopeFilter}
+              planTab={planTab}
+              tabSwitchCount={tabSwitchCount}
+              configJump={configJump}
+              selectedRunKey={selectedRunKey}
+              readerClosed={readerClosed}
+              pendingDoneKeys={pendingDoneKeys}
+              busy={runNow.isPending}
+              onTabChange={switchPlanTab}
+              onSelectRun={openRunItem}
+              onCloseReader={() => setReaderClosed(true)}
+              onSetRunDone={(id, done) =>
+                setRunDone.mutate({ host: selectedRow.host, id, done })
+              }
+              onRunNow={(targetId) => {
+                runNow.mutate({
+                  host: selectedRow.host,
+                  planId: selectedRow.plan.id,
+                  targetId,
+                });
+                if (planTab !== "runs") switchPlanTab("runs");
+              }}
+              onArchived={() => {
+                selectedRow.host.client.setQueryData<Automation[]>(
+                  automationsQuery.queryKey,
+                  (cached) =>
+                    cached?.filter(({ id }) => id !== selectedRow.plan.id),
+                );
+                void selectedRow.host.client.invalidateQueries({
+                  queryKey: automationRunsFeedQuery.queryKey,
+                });
+                onSelect(undefined);
+              }}
+              onOpenChat={(exec, title) =>
+                onOpenChat(selectedRow.host.id, exec, title)
+              }
+              onOpenFile={(...args) => onOpenFile(selectedRow.host.id, ...args)}
+              onOpenRun={(...args) => onOpenRun(selectedRow.host.id, ...args)}
+              onOpenAgent={(id) => onOpenAgent(selectedRow.host.id, id)}
+              onForward={(msg) => onForward(selectedRow.host.id, msg)}
+              onDispatchWorkItem={(target, trigger) =>
+                openDispatch(selectedRow.host, selectedRow.agents, target, trigger)
+              }
+            />
+          </HostProvider>
         ) : rows.length === 0 ? (
           <Empty>
             <EmptyMedia variant="icon">
               <InfinityIcon />
             </EmptyMedia>
             <EmptyTitle>{t("automations.empty")}</EmptyTitle>
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => setCreating(true)}
-            >
-              <Plus data-icon="inline-start" />
-              {t("automations.create")}
-            </Button>
+            {creatableHosts.length > 0 && (
+              <Button variant="outline" size="sm" onClick={openCreateDialog}>
+                <Plus data-icon="inline-start" />
+                {t("automations.create")}
+              </Button>
+            )}
           </Empty>
         ) : view === "monitor" ? (
           <AutomationMonitor
             rows={shownRows}
-            allRuns={searchedRuns}
-            agents={agents}
-            attentionPlanIds={attentionPlanIds}
-            onOpenPlan={(id) => selectPlan(id, "runs")}
-            onOpenRun={(planId, runId) => {
+            allRuns={monitorRuns}
+            attentionPlanKeys={attentionPlanKeys}
+            showHostBadge={showHostBadge}
+            canCreate={creatableHosts.length > 0}
+            onOpenPlan={(hostId, id) => selectPlan(hostId, id, "runs")}
+            onOpenRun={(hostId, planId, runId) => {
               setScopeFilter("all");
               setPlanTab("runs");
               setTabSwitchCount(0);
               setConfigJump(undefined);
-              setSelectedRunId(runId);
+              setSelectedRunKey(runAddress(hostId, runId));
               setReaderClosed(false);
-              onSelect(planId);
+              onSelect({ hostId, id: planId });
             }}
-            onRunNow={(planId) => runNow.mutate({ planId })}
-            onCreate={() => setCreating(true)}
+            onRunNow={(host, planId) => runNow.mutate({ host, planId })}
+            onCreate={openCreateDialog}
           />
         ) : (
           <div className="automation-feed-stage">
@@ -1080,22 +1273,26 @@ export default function AutomationsPage({
               </div>
               <div className="automation-stage-actions">
                 {view === "attention" &&
-                  dismissibleAttentionRuns.length > 1 && (
+                  dismissibleAttentionItems.length > 1 && (
                     <Button
                       size="xs"
                       variant="ghost"
                       disabled={markAllHandled.isPending}
                       onClick={() =>
                         markAllHandled.mutate(
-                          dismissibleAttentionRuns.map((run) => run.id),
+                          dismissibleAttentionItems.map((item) => ({
+                            host: item.host,
+                            id: item.run.id,
+                          })),
                         )
                       }
                     >
                       <CheckCheck data-icon="inline-start" />
-                      {dismissibleAttentionRuns.length === visibleRuns.length
+                      {dismissibleAttentionItems.length ===
+                      visibleWorkbenchItems.length
                         ? t("automations.markAllHandled")
                         : t("automations.markFailedHandled", {
-                            count: dismissibleAttentionRuns.length,
+                            count: dismissibleAttentionItems.length,
                           })}
                     </Button>
                   )}
@@ -1120,16 +1317,16 @@ export default function AutomationsPage({
             <div className="automation-workbench">
               <div
                 className="automation-feed-pane"
-                inert={narrowStage && !!activeRun}
+                inert={narrowStage && !!activeWorkbenchRun}
               >
-                {feed.isPending && !allFeedRuns.length ? (
+                {runsPending && !allFeedItems.length ? (
                   <Loading />
-                ) : feed.error && !allFeedRuns.length ? (
+                ) : firstRunsError && !allFeedItems.length ? (
                   <ErrorNotice
-                    error={feed.error}
-                    retry={() => void feed.refetch()}
+                    error={firstRunsError.error}
+                    retry={() => void firstRunsError.refetch()}
                   />
-                ) : !visibleRuns.length && term ? (
+                ) : !visibleWorkbenchItems.length && term ? (
                   <Empty className="automation-feed-empty">
                     <EmptyTitle>{t("tasks.noMatches")}</EmptyTitle>
                     <Button
@@ -1140,7 +1337,7 @@ export default function AutomationsPage({
                       {t("automations.clearSearch")}
                     </Button>
                   </Empty>
-                ) : visibleRuns.length === 0 ? (
+                ) : visibleWorkbenchItems.length === 0 ? (
                   <Empty className="automation-feed-empty">
                     <EmptyMedia variant="icon">
                       {view === "attention" ? <Bell /> : <Inbox />}
@@ -1184,102 +1381,516 @@ export default function AutomationsPage({
                   </Empty>
                 ) : (
                   <div className="automation-feed-inner">
-                    {groupedVisibleRuns.map((group) => (
+                    {groupedWorkbenchRuns.map((group) => (
                       <div key={group.label} className="automation-day-group">
                         {group.label && (
                           <div className="automation-day-label">
                             {t("automations.dayRuns", {
                               day: group.label,
-                              count: group.runs.length,
+                              count: group.items.length,
                             })}
                           </div>
                         )}
-                        {group.runs.map(renderRunCard)}
+                        {group.items.map((item) =>
+                          renderRunCardItem(
+                            item,
+                            activeWorkbenchRun?.key === item.key,
+                            () => openRunItem(item.key),
+                            showHostBadge,
+                          ),
+                        )}
                       </div>
                     ))}
                   </div>
                 )}
               </div>
 
-              {activeRun && (
-                <AutomationRunReader
-                  key={activeRun.id}
-                  run={activeRun}
-                  plan={activeRunPlan}
-                  agent={activeRunAgent}
-                  agents={agents}
-                  requests={requests}
-                  workItems={activeRunWorkItems}
-                  workflows={workflows}
-                  executions={executions}
-                  donePending={pendingDoneIds.includes(activeRun.id)}
-                  onClose={() => setReaderClosed(true)}
-                  onSetDone={(done) =>
-                    setRunDone.mutate({ id: activeRun.id, done })
-                  }
-                  onOpenChat={onOpenChat}
-                  onOpenFile={onOpenFile}
-                  onOpenRun={onOpenRun}
-                  onOpenAgent={onOpenAgent}
-                  onForward={onForward}
-                  onDispatchWorkItem={openDispatch}
-                />
+              {activeWorkbenchRun && (
+                <HostProvider
+                  key={activeWorkbenchRun.key}
+                  host={activeWorkbenchRun.host}
+                >
+                  <AutomationRunReader
+                    key={activeWorkbenchRun.key}
+                    run={activeWorkbenchRun.run}
+                    plan={activeWorkbenchRun.plan}
+                    agent={resolveRunAgent(
+                      activeWorkbenchRun.run,
+                      activeWorkbenchRun.plan,
+                      activeWorkbenchRun.agents,
+                      activeWorkbenchRun.chats,
+                    )}
+                    hostBadge={
+                      showHostBadge ? (
+                        <HostBadge host={activeWorkbenchRun.host} />
+                      ) : undefined
+                    }
+                    agents={activeWorkbenchRun.agents}
+                    requests={activeWorkbenchRun.requests}
+                    workItems={(activeWorkbenchRun.run.workItemIds ?? [])
+                      .map((id) => activeWorkbenchRun.workItemsById.get(id))
+                      .filter((wi): wi is Issue => !!wi)}
+                    workflows={activeWorkbenchRun.workflows}
+                    executions={activeWorkbenchRun.executions}
+                    donePending={pendingDoneKeys.includes(
+                      activeWorkbenchRun.key,
+                    )}
+                    onClose={() => setReaderClosed(true)}
+                    onSetDone={(done) =>
+                      setRunDone.mutate({
+                        host: activeWorkbenchRun.host,
+                        id: activeWorkbenchRun.run.id,
+                        done,
+                      })
+                    }
+                    onOpenChat={(exec, title) =>
+                      onOpenChat(activeWorkbenchRun.host.id, exec, title)
+                    }
+                    onOpenFile={(...args) =>
+                      onOpenFile(activeWorkbenchRun.host.id, ...args)
+                    }
+                    onOpenRun={(...args) =>
+                      onOpenRun(activeWorkbenchRun.host.id, ...args)
+                    }
+                    onOpenAgent={(id) =>
+                      onOpenAgent(activeWorkbenchRun.host.id, id)
+                    }
+                    onForward={(msg) =>
+                      onForward(activeWorkbenchRun.host.id, msg)
+                    }
+                    onDispatchWorkItem={(target, trigger) =>
+                      openDispatch(
+                        activeWorkbenchRun.host,
+                        activeWorkbenchRun.agents,
+                        target,
+                        trigger,
+                      )
+                    }
+                  />
+                </HostProvider>
               )}
             </div>
           </div>
         )}
       </main>
 
-      {creating && (
-        <AutomationEditor
-          agents={agents.filter((agent) => !agent.archived)}
-          defaultAgentId={defaultAgentId}
-          chats={chats.filter((chat) => !chat.channel)}
-          eventSources={sources}
-          onClose={() => setCreating(false)}
-          onSaved={(plan) => {
-            queryClient.setQueryData<Automation[]>(
-              automationsQuery.queryKey,
-              (cached) =>
-                cached?.some(({ id }) => id === plan.id)
-                  ? cached.map((item) =>
-                      item.id === plan.id ? { ...item, ...plan } : item,
-                    )
-                  : [plan, ...(cached ?? [])],
-            );
-            void plans.refetch();
-            setSearch("");
-            selectPlan(plan.id, "runs");
-            setCreating(false);
-          }}
-        />
+      {creating && createHost && (
+        <HostProvider key={createHost.id} host={createHost}>
+          <AutomationEditor
+            key={createHost.id}
+            agents={(createHostOverview?.agents ?? emptyAgents).filter(
+              (agent) => !agent.archived,
+            )}
+            defaultAgentId={
+              createHost.id === defaultHostId ? defaultAgentId : undefined
+            }
+            chats={(createHostOverview?.chats ?? emptyChats).filter(
+              (chat) => !chat.channel,
+            )}
+            eventSources={createHostEventSources}
+            hostPicker={
+              creatableHosts.length > 1 ? (
+                <FormRow
+                  id="automation-target-host"
+                  label={t("hub.devices.targetDevice")}
+                >
+                  <Select
+                    value={createHost.id}
+                    onValueChange={(value) => setCreateHostId(value as HostId)}
+                  >
+                    <SelectTrigger id="automation-target-host">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent position="popper">
+                      {creatableHosts.map((host) => (
+                        <SelectItem key={host.id} value={host.id}>
+                          <span className="inline-flex items-center gap-1.5">
+                            <HostIcon host={host} className="size-3.5" />
+                            <span>{hostDisplayName(host, t)}</span>
+                          </span>
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </FormRow>
+              ) : undefined
+            }
+            onClose={() => setCreating(false)}
+            onSaved={(plan) => {
+              createHost.client.setQueryData<Automation[]>(
+                automationsQuery.queryKey,
+                (cached) =>
+                  cached?.some(({ id }) => id === plan.id)
+                    ? cached.map((item) =>
+                        item.id === plan.id ? { ...item, ...plan } : item,
+                      )
+                    : [plan, ...(cached ?? [])],
+              );
+              void createHost.client.invalidateQueries({
+                queryKey: automationsQuery.queryKey,
+              });
+              setSearch("");
+              selectPlan(createHost.id, plan.id, "runs");
+              setCreating(false);
+            }}
+          />
+        </HostProvider>
       )}
 
-      {dispatchTarget && (
-        <TaskDispatchPanel
-          key={"originRunId" in dispatchTarget ? dispatchTarget.originRunId + dispatchTarget.body : dispatchTarget.id}
-          task={dispatchTarget}
-          agents={agents.filter((agent) => !agent.archived)}
-          dialog={{
-            onCloseAutoFocus: (event) => {
-              event.preventDefault();
-              dispatchTrigger.current?.focus({ preventScroll: true });
-              dispatchTrigger.current = null;
-            },
-          }}
-          onCancel={() => setDispatchTarget(undefined)}
-          onDispatch={async (options) => {
-            if ("originRunId" in dispatchTarget) {
-              const item = await createFindingWorkItem(dispatchTarget);
-              await dispatch({ id: item.id, record: "workItem" }, options);
-            } else {
-              await dispatch(dispatchTarget, options);
-            }
-            setDispatchTarget(undefined);
-          }}
-        />
+      {dispatchState && (
+        <HostProvider host={dispatchState.host}>
+          <AutomationHostDispatchDialog
+            target={dispatchState.target}
+            agents={dispatchState.agents}
+            triggerRef={dispatchTrigger}
+            onClose={() => setDispatchState(undefined)}
+          />
+        </HostProvider>
       )}
     </section>
+  );
+}
+
+function AutomationHostDispatchDialog({
+  target,
+  agents,
+  triggerRef,
+  onClose,
+}: {
+  target: AutomationDispatchTarget;
+  agents: Agent[];
+  triggerRef: React.RefObject<HTMLButtonElement | null>;
+  onClose: () => void;
+}) {
+  const host = useHost();
+  const dispatch = useTaskDispatch();
+  return (
+    <TaskDispatchPanel
+      key={
+        "originRunId" in target ? target.originRunId + target.body : target.id
+      }
+      task={target}
+      agents={agents.filter((agent) => !agent.archived)}
+      dialog={{
+        onCloseAutoFocus: (event) => {
+          event.preventDefault();
+          triggerRef.current?.focus({ preventScroll: true });
+          triggerRef.current = null;
+        },
+      }}
+      onCancel={onClose}
+      onDispatch={async (options) => {
+        if ("originRunId" in target) {
+          const item = await createFindingWorkItem(target, host);
+          await dispatch({ id: item.id, record: "workItem" }, options);
+        } else {
+          await dispatch(target, options);
+        }
+        onClose();
+      }}
+    />
+  );
+}
+
+function SelectedPlanView({
+  row,
+  fallbackRuns,
+  showHostBadge,
+  term,
+  narrowStage,
+  scopeFilter,
+  onScopeFilterChange,
+  planTab,
+  tabSwitchCount,
+  configJump,
+  selectedRunKey,
+  readerClosed,
+  pendingDoneKeys,
+  busy,
+  onTabChange,
+  onSelectRun,
+  onCloseReader,
+  onSetRunDone,
+  onRunNow,
+  onArchived,
+  onOpenChat,
+  onOpenFile,
+  onOpenRun,
+  onOpenAgent,
+  onForward,
+  onDispatchWorkItem,
+}: {
+  row: PlanRow;
+  fallbackRuns: AutomationRun[];
+  showHostBadge: boolean;
+  term: string;
+  narrowStage: boolean;
+  scopeFilter: string;
+  onScopeFilterChange: (next: string) => void;
+  planTab: AutomationPlanTab;
+  tabSwitchCount: number;
+  configJump?: { section: AutomationConfigSection; seq: number };
+  selectedRunKey?: string;
+  readerClosed: boolean;
+  pendingDoneKeys: readonly string[];
+  busy: boolean;
+  onTabChange: (
+    nextTab: AutomationPlanTab,
+    section?: AutomationConfigSection,
+  ) => void;
+  onSelectRun: (runKey: string) => void;
+  onCloseReader: () => void;
+  onSetRunDone: (id: string, done: boolean) => void;
+  onRunNow: (targetId?: string) => void;
+  onArchived: () => void;
+  onOpenChat: (run: TaskExecution, title: string) => void;
+  onOpenFile: OpenChatFile;
+  onOpenRun: OpenRun;
+  onOpenAgent: (id: string) => void;
+  onForward: (message: MessageQuote) => void;
+  onDispatchWorkItem: (
+    target: AutomationDispatchTarget,
+    trigger: HTMLButtonElement,
+  ) => void;
+}) {
+  const { t, i18n } = useTranslation();
+  const { host, plan, agents, chats, requests, workItemsById, executions, workflows } =
+    row;
+  const online = !host.isRemote || host.capabilities.online;
+  const planHistory = useQuery({
+    ...automationHistoryQuery(plan.id),
+    enabled: online,
+    refetchOnWindowFocus: true,
+    refetchInterval: (query) => {
+      const items = query.state.data;
+      if (items?.some((run) => run.status === "queued" || active(run.status))) {
+        return 2000;
+      }
+      return false;
+    },
+  });
+
+  const selectedPlanTargets = useMemo(() => planTargets(plan), [plan]);
+  const rawPlanRuns = planHistory.data ?? fallbackRuns;
+  const scopedRuns = useMemo(() => {
+    if (scopeFilter === "all" || selectedPlanTargets.length <= 1)
+      return rawPlanRuns;
+    return rawPlanRuns.filter((run) => {
+      if (run.targetId) return run.targetId === scopeFilter;
+      const target = selectedPlanTargets.find(
+        (item) => (item.id || item.agentId) === scopeFilter,
+      );
+      return target ? run.agentId === target.agentId : false;
+    });
+  }, [rawPlanRuns, scopeFilter, selectedPlanTargets]);
+
+  const visibleRuns = useMemo(() => {
+    if (!term) return scopedRuns;
+    return scopedRuns.filter((run) =>
+      [
+        run.name,
+        run.summary,
+        run.error,
+        run.scopePath,
+        resolveRunAgent(run, plan, agents, chats)?.name,
+        ...(run.reportItems ?? []),
+        ...(run.pullRequests ?? []).map(
+          (pr) =>
+            `${pr.repository}#${pr.number} PR #${pr.number} ${pr.label ?? ""}`,
+        ),
+        ...(run.workItemIds ?? []).map((id) => workItemsById.get(id)?.title),
+      ].some((value) => value?.toLocaleLowerCase().includes(term)),
+    );
+  }, [scopedRuns, term, plan, agents, chats, workItemsById]);
+
+  const activeRun = useMemo(() => {
+    if (readerClosed || visibleRuns.length === 0) return undefined;
+    if (selectedRunKey) {
+      const exact = visibleRuns.find(
+        (run) => runAddress(host.id, run.id) === selectedRunKey,
+      );
+      if (exact) return exact;
+    }
+    return narrowStage ? undefined : visibleRuns[0];
+  }, [readerClosed, visibleRuns, selectedRunKey, host.id, narrowStage]);
+
+  const groupedVisibleRuns = useMemo(() => {
+    const groups: { label: string; runs: AutomationRun[] }[] = [];
+    const byLabel = new Map<string, AutomationRun[]>();
+    for (const run of visibleRuns) {
+      const ts = run.plannedAt
+        ? new Date(run.plannedAt * 1000).toISOString()
+        : run.createdAt;
+      const label = dayGroupLabel(ts, i18n.language);
+      let list = byLabel.get(label);
+      if (!list) {
+        list = [];
+        byLabel.set(label, list);
+        groups.push({ label, runs: list });
+      }
+      list.push(run);
+    }
+    return groups;
+  }, [visibleRuns, i18n.language]);
+
+  return (
+    <AutomationPlanArticle
+      key={row.key}
+      plan={plan}
+      agents={agents}
+      chats={chats}
+      eventSources={row.eventSources}
+      kind={row.kind}
+      timing={row.timing}
+      next={row.next}
+      showHostBadge={showHostBadge}
+      tab={planTab}
+      tabSwitchCount={tabSwitchCount}
+      configJump={configJump}
+      runCount={rawPlanRuns.length}
+      busy={busy}
+      onTabChange={(nextTab) => onTabChange(nextTab)}
+      onOpenSection={(section) => onTabChange("config", section)}
+      onRunNow={onRunNow}
+      onArchived={onArchived}
+    >
+      {selectedPlanTargets.length > 1 && (
+        <div className="automation-scope-bar">
+          <span className="automation-scope-label">
+            {t("automations.scopeFilterLabel")}
+          </span>
+          <button
+            type="button"
+            className="automation-scope-chip"
+            aria-pressed={scopeFilter === "all"}
+            onClick={() => onScopeFilterChange("all")}
+          >
+            {t("automations.allScopes")}
+            <span className="tabular-nums">({rawPlanRuns.length})</span>
+          </button>
+          {selectedPlanTargets.map((target) => {
+            const key = target.id || target.agentId;
+            const targetAgent = agents.find((a) => a.id === target.agentId);
+            const dir = targetAgent ? primaryDirectory(targetAgent.profile) : "";
+            return (
+              <button
+                key={key}
+                type="button"
+                className="automation-scope-chip"
+                title={dir || targetAgent?.name}
+                aria-pressed={scopeFilter === key}
+                onClick={() => onScopeFilterChange(key)}
+              >
+                {targetAgent && <AgentAvatar agent={targetAgent} size="xs" />}
+                <span className="truncate">
+                  {targetAgent?.name ?? t("tasks.unassigned")}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      <div className="automation-workbench">
+        <section
+          className="automation-feed-pane"
+          inert={narrowStage && !!activeRun}
+          aria-label={t("automations.history")}
+        >
+          {planHistory.isPending && !rawPlanRuns.length ? (
+            <Loading />
+          ) : planHistory.error && !rawPlanRuns.length ? (
+            <ErrorNotice
+              error={planHistory.error}
+              retry={() => void planHistory.refetch()}
+            />
+          ) : visibleRuns.length === 0 ? (
+            <div className="automation-feed-inner">
+              <div className="automation-no-runs">
+                <Sparkles aria-hidden="true" />
+                <span>{t(term ? "tasks.noMatches" : "automations.noRuns")}</span>
+              </div>
+            </div>
+          ) : (
+            <div className="automation-feed-inner">
+              {groupedVisibleRuns.map((group) => (
+                <div key={group.label} className="automation-day-group">
+                  {group.label && (
+                    <div className="automation-day-label">
+                      {t("automations.dayRuns", {
+                        day: group.label,
+                        count: group.runs.length,
+                      })}
+                    </div>
+                  )}
+                  {group.runs.map((run) => {
+                    const key = runAddress(host.id, run.id);
+                    const agent = resolveRunAgent(run, plan, agents, chats);
+                    const runPendingRequests = run.execution?.runId
+                      ? requests.filter(
+                          (req) => req.runId === run.execution?.runId,
+                        )
+                      : [];
+                    const runWorkItems = (run.workItemIds ?? [])
+                      .map((id) => workItemsById.get(id))
+                      .filter((wi): wi is Issue => !!wi);
+                    return (
+                      <AutomationRunCard
+                        key={key}
+                        run={run}
+                        plan={plan}
+                        agent={agent}
+                        selected={activeRun?.id === run.id}
+                        pendingRequests={runPendingRequests}
+                        workItems={runWorkItems}
+                        workflows={workflows}
+                        executions={executions}
+                        donePending={pendingDoneKeys.includes(key)}
+                        onSelect={() => onSelectRun(key)}
+                        onEditRule={() => {
+                          onTabChange("config", "prompt");
+                          onSelectRun(key);
+                        }}
+                        onSetDone={(done) => onSetRunDone(run.id, done)}
+                        onOpenChat={onOpenChat}
+                        onDispatchWorkItem={onDispatchWorkItem}
+                      />
+                    );
+                  })}
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+
+        {activeRun && (
+          <AutomationRunReader
+            key={runAddress(host.id, activeRun.id)}
+            run={activeRun}
+            plan={plan}
+            agent={resolveRunAgent(activeRun, plan, agents, chats)}
+            agents={agents}
+            requests={requests}
+            workItems={(activeRun.workItemIds ?? [])
+              .map((id) => workItemsById.get(id))
+              .filter((wi): wi is Issue => !!wi)}
+            workflows={workflows}
+            executions={executions}
+            donePending={pendingDoneKeys.includes(
+              runAddress(host.id, activeRun.id),
+            )}
+            onClose={onCloseReader}
+            onSetDone={(done) => onSetRunDone(activeRun.id, done)}
+            onOpenChat={onOpenChat}
+            onOpenFile={onOpenFile}
+            onOpenRun={onOpenRun}
+            onOpenAgent={onOpenAgent}
+            onForward={onForward}
+            onDispatchWorkItem={onDispatchWorkItem}
+          />
+        )}
+      </div>
+    </AutomationPlanArticle>
   );
 }
 
@@ -1291,6 +1902,7 @@ function AutomationPlanArticle({
   kind,
   timing,
   next,
+  showHostBadge,
   tab,
   tabSwitchCount,
   configJump,
@@ -1309,6 +1921,7 @@ function AutomationPlanArticle({
   kind: string;
   timing: string;
   next: string;
+  showHostBadge: boolean;
   tab: AutomationPlanTab;
   tabSwitchCount: number;
   configJump?: { section: AutomationConfigSection; seq: number };
@@ -1360,6 +1973,7 @@ function AutomationPlanArticle({
           hasConfigAttention={hasConfigAttention}
           busy={busy}
           savedNotice={savedNotice}
+          showHostBadge={showHostBadge}
           onRunNow={() => onRunNow()}
           onArchived={onArchived}
         />
@@ -1439,7 +2053,7 @@ function AutomationNavItem({
   subtitle: string;
   selected: boolean;
   hasAttention: boolean;
-  onSelect: (id: string) => void;
+  onSelect: () => void;
 }) {
   const { t } = useTranslation();
   const silent = notifyPolicyOf(plan) === "silent";
@@ -1467,7 +2081,7 @@ function AutomationNavItem({
         variant="ghost"
         className="sidebar-nav-item automation-nav-row"
         aria-current={selected ? "page" : undefined}
-        onClick={() => onSelect(plan.id)}
+        onClick={onSelect}
         title={plan.name}
       >
         <AutomationPlanIcon plan={plan} className="automation-nav-icon" />

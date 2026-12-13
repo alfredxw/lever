@@ -9,7 +9,7 @@ import { useMutation } from "@tanstack/react-query";
 import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import { api, queryClient } from "@/api/client";
+import { useHost, type HostRuntime } from "@/api/hostContext";
 import type {
   AutomationRun,
   Issue,
@@ -28,15 +28,18 @@ type ReportFinding = {
 export type AutomationDispatchTarget = TaskDispatchTarget | ReportFinding;
 export type OpenAutomationDispatch = (target: AutomationDispatchTarget, trigger: HTMLButtonElement) => void;
 
-export async function createFindingWorkItem(finding: ReportFinding) {
-  const item = await api<Issue>("/tasks/issues", {
+export async function createFindingWorkItem(
+  finding: ReportFinding,
+  host: Pick<HostRuntime, "api" | "client">,
+) {
+  const item = await host.api<Issue>("/tasks/issues", {
     title: finding.title,
     body: finding.body,
     originRunId: finding.originRunId,
     assigneeAgentId: finding.agentId,
   } satisfies IssueCreate);
-  void queryClient.invalidateQueries({ queryKey: ["issues"] });
-  void queryClient.invalidateQueries({ queryKey: ["automation-runs"] });
+  void host.client.invalidateQueries({ queryKey: ["issues"] });
+  void host.client.invalidateQueries({ queryKey: ["automation-runs"] });
   return item;
 }
 
@@ -56,9 +59,10 @@ export function AutomationRunOutput({
   children?: ReactNode;
 }) {
   const { t } = useTranslation();
+  const host = useHost();
   const changes = run.changeSummary;
   const propose = useMutation({
-    mutationFn: createFindingWorkItem,
+    mutationFn: (finding: ReportFinding) => createFindingWorkItem(finding, host),
     onSuccess: () => {
       toast.success(t("automations.convertedToWorkItem"));
     },

@@ -1,8 +1,8 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { useMutation } from "@tanstack/react-query";
 import { Check, ChevronDown, Plus, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { api } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import type {
   Agent,
   Automation,
@@ -64,6 +64,7 @@ export function AutomationEditor({
   defaultAgentId,
   chats,
   eventSources,
+  hostPicker,
   onClose,
   onSaved,
 }: {
@@ -72,10 +73,12 @@ export function AutomationEditor({
   defaultAgentId?: string;
   chats: Chat[];
   eventSources: EventSourceOption[];
+  hostPicker?: ReactNode;
   onClose: () => void;
   onSaved: (plan: Automation) => void;
 }) {
   const { t } = useTranslation();
+  const host = useHost();
   const initialSource = plan?.trigger.source;
   const [name, setName] = useState(plan?.name ?? "");
   const [prompt, setPrompt] = useState(plan?.prompt ?? "");
@@ -186,7 +189,7 @@ export function AutomationEditor({
 
   const save = useMutation({
     mutationFn: (value: AutomationInput) =>
-      api<Automation>(
+      host.api<Automation>(
         plan ? automationPath + "/" + plan.id : automationPath,
         value,
         plan ? "PUT" : "POST",
@@ -238,6 +241,7 @@ export function AutomationEditor({
               agent,
               selection,
               runtimeCwd,
+              host.client,
             );
             const targets =
               extraTargets.length > 0
@@ -258,6 +262,8 @@ export function AutomationEditor({
                         selection: lockAutomationSelection(
                           extraAgent,
                           extra.selection,
+                          undefined,
+                          host.client,
                         ),
                       };
                     }),
@@ -310,6 +316,7 @@ export function AutomationEditor({
               className="automation-editor-fields"
             >
               <FieldGroup className="automation-form-group">
+                {hostPicker}
                 <FormRow id="automation-name" label={t("automations.name")}>
                   <Input
                     id="automation-name"

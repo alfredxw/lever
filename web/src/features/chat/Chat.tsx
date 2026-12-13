@@ -12,7 +12,8 @@ import {
 import { useInfiniteQuery, useMutation, useQuery } from "@tanstack/react-query";
 import { ArrowLeft, MessageCircle, Monitor } from "lucide-react";
 import { toast } from "sonner";
-import { active, api, APIError, isPeerMode, queryClient } from "@/api/client";
+import { active, APIError } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import type {
   Agent,
   Chat as ChatRecord,
@@ -316,6 +317,7 @@ function ChatContent(props: ChatProps) {
     onLocateTask,
     onLocateChannel,
   } = props;
+  const host = useHost();
   const sourceTabId = tabId ?? chatId;
   const draftActive = !standalone && (chatMode === "draft" || !chatId);
   const [returnToTopic, setReturnToTopic] = useState<string>();
@@ -347,11 +349,11 @@ function ChatContent(props: ChatProps) {
   const onReturned = useCallback(() => setReturnToTopic(undefined), []);
   const onExpand = useCallback(
     (id: string) => {
-      prefetchTopic(id, chatId);
+      prefetchTopic(id, chatId, host.client);
       setWritingNewTopic(false);
       onSelectTopic(agent.id, sourceTabId, id);
     },
-    [agent.id, chatId, onSelectTopic, sourceTabId],
+    [agent.id, chatId, host.client, onSelectTopic, sourceTabId],
   );
   const externalReveal = !!(revealTopic || revealRun || revealComparison);
   const inlineTopic = !externalReveal && !draftActive ? expandedTopicId : undefined;
@@ -769,7 +771,7 @@ function ChatContent(props: ChatProps) {
       : feishu.chatId !== chatId
     : false;
   const stop = useMutation({
-    mutationFn: (runId: string) => api(`/runs/${runId}/stop`, {}),
+    mutationFn: (runId: string) => host.api(`/runs/${runId}/stop`, {}),
     onError: (error) => toast.error(error.message),
   });
   const sourceTopic = useMutation({
@@ -778,12 +780,12 @@ function ChatContent(props: ChatProps) {
       sourceTopicId,
     }: Pick<TimelineEntry, "runId" | "sourceTopicId">) =>
       sourceTopicId
-        ? queryClient.fetchQuery(sessionQuery(sourceTopicId))
-        : api<SessionView>(`/chats/${chatId}/topics`, { sourceRunId: runId }),
+        ? host.client.fetchQuery(sessionQuery(sourceTopicId))
+        : host.api<SessionView>(`/chats/${chatId}/topics`, { sourceRunId: runId }),
     onSuccess: (topic, { sourceTopicId }) => {
       if (!sourceTopicId) {
-        void queryClient.invalidateQueries({ queryKey: ["chat", chatId] });
-        void queryClient.invalidateQueries({ queryKey: ["overview"] });
+        void host.client.invalidateQueries({ queryKey: ["chat", chatId] });
+        void host.client.invalidateQueries({ queryKey: ["overview"] });
       }
       onOpenTopic(topic);
     },
@@ -797,12 +799,12 @@ function ChatContent(props: ChatProps) {
       sessionId: string;
       runId: string;
     }) =>
-      api<SessionView>(`/sessions/${encodeURIComponent(sessionId)}/fork`, {
+      host.api<SessionView>(`/sessions/${encodeURIComponent(sessionId)}/fork`, {
         upToRunId: runId,
       }),
     onSuccess: (topic) => {
-      void queryClient.invalidateQueries({ queryKey: ["chat", chatId] });
-      void queryClient.invalidateQueries({ queryKey: ["overview"] });
+      void host.client.invalidateQueries({ queryKey: ["chat", chatId] });
+      void host.client.invalidateQueries({ queryKey: ["overview"] });
       onOpenTopic(topic);
     },
     onError: (error) => toast.error(error.message),
@@ -1165,7 +1167,7 @@ function ChatContent(props: ChatProps) {
     (result: Run | Comparison, launchedFromTopicId?: string) => {
       const isTopicRun = "operation" in result && result.operation === "topic";
       if ("operation" in result) {
-        void queryClient.invalidateQueries({
+        void host.client.invalidateQueries({
           queryKey: ["agent-topics", agent.id],
         });
       }
@@ -1328,7 +1330,7 @@ function ChatContent(props: ChatProps) {
     [view.data?.pages],
   );
   const resolvedApprovalsByRun = useMemo(() => {
-    if (!isPeerMode()) return undefined;
+    if (!host.isRemote) return undefined;
     const map = new Map<string, Request[]>();
     const seen = new Set<string>();
     for (const page of view.data?.pages ?? []) {

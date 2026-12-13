@@ -1,5 +1,6 @@
-import { useMutation, useQuery } from "@tanstack/react-query";
-import { api, queryClient } from "@/api/client";
+import { useMutation, useQuery, type QueryClient } from "@tanstack/react-query";
+import { clientApi } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import type {
   TaskChatMode,
   TaskDispatchMode,
@@ -27,8 +28,9 @@ export const defaultTaskDispatchSettings: TaskDispatchSettings = {
 export function taskDispatchSettingsQuery(enabled = true) {
   return {
     queryKey: ["task-dispatch-settings"] as const,
-    queryFn: ({ signal }: { signal: AbortSignal }) =>
-      api<TaskDispatchSettings>(
+    queryFn: ({ client, signal }: { client: QueryClient; signal: AbortSignal }) =>
+      clientApi<TaskDispatchSettings>(
+        client,
         "/settings/task-dispatch",
         undefined,
         "GET",
@@ -44,11 +46,12 @@ export function useTaskDispatchSettings(enabled = true) {
 }
 
 export function useSaveTaskDispatchSettings() {
+  const host = useHost();
   return useMutation({
     mutationFn: (settings: TaskDispatchSettings) =>
-      api<TaskDispatchSettings>("/settings/task-dispatch", settings, "PUT"),
+      host.api<TaskDispatchSettings>("/settings/task-dispatch", settings, "PUT"),
     onSuccess: (saved) => {
-      queryClient.setQueryData(["task-dispatch-settings"], saved);
+      host.client.setQueryData(["task-dispatch-settings"], saved);
     },
   });
 }

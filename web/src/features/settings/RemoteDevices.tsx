@@ -155,6 +155,7 @@ interface UnifiedDevice {
   remoteArch?: string;
   remoteVersion?: string;
   sshLastError?: string;
+  route?: string;
   rttMs?: number;
   peerAddress?: string;
   accessLevel?: string;
@@ -533,6 +534,7 @@ export function RemoteDevices({
         viaDirectController: false,
         viaDirectPeer: false,
         viaSSH: false,
+        route: liveEntry?.route,
         rttMs: liveEntry?.rttMs,
         accessLevel: liveNode?.accessLevel ?? d.node?.accessLevel,
         requireApproval: d.node?.requireApproval,
@@ -591,6 +593,7 @@ export function RemoteDevices({
         }
         if (liveNode) {
           existing.online = liveNode.online;
+          existing.route = liveEntry?.route ?? existing.route;
           existing.rttMs = liveEntry?.rttMs;
           existing.accessLevel = liveNode.accessLevel || existing.accessLevel;
         }
@@ -616,6 +619,7 @@ export function RemoteDevices({
           remoteArch: sshInfo?.remoteArch,
           remoteVersion: sshInfo?.remoteVersion,
           sshLastError: sshInfo?.lastError,
+          route: liveEntry?.route,
           rttMs: liveEntry?.rttMs,
           peerAddress: peer.address,
           accessLevel: liveNode?.accessLevel,
@@ -944,6 +948,15 @@ export function RemoteDevices({
                     aria-hidden="true"
                   />
                   {isSelf && <Badge variant="secondary">本机</Badge>}
+                  {isSelf &&
+                    (effectivePolicy.lan && lanAddr ? (
+                      <Badge variant="secondary">
+                        <span className="size-1.5 rounded-full bg-emerald-500" />
+                        局域网就绪
+                      </Badge>
+                    ) : (
+                      <Badge variant="outline">局域网未开启</Badge>
+                    ))}
                   {d.viaHub && <Badge variant="outline">Hub</Badge>}
                   {d.viaSSH ? (
                     <Badge variant="secondary">
@@ -990,6 +1003,18 @@ export function RemoteDevices({
                   : [
                       ROLE_LABELS[d.role] ?? d.role,
                       d.platform || "unknown",
+                      isSelf && effectivePolicy.lan && lanAddr ? lanAddr : "",
+                      !isSelf && d.online && d.route
+                        ? `${
+                            d.route === "lan"
+                              ? "局域网"
+                              : d.route === "hub"
+                                ? "Hub"
+                                : d.route === "relay"
+                                  ? "盲中继"
+                                  : d.route.toUpperCase()
+                          }${d.rttMs && d.rttMs > 0 ? ` ${d.rttMs}ms` : ""}`
+                        : "",
                       d.peerAddress,
                       statusText,
                     ]

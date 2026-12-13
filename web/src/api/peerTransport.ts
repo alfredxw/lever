@@ -48,53 +48,50 @@ type PeerSessionRunsResponse = SessionRuns & {
 };
 
 const COMPOSER_META_TTL_MS = 60_000;
+const MAX_COMPOSER_META_ENTRIES = 64;
+const MAX_CACHED_RUNS = 500;
+const TRIM_CACHED_RUNS = 350;
+const MAX_CACHED_SESSIONS = 400;
+const TRIM_CACHED_SESSIONS = 280;
 
-let activePeer: PeerNodeConfig | null = null;
-let composerMetaCache: {
-  nodeId: string;
-  key: string;
-  data: ComposerMeta;
-  at: number;
-} | null = null;
-let composerMetaInflight = new Map<string, Promise<ComposerMeta | null>>();
-let knownAgentIds: string[] = [];
-let knownChatAgents = new Map<string, string>();
-let cachedRuns = new Map<string, Run>();
-let cachedSessions = new Map<string, Session>();
-
-export function setPeerNode(config: PeerNodeConfig | null) {
-  const prevId = activePeer?.nodeId ?? null;
-  const nextId = config?.nodeId ?? null;
-  activePeer = config;
-  if (prevId !== nextId) {
-    composerMetaCache = null;
-    composerMetaInflight.clear();
-    knownAgentIds = [];
-    knownChatAgents.clear();
-    cachedRuns.clear();
-    cachedSessions.clear();
+// Keep delayed responses and identically named sessions isolated by device.
+class PeerCache {
+  readonly nodeId: string;
+  constructor(nodeId: string) {
+    this.nodeId = nodeId;
   }
+  composerMetaCache = new Map<string, { data: ComposerMeta; at: number }>();
+  composerMetaInflight = new Map<string, Promise<ComposerMeta | null>>();
+  inflightSessionRuns = new Map<string, Promise<PeerSessionRunsResponse>>();
+  knownAgentIds: string[] = [];
+  knownChatAgents = new Map<string, string>();
+  cachedRuns = new Map<string, Run>();
+  cachedSessions = new Map<string, Session>();
 }
 
-export function getPeerNode(): PeerNodeConfig | null {
-  return activePeer;
+const peerCaches = new WeakMap<QueryClient, PeerCache>();
+function cacheFor(client: QueryClient, nodeId: string) {
+  let cache = peerCaches.get(client);
+  if (!cache || cache.nodeId !== nodeId) {
+    cache = new PeerCache(nodeId);
+    peerCaches.set(client, cache);
+  }
+  return cache;
 }
 
-export function isPeerMode(): boolean {
-  return activePeer !== null;
+export function clearPeerCache(client: QueryClient) {
+  peerCaches.delete(client);
 }
 
-export function apiBaseUrl(): string {
-  return activePeer
-    ? `/api/nodes/${encodeURIComponent(activePeer.nodeId)}`
-    : "/api";
+export function peerApiBaseUrl(peer: PeerNodeConfig | null): string {
+  return peer ? `/api/nodes/${encodeURIComponent(peer.nodeId)}` : "/api";
 }
 
-export function apiUrl(path: string): string {
-  if (!activePeer || path.startsWith("/nodes/") || path.startsWith("/spaces/")) {
+export function peerApiUrl(peer: PeerNodeConfig | null, path: string): string {
+  if (!peer || path.startsWith("/nodes/") || path.startsWith("/spaces/")) {
     return `/api${path}`;
   }
-  return `${apiBaseUrl()}${path}`;
+  return `${peerApiBaseUrl(peer)}${path}`;
 }
 
 export interface PeerRealtimeConfig {
@@ -105,8 +102,10 @@ export interface PeerRealtimeConfig {
   liveChannel: (chatId: string) => string;
 }
 
-export function peerRealtimeConfig(): PeerRealtimeConfig {
-  if (!activePeer) {
+export function peerRealtimeConfig(
+  peer: PeerNodeConfig | null = null,
+): PeerRealtimeConfig {
+  if (!peer) {
     return {
       wsPath: "/api/realtime",
       overviewChannel: "local:overview",
@@ -115,10 +114,10 @@ export function peerRealtimeConfig(): PeerRealtimeConfig {
       liveChannel: (chatId) => `local:live:${chatId}`,
     };
   }
-  const nodeId = activePeer.nodeId;
+  const nodeId = peer.nodeId;
   return {
-    wsPath: activePeer.spaceId
-      ? `/api/spaces/${encodeURIComponent(activePeer.spaceId)}/realtime`
+    wsPath: peer.spaceId
+      ? `/api/spaces/${encodeURIComponent(peer.spaceId)}/realtime`
       : "/api/realtime",
     overviewChannel: `node:${nodeId}:overview`,
     worksChannel: `node:${nodeId}:works`,
@@ -219,6 +218,7 @@ function mergeOverviewRequests(
 }
 
 function rememberRunsAndSessions(
+  { cachedRuns, cachedSessions }: PeerCache,
   runs?: Run[],
   sessions?: Session[],
   singleSession?: Session,
@@ -236,11 +236,19 @@ function rememberRunsAndSessions(
   if (singleSession) {
     cachedSessions.set(singleSession.id, singleSession);
   }
-  if (cachedRuns.size > 1200) {
-    const excess = cachedRuns.size - 800;
+  if (cachedRuns.size > MAX_CACHED_RUNS) {
+    const excess = cachedRuns.size - TRIM_CACHED_RUNS;
     let removed = 0;
     for (const key of cachedRuns.keys()) {
       cachedRuns.delete(key);
+      if (++removed >= excess) break;
+    }
+  }
+  if (cachedSessions.size > MAX_CACHED_SESSIONS) {
+    const excess = cachedSessions.size - TRIM_CACHED_SESSIONS;
+    let removed = 0;
+    for (const key of cachedSessions.keys()) {
+      cachedSessions.delete(key);
       if (++removed >= excess) break;
     }
   }
@@ -330,6 +338,8 @@ async function fetchComposerMeta(
     signal?: AbortSignal;
   },
 ): Promise<ComposerMeta | null> {
+  const cache = cacheFor(queryClient, peer.nodeId);
+  const { composerMetaCache, composerMetaInflight, knownAgentIds } = cache;
   const overview = queryClient.getQueryData<Overview>(["overview"]);
   const agents = overview?.agents ?? [];
   const targetAgentId =
@@ -342,15 +352,20 @@ async function fetchComposerMeta(
   const provider = options?.provider ?? "";
   const refresh = options?.refresh === true;
   const cacheKey = `${peer.nodeId}:${targetAgentId}:${provider}`;
-  if (
-    !options?.force &&
-    !refresh &&
-    composerMetaCache &&
-    composerMetaCache.nodeId === peer.nodeId &&
-    (composerMetaCache.key === cacheKey || (!options?.agentId && !provider)) &&
-    Date.now() - composerMetaCache.at < COMPOSER_META_TTL_MS
-  ) {
-    return composerMetaCache.data;
+  const now = Date.now();
+  if (!options?.force && !refresh) {
+    const hit = composerMetaCache.get(cacheKey);
+    if (hit && now - hit.at < COMPOSER_META_TTL_MS) {
+      return hit.data;
+    }
+    // Generic /providers lookups can reuse any fresh composerMeta cached for this host.
+    if (!options?.agentId && !provider) {
+      for (const entry of composerMetaCache.values()) {
+        if (now - entry.at < COMPOSER_META_TTL_MS) {
+          return entry.data;
+        }
+      }
+    }
   }
 
   const inflightKey = refresh ? `${cacheKey}:refresh` : cacheKey;
@@ -371,14 +386,11 @@ async function fetchComposerMeta(
     options?.signal,
   )
     .then((data) => {
-      if (activePeer?.nodeId === peer.nodeId) {
-        composerMetaCache = {
-          nodeId: peer.nodeId,
-          key: cacheKey,
-          data,
-          at: Date.now(),
-        };
+      if (composerMetaCache.size >= MAX_COMPOSER_META_ENTRIES) {
+        const oldest = composerMetaCache.keys().next().value;
+        if (oldest !== undefined) composerMetaCache.delete(oldest);
       }
+      composerMetaCache.set(cacheKey, { data, at: Date.now() });
       return data;
     })
     .catch((err) => {
@@ -393,6 +405,7 @@ async function fetchComposerMeta(
 }
 
 function findCachedRootRun(
+  { cachedRuns }: PeerCache,
   queryClient: QueryClient,
   chatId: string | undefined,
   runId: string,
@@ -411,6 +424,68 @@ function findCachedRootRun(
   return undefined;
 }
 
+// Directory snapshots and live responses share normalization and routing metadata.
+export function preparePeerOverview(
+  raw: PeerNodeOverview,
+  node: NodeDescriptor,
+  client: QueryClient,
+): Overview {
+  const cache = cacheFor(client, node.nodeId);
+  const prevOverview = client.getQueryData<Overview>(["overview"]);
+  const prevRunItems = new Map(
+    (prevOverview?.runs ?? []).map((r) => [r.id, r.items]),
+  );
+  const agents = (raw.agents ?? []).map(normalizeAgent);
+  const chats = raw.chats ?? [];
+  const conversations = raw.conversations ?? [];
+  const runs = (raw.runs ?? []).map((r) =>
+    normalizeRun(r, prevRunItems.get(r.id) ?? cache.cachedRuns.get(r.id)?.items),
+  );
+  cache.knownAgentIds = agents.filter((a) => !a.archived).map((a) => a.id);
+  if (!cache.knownAgentIds.length) cache.knownAgentIds = agents.map((a) => a.id);
+  cache.knownChatAgents = new Map(chats.map((c) => [c.id, c.agentId]));
+  rememberRunsAndSessions(cache, runs);
+
+  const requests = (raw.requests ?? [])
+    .filter((req) => req.status === "pending")
+    .map(normalizeRequest);
+
+  const overview: Overview = {
+    cursor: raw.cursor ?? 0,
+    syncCursor: raw.syncCursor,
+    agents,
+    projects: prevOverview?.projects ?? [],
+    chats,
+    conversations,
+    runs,
+    requests,
+    delegationSettings: raw.delegationSettings ?? {
+      defaultPolicy: "none",
+    },
+    permissionSettings: raw.permissionSettings
+      ? { ...raw.permissionSettings, needsSetup: false }
+      : { defaultMode: "auto", needsSetup: false },
+    questionSettings: { timeoutSeconds: 0 },
+    autoRetrySettings: {
+      enabled: true,
+      maxTransientRetries: 5,
+      waitForUsageReset: true,
+    },
+    guardrailSettings: { enabled: true },
+    keepAwakeSettings: { enabled: true, mode: "remote_ac" },
+    changeActionSettings: raw.changeActionSettings ?? {
+      customized: false,
+      actions: [],
+    },
+    dataDir: "",
+    homeDir: "",
+    deviceId: raw.node?.nodeId ?? node.nodeId,
+    deviceName: raw.node?.name ?? node.name,
+    platform: "",
+  };
+  return overview;
+}
+
 export async function peerApi<T>(
   peer: PeerNodeConfig,
   path: string,
@@ -420,6 +495,8 @@ export async function peerApi<T>(
   rawRequest: RawApiCaller,
   queryClient: QueryClient,
 ): Promise<T> {
+  const cache = cacheFor(queryClient, peer.nodeId);
+  const { cachedRuns, cachedSessions, knownChatAgents } = cache;
   // Already explicitly node-scoped or hub-scoped (e.g. NodeAgentForm, Hub APIs).
   if (path.startsWith("/nodes/") || path.startsWith("/spaces/")) {
     return rawRequest<T>(path, body, method, signal);
@@ -441,58 +518,8 @@ export async function peerApi<T>(
       "GET",
       signal,
     );
-    const prevOverview = queryClient.getQueryData<Overview>(["overview"]);
-    const prevRunItems = new Map(
-      (prevOverview?.runs ?? []).map((r) => [r.id, r.items]),
-    );
-    const agents = (raw.agents ?? []).map(normalizeAgent);
-    const chats = raw.chats ?? [];
-    const conversations = raw.conversations ?? [];
-    const runs = (raw.runs ?? []).map((r) =>
-      normalizeRun(r, prevRunItems.get(r.id) ?? cachedRuns.get(r.id)?.items),
-    );
-    knownAgentIds = agents.filter((a) => !a.archived).map((a) => a.id);
-    if (!knownAgentIds.length) knownAgentIds = agents.map((a) => a.id);
-    knownChatAgents = new Map(chats.map((c) => [c.id, c.agentId]));
-    rememberRunsAndSessions(runs);
-
-    const requests = (raw.requests ?? [])
-      .filter((req) => req.status === "pending")
-      .map(normalizeRequest);
-
-    const overview: Overview = {
-      cursor: raw.cursor ?? 0,
-      agents,
-      projects: prevOverview?.projects ?? [],
-      chats,
-      conversations,
-      runs,
-      requests,
-      delegationSettings: raw.delegationSettings ?? {
-        defaultPolicy: "none",
-      },
-      permissionSettings: raw.permissionSettings
-        ? { ...raw.permissionSettings, needsSetup: false }
-        : { defaultMode: "auto", needsSetup: false },
-      questionSettings: { timeoutSeconds: 0 },
-      autoRetrySettings: {
-        enabled: true,
-        maxTransientRetries: 5,
-        waitForUsageReset: true,
-      },
-      guardrailSettings: { enabled: true },
-      keepAwakeSettings: { enabled: true, mode: "remote_ac" },
-      changeActionSettings: raw.changeActionSettings ?? {
-        customized: false,
-        actions: [],
-      },
-      dataDir: "",
-      homeDir: "",
-      deviceId: raw.node?.nodeId ?? peer.nodeId,
-      deviceName: raw.node?.name ?? peer.node.name,
-      platform: "",
-    };
-    return overview as T;
+    if (signal?.aborted) throw signal.reason;
+    return preparePeerOverview(raw, peer.node, queryClient) as T;
   }
 
   // 2. Chat page
@@ -512,7 +539,7 @@ export async function peerApi<T>(
       requests: (rawPage.requests ?? []).map(normalizeRequest),
       comparisons: rawPage.comparisons ?? [],
     };
-    rememberRunsAndSessions(page.runs, page.sessions);
+    rememberRunsAndSessions(cache, page.runs, page.sessions);
     syncOverviewRunItems(queryClient, page.runs);
     mergeOverviewRequests(queryClient, page.requests);
     return page as T;
@@ -544,7 +571,7 @@ export async function peerApi<T>(
       topicPreviews,
       requests: (rawPage.requests ?? []).map(normalizeRequest),
     };
-    rememberRunsAndSessions(page.runs, page.sessions);
+    rememberRunsAndSessions(cache, page.runs, page.sessions);
     syncOverviewRunItems(queryClient, page.runs);
     mergeOverviewRequests(queryClient, page.requests);
     return page as T;
@@ -553,51 +580,74 @@ export async function peerApi<T>(
   // 3. Session runs page
   const sessionRunsMatch = pathname.match(/^\/sessions\/([^/]+)\/runs$/);
   if (httpMethod === "GET" && sessionRunsMatch) {
-    const rawPage = await rawRequest<PeerSessionRunsResponse>(
+    const sessionId = decodeURIComponent(sessionRunsMatch[1]);
+    const isInitialPage =
+      (!params.get("before") || params.get("before") === "0") &&
+      !params.get("after") &&
+      !params.get("through");
+    const fetchPromise = rawRequest<PeerSessionRunsResponse>(
       nodeSubPath(peer.nodeId, path),
       undefined,
       "GET",
       signal,
-    );
-    const page: PeerSessionRunsResponse = {
-      ...rawPage,
-      runs: (rawPage.runs ?? []).map((r) => normalizeRun(r)),
-      requests: (rawPage.requests ?? []).map(normalizeRequest),
-      session: rawPage.session ? normalizeSession(rawPage.session) : undefined,
-      queuedRuns: rawPage.queuedRuns?.map((r) => normalizeRun(r)),
-    };
-    rememberRunsAndSessions(page.runs, undefined, page.session);
-    syncOverviewRunItems(queryClient, page.runs);
-    mergeOverviewRequests(queryClient, page.requests);
-    return page as T;
+    ).then((rawPage) => {
+      const page: PeerSessionRunsResponse = {
+        ...rawPage,
+        runs: (rawPage.runs ?? []).map((r) => normalizeRun(r)),
+        requests: (rawPage.requests ?? []).map(normalizeRequest),
+        session: rawPage.session ? normalizeSession(rawPage.session) : undefined,
+        queuedRuns: rawPage.queuedRuns?.map((r) => normalizeRun(r)),
+      };
+      rememberRunsAndSessions(cache, page.runs, undefined, page.session);
+      syncOverviewRunItems(queryClient, page.runs);
+      mergeOverviewRequests(queryClient, page.requests);
+      return page;
+    });
+    if (isInitialPage) {
+      cache.inflightSessionRuns.set(sessionId, fetchPromise);
+      void fetchPromise.finally(() => {
+        if (cache.inflightSessionRuns.get(sessionId) === fetchPromise) {
+          cache.inflightSessionRuns.delete(sessionId);
+        }
+      });
+    }
+    return (await fetchPromise) as T;
   }
 
-  // 4. Session view (synthesized from /sessions/{id}/runs + root run)
+  // 4. Session view (synthesized from /sessions/{id}/runs + root run; coalesces
+  // with concurrent or already-cached initial /sessions/{id}/runs to save 1 RTT).
   const sessionInfoMatch = pathname.match(/^\/sessions\/([^/]+)$/);
   if (httpMethod === "GET" && sessionInfoMatch) {
     const sessionId = decodeURIComponent(sessionInfoMatch[1]);
-    const rawPage = await rawRequest<PeerSessionRunsResponse>(
-      nodeSubPath(
-        peer.nodeId,
-        `/sessions/${encodeURIComponent(sessionId)}/runs?before=0&limit=1&toolOutput=lazy&steps=lazy`,
-      ),
-      undefined,
-      "GET",
-      signal,
-    );
-    const page: PeerSessionRunsResponse = {
-      ...rawPage,
-      runs: (rawPage.runs ?? []).map((r) => normalizeRun(r)),
-      requests: (rawPage.requests ?? []).map(normalizeRequest),
-      session: rawPage.session ? normalizeSession(rawPage.session) : undefined,
-    };
-    rememberRunsAndSessions(page.runs, undefined, page.session);
-    syncOverviewRunItems(queryClient, page.runs);
-    mergeOverviewRequests(queryClient, page.requests);
+    let page: PeerSessionRunsResponse | undefined;
+    const inflight = cache.inflightSessionRuns.get(sessionId);
+    if (inflight) {
+      page = await inflight.catch(() => undefined);
+    }
+    if (!page && !cachedSessions.has(sessionId)) {
+      const rawPage = await rawRequest<PeerSessionRunsResponse>(
+        nodeSubPath(
+          peer.nodeId,
+          `/sessions/${encodeURIComponent(sessionId)}/runs?before=0&limit=1&toolOutput=lazy&steps=lazy`,
+        ),
+        undefined,
+        "GET",
+        signal,
+      );
+      page = {
+        ...rawPage,
+        runs: (rawPage.runs ?? []).map((r) => normalizeRun(r)),
+        requests: (rawPage.requests ?? []).map(normalizeRequest),
+        session: rawPage.session ? normalizeSession(rawPage.session) : undefined,
+      };
+      rememberRunsAndSessions(cache, page.runs, undefined, page.session);
+      syncOverviewRunItems(queryClient, page.runs);
+      mergeOverviewRequests(queryClient, page.requests);
+    }
 
     const overview = queryClient.getQueryData<Overview>(["overview"]);
     const conv = overview?.conversations.find((c) => c.id === sessionId);
-    const session: Session = page.session ??
+    const session: Session = page?.session ??
       cachedSessions.get(sessionId) ?? {
         id: sessionId,
         chatId: conv?.chatId ?? "",
@@ -630,13 +680,13 @@ export async function peerApi<T>(
         }
       }
     }
-    if (!root && !page.nextBefore && page.runs.length > 0) {
+    if (!root && page && !page.nextBefore && page.runs.length > 0) {
       root = page.runs[0];
     }
 
     let source: TopicSource | undefined;
     if (session.sourceRunId) {
-      let src = findCachedRootRun(queryClient, session.chatId, session.sourceRunId);
+      let src = findCachedRootRun(cache, queryClient, session.chatId, session.sourceRunId);
       if (!src) {
         const fetched = await rawRequest<Run>(
           nodeSubPath(
@@ -698,7 +748,7 @@ export async function peerApi<T>(
     );
     const session = normalizeSession(view.session);
     const root = view.root ? normalizeRun(view.root) : undefined;
-    rememberRunsAndSessions(root ? [root] : [], [session]);
+    rememberRunsAndSessions(cache, root ? [root] : [], [session]);
     void queryClient.invalidateQueries({ queryKey: ["overview"] });
     if (session.chatId) {
       void queryClient.invalidateQueries({
@@ -738,7 +788,7 @@ export async function peerApi<T>(
       signal,
     );
     const normalized = normalizeRun(run);
-    rememberRunsAndSessions([normalized]);
+    rememberRunsAndSessions(cache, [normalized]);
     return normalized as T;
   }
 
@@ -808,9 +858,18 @@ export async function peerApi<T>(
       /^\/requests\/[^/]+\/answer$/.test(pathname) ||
       /^\/runs\/[^/]+\/approvals$/.test(pathname)
     ) {
+      const prevOverview = queryClient.getQueryData<Overview>(["overview"]);
       const reqMatch = pathname.match(/^\/requests\/([^/]+)\/answer$/);
+      const runApprovalMatch = pathname.match(/^\/runs\/([^/]+)\/approvals$/);
+      let targetChatId: string | undefined;
+      let targetSessionId: string | undefined;
+      let targetAgentId: string | undefined;
       if (reqMatch) {
         const answeredId = decodeURIComponent(reqMatch[1]);
+        const matchedReq = prevOverview?.requests.find((r) => r.id === answeredId);
+        targetChatId = matchedReq?.chatId;
+        targetSessionId = matchedReq?.sessionId;
+        targetAgentId = targetChatId ? knownChatAgents.get(targetChatId) : undefined;
         queryClient.setQueryData<Overview>(["overview"], (old) =>
           old
             ? {
@@ -819,16 +878,30 @@ export async function peerApi<T>(
               }
             : old,
         );
+      } else if (runApprovalMatch) {
+        const runId = decodeURIComponent(runApprovalMatch[1]);
+        const matchedRun =
+          prevOverview?.runs.find((r) => r.id === runId) ??
+          cachedRuns.get(runId);
+        targetChatId = matchedRun?.chatId;
+        targetSessionId = matchedRun?.sessionId;
+        targetAgentId = matchedRun?.agentId;
       }
-      void queryClient.invalidateQueries({ queryKey: ["chat"] });
-      void queryClient.invalidateQueries({ queryKey: ["agent-topics"] });
-      void queryClient.invalidateQueries({ queryKey: ["session"] });
+      void queryClient.invalidateQueries({
+        queryKey: targetChatId ? ["chat", targetChatId] : ["chat"],
+      });
+      void queryClient.invalidateQueries({
+        queryKey: targetAgentId ? ["agent-topics", targetAgentId] : ["agent-topics"],
+      });
+      void queryClient.invalidateQueries({
+        queryKey: targetSessionId ? ["session", targetSessionId] : ["session"],
+      });
       void queryClient.invalidateQueries({ queryKey: ["overview"] });
     }
     return res;
   }
 
-  // 8-9. Cleared (also mirrored to Hub space) / Typing
+  // 8-9. Cleared (also mirrored to Hub space when connected via Hub) / Typing
   if (httpMethod === "POST" && pathname === "/sessions/cleared") {
     const items =
       body && typeof body === "object" && "items" in body
@@ -846,7 +919,9 @@ export async function peerApi<T>(
         ),
       );
     }
-    if (peer.spaceId) {
+    // Cloud Web uses spaceId === nodeId purely for per-host realtime pool
+    // isolation and has no Hub /spaces API origin.
+    if (peer.spaceId && peer.spaceId !== peer.nodeId) {
       tasks.push(
         rawRequest(
           `/spaces/${encodeURIComponent(peer.spaceId)}/cleared`,

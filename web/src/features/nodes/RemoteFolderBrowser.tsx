@@ -21,6 +21,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { useHost } from "@/api/hostContext";
 import { nodeApi } from "./nodes";
 
 export interface RemoteBrowseRoot {
@@ -69,7 +70,17 @@ export function RemoteFolderBrowser({
   onPathChange?: (absPath: string) => void;
   compact?: boolean;
 }) {
+  const host = useHost();
   const qc = useQueryClient();
+  const browseApi = <T,>(
+    path: string,
+    body?: unknown,
+    method?: string,
+    signal?: AbortSignal,
+  ) =>
+    host.peer?.nodeId === nodeId
+      ? host.api<T>(path, body, method, signal)
+      : nodeApi<T>(nodeId, path, body, method, signal);
   const [selectedRootId, setSelectedRootId] = useState("");
   const [relPath, setRelPath] = useState("");
   const [filter, setFilter] = useState("");
@@ -79,7 +90,8 @@ export function RemoteFolderBrowser({
 
   const rootsQuery = useQuery({
     queryKey: ["node", nodeId, "browse-roots"],
-    queryFn: () => nodeApi<RemoteBrowseRoot[]>(nodeId, "/fs/browse"),
+    queryFn: ({ signal }) =>
+      browseApi<RemoteBrowseRoot[]>("/fs/browse", undefined, "GET", signal),
   });
 
   const roots = rootsQuery.data ?? [];
@@ -121,12 +133,17 @@ export function RemoteFolderBrowser({
   const entriesQuery = useQuery({
     queryKey: ["node", nodeId, "fs-browse", activeRoot?.id ?? "", relPath],
     enabled: !!activeRoot?.id,
-    queryFn: () => {
+    queryFn: ({ signal }) => {
       const qs = new URLSearchParams({
         root: activeRoot!.id,
         path: relPath || ".",
       });
-      return nodeApi<FileEntry[]>(nodeId, `/fs/browse?${qs.toString()}`);
+      return browseApi<FileEntry[]>(
+        `/fs/browse?${qs.toString()}`,
+        undefined,
+        "GET",
+        signal,
+      );
     },
   });
 
@@ -146,8 +163,7 @@ export function RemoteFolderBrowser({
   const mkdirMutation = useMutation({
     mutationFn: async (name: string) => {
       if (!activeRoot) throw new Error("未选择根目录");
-      return nodeApi<{ name: string; path: string; relative: string }>(
-        nodeId,
+      return browseApi<{ name: string; path: string; relative: string }>(
         "/fs/mkdir",
         {
           rootId: activeRoot.id,

@@ -3,7 +3,7 @@ import { useMutation } from "@tanstack/react-query";
 import { Clock, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import { api, queryClient } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import type { Run } from "@/api/types.gen";
 import { Button } from "@/components/ui/button";
 
@@ -22,6 +22,7 @@ function formatCountdown(remainingMs: number): string {
 
 export function AutoRetryNotice({ run }: { run: Run }) {
   const { t } = useTranslation();
+  const host = useHost();
   const [nowMs, setNowMs] = useState(() => Date.now());
   const targetMs = run.autoRetryAt ? Date.parse(run.autoRetryAt) : Number.NaN;
   const active = run.status === "failed" && Number.isFinite(targetMs);
@@ -34,12 +35,12 @@ export function AutoRetryNotice({ run }: { run: Run }) {
   }, [active, run.autoRetryAt]);
 
   const cancel = useMutation({
-    mutationFn: () => api(`/runs/${run.id}/cancel-retry`, {}),
+    mutationFn: () => host.api(`/runs/${run.id}/cancel-retry`, {}),
     onSuccess: async () => {
       await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["overview"] }),
-        queryClient.invalidateQueries({ queryKey: ["chat", run.chatId] }),
-        queryClient.invalidateQueries({ queryKey: ["session", run.sessionId] }),
+        host.client.invalidateQueries({ queryKey: ["overview"] }),
+        host.client.invalidateQueries({ queryKey: ["chat", run.chatId] }),
+        host.client.invalidateQueries({ queryKey: ["session", run.sessionId] }),
       ]);
     },
     onError: (error) => toast.error(error.message),

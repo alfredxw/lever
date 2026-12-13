@@ -1,6 +1,6 @@
 import { queryOptions, skipToken } from "@tanstack/react-query";
 import { createContext, useContext } from "react";
-import { api } from "@/api/client";
+import { clientApi } from "@/api/client";
 import {
   SkillEntry,
   type FileEntry,
@@ -96,8 +96,9 @@ export function fileSearchQuery(
       query,
     ],
     queryFn: source
-      ? ({ signal }) =>
-          api<FileSearch>(
+      ? ({ client, signal }) =>
+          clientApi<FileSearch>(
+            client,
             fileEndpoint(source, "files/search", {
               mode,
               query,
@@ -121,9 +122,10 @@ export const fileEntriesQuery = (source: FileSource, root: Root, path = ".") =>
       path,
       fileScopeKey(source),
     ],
-    queryFn: async ({ signal }) => {
+    queryFn: async ({ client, signal }) => {
       if (source.kind === "host") {
-        const entries = await api<FileEntry[]>(
+        const entries = await clientApi<FileEntry[]>(
+          client,
           `/host-files?${new URLSearchParams({ path: absoluteFilePath({ root, path }) })}`,
           undefined,
           "GET",
@@ -134,7 +136,8 @@ export const fileEntriesQuery = (source: FileSource, root: Root, path = ".") =>
           path: path === "." ? entry.name : `${path}/${entry.name}`,
         }));
       }
-      return api<FileEntry[]>(
+      return clientApi<FileEntry[]>(
+        client,
         fileEndpoint(source, "files", { root: root.id, path }),
         undefined,
         "GET",

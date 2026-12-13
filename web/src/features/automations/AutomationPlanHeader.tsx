@@ -4,7 +4,7 @@ import { Check, Ellipsis, Play } from "lucide-react";
 import { motion } from "motion/react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import { api, queryClient } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import type { Automation } from "@/api/types.gen";
 import { ErrorNotice } from "@/components/common";
 import { Button } from "@/components/ui/button";
@@ -24,12 +24,15 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Switch } from "@/components/ui/switch";
 import { TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { HostBadge } from "@/features/nodes/HostScopeMenu";
 import { usePrefersReducedMotion } from "@/hooks/usePrefersReducedMotion";
 import { AutomationPlanIcon } from "./AutomationPlanIcon";
 import {
   automationMemorySupported,
   automationPath,
   automationsQuery,
+  canEditHostAutomations,
+  canRunHostAutomations,
   type AutomationPlanTab,
 } from "./automationsQuery";
 
@@ -40,6 +43,7 @@ export function AutomationPlanHeader({
   hasConfigAttention,
   busy,
   savedNotice,
+  showHostBadge = false,
   onRunNow,
   onArchived,
 }: {
@@ -49,31 +53,35 @@ export function AutomationPlanHeader({
   hasConfigAttention: boolean;
   busy: boolean;
   savedNotice: boolean;
+  showHostBadge?: boolean;
   onRunNow: () => void;
   onArchived: () => void;
 }) {
   const { t } = useTranslation();
+  const host = useHost();
+  const canEdit = canEditHostAutomations(host);
+  const canRun = canRunHostAutomations(host);
   const reducedMotion = usePrefersReducedMotion();
   const [archiving, setArchiving] = useState(false);
 
   const path = `${automationPath}/${plan.id}`;
 
   const toggleEnabled = useMutation({
-    mutationFn: (enabled: boolean) => api(path, { enabled }, "PATCH"),
+    mutationFn: (enabled: boolean) => host.api(path, { enabled }, "PATCH"),
     onSuccess: () =>
-      queryClient.invalidateQueries({ queryKey: automationsQuery.queryKey }),
+      host.client.invalidateQueries({ queryKey: automationsQuery.queryKey }),
     onError: (error) => toast.error(error.message),
   });
 
   const archivePlan = useMutation({
-    mutationFn: () => api(path, {}, "DELETE"),
+    mutationFn: () => host.api(path, {}, "DELETE"),
     onSuccess: () => {
       setArchiving(false);
       onArchived();
-      void queryClient.invalidateQueries({
+      void host.client.invalidateQueries({
         queryKey: automationsQuery.queryKey,
       });
-      void queryClient.invalidateQueries({ queryKey: ["automation-runs"] });
+      void host.client.invalidateQueries({ queryKey: ["automation-runs"] });
     },
   });
 
@@ -92,6 +100,7 @@ export function AutomationPlanHeader({
           <h2 className="min-w-0 truncate" title={plan.name}>
             {plan.name}
           </h2>
+          {showHostBadge && <HostBadge host={host} />}
           {savedNotice && (
             <span className="automation-saved-tag" role="status">
               <Check className="size-3" aria-hidden="true" />
@@ -100,7 +109,7 @@ export function AutomationPlanHeader({
           )}
         </div>
         <div className="automation-stage-actions">
-          {plan.trigger.kind === "schedule" && (
+          {plan.trigger.kind === "schedule" && canRun && (
             <Button
               size="xs"
               aria-label={t("automations.runNow")}
@@ -115,34 +124,46 @@ export function AutomationPlanHeader({
           <Switch
             size="sm"
             checked={plan.enabled}
-            disabled={toggleEnabled.isPending}
+            disabled={!canEdit || toggleEnabled.isPending}
             aria-label={t("automations.toggle", { name: plan.name })}
             onCheckedChange={(enabled) => toggleEnabled.mutate(enabled)}
           />
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <Button
-                size="icon-xs"
-                variant="ghost"
-                aria-label={t("automations.actions")}
-                disabled={archivePlan.isPending}
-              >
-                <Ellipsis />
-              </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end">
-              <DropdownMenuItem
-                onSelect={() => {
-                  archivePlan.reset();
-                  setArchiving(true);
-                }}
-              >
-                {t("automations.archive")}
-              </DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
+          {canEdit && (
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button
+                  size="icon-xs"
+                  variant="ghost"
+                  aria-label={t("automations.actions")}
+                  disabled={archivePlan.isPending}
+                >
+                  <Ellipsis />
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end">
+                <DropdownMenuItem
+                  onSelect={() => {
+                    archivePlan.reset();
+                    setArchiving(true);
+                  }}
+                >
+                  {t("automations.archive")}
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+          )}
         </div>
       </header>
+      {host.isRemote && !host.capabilities.online && (
+        <p className="px-4 py-1.5 text-xs text-muted-foreground border-b border-(--surface-border) bg-muted/30">
+          {t("hub.devices.remoteOfflineAutomation")}
+        </p>
+      )}
+      {host.isRemote && host.capabilities.online && !canEdit && (
+        <p className="px-4 py-1.5 text-xs text-muted-foreground border-b border-(--surface-border) bg-muted/30">
+          {t("hub.devices.remoteReadOnlyAutomation")}
+        </p>
+      )}
 
       <div className="automation-plan-tabs-bar">
         <TabsList

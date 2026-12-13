@@ -13,7 +13,8 @@ import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { RotateCcw } from "lucide-react";
 import { toast } from "sonner";
-import { apiUrl, createApiWebSocket } from "@/api/client";
+import { createApiWebSocket } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import { Button } from "@/components/ui/button";
 import { browserAddress } from "@/features/browser/browserAddress";
 import { isMac } from "@/features/settings/shortcuts";
@@ -83,6 +84,7 @@ export default function TerminalPane({
   onInitialCommandConsumed?: () => void;
 }) {
   const { t } = useTranslation();
+  const host = useHost();
   const container = useRef<HTMLDivElement>(null);
   const terminal = useRef<XTerm | null>(null);
   const clientIdRef = useRef(crypto.randomUUID());
@@ -231,7 +233,7 @@ export default function TerminalPane({
     function connect() {
       if (disposed) return;
       resize();
-      const url = new URL(apiUrl(path), location.href);
+      const url = new URL(host.apiUrl(path), location.href);
       url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
       url.searchParams.set("terminalId", terminalId);
       if (!readOnly && !startedRef.current) url.searchParams.set("start", "1");
@@ -373,6 +375,7 @@ export default function TerminalPane({
       terminal.current = null;
     };
   }, [
+    host,
     path,
     terminalId,
     attempt,

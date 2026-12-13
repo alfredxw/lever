@@ -5,7 +5,14 @@ import {
   interruptReply,
   resumeReply,
 } from "@/features/chat/runControls";
-import { active, api, queryClient } from "@/api/client";
+import { active } from "@/api/client";
+import {
+  agentAddressKey,
+  HostProvider,
+  LOCAL_HOST_ID,
+  useHostRegistry,
+  type HostId,
+} from "@/api/hostContext";
 import type { Agent, Conversation, SharedConversation } from "@/api/types.gen";
 import {
   ActionContextMenu,
@@ -22,7 +29,7 @@ import type { WorkspaceTab } from "@/components/workbench/useWorkspaces";
 import type { WorkbenchOverview } from "@/components/workbench/workbenchOverview";
 import { displayChatTitle } from "@/features/chat/conversationTitle";
 import type { SessionWatchSummary } from "@/features/chat/sessionWatchModel";
-import { pinId, type useRecentState } from "./useRecentState";
+import { pinId, type MultiHostRecentState } from "./useRecentState";
 
 const AddToNoteDialog = lazy(
   () => import("@/features/tasks/AddToNoteDialog"),
@@ -31,32 +38,44 @@ const AddToNoteDialog = lazy(
 export type OpenConversationMode = "keep" | "other";
 export type SidebarNavigation = {
   onConversation: (
+    hostId: HostId,
     conversation: Conversation,
     mode?: OpenConversationMode,
   ) => void;
-  onOpenChat: (chatId: string, mode?: OpenConversationMode) => void;
+  onOpenChat: (
+    hostId: HostId,
+    chatId: string,
+    mode?: OpenConversationMode,
+  ) => void;
   onShared: (session: SharedConversation) => void;
-  onLocate: (conversation: Conversation) => void;
-  tabState: (conversation: Conversation) => "closed" | "preview" | "open";
+  onLocate: (hostId: HostId, conversation: Conversation) => void;
+  tabState: (
+    hostId: HostId,
+    conversation: Conversation,
+  ) => "closed" | "preview" | "open";
   canSplit: boolean;
-  onNewChat: (agentId: string) => void;
-  onDuplicate: (source: Agent) => void;
-  onChat: (agent: Agent) => void;
-  onOpen: (tab: WorkspaceTab, agentId: string) => void;
-  onOpenAutomation?: (id: string) => void;
+  onNewChat: (hostId: HostId, agentId: string) => void;
+  onDuplicate: (hostId: HostId, source: Agent) => void;
+  onChat: (hostId: HostId, agent: Agent) => void;
+  onOpen: (tab: WorkspaceTab, agentKey: string) => void;
+  onOpenAutomation?: (id: string, hostId?: HostId) => void;
 };
 
 export type MenuTarget =
   | {
       kind: "agent";
+      hostId: HostId;
       agent: Agent;
       hasChats: boolean;
       unread: Conversation[];
       clearable: Conversation[];
       clearedCount: number;
+      pinned?: boolean;
+      hidden?: boolean;
     }
   | {
       kind: "conversation";
+      hostId: HostId;
       conversation: Conversation;
       clearable?: boolean;
       restorable?: boolean;
@@ -65,6 +84,7 @@ export type MenuTarget =
   | { kind: "shared"; session: SharedConversation; draftKey?: string }
   | {
       kind: "draft";
+      hostId: HostId;
       agentId: string;
       chatId?: string;
       draftKey: string;
@@ -75,50 +95,82 @@ export function AgentSidebarMenus({
   menu,
   close,
   navigation,
-  overview,
+  overviewsByHost,
   sessionWatchesBySession,
   recent,
-  readCursors,
+  readCursorsByHost,
   markRead,
   clear,
   restore,
   revealCleared,
   discardDraft,
+  onTogglePinAgent,
+  onHideAgent,
+  onUnhideAgent,
 }: {
   menu?: { anchor: MenuAnchor; target: MenuTarget };
   close: () => void;
   navigation: SidebarNavigation;
-  overview?: WorkbenchOverview;
+  overviewsByHost: ReadonlyMap<HostId, WorkbenchOverview>;
   sessionWatchesBySession?: ReadonlyMap<string, SessionWatchSummary>;
-  recent: ReturnType<typeof useRecentState>;
-  readCursors: Record<string, number>;
-  markRead: (items: Conversation[]) => void;
-  clear: (conversations: Conversation[]) => void;
-  restore: (id: string, agentId?: string) => void;
-  revealCleared: (agentId: string) => void;
-  discardDraft: (key: string, agentId?: string) => void;
+  recent: MultiHostRecentState;
+  readCursorsByHost: ReadonlyMap<HostId, Record<string, number>>;
+  markRead: (hostId: HostId, items: Conversation[]) => void;
+  clear: (hostId: HostId, conversations: Conversation[]) => void;
+  restore: (hostId: HostId, id: string, agentKey?: string) => void;
+  revealCleared: (agentKey: string) => void;
+  discardDraft: (hostId: HostId, key: string, agentKey?: string) => void;
+  onTogglePinAgent: (agentKey: string) => void;
+  onHideAgent: (agentKey: string, agentName: string) => void;
+  onUnhideAgent: (agentKey: string) => void;
 }) {
   const { t } = useTranslation();
-  const [renaming, setRenaming] = useState<RenameTarget>();
-  const [addingToNote, setAddingToNote] = useState<AddToNoteTarget>();
-  if (renaming)
+  const registry = useHostRegistry();
+  const [renaming, setRenaming] = useState<{
+    hostId: HostId;
+    target: RenameTarget;
+  }>();
+  const [addingToNote, setAddingToNote] = useState<{
+    hostId: HostId;
+    target: AddToNoteTarget;
+  }>();
+  if (renaming) {
+    const renameHost = registry.getHost(renaming.hostId) ?? registry.defaultHost;
     return (
-      <RenameConversationDialog
-        target={renaming}
-        onClose={() => setRenaming(undefined)}
-      />
-    );
-  if (addingToNote)
-    return (
-      <Suspense fallback={null}>
-        <AddToNoteDialog
-          target={addingToNote}
-          onClose={() => setAddingToNote(undefined)}
+      <HostProvider host={renameHost}>
+        <RenameConversationDialog
+          target={renaming.target}
+          onClose={() => setRenaming(undefined)}
         />
-      </Suspense>
+      </HostProvider>
     );
-  if (!menu || !overview) return null;
+  }
+  if (addingToNote) {
+    const noteHost =
+      registry.getHost(addingToNote.hostId) ??
+      registry.localHost ??
+      registry.defaultHost;
+    return (
+      <HostProvider host={noteHost}>
+        <Suspense fallback={null}>
+          <AddToNoteDialog
+            target={addingToNote.target}
+            onClose={() => setAddingToNote(undefined)}
+          />
+        </Suspense>
+      </HostProvider>
+    );
+  }
+  if (!menu) return null;
   const { target, anchor } = menu;
+  const hostId: HostId =
+    target.kind === "shared" ? LOCAL_HOST_ID : target.hostId;
+  const host = registry.getHost(hostId) ?? registry.defaultHost;
+  const overview = overviewsByHost.get(hostId);
+  if (!overview && target.kind !== "shared") return null;
+  const caps = host.capabilities;
+  const hostRecent = recent.forHost(hostId);
+  const readCursors = readCursorsByHost.get(hostId) ?? {};
   const groups: MenuAction[][] = [];
   let label: string;
   function group(...items: (MenuAction | false | undefined)[]) {
@@ -129,82 +181,116 @@ export function AgentSidebarMenus({
     entry: string | SharedConversation,
     pinLabel = t("agents.pinToRecent"),
   ): MenuAction {
-    const pinned = recent.pinnedIds.has(pinId(entry));
+    const pinned = hostRecent.pinnedIds.has(pinId(entry));
     return {
       id: "pin",
       label: pinned ? t("agents.unpinConversation") : pinLabel,
-      run: () => recent.setPinned(entry, !pinned),
+      run: () => recent.setPinned(hostId, entry, !pinned),
     };
   }
   if (target.kind === "agent") {
-    const { agent, hasChats, unread, clearable, clearedCount } = target;
+    const {
+      agent,
+      hasChats,
+      unread,
+      clearable,
+      clearedCount,
+      pinned = false,
+      hidden = false,
+    } = target;
+    const agentKey = agentAddressKey(hostId, agent.id);
     label = agent.name;
-    const archive: MenuAction = {
+    const archive: MenuAction | false = caps.canManage && caps.online && {
       id: "archive",
       label: t("profile.archive"),
-      disabled: overview.runs.some(
+      disabled: overview!.runs.some(
         (run) =>
           run.agentId === agent.id &&
           (active(run.status) || (run.waiting && !run.waitingBlocked)),
       ),
       run: async () => {
-        await api(
+        await host.api(
           "/agents/" + agent.id,
           { ...agent, archived: true },
           "PUT",
         );
-        await queryClient.invalidateQueries({ queryKey: ["overview"] });
+        await host.client.invalidateQueries({ queryKey: ["overview"] });
       },
     };
     group(
-      {
-        id: "new-chat",
-        label: t("agents.newChat"),
-        run: () => navigation.onNewChat(agent.id),
-      },
+      caps.canControl &&
+        caps.online &&
+        !caps.draining && {
+          id: "new-chat",
+          label: t("agents.newChat"),
+          run: () => navigation.onNewChat(hostId, agent.id),
+        },
       hasChats && {
         id: "last-chat",
         label: t("agents.continueLastChat"),
-        run: () => navigation.onChat(agent),
+        run: () => navigation.onChat(hostId, agent),
       },
     );
     group(
-      {
+      !hidden && {
+        id: "pin-agent",
+        label: pinned ? t("agents.unpinAgent") : t("agents.pinAgent"),
+        run: () => onTogglePinAgent(agentKey),
+      },
+      hidden
+        ? {
+            id: "unhide-agent",
+            label: t("agents.showInSidebar"),
+            restoreFocus: false,
+            run: () => onUnhideAgent(agentKey),
+          }
+        : {
+            id: "hide-agent",
+            label: t("agents.hideInSidebar"),
+            restoreFocus: false,
+            run: () => onHideAgent(agentKey, agent.name),
+          },
+    );
+    group(
+      caps.files && {
         id: "files",
         label: t("agents.workspaceFiles"),
-        run: () => navigation.onOpen(toolTab("files"), agent.id),
+        run: () => navigation.onOpen(toolTab("files"), agentKey),
       },
-      {
-        id: "terminal",
-        label: t("agents.workspaceTerminal"),
-        run: () => navigation.onOpen(toolTab("terminal"), agent.id),
-      },
-      {
+      caps.terminal &&
+        caps.online &&
+        !caps.draining && {
+          id: "terminal",
+          label: t("agents.workspaceTerminal"),
+          run: () => navigation.onOpen(toolTab("terminal"), agentKey),
+        },
+      caps.profile && {
         id: "profile",
         label: t("profile.title"),
-        run: () => navigation.onOpen(toolTab("profile"), agent.id),
+        run: () => navigation.onOpen(toolTab("profile"), agentKey),
       },
-      {
-        id: "duplicate",
-        label: `${t("agents.duplicate")}…`,
-        run: () => navigation.onDuplicate(agent),
-      },
+      caps.canManage &&
+        caps.online && {
+          id: "duplicate",
+          label: `${t("agents.duplicate")}…`,
+          run: () => navigation.onDuplicate(hostId, agent),
+        },
     );
     group(
       unread.length > 0 && {
         id: "mark-all-read",
         label: t("agents.markAllRead"),
-        run: () => markRead(unread),
+        run: () => markRead(hostId, unread),
       },
       clearable.length > 0 && {
         id: "clear-read",
         label: t("agents.clearReadActivity"),
-        run: () => clear(clearable),
+        run: () => clear(hostId, clearable),
       },
       clearedCount > 0 && {
         id: "reveal-cleared",
         label: t("agents.showClearedConversations"),
-        run: () => revealCleared(agent.id),
+        run: () => revealCleared(agentKey),
       },
     );
     group(archive);
@@ -221,55 +307,57 @@ export function AgentSidebarMenus({
         id: "discard-draft",
         label: t("agents.discardDraft"),
         restoreFocus: false,
-        run: () => discardDraft(target.draftKey!),
+        run: () => discardDraft(LOCAL_HOST_ID, target.draftKey!),
       },
     );
   } else if (target.kind === "draft") {
+    const agentKey = agentAddressKey(hostId, target.agentId);
     label = target.title;
     group(
       target.chatId
         ? {
             id: "open",
             label: t("agents.openConversation"),
-            run: () => navigation.onOpenChat(target.chatId!, "keep"),
+            run: () => navigation.onOpenChat(hostId, target.chatId!, "keep"),
           }
         : {
             id: "open",
             label: t("workspace.openDraft"),
-            run: () => navigation.onNewChat(target.agentId),
+            run: () => navigation.onNewChat(hostId, target.agentId),
           },
       !!target.chatId &&
         navigation.canSplit && {
           id: "open-other",
           label: t("agents.openOtherPane"),
-          run: () => navigation.onOpenChat(target.chatId!, "other"),
+          run: () => navigation.onOpenChat(hostId, target.chatId!, "other"),
         },
     );
     group({
       id: "discard-draft",
       label: t("agents.discardDraft"),
       restoreFocus: false,
-      run: () => discardDraft(target.draftKey, target.agentId),
+      run: () => discardDraft(hostId, target.draftKey, agentKey),
     });
   } else {
     const { conversation } = target;
-    const chat = overview.chats.find((item) => item.id === conversation.chatId);
+    const chat = overview!.chats.find((item) => item.id === conversation.chatId);
     if (!chat) return null;
     const topic = conversation.kind === "topic";
-    const archived = overview.agents.some(
+    const agentKey = agentAddressKey(hostId, conversation.agentId);
+    const archived = overview!.agents.some(
       (agent) => agent.id === conversation.agentId && agent.archived,
     );
     label = topic
       ? conversation.title || t("chat.topic")
       : displayChatTitle(chat, t);
-    const state = navigation.tabState(conversation);
+    const state = navigation.tabState(hostId, conversation);
     const run =
-      overview.runs.find(
+      overview!.runs.find(
         (item) =>
           item.sessionId === conversation.id &&
           (active(item.status) || item.status === "paused"),
       ) ??
-      overview.runs.find(
+      overview!.runs.find(
         (item) => item.sessionId === conversation.id && item.waiting,
       );
     group(
@@ -282,21 +370,22 @@ export function AgentSidebarMenus({
               ? "agents.openConversation"
               : "agents.openNewTab",
         ),
-        run: () => navigation.onConversation(conversation, "keep"),
+        run: () => navigation.onConversation(hostId, conversation, "keep"),
       },
       navigation.canSplit && {
         id: "open-other",
         label: t("agents.openOtherPane"),
-        run: () => navigation.onConversation(conversation, "other"),
+        run: () => navigation.onConversation(hostId, conversation, "other"),
       },
       topic && {
         id: "locate",
         label: t(
           conversation.comparison ? "comparison.back" : "chat.locateTopic",
         ),
-        run: () => navigation.onLocate(conversation),
+        run: () => navigation.onLocate(hostId, conversation),
       },
       (() => {
+        if (hostId !== LOCAL_HOST_ID) return false;
         const watchSummary = sessionWatchesBySession?.get(conversation.id);
         return watchSummary && navigation.onOpenAutomation
           ? {
@@ -309,84 +398,98 @@ export function AgentSidebarMenus({
       })(),
     );
     group(
-      {
-        id: "rename",
-        label: t("agents.renameConversation") + "…",
-        run: () =>
-          setRenaming({
-            chatId: conversation.chatId,
-            topicId: topic ? conversation.id : undefined,
-            title: label,
-            trigger: anchor.trigger,
-          }),
-      },
+      caps.canControl &&
+        caps.online && {
+          id: "rename",
+          label: t("agents.renameConversation") + "…",
+          run: () =>
+            setRenaming({
+              hostId,
+              target: {
+                chatId: conversation.chatId,
+                topicId: topic ? conversation.id : undefined,
+                title: label,
+                trigger: anchor.trigger,
+              },
+            }),
+        },
       pin(conversation.id, topic ? t("chat.pinTopic") : undefined),
-      {
+      caps.works && {
         id: "add-to-note",
         label: t("tasks.addToNote") + "…",
         run: () =>
           setAddingToNote({
-            conversation: {
-              id: conversation.id,
-              chatId: conversation.chatId,
-              kind: topic ? "topic" : "chat",
-              label,
-              agentId: conversation.agentId,
+            hostId,
+            target: {
+              conversation: {
+                id: conversation.id,
+                chatId: conversation.chatId,
+                kind: topic ? "topic" : "chat",
+                label,
+                agentId: conversation.agentId,
+              },
+              canClear: Boolean(target.clearable),
+              onClear: target.clearable
+                ? () => clear(hostId, [conversation])
+                : undefined,
+              trigger: anchor.trigger,
             },
-            canClear: Boolean(target.clearable),
-            onClear: target.clearable
-              ? () => clear([conversation])
-              : undefined,
-            trigger: anchor.trigger,
           }),
       },
       conversation.unreadSequence > (readCursors[conversation.id] ?? 0) && {
         id: "mark-read",
         label: t("agents.markRead"),
-        run: () => markRead([conversation]),
+        run: () => markRead(hostId, [conversation]),
       },
       target.clearable && {
         id: "clear",
         label: t("agents.clearFromActivity"),
-        run: () => clear([conversation]),
+        run: () => clear(hostId, [conversation]),
       },
       target.restorable && {
         id: "restore",
         label: t("agents.restoreConversation"),
         restoreFocus: false,
-        run: () => restore(conversation.id, conversation.agentId),
+        run: () => restore(hostId, conversation.id, agentKey),
       },
       !!target.draftKey && {
         id: "discard-draft",
         label: t("agents.discardDraft"),
         restoreFocus: false,
-        run: () => discardDraft(target.draftKey!, conversation.agentId),
+        run: () => discardDraft(hostId, target.draftKey!, agentKey),
       },
     );
     group(
-      !archived && run?.status === "paused" && {
-        id: "resume",
-        label: t("chat.resumeReply"),
-        run: () => resumeReply(run),
-      },
-      run &&
+      caps.canControl &&
+        caps.online &&
+        !archived &&
+        run?.status === "paused" && {
+          id: "resume",
+          label: t("chat.resumeReply"),
+          run: () => resumeReply(run, host.client),
+        },
+      caps.canControl &&
+        caps.online &&
+        run &&
         ["starting", "running", "waiting_user"].includes(run.status) && {
           id: "stop",
           label: t(
             canPauseReply(run) ? "chat.pauseReply" : "agents.stopExecution",
           ),
-          run: () => interruptReply(run),
+          run: () => interruptReply(run, host.client),
         },
-      !archived &&
+      caps.canControl &&
+        caps.online &&
+        !archived &&
         run?.waiting && {
           id: "cancel-waiting",
           label: t("after.cancelWaiting"),
           run: async () => {
-            await api(`/runs/${run.id}/queue`, { action: "remove" });
+            await host.api(`/runs/${run.id}/queue`, { action: "remove" });
             await Promise.all([
-              queryClient.invalidateQueries({ queryKey: ["overview"] }),
-              queryClient.invalidateQueries({ queryKey: ["chat", run.chatId] }),
-              queryClient.invalidateQueries({
+              host.client.invalidateQueries({ queryKey: ["overview"] }),
+              host.client.invalidateQueries({ queryKey: ["chat", run.chatId] }),
+              host.client.invalidateQueries({
                 queryKey: ["session", run.sessionId],
               }),
             ]);

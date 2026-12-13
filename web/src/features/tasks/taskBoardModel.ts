@@ -1,9 +1,10 @@
 import { useMemo } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, type QueryClient } from "@tanstack/react-query";
 import { Transform } from "@tiptap/pm/transform";
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
-import { active, api, queryClient } from "@/api/client";
+import { active, clientApi } from "@/api/client";
+import type { HostId } from "@/api/hostContext";
 import type {
   Agent,
   Issue,
@@ -18,6 +19,7 @@ import type {
   TaskRecord,
   WorkItemPriority,
 } from "@/api/types.gen";
+import { getActiveNoteClient } from "./noteAsset";
 import { taskNoteQuery } from "./noteQueries";
 import {
   taskBlocks,
@@ -51,6 +53,8 @@ import {
 } from "./taskTriageLogic";
 
 export type BoardTask = TaskDispatchTarget & {
+  hostId?: HostId;
+  hostName?: string;
   issue?: Issue;
   status: TaskStatus;
   snoozedUntil?: number;
@@ -226,6 +230,8 @@ export function sortSnoozedTasks(tasks: BoardTask[], nowMs = Date.now()) {
 }
 
 export type AgentQueueMetrics = {
+  hostId?: HostId;
+  hostName?: string;
   agent: Agent;
   running: number;
   concurrency: number;
@@ -241,11 +247,14 @@ export function buildAgentQueueMetrics(
   agents: Agent[],
   tasks: BoardTask[],
   requestRunIds: ReadonlySet<string>,
+  hostMeta?: { hostId: HostId; hostName?: string },
 ): AgentQueueMetrics[] {
   const byAgent = new Map<string, AgentQueueMetrics>();
   for (const agent of agents) {
     if (agent.archived) continue;
     byAgent.set(agent.id, {
+      hostId: hostMeta?.hostId,
+      hostName: hostMeta?.hostName,
       agent,
       running: 0,
       concurrency: Math.max(1, agent.profile.taskConcurrency ?? 1),
@@ -325,25 +334,38 @@ export function formatWaitDuration(ms: number, t?: TFunction) {
   return t ? t("chat.durationMinutes", { count: minutes }) : `${minutes}m`;
 }
 
-export async function patchIssue(id: string, patch: IssueUpdate) {
-  const updated = await api<Issue>(`/tasks/issues/${id}`, patch, "PATCH");
+export async function patchIssue(
+  id: string,
+  patch: IssueUpdate,
+  client: QueryClient = getActiveNoteClient(),
+) {
+  const updated = await clientApi<Issue>(
+    client,
+    `/tasks/issues/${id}`,
+    patch,
+    "PATCH",
+  );
   void Promise.all([
-    queryClient.invalidateQueries({ queryKey: ["issues"] }),
-    queryClient.invalidateQueries({ queryKey: ["issues", id] }),
+    client.invalidateQueries({ queryKey: ["issues"] }),
+    client.invalidateQueries({ queryKey: ["issues", id] }),
     ...(updated.noteId
-      ? [queryClient.invalidateQueries({ queryKey: ["task-note", updated.noteId] })]
+      ? [client.invalidateQueries({ queryKey: ["task-note", updated.noteId] })]
       : []),
   ]);
   return updated;
 }
 
-export async function promoteNoteTaskToIssue(input: {
-  noteId: string;
-  noteTaskId: string;
-  assigneeAgentId?: string;
-}) {
-  await saveTaskNote(input.noteId);
-  const created = await api<Issue>(
+export async function promoteNoteTaskToIssue(
+  input: {
+    noteId: string;
+    noteTaskId: string;
+    assigneeAgentId?: string;
+  },
+  client: QueryClient = getActiveNoteClient(),
+) {
+  await saveTaskNote(input.noteId, client);
+  const created = await clientApi<Issue>(
+    client,
     "/tasks/issues",
     {
       sourceKind: "note",
@@ -354,7 +376,7 @@ export async function promoteNoteTaskToIssue(input: {
     } satisfies IssueCreate,
     "POST",
   );
-  await queryClient.invalidateQueries({ queryKey: ["issues"] });
+  await client.invalidateQueries({ queryKey: ["issues"] });
   return created;
 }
 
@@ -362,23 +384,24 @@ export async function setTaskDoneState(
   target: TaskTarget,
   done: boolean,
   sourceRemovedMessage: string,
+  client: QueryClient = getActiveNoteClient(),
 ) {
   const { id, record, noteId } = target;
-  const cachedIssues = queryClient.getQueryData<Issue[]>(["issues"]);
+  const cachedIssues = client.getQueryData<Issue[]>(["issues"]);
   const hasPromotedIssue =
     record !== "note" || cachedIssues?.some((item) => item.id === id);
 
   if (hasPromotedIssue) {
-    await patchIssue(id, { done });
+    await patchIssue(id, { done }, client);
     return;
   }
 
   if (!noteId) throw new Error(sourceRemovedMessage);
   const note =
-    queryClient.getQueryData<TaskNote>(["task-note", noteId]) ??
-    (await queryClient.fetchQuery(taskNoteQuery(noteId)));
+    client.getQueryData<TaskNote>(["task-note", noteId]) ??
+    (await client.fetchQuery(taskNoteQuery(noteId)));
   if (!note) throw new Error(sourceRemovedMessage);
-  const snapshot = taskNoteSnapshot(note);
+  const snapshot = taskNoteSnapshot(note, client);
   if (snapshot.error instanceof TaskNoteConflict) throw snapshot.error;
   const before = noteDraftDocument(snapshot);
   const block = taskBlocks(before).find((item) => item.id === id);
@@ -388,8 +411,8 @@ export async function setTaskDoneState(
     "done",
     done,
   ).doc;
-  changeTaskNoteDocument(snapshot.note, before, after);
-  await saveTaskNote(note.id);
+  changeTaskNoteDocument(snapshot.note, before, after, client);
+  await saveTaskNote(note.id, client);
 }
 
 function issueRecord(issue: Issue): TaskRecord {
@@ -448,8 +471,8 @@ export function useBoardTasks({
   // Unified Issues query — backend projects boardStatus, execution, and queue.
   const issuesQuery = useQuery({
     queryKey: ["issues"],
-    queryFn: ({ signal }) =>
-      api<Issue[]>("/tasks/issues", undefined, "GET", signal),
+    queryFn: ({ client, signal }) =>
+      clientApi<Issue[]>(client, "/tasks/issues", undefined, "GET", signal),
     enabled: visible,
     refetchOnWindowFocus: true,
   });
@@ -458,8 +481,8 @@ export function useBoardTasks({
     reminderSettingsQuery.data ?? defaultReminderSettings;
   const plugins = useQuery({
     queryKey: ["plugins"],
-    queryFn: ({ signal }) =>
-      api<Plugin[]>("/plugins", undefined, "GET", signal),
+    queryFn: ({ client, signal }) =>
+      clientApi<Plugin[]>(client, "/plugins", undefined, "GET", signal),
     enabled: visible,
   });
 

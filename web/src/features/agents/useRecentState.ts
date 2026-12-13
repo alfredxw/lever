@@ -1,15 +1,25 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { api, isPeerMode, queryClient } from "@/api/client";
-import type { Conversation, SharedConversation } from "@/api/types.gen";
+import {
+  LOCAL_HOST_ID,
+  type HostId,
+  type HostRegistry,
+} from "@/api/hostContext";
+import type { Conversation, Overview, SharedConversation } from "@/api/types.gen";
 import { sharedConversationKey } from "@/features/chat/sharedConversations";
 import { loadSessionCursors } from "./useConversationReadState";
 
-type PinEntry = string | SharedConversation;
+export type PinEntry = string | SharedConversation;
 type RecentState = {
   pins: PinEntry[];
   cleared: Record<string, number>;
   touched: Record<string, number>;
   clearedMigrated?: boolean;
+};
+export type HostRecentState = {
+  readonly pins: readonly PinEntry[];
+  readonly cleared: Record<string, number>;
+  readonly touched: Record<string, number>;
+  readonly pinnedIds: ReadonlySet<string>;
 };
 type PendingClearedEntry = {
   sequence: number;
@@ -18,16 +28,36 @@ type PendingClearedEntry = {
   settledAt: number;
   failed: boolean;
 };
-const storageKey = "lever:recent-conversations";
+
+const localStorageKey = "lever:recent-conversations";
 const legacyClearedKey = "lever:dismissed-agent-activity";
 const maxTouchedEntries = 500;
 const pendingSettledGraceMs = 2500;
+const EMPTY_RECORD: Record<string, number> = {};
+const EMPTY_PINNED_IDS: ReadonlySet<string> = new Set();
+export const EMPTY_HOST_RECENT: HostRecentState = {
+  pins: [],
+  cleared: EMPTY_RECORD,
+  touched: EMPTY_RECORD,
+  pinnedIds: EMPTY_PINNED_IDS,
+};
+
 export const pinId = (pin: PinEntry) =>
   typeof pin === "string" ? pin : sharedConversationKey(pin);
 
-function readRecentState(): RecentState {
-  const hadLegacyCleared = localStorage.getItem(legacyClearedKey) !== null;
-  const cleared = loadSessionCursors(legacyClearedKey);
+function recentStorageKey(hostId: HostId): string {
+  return hostId === LOCAL_HOST_ID
+    ? localStorageKey
+    : `lever:node:${hostId}:recent-conversations`;
+}
+
+function readRecentState(hostId: HostId): RecentState {
+  const storageKey = recentStorageKey(hostId);
+  const local = hostId === LOCAL_HOST_ID;
+  const hadLegacyCleared = local && localStorage.getItem(legacyClearedKey) !== null;
+  const cleared: Record<string, number> = local
+    ? loadSessionCursors(legacyClearedKey)
+    : {};
   const touched: Record<string, number> = {};
   try {
     const saved = JSON.parse(
@@ -53,86 +83,152 @@ function readRecentState(): RecentState {
   }
 }
 
-export function useRecentState() {
-  const [state, setState] = useState(readRecentState);
-  const stateRef = useRef(state);
-  stateRef.current = state;
-  const unsaved = useRef<RecentState>(undefined);
-  const serverClearedRef = useRef<Record<string, number>>({});
-  const pendingClearedRef = useRef<Record<string, PendingClearedEntry>>({});
-  const serverPinnedRef = useRef<Record<string, number>>({});
-  const pushedPinnedRef = useRef<Record<string, number>>({});
-  const lastPinAtRef = useRef(0);
+export function useRecentState(registry: HostRegistry) {
+  const [stateByHost, setStateByHost] = useState<Map<HostId, RecentState>>(
+    () => {
+      const map = new Map<HostId, RecentState>();
+      for (const host of registry.hosts) {
+        map.set(host.id, readRecentState(host.id));
+      }
+      return map;
+    },
+  );
+  const stateRef = useRef(stateByHost);
+  stateRef.current = stateByHost;
+  const registryRef = useRef(registry);
+  registryRef.current = registry;
+
+  const unsavedRef = useRef<Map<HostId, RecentState>>(new Map());
+  const serverClearedRef = useRef<Map<HostId, Record<string, number>>>(
+    new Map(),
+  );
+  const pendingClearedRef = useRef<
+    Map<HostId, Record<string, PendingClearedEntry>>
+  >(new Map());
+  const serverPinnedRef = useRef<Map<HostId, Record<string, number>>>(
+    new Map(),
+  );
+  const pushedPinnedRef = useRef<Map<HostId, Record<string, number>>>(
+    new Map(),
+  );
+  const lastPinAtRef = useRef<Map<HostId, number>>(new Map());
+
+  // Load persisted recent state whenever a new host joins the registry.
+  useEffect(() => {
+    setStateByHost((current) => {
+      let next = current;
+      for (const host of registry.hosts) {
+        if (!next.has(host.id)) {
+          if (next === current) next = new Map(current);
+          next.set(host.id, readRecentState(host.id));
+        }
+      }
+      return next;
+    });
+  }, [registry.hosts]);
+
+  // Listen to cross-tab storage updates for any active host.
   useEffect(() => {
     const onStorage = (event: StorageEvent) => {
-      if (
-        event.key !== null &&
-        event.key !== storageKey &&
-        event.key !== legacyClearedKey
-      )
-        return;
-      unsaved.current = undefined;
-      const refreshed = readRecentState();
-      stateRef.current = refreshed;
-      setState(refreshed);
+      for (const host of registryRef.current.hosts) {
+        const key = recentStorageKey(host.id);
+        if (
+          event.key !== null &&
+          event.key !== key &&
+          !(host.id === LOCAL_HOST_ID && event.key === legacyClearedKey)
+        ) {
+          continue;
+        }
+        unsavedRef.current.delete(host.id);
+        const refreshed = readRecentState(host.id);
+        setStateByHost((current) => {
+          const copy = new Map(current);
+          copy.set(host.id, refreshed);
+          stateRef.current = copy;
+          return copy;
+        });
+      }
     };
     window.addEventListener("storage", onStorage);
     return () => window.removeEventListener("storage", onStorage);
   }, []);
-  const nextPinTimestamp = useCallback(() => {
-    const next = Math.max(Date.now(), lastPinAtRef.current + 1);
-    lastPinAtRef.current = next;
+
+  const nextPinTimestamp = useCallback((hostId: HostId) => {
+    const prev = lastPinAtRef.current.get(hostId) ?? 0;
+    const next = Math.max(Date.now(), prev + 1);
+    lastPinAtRef.current.set(hostId, next);
     return next;
   }, []);
-  const updateState = useCallback(
-    (change: (current: RecentState) => RecentState) => {
-      const current = unsaved.current ?? stateRef.current;
+
+  const updateHostState = useCallback(
+    (hostId: HostId, change: (current: RecentState) => RecentState) => {
+      const current =
+        unsavedRef.current.get(hostId) ??
+        stateRef.current.get(hostId) ??
+        readRecentState(hostId);
       const next = change(current);
       if (next === current) return;
-      stateRef.current = next;
+      const storageKey = recentStorageKey(hostId);
       try {
         localStorage.setItem(storageKey, JSON.stringify(next));
-        localStorage.removeItem(legacyClearedKey);
-        unsaved.current = undefined;
+        if (hostId === LOCAL_HOST_ID) localStorage.removeItem(legacyClearedKey);
+        unsavedRef.current.delete(hostId);
       } catch {
-        // The current window can still organize the list.
-        unsaved.current = next;
+        unsavedRef.current.set(hostId, next);
       }
-      setState(next);
+      setStateByHost((prev) => {
+        const copy = new Map(prev);
+        copy.set(hostId, next);
+        stateRef.current = copy;
+        return copy;
+      });
     },
     [],
   );
+
   const pushClearedMarks = useCallback(
-    (items: { sessionId: string; sequence: number }[]) => {
+    (hostId: HostId, items: { sessionId: string; sequence: number }[]) => {
       if (!items.length) return;
+      const host = registryRef.current.getHost(hostId);
+      if (!host || !host.capabilities.online) return;
+      let pendingMap = pendingClearedRef.current.get(hostId);
+      if (!pendingMap) {
+        pendingMap = {};
+        pendingClearedRef.current.set(hostId, pendingMap);
+      }
+      const serverCleared = serverClearedRef.current.get(hostId) ?? EMPTY_RECORD;
       for (const item of items) {
-        const existing = pendingClearedRef.current[item.sessionId];
-        pendingClearedRef.current[item.sessionId] = {
+        const existing = pendingMap[item.sessionId];
+        pendingMap[item.sessionId] = {
           sequence: item.sequence,
-          baseServer:
-            existing?.baseServer ??
-            (serverClearedRef.current[item.sessionId] ?? 0),
+          baseServer: existing?.baseServer ?? (serverCleared[item.sessionId] ?? 0),
           inFlight: true,
           settledAt: 0,
           failed: false,
         };
       }
-      void api("/sessions/cleared", { items })
+      void host
+        .api("/sessions/cleared", { items })
         .then(() => {
           const settledAt = Date.now();
-          for (const item of items) {
-            const cur = pendingClearedRef.current[item.sessionId];
-            if (cur && cur.sequence === item.sequence) {
-              cur.inFlight = false;
-              cur.settledAt = settledAt;
-              cur.failed = false;
+          const map = pendingClearedRef.current.get(hostId);
+          if (map) {
+            for (const item of items) {
+              const cur = map[item.sessionId];
+              if (cur && cur.sequence === item.sequence) {
+                cur.inFlight = false;
+                cur.settledAt = settledAt;
+                cur.failed = false;
+              }
             }
           }
-          void queryClient.invalidateQueries({ queryKey: ["overview"] });
+          void host.client.invalidateQueries({ queryKey: ["overview"] });
         })
         .catch(() => {
+          const map = pendingClearedRef.current.get(hostId);
+          if (!map) return;
           for (const item of items) {
-            const cur = pendingClearedRef.current[item.sessionId];
+            const cur = map[item.sessionId];
             if (cur && cur.sequence === item.sequence) {
               cur.inFlight = false;
               cur.settledAt = 0;
@@ -143,22 +239,54 @@ export function useRecentState() {
     },
     [],
   );
+
   const pushPinnedMarks = useCallback(
-    (items: { sessionId: string; pinnedAt: number }[]) => {
+    (hostId: HostId, items: { sessionId: string; pinnedAt: number }[]) => {
       if (!items.length) return;
-      for (const item of items) {
-        pushedPinnedRef.current[item.sessionId] = item.pinnedAt;
+      const host = registryRef.current.getHost(hostId);
+      if (!host || !host.capabilities.online) return;
+      let pushed = pushedPinnedRef.current.get(hostId);
+      if (!pushed) {
+        pushed = {};
+        pushedPinnedRef.current.set(hostId, pushed);
       }
-      void api("/sessions/pinned", { items }).catch(() => undefined);
+      for (const item of items) {
+        pushed[item.sessionId] = item.pinnedAt;
+      }
+      // Optimistically reflect pin changes in host overview cache.
+      const patchMap = new Map(items.map((item) => [item.sessionId, item.pinnedAt]));
+      host.client.setQueryData<Overview>(["overview"], (data) =>
+        data
+          ? {
+              ...data,
+              conversations: data.conversations.map((conv) => {
+                const pinnedAt = patchMap.get(conv.id);
+                return pinnedAt !== undefined ? { ...conv, pinnedAt } : conv;
+              }),
+            }
+          : data,
+      );
+      void host.api("/sessions/pinned", { items }).catch(() => undefined);
     },
     [],
   );
-  const syncServerCleared = useCallback(
-    (conversations: Conversation[] | undefined) => {
+
+  const syncHostCleared = useCallback(
+    (hostId: HostId, conversations: Conversation[] | undefined) => {
       if (!conversations) return;
-      const peerMode = isPeerMode();
+      const isRemote = hostId !== LOCAL_HOST_ID;
+      let serverCleared = serverClearedRef.current.get(hostId);
+      if (!serverCleared) {
+        serverCleared = {};
+        serverClearedRef.current.set(hostId, serverCleared);
+      }
+      let pendingMap = pendingClearedRef.current.get(hostId);
+      if (!pendingMap) {
+        pendingMap = {};
+        pendingClearedRef.current.set(hostId, pendingMap);
+      }
       const toPush: { sessionId: string; sequence: number }[] = [];
-      updateState((current) => {
+      updateHostState(hostId, (current) => {
         let cleared = current.cleared;
         let touched = current.touched;
         let clearedMigrated = current.clearedMigrated;
@@ -169,16 +297,16 @@ export function useRecentState() {
             : undefined;
         for (const item of conversations) {
           const serverSeq = item.clearedSequence ?? 0;
-          const prevServer = serverClearedRef.current[item.id] ?? 0;
-          serverClearedRef.current[item.id] = serverSeq;
+          const prevServer = serverCleared![item.id] ?? 0;
+          serverCleared![item.id] = serverSeq;
           const hasLocal = Object.hasOwn(cleared, item.id);
           const localSeq = hasLocal ? cleared[item.id] : -1;
-          const pending = pendingClearedRef.current[item.id];
+          const pending = pendingMap![item.id];
 
           if (pending) {
             if (pending.sequence > 0) {
               if (serverSeq >= pending.sequence) {
-                delete pendingClearedRef.current[item.id];
+                delete pendingMap![item.id];
                 if (localSeq !== serverSeq) {
                   if (cleared === current.cleared)
                     cleared = { ...current.cleared };
@@ -191,7 +319,7 @@ export function useRecentState() {
                     sequence: pending.sequence,
                   });
                 } else {
-                  delete pendingClearedRef.current[item.id];
+                  delete pendingMap![item.id];
                   if (serverSeq > 0) {
                     if (localSeq !== serverSeq) {
                       if (cleared === current.cleared)
@@ -209,8 +337,7 @@ export function useRecentState() {
                 pending.settledAt > 0 &&
                 now - pending.settledAt >= pendingSettledGraceMs
               ) {
-                // Server kept a lower cleared cursor (e.g. running/pinned session).
-                delete pendingClearedRef.current[item.id];
+                delete pendingMap![item.id];
                 if (serverSeq > 0) {
                   if (localSeq !== serverSeq) {
                     if (cleared === current.cleared)
@@ -228,17 +355,15 @@ export function useRecentState() {
                 cleared[item.id] = pending.sequence;
               }
             } else {
-              // Pending local restore (sequence === 0).
               if (serverSeq === 0) {
-                delete pendingClearedRef.current[item.id];
+                delete pendingMap![item.id];
                 if (hasLocal) {
                   if (cleared === current.cleared)
                     cleared = { ...current.cleared };
                   delete cleared[item.id];
                 }
               } else if (serverSeq > pending.baseServer) {
-                // Cleared again on another device after our restore.
-                delete pendingClearedRef.current[item.id];
+                delete pendingMap![item.id];
                 if (localSeq !== serverSeq) {
                   if (cleared === current.cleared)
                     cleared = { ...current.cleared };
@@ -251,7 +376,7 @@ export function useRecentState() {
                 pending.settledAt > 0 &&
                 now - pending.settledAt >= pendingSettledGraceMs
               ) {
-                delete pendingClearedRef.current[item.id];
+                delete pendingMap![item.id];
                 if (localSeq !== serverSeq) {
                   if (cleared === current.cleared)
                     cleared = { ...current.cleared };
@@ -266,9 +391,8 @@ export function useRecentState() {
             continue;
           }
 
-          // One-time migration for legacy localStorage-only cleared cursors in local mode.
           if (
-            !peerMode &&
+            !isRemote &&
             !current.clearedMigrated &&
             hasLocal &&
             localSeq > serverSeq &&
@@ -279,14 +403,12 @@ export function useRecentState() {
             continue;
           }
 
-          // Server clearedSequence is authoritative for all non-pending sessions.
           if (serverSeq > 0) {
             if (localSeq !== serverSeq) {
               if (cleared === current.cleared) cleared = { ...current.cleared };
               cleared[item.id] = serverSeq;
             }
           } else if (hasLocal) {
-            // Restored from another device (even while Desktop was closed); reset auto-clear clock.
             if (cleared === current.cleared) cleared = { ...current.cleared };
             delete cleared[item.id];
             if (prevServer > 0) {
@@ -296,7 +418,7 @@ export function useRecentState() {
           }
         }
         if (
-          !peerMode &&
+          !isRemote &&
           !clearedMigrated &&
           (conversations.length > 0 || Object.keys(current.cleared).length === 0)
         ) {
@@ -318,15 +440,26 @@ export function useRecentState() {
           return current;
         return { ...current, cleared, touched, clearedMigrated };
       });
-      if (toPush.length) pushClearedMarks(toPush);
+      if (toPush.length) pushClearedMarks(hostId, toPush);
     },
-    [pushClearedMarks, updateState],
+    [pushClearedMarks, updateHostState],
   );
-  const syncServerPinned = useCallback(
-    (conversations: Conversation[] | undefined) => {
+
+  const syncHostPinned = useCallback(
+    (hostId: HostId, conversations: Conversation[] | undefined) => {
       if (!conversations) return;
+      let serverPinnedMap = serverPinnedRef.current.get(hostId);
+      if (!serverPinnedMap) {
+        serverPinnedMap = {};
+        serverPinnedRef.current.set(hostId, serverPinnedMap);
+      }
+      let pushedMap = pushedPinnedRef.current.get(hostId);
+      if (!pushedMap) {
+        pushedMap = {};
+        pushedPinnedRef.current.set(hostId, pushedMap);
+      }
       const toPush: { sessionId: string; pinnedAt: number }[] = [];
-      updateState((current) => {
+      updateHostState(hostId, (current) => {
         const localIndex = new Map<string, number>();
         current.pins.forEach((pin, idx) => {
           if (typeof pin === "string") localIndex.set(pin, idx);
@@ -335,36 +468,34 @@ export function useRecentState() {
         const remoteRemoved = new Set<string>();
         for (const item of conversations) {
           const serverPinned = item.pinnedAt ?? 0;
-          if (serverPinned > lastPinAtRef.current) {
-            lastPinAtRef.current = serverPinned;
+          const curLast = lastPinAtRef.current.get(hostId) ?? 0;
+          if (serverPinned > curLast) {
+            lastPinAtRef.current.set(hostId, serverPinned);
           }
-          const hadPrev = Object.hasOwn(serverPinnedRef.current, item.id);
-          const prevServer = hadPrev
-            ? serverPinnedRef.current[item.id]
-            : undefined;
+          const hadPrev = Object.hasOwn(serverPinnedMap!, item.id);
+          const prevServer = hadPrev ? serverPinnedMap![item.id] : undefined;
           const hasLocal = localIndex.has(item.id);
-          const pushed = pushedPinnedRef.current[item.id];
-          serverPinnedRef.current[item.id] = serverPinned;
+          const pushed = pushedMap![item.id];
+          serverPinnedMap![item.id] = serverPinned;
 
           if (!hadPrev) {
             if (serverPinned > 0) {
               if (!hasLocal && pushed !== 0) {
                 remoteAdded.push({ id: item.id, pinnedAt: serverPinned });
               }
-              if (pushed === serverPinned)
-                delete pushedPinnedRef.current[item.id];
+              if (pushed === serverPinned) delete pushedMap![item.id];
             } else if (hasLocal && pushed === undefined) {
               toPush.push({ sessionId: item.id, pinnedAt: 0 });
             }
           } else if (serverPinned !== prevServer) {
             if (serverPinned > 0) {
-              delete pushedPinnedRef.current[item.id];
+              delete pushedMap![item.id];
               if (!hasLocal) {
                 remoteAdded.push({ id: item.id, pinnedAt: serverPinned });
               }
             } else {
               if (pushed === 0) {
-                delete pushedPinnedRef.current[item.id];
+                delete pushedMap![item.id];
               } else if (hasLocal && !(pushed !== undefined && pushed > 0)) {
                 remoteRemoved.add(item.id);
               }
@@ -377,11 +508,9 @@ export function useRecentState() {
               (localIndex.get(a.sessionId) ?? 0) -
               (localIndex.get(b.sessionId) ?? 0),
           );
-          const base = Math.max(
-            Date.now(),
-            lastPinAtRef.current + toPush.length,
-          );
-          lastPinAtRef.current = base;
+          const curLast = lastPinAtRef.current.get(hostId) ?? 0;
+          const base = Math.max(Date.now(), curLast + toPush.length);
+          lastPinAtRef.current.set(hostId, base);
           toPush.forEach((entry, idx) => {
             entry.pinnedAt = base - idx;
           });
@@ -398,16 +527,26 @@ export function useRecentState() {
           pins: [...remoteAdded.map((entry) => entry.id), ...kept],
         };
       });
-      if (toPush.length) pushPinnedMarks(toPush);
+      if (toPush.length) pushPinnedMarks(hostId, toPush);
     },
-    [pushPinnedMarks, updateState],
+    [pushPinnedMarks, updateHostState],
   );
-  const pinnedIds = useMemo(() => new Set(state.pins.map(pinId)), [state.pins]);
+
+  // Continuously reconcile server cleared & pinned state for EVERY host.
+  useEffect(() => {
+    for (const host of registry.hosts) {
+      const conversations = registry.overviews.get(host.id)?.data?.conversations;
+      if (!conversations) continue;
+      syncHostCleared(host.id, conversations);
+      syncHostPinned(host.id, conversations);
+    }
+  }, [registry.hosts, registry.overviews, syncHostCleared, syncHostPinned]);
+
   const setPinned = useCallback(
-    (entry: PinEntry, pinned: boolean) => {
+    (hostId: HostId, entry: PinEntry, pinned: boolean) => {
       const id = pinId(entry);
       let changed = false;
-      updateState((current) => {
+      updateHostState(hostId, (current) => {
         if (current.pins.some((pin) => pinId(pin) === id) === pinned)
           return current;
         changed = true;
@@ -431,20 +570,28 @@ export function useRecentState() {
         };
       });
       if (changed && typeof entry === "string") {
-        pushPinnedMarks([
-          { sessionId: entry, pinnedAt: pinned ? nextPinTimestamp() : 0 },
+        pushPinnedMarks(hostId, [
+          {
+            sessionId: entry,
+            pinnedAt: pinned ? nextPinTimestamp(hostId) : 0,
+          },
         ]);
       }
     },
-    [nextPinTimestamp, pushPinnedMarks, updateState],
+    [nextPinTimestamp, pushPinnedMarks, updateHostState],
   );
+
   const touchConversations = useCallback(
     (
+      hostId: HostId,
       ids: readonly string[],
-      { at = Date.now(), minIntervalMs = 0 }: { at?: number; minIntervalMs?: number } = {},
+      {
+        at = Date.now(),
+        minIntervalMs = 0,
+      }: { at?: number; minIntervalMs?: number } = {},
     ) => {
       if (!ids.length || !Number.isFinite(at) || at <= 0) return;
-      updateState((current) => {
+      updateHostState(hostId, (current) => {
         let touched = current.touched;
         for (const id of ids) {
           if (!id) continue;
@@ -456,12 +603,13 @@ export function useRecentState() {
         return touched === current.touched ? current : { ...current, touched };
       });
     },
-    [updateState],
+    [updateHostState],
   );
+
   const clearConversations = useCallback(
-    (items: Pick<Conversation, "id" | "unreadSequence">[]) => {
+    (hostId: HostId, items: Pick<Conversation, "id" | "unreadSequence">[]) => {
       const syncItems: { sessionId: string; sequence: number }[] = [];
-      updateState((current) => {
+      updateHostState(hostId, (current) => {
         const cleared = { ...current.cleared };
         for (const { id, unreadSequence } of items) {
           const seq = Math.max(cleared[id] ?? 0, unreadSequence, 1);
@@ -470,16 +618,17 @@ export function useRecentState() {
         }
         return { ...current, cleared };
       });
-      if (syncItems.length) pushClearedMarks(syncItems);
+      if (syncItems.length) pushClearedMarks(hostId, syncItems);
     },
-    [pushClearedMarks, updateState],
+    [pushClearedMarks, updateHostState],
   );
+
   const restoreConversations = useCallback(
-    (ids: readonly string[]) => {
+    (hostId: HostId, ids: readonly string[]) => {
       const unique = Array.from(new Set(ids.filter(Boolean)));
       if (!unique.length) return;
       const now = Date.now();
-      updateState((current) => {
+      updateHostState(hostId, (current) => {
         let cleared = current.cleared;
         let touched = current.touched;
         for (const id of unique) {
@@ -497,36 +646,58 @@ export function useRecentState() {
           return current;
         return { ...current, cleared, touched };
       });
-      pushClearedMarks(unique.map((sessionId) => ({ sessionId, sequence: 0 })));
+      pushClearedMarks(
+        hostId,
+        unique.map((sessionId) => ({ sessionId, sequence: 0 })),
+      );
     },
-    [pushClearedMarks, updateState],
+    [pushClearedMarks, updateHostState],
   );
+
   const restoreConversation = useCallback(
-    (id: string) => restoreConversations([id]),
+    (hostId: HostId, id: string) => restoreConversations(hostId, [id]),
     [restoreConversations],
   );
+
+  const byHost = useMemo(() => {
+    const map = new Map<HostId, HostRecentState>();
+    for (const [hostId, value] of stateByHost) {
+      map.set(hostId, {
+        pins: value.pins,
+        cleared: value.cleared,
+        touched: value.touched,
+        pinnedIds: new Set(value.pins.map(pinId)),
+      });
+    }
+    return map;
+  }, [stateByHost]);
+
+  const forHost = useCallback(
+    (hostId: HostId): HostRecentState =>
+      byHost.get(hostId) ?? EMPTY_HOST_RECENT,
+    [byHost],
+  );
+
   return useMemo(
     () => ({
-      ...state,
-      pinnedIds,
+      byHost,
+      forHost,
       setPinned,
       touchConversations,
       clearConversations,
       restoreConversation,
       restoreConversations,
-      syncServerCleared,
-      syncServerPinned,
     }),
     [
-      state,
-      pinnedIds,
+      byHost,
+      forHost,
       setPinned,
       touchConversations,
       clearConversations,
       restoreConversation,
       restoreConversations,
-      syncServerCleared,
-      syncServerPinned,
     ],
   );
 }
+
+export type MultiHostRecentState = ReturnType<typeof useRecentState>;

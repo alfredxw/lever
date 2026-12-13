@@ -13,7 +13,7 @@ import {
 import { useId, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import { api, queryClient } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import type { Catalog, Run, SendInput } from "@/api/types.gen";
 import { Button } from "@/components/ui/button";
 import { useProviders } from "@/features/runtime/queries";
@@ -56,6 +56,7 @@ function QueuedMessagesTray({
   onTopicCreated,
 }: QueuedMessagesProps) {
   const { t } = useTranslation();
+  const host = useHost();
   const queueId = useId();
   const listId = useId();
   const [collapsed, setCollapsed] = useState(false);
@@ -63,13 +64,13 @@ function QueuedMessagesTray({
   const action = useMutation({
     mutationFn: ({ run, action }: { run: Run; action: string }) => {
       if (action === "resume")
-        return api(`/sessions/${run.sessionId}/queue/resume`, {});
+        return host.api(`/sessions/${run.sessionId}/queue/resume`, {});
       if (
         action === "main" ||
         action === "topic" ||
         action === "topic_with_reference"
       )
-        return api<Run>("/messages", {
+        return host.api<Run>("/messages", {
           commandId: crypto.randomUUID(),
           chatId: run.chatId,
           editRunId: run.id,
@@ -82,7 +83,7 @@ function QueuedMessagesTray({
           quote: run.quote,
           afterRunIds: run.afterRunIds,
         } satisfies SendInput);
-      return api(`/runs/${run.id}/queue`, {
+      return host.api(`/runs/${run.id}/queue`, {
         action,
         steerRunId: action === "send" ? activeRun?.id : undefined,
       });
@@ -90,28 +91,28 @@ function QueuedMessagesTray({
     onSuccess: async (result, { run, action }) => {
       if (action === "send") {
         await Promise.all([
-          queryClient.invalidateQueries({ queryKey: ["chat", run.chatId] }),
-          queryClient.invalidateQueries({
+          host.client.invalidateQueries({ queryKey: ["chat", run.chatId] }),
+          host.client.invalidateQueries({
             queryKey: ["session", run.sessionId],
           }),
-          queryClient.invalidateQueries({ queryKey: ["overview"] }),
+          host.client.invalidateQueries({ queryKey: ["overview"] }),
         ]);
         onSteer?.(run);
       } else if (action === "topic_with_reference") {
         const created = result as Run;
         await Promise.all([
-          queryClient.invalidateQueries({ queryKey: ["chat", created.chatId] }),
-          queryClient.invalidateQueries({
+          host.client.invalidateQueries({ queryKey: ["chat", created.chatId] }),
+          host.client.invalidateQueries({
             queryKey: ["session", run.sessionId],
           }),
-          queryClient.invalidateQueries({
+          host.client.invalidateQueries({
             queryKey: ["session", created.sessionId],
           }),
-          queryClient.invalidateQueries({ queryKey: ["overview"] }),
+          host.client.invalidateQueries({ queryKey: ["overview"] }),
         ]);
         onTopicCreated?.(created);
       } else {
-        void queryClient.invalidateQueries();
+        void host.client.invalidateQueries();
       }
     },
     onError: (error) => toast.error(error.message),

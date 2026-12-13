@@ -63,7 +63,7 @@ import {
   Zap,
   type LucideIcon,
 } from "lucide-react";
-import { api } from "@/api/client";
+import { clientApi } from "@/api/client";
 
 const lucideIcons: Record<string, LucideIcon> = {
   activity: Activity,
@@ -147,8 +147,9 @@ function CustomSvgIcon({
   const hostRef = useRef<HTMLSpanElement>(null);
   const query = useQuery({
     queryKey: ["plugin-view-icon", pluginId, viewId, revision],
-    queryFn: ({ signal }) =>
-      api<{ svg: string }>(
+    queryFn: ({ client, signal }) =>
+      clientApi<{ svg: string }>(
+        client,
         `/plugins/${encodeURIComponent(pluginId)}/views/${encodeURIComponent(viewId)}/icon`,
         undefined,
         "GET",

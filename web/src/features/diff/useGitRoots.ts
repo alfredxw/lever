@@ -1,5 +1,5 @@
-import { useQuery } from "@tanstack/react-query";
-import { api } from "@/api/client";
+import { useQuery, type QueryClient } from "@tanstack/react-query";
+import { clientApi } from "@/api/client";
 import type { Root } from "@/api/types.gen";
 import { scopeParams } from "@/features/worktrees/scope";
 
@@ -8,22 +8,27 @@ export function useGitRoots(
   roots: Root[] | undefined,
   sessionId?: string,
   nodeId?: string,
+  queryClient?: QueryClient,
 ) {
-  return useQuery({
-    queryKey: [
-      "git-roots",
-      nodeId ? [nodeId, agentId] : agentId,
-      sessionId,
-      sessionId ? undefined : roots,
-    ],
-    queryFn: ({ signal }) =>
-      api<Root[]>(
-        `${nodeId ? "/nodes/" + encodeURIComponent(nodeId) : ""}/agents/${encodeURIComponent(agentId!)}/git-roots?${new URLSearchParams(scopeParams(sessionId))}`,
-        undefined,
-        "GET",
-        signal,
-      ),
-    enabled: !!agentId && (!!sessionId || !!roots?.length),
-    refetchOnWindowFocus: "always",
-  });
+  return useQuery(
+    {
+      queryKey: [
+        "git-roots",
+        nodeId ? [nodeId, agentId] : agentId,
+        sessionId,
+        sessionId ? undefined : roots,
+      ],
+      queryFn: ({ client, signal }) =>
+        clientApi<Root[]>(
+          client,
+          `${nodeId ? "/nodes/" + encodeURIComponent(nodeId) : ""}/agents/${encodeURIComponent(agentId!)}/git-roots?${new URLSearchParams(scopeParams(sessionId))}`,
+          undefined,
+          "GET",
+          signal,
+        ),
+      enabled: !!agentId && (!!sessionId || !!roots?.length),
+      refetchOnWindowFocus: "always",
+    },
+    queryClient,
+  );
 }

@@ -45,13 +45,8 @@ import {
   Square,
   SquareKanban,
 } from "lucide-react";
-import {
-  active,
-  api,
-  fetchLocalOverview,
-  isPeerMode,
-  queryClient,
-} from "@/api/client";
+import { active, fetchLocalOverview } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import type {
   Agent,
   DelegationTarget,
@@ -264,6 +259,7 @@ export const Topic = memo(function Topic({
   onOpenRun?: OpenRun;
 }) {
   const { t } = useTranslation();
+  const host = useHost();
   const composer = useContext(ComposerContext);
   const { session, root, agent, activeRuns, previewRuns, previewUpdatedAt } =
     props;
@@ -302,7 +298,7 @@ export const Topic = memo(function Topic({
     () => mergeTopicRuns(session.id, root, query.data?.runs ?? [], activeRuns),
     [session.id, root, query.data?.runs, activeRuns],
   );
-  const intent = conversationIntent(session.chatId, session.id);
+  const intent = conversationIntent(session.chatId, session.id, host.client);
   const latest = runs.at(-1) ?? root;
   const preview = useMemo(
     () =>
@@ -1321,6 +1317,7 @@ function TopicConversationContent({
     setAnchor: (id?: string) => void;
   }) {
   const { t } = useTranslation();
+  const host = useHost();
   const composer = useContext(ComposerContext);
   const preview = useImagePreview();
   const [topicDockRef, topicDockHeight] = useFloatingDockHeight<HTMLElement>(
@@ -1330,14 +1327,14 @@ function TopicConversationContent({
   const handoffFrom = session.handoffFrom;
   const forkFromRun = useMutation({
     mutationFn: (runId: string) =>
-      api<SessionView>(`/sessions/${encodeURIComponent(session.id)}/fork`, {
+      host.api<SessionView>(`/sessions/${encodeURIComponent(session.id)}/fork`, {
         upToRunId: runId,
       }),
     onSuccess: (topic) => {
-      void queryClient.invalidateQueries({
+      void host.client.invalidateQueries({
         queryKey: ["chat", session.chatId],
       });
-      void queryClient.invalidateQueries({ queryKey: ["overview"] });
+      void host.client.invalidateQueries({ queryKey: ["overview"] });
       if (onOpenTopic) {
         onOpenTopic(topic);
       } else if (onOpenSiblingTopic) {
@@ -1438,7 +1435,7 @@ function TopicConversationContent({
     [query.data?.pages],
   );
   const resolvedApprovalsByRun = useMemo(() => {
-    if (!isPeerMode()) return undefined;
+    if (!host.isRemote) return undefined;
     const map = new Map<string, Request[]>();
     const seen = new Set<string>();
     for (const page of query.data?.pages ?? []) {

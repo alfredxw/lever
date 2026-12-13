@@ -1,7 +1,8 @@
-import { queryOptions } from "@tanstack/react-query";
+import { queryOptions, type QueryClient } from "@tanstack/react-query";
 import { useEffect, useSyncExternalStore } from "react";
 import { toast } from "sonner";
-import { api, APIError, queryClient } from "@/api/client";
+import { APIError, clientApi } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import type { FileContent, FileWrite, Root } from "@/api/types.gen";
 import i18n from "@/i18n";
 import { absoluteFilePath, type DirectorySelection } from "./filePaths";
@@ -27,6 +28,8 @@ type Draft = {
   error: unknown;
 };
 type SaveSession = {
+  hostId: string;
+  client: QueryClient;
   target: FileTarget;
   draft: Draft;
   timer?: ReturnType<typeof setTimeout>;
@@ -72,7 +75,8 @@ const subscribe = (listener: () => void) => {
     listeners.delete(listener);
   };
 };
-const keyFor = (target: FileTarget) => absoluteFilePath(target);
+const keyFor = (target: FileTarget, hostId?: string) =>
+  hostId ? `${hostId}:${absoluteFilePath(target)}` : absoluteFilePath(target);
 const fileQueryKey = (target: FileTarget) =>
   [
     "file",
@@ -86,13 +90,13 @@ export const fileURL = ({ source, root, path }: FileTarget) =>
     ? `/host-file?${new URLSearchParams({ path: absoluteFilePath({ root, path }) })}`
     : fileEndpoint(source, "file", { root: root.id, rootPath: root.path, path });
 
-const readFile = (target: FileTarget, signal?: AbortSignal) =>
-  api<FileContent>(fileURL(target), undefined, undefined, signal);
+const readFile = (client: QueryClient, target: FileTarget, signal?: AbortSignal) =>
+  clientApi<FileContent>(client, fileURL(target), undefined, undefined, signal);
 
 export const fileContentQuery = (target: FileTarget) =>
   queryOptions({
     queryKey: fileQueryKey(target),
-    queryFn: ({ signal }) => readFile(target, signal),
+    queryFn: ({ client, signal }) => readFile(client, target, signal),
     retry: (count, error) =>
       !(
         (error instanceof APIError && error.status === 415) ||
@@ -104,13 +108,17 @@ export function isDirectoryError(error: unknown) {
   return error instanceof APIError && error.code === "file_is_directory";
 }
 
-async function cacheFile(target: FileTarget, file: FileContent) {
+async function cacheFile(
+  client: QueryClient,
+  target: FileTarget,
+  file: FileContent,
+) {
   const sameFile = { queryKey: ["file", keyFor(target)] };
-  await queryClient.cancelQueries(sameFile);
-  queryClient.setQueriesData<FileContent>(sameFile, (previous) =>
+  await client.cancelQueries(sameFile);
+  client.setQueriesData<FileContent>(sameFile, (previous) =>
     previous ? { ...file, path: previous.path } : previous,
   );
-  queryClient.setQueryData(fileQueryKey(target), file);
+  client.setQueryData(fileQueryKey(target), file);
 }
 
 export function isFileConflict(error: unknown) {
@@ -133,8 +141,8 @@ async function save(session: SaveSession) {
   )
     return;
   clearTimeout(session.timer);
-  const { target } = session;
-  const key = keyFor(target);
+  const { target, client, hostId } = session;
+  const key = keyFor(target, hostId);
   const contents = session.draft.content;
   const input: FileWrite = {
     content: contents,
@@ -144,23 +152,28 @@ async function save(session: SaveSession) {
   session.draft = { ...session.draft, saving: true, error: null };
   notify();
   try {
-    const saved = await api<FileContent>(fileURL(target), input, "PUT");
-    await cacheFile(target, saved);
+    const saved = await clientApi<FileContent>(
+      client,
+      fileURL(target),
+      input,
+      "PUT",
+    );
+    await cacheFile(client, target, saved);
     session.draft = { ...session.draft, base: saved, saving: false };
     if (session.draft.content === contents) sessions.delete(key);
     notify();
-    void queryClient.invalidateQueries({ queryKey: ["diff"] });
-    void queryClient.invalidateQueries({ queryKey: ["git-summary"] });
-    void queryClient.invalidateQueries({
+    void client.invalidateQueries({ queryKey: ["diff"] });
+    void client.invalidateQueries({ queryKey: ["git-summary"] });
+    void client.invalidateQueries({
       queryKey: ["file-search", fileSourceKey(target.source)],
     });
-    void queryClient.invalidateQueries({
+    void client.invalidateQueries({
       queryKey: ["files", fileSourceKey(target.source), target.root.id],
     });
     if (
       target.path.split("/").at(-1)?.toLowerCase() === skillEntry.toLowerCase()
     )
-      void queryClient.invalidateQueries({ queryKey: ["skills"] });
+      void client.invalidateQueries({ queryKey: ["skills"] });
     // Typing during the request must be saved against its confirmed version.
     if (sessions.has(key)) void save(session);
   } catch (error) {
@@ -175,7 +188,8 @@ async function save(session: SaveSession) {
 }
 
 export function useFileDraft(target: FileTarget, source?: FileContent) {
-  const key = keyFor(target);
+  const host = useHost();
+  const key = keyFor(target, host.id);
   const readOnly = fileReadOnly(target.source);
   const draft = useSyncExternalStore(subscribe, () =>
     readOnly ? undefined : sessions.get(key)?.draft,
@@ -195,6 +209,8 @@ export function useFileDraft(target: FileTarget, source?: FileContent) {
       if (content === (session?.draft.content ?? base.content)) return;
       if (!session) {
         session = {
+          hostId: host.id,
+          client: host.client,
           target,
           draft: { base, content, saving: false, error: null },
         };
@@ -230,9 +246,9 @@ export function useFileDraft(target: FileTarget, source?: FileContent) {
       session.draft = requested;
       notify();
       try {
-        const fresh = await readFile(session.target);
+        const fresh = await readFile(session.client, session.target);
         if (fresh.truncated) throw new Error(i18n.t("files.truncated"));
-        await cacheFile(session.target, fresh);
+        await cacheFile(session.client, session.target, fresh);
         // A second editor may have supplied a newer draft while the read ran.
         if (session.draft === requested) sessions.delete(key);
       } finally {

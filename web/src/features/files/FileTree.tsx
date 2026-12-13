@@ -6,7 +6,8 @@ import {
 } from "@tanstack/react-query";
 import { FileTree as PierreFileTree, useFileTree } from "@pierre/trees/react";
 import { useTranslation } from "react-i18next";
-import { api, APIError } from "@/api/client";
+import { APIError } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import { toast } from "sonner";
 import type {
   ContextMenuOpenContext,
@@ -74,6 +75,7 @@ export function FileTree({
   onExpandedChange: (key: string, expanded: boolean) => void;
 }) {
   const { t } = useTranslation();
+  const host = useHost();
   const source = useFileSource();
   const sourceKey = fileSourceKey(source);
   const scopeKey = fileScopeKey(source);
@@ -257,7 +259,7 @@ export function FileTree({
     const destination = prefix + event.destinationPath;
     try {
       if (creating) {
-        const entry = await api<FileEntry>(
+        const entry = await host.api<FileEntry>(
           fileEndpoint(source, "files", { root: root.id, path: destination }),
           { rootPath: root.path, directory: event.isFolder },
         );
@@ -268,7 +270,7 @@ export function FileTree({
         );
         reveal(entry, true);
       } else {
-        await changeEntry(source, target, "move", destination);
+        await changeEntry(source, target, "move", destination, host.client);
       }
     } catch (error) {
       renameError(error);
@@ -450,7 +452,7 @@ export function FileTree({
         }}
         onDelete={() => setDeleting(target)}
         onDuplicate={async () =>
-          reveal(await changeEntry(source, target, "duplicate"))
+          reveal(await changeEntry(source, target, "duplicate", undefined, host.client))
         }
         onCopy={(cut) => stageFile({ ...target, sourceKey, scopeKey, cut })}
         canPaste={canPaste}
@@ -472,6 +474,7 @@ export function FileTree({
             clipboard,
             operation,
             destination,
+            host.client,
           );
           if (clipboard.cut) stageFile(undefined);
           reveal(entry);

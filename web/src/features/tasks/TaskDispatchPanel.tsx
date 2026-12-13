@@ -3,7 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { ArrowUpRight, ChevronRight, GitBranch } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import { api, queryClient } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import type {
   Agent,
   Selection,
@@ -118,6 +118,8 @@ export function TaskDispatchPanel({
   const [agentOverride, setAgent] = useState<string | undefined>(
     initialAgentId,
   );
+  const host = useHost();
+  const queryClient = host.client;
   const [mode, setMode] = useState<TaskDispatchMode>(
     settings.defaultMode || "execute",
   );
@@ -270,7 +272,7 @@ export function TaskDispatchPanel({
           rememberDispatchAgent(agent.id, task.sourceId);
           if (saveAsSourceDefault && canSaveSourceDefault && task.sourceId) {
             try {
-              await api(
+              await host.api(
                 `/tasks/sources/${task.sourceId}`,
                 { defaultAgentId: agent.id },
                 "PUT",

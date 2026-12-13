@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { api } from "@/api/client";
+import { clientApi } from "@/api/client";
 import type { GitRootSummary, Root } from "@/api/types.gen";
 import { scopeParams } from "@/features/worktrees/scope";
 
@@ -22,8 +22,9 @@ export function useGitSummary(
       sessionId ?? "",
       sessionId ? undefined : roots,
     ],
-    queryFn: ({ signal }) =>
-      api<GitRootSummary[]>(
+    queryFn: ({ client, signal }) =>
+      clientApi<GitRootSummary[]>(
+        client,
         `/agents/${encodeURIComponent(agentId!)}/git-summary?${new URLSearchParams(scopeParams(sessionId))}`,
         undefined,
         "GET",

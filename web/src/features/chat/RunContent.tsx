@@ -7,7 +7,8 @@ import {
   CircleUser,
   MessagesCircle,
 } from "lucide-react";
-import { active, api, queryClient } from "@/api/client";
+import { active } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import type {
   Agent,
   DelegatedRun,
@@ -149,12 +150,13 @@ export function RunMessages({
   openingSourceTopic,
 }: RunContentProps) {
   const { t } = useTranslation();
+  const host = useHost();
   const scroller = useMessageScroller();
   const resolve = useMutation({
     mutationFn: () =>
-      api(`/runs/${run.id}/resolve`, { confirmedStopped: true }),
+      host.api(`/runs/${run.id}/resolve`, { confirmedStopped: true }),
     onSuccess: () => {
-      void queryClient.invalidateQueries();
+      void host.client.invalidateQueries();
     },
   });
   const [confirmStopped, setConfirmStopped] = useState(false);
@@ -174,10 +176,10 @@ export function RunMessages({
       />
     );
   const retryReply = useMutation({
-    mutationFn: () => api(`/runs/${run.id}/channel-reply/retry`, {}),
+    mutationFn: () => host.api(`/runs/${run.id}/channel-reply/retry`, {}),
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ["chat", run.chatId] });
-      void queryClient.invalidateQueries({
+      void host.client.invalidateQueries({ queryKey: ["chat", run.chatId] });
+      void host.client.invalidateQueries({
         queryKey: ["session", run.sessionId],
       });
     },

@@ -11,6 +11,7 @@ import {
 import { ChevronDown, Play, Undo2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
+import { HostProvider, useHost, useHostRegistry } from "@/api/hostContext";
 import type { Agent, TaskDispatchMode } from "@/api/types.gen";
 import { Button } from "@/components/ui/button";
 import { AgentAvatar } from "@/features/agents/AgentAvatar";
@@ -35,7 +36,14 @@ export { resolveConfidentTaskTarget, type ConfidentDispatchReason };
 
 export const UNDO_DISPATCH_WINDOW_MS = 5_000;
 
+export function pendingDispatchKey(
+  task: Pick<TaskDispatchTarget, "id" | "hostId">,
+): string {
+  return task.hostId ? `${task.hostId}::${task.id}` : task.id;
+}
+
 export type PendingDispatchEntry = {
+  key: string;
   id: string;
   task: TaskDispatchTarget & { localNote?: string; sourceName?: string };
   agent: Agent;
@@ -56,6 +64,11 @@ type PendingDispatchContextValue = {
   entries: ReadonlyMap<string, PendingDispatchEntry>;
   nowMs: number;
   agents: readonly Agent[];
+  agentsForTask: (task: Pick<TaskDispatchTarget, "hostId">) => readonly Agent[];
+  getPending: (
+    task: Pick<TaskDispatchTarget, "id" | "hostId">,
+  ) => PendingDispatchEntry | undefined;
+  hasPending: (task: Pick<TaskDispatchTarget, "id" | "hostId">) => boolean;
   openDispatchModal: OpenDispatchModalFn;
   openGlobalDefaults: () => void;
   smartDispatch: (
@@ -70,9 +83,9 @@ type PendingDispatchContextValue = {
       trigger?: HTMLElement | null;
     },
   ) => void;
-  cancelPending: (id: string, silent?: boolean) => void;
-  editPending: (id: string) => void;
-  commitPendingNow: (id: string) => Promise<void>;
+  cancelPending: (key: string, silent?: boolean) => void;
+  editPending: (key: string) => void;
+  commitPendingNow: (key: string) => Promise<void>;
   dispatchImmediate: (
     task: TaskDispatchTarget,
     options: TaskDispatchOptions,
@@ -101,9 +114,22 @@ export function PendingDispatchProvider({
   children: ReactNode;
 }) {
   const { t } = useTranslation();
+  const host = useHost();
+  const registry = useHostRegistry();
   const dispatch = useTaskDispatch();
   const { data: settingsData } = useTaskDispatchSettings(visible);
   const settings = settingsData ?? defaultTaskDispatchSettings;
+
+  const agentsForTask = useCallback(
+    (task: Pick<TaskDispatchTarget, "hostId">): readonly Agent[] => {
+      if (task.hostId) {
+        const hostAgents = registry.overviews.get(task.hostId)?.data?.agents;
+        if (hostAgents) return hostAgents;
+      }
+      return agents;
+    },
+    [agents, registry.overviews],
+  );
 
   const [entries, setEntries] = useState<Map<string, PendingDispatchEntry>>(
     () => new Map(),
@@ -113,14 +139,25 @@ export function PendingDispatchProvider({
   entriesRef.current = entries;
   const inflightIds = useRef(new Set<string>());
 
+  const getPending = useCallback(
+    (task: Pick<TaskDispatchTarget, "id" | "hostId">) =>
+      entries.get(pendingDispatchKey(task)) ?? entries.get(task.id),
+    [entries],
+  );
+  const hasPending = useCallback(
+    (task: Pick<TaskDispatchTarget, "id" | "hostId">) =>
+      entries.has(pendingDispatchKey(task)) || entries.has(task.id),
+    [entries],
+  );
+
   const commitEntry = useCallback(
     async (entry: PendingDispatchEntry) => {
-      if (inflightIds.current.has(entry.id)) return;
-      inflightIds.current.add(entry.id);
+      if (inflightIds.current.has(entry.key)) return;
+      inflightIds.current.add(entry.key);
       setEntries((prev) => {
-        if (!prev.has(entry.id)) return prev;
+        if (!prev.has(entry.key)) return prev;
         const next = new Map(prev);
-        next.delete(entry.id);
+        next.delete(entry.key);
         return next;
       });
       try {
@@ -138,7 +175,7 @@ export function PendingDispatchProvider({
       } catch (err) {
         toast.error(err instanceof Error ? err.message : String(err));
       } finally {
-        inflightIds.current.delete(entry.id);
+        inflightIds.current.delete(entry.key);
       }
     },
     [dispatch, t],
@@ -206,7 +243,13 @@ export function PendingDispatchProvider({
         trigger?: HTMLElement | null;
       },
     ) => {
-      const activeAgents = agents.filter((a) => !a.archived);
+      const targetHost =
+        (task.hostId && registry.getHost(task.hostId)) || host;
+      if (targetHost.isRemote && !targetHost.capabilities.online) {
+        toast.error(t("hub.device.status.offline"));
+        return;
+      }
+      const activeAgents = agentsForTask(task).filter((a) => !a.archived);
       const explicitAgent = options?.overrideAgentId
         ? activeAgents.find((a) => a.id === options.overrideAgentId)
         : undefined;
@@ -228,7 +271,9 @@ export function PendingDispatchProvider({
       }
 
       const now = Date.now();
+      const key = pendingDispatchKey(task);
       const entry: PendingDispatchEntry = {
+        key,
         id: task.id,
         task,
         agent: resolved.agent,
@@ -241,15 +286,24 @@ export function PendingDispatchProvider({
       setNowMs(now);
       setEntries((prev) => {
         const next = new Map(prev);
-        next.set(task.id, entry);
+        next.set(key, entry);
         return next;
       });
     },
-    [agents, openDispatchModal, settings.defaultMode, settings.defaultNote],
+    [
+      agentsForTask,
+      host,
+      openDispatchModal,
+      registry,
+      settings.defaultMode,
+      settings.defaultNote,
+      t,
+    ],
   );
 
   const dispatchImmediate = useCallback(
     async (task: TaskDispatchTarget, options: TaskDispatchOptions) => {
+      cancelPending(pendingDispatchKey(task), true);
       cancelPending(task.id, true);
       await dispatch(task, options);
     },
@@ -289,6 +343,9 @@ export function PendingDispatchProvider({
       entries,
       nowMs,
       agents,
+      agentsForTask,
+      getPending,
+      hasPending,
       openDispatchModal,
       openGlobalDefaults,
       smartDispatch,
@@ -301,6 +358,9 @@ export function PendingDispatchProvider({
       entries,
       nowMs,
       agents,
+      agentsForTask,
+      getPending,
+      hasPending,
       openDispatchModal,
       openGlobalDefaults,
       smartDispatch,
@@ -344,7 +404,7 @@ export function TaskSafeDispatchButton({
   const ctx = usePendingDispatch();
   if (!ctx) return null;
 
-  const pending = ctx.entries.get(task.id);
+  const pending = ctx.getPending(task);
   if (pending) {
     const seconds = Math.max(
       1,
@@ -359,7 +419,7 @@ export function TaskSafeDispatchButton({
         className={cn("tabular-nums", className)}
         onClick={(event) => {
           event.stopPropagation();
-          ctx.cancelPending(task.id);
+          ctx.cancelPending(pending.key);
         }}
       >
         <Undo2 data-icon="inline-start" />
@@ -370,7 +430,7 @@ export function TaskSafeDispatchButton({
 
   const resolved = resolveConfidentTaskTarget(
     task,
-    ctx.agents,
+    ctx.agentsForTask(task),
     noteHandoverAgentId,
   );
 
@@ -450,6 +510,8 @@ export function TaskSafeDispatchButton({
 
 export function TaskPendingDispatchTray() {
   const { t } = useTranslation();
+  const host = useHost();
+  const registry = useHostRegistry();
   const ctx = usePendingDispatch();
   if (!ctx || ctx.entries.size === 0) return null;
 
@@ -460,6 +522,8 @@ export function TaskPendingDispatchTray() {
       aria-label={t("tasks.dispatchPendingBadge")}
     >
       {[...ctx.entries.values()].map((entry) => {
+        const entryHost =
+          (entry.task.hostId && registry.getHost(entry.task.hostId)) || host;
         const remainingMs = Math.max(0, entry.expiresAt - ctx.nowMs);
         const seconds = Math.max(1, Math.ceil(remainingMs / 1000));
         const pct = Math.min(
@@ -472,10 +536,12 @@ export function TaskPendingDispatchTray() {
           entry.task.localNote?.trim() || entry.defaultNote || "";
 
         return (
-          <div key={entry.id} className="task-pending-card floating-surface">
+          <div key={entry.key} className="task-pending-card floating-surface">
             <div className="task-pending-card-head">
               <div className="flex min-w-0 items-center gap-2">
-                <AgentAvatar agent={entry.agent} size="sm" />
+                <HostProvider host={entryHost}>
+                  <AgentAvatar agent={entry.agent} size="sm" />
+                </HostProvider>
                 <span className="truncate text-[13px] font-medium text-foreground">
                   {t("tasks.dispatchPendingTitle", { name: entry.agent.name })}
                 </span>
@@ -514,7 +580,7 @@ export function TaskPendingDispatchTray() {
                 type="button"
                 size="xs"
                 variant="ghost"
-                onClick={() => ctx.editPending(entry.id)}
+                onClick={() => ctx.editPending(entry.key)}
               >
                 {t("tasks.dispatchPendingEdit")}
               </Button>
@@ -523,14 +589,14 @@ export function TaskPendingDispatchTray() {
                   type="button"
                   size="xs"
                   variant="outline"
-                  onClick={() => ctx.cancelPending(entry.id)}
+                  onClick={() => ctx.cancelPending(entry.key)}
                 >
                   {t("tasks.dispatchPendingUndo")}
                 </Button>
                 <Button
                   type="button"
                   size="xs"
-                  onClick={() => void ctx.commitPendingNow(entry.id)}
+                  onClick={() => void ctx.commitPendingNow(entry.key)}
                 >
                   {t("tasks.dispatchPendingSendNow")}
                 </Button>

@@ -1,6 +1,8 @@
 import { useRef } from "react";
+import type { QueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
-import { api, queryClient } from "@/api/client";
+import { clientApi } from "@/api/client";
+import { useHost, useHostRegistry, type HostId } from "@/api/hostContext";
 import type {
   Agent,
   ExternalTaskDispatch,
@@ -20,7 +22,7 @@ import {
 } from "./taskDocument";
 import { saveTaskNote } from "./useTaskNote";
 
-export type TaskTarget = TaskLocation & { id: string };
+export type TaskTarget = TaskLocation & { id: string; hostId?: HostId };
 
 export type TaskDispatchTarget = TaskTarget & {
   title: string;
@@ -57,8 +59,9 @@ export { taskDispatchAgent };
 export function noteHandoverQuery(id: string) {
   return {
     queryKey: ["note-handover", id] as const,
-    queryFn: ({ signal }: { signal: AbortSignal }) =>
-      api<NoteHandover>(
+    queryFn: ({ client, signal }: { client: QueryClient; signal: AbortSignal }) =>
+      clientApi<NoteHandover>(
+        client,
         `/tasks/notes/${id}/handover`,
         undefined,
         "GET",
@@ -69,6 +72,8 @@ export function noteHandoverQuery(id: string) {
 
 export function useTaskDispatch() {
   const { t } = useTranslation();
+  const fallbackHost = useHost();
+  const registry = useHostRegistry();
   const submissions = useRef(
     new Map<string, { payload: string; commandId: string }>(),
   );
@@ -76,6 +81,7 @@ export function useTaskDispatch() {
   return async function dispatch(
     {
       id,
+      hostId,
       noteId,
       record,
       images = [],
@@ -83,6 +89,8 @@ export function useTaskDispatch() {
     options: TaskDispatchOptions,
   ) {
     if (record === "automation") throw new Error(t("tasks.sourceRemoved"));
+    const host = (hostId && registry.getHost(hostId)) || fallbackHost;
+    const subKey = `${host.id}:${id}`;
 
     let notePayload:
       | Pick<IssueDispatchInput, "noteId" | "version" | "title" | "text">
@@ -90,7 +98,7 @@ export function useTaskDispatch() {
 
     if (record === "note") {
       if (!noteId) throw new Error(t("tasks.sourceRemoved"));
-      const saved = await saveTaskNote(noteId);
+      const saved = await saveTaskNote(noteId, host.client);
       const task = taskBlocks(
         taskNoteSchema.nodeFromJSON(markdownToNoteDoc(saved.markdown ?? "")),
       ).find((block) => block.id === id);
@@ -134,22 +142,22 @@ export function useTaskDispatch() {
     };
 
     const payload = JSON.stringify(input);
-    let submission = submissions.current.get(id);
+    let submission = submissions.current.get(subKey);
     if (submission?.payload !== payload) {
       submission = { payload, commandId: crypto.randomUUID() };
-      submissions.current.set(id, submission);
+      submissions.current.set(subKey, submission);
     }
 
     try {
-      await api<IssueDispatchResult>(`/tasks/issues/${id}/dispatch`, {
+      await host.api<IssueDispatchResult>(`/tasks/issues/${id}/dispatch`, {
         ...input,
         commandId: submission.commandId,
       } satisfies IssueDispatchInput);
-      if (submissions.current.get(id) === submission) {
-        submissions.current.delete(id);
+      if (submissions.current.get(subKey) === submission) {
+        submissions.current.delete(subKey);
       }
     } finally {
-      await queryClient.invalidateQueries({ queryKey: ["issues"] });
+      await host.client.invalidateQueries({ queryKey: ["issues"] });
     }
   };
 }

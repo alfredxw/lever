@@ -1,10 +1,15 @@
 import type { JSONContent, Editor } from "@tiptap/core";
 import { DOMSerializer } from "@tiptap/pm/model";
+import type { QueryClient } from "@tanstack/react-query";
 import { isDesktopApp } from "@/api/desktop";
 import { Dialogs } from "@/api/desktop";
-import { api } from "@/api/client";
+import { clientApi } from "@/api/client";
 import type { TaskNote, TaskNotesDirectory } from "@/api/types.gen";
-import { noteAssetURL, type NoteAsset } from "./noteAsset";
+import {
+  getActiveNoteClient,
+  noteAssetURL,
+  type NoteAsset,
+} from "./noteAsset";
 import {
   noteDocToMarkdown,
   parseNoteFile,
@@ -42,7 +47,11 @@ function noteAssets(doc: Editor["state"]["doc"]) {
   return assets;
 }
 
-export async function exportNoteMarkdown(title: string, editor: Editor) {
+export async function exportNoteMarkdown(
+  title: string,
+  editor: Editor,
+  client: QueryClient = getActiveNoteClient(),
+) {
   const doc = editor.state.doc;
   const md = serializeNoteMarkdown(doc.toJSON());
   const assets = noteAssets(doc);
@@ -58,7 +67,7 @@ export async function exportNoteMarkdown(title: string, editor: Editor) {
   const zip = new JSZip();
   zip.file(base + ".md", md);
   for (const [path, name] of assets) {
-    const url = noteAssetURL(path, name);
+    const url = noteAssetURL(path, name, client);
     if (!url) throw new Error(i18n.t("tasks.assetMissing", { name }));
     const response = await fetch(url);
     if (!response.ok) throw new Error(i18n.t("tasks.assetMissing", { name }));
@@ -149,8 +158,12 @@ async function pdfText(file: File) {
   }
 }
 
-export async function importNoteFile(file: File): Promise<TaskNote> {
-  const { path: directory } = await api<TaskNotesDirectory>(
+export async function importNoteFile(
+  file: File,
+  client: QueryClient = getActiveNoteClient(),
+): Promise<TaskNote> {
+  const { path: directory } = await clientApi<TaskNotesDirectory>(
+    client,
     "/tasks/notes-directory",
   );
   let name = file.name;
@@ -189,7 +202,8 @@ export async function importNoteFile(file: File): Promise<TaskNote> {
           throw new Error(i18n.t("tasks.invalidNoteBundle"));
         const form = new FormData();
         form.append("file", new Blob([entry.bytes]), hash);
-        await api<NoteAsset>(
+        await clientApi<NoteAsset>(
+          client,
           "/tasks/note-assets?" + new URLSearchParams({ directory }),
           form,
         );
@@ -204,13 +218,16 @@ export async function importNoteFile(file: File): Promise<TaskNote> {
       );
     }
   }
-  return createTaskNote({
-    id: crypto.randomUUID(),
-    title:
-      Array.from(name.replace(/\.(md|markdown|pdf)$/i, ""))
-        .slice(0, 100)
-        .join("") || "Note",
-    directory,
-    markdown: noteDocToMarkdown(content),
-  });
+  return createTaskNote(
+    {
+      id: crypto.randomUUID(),
+      title:
+        Array.from(name.replace(/\.(md|markdown|pdf)$/i, ""))
+          .slice(0, 100)
+          .join("") || "Note",
+      directory,
+      markdown: noteDocToMarkdown(content),
+    },
+    client,
+  );
 }

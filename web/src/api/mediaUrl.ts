@@ -5,16 +5,59 @@ import {
   onNodeBlobFetcherChange,
 } from "./client";
 
-const MAX_CACHED_OBJECT_URLS = 64;
+const MAX_CACHED_OBJECT_URLS = 192;
+const MAX_CACHED_BYTES = 32 * 1024 * 1024;
 
-const objectUrlCache = new Map<string, string>();
-const inflightFetches = new Map<string, Promise<string>>();
+interface CachedObjectUrl {
+  blobUrl: string;
+  size: number;
+}
 
-function clearObjectUrlCache() {
-  for (const blobUrl of objectUrlCache.values()) {
+interface InflightBlobFetch {
+  promise: Promise<string>;
+  controller: AbortController;
+  waiters: number;
+}
+
+const objectUrlCache = new Map<string, CachedObjectUrl>();
+const activeBlobRefs = new Map<string, number>();
+const pendingRevokeUrls = new Set<string>();
+const inflightFetches = new Map<string, InflightBlobFetch>();
+let cachedBytesTotal = 0;
+
+function retainBlobUrl(blobUrl: string) {
+  activeBlobRefs.set(blobUrl, (activeBlobRefs.get(blobUrl) ?? 0) + 1);
+}
+
+function releaseBlobUrl(blobUrl: string) {
+  const next = (activeBlobRefs.get(blobUrl) ?? 0) - 1;
+  if (next > 0) {
+    activeBlobRefs.set(blobUrl, next);
+    return;
+  }
+  activeBlobRefs.delete(blobUrl);
+  if (pendingRevokeUrls.delete(blobUrl)) {
     URL.revokeObjectURL(blobUrl);
   }
+}
+
+function revokeOrDefer(blobUrl: string) {
+  if ((activeBlobRefs.get(blobUrl) ?? 0) > 0) {
+    pendingRevokeUrls.add(blobUrl);
+  } else {
+    URL.revokeObjectURL(blobUrl);
+  }
+}
+
+function clearObjectUrlCache() {
+  for (const entry of objectUrlCache.values()) {
+    revokeOrDefer(entry.blobUrl);
+  }
   objectUrlCache.clear();
+  cachedBytesTotal = 0;
+  for (const inflight of inflightFetches.values()) {
+    inflight.controller.abort();
+  }
   inflightFetches.clear();
 }
 
@@ -26,43 +69,116 @@ function splitFragment(url: string): { base: string; fragment: string } {
   return { base: url.slice(0, idx), fragment: url.slice(idx) };
 }
 
-function rememberObjectUrl(key: string, blobUrl: string) {
-  if (objectUrlCache.has(key)) {
-    objectUrlCache.delete(key);
-  } else if (objectUrlCache.size >= MAX_CACHED_OBJECT_URLS) {
-    const oldest = objectUrlCache.entries().next().value;
-    if (oldest) {
-      objectUrlCache.delete(oldest[0]);
-      URL.revokeObjectURL(oldest[1]);
-    }
-  }
-  objectUrlCache.set(key, blobUrl);
+function touchObjectUrl(key: string): string | undefined {
+  const entry = objectUrlCache.get(key);
+  if (!entry) return undefined;
+  // Refresh LRU recency so active sidebar avatars across hosts stay warm.
+  objectUrlCache.delete(key);
+  objectUrlCache.set(key, entry);
+  return entry.blobUrl;
 }
 
-export async function resolveApiBlobUrl(url: string): Promise<string> {
+function evictIfNeeded() {
+  if (
+    objectUrlCache.size <= MAX_CACHED_OBJECT_URLS &&
+    cachedBytesTotal <= MAX_CACHED_BYTES
+  ) {
+    return;
+  }
+  // Prefer evicting unreferenced oldest entries first so mounted <img> elements never break.
+  for (const [key, entry] of objectUrlCache) {
+    if (
+      objectUrlCache.size <= MAX_CACHED_OBJECT_URLS &&
+      cachedBytesTotal <= MAX_CACHED_BYTES
+    ) {
+      return;
+    }
+    if ((activeBlobRefs.get(entry.blobUrl) ?? 0) > 0) continue;
+    objectUrlCache.delete(key);
+    cachedBytesTotal = Math.max(0, cachedBytesTotal - entry.size);
+    URL.revokeObjectURL(entry.blobUrl);
+  }
+  // If still over budget (all entries referenced), evict oldest from index and defer revoke until unmount.
+  for (const [key, entry] of objectUrlCache) {
+    if (
+      objectUrlCache.size <= MAX_CACHED_OBJECT_URLS &&
+      cachedBytesTotal <= MAX_CACHED_BYTES
+    ) {
+      return;
+    }
+    objectUrlCache.delete(key);
+    cachedBytesTotal = Math.max(0, cachedBytesTotal - entry.size);
+    revokeOrDefer(entry.blobUrl);
+  }
+}
+
+function rememberObjectUrl(key: string, blobUrl: string, size: number) {
+  const existing = objectUrlCache.get(key);
+  if (existing) {
+    objectUrlCache.delete(key);
+    cachedBytesTotal = Math.max(0, cachedBytesTotal - existing.size);
+    if (existing.blobUrl !== blobUrl) {
+      revokeOrDefer(existing.blobUrl);
+    }
+  }
+  objectUrlCache.set(key, { blobUrl, size });
+  cachedBytesTotal += size;
+  evictIfNeeded();
+}
+
+export async function resolveApiBlobUrl(
+  url: string,
+  signal?: AbortSignal,
+): Promise<string> {
   if (!hasNodeBlobFetcher() || !url.startsWith("/api/nodes/")) {
     return url;
   }
   const { base, fragment } = splitFragment(url);
-  const cached = objectUrlCache.get(base);
+  const cached = touchObjectUrl(base);
   if (cached) {
     return cached + fragment;
   }
-  let promise = inflightFetches.get(base);
-  if (!promise) {
-    promise = fetchApiBlob(base)
+  if (signal?.aborted) {
+    throw new DOMException("The operation was aborted.", "AbortError");
+  }
+  let inflight = inflightFetches.get(base);
+  if (!inflight) {
+    const controller = new AbortController();
+    const promise = fetchApiBlob(base, controller.signal)
       .then(({ blob }) => {
         const blobUrl = URL.createObjectURL(blob);
-        rememberObjectUrl(base, blobUrl);
+        rememberObjectUrl(base, blobUrl, blob.size);
         return blobUrl;
       })
       .finally(() => {
-        inflightFetches.delete(base);
+        if (inflightFetches.get(base)?.promise === promise) {
+          inflightFetches.delete(base);
+        }
       });
-    inflightFetches.set(base, promise);
+    inflight = { promise, controller, waiters: 0 };
+    inflightFetches.set(base, inflight);
   }
-  const resolved = await promise;
-  return resolved + fragment;
+  inflight.waiters += 1;
+  const releaseWaiter = () => {
+    inflight!.waiters -= 1;
+    if (inflight!.waiters <= 0 && inflightFetches.get(base) === inflight) {
+      inflight!.controller.abort();
+      inflightFetches.delete(base);
+    }
+  };
+  const onAbort = () => {
+    releaseWaiter();
+  };
+  signal?.addEventListener("abort", onAbort, { once: true });
+  try {
+    const resolved = await inflight.promise;
+    return resolved + fragment;
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
+    if (!signal?.aborted) {
+      inflight.waiters = Math.max(0, inflight.waiters - 1);
+    }
+  }
 }
 
 /**
@@ -76,15 +192,27 @@ export function useResolvedApiUrl(url?: string): string | undefined {
     Boolean(url) && hasNodeBlobFetcher() && url!.startsWith("/api/nodes/");
   const baseKey = needsE2EE ? splitFragment(url!).base : "";
   const fragment = needsE2EE ? splitFragment(url!).fragment : "";
-  const cached = needsE2EE ? objectUrlCache.get(baseKey) : undefined;
+  const cached = needsE2EE ? objectUrlCache.get(baseKey)?.blobUrl : undefined;
 
   const [resolved, setResolved] = useState<{ key: string; blobUrl: string }>();
 
+  const activeBlobUrl =
+    needsE2EE ? (cached ?? (resolved?.key === baseKey ? resolved.blobUrl : undefined)) : undefined;
+
+  useEffect(() => {
+    if (!activeBlobUrl) return;
+    retainBlobUrl(activeBlobUrl);
+    return () => {
+      releaseBlobUrl(activeBlobUrl);
+    };
+  }, [activeBlobUrl]);
+
   useEffect(() => {
     if (!needsE2EE || !url) return;
-    if (objectUrlCache.has(baseKey)) return;
+    if (touchObjectUrl(baseKey)) return;
+    const controller = new AbortController();
     let active = true;
-    void resolveApiBlobUrl(url)
+    void resolveApiBlobUrl(baseKey, controller.signal)
       .then((blobUrl) => {
         if (active) {
           setResolved({ key: baseKey, blobUrl });
@@ -95,13 +223,14 @@ export function useResolvedApiUrl(url?: string): string | undefined {
       });
     return () => {
       active = false;
+      controller.abort();
     };
   }, [needsE2EE, url, baseKey]);
 
   if (!url) return undefined;
   if (!needsE2EE) return url;
   if (cached) return cached + fragment;
-  return resolved?.key === baseKey ? resolved.blobUrl : undefined;
+  return resolved?.key === baseKey ? resolved.blobUrl + fragment : undefined;
 }
 
 /**

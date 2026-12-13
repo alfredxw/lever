@@ -20,7 +20,8 @@ import {
   Wrench,
 } from "lucide-react";
 import { toast } from "sonner";
-import { api, getPeerNode, isPeerMode, queryClient } from "@/api/client";
+import type { QueryClient } from "@tanstack/react-query";
+import { useHost } from "@/api/hostContext";
 import type {
   Agent,
   AutomationEnvironment,
@@ -332,7 +333,7 @@ function StatusPill({ tone, label }: { tone: CapabilityTone; label: string }) {
   );
 }
 
-function updateServerInCache(updated: MCPServer) {
+function updateServerInCache(queryClient: QueryClient, updated: MCPServer) {
   queryClient.setQueryData<MCPServer[]>(mcpServersQuery.queryKey, (prev) => {
     if (!prev) return [updated];
     return prev.some((item) => item.id === updated.id)
@@ -341,7 +342,7 @@ function updateServerInCache(updated: MCPServer) {
   });
 }
 
-function updateAgentInOverviewCache(saved: Agent) {
+function updateAgentInOverviewCache(queryClient: QueryClient, saved: Agent) {
   queryClient.setQueryData<Overview>(
     ["overview"],
     (data) =>
@@ -370,8 +371,10 @@ export function SettingsBrowserComputer({
   onOpenMcpServers: (serverId?: string) => void;
 }) {
   const { t } = useTranslation();
-  const peer = isPeerMode();
-  const peerNode = getPeerNode();
+  const host = useHost();
+  const peer = host.isRemote;
+  const peerNode = host.peer;
+  const queryClient = host.client;
   const canEditHost = !peer;
   const canEditAgents = !peer || peerNode?.node.accessLevel === "admin";
 
@@ -380,7 +383,7 @@ export function SettingsBrowserComputer({
     enabled: visible,
   });
   const envQuery = useQuery({
-    ...automationEnvironmentQuery(visible),
+    ...automationEnvironmentQuery(visible, host.id),
   });
   const cuaSetupQuery = useQuery({
     ...cuaDriverSetupQuery(visible && canEditHost),
@@ -496,8 +499,8 @@ export function SettingsBrowserComputer({
       if (id === keepId) continue;
       const existing = findBrowserServer(servers, id);
       if (existing?.enabled) {
-        const paused = await setMcpServerEnabled(id, false);
-        updateServerInCache(paused);
+        const paused = await setMcpServerEnabled(id, false, queryClient);
+        updateServerInCache(queryClient, paused);
       }
     }
   }
@@ -529,8 +532,9 @@ export function SettingsBrowserComputer({
             description: desc,
             extensionToken: options?.playwrightExtensionToken,
           }),
+          queryClient,
         );
-        updateServerInCache(target);
+        updateServerInCache(queryClient, target);
       } else if (wantsUpdate) {
         target = await updateMcpServer(
           PLAYWRIGHT_MCP_ID,
@@ -543,23 +547,27 @@ export function SettingsBrowserComputer({
               clearExtensionToken: options?.clearPlaywrightExtensionToken,
             },
           ),
+          queryClient,
         );
-        updateServerInCache(target);
+        updateServerInCache(queryClient, target);
       } else if (!target.enabled) {
-        target = await setMcpServerEnabled(mode, true);
-        updateServerInCache(target);
+        target = await setMcpServerEnabled(mode, true, queryClient);
+        updateServerInCache(queryClient, target);
       }
       return target;
     }
     if (!target) {
-      target = await createMcpServer({
-        ...BROWSER_MCP_PRESET_INPUTS[mode],
-        description: desc,
-      });
-      updateServerInCache(target);
+      target = await createMcpServer(
+        {
+          ...BROWSER_MCP_PRESET_INPUTS[mode],
+          description: desc,
+        },
+        queryClient,
+      );
+      updateServerInCache(queryClient, target);
     } else if (!target.enabled) {
-      target = await setMcpServerEnabled(mode, true);
-      updateServerInCache(target);
+      target = await setMcpServerEnabled(mode, true, queryClient);
+      updateServerInCache(queryClient, target);
     }
     return target;
   }
@@ -575,8 +583,12 @@ export function SettingsBrowserComputer({
       const existing = findBrowserServer(servers, effectiveBrowserMode);
       if (existing) {
         if (!existing.enabled) {
-          const updated = await setMcpServerEnabled(effectiveBrowserMode, true);
-          updateServerInCache(updated);
+          const updated = await setMcpServerEnabled(
+            effectiveBrowserMode,
+            true,
+            queryClient,
+          );
+          updateServerInCache(queryClient, updated);
         }
         setBrowserGuideOpen(false);
         return;
@@ -606,8 +618,8 @@ export function SettingsBrowserComputer({
       const existing = findBrowserServer(servers, nextMode);
       if (existing) {
         if (!existing.enabled) {
-          const updated = await setMcpServerEnabled(nextMode, true);
-          updateServerInCache(updated);
+          const updated = await setMcpServerEnabled(nextMode, true, queryClient);
+          updateServerInCache(queryClient, updated);
         }
         setBrowserGuideOpen(false);
         return;
@@ -660,8 +672,8 @@ export function SettingsBrowserComputer({
         setPlaywrightTokenDraft("");
       }
       setBrowserGuideOpen(false);
-      const probed = await probeMcpServer(mode);
-      updateServerInCache(probed);
+      const probed = await probeMcpServer(mode, queryClient);
+      updateServerInCache(queryClient, probed);
       return probed;
     },
     onSuccess: (probed) => {
@@ -746,23 +758,34 @@ export function SettingsBrowserComputer({
       if (!nextEnabled) {
         setCuaGuideOpen(false);
         if (cuaServer?.enabled) {
-          const updated = await setMcpServerEnabled(CUA_DRIVER_MCP_ID, false);
-          updateServerInCache(updated);
+          const updated = await setMcpServerEnabled(
+            CUA_DRIVER_MCP_ID,
+            false,
+            queryClient,
+          );
+          updateServerInCache(queryClient, updated);
         }
         return;
       }
       setCuaGuideOpen(true);
       if (cuaServer) {
         if (!cuaServer.enabled) {
-          const updated = await setMcpServerEnabled(CUA_DRIVER_MCP_ID, true);
-          updateServerInCache(updated);
+          const updated = await setMcpServerEnabled(
+            CUA_DRIVER_MCP_ID,
+            true,
+            queryClient,
+          );
+          updateServerInCache(queryClient, updated);
         }
       } else if (env?.cuaDriverAvailable) {
-        const created = await createMcpServer({
-          ...CUA_DRIVER_MCP_INPUT,
-          description: t("automation.computer.cuaDriverDesc"),
-        });
-        updateServerInCache(created);
+        const created = await createMcpServer(
+          {
+            ...CUA_DRIVER_MCP_INPUT,
+            description: t("automation.computer.cuaDriverDesc"),
+          },
+          queryClient,
+        );
+        updateServerInCache(queryClient, created);
       }
     },
     onSuccess: () => {
@@ -781,17 +804,20 @@ export function SettingsBrowserComputer({
       }
       let target = cuaServer;
       if (!target) {
-        target = await createMcpServer({
-          ...CUA_DRIVER_MCP_INPUT,
-          description: t("automation.computer.cuaDriverDesc"),
-        });
-        updateServerInCache(target);
+        target = await createMcpServer(
+          {
+            ...CUA_DRIVER_MCP_INPUT,
+            description: t("automation.computer.cuaDriverDesc"),
+          },
+          queryClient,
+        );
+        updateServerInCache(queryClient, target);
       } else if (!target.enabled) {
-        target = await setMcpServerEnabled(CUA_DRIVER_MCP_ID, true);
-        updateServerInCache(target);
+        target = await setMcpServerEnabled(CUA_DRIVER_MCP_ID, true, queryClient);
+        updateServerInCache(queryClient, target);
       }
-      const probed = await probeMcpServer(CUA_DRIVER_MCP_ID);
-      updateServerInCache(probed);
+      const probed = await probeMcpServer(CUA_DRIVER_MCP_ID, queryClient);
+      updateServerInCache(queryClient, probed);
       return probed;
     },
     onSuccess: (probed) => {
@@ -896,8 +922,9 @@ export function SettingsBrowserComputer({
       const updated = await setMcpServerAgentScope(
         effectiveBrowserMode,
         nextScope,
+        queryClient,
       );
-      updateServerInCache(updated);
+      updateServerInCache(queryClient, updated);
       return nextScope;
     },
     onSuccess: (nextScope) => {
@@ -913,8 +940,12 @@ export function SettingsBrowserComputer({
 
   const setCuaScopeMutation = useMutation({
     mutationFn: async (nextScope: "all" | "selected") => {
-      const updated = await setMcpServerAgentScope(CUA_DRIVER_MCP_ID, nextScope);
-      updateServerInCache(updated);
+      const updated = await setMcpServerAgentScope(
+        CUA_DRIVER_MCP_ID,
+        nextScope,
+        queryClient,
+      );
+      updateServerInCache(queryClient, updated);
       return nextScope;
     },
     onSuccess: (nextScope) => {
@@ -949,7 +980,7 @@ export function SettingsBrowserComputer({
         const next = enabled
           ? [...current, serverId]
           : current.filter((item) => item !== serverId);
-        const saved = await api<Agent>(
+        const saved = await host.api<Agent>(
           `/agents/${encodeURIComponent(agent.id)}`,
           {
             ...agent,
@@ -968,7 +999,7 @@ export function SettingsBrowserComputer({
       if (savedList.length === 0) return;
       await queryClient.cancelQueries({ queryKey: ["overview"] });
       for (const saved of savedList) {
-        updateAgentInOverviewCache(saved);
+        updateAgentInOverviewCache(queryClient, saved);
       }
       void queryClient.invalidateQueries({ queryKey: ["overview"] });
     },
@@ -1030,7 +1061,7 @@ export function SettingsBrowserComputer({
           ? current
           : [...current, serverId]
         : current.filter((item) => item !== serverId);
-      return api<Agent>(
+      return host.api<Agent>(
         `/agents/${encodeURIComponent(agent.id)}`,
         {
           ...agent,
@@ -1044,7 +1075,7 @@ export function SettingsBrowserComputer({
     },
     onSuccess: async (saved) => {
       await queryClient.cancelQueries({ queryKey: ["overview"] });
-      updateAgentInOverviewCache(saved);
+      updateAgentInOverviewCache(queryClient, saved);
       void queryClient.invalidateQueries({ queryKey: ["overview"] });
     },
     onError: (err) => {

@@ -1,6 +1,7 @@
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { isDesktopApp } from "@/api/desktop";
-import { isPeerMode, queryClient } from "@/api/client";
+import { localQueryClient } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 
 export interface AnalyticsPreferences {
   enabled: boolean;
@@ -62,14 +63,12 @@ export function currentAnalyticsSurface(): AnalyticsSurface {
 }
 
 function isCollectingLocally(): boolean {
-  if (isPeerMode()) return false;
   const cached =
-    queryClient.getQueryData<AnalyticsPreferences>(ANALYTICS_QUERY_KEY);
+    localQueryClient.getQueryData<AnalyticsPreferences>(ANALYTICS_QUERY_KEY);
   return Boolean(cached?.available && cached.enabled && cached.noticeSeen);
 }
 
 export async function fetchAnalyticsPreferences(): Promise<AnalyticsPreferences> {
-  if (isPeerMode()) return disabledAnalyticsPreferences;
   const response = await fetch("/api/settings/analytics", {
     credentials: "same-origin",
   });
@@ -103,6 +102,7 @@ export async function saveAnalyticsEnabled(
 }
 
 export function useAnalyticsPreferences(enabled = true) {
+  const host = useHost();
   return useQuery({
     queryKey: ANALYTICS_QUERY_KEY,
     queryFn: async () => {
@@ -113,7 +113,7 @@ export function useAnalyticsPreferences(enabled = true) {
         return disabledAnalyticsPreferences;
       }
     },
-    enabled: enabled && !isPeerMode(),
+    enabled: enabled && !host.isRemote,
     staleTime: 60_000,
   });
 }
@@ -122,7 +122,7 @@ export function useSaveAnalyticsPreferences() {
   return useMutation({
     mutationFn: saveAnalyticsEnabled,
     onSuccess: (saved) => {
-      queryClient.setQueryData(ANALYTICS_QUERY_KEY, saved);
+      localQueryClient.setQueryData(ANALYTICS_QUERY_KEY, saved);
     },
   });
 }

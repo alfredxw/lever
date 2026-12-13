@@ -49,7 +49,15 @@ import type {
   MessageMatchPart,
   Root,
 } from "@/api/types.gen";
-import { api } from "@/api/client";
+import {
+  agentAddressKey,
+  HostProvider,
+  LOCAL_HOST_ID,
+  parseAgentAddress,
+  useHostRegistry,
+  type HostId,
+  type HostRuntime,
+} from "@/api/hostContext";
 import { ErrorNotice } from "@/components/common";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
@@ -326,6 +334,7 @@ export type PaletteCommand = {
 
 type SearchEntry = {
   id: string;
+  hostId?: HostId;
   title: string;
   icon?: EntryIcon;
   badge?: string;
@@ -343,6 +352,41 @@ type SearchEntry = {
   keepOpen?: boolean;
   open: () => void;
 };
+
+type ParsedSearchScope =
+  | { kind: "all" }
+  | { kind: "agent"; hostId: HostId; agentId: string }
+  | { kind: "chat"; hostId: HostId; chatId: string };
+
+function parseSearchScope(scope: string): ParsedSearchScope {
+  if (scope.startsWith("agent:")) {
+    const { hostId, agentId } = parseAgentAddress(scope.slice(6));
+    return { kind: "agent", hostId, agentId };
+  }
+  if (scope.startsWith("chat:")) {
+    const rest = scope.slice(5);
+    if (rest.startsWith("node/")) {
+      const slash = rest.indexOf("/", 5);
+      if (slash > 5) {
+        return {
+          kind: "chat",
+          hostId: decodeURIComponent(rest.slice(5, slash)),
+          chatId: rest.slice(slash + 1),
+        };
+      }
+    }
+    return { kind: "chat", hostId: LOCAL_HOST_ID, chatId: rest };
+  }
+  return { kind: "all" };
+}
+
+function chatScopeValue(hostId: HostId, chatId: string): string {
+  return hostId === LOCAL_HOST_ID
+    ? `chat:${chatId}`
+    : `chat:node/${encodeURIComponent(hostId)}/${chatId}`;
+}
+
+type ScopedMessageMatch = MessageMatch & { hostId: HostId };
 
 function MessageSearchPreview({ parts }: { parts: MessageMatchPart[] }) {
   return parts.map(({ text, tags, highlight }, index) => {
@@ -414,23 +458,7 @@ function scoreCommand(command: PaletteCommand, needle: string): number {
   return 0;
 }
 
-export function WorkspaceSearch({
-  initialScope = "all",
-  initialType,
-  initialQuery = "",
-  initialSubViewId,
-  commands = [],
-  recentCommandIds = [],
-  fileSource,
-  overview,
-  readCursors,
-  returnFocus,
-  onClose,
-  onCommandRun,
-  onSelect,
-  onAgent,
-  onFile,
-}: {
+export type WorkspaceSearchProps = {
   initialScope?: SearchScope | "all";
   initialType: SearchType;
   initialQuery?: string;
@@ -438,16 +466,59 @@ export function WorkspaceSearch({
   commands?: readonly PaletteCommand[];
   recentCommandIds?: readonly string[];
   fileSource?: AgentFileSource;
-  overview: WorkbenchOverview;
-  readCursors: Record<string, number>;
+  fileHostId?: HostId;
+  overviewsByHost: ReadonlyMap<HostId, WorkbenchOverview>;
+  readCursorsByHost: ReadonlyMap<HostId, Record<string, number>>;
   returnFocus: HTMLElement | null;
   onClose: () => void;
   onCommandRun?: (id: string) => void;
-  onSelect: (chatId: string, topicId?: string, runId?: string) => void;
-  onAgent: (agentId: string) => void;
-  onFile: (root: Root, path: string, source: AgentFileSource) => void;
-}) {
+  onSelect: (
+    hostId: HostId,
+    chatId: string,
+    topicId?: string,
+    runId?: string,
+  ) => void;
+  onAgent: (hostId: HostId, agentId: string) => void;
+  onFile: (
+    hostId: HostId,
+    root: Root,
+    path: string,
+    source: AgentFileSource,
+  ) => void;
+};
+
+export function WorkspaceSearch(props: WorkspaceSearchProps) {
+  const registry = useHostRegistry();
+  const fileHost =
+    (props.fileHostId ? registry.getHost(props.fileHostId) : undefined) ??
+    registry.defaultHost;
+  return (
+    <HostProvider host={fileHost}>
+      <WorkspaceSearchInner {...props} fileHost={fileHost} />
+    </HostProvider>
+  );
+}
+
+function WorkspaceSearchInner({
+  initialScope = "all",
+  initialType,
+  initialQuery = "",
+  initialSubViewId,
+  commands = [],
+  recentCommandIds = [],
+  fileSource,
+  fileHost,
+  overviewsByHost,
+  readCursorsByHost,
+  returnFocus,
+  onClose,
+  onCommandRun,
+  onSelect,
+  onAgent,
+  onFile,
+}: WorkspaceSearchProps & { fileHost: HostRuntime }) {
   const { t, i18n } = useTranslation();
+  const registry = useHostRegistry();
   const [scope, setScope] = useState<string>(initialScope);
   const [type, setType] = useState<string>(initialType);
   const [messageKind, setMessageKind] = useState<MessageKind>("all");
@@ -469,6 +540,7 @@ export function WorkspaceSearch({
     hasCommands && !activeSubView && query.startsWith(">");
   const effectiveType = isPrefixCommand ? "command" : type;
   const term = (isPrefixCommand ? query.slice(1) : query).trim();
+  const parsedScope = parseSearchScope(scope);
   useEffect(() => {
     const timer = window.setTimeout(() => setDebounced(term), 180);
     return () => window.clearTimeout(timer);
@@ -479,20 +551,80 @@ export function WorkspaceSearch({
     (effectiveType === "all" || effectiveType === "message");
   const kind =
     effectiveType === "message" && messageKind !== "all" ? messageKind : "";
+  const onlineHostSignature = registry.hosts
+    .filter((h) => h.capabilities.online)
+    .map((h) => h.id)
+    .join(",");
   const messages = useQuery({
-    queryKey: ["message-search", scope, kind, debounced],
-    queryFn: ({ signal }) => {
-      const params = new URLSearchParams({ query: debounced });
-      if (scope === "all") params.set("includeNodes", "true");
-      if (scope.startsWith("agent:")) params.set("agentId", scope.slice(6));
-      if (scope.startsWith("chat:")) params.set("chatId", scope.slice(5));
-      if (kind) params.set("kind", kind);
-      return api<MessageMatch[]>(
-        `/search/messages?${params}`,
-        undefined,
-        "GET",
-        signal,
+    queryKey: ["message-search", scope, kind, debounced, onlineHostSignature],
+    queryFn: async ({ signal }): Promise<ScopedMessageMatch[]> => {
+      if (parsedScope.kind === "agent" || parsedScope.kind === "chat") {
+        const targetHost = registry.getHost(parsedScope.hostId);
+        if (!targetHost || !targetHost.capabilities.online) return [];
+        const params = new URLSearchParams({ query: debounced });
+        if (parsedScope.kind === "agent") {
+          params.set("agentId", parsedScope.agentId);
+        } else {
+          params.set("chatId", parsedScope.chatId);
+        }
+        if (kind) params.set("kind", kind);
+        const list = await targetHost.api<MessageMatch[]>(
+          `/search/messages?${params}`,
+          undefined,
+          "GET",
+          signal,
+        );
+        return list.map((match) => ({
+          ...match,
+          hostId: targetHost.id,
+          nodeId: targetHost.isRemote ? targetHost.id : match.nodeId,
+          nodeName: targetHost.isRemote
+            ? targetHost.node?.name || targetHost.id
+            : match.nodeName,
+        }));
+      }
+      if (registry.localHost) {
+        const params = new URLSearchParams({
+          query: debounced,
+          includeNodes: "true",
+        });
+        if (kind) params.set("kind", kind);
+        const list = await registry.localHost.api<MessageMatch[]>(
+          `/search/messages?${params}`,
+          undefined,
+          "GET",
+          signal,
+        );
+        return list.map((match) => ({
+          ...match,
+          hostId: match.nodeId || LOCAL_HOST_ID,
+        }));
+      }
+      // Hub Web / Cloud Web: fan out across all connected online hosts.
+      const onlineHosts = registry.hosts.filter((h) => h.capabilities.online);
+      const settled = await Promise.allSettled(
+        onlineHosts.map(async (host) => {
+          const params = new URLSearchParams({ query: debounced });
+          if (kind) params.set("kind", kind);
+          const list = await host.api<MessageMatch[]>(
+            `/search/messages?${params}`,
+            undefined,
+            "GET",
+            signal,
+          );
+          return list.map((match) => ({
+            ...match,
+            hostId: host.id,
+            nodeId: host.isRemote ? host.id : undefined,
+            nodeName: host.isRemote ? host.node?.name || host.id : undefined,
+          }));
+        }),
       );
+      const merged: ScopedMessageMatch[] = [];
+      for (const result of settled) {
+        if (result.status === "fulfilled") merged.push(...result.value);
+      }
+      return merged;
     },
     enabled: searchMessages && term === debounced,
     staleTime: 0,
@@ -503,6 +635,7 @@ export function WorkspaceSearch({
   const showFiles =
     !activeSubView &&
     !!fileSource &&
+    fileHost.capabilities.files &&
     (effectiveType === "file" || (effectiveType === "all" && scope === "all"));
   const session = useQuery({
     ...sessionQuery(fileSource?.sessionId ?? ""),
@@ -516,13 +649,15 @@ export function WorkspaceSearch({
     showFiles && !!workingCopyId,
   );
   const scopeQuery = workingCopyId ? copies : session;
+  const fileOverview = overviewsByHost.get(fileHost.id);
   const fileScope = fileSource?.sessionId
     ? session.data?.session
     : workingCopyId
       ? copies.data?.find(
           (copy) => copy.id === workingCopyId && availableGroup(copy),
         )
-      : overview.agents.find((agent) => agent.id === fileSource?.id)?.profile;
+      : fileOverview?.agents.find((agent) => agent.id === fileSource?.id)
+          ?.profile;
   const roots = fileScope?.roots ?? [];
   const root = roots.find((item) => item.id === rootId);
   const searchFiles = showFiles && !!term && roots.length > 0;
@@ -548,201 +683,293 @@ export function WorkspaceSearch({
       scopeQuery.isPending) ||
     (searchFiles && (term !== debounced || files.isFetching));
 
-  const agents = new Map(overview.agents.map((agent) => [agent.id, agent]));
-  const chats = new Map(overview.chats.map((chat) => [chat.id, chat]));
-  const main = new Map<string, Conversation>();
-  const topics = new Map<string, Conversation>();
-  for (const conversation of overview.conversations) {
-    if (conversation.kind === "main")
-      main.set(conversation.chatId, conversation);
-    if (conversation.kind === "topic")
-      topics.set(conversation.id, conversation);
-  }
-  const statuses = new Map<string, string>();
-  for (const run of overview.runs) {
-    if (run.status !== "queued" || !statuses.has(run.sessionId))
-      statuses.set(run.sessionId, run.status);
-    if (
-      run.operation === "topic" &&
-      run.status === "queued" &&
-      !topics.get(run.sessionId)?.messageAt
-    ) {
-      topics.set(run.sessionId, {
-        id: run.sessionId,
-        agentId: run.agentId,
-        chatId: run.chatId,
-        kind: "topic",
-        title: run.title,
-        messageAt: run.createdAt,
-        preview: "",
-        unreadSequence: 0,
-      });
+  type HostSearchSlice = {
+    hostId: HostId;
+    deviceName?: string;
+    overview: WorkbenchOverview;
+    agents: Map<string, WorkbenchOverview["agents"][number]>;
+    chats: Map<string, WorkbenchOverview["chats"][number]>;
+    main: Map<string, Conversation>;
+    topics: Map<string, Conversation>;
+    statuses: Map<string, string>;
+    readCursors: Record<string, number>;
+  };
+
+  const hostSlices: HostSearchSlice[] = [];
+  const sliceByHost = new Map<HostId, HostSearchSlice>();
+  for (const host of registry.hosts) {
+    const overview = overviewsByHost.get(host.id);
+    if (!overview) continue;
+    const agents = new Map(overview.agents.map((agent) => [agent.id, agent]));
+    const chats = new Map(overview.chats.map((chat) => [chat.id, chat]));
+    const main = new Map<string, Conversation>();
+    const topics = new Map<string, Conversation>();
+    for (const conversation of overview.conversations) {
+      if (conversation.kind === "main")
+        main.set(conversation.chatId, conversation);
+      if (conversation.kind === "topic")
+        topics.set(conversation.id, conversation);
     }
+    const statuses = new Map<string, string>();
+    for (const run of overview.runs) {
+      if (run.status !== "queued" || !statuses.has(run.sessionId))
+        statuses.set(run.sessionId, run.status);
+      if (
+        run.operation === "topic" &&
+        run.status === "queued" &&
+        !topics.get(run.sessionId)?.messageAt
+      ) {
+        topics.set(run.sessionId, {
+          id: run.sessionId,
+          agentId: run.agentId,
+          chatId: run.chatId,
+          kind: "topic",
+          title: run.title,
+          messageAt: run.createdAt,
+          preview: "",
+          unreadSequence: 0,
+        });
+      }
+    }
+    for (const request of overview.requests)
+      statuses.set(request.sessionId, "waiting_user");
+    const slice: HostSearchSlice = {
+      hostId: host.id,
+      deviceName: host.isRemote ? host.node?.name : undefined,
+      overview,
+      agents,
+      chats,
+      main,
+      topics,
+      statuses,
+      readCursors: readCursorsByHost.get(host.id) ?? {},
+    };
+    hostSlices.push(slice);
+    sliceByHost.set(host.id, slice);
   }
-  for (const request of overview.requests)
-    statuses.set(request.sessionId, "waiting_user");
 
   const needle = term.toLocaleLowerCase();
   const matchesTitle = (value: string) =>
     value.toLocaleLowerCase().includes(needle);
-  const isUnread = (activity?: Conversation) =>
-    !!activity && activity.unreadSequence > (readCursors[activity.id] ?? 0);
+  const isUnread = (hostId: HostId | undefined, activity?: Conversation) => {
+    if (!activity || !hostId) return false;
+    const cursors = sliceByHost.get(hostId)?.readCursors;
+    return activity.unreadSequence > (cursors?.[activity.id] ?? 0);
+  };
   const matchesConversation = (
+    slice: HostSearchSlice,
     title: string,
     chatId: string,
     activity?: Conversation,
   ) => {
     if (effectiveType !== "unread") return matchesTitle(title);
-    const chat = chats.get(chatId);
+    const chat = slice.chats.get(chatId);
     return (
-      isUnread(activity) &&
+      isUnread(slice.hostId, activity) &&
       [
         title,
         activity?.preview,
         chat?.title,
-        chat && agents.get(chat.agentId)?.name,
+        chat && slice.agents.get(chat.agentId)?.name,
+        slice.deviceName,
       ].some((value) => value && matchesTitle(value))
     );
   };
-  const inScope = (chatId: string, agentId: string) =>
-    scope === "all" ||
-    scope === `agent:${agentId}` ||
-    scope === `chat:${chatId}`;
-  const agentEntries = overview.agents
-    .filter(
-      (agent) =>
-        (scope === "all" || scope === `agent:${agent.id}`) &&
-        matchesTitle(agent.name),
+  const inScope = (hostId: HostId, chatId: string, agentId: string) => {
+    if (parsedScope.kind === "all") return true;
+    if (parsedScope.kind === "agent")
+      return parsedScope.hostId === hostId && parsedScope.agentId === agentId;
+    return parsedScope.hostId === hostId && parsedScope.chatId === chatId;
+  };
+
+  const agentEntries = hostSlices
+    .flatMap((slice) =>
+      slice.overview.agents
+        .filter(
+          (agent) =>
+            (parsedScope.kind === "all" ||
+              (parsedScope.kind === "agent" &&
+                parsedScope.hostId === slice.hostId &&
+                parsedScope.agentId === agent.id)) &&
+            (matchesTitle(agent.name) ||
+              (slice.deviceName ? matchesTitle(slice.deviceName) : false)),
+        )
+        .map((agent) => ({ slice, agent })),
     )
-    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+    .sort((a, b) => b.agent.updatedAt.localeCompare(a.agent.updatedAt))
     .map(
-      (agent): SearchEntry => ({
-        id: `agent:${agent.id}`,
+      ({ slice, agent }): SearchEntry => ({
+        id: `agent:${agentAddressKey(slice.hostId, agent.id)}`,
+        hostId: slice.hostId,
         title: agent.name,
-        path: agent.archived ? t("common.archived") : undefined,
-        open: () => onAgent(agent.id),
+        path:
+          [slice.deviceName, agent.archived ? t("common.archived") : undefined]
+            .filter(Boolean)
+            .join(" · ") || undefined,
+        open: () => onAgent(slice.hostId, agent.id),
       }),
     );
-  const chatEntries = overview.chats
-    .filter(
-      (chat) =>
-        inScope(chat.id, chat.agentId) &&
-        matchesConversation(
-          displayChatTitle(chat, t),
-          chat.id,
-          main.get(chat.id),
-        ),
+
+  const chatEntries = hostSlices
+    .flatMap((slice) =>
+      slice.overview.chats
+        .filter(
+          (chat) =>
+            inScope(slice.hostId, chat.id, chat.agentId) &&
+            matchesConversation(
+              slice,
+              displayChatTitle(chat, t),
+              chat.id,
+              slice.main.get(chat.id),
+            ),
+        )
+        .map((chat) => ({ slice, chat })),
     )
     .sort(
       (a, b) =>
         Math.max(
-          Date.parse(b.updatedAt),
-          Date.parse(main.get(b.id)?.messageAt ?? "") || 0,
+          Date.parse(b.chat.updatedAt),
+          Date.parse(b.slice.main.get(b.chat.id)?.messageAt ?? "") || 0,
         ) -
         Math.max(
-          Date.parse(a.updatedAt),
-          Date.parse(main.get(a.id)?.messageAt ?? "") || 0,
+          Date.parse(a.chat.updatedAt),
+          Date.parse(a.slice.main.get(a.chat.id)?.messageAt ?? "") || 0,
         ),
     )
-    .map(
-      (chat): SearchEntry => ({
-        id: `chat:${chat.id}`,
+    .map(({ slice, chat }): SearchEntry => {
+      const agentName = slice.agents.get(chat.agentId)?.name;
+      return {
+        id: `chat:${slice.hostId}:${chat.id}`,
+        hostId: slice.hostId,
         title: displayChatTitle(chat, t),
-        path: agents.get(chat.agentId)?.name,
-        preview: effectiveType === "unread" ? main.get(chat.id)?.preview : undefined,
-        activity: main.get(chat.id),
-        open: () => onSelect(chat.id),
-      }),
-    );
-  const topicEntries = Array.from(topics.values())
-    .filter(
-      (topic) =>
-        inScope(topic.chatId, topic.agentId) &&
-        matchesConversation(
-          topic.title || t("chat.topic"),
-          topic.chatId,
-          topic,
-        ),
+        path:
+          [agentName, slice.deviceName].filter(Boolean).join(" · ") ||
+          undefined,
+        preview:
+          effectiveType === "unread"
+            ? slice.main.get(chat.id)?.preview
+            : undefined,
+        activity: slice.main.get(chat.id),
+        open: () => onSelect(slice.hostId, chat.id),
+      };
+    });
+
+  const topicEntries = hostSlices
+    .flatMap((slice) =>
+      Array.from(slice.topics.values())
+        .filter(
+          (topic) =>
+            inScope(slice.hostId, topic.chatId, topic.agentId) &&
+            matchesConversation(
+              slice,
+              topic.title || t("chat.topic"),
+              topic.chatId,
+              topic,
+            ),
+        )
+        .map((topic) => ({ slice, topic })),
     )
     .sort(
-      (a, b) => (Date.parse(b.messageAt) || 0) - (Date.parse(a.messageAt) || 0),
+      (a, b) =>
+        (Date.parse(b.topic.messageAt) || 0) -
+        (Date.parse(a.topic.messageAt) || 0),
     )
-    .flatMap((topic): SearchEntry[] => {
-      const chat = chats.get(topic.chatId);
+    .flatMap(({ slice, topic }): SearchEntry[] => {
+      const chat = slice.chats.get(topic.chatId);
       if (!chat) return [];
+      const isChatScoped =
+        parsedScope.kind === "chat" &&
+        parsedScope.hostId === slice.hostId &&
+        parsedScope.chatId === chat.id;
+      const agentLabel = [slice.agents.get(chat.agentId)?.name, slice.deviceName]
+        .filter(Boolean)
+        .join(" · ");
       return [
         {
-          id: `topic:${topic.id}`,
+          id: `topic:${slice.hostId}:${topic.id}`,
+          hostId: slice.hostId,
           title: topic.title || t("chat.topic"),
-          path:
-            scope === `chat:${chat.id}`
-              ? undefined
-              : `${agents.get(chat.agentId)?.name} › ${displayChatTitle(chat, t)}`,
+          path: isChatScoped
+            ? undefined
+            : `${agentLabel} › ${displayChatTitle(chat, t)}`,
           preview:
-            (scope === `chat:${chat.id}` || effectiveType === "unread") &&
+            (isChatScoped || effectiveType === "unread") &&
             topic.preview !== topic.title
               ? topic.preview
               : undefined,
           activity: topic,
-          open: () => onSelect(chat.id, topic.id),
+          open: () => onSelect(slice.hostId, chat.id, topic.id),
         },
       ];
     });
-  const inMessageScope = (conversation: Conversation) => {
-    if (scope === "all") return true;
-    if (scope.startsWith("agent:")) return conversation.agentId === scope.slice(6);
-    if (scope.startsWith("chat:")) {
-      const chatId = scope.slice(5);
+
+  const inMessageScope = (hostId: HostId, conversation: Conversation) => {
+    if (parsedScope.kind === "all") return true;
+    if (parsedScope.kind === "agent") {
       return (
-        conversation.chatId === chatId ||
-        conversation.comparison?.chatId === chatId
+        parsedScope.hostId === hostId &&
+        conversation.agentId === parsedScope.agentId
       );
     }
-    return true;
+    return (
+      parsedScope.hostId === hostId &&
+      (conversation.chatId === parsedScope.chatId ||
+        conversation.comparison?.chatId === parsedScope.chatId)
+    );
   };
+
   const recentMessageEntries =
     !activeSubView && effectiveType === "message" && !term
-      ? [...main.values(), ...topics.values()]
-          .filter(
-            (conversation) =>
-              Boolean(conversation.messageAt) &&
-              inMessageScope(conversation) &&
-              (messageKind === "all" ||
-                conversationMessageKind(conversation) === messageKind),
+      ? hostSlices
+          .flatMap((slice) =>
+            [...slice.main.values(), ...slice.topics.values()]
+              .filter(
+                (conversation) =>
+                  Boolean(conversation.messageAt) &&
+                  inMessageScope(slice.hostId, conversation) &&
+                  (messageKind === "all" ||
+                    conversationMessageKind(conversation) === messageKind),
+              )
+              .map((conversation) => ({ slice, conversation })),
           )
           .sort(
             (a, b) =>
-              (Date.parse(b.messageAt) || 0) - (Date.parse(a.messageAt) || 0),
+              (Date.parse(b.conversation.messageAt) || 0) -
+              (Date.parse(a.conversation.messageAt) || 0),
           )
           .slice(0, 15)
-          .flatMap((conversation): SearchEntry[] => {
-            const chat = chats.get(conversation.chatId);
+          .flatMap(({ slice, conversation }): SearchEntry[] => {
+            const chat = slice.chats.get(conversation.chatId);
             if (!chat) return [];
             const lane = conversationMessageKind(conversation);
-            const agentName = agents.get(conversation.agentId)?.name;
+            const agentName = slice.agents.get(conversation.agentId)?.name;
+            const agentLabel = [agentName, slice.deviceName]
+              .filter(Boolean)
+              .join(" · ");
             const chatTitle = displayChatTitle(chat, t);
             const title =
               lane === "main"
                 ? chatTitle
                 : conversation.title || t("chat.topic");
-            const scopedChat = scope.startsWith("chat:");
+            const scopedChat = parsedScope.kind === "chat";
             const path =
               lane === "comparison"
                 ? scopedChat
                   ? [agentName, conversation.comparison?.modelName]
                       .filter(Boolean)
                       .join(" · ") || undefined
-                  : [agentName, chatTitle].filter(Boolean).join(" › ") ||
+                  : [agentLabel, chatTitle].filter(Boolean).join(" › ") ||
                     undefined
                 : scopedChat
                   ? undefined
                   : lane === "main"
-                    ? agentName
-                    : [agentName, chatTitle].filter(Boolean).join(" › ") ||
+                    ? agentLabel || undefined
+                    : [agentLabel, chatTitle].filter(Boolean).join(" › ") ||
                       undefined;
             return [
               {
-                id: `recent-message:${conversation.id}`,
+                id: `recent-message:${slice.hostId}:${conversation.id}`,
+                hostId: slice.hostId,
                 title,
                 icon: lane === "main" ? "chat" : lane,
                 badge:
@@ -758,65 +985,70 @@ export function WorkspaceSearch({
                 activity: conversation,
                 open: () =>
                   lane === "main"
-                    ? onSelect(chat.id)
-                    : onSelect(chat.id, conversation.id),
+                    ? onSelect(slice.hostId, chat.id)
+                    : onSelect(slice.hostId, chat.id, conversation.id),
               },
             ];
           })
       : [];
+
   const messageEntries = (matches ?? []).flatMap((match): SearchEntry[] => {
-    if (match.nodeId) {
-      const nodeLabel = match.nodeName || match.nodeId;
+    const matchHostId = match.hostId || match.nodeId || LOCAL_HOST_ID;
+    const slice = sliceByHost.get(matchHostId);
+    const chat = slice?.chats.get(match.chatId);
+    const topic =
+      match.topicId && slice ? slice.topics.get(match.topicId) : undefined;
+    const deviceLabel =
+      slice?.deviceName ||
+      (match.nodeId ? match.nodeName || match.nodeId : undefined);
+    if (!chat) {
+      if (!match.nodeId) return [];
+      const agentName = match.agentId
+        ? slice?.agents.get(match.agentId)?.name
+        : undefined;
       return [
         {
-          id: `remote-message:${match.nodeId}:${match.runId}`,
-          title: match.topicId ? t("chat.topic") : t("conversationSearch.remoteMatch"),
+          id: `message:${matchHostId}:${match.runId}`,
+          hostId: matchHostId,
+          title:
+            topic?.title ||
+            (match.topicId
+              ? t("chat.topic")
+              : t("conversationSearch.remoteMatch")),
           icon: match.topicId ? "topic" : "chat",
-          badge: nodeLabel,
-          path: nodeLabel,
+          path:
+            [agentName, deviceLabel].filter(Boolean).join(" · ") || undefined,
           preview: match.preview ?? match.text,
-          open: () => {
-            window.dispatchEvent(
-              new CustomEvent("lever:open-remote-agent", {
-                detail: {
-                  nodeId: match.nodeId,
-                  agentId: match.agentId,
-                  chatId: match.chatId,
-                  topicId: match.topicId,
-                  runId: match.runId,
-                },
-              }),
-            );
-          },
+          open: () =>
+            onSelect(matchHostId, match.chatId, match.topicId, match.runId),
         },
       ];
     }
-    const chat = chats.get(match.chatId);
-    if (!chat) return [];
-    const topic = match.topicId ? topics.get(match.topicId) : undefined;
     const lane: ConcreteMessageKind = !match.topicId
       ? "main"
       : topic?.comparison
         ? "comparison"
         : "topic";
-    const agentName = agents.get(chat.agentId)?.name;
+    const agentName = slice!.agents.get(chat.agentId)?.name;
+    const agentLabel = [agentName, deviceLabel].filter(Boolean).join(" · ");
     const chatTitle = displayChatTitle(chat, t);
-    const scopedChat = scope.startsWith("chat:");
+    const scopedChat = parsedScope.kind === "chat";
     const path =
       lane === "comparison"
         ? scopedChat
           ? [agentName, topic?.comparison?.modelName]
               .filter(Boolean)
               .join(" · ") || undefined
-          : [agentName, chatTitle].filter(Boolean).join(" › ") || undefined
+          : [agentLabel, chatTitle].filter(Boolean).join(" › ") || undefined
         : scopedChat
           ? undefined
           : match.topicId
-            ? [agentName, chatTitle].filter(Boolean).join(" › ") || undefined
-            : agentName;
+            ? [agentLabel, chatTitle].filter(Boolean).join(" › ") || undefined
+            : agentLabel || undefined;
     return [
       {
-        id: `message:${match.runId}`,
+        id: `message:${matchHostId}:${match.runId}`,
+        hostId: matchHostId,
         title: match.topicId ? topic?.title || t("chat.topic") : chatTitle,
         icon: lane === "main" ? "chat" : lane,
         badge:
@@ -825,7 +1057,7 @@ export function WorkspaceSearch({
             : undefined,
         path,
         preview: match.preview ?? match.text,
-        open: () => onSelect(chat.id, match.topicId, match.runId),
+        open: () => onSelect(matchHostId, chat.id, match.topicId, match.runId),
       },
     ];
   });
@@ -842,7 +1074,7 @@ export function WorkspaceSearch({
               slash < 0
                 ? rootName(root)
                 : `${rootName(root)} / ${match.path.slice(0, slash)}`,
-            open: () => onFile(root, match.path, fileSource),
+            open: () => onFile(fileHost.id, root, match.path, fileSource),
           },
         ];
       })
@@ -1131,14 +1363,26 @@ export function WorkspaceSearch({
             topic: t("conversationSearch.searchTopics"),
           }[effectiveType] ??
           (hasCommands ? t("conversationSearch.placeholderWithCommands") : searchLabel));
-  const scopeAgentOptions = overview.agents.map((agent) => ({
-    value: `agent:${agent.id}`,
-    label: agent.name,
-  }));
-  const scopeChatOptions = overview.chats.map((chat) => ({
-    value: `chat:${chat.id}`,
-    label: `${agents.get(chat.agentId)?.name} › ${displayChatTitle(chat, t)}`,
-  }));
+  const scopeAgentOptions = hostSlices.flatMap((slice) =>
+    slice.overview.agents.map((agent) => ({
+      value: `agent:${agentAddressKey(slice.hostId, agent.id)}`,
+      label: slice.deviceName ? `${agent.name} · ${slice.deviceName}` : agent.name,
+    })),
+  );
+  const scopeChatOptions = hostSlices.flatMap((slice) =>
+    slice.overview.chats.map((chat) => {
+      const agentLabel = [
+        slice.agents.get(chat.agentId)?.name,
+        slice.deviceName,
+      ]
+        .filter(Boolean)
+        .join(" · ");
+      return {
+        value: chatScopeValue(slice.hostId, chat.id),
+        label: `${agentLabel} › ${displayChatTitle(chat, t)}`,
+      };
+    }),
+  );
   const currentScopeLabel =
     [...scopeAgentOptions, ...scopeChatOptions].find(
       (option) => option.value === scope,
@@ -1338,6 +1582,7 @@ export function WorkspaceSearch({
                 {rows.map(
                   ({
                     id,
+                    hostId,
                     title,
                     icon,
                     badge,
@@ -1356,8 +1601,11 @@ export function WorkspaceSearch({
                     open,
                   }) => {
                     const Icon = icons[icon ?? defaultIcon];
-                    const status = activity && statuses.get(activity.id);
-                    const unread = isUnread(activity);
+                    const status =
+                      activity && hostId
+                        ? sliceByHost.get(hostId)?.statuses.get(activity.id)
+                        : undefined;
+                    const unread = isUnread(hostId, activity);
                     const time = formatSearchTime(timestamp, i18n.language);
                     return (
                       <Command.Item

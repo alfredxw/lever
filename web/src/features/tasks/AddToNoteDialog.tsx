@@ -12,6 +12,7 @@ import {
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { APIError } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -67,6 +68,7 @@ export default function AddToNoteDialog({
   onClose: () => void;
 }) {
   const { t } = useTranslation();
+  const host = useHost();
   const composer = useContext(ComposerContext);
   const listId = useId();
   const asTaskId = useId();
@@ -180,33 +182,54 @@ export default function AddToNoteDialog({
               : { kind: "note", id: choice.id },
             target.clip,
             { remark, asTask },
+            host.client,
           );
           return moved.note;
         }
         if (choice.kind === "create") {
-          const created = await createNoteWithClip(choice.title, target.clip, {
-            remark,
-            asTask,
-          });
+          const created = await createNoteWithClip(
+            choice.title,
+            target.clip,
+            {
+              remark,
+              asTask,
+            },
+            host.client,
+          );
           return created.note;
         }
-        const saved = await saveClipToNote(choice.id, target.clip, {
-          remark,
-          asTask,
-          position: "append",
-        });
+        const saved = await saveClipToNote(
+          choice.id,
+          target.clip,
+          {
+            remark,
+            asTask,
+            position: "append",
+          },
+          host.client,
+        );
         return saved.note;
       }
       if (choice.kind === "create") {
-        return createNoteWithConversation(choice.title, target.conversation, {
+        return createNoteWithConversation(
+          choice.title,
+          target.conversation,
+          {
+            remark,
+            asTask,
+          },
+          host.client,
+        );
+      }
+      return appendConversationToNote(
+        choice.id,
+        target.conversation,
+        {
           remark,
           asTask,
-        });
-      }
-      return appendConversationToNote(choice.id, target.conversation, {
-        remark,
-        asTask,
-      });
+        },
+        host.client,
+      );
     },
     onSuccess: (saved) => {
       if (clearAfter && target.canClear) target.onClear?.();

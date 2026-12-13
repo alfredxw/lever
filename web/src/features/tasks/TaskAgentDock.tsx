@@ -4,7 +4,7 @@ import { useMutation } from "@tanstack/react-query";
 import { Pause, Play, SlidersHorizontal } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import { api, queryClient } from "@/api/client";
+import { HostProvider, useHost, useHostRegistry } from "@/api/hostContext";
 import type { Agent, AgentTaskQueueSettings } from "@/api/types.gen";
 import { Button } from "@/components/ui/button";
 import {
@@ -24,11 +24,13 @@ export function TaskAgentDock({
   metrics,
   selectedAgents,
   draggingTask,
+  showHostBadge = false,
   onToggleAgentFilter,
 }: {
   metrics: AgentQueueMetrics[];
   selectedAgents: string[];
   draggingTask?: boolean;
+  showHostBadge?: boolean;
   onToggleAgentFilter: (agentId: string) => void;
 }) {
   const { t } = useTranslation();
@@ -43,10 +45,11 @@ export function TaskAgentDock({
         <span className="task-agent-dock-label">{t("tasks.agentDockLabel")}</span>
         {metrics.map((item) => (
           <AgentDockCapsule
-            key={item.agent.id}
+            key={`${item.hostId ?? ""}:${item.agent.id}`}
             metrics={item}
             selected={selectedAgents.includes(item.agent.id)}
             draggingTask={draggingTask}
+            showHostBadge={showHostBadge}
             onToggleFilter={() => onToggleAgentFilter(item.agent.id)}
           />
         ))}
@@ -59,11 +62,13 @@ function AgentDockCapsule({
   metrics,
   selected,
   draggingTask,
+  showHostBadge,
   onToggleFilter,
 }: {
   metrics: AgentQueueMetrics;
   selected: boolean;
   draggingTask?: boolean;
+  showHostBadge?: boolean;
   onToggleFilter: () => void;
 }) {
   const { t } = useTranslation();
@@ -77,18 +82,26 @@ function AgentDockCapsule({
     paused,
     intervalMinutes,
   } = metrics;
+  const host = useHost();
+  const registry = useHostRegistry();
+  const itemHost =
+    (metrics.hostId && registry.getHost(metrics.hostId)) || host;
+  const canEditQueue =
+    !itemHost.isRemote ||
+    (itemHost.capabilities.online && itemHost.node?.accessLevel === "admin");
+
   const { setNodeRef, isOver } = useDroppable({
-    id: `agent-dock:${agent.id}`,
-    data: { type: "agent-dock", agentId: agent.id },
+    id: `agent-dock:${metrics.hostId ?? ""}:${agent.id}`,
+    data: { type: "agent-dock", agentId: agent.id, hostId: metrics.hostId },
   });
 
   const updateQueue = useMutation({
     mutationFn: (patch: AgentTaskQueueSettings) =>
-      api<Agent>(`/agents/${agent.id}/task-queue`, patch, "PATCH"),
+      itemHost.api<Agent>(`/agents/${agent.id}/task-queue`, patch, "PATCH"),
     onError: (error) => toast.error(error.message),
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ["overview"] });
-      void queryClient.invalidateQueries({ queryKey: ["issues"] });
+      void itemHost.client.invalidateQueries({ queryKey: ["overview"] });
+      void itemHost.client.invalidateQueries({ queryKey: ["issues"] });
     },
   });
 
@@ -124,9 +137,18 @@ function AgentDockCapsule({
         aria-label={t("tasks.agentDockFilter", { name: agent.name })}
         onClick={onToggleFilter}
       >
-        <AgentAvatar agent={agent} size="sm" />
+        <HostProvider host={itemHost}>
+          <AgentAvatar agent={agent} size="sm" />
+        </HostProvider>
         <span className="task-agent-capsule-meta">
-          <span className="task-agent-capsule-name truncate">{agent.name}</span>
+          <span className="flex min-w-0 items-center gap-1.5">
+            <span className="task-agent-capsule-name truncate">{agent.name}</span>
+            {showHostBadge && metrics.hostName && (
+              <span className="shrink-0 text-[10px] text-muted-foreground">
+                {metrics.hostName}
+              </span>
+            )}
+          </span>
           {isOver ? (
             <span className="task-agent-drop-hint">
               {t("tasks.agentDockDropHint", { name: agent.name })}
@@ -194,13 +216,17 @@ function AgentDockCapsule({
           variant="ghost"
           size="icon-xs"
           className="task-agent-capsule-action"
-          disabled={updateQueue.isPending}
+          disabled={updateQueue.isPending || !canEditQueue}
           aria-label={t(paused ? "tasks.resumeQueue" : "tasks.pauseQueue", {
             name: agent.name,
           })}
-          title={t(paused ? "tasks.resumeQueue" : "tasks.pauseQueue", {
-            name: agent.name,
-          })}
+          title={
+            !canEditQueue
+              ? t("hub.devices.readOnly")
+              : t(paused ? "tasks.resumeQueue" : "tasks.pauseQueue", {
+                  name: agent.name,
+                })
+          }
           onClick={() => updateQueue.mutate({ taskQueuePaused: !paused })}
         >
           {paused ? <Play className="size-3" /> : <Pause className="size-3" />}
@@ -224,9 +250,21 @@ function AgentDockCapsule({
             aria-label={t("tasks.queueSettings", { name: agent.name })}
           >
             <div className="task-agent-settings-header">
-              <AgentAvatar agent={agent} size="sm" />
+              <HostProvider host={itemHost}>
+                <AgentAvatar agent={agent} size="sm" />
+              </HostProvider>
               <span className="truncate font-medium">{agent.name}</span>
+              {showHostBadge && metrics.hostName && (
+                <span className="ml-auto shrink-0 text-[11px] text-muted-foreground">
+                  {metrics.hostName}
+                </span>
+              )}
             </div>
+            {!canEditQueue && (
+              <p className="text-[11px] text-muted-foreground">
+                {t("hub.devices.readOnly")}
+              </p>
+            )}
             <div className="task-agent-settings-row">
               <div className="min-w-0">
                 <div className="text-xs font-medium">
@@ -239,7 +277,7 @@ function AgentDockCapsule({
               <Switch
                 aria-label={t("tasks.autoConsume")}
                 checked={!paused}
-                disabled={updateQueue.isPending}
+                disabled={updateQueue.isPending || !canEditQueue}
                 onCheckedChange={(checked) =>
                   updateQueue.mutate({ taskQueuePaused: !checked })
                 }
@@ -267,7 +305,7 @@ function AgentDockCapsule({
                   <ToggleGroupItem
                     key={count}
                     value={String(count)}
-                    disabled={updateQueue.isPending}
+                    disabled={updateQueue.isPending || !canEditQueue}
                     className="tabular-nums"
                   >
                     {count}
@@ -297,7 +335,7 @@ function AgentDockCapsule({
                   <ToggleGroupItem
                     key={minutes}
                     value={String(minutes)}
-                    disabled={updateQueue.isPending}
+                    disabled={updateQueue.isPending || !canEditQueue}
                     className="tabular-nums"
                   >
                     {minutes === 0

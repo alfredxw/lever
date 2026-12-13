@@ -20,6 +20,12 @@ import {
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
+import {
+  HostProvider,
+  useHost,
+  useHostRegistry,
+  type HostId,
+} from "@/api/hostContext";
 import type {
   Agent,
   Issue,
@@ -73,10 +79,15 @@ import {
   formatSnoozeUntilLabel,
 } from "./taskTriageLogic";
 import {
-  batchChangeTaskWorkflow,
+  batchChangeTaskWorkflowMultiHost,
   changeTaskWorkflow,
   type TaskWorkflow,
 } from "./taskWorkflow";
+import type { HostWorksData } from "./useMultiHostWorks";
+
+function inboxTaskKey(task: Pick<BoardTask, "id" | "hostId">): string {
+  return task.hostId ? `${task.hostId}::${task.id}` : task.id;
+}
 
 type InboxTab = "inbox" | "snoozed";
 
@@ -114,6 +125,8 @@ export function TaskInbox({
   requestRunIds,
   agentMetrics,
   reminderSettings = defaultReminderSettings,
+  showHostBadge = false,
+  hostDataById,
   nowMs = Date.now(),
   search,
   initialFilter,
@@ -135,6 +148,8 @@ export function TaskInbox({
   requestRunIds: ReadonlySet<string>;
   agentMetrics: Map<string, AgentQueueMetrics>;
   reminderSettings?: TaskReminderSettings;
+  showHostBadge?: boolean;
+  hostDataById?: ReadonlyMap<HostId, HostWorksData>;
   nowMs?: number;
   search: string;
   initialFilter?: { reason: InboxReason | "all"; key: number };
@@ -145,13 +160,30 @@ export function TaskInbox({
     selected?: BoardTask[];
     unconfirmed: BoardTask[];
   }) => void;
-  onLocate: (noteId: string, taskId: string) => void;
-  onOpenChat: (execution: TaskExecution, title: string) => void;
-  onOpenAutomation: (id: string) => void;
-  onOpenRun: OpenRun;
-  onOpenOrigin: (item: Issue) => void;
+  onLocate: (hostId: HostId, noteId: string, taskId: string) => void;
+  onOpenChat: (
+    hostId: HostId,
+    execution: TaskExecution,
+    title: string,
+  ) => void;
+  onOpenAutomation: (id: string, hostId?: HostId) => void;
+  onOpenRun: (
+    hostId: HostId,
+    ...args: Parameters<OpenRun>
+  ) => ReturnType<OpenRun>;
+  onOpenOrigin: (hostId: HostId, item: Issue) => void;
 }) {
   const { t, i18n } = useTranslation();
+  const host = useHost();
+  const registry = useHostRegistry();
+  const resolveHost = useCallback(
+    (hostId?: string) => (hostId && registry.getHost(hostId)) || host,
+    [host, registry],
+  );
+  const resolveClient = useCallback(
+    (hostId?: string) => resolveHost(hostId).client,
+    [resolveHost],
+  );
   const pendingDispatch = usePendingDispatch();
   const [tab, setTab] = useState<InboxTab>("inbox");
   const [reasonFilter, setReasonFilter] = useState<InboxReason | "all">("all");
@@ -263,12 +295,12 @@ export function TaskInbox({
   }, [reasonFilter, reasonCounts]);
 
   const orderedIds = useMemo(
-    () => filtered.map((item) => item.id),
+    () => filtered.map((item) => inboxTaskKey(item)),
     [filtered],
   );
   const visibleIds = useMemo(() => new Set(orderedIds), [orderedIds]);
   const selectedTasks = useMemo(
-    () => filtered.filter((item) => selectedIds.has(item.id)),
+    () => filtered.filter((item) => selectedIds.has(inboxTaskKey(item))),
     [filtered, selectedIds],
   );
   const allChecked =
@@ -286,7 +318,7 @@ export function TaskInbox({
 
   const selectedIndex = useMemo(() => {
     if (!filtered.length) return -1;
-    const index = filtered.findIndex((item) => item.id === selectedId);
+    const index = filtered.findIndex((item) => inboxTaskKey(item) === selectedId);
     return index >= 0 ? index : 0;
   }, [filtered, selectedId]);
 
@@ -295,9 +327,10 @@ export function TaskInbox({
     () =>
       tab === "inbox" &&
       selectedId &&
-      !filtered.some((item) => item.id === selectedId)
+      !filtered.some((item) => inboxTaskKey(item) === selectedId)
         ? tasks.find(
-            (item) => item.id === selectedId && item.status === "running",
+            (item) =>
+              inboxTaskKey(item) === selectedId && item.status === "running",
           )
         : undefined,
     [tab, selectedId, filtered, tasks],
@@ -328,11 +361,11 @@ export function TaskInbox({
   );
 
   const advancePast = useCallback(
-    (taskId: string) => {
-      const index = filtered.findIndex((item) => item.id === taskId);
+    (key: string) => {
+      const index = filtered.findIndex((item) => inboxTaskKey(item) === key);
       if (index < 0) return;
       const next = filtered[index + 1] ?? filtered[index - 1];
-      setSelectedId(next?.id);
+      setSelectedId(next ? inboxTaskKey(next) : undefined);
     },
     [filtered],
   );
@@ -348,19 +381,25 @@ export function TaskInbox({
   const handleQuickAccept = useCallback(
     async (task: BoardTask) => {
       if (batchBusy) return;
-      advancePast(task.id);
+      const client = resolveClient(task.hostId);
+      advancePast(inboxTaskKey(task));
       try {
         if (task.status === "unconfirmed") {
-          await changeTaskWorkflow(task, "accept");
+          await changeTaskWorkflow(task, "accept", undefined, client);
           registerUndo(t("tasks.toast.acceptedOne"), () =>
-            changeTaskWorkflow(task, "unaccept"),
+            changeTaskWorkflow(task, "unaccept", undefined, client),
           );
         } else {
           const prevSnoozed = task.snoozedUntil;
-          await changeTaskWorkflow(task, "unsnooze");
+          await changeTaskWorkflow(task, "unsnooze", undefined, client);
           if (prevSnoozed && prevSnoozed > Date.now()) {
             registerUndo(t("tasks.toast.unsnoozedOne"), () =>
-              changeTaskWorkflow(task, "snooze", { snoozedUntil: prevSnoozed }),
+              changeTaskWorkflow(
+                task,
+                "snooze",
+                { snoozedUntil: prevSnoozed },
+                client,
+              ),
             );
           }
         }
@@ -368,32 +407,39 @@ export function TaskInbox({
         toast.error(error instanceof Error ? error.message : String(error));
       }
     },
-    [advancePast, batchBusy, registerUndo, t],
+    [advancePast, batchBusy, registerUndo, resolveClient, t],
   );
 
   const handleQuickArchive = useCallback(
     async (task: BoardTask) => {
       if (batchBusy) return;
-      advancePast(task.id);
+      const client = resolveClient(task.hostId);
+      advancePast(inboxTaskKey(task));
       try {
-        await changeTaskWorkflow(task, "close");
+        await changeTaskWorkflow(task, "close", undefined, client);
         registerUndo(t("tasks.toast.archivedOne"), () =>
-          changeTaskWorkflow(task, "reopen"),
+          changeTaskWorkflow(task, "reopen", undefined, client),
         );
       } catch (error) {
         toast.error(error instanceof Error ? error.message : String(error));
       }
     },
-    [advancePast, batchBusy, registerUndo, t],
+    [advancePast, batchBusy, registerUndo, resolveClient, t],
   );
 
   const handleQuickSnooze = useCallback(
     async (task: BoardTask, untilMs: number) => {
       if (batchBusy) return;
+      const client = resolveClient(task.hostId);
       const prevSnoozed = task.snoozedUntil;
-      advancePast(task.id);
+      advancePast(inboxTaskKey(task));
       try {
-        await changeTaskWorkflow(task, "snooze", { snoozedUntil: untilMs });
+        await changeTaskWorkflow(
+          task,
+          "snooze",
+          { snoozedUntil: untilMs },
+          client,
+        );
         const untilLabel = formatSnoozeUntilLabel(
           untilMs,
           Date.now(),
@@ -404,35 +450,52 @@ export function TaskInbox({
           t("tasks.toast.snoozedOne", { time: untilLabel }),
           () =>
             prevSnoozed && prevSnoozed > Date.now()
-              ? changeTaskWorkflow(task, "snooze", {
-                  snoozedUntil: prevSnoozed,
-                })
-              : changeTaskWorkflow(task, "unsnooze"),
+              ? changeTaskWorkflow(
+                  task,
+                  "snooze",
+                  { snoozedUntil: prevSnoozed },
+                  client,
+                )
+              : changeTaskWorkflow(task, "unsnooze", undefined, client),
         );
       } catch (error) {
         toast.error(error instanceof Error ? error.message : String(error));
       }
     },
-    [advancePast, batchBusy, i18n.language, registerUndo, snoozeDateLabels, t],
+    [
+      advancePast,
+      batchBusy,
+      i18n.language,
+      registerUndo,
+      resolveClient,
+      snoozeDateLabels,
+      t,
+    ],
   );
 
   const handleQuickUnsnooze = useCallback(
     async (task: BoardTask) => {
       if (batchBusy) return;
+      const client = resolveClient(task.hostId);
       const prevSnoozed = task.snoozedUntil;
-      advancePast(task.id);
+      advancePast(inboxTaskKey(task));
       try {
-        await changeTaskWorkflow(task, "unsnooze");
+        await changeTaskWorkflow(task, "unsnooze", undefined, client);
         if (prevSnoozed && prevSnoozed > Date.now()) {
           registerUndo(t("tasks.toast.unsnoozedOne"), () =>
-            changeTaskWorkflow(task, "snooze", { snoozedUntil: prevSnoozed }),
+            changeTaskWorkflow(
+              task,
+              "snooze",
+              { snoozedUntil: prevSnoozed },
+              client,
+            ),
           );
         }
       } catch (error) {
         toast.error(error instanceof Error ? error.message : String(error));
       }
     },
-    [advancePast, batchBusy, registerUndo, t],
+    [advancePast, batchBusy, registerUndo, resolveClient, t],
   );
 
   const runBatchAccept = useCallback(
@@ -440,7 +503,11 @@ export function TaskInbox({
       if (!targets.length || batchBusy) return;
       setBatchBusy(true);
       try {
-        const result = await batchChangeTaskWorkflow(targets, "accept");
+        const result = await batchChangeTaskWorkflowMultiHost(
+          targets,
+          "accept",
+          resolveClient,
+        );
         if (result.updated > 0) {
           const updatedIds = new Set(
             result.results
@@ -452,7 +519,11 @@ export function TaskInbox({
           registerUndo(
             t("tasks.toast.acceptedCount", { count: result.updated }),
             async () => {
-              await batchChangeTaskWorkflow(applied, "unaccept");
+              await batchChangeTaskWorkflowMultiHost(
+                applied,
+                "unaccept",
+                resolveClient,
+              );
             },
           );
         }
@@ -467,7 +538,7 @@ export function TaskInbox({
         setBatchBusy(false);
       }
     },
-    [batchBusy, registerUndo, t],
+    [batchBusy, registerUndo, resolveClient, t],
   );
 
   const runBatchArchive = useCallback(
@@ -475,7 +546,11 @@ export function TaskInbox({
       if (!targets.length || batchBusy) return;
       setBatchBusy(true);
       try {
-        const result = await batchChangeTaskWorkflow(targets, "close");
+        const result = await batchChangeTaskWorkflowMultiHost(
+          targets,
+          "close",
+          resolveClient,
+        );
         if (result.updated > 0) {
           const updatedIds = new Set(
             result.results
@@ -487,7 +562,11 @@ export function TaskInbox({
           registerUndo(
             t("tasks.toast.archivedCount", { count: result.updated }),
             async () => {
-              await batchChangeTaskWorkflow(applied, "reopen");
+              await batchChangeTaskWorkflowMultiHost(
+                applied,
+                "reopen",
+                resolveClient,
+              );
             },
           );
         }
@@ -503,7 +582,7 @@ export function TaskInbox({
         setBulkConfirm(undefined);
       }
     },
-    [batchBusy, registerUndo, t],
+    [batchBusy, registerUndo, resolveClient, t],
   );
 
   const runBatchSnooze = useCallback(
@@ -512,9 +591,12 @@ export function TaskInbox({
       setBatchSnoozeOpen(false);
       setBatchBusy(true);
       try {
-        const result = await batchChangeTaskWorkflow(targets, "snooze", {
-          snoozedUntil: untilMs,
-        });
+        const result = await batchChangeTaskWorkflowMultiHost(
+          targets,
+          "snooze",
+          resolveClient,
+          { snoozedUntil: untilMs },
+        );
         if (result.updated > 0) {
           const updatedIds = new Set(
             result.results
@@ -535,7 +617,11 @@ export function TaskInbox({
               time: untilLabel,
             }),
             async () => {
-              await batchChangeTaskWorkflow(applied, "unsnooze");
+              await batchChangeTaskWorkflowMultiHost(
+                applied,
+                "unsnooze",
+                resolveClient,
+              );
             },
           );
         }
@@ -550,7 +636,7 @@ export function TaskInbox({
         setBatchBusy(false);
       }
     },
-    [batchBusy, i18n.language, registerUndo, snoozeDateLabels, t],
+    [batchBusy, i18n.language, registerUndo, resolveClient, snoozeDateLabels, t],
   );
 
   const runBatchUnsnooze = useCallback(
@@ -558,7 +644,11 @@ export function TaskInbox({
       if (!targets.length || batchBusy) return;
       setBatchBusy(true);
       try {
-        const result = await batchChangeTaskWorkflow(targets, "unsnooze");
+        const result = await batchChangeTaskWorkflowMultiHost(
+          targets,
+          "unsnooze",
+          resolveClient,
+        );
         if (result.updated > 0) {
           setSelectedIds(new Set());
           toast(t("tasks.toast.unsnoozedCount", { count: result.updated }));
@@ -569,7 +659,7 @@ export function TaskInbox({
         setBatchBusy(false);
       }
     },
-    [batchBusy, t],
+    [batchBusy, resolveClient, t],
   );
 
   function toggleOne(id: string, checked: boolean, shiftKey: boolean) {
@@ -625,13 +715,13 @@ export function TaskInbox({
       if (key === "j") {
         event.preventDefault();
         const nextIndex = Math.min(filtered.length - 1, selectedIndex + 1);
-        if (filtered[nextIndex]) setSelectedId(filtered[nextIndex].id);
+        if (filtered[nextIndex]) setSelectedId(inboxTaskKey(filtered[nextIndex]));
         return;
       }
       if (key === "k") {
         event.preventDefault();
         const prevIndex = Math.max(0, selectedIndex - 1);
-        if (filtered[prevIndex]) setSelectedId(filtered[prevIndex].id);
+        if (filtered[prevIndex]) setSelectedId(inboxTaskKey(filtered[prevIndex]));
         return;
       }
       if (!activeTask) return;
@@ -1054,12 +1144,15 @@ export function TaskInbox({
           ) : (
             <ul className="task-inbox-items" role="list">
               {filtered.map((task) => {
+                const taskHost = resolveHost(task.hostId);
+                const key = inboxTaskKey(task);
                 const reason =
                   tab === "snoozed"
                     ? "snoozed"
                     : (taskInboxReason(task, requestRunIds, nowMs) ?? "review");
-                const isCurrent = task.id === activeTask?.id;
-                const isChecked = selectedIds.has(task.id);
+                const isCurrent =
+                  activeTask !== undefined && key === inboxTaskKey(activeTask);
+                const isChecked = selectedIds.has(key);
                 const preview =
                   tab === "snoozed" && task.snoozedUntil
                     ? t("tasks.snooze.untilLabel", {
@@ -1086,7 +1179,7 @@ export function TaskInbox({
                   (task.status === "unconfirmed" || reason === "snoozed");
                 return (
                   <li
-                    key={task.id}
+                    key={key}
                     className="task-inbox-row"
                     data-current={isCurrent || undefined}
                     data-checked={isChecked || undefined}
@@ -1102,7 +1195,7 @@ export function TaskInbox({
                       onCheckedChange={(value) => {
                         const shift = lastShiftRef.current;
                         lastShiftRef.current = false;
-                        toggleOne(task.id, value === true, shift);
+                        toggleOne(key, value === true, shift);
                       }}
                     />
                     <button
@@ -1110,7 +1203,7 @@ export function TaskInbox({
                       className="task-inbox-item"
                       aria-current={isCurrent ? "true" : undefined}
                       data-reason={reason}
-                      onClick={() => setSelectedId(task.id)}
+                      onClick={() => setSelectedId(key)}
                     >
                       <div className="task-inbox-item-top">
                         <span className="task-inbox-item-meta">
@@ -1121,7 +1214,7 @@ export function TaskInbox({
                             size={13}
                             className="shrink-0 opacity-80"
                           />
-                          {pendingDispatch?.entries.has(task.id) ? (
+                          {pendingDispatch?.hasPending(task) ? (
                             <span
                               className="task-status-chip"
                               data-status="running"
@@ -1146,6 +1239,11 @@ export function TaskInbox({
                                   : t("tasks.inboxReason." + reason)}
                             </span>
                           )}
+                          {showHostBadge && task.hostName && (
+                            <span className="task-list-tag task-host-tag shrink-0">
+                              {task.hostName}
+                            </span>
+                          )}
                           {task.deadline && reason !== "deadline" && (
                             <TaskDeadlineBadge
                               deadline={task.deadline}
@@ -1161,7 +1259,9 @@ export function TaskInbox({
                           )}
                         </span>
                         {task.agent ? (
-                          <AgentAvatar agent={task.agent} size="sm" />
+                          <HostProvider host={taskHost}>
+                            <AgentAvatar agent={task.agent} size="sm" />
+                          </HostProvider>
                         ) : (
                           <span
                             className="task-avatar-empty"
@@ -1266,84 +1366,141 @@ export function TaskInbox({
 
         <div className="task-inbox-detail-pane">
           {activeTask ? (
-            <BoardTaskDetail
-              key={activeTask.id}
-              embedded
-              target={activeTask}
-              agents={agents}
-              execution={executions.get(activeTask.id)}
-              workflow={workflows.get(activeTask.id)}
-              requests={requests}
-              agentMetrics={agentMetrics}
-              reminderSettings={reminderSettings}
-              nowMs={nowMs}
-              snoozeOpen={detailSnoozeOpen}
-              onSnoozeOpenChange={setDetailSnoozeOpen}
-              assignTriggerRef={assignTriggerRef}
-              onTriageAction={(action, meta) => {
-                if (
-                  action === "accept" ||
-                  action === "close" ||
-                  action === "snooze" ||
-                  action === "unsnooze" ||
-                  action === "delete" ||
-                  action === "complete" ||
-                  action === "enqueue"
-                ) {
-                  advancePast(activeTask.id);
-                }
-                if (action === "close") {
-                  undoRef.current = {
-                    expiresAt: Date.now() + 10_000,
-                    run: () => changeTaskWorkflow(activeTask, "reopen"),
-                  };
-                } else if (action === "accept") {
-                  undoRef.current = {
-                    expiresAt: Date.now() + 10_000,
-                    run: () => changeTaskWorkflow(activeTask, "unaccept"),
-                  };
-                } else if (action === "snooze") {
-                  const prev = meta?.previousSnoozedUntil;
-                  undoRef.current = {
-                    expiresAt: Date.now() + 10_000,
-                    run: () =>
-                      prev && prev > Date.now()
-                        ? changeTaskWorkflow(activeTask, "snooze", {
-                            snoozedUntil: prev,
-                          })
-                        : changeTaskWorkflow(activeTask, "unsnooze"),
-                  };
-                } else if (
-                  action === "unsnooze" &&
-                  meta?.previousSnoozedUntil &&
-                  meta.previousSnoozedUntil > Date.now()
-                ) {
-                  const prev = meta.previousSnoozedUntil;
-                  undoRef.current = {
-                    expiresAt: Date.now() + 10_000,
-                    run: () =>
-                      changeTaskWorkflow(activeTask, "snooze", {
-                        snoozedUntil: prev,
-                      }),
-                  };
-                }
-              }}
-              onPrev={
-                selectedIndex > 0
-                  ? () => setSelectedId(filtered[selectedIndex - 1].id)
-                  : undefined
-              }
-              onNext={
-                selectedIndex < filtered.length - 1
-                  ? () => setSelectedId(filtered[selectedIndex + 1].id)
-                  : undefined
-              }
-              onLocate={onLocate}
-              onOpenChat={onOpenChat}
-              onOpenAutomation={onOpenAutomation}
-              onOpenRun={onOpenRun}
-              onOpenOrigin={onOpenOrigin}
-            />
+            (() => {
+              const activeTaskHost = resolveHost(activeTask.hostId);
+              const activeHostData = hostDataById?.get(activeTaskHost.id);
+              const activeClient = activeTaskHost.client;
+              return (
+                <HostProvider host={activeTaskHost}>
+                  <BoardTaskDetail
+                    key={inboxTaskKey(activeTask)}
+                    embedded
+                    showHostBadge={showHostBadge}
+                    target={activeTask}
+                    agents={activeHostData?.agents ?? agents}
+                    execution={
+                      activeHostData?.executions.get(activeTask.id) ??
+                      executions.get(activeTask.id)
+                    }
+                    workflow={
+                      activeHostData?.workflows.get(activeTask.id) ??
+                      workflows.get(activeTask.id)
+                    }
+                    requests={activeHostData?.requests ?? requests}
+                    agentMetrics={activeHostData?.agentMetricsMap ?? agentMetrics}
+                    reminderSettings={
+                      activeHostData?.reminderSettings ?? reminderSettings
+                    }
+                    nowMs={nowMs}
+                    snoozeOpen={detailSnoozeOpen}
+                    onSnoozeOpenChange={setDetailSnoozeOpen}
+                    assignTriggerRef={assignTriggerRef}
+                    onTriageAction={(action, meta) => {
+                      if (
+                        action === "accept" ||
+                        action === "close" ||
+                        action === "snooze" ||
+                        action === "unsnooze" ||
+                        action === "delete" ||
+                        action === "complete" ||
+                        action === "enqueue"
+                      ) {
+                        advancePast(inboxTaskKey(activeTask));
+                      }
+                      if (action === "close") {
+                        undoRef.current = {
+                          expiresAt: Date.now() + 10_000,
+                          run: () =>
+                            changeTaskWorkflow(
+                              activeTask,
+                              "reopen",
+                              undefined,
+                              activeClient,
+                            ),
+                        };
+                      } else if (action === "accept") {
+                        undoRef.current = {
+                          expiresAt: Date.now() + 10_000,
+                          run: () =>
+                            changeTaskWorkflow(
+                              activeTask,
+                              "unaccept",
+                              undefined,
+                              activeClient,
+                            ),
+                        };
+                      } else if (action === "snooze") {
+                        const prev = meta?.previousSnoozedUntil;
+                        undoRef.current = {
+                          expiresAt: Date.now() + 10_000,
+                          run: () =>
+                            prev && prev > Date.now()
+                              ? changeTaskWorkflow(
+                                  activeTask,
+                                  "snooze",
+                                  { snoozedUntil: prev },
+                                  activeClient,
+                                )
+                              : changeTaskWorkflow(
+                                  activeTask,
+                                  "unsnooze",
+                                  undefined,
+                                  activeClient,
+                                ),
+                        };
+                      } else if (
+                        action === "unsnooze" &&
+                        meta?.previousSnoozedUntil &&
+                        meta.previousSnoozedUntil > Date.now()
+                      ) {
+                        const prev = meta.previousSnoozedUntil;
+                        undoRef.current = {
+                          expiresAt: Date.now() + 10_000,
+                          run: () =>
+                            changeTaskWorkflow(
+                              activeTask,
+                              "snooze",
+                              { snoozedUntil: prev },
+                              activeClient,
+                            ),
+                        };
+                      }
+                    }}
+                    onPrev={
+                      selectedIndex > 0
+                        ? () =>
+                            setSelectedId(
+                              inboxTaskKey(filtered[selectedIndex - 1]),
+                            )
+                        : undefined
+                    }
+                    onNext={
+                      selectedIndex < filtered.length - 1
+                        ? () =>
+                            setSelectedId(
+                              inboxTaskKey(filtered[selectedIndex + 1]),
+                            )
+                        : undefined
+                    }
+                    onLocate={(noteId, taskId) =>
+                      onLocate(activeTaskHost.id, noteId, taskId)
+                    }
+                    onOpenChat={(exec, title) =>
+                      onOpenChat(activeTaskHost.id, exec, title)
+                    }
+                    onOpenAutomation={(id) =>
+                      onOpenAutomation(id, activeTaskHost.id)
+                    }
+                    onOpenRun={(run, title, opts) =>
+                      onOpenRun(activeTaskHost.id, run, title, opts)
+                    }
+                    onOpenOrigin={(item) =>
+                      onOpenOrigin(activeTaskHost.id, item)
+                    }
+                  />
+                </HostProvider>
+              );
+            })()
           ) : (
             <div className="task-inbox-empty">
               <Empty>

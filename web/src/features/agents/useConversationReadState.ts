@@ -1,8 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { api, isPeerMode } from "@/api/client";
+import {
+  LOCAL_HOST_ID,
+  type HostId,
+  type HostRegistry,
+} from "@/api/hostContext";
 import type { Conversation } from "@/api/types.gen";
 
-const storageKey = "lever:read-sessions";
+const EMPTY_CURSORS: Record<string, number> = {};
+const DESKTOP_PRESENCE_HEARTBEAT_MS = 15_000;
+const DESKTOP_IDLE_CHECK_MS = 2 * 60 * 1000;
+const DESKTOP_ACTIVITY_THROTTLE_MS = 2_000;
 
 export function loadSessionCursors(key: string): Record<string, number> {
   try {
@@ -18,34 +25,88 @@ export function loadSessionCursors(key: string): Record<string, number> {
   }
 }
 
+function readStorageKey(hostId: HostId): string {
+  return hostId === LOCAL_HOST_ID
+    ? "lever:read-sessions"
+    : `lever:node:${hostId}:read-sessions`;
+}
+
+function saveHostCursors(hostId: HostId, cursors: Record<string, number>) {
+  try {
+    localStorage.setItem(readStorageKey(hostId), JSON.stringify(cursors));
+  } catch {
+    // Viewing a result still acknowledges it for this open window.
+  }
+}
+
 export function useConversationReadState(
-  conversations: Conversation[] | undefined,
-  onSessionsRead?: (ids: string[]) => void,
+  registry: HostRegistry,
+  onSessionsRead?: (hostId: HostId, ids: string[]) => void,
 ) {
-  const [cursors, setCursors] = useState(() => loadSessionCursors(storageKey));
-  const [legacy] = useState(() => loadSessionCursors("lever:read-chats"));
-  const cursorsRef = useRef(cursors);
-  cursorsRef.current = cursors;
-  const syncedRef = useRef<Record<string, number>>({});
+  const [cursorsByHost, setCursorsByHost] = useState<
+    Map<HostId, Record<string, number>>
+  >(() => {
+    const map = new Map<HostId, Record<string, number>>();
+    for (const host of registry.hosts) {
+      map.set(host.id, loadSessionCursors(readStorageKey(host.id)));
+    }
+    return map;
+  });
+  const [legacyLocal] = useState<Record<string, number>>(() =>
+    loadSessionCursors("lever:read-chats"),
+  );
+  const cursorsRef = useRef(cursorsByHost);
+  cursorsRef.current = cursorsByHost;
+  const registryRef = useRef(registry);
+  registryRef.current = registry;
+  const syncedRef = useRef<Map<HostId, Record<string, number>>>(new Map());
+  const hadKnownStateRef = useRef<Map<HostId, boolean>>(new Map());
   const onSessionsReadRef = useRef(onSessionsRead);
   onSessionsReadRef.current = onSessionsRead;
-  const hadKnownStateRef = useRef(
-    Object.keys(cursors).length > 0 || Object.keys(legacy).length > 0,
-  );
+
+  // Ensure newly connected hosts have their persisted read cursors loaded.
+  useEffect(() => {
+    setCursorsByHost((current) => {
+      let next = current;
+      for (const host of registry.hosts) {
+        if (!next.has(host.id)) {
+          if (next === current) next = new Map(current);
+          const loaded = loadSessionCursors(readStorageKey(host.id));
+          next.set(host.id, loaded);
+          hadKnownStateRef.current.set(
+            host.id,
+            Object.keys(loaded).length > 0 ||
+              (host.id === LOCAL_HOST_ID &&
+                Object.keys(legacyLocal).length > 0),
+          );
+        }
+      }
+      return next;
+    });
+  }, [registry.hosts, legacyLocal]);
 
   const pushReadMarks = useCallback(
-    (items: { sessionId: string; sequence: number }[]) => {
+    (hostId: HostId, items: { sessionId: string; sequence: number }[]) => {
+      const host = registryRef.current.getHost(hostId);
+      if (!host || !host.capabilities.online) return;
+      let synced = syncedRef.current.get(hostId);
+      if (!synced) {
+        synced = {};
+        syncedRef.current.set(hostId, synced);
+      }
       const pending: { sessionId: string; sequence: number }[] = [];
       for (const item of items) {
-        if (item.sequence <= (syncedRef.current[item.sessionId] ?? 0)) continue;
-        syncedRef.current[item.sessionId] = item.sequence;
+        if (item.sequence <= (synced[item.sessionId] ?? 0)) continue;
+        synced[item.sessionId] = item.sequence;
         pending.push(item);
       }
       if (!pending.length) return;
-      void api("/sessions/read", { items: pending }).catch(() => {
+      void host.api("/sessions/read", { items: pending }).catch(() => {
+        const currentSynced = syncedRef.current.get(hostId);
+        if (!currentSynced) return;
         for (const item of pending) {
-          if (syncedRef.current[item.sessionId] === item.sequence) {
-            delete syncedRef.current[item.sessionId];
+          if (currentSynced[item.sessionId] === item.sequence) {
+            delete currentSynced[item.sessionId];
           }
         }
       });
@@ -53,66 +114,88 @@ export function useConversationReadState(
     [],
   );
 
+  // Reconcile server readSequence across all hosts in the registry.
   useEffect(() => {
-    if (!conversations) return;
-    const newlyReadFromServer: string[] = [];
-    const hadKnownState = hadKnownStateRef.current;
-    for (const item of conversations) {
-      const prev =
-        cursors[item.id] ??
-        (cursors[item.id] === undefined ? (legacy[item.chatId] ?? 0) : 0);
-      const merged = Math.max(prev, item.readSequence ?? 0);
-      if (
-        hadKnownState &&
-        item.unreadSequence > 0 &&
-        prev < item.unreadSequence &&
-        merged >= item.unreadSequence
-      ) {
-        newlyReadFromServer.push(item.id);
-      }
-    }
-    setCursors((current) => {
-      let next = current;
-      for (const item of conversations) {
-        const merged = Math.max(
-          current[item.id] ?? 0,
-          current[item.id] === undefined ? (legacy[item.chatId] ?? 0) : 0,
-          item.readSequence ?? 0,
+    for (const host of registry.hosts) {
+      const conversations = registry.overviews.get(host.id)?.data?.conversations;
+      if (!conversations) continue;
+      const hostCursors = cursorsRef.current.get(host.id) ?? EMPTY_CURSORS;
+      const legacy = host.id === LOCAL_HOST_ID ? legacyLocal : EMPTY_CURSORS;
+      if (!hadKnownStateRef.current.has(host.id)) {
+        hadKnownStateRef.current.set(
+          host.id,
+          Object.keys(hostCursors).length > 0 || Object.keys(legacy).length > 0,
         );
-        if (merged > (next[item.id] ?? 0)) {
-          if (next === current) next = { ...current };
-          next[item.id] = merged;
+      }
+      const hadKnownState = hadKnownStateRef.current.get(host.id) ?? false;
+      const newlyReadFromServer: string[] = [];
+      let nextHostCursors = hostCursors;
+
+      for (const item of conversations) {
+        const prev =
+          hostCursors[item.id] ??
+          (hostCursors[item.id] === undefined ? (legacy[item.chatId] ?? 0) : 0);
+        const merged = Math.max(prev, item.readSequence ?? 0);
+        if (
+          hadKnownState &&
+          item.unreadSequence > 0 &&
+          prev < item.unreadSequence &&
+          merged >= item.unreadSequence
+        ) {
+          newlyReadFromServer.push(item.id);
+        }
+        if (merged > (nextHostCursors[item.id] ?? 0)) {
+          if (nextHostCursors === hostCursors) {
+            nextHostCursors = { ...hostCursors };
+          }
+          nextHostCursors[item.id] = merged;
         }
       }
-      return next;
-    });
-    if (conversations.length > 0) {
-      hadKnownStateRef.current = true;
-    }
-    if (newlyReadFromServer.length) {
-      onSessionsReadRef.current?.(newlyReadFromServer);
-    }
-    const toSync: { sessionId: string; sequence: number }[] = [];
-    for (const item of conversations) {
-      const serverSeq = item.readSequence ?? 0;
-      if (serverSeq > (syncedRef.current[item.id] ?? 0)) {
-        syncedRef.current[item.id] = serverSeq;
-      }
-      const localSeq = cursors[item.id] ?? legacy[item.chatId] ?? 0;
-      const target = Math.min(localSeq, item.unreadSequence);
-      if (target > serverSeq && target > (syncedRef.current[item.id] ?? 0)) {
-        toSync.push({ sessionId: item.id, sequence: target });
-      }
-    }
-    if (toSync.length) pushReadMarks(toSync);
-  }, [conversations, cursors, legacy, pushReadMarks]);
 
-  const [focused, setFocused] = useState(
+      if (nextHostCursors !== hostCursors) {
+        saveHostCursors(host.id, nextHostCursors);
+        setCursorsByHost((current) => {
+          const copy = new Map(current);
+          copy.set(host.id, nextHostCursors);
+          return copy;
+        });
+      }
+      if (conversations.length > 0) {
+        hadKnownStateRef.current.set(host.id, true);
+      }
+      if (newlyReadFromServer.length) {
+        onSessionsReadRef.current?.(host.id, newlyReadFromServer);
+      }
+
+      let synced = syncedRef.current.get(host.id);
+      if (!synced) {
+        synced = {};
+        syncedRef.current.set(host.id, synced);
+      }
+      const toSync: { sessionId: string; sequence: number }[] = [];
+      for (const item of conversations) {
+        const serverSeq = item.readSequence ?? 0;
+        if (serverSeq > (synced[item.id] ?? 0)) {
+          synced[item.id] = serverSeq;
+        }
+        const localSeq = nextHostCursors[item.id] ?? legacy[item.chatId] ?? 0;
+        const target = Math.min(localSeq, item.unreadSequence);
+        if (target > serverSeq && target > (synced[item.id] ?? 0)) {
+          toSync.push({ sessionId: item.id, sequence: target });
+        }
+      }
+      if (toSync.length) pushReadMarks(host.id, toSync);
+    }
+  }, [registry.hosts, registry.overviews, legacyLocal, pushReadMarks]);
+
+  const [windowFocused, setWindowFocused] = useState(
     () => document.visibilityState === "visible" && document.hasFocus(),
   );
   useEffect(() => {
     const update = () =>
-      setFocused(document.visibilityState === "visible" && document.hasFocus());
+      setWindowFocused(
+        document.visibilityState === "visible" && document.hasFocus(),
+      );
     document.addEventListener("visibilitychange", update);
     window.addEventListener("focus", update);
     window.addEventListener("blur", update);
@@ -122,44 +205,123 @@ export function useConversationReadState(
       window.removeEventListener("blur", update);
     };
   }, []);
+
+  // Desktop presence heartbeat stays continuously active whenever Desktop is open,
+  // regardless of whether the user is viewing a local or remote Agent.
+  const hasLocalDesktopHost = registry.localHost !== null;
+  const [hostActive, setHostActive] = useState(true);
+  const [localIdle, setLocalIdle] = useState(false);
   useEffect(() => {
-    if (isPeerMode()) return;
+    if (!hasLocalDesktopHost) {
+      setHostActive(true);
+      setLocalIdle(false);
+      return;
+    }
+    let disposed = false;
+    let hostActiveLatest = true;
+    let lastWakeSyncAt = 0;
+    let lastActivityResetAt = 0;
+    let idleTimer: number | undefined;
+
     const reportPresence = (active: boolean, keepalive = false) => {
+      if (!active && !disposed) {
+        hostActiveLatest = false;
+        setHostActive(false);
+      }
       void fetch("/api/desktop/presence", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ active }),
         keepalive,
-      }).catch(() => undefined);
+      })
+        .then((res) => (keepalive || !res.ok ? null : res.json()))
+        .then((data: { active?: boolean } | null) => {
+          if (disposed || typeof data?.active !== "boolean") return;
+          hostActiveLatest = data.active;
+          setHostActive(data.active);
+        })
+        .catch(() => undefined);
     };
-    const syncVisibility = () =>
-      reportPresence(document.visibilityState === "visible");
+
+    const armIdleTimer = () => {
+      if (idleTimer !== undefined) window.clearTimeout(idleTimer);
+      idleTimer = window.setTimeout(() => {
+        if (disposed) return;
+        setLocalIdle(true);
+        if (document.visibilityState === "visible") {
+          reportPresence(true);
+        }
+      }, DESKTOP_IDLE_CHECK_MS);
+    };
+
+    const onLocalInteraction = () => {
+      const now = Date.now();
+      if (now - lastActivityResetAt >= DESKTOP_ACTIVITY_THROTTLE_MS) {
+        lastActivityResetAt = now;
+        setLocalIdle(false);
+        armIdleTimer();
+      }
+      if (
+        !hostActiveLatest &&
+        document.visibilityState === "visible" &&
+        now - lastWakeSyncAt >= DESKTOP_ACTIVITY_THROTTLE_MS
+      ) {
+        lastWakeSyncAt = now;
+        reportPresence(true);
+      }
+    };
+
+    const syncVisibility = () => {
+      const visible = document.visibilityState === "visible";
+      if (visible) {
+        setLocalIdle(false);
+        armIdleTimer();
+      } else if (idleTimer !== undefined) {
+        window.clearTimeout(idleTimer);
+        idleTimer = undefined;
+      }
+      reportPresence(visible);
+    };
     const onHide = () => reportPresence(false, true);
+
     syncVisibility();
     const timer = window.setInterval(() => {
       if (document.visibilityState === "visible") {
         reportPresence(true);
       }
-    }, 20_000);
+    }, DESKTOP_PRESENCE_HEARTBEAT_MS);
     document.addEventListener("visibilitychange", syncVisibility);
     window.addEventListener("pagehide", onHide);
+    window.addEventListener("focus", onLocalInteraction);
+    window.addEventListener("pointerdown", onLocalInteraction, {
+      passive: true,
+    });
+    window.addEventListener("pointermove", onLocalInteraction, {
+      passive: true,
+    });
+    window.addEventListener("keydown", onLocalInteraction, { passive: true });
+    window.addEventListener("wheel", onLocalInteraction, { passive: true });
     return () => {
+      disposed = true;
+      if (idleTimer !== undefined) window.clearTimeout(idleTimer);
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", syncVisibility);
       window.removeEventListener("pagehide", onHide);
+      window.removeEventListener("focus", onLocalInteraction);
+      window.removeEventListener("pointerdown", onLocalInteraction);
+      window.removeEventListener("pointermove", onLocalInteraction);
+      window.removeEventListener("keydown", onLocalInteraction);
+      window.removeEventListener("wheel", onLocalInteraction);
       onHide();
     };
-  }, []);
-  useEffect(() => {
-    try {
-      localStorage.setItem(storageKey, JSON.stringify(cursors));
-    } catch {
-      // Viewing a result still acknowledges it for this open window.
-    }
-  }, [cursors]);
+  }, [hasLocalDesktopHost]);
+
+  const focused =
+    windowFocused && (!hasLocalDesktopHost || hostActive || !localIdle);
+
   const markConversationsRead = useCallback(
-    (items: Pick<Conversation, "id" | "unreadSequence">[]) => {
-      const currentCursors = cursorsRef.current;
+    (hostId: HostId, items: Pick<Conversation, "id" | "unreadSequence">[]) => {
+      const currentCursors = cursorsRef.current.get(hostId) ?? EMPTY_CURSORS;
       const syncItems: { sessionId: string; sequence: number }[] = [];
       const newlyRead: string[] = [];
       for (const { id, unreadSequence } of items) {
@@ -170,49 +332,69 @@ export function useConversationReadState(
           newlyRead.push(id);
         }
       }
-      setCursors((current) => {
-        let next = current;
+      setCursorsByHost((current) => {
+        const hostCurrent = current.get(hostId) ?? EMPTY_CURSORS;
+        let nextHost = hostCurrent;
         for (const { id, unreadSequence } of items) {
-          if (unreadSequence <= (next[id] ?? 0)) continue;
-          if (next === current) next = { ...current };
-          next[id] = unreadSequence;
+          if (unreadSequence <= (nextHost[id] ?? 0)) continue;
+          if (nextHost === hostCurrent) nextHost = { ...hostCurrent };
+          nextHost[id] = unreadSequence;
         }
-        return next;
+        if (nextHost === hostCurrent) return current;
+        saveHostCursors(hostId, nextHost);
+        const copy = new Map(current);
+        copy.set(hostId, nextHost);
+        return copy;
       });
-      if (newlyRead.length) onSessionsReadRef.current?.(newlyRead);
-      if (syncItems.length) pushReadMarks(syncItems);
+      if (newlyRead.length) onSessionsReadRef.current?.(hostId, newlyRead);
+      if (syncItems.length) pushReadMarks(hostId, syncItems);
     },
     [pushReadMarks],
   );
+
   const markRead = useCallback(
-    (id: string, unreadSequence: number) =>
-      markConversationsRead([{ id, unreadSequence }]),
+    (hostId: HostId, id: string, unreadSequence: number) =>
+      markConversationsRead(hostId, [{ id, unreadSequence }]),
     [markConversationsRead],
   );
-  const prevCursorsRef = useRef<Record<string, number>>({});
-  const mergedCursors = useMemo(() => {
-    const next: Record<string, number> = {};
-    const list = conversations ?? [];
-    for (const item of list) {
-      next[item.id] = Math.max(
-        item.readSequence ?? 0,
-        cursors[item.id] ?? legacy[item.chatId] ?? 0,
-      );
+
+  const prevMergedRef = useRef<Map<HostId, Record<string, number>>>(new Map());
+  const mergedByHost = useMemo(() => {
+    const result = new Map<HostId, Record<string, number>>();
+    for (const host of registry.hosts) {
+      const list = registry.overviews.get(host.id)?.data?.conversations ?? [];
+      const local = cursorsByHost.get(host.id) ?? EMPTY_CURSORS;
+      const legacy = host.id === LOCAL_HOST_ID ? legacyLocal : EMPTY_CURSORS;
+      const next: Record<string, number> = {};
+      for (const item of list) {
+        next[item.id] = Math.max(
+          item.readSequence ?? 0,
+          local[item.id] ?? legacy[item.chatId] ?? 0,
+        );
+      }
+      const prev = prevMergedRef.current.get(host.id);
+      if (
+        prev &&
+        Object.keys(prev).length === Object.keys(next).length &&
+        Object.keys(next).every((id) => prev[id] === next[id])
+      ) {
+        result.set(host.id, prev);
+      } else {
+        result.set(host.id, next);
+      }
     }
-    const prev = prevCursorsRef.current;
-    const prevKeys = Object.keys(prev);
-    const nextKeys = Object.keys(next);
-    if (
-      prevKeys.length === nextKeys.length &&
-      nextKeys.every((id) => prev[id] === next[id])
-    ) {
-      return prev;
-    }
-    prevCursorsRef.current = next;
-    return next;
-  }, [conversations, cursors, legacy]);
+    prevMergedRef.current = result;
+    return result;
+  }, [registry.hosts, registry.overviews, cursorsByHost, legacyLocal]);
+
+  const getCursors = useCallback(
+    (hostId: HostId) => mergedByHost.get(hostId) ?? EMPTY_CURSORS,
+    [mergedByHost],
+  );
+
   return {
-    cursors: mergedCursors,
+    cursorsByHost: mergedByHost,
+    getCursors,
     focused,
     markRead,
     markConversationsRead,

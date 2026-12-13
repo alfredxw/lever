@@ -16,13 +16,10 @@ import { toast } from "sonner";
 import type RFB from "@novnc/novnc";
 import {
   APIError,
-  api,
-  apiUrl,
   createApiWebSocket,
-  getPeerNode,
   hasApiWebSocketFactory,
-  isPeerMode,
 } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import type { ScreenShareStatus } from "@/api/types.gen";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -35,7 +32,7 @@ type ConnectionState =
   | "connected"
   | "disconnected";
 
-function screenWebSocketURL(port: number): string {
+function screenWebSocketURL(apiUrl: (path: string) => string, port: number): string {
   const raw = apiUrl(`/ports/${port}/connect`);
   const url = new URL(raw, window.location.origin);
   url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
@@ -52,8 +49,9 @@ export default function ScreenSharePanel({
   headerStart?: ReactNode;
 }) {
   const { t } = useTranslation();
-  const peer = isPeerMode();
-  const peerNodeId = getPeerNode()?.nodeId ?? "local";
+  const host = useHost();
+  const peer = host.isRemote;
+  const peerNodeId = host.id;
 
   const [connState, setConnState] = useState<ConnectionState>("idle");
   const [desktopName, setDesktopName] = useState("");
@@ -85,7 +83,7 @@ export default function ScreenSharePanel({
 
   const statusQuery = useQuery({
     queryKey: ["screen-share", peerNodeId],
-    queryFn: () => api<ScreenShareStatus>("/screen-share"),
+    queryFn: ({ signal }) => host.api<ScreenShareStatus>("/screen-share", undefined, undefined, signal),
     enabled: visible,
     refetchInterval: visible && connState !== "connected" ? 10_000 : false,
     retry: false,
@@ -145,7 +143,7 @@ export default function ScreenSharePanel({
       try {
         const { default: RFBClient } = await import("@novnc/novnc");
         if (cancelled || !containerRef.current) return;
-        const wsUrl = screenWebSocketURL(targetPort);
+        const wsUrl = screenWebSocketURL(host.apiUrl, targetPort);
         const rfb = new RFBClient(
           containerRef.current,
           hasApiWebSocketFactory() ? createApiWebSocket(wsUrl) : wsUrl,
@@ -226,7 +224,7 @@ export default function ScreenSharePanel({
         }
       }
     };
-  }, [visible, ready, wantConnect, sessionKey, targetPort, peerNodeId, t]);
+  }, [visible, ready, wantConnect, sessionKey, targetPort, peerNodeId, host, t]);
 
   const handlePasteClipboard = useCallback(async () => {
     const rfb = rfbRef.current;

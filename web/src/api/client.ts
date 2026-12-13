@@ -21,18 +21,17 @@ import type {
 import { applyRunProgress, progressHistory, progressRuns } from "./runProgress.ts";
 import { subscribeChannel } from "./realtime.ts";
 import {
-  apiBaseUrl,
-  apiUrl,
-  getPeerNode,
-  isPeerMode,
+  clearPeerCache,
   peerApi,
+  peerApiBaseUrl,
+  peerApiUrl,
   peerRealtimeConfig,
-  setPeerNode,
   type PeerNodeConfig,
+  type PeerRealtimeConfig,
 } from "./peerTransport.ts";
 
-export { apiBaseUrl, apiUrl, getPeerNode, isPeerMode, setPeerNode };
-export type { PeerNodeConfig };
+export { clearPeerCache, peerApiBaseUrl, peerApiUrl, peerRealtimeConfig };
+export type { PeerNodeConfig, PeerRealtimeConfig };
 
 // Native windows can regain focus without changing document visibility.
 // Queries still opt into refresh through refetchOnWindowFocus.
@@ -47,18 +46,43 @@ focusManager.setEventListener((onFocus) => {
   };
 });
 
-export const queryClient = new QueryClient({
+export const createQueryClient = () => new QueryClient({
   defaultOptions: {
     queries: { retry: 1, staleTime: 10_000, refetchOnWindowFocus: false },
     mutations: { retry: false },
   },
 });
 
-export function resetTaskNotes() {
-  void queryClient.resetQueries({ queryKey: ["task-notes"] });
-  void queryClient.resetQueries({ queryKey: ["task-note"] });
-  void queryClient.invalidateQueries({ queryKey: ["task-bookmark-note"] });
-  void queryClient.invalidateQueries({ queryKey: ["issues"] });
+// Immutable local desktop QueryClient. Remote hosts own isolated QueryClients
+// registered via registerClientPeer(), with zero global mutable active-peer state.
+export const localQueryClient = createQueryClient();
+export const queryClient = localQueryClient;
+
+const clientPeers = new WeakMap<QueryClient, PeerNodeConfig | null>();
+export function registerClientPeer(
+  client: QueryClient,
+  peer: PeerNodeConfig | null,
+) {
+  clientPeers.set(client, peer);
+}
+
+export function getClientPeer(client: QueryClient): PeerNodeConfig | null {
+  return clientPeers.get(client) ?? null;
+}
+
+export function clientApiBaseUrl(client: QueryClient): string {
+  return peerApiBaseUrl(getClientPeer(client));
+}
+
+export function clientApiUrl(client: QueryClient, path: string): string {
+  return peerApiUrl(getClientPeer(client), path);
+}
+
+export function resetTaskNotes(client: QueryClient = localQueryClient) {
+  void client.resetQueries({ queryKey: ["task-notes"] });
+  void client.resetQueries({ queryKey: ["task-note"] });
+  void client.invalidateQueries({ queryKey: ["task-bookmark-note"] });
+  void client.invalidateQueries({ queryKey: ["issues"] });
 }
 
 export class APIError extends Error {
@@ -230,17 +254,35 @@ export async function localApi<T>(
   return rawApi<T>(path, body, method, signal);
 }
 
+export async function clientApi<T>(
+  client: QueryClient,
+  path: string,
+  body?: unknown,
+  method?: string,
+  signal?: AbortSignal,
+): Promise<T> {
+  const peer = getClientPeer(client);
+  if (peer) {
+    return peerApi<T>(peer, path, body, method, signal, rawApi, client);
+  }
+  return rawApi<T>(path, body, method, signal);
+}
+
 export async function api<T>(
   path: string,
   body?: unknown,
   method?: string,
   signal?: AbortSignal,
 ): Promise<T> {
-  const peer = getPeerNode();
-  if (peer) {
-    return peerApi<T>(peer, path, body, method, signal, rawApi, queryClient);
-  }
   return rawApi<T>(path, body, method, signal);
+}
+
+export function apiBaseUrl(): string {
+  return "/api";
+}
+
+export function apiUrl(path: string): string {
+  return `/api${path}`;
 }
 
 export async function pair() {
@@ -299,6 +341,7 @@ export function updateHistoryRequest<
 // In-place history patches do not advance page.cursor, so preserve query
 // freshness and invalidation state until a real snapshot refetch completes.
 function patchHistoryQueries<T>(
+  queryClient: QueryClient,
   queryKey: readonly unknown[],
   updater: (old: T | undefined) => T | undefined,
 ) {
@@ -320,6 +363,7 @@ function patchHistoryQueries<T>(
 }
 
 function hasStaleCachedCursor(
+  queryClient: QueryClient,
   queryKey: readonly unknown[],
   unreadSequence: number,
 ) {
@@ -339,13 +383,16 @@ function hasStaleCachedCursor(
     });
 }
 
-export const fetchLocalOverview = (context?: { signal?: AbortSignal }) =>
-  api<Overview>(
+export function fetchLocalOverview(context?: { signal?: AbortSignal; client?: QueryClient }) {
+  const client = context?.client ?? localQueryClient;
+  return clientApi<Overview>(
+    client,
     "/overview?scope=local&toolOutput=lazy",
     undefined,
-    undefined,
+    "GET",
     context?.signal,
   );
+}
 
 function sameConversation(a: Conversation, b: Conversation) {
   return (
@@ -370,8 +417,13 @@ function sameConversation(a: Conversation, b: Conversation) {
   );
 }
 
-export function connectEvents(_after: number, onEvent?: (event: Event) => void) {
-  const rt = peerRealtimeConfig();
+export function connectEvents(
+  _after: number,
+  onEvent?: (event: Event) => void,
+  device = { client: localQueryClient, peer: getClientPeer(localQueryClient) },
+) {
+  const { client: queryClient, peer } = device;
+  const rt = peerRealtimeConfig(peer);
 
   const applyProgressImmediate = (events: Iterable<Event>) => {
     notifyManager.batch(() => {
@@ -394,14 +446,17 @@ export function connectEvents(_after: number, onEvent?: (event: Event) => void) 
           prevOverviewQuery.setState({ isInvalidated: true });
         }
         patchHistoryQueries<InfiniteData<ChatView>>(
+          queryClient,
           ["chat", event.chatId],
           (old) => progressHistory(old, event),
         );
         patchHistoryQueries<InfiniteData<AgentTopicsView>>(
-          ["agent-topics"],
+          queryClient,
+          event.agentId ? ["agent-topics", event.agentId] : ["agent-topics"],
           (old) => progressHistory(old, event),
         );
         patchHistoryQueries<InfiniteData<SessionRuns>>(
+          queryClient,
           ["session", event.sessionId, "runs"],
           (old) => progressHistory(old, event),
         );
@@ -579,7 +634,7 @@ export function connectEvents(_after: number, onEvent?: (event: Event) => void) 
   const handleEvent = (event: Event) => {
     if (!event || typeof event !== "object") return;
     if (event.type === "run-progress") {
-      applyProgress(event);
+      applyProgress(peer ? { ...event, nodeId: peer.nodeId } : event);
       return;
     }
     if (event.type === "reset") {
@@ -611,6 +666,10 @@ export function connectEvents(_after: number, onEvent?: (event: Event) => void) 
         const nextSeq = sameEpoch
           ? Math.max(prev.seq, event.sequence)
           : event.sequence;
+        if (!seenSeq.has(key) && seenSeq.size >= 512) {
+          const oldest = seenSeq.keys().next().value;
+          if (oldest !== undefined) seenSeq.delete(oldest);
+        }
         seenSeq.set(key, { epoch: epoch || prev?.epoch || "", seq: nextSeq });
       }
     }
@@ -806,6 +865,7 @@ export function connectEvents(_after: number, onEvent?: (event: Event) => void) 
     }
     if (event.type === "automations" || event.type === "automation-runs") {
       void queryClient.invalidateQueries({ queryKey: ["automations"] });
+      void queryClient.invalidateQueries({ queryKey: ["automation-snapshot"] });
       if (event.type === "automation-runs") {
         void queryClient.invalidateQueries({ queryKey: ["automation-runs"] });
         void queryClient.invalidateQueries({ queryKey: ["issues"] });
@@ -833,7 +893,7 @@ export function connectEvents(_after: number, onEvent?: (event: Event) => void) 
       return;
     }
     if (event.type === "task-notes-directory") {
-      resetTaskNotes();
+      resetTaskNotes(queryClient);
       void queryClient.invalidateQueries({
         queryKey: ["task-notes-directory"],
       });
@@ -981,14 +1041,17 @@ export function connectEvents(_after: number, onEvent?: (event: Event) => void) 
         return { ...old, runs };
       });
       patchHistoryQueries<InfiniteData<ChatView>>(
+        queryClient,
         ["chat", run.chatId],
         (old) => updateHistoryRun(old, run),
       );
       patchHistoryQueries<InfiniteData<AgentTopicsView>>(
+        queryClient,
         ["agent-topics", run.agentId],
         (old) => updateHistoryRun(old, run),
       );
       patchHistoryQueries<InfiniteData<SessionRuns>>(
+        queryClient,
         ["session", run.sessionId, "runs"],
         (old) => updateHistoryRun(old, run),
       );
@@ -1035,14 +1098,17 @@ export function connectEvents(_after: number, onEvent?: (event: Event) => void) 
           },
       );
       patchHistoryQueries<InfiniteData<ChatView>>(
+        queryClient,
         ["chat", request.chatId],
         (old) => updateHistoryRequest(old, request),
       );
       patchHistoryQueries<InfiniteData<AgentTopicsView>>(
+        queryClient,
         ["agent-topics"],
         (old) => updateHistoryRequest(old, request),
       );
       patchHistoryQueries<InfiniteData<SessionRuns>>(
+        queryClient,
         ["session", request.sessionId, "runs"],
         (old) => updateHistoryRequest(old, request),
       );
@@ -1220,7 +1286,7 @@ export function connectEvents(_after: number, onEvent?: (event: Event) => void) 
                 : undefined;
           if (
             historyKey &&
-            hasStaleCachedCursor(historyKey, conversation.unreadSequence)
+            hasStaleCachedCursor(queryClient, historyKey, conversation.unreadSequence)
           ) {
             void queryClient.invalidateQueries({
               queryKey:
@@ -1267,10 +1333,19 @@ export function connectEvents(_after: number, onEvent?: (event: Event) => void) 
     });
   };
 
+  let gapInvalidationScheduled = false;
   const invalidateAll = () => {
-    void queryClient.invalidateQueries();
+    if (gapInvalidationScheduled || closed) return;
+    gapInvalidationScheduled = true;
+    queueMicrotask(() => {
+      gapInvalidationScheduled = false;
+      if (!closed) {
+        void queryClient.invalidateQueries();
+      }
+    });
   };
 
+  const connectStartedAt = Date.now();
   let overviewInitialSubDone = false;
   let overviewSubAt = 0;
   const unsubOverview = subscribeChannel<Event>(rt.wsPath, rt.overviewChannel, {
@@ -1280,18 +1355,31 @@ export function connectEvents(_after: number, onEvent?: (event: Event) => void) 
       if (wasRecovering || overviewInitialSubDone) return;
       overviewInitialSubDone = true;
       overviewSubAt = Date.now();
-      // If overview finished fetching before the WS subscription became active,
-      // run one background revalidation to close any initial bootstrap gap.
-      const state = queryClient.getQueryState(["overview"]);
+      // Close any bootstrap gap if overview was fetched before connectEvents
+      // started (e.g. stale pre-seed or offline resume) or has an active run,
+      // while avoiding a redundant 2nd full SQLite dump for idle hosts on cold start.
+      const state = queryClient.getQueryState<Overview>(["overview"]);
       if (state && state.dataUpdatedAt > 0) {
-        invalidateOverview(true);
+        const hasActiveRun = Boolean(
+          state.data?.runs?.some((run) => active(run.status)),
+        );
+        const needsRevalidate =
+          state.isInvalidated ||
+          hasActiveRun ||
+          state.dataUpdatedAt < connectStartedAt;
+        if (needsRevalidate) {
+          invalidateOverview(true);
+        }
       }
     },
   });
-  const unsubWorks = subscribeChannel<Event>(rt.wsPath, rt.worksChannel, {
-    onMessage: handleEvent,
-    onGap: invalidateAll,
-  });
+  const subscribeWorks = peer?.node?.accessLevel !== "chat";
+  const unsubWorks = subscribeWorks
+    ? subscribeChannel<Event>(rt.wsPath, rt.worksChannel, {
+        onMessage: handleEvent,
+        onGap: invalidateAll,
+      })
+    : () => {};
 
   // Automatically subscribe/unsubscribe active ["chat", chatId] channels over
   // the exact same multiplexed Centrifuge WebSocket. Keep inactive chat
@@ -1390,7 +1478,7 @@ export function connectEvents(_after: number, onEvent?: (event: Event) => void) 
                 state.dataUpdatedAt < overviewSubAt ||
                 state.isInvalidated ||
                 hasActiveRun ||
-                hasStaleCachedCursor(["chat", chatId], maxUnread);
+                hasStaleCachedCursor(queryClient, ["chat", chatId], maxUnread);
               if (needsRevalidate) {
                 void queryClient.invalidateQueries({
                   queryKey: ["chat", chatId],

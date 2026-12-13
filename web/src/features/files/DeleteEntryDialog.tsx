@@ -11,6 +11,7 @@ import {
 } from "@/components/ui/dialog";
 import { ErrorNotice } from "@/components/common";
 import type { DirectorySelection } from "./filePaths";
+import { useHost } from "@/api/hostContext";
 import { changeEntry } from "./fileOperations";
 import { useFileSource } from "./fileSource";
 
@@ -22,9 +23,10 @@ export function DeleteEntryDialog({
   onClose: () => void;
 }) {
   const { t } = useTranslation();
+  const host = useHost();
   const source = useFileSource();
   const remove = useMutation({
-    mutationFn: () => changeEntry(source, target, "delete"),
+    mutationFn: () => changeEntry(source, target, "delete", undefined, host.client),
     onSuccess: onClose,
   });
   return (

@@ -1,5 +1,6 @@
 import { lazy, Suspense, useState, type CSSProperties } from "react";
 import { apiUrl } from "@/api/client";
+import { useHost, useOptionalHostRegistry } from "@/api/hostContext";
 import { useResolvedApiUrl } from "@/api/mediaUrl";
 import { StarterAvatarPreset, type Agent, type Avatar } from "@/api/types.gen";
 import { initials } from "@/components/common";
@@ -21,6 +22,7 @@ export function avatarImageSrc(
   avatar?: Avatar,
   nodeId?: string,
   local = false,
+  resolveApiUrl: (path: string) => string = apiUrl,
 ) {
   if (!avatar) return undefined;
   if (avatar.kind === "image" && avatarImageIdPattern.test(avatar.value)) {
@@ -30,28 +32,47 @@ export function avatarImageSrc(
     if (nodeId) {
       return `/api/nodes/${encodeURIComponent(nodeId)}/avatars/${avatar.value}`;
     }
-    return apiUrl(`/avatars/${avatar.value}`);
+    return resolveApiUrl(`/avatars/${avatar.value}`);
   }
   if (avatar.kind === "preset" && avatar.value === StarterAvatarPreset)
     return leverIcon;
   return undefined;
 }
 
-export function AgentAvatar({
+function AgentImageAvatar({
   agent,
   nodeId,
-  local = false,
-  size = "default",
+  local,
+  size,
 }: {
   agent: Pick<Agent, "id" | "name" | "avatar">;
   nodeId?: string;
-  local?: boolean;
-  size?: "default" | "sm" | "xs";
+  local: boolean;
+  size: "default" | "sm" | "xs";
 }) {
+  const host = useHost();
+  const registry = useOptionalHostRegistry();
   const { avatar } = agent;
-  const imageSrc = useResolvedApiUrl(avatarImageSrc(avatar, nodeId, local));
+  const targetHost = !local && nodeId ? registry?.getHost(nodeId) : undefined;
+  const rawSrc = targetHost
+    ? avatarImageSrc(avatar, undefined, false, targetHost.apiUrl)
+    : avatarImageSrc(avatar, nodeId, local, host.apiUrl);
+  const imageSrc = useResolvedApiUrl(rawSrc);
   const [failedSrc, setFailedSrc] = useState<string>();
   const showImage = !!imageSrc && failedSrc !== imageSrc;
+  return renderAvatarBody(agent, size, showImage ? imageSrc : undefined, () =>
+    setFailedSrc(imageSrc),
+  );
+}
+
+function renderAvatarBody(
+  agent: Pick<Agent, "id" | "name" | "avatar">,
+  size: "default" | "sm" | "xs",
+  imageSrc?: string,
+  onImageError?: () => void,
+) {
+  const { avatar } = agent;
+  const showImage = Boolean(imageSrc);
   const effectiveAvatar =
     !showImage && avatar?.kind === "image" && avatar.source
       ? {
@@ -102,7 +123,7 @@ export function AgentAvatar({
           alt=""
           draggable={false}
           className="agent-avatar-image"
-          onError={() => setFailedSrc(imageSrc)}
+          onError={onImageError}
         />
       ) : DirectIcon ? (
         <DirectIcon strokeWidth={1.9} />
@@ -115,4 +136,28 @@ export function AgentAvatar({
       )}
     </span>
   );
+}
+
+export function AgentAvatar({
+  agent,
+  nodeId,
+  local = false,
+  size = "default",
+}: {
+  agent: Pick<Agent, "id" | "name" | "avatar">;
+  nodeId?: string;
+  local?: boolean;
+  size?: "default" | "sm" | "xs";
+}) {
+  const { avatar } = agent;
+  if (avatar?.kind === "image" && avatarImageIdPattern.test(avatar.value)) {
+    return (
+      <AgentImageAvatar agent={agent} nodeId={nodeId} local={local} size={size} />
+    );
+  }
+  const presetSrc =
+    avatar?.kind === "preset" && avatar.value === StarterAvatarPreset
+      ? leverIcon
+      : undefined;
+  return renderAvatarBody(agent, size, presetSrc);
 }

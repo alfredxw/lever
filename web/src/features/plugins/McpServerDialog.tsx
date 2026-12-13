@@ -1,5 +1,5 @@
 import { useEffect, useId, useMemo, useState, type ClipboardEvent } from "react";
-import { useMutation } from "@tanstack/react-query";
+import { useMutation, type QueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import {
   AlertCircle,
@@ -28,7 +28,8 @@ import type {
   Overview,
   ProviderInfo,
 } from "@/api/types.gen";
-import { api, queryClient } from "@/api/client";
+import { clientApi } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import { ErrorNotice } from "@/components/common";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -127,11 +128,13 @@ async function syncAgentServerAssignments({
   activeAgents,
   desiredAgentIds,
   initialAgentIds,
+  queryClient,
 }: {
   serverIds: string[];
   activeAgents: Agent[];
   desiredAgentIds: ReadonlySet<string>;
   initialAgentIds?: ReadonlySet<string>;
+  queryClient: QueryClient;
 }): Promise<Agent[]> {
   if (!serverIds.length) return [];
   const updated: Agent[] = [];
@@ -143,7 +146,8 @@ async function syncAgentServerAssignments({
     const next = want
       ? [...current, ...serverIds.filter((sid) => !current.includes(sid))]
       : current.filter((sid) => !serverIds.includes(sid));
-    const saved = await api<Agent>(
+    const saved = await clientApi<Agent>(
+      queryClient,
       `/agents/${encodeURIComponent(agent.id)}`,
       {
         ...agent,
@@ -172,8 +176,8 @@ async function syncAgentServerAssignments({
   return updated;
 }
 
-function triggerBackgroundProbe(serverId: string) {
-  void probeMcpServer(serverId)
+function triggerBackgroundProbe(serverId: string, queryClient: QueryClient) {
+  void probeMcpServer(serverId, queryClient)
     .then((probed) => {
       queryClient.setQueryData<MCPServer[]>(mcpServersQuery.queryKey, (prev) =>
         prev?.map((item) => (item.id === probed.id ? probed : item)),
@@ -203,6 +207,8 @@ export function McpServerDialog({
   onSaved?: (server: MCPServer) => void;
 }) {
   const { t } = useTranslation();
+  const host = useHost();
+  const queryClient = host.client;
   const baseId = useId();
   const isEditing = !!editing;
   const isQuickAssign = !!initialAssignServer && !isEditing;
@@ -279,7 +285,7 @@ export function McpServerDialog({
       setSelectedAgentIds(new Set());
       setInitialSelectedAgentIds(new Set());
       setProbingAssign(true);
-      void probeMcpServer(initialAssignServer.id)
+      void probeMcpServer(initialAssignServer.id, queryClient)
         .then((probed) => {
           setAssignServer(probed);
           queryClient.setQueryData<MCPServer[]>(
@@ -461,7 +467,7 @@ export function McpServerDialog({
 
   const probeMutation = useMutation({
     mutationFn: (input: MCPServerInput) =>
-      probeMcpServerInput(input, editing?.id),
+      probeMcpServerInput(input, editing?.id, queryClient),
     onSuccess: (res) => {
       setProbeResult(res);
       setProbeError(res.ok ? null : (res.error ?? t("mcp.form.probeFailedShort")));
@@ -475,14 +481,15 @@ export function McpServerDialog({
   const saveFormMutation = useMutation({
     mutationFn: async (input: MCPServerInput) => {
       const saved = editing
-        ? await updateMcpServer(editing.id, input)
-        : await createMcpServer(input);
+        ? await updateMcpServer(editing.id, input, queryClient)
+        : await createMcpServer(input, queryClient);
       if (agentScope === "selected") {
         await syncAgentServerAssignments({
           serverIds: [saved.id],
           activeAgents,
           desiredAgentIds: selectedAgentIds,
           initialAgentIds: editing ? initialSelectedAgentIds : undefined,
+          queryClient,
         });
       }
       return saved;
@@ -502,7 +509,7 @@ export function McpServerDialog({
         }),
       );
       if (!editing) {
-        triggerBackgroundProbe(saved.id);
+        triggerBackgroundProbe(saved.id, queryClient);
       }
       onSaved?.(saved);
       onOpenChange(false);
@@ -514,10 +521,13 @@ export function McpServerDialog({
       const created: MCPServer[] = [];
       for (const item of inputs) {
         created.push(
-          await createMcpServer({
-            ...item,
-            agentScope,
-          }),
+          await createMcpServer(
+            {
+              ...item,
+              agentScope,
+            },
+            queryClient,
+          ),
         );
       }
       if (agentScope === "selected" && selectedAgentIds.size > 0) {
@@ -525,6 +535,7 @@ export function McpServerDialog({
           serverIds: created.map((s) => s.id),
           activeAgents,
           desiredAgentIds: selectedAgentIds,
+          queryClient,
         });
       }
       return created;
@@ -536,7 +547,7 @@ export function McpServerDialog({
       void queryClient.invalidateQueries({ queryKey: mcpServersQuery.queryKey });
       toast.success(t("mcp.toast.imported", { count: created.length }));
       if (created.length === 1) {
-        triggerBackgroundProbe(created[0].id);
+        triggerBackgroundProbe(created[0].id, queryClient);
         onSaved?.(created[0]);
       }
       onOpenChange(false);
@@ -550,7 +561,11 @@ export function McpServerDialog({
       if (
         (target.agentScope === "all" ? "all" : "selected") !== agentScope
       ) {
-        target = await setMcpServerAgentScope(target.id, agentScope);
+        target = await setMcpServerAgentScope(
+          target.id,
+          agentScope,
+          queryClient,
+        );
         queryClient.setQueryData<MCPServer[]>(
           mcpServersQuery.queryKey,
           (prev) =>
@@ -562,6 +577,7 @@ export function McpServerDialog({
           serverIds: [target.id],
           activeAgents,
           desiredAgentIds: selectedAgentIds,
+          queryClient,
         });
         if (savedAgents.length > 0) {
           toast.success(

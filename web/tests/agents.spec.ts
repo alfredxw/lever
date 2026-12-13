@@ -2434,7 +2434,7 @@ test("remote history loads steps and tool bodies only on expansion", async ({
   const agent = {
     id: "remote-author",
     name: "远程历史",
-    profile: { roots: [], primaryRootId: "" },
+    profile: { roots: [], primaryRootId: "", provider: "codex", model: "test" },
   };
   const chat = { id: "remote-chat", agentId: agent.id, title: "历史" };
   const topic = {
@@ -2443,6 +2443,11 @@ test("remote history loads steps and tool bodies only on expansion", async ({
     chatId: chat.id,
     agentId: agent.id,
     title: "远程话题",
+    preview: "远程话题",
+    messageAt: "2026-11-01T00:00:00Z",
+    unreadSequence: 1,
+    selection: { provider: "codex", model: "test" },
+    roots: [],
   };
   const index = {
     node,
@@ -2476,6 +2481,7 @@ test("remote history loads steps and tool bodies only on expansion", async ({
     sequence: 30,
     input: "读日志",
     createdAt: "2026-11-01T00:00:00Z",
+    finishedAt: "2026-11-01T00:01:09Z",
     items: [answer],
     selection: { provider: "codex" },
     stepCount: 1,
@@ -2493,8 +2499,8 @@ test("remote history loads steps and tool bodies only on expansion", async ({
         contentType: "text/event-stream",
         body: ": connected\n\n",
       });
-    if (url.pathname.includes("/chats/") || url.pathname.endsWith("/runs")) {
-      expect(url.searchParams.get("steps")).toBe("collapsed");
+    if (url.pathname.endsWith("/chats/remote-chat") || url.pathname.endsWith("/runs")) {
+      expect(url.searchParams.get("steps")).toBe("lazy");
       expect(url.searchParams.get("toolOutput")).toBe("lazy");
       limits.set(
         url.pathname + ":" + url.searchParams.get("before"),
@@ -2504,43 +2510,138 @@ test("remote history loads steps and tool bodies only on expansion", async ({
       return route.fulfill({
         json: {
           runs: first ? [run] : [],
-          sessions: [],
+          sessions: [topic],
+          session: topic,
           entries: [],
           requests: [],
           nextBefore: first ? 30 : undefined,
         },
       });
     }
-    if (url.pathname.endsWith("/details")) {
-      expect(url.searchParams.get("item")).toBe(toolId);
+    if (url.pathname.includes("/details/")) {
+      expect(decodeURIComponent(url.pathname.split("/details/")[1])).toBe(toolId);
       bodies++;
       return route.fulfill({ json: "来自节点的完整工具正文" });
     }
-    expect(url.pathname).toMatch(/\/runs\/remote-run$/);
+    if (!url.pathname.endsWith("/runs/remote-run")) return route.fallback();
     expect(url.searchParams.get("toolOutput")).toBe("lazy");
     steps++;
-    return route.fulfill({ json: { run: { ...run, items: [tool, answer] } } });
+    return route.fulfill({ json: { ...run, items: [tool, answer] } });
   });
   await page.goto(context().url);
-  await page.getByTitle("远程历史 · 历史节点").click();
-  const message = page.locator("#hub-record-remote-run");
-  await expect(message.getByText(answer.text)).toBeVisible();
-  await page.getByRole("button", { name: topic.title, exact: true }).click();
-  await expect(message.getByText(answer.text)).toBeVisible();
-  expect([...limits.values()]).toEqual([12, 12]);
+  await page.locator(".agent-activity-item").filter({ hasText: topic.title }).click();
+  const message = page.locator(".agent-message").filter({ hasText: answer.text }).first();
+  await expect(message).toBeVisible();
+  expect(limits.get("/api/nodes/history-node/chats/remote-chat:0")).toBe(12);
+  expect(limits.get("/api/nodes/history-node/sessions/remote-topic/runs:0")).toBe(12);
   expect([steps, bodies]).toEqual([0, 0]);
-  await message.getByRole("button", { name: "执行过程" }).click();
+  await message.getByRole("button", { name: /用时/ }).click();
   await message.getByRole("button", { name: "1 次工具调用" }).click();
   expect([steps, bodies]).toEqual([1, 0]);
   await message.getByRole("button", { name: tool.title }).click();
   await expect(message.getByText("来自节点的完整工具正文")).toBeVisible();
   expect([steps, bodies]).toEqual([1, 1]);
-  await page.getByRole("button", { name: "加载更早对话" }).click();
+  await message.hover();
+  await page.mouse.wheel(0, -1000);
   await expect
     .poll(() =>
       limits.get("/api/nodes/history-node/sessions/remote-topic/runs:30"),
     )
     .toBe(40);
+});
+
+test("two live devices open activity without waiting for either overview", async ({ page }) => {
+  const at = "2026-11-01T00:00:00Z";
+  const agent = {
+    id: "shared-agent", name: "Notes",
+    profile: { roots: [], primaryRootId: "", provider: "codex", model: "test" },
+  };
+  const chat = { id: "shared-chat", title: "Notes", agentId: agent.id };
+  const topic = {
+    id: "shared-topic", kind: "topic", agentId: agent.id, chatId: chat.id,
+    messageAt: at, unreadSequence: 1, readSequence: 1, roots: [], preview: "笔记",
+    selection: { provider: "codex", model: "test", effort: "", fast: false },
+  };
+  const devices = ["MacBook", "Linux"].map((name) => ({
+    node: { nodeId: name, name, online: true, accessLevel: "admin", features: ["peer_v1"] },
+    agents: [agent],
+    chats: [chat, { ...chat, id: "empty", title: "空白聊天" }],
+    conversations: [
+      { ...topic, title: name + " 笔记" },
+      { ...topic, id: "cleared", clearedSequence: 1, title: "已清理" },
+      { ...topic, id: "bg", backgroundOnly: true, title: "静默任务" },
+      { ...topic, id: "idle", messageAt: "", unreadSequence: 0, title: "未开始" },
+      { ...topic, id: "pin", pinnedAt: 123, clearedSequence: 1, title: name + " 置顶" },
+    ],
+    cursor: 2,
+  }));
+  let release!: () => void;
+  const blocked = new Promise<void>((resolve) => { release = resolve; });
+  await page.route("**/api/nodes", (route) => route.fulfill({ json: devices }));
+  for (const device of devices) {
+    const { name } = device.node;
+    await page.route(`**/api/nodes/${name}/**`, async (route) => {
+      const path = new URL(route.request().url()).pathname;
+      if (path.endsWith("/overview")) {
+        await blocked;
+        return route.fulfill({ json: device });
+      }
+      if (path.endsWith("/runs") || path.endsWith("/chats/shared-chat")) {
+        return route.fulfill({ json: {
+          session: device.conversations[0], sessions: device.conversations,
+          runs: [{
+            id: "shared-run", sessionId: topic.id, agentId: agent.id, chatId: chat.id,
+            status: "completed", sequence: 1, createdAt: at, input: name + " 的内容",
+            selection: { provider: "codex", model: "test" },
+            items: [{ id: "answer", kind: "text", title: "", status: "completed",
+              text: "用于验证阅读位置的长回复。\n\n".repeat(55) }],
+          }],
+        } });
+      }
+      return route.fallback();
+    });
+  }
+  try {
+    await page.goto(context().url);
+    const sidebar = page.locator("#agent-sidebar");
+    const activities = sidebar.locator(".agent-activity-item");
+    await expect(activities).toHaveText(["MacBook 置顶", "MacBook 笔记", "Linux 置顶", "Linux 笔记"]);
+    const original = await sidebar.elementHandle();
+    const reply = page.getByRole("textbox", { name: "回复话题", exact: true });
+    const scroll = page.locator(".chat-scroll:visible").filter({hasText: "用于验证阅读位置"}).last();
+    const drafts = new Map<string, string>();
+    for (const name of ["MacBook", "Linux", "MacBook"]) {
+      await activities.filter({ hasText: name + " 笔记" }).click();
+      await expect(page.getByText(name + " 的内容", { exact: true }).first()).toBeVisible();
+      await expect(page.getByRole("button", { name: "切回本机" })).toHaveCount(0);
+      await expect(activities.filter({ hasText: /空白聊天|已清理|静默任务|未开始/ })).toHaveCount(0);
+      await expect(sidebar).toHaveCount(1);
+      expect(await original!.evaluate((node) => node.isConnected && node === document.getElementById("agent-sidebar"))).toBe(true);
+      await expect(reply).toHaveText(drafts.get(name) ?? "");
+      for (const device of ["MacBook", "Linux"]) {
+        const pencil = activities.filter({ hasText: device + " 笔记" }).locator(".agent-draft");
+        await expect(pencil).toHaveCount(drafts.has(device) ? 1 : 0);
+      }
+      if (!drafts.has("MacBook")) {
+        await reply.fill("Mac 的草稿");
+        drafts.set(name, "Mac 的草稿");
+        await scroll.evaluate((node) => { node.scrollTop = 300; });
+        await expect.poll(() => scroll.evaluate((node) => node.scrollTop)).toBeCloseTo(300, 0);
+      } else if (name === "Linux") {
+        await reply.fill("Linux 的草稿");
+        drafts.set(name, "Linux 的草稿");
+      } else {
+        await expect.poll(() => scroll.evaluate((node) => node.scrollTop)).toBeCloseTo(300, 0);
+      }
+    }
+    await sidebar.getByRole("tab", { name: "最近" }).click();
+    for (const [name, draft] of drafts) {
+      const row = sidebar.locator(".recent-row").filter({ hasText: name + " 笔记" });
+      await expect(row).toContainText(draft);
+    }
+  } finally {
+    release();
+  }
 });
 
 test("unified sidebar keeps equal Agent IDs distinct across device switches", async ({
@@ -2581,6 +2682,13 @@ test("unified sidebar keeps equal Agent IDs distinct across device switches", as
     conversations: [session],
     cursor: 1,
   };
+  await page.addInitScript(() => {
+    localStorage.setItem("lever:composer:local-topic", JSON.stringify({
+      text: "本机未发送", updatedAt: Date.parse("2026-01-03T00:00:00Z"),
+    }));
+  });
+  const silent = { ...chat, id: "silent", agentId: "first", source: "delegation",
+    updatedAt: "2026-01-05T00:00:00Z" };
   await page.route("**/api/overview?scope=local*", async (route) => {
     const response = await route.fetch();
     const data = await response.json();
@@ -2588,8 +2696,12 @@ test("unified sidebar keeps equal Agent IDs distinct across device switches", as
       json: {
         ...data,
         agents: [agent, { ...agent, id: "first", name: "Alpha" }],
-        chats: [],
-        conversations: [],
+        chats: [{ ...chat, id: "local", title: "本机笔记", updatedAt: agent.createdAt }, silent],
+        conversations: [
+          { ...session, kind: "topic", id: "local-topic", chatId: "local", title: "本机话题", messageAt: agent.createdAt },
+          { ...session, id: "hidden", chatId: silent.id, agentId: silent.agentId,
+            backgroundOnly: true, messageAt: silent.updatedAt },
+        ],
         runs: [],
         requests: [],
       },
@@ -2613,7 +2725,17 @@ test("unified sidebar keeps equal Agent IDs distinct across device switches", as
     name: "Notes · MacBook",
     exact: true,
   });
-  await expect(names).toHaveText(["NotesMacBook", "Alpha", "Notes"]);
+  const pencil = sidebar.locator(".agent-activity-item").filter({ hasText: "本机话题" }).locator(".agent-draft");
+  const recent = ["Notes", "NotesMacBook", "Alpha"];
+  await expect(names).toHaveText(recent);
+  await expect(pencil).toBeVisible();
+  await sidebar.locator(".agent-activity-item").filter({ hasText: "远端笔记" }).click();
+  await expect(peer).toHaveAttribute("aria-current", "true");
+  await expect(names).toHaveText(recent);
+  await expect(pencil).toBeVisible();
+  await local.click();
+  await expect(local).toHaveAttribute("aria-current", "true");
+  await expect(names).toHaveText(recent);
   await menu.click();
   await page.getByRole("menuitemradio", { name: "名称", exact: true }).click();
   await expect(names).toHaveText(["Alpha", "Notes", "NotesMacBook"]);
@@ -2643,13 +2765,20 @@ test("unified sidebar keeps equal Agent IDs distinct across device switches", as
   ).toHaveCount(1);
   await page.keyboard.press("Space");
   await expect(names).toHaveText(["Alpha", "NotesMacBook", "Notes"]);
+  const localSidebar = await sidebar.elementHandle();
   await peer.click();
   await expect(peer).toHaveAttribute("aria-current", "true");
   await expect(toggle).toHaveAttribute("aria-expanded", "false");
   await expect(local).not.toHaveAttribute("aria-current", "true");
   await expect(names).toHaveText(["Alpha", "NotesMacBook", "Notes"]);
+  await toggle.click();
+  await menu.click();
+  await page.getByRole("menuitemradio", { name: "名称", exact: true }).click();
   await local.click();
+  await expect(toggle).toHaveAttribute("aria-expanded", "true");
+  await expect(names).toHaveText(["Alpha", "Notes", "NotesMacBook"]);
   await expect(local).toHaveAttribute("aria-current", "true");
+  expect(await localSidebar!.evaluate((node) => node === document.getElementById("agent-sidebar"))).toBe(true);
   await expect(peer).not.toHaveAttribute("aria-current", "true");
 });
 
@@ -2677,6 +2806,8 @@ test("desktop returns from Plugins to the selected SSH device and Topic", async 
   };
   const topic = {
     id: "ssh-topic",
+    messageAt: new Date().toISOString(),
+    unreadSequence: 1,
     kind: "topic",
     chatId: chat.id,
     agentId: agent.id,
@@ -3131,7 +3262,9 @@ test("Agent switching loads only the selected Chat and keeps recently opened pan
   await expect(chat).toContainText(firstAgent.name);
   expect(await original!.evaluate((node) => node.isConnected)).toBe(true);
   expect(requested).toEqual([secondChat.id, firstChat.id]);
-  await page.getByRole("tab", { name: unopened.title, exact: true }).click();
+  // Saved main-pane Chats are normalized into one tab with a conversation picker.
+  await chat.getByRole("button", { name: /^切换会话:/ }).click();
+  await page.getByRole("dialog").getByText(unopened.title, { exact: true }).click();
   await expect(chat).toContainText(firstAgent.name);
   expect(requested).toEqual([secondChat.id, firstChat.id, unopened.id]);
 });

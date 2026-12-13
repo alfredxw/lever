@@ -3,7 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { ArrowUpRight, ChevronRight, RefreshCw, Repeat } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { cn } from "cn";
-import { api, APIError } from "@/api/client";
+import { APIError, clientApi } from "@/api/client";
 import type {
   LarkPreviewTask,
   LarkTaskDueWindow,
@@ -124,8 +124,9 @@ export function LarkSourceScope({
 
   const preview = useQuery({
     queryKey: ["lark-task-preview", sourceId ?? ""],
-    queryFn: ({ signal }) =>
-      api<LarkTaskPreview>(
+    queryFn: ({ client, signal }) =>
+      clientApi<LarkTaskPreview>(
+        client,
         "/tasks/sources/lark-preview" +
           (sourceId ? "?sourceId=" + encodeURIComponent(sourceId) : ""),
         undefined,

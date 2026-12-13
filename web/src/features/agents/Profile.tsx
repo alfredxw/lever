@@ -59,7 +59,8 @@ import {
   type Overview,
   type Project,
 } from "@/api/types.gen";
-import { api, fetchLocalOverview, getPeerNode, queryClient } from "@/api/client";
+import { clientApi, fetchLocalOverview } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import { RemoteFolderPickerDialog } from "@/features/nodes/RemoteFolderBrowser";
 import { Dialogs } from "@/api/desktop";
 import { selectionSpeed, speedDisplayLabel } from "@/features/runtime/speed";
@@ -584,8 +585,10 @@ export function Profile({
     available.find((runtime) => runtime.installed)?.id ||
     available[0]?.id ||
     "";
+  const host = useHost();
+  const queryClient = host.client;
   const desktop = isDesktopApp();
-  const peerNode = getPeerNode();
+  const peerNode = host.peer;
   const canPickDirectory = desktop || !!peerNode;
   const canOpenLocalDirectory = desktop && !peerNode;
   const [remoteDirPicker, setRemoteDirPicker] = useState<{
@@ -748,7 +751,7 @@ export function Profile({
   // Creation mode uses an explicit submit mutation.
   const createSave = useMutation({
     mutationFn: async (value: Agent) => {
-      const baked = await resolveBakedAvatar(value);
+      const baked = await resolveBakedAvatar(value, undefined, queryClient);
       const providerAvailable = available.some(
         (runtime) => runtime.id === baked.profile.provider,
       );
@@ -766,7 +769,7 @@ export function Profile({
               },
             }
           : baked;
-      return api<Agent>("/agents", payload, "POST");
+      return host.api<Agent>("/agents", payload, "POST");
     },
     onSuccess: (saved) => {
       applySavedAgent(saved);
@@ -785,8 +788,12 @@ export function Profile({
       ? profileContentSignature(existingAgent, homeDir)
       : undefined,
     save: async (value) => {
-      const baked = await resolveBakedAvatar(value, prevSavedRef.current);
-      return api<Agent>(`/agents/${baked.id}`, baked, "PUT");
+      const baked = await resolveBakedAvatar(
+        value,
+        prevSavedRef.current,
+        queryClient,
+      );
+      return host.api<Agent>(`/agents/${baked.id}`, baked, "PUT");
     },
     rebase: (latest, saved) => ({
       ...latest,
@@ -878,7 +885,7 @@ export function Profile({
           ? value.changeActions
           : undefined,
       };
-      return api<Project>(`/projects/${value.id}`, payload, "PUT");
+      return host.api<Project>(`/projects/${value.id}`, payload, "PUT");
     },
     rebase: (latest, saved) => ({
       ...latest,
@@ -992,7 +999,7 @@ export function Profile({
           ? activeProject.changeActions
           : undefined,
       };
-      return api<Project>(`/projects/${activeProject.id}`, payload, "PUT");
+      return host.api<Project>(`/projects/${activeProject.id}`, payload, "PUT");
     },
     onSuccess: (saved) => {
       seenProjectUpdatedAts.current.add(saved.updatedAt);
@@ -1026,7 +1033,7 @@ export function Profile({
         createdAt: "",
         updatedAt: "",
       };
-      return api<Project>("/projects", payload, "POST");
+      return host.api<Project>("/projects", payload, "POST");
     },
     onSuccess: (saved) => {
       queryClient.setQueryData<Overview>(["overview"], (data) =>
@@ -1060,7 +1067,7 @@ export function Profile({
     mutationFn: () => {
       if (!activeProject) throw new Error(t("common.error"));
       projectAutoSave.cancelPending();
-      return api(`/projects/${activeProject.id}`, {}, "DELETE");
+      return host.api(`/projects/${activeProject.id}`, {}, "DELETE");
     },
     onSuccess: () => {
       const removedId = activeProject?.id;
@@ -1103,7 +1110,7 @@ export function Profile({
   // never leaves the local toggle out of sync with server state.
   const archiveSave = useMutation({
     mutationFn: (value: Agent) =>
-      api<Agent>(`/agents/${existingAgent!.id}`, value, "PUT"),
+      host.api<Agent>(`/agents/${existingAgent!.id}`, value, "PUT"),
     onSuccess: (saved) => {
       const previous = prevSavedRef.current;
       prevSavedRef.current = saved;
@@ -1200,7 +1207,14 @@ export function Profile({
   );
   const wtCheckoutsSummaryQuery = useQuery({
     queryKey: worktreeKey(worktreeOwnerId, worktreeOwner),
-    queryFn: () => api<CopyCheckout[]>(worktreePath(worktreeOwnerId, worktreeOwner)),
+    queryFn: ({ client, signal }) =>
+      clientApi<CopyCheckout[]>(
+        client,
+        worktreePath(worktreeOwnerId, worktreeOwner),
+        undefined,
+        "GET",
+        signal,
+      ),
     enabled: !creating && wtOpen && !!worktreeOwnerId && !!agent.updatedAt,
   });
   const collaborators = agents.filter(
@@ -1221,7 +1235,14 @@ export function Profile({
   const remoteTargets = remoteTargetsQuery.data ?? [];
   const remoteBindingsQuery = useQuery({
     queryKey: ["remote", "bindings", "probe"],
-    queryFn: () => api<{ hubId: string }[]>("/remote", { action: "status" }),
+    queryFn: ({ client, signal }) =>
+      clientApi<{ hubId: string }[]>(
+        client,
+        "/remote",
+        { action: "status" },
+        "POST",
+        signal,
+      ),
     enabled: true,
     staleTime: 30_000,
     retry: false,

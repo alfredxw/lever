@@ -1,12 +1,18 @@
-import { createAgentSidebarState } from "@/features/agents/useAgentOrder";
+import { clearPeerCache } from "@/api/client";
 import {
-  queryClient,
-  setPeerNode,
-} from "@/api/client";
+  createHostRuntime,
+  HostProvider,
+  HostRegistryProvider,
+  sameHostList,
+  type HostRuntime,
+} from "@/api/hostContext";
+import { preparePeerOverview } from "@/api/peerTransport";
 import { subscribeChannel } from "@/api/realtime";
+import type { Overview } from "@/api/types.gen";
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -63,7 +69,6 @@ import {
   type NavigationSizing,
 } from "@/components/workbench/PrimaryNavigation";
 import { SecondarySidebar } from "@/components/workbench/SecondarySidebar";
-import { useEventCallback } from "@/hooks/useEventCallback";
 import { usePreferences } from "@/features/settings/Preferences";
 import { useTheme, type Theme } from "@/hooks/useTheme";
 import { cn } from "@/lib/utils";
@@ -84,17 +89,6 @@ import {
 } from "./Devices";
 import { HubNavIcon, LeverMark } from "./ui";
 import "./hub.css";
-
-function isHubQueryKey(first: unknown): boolean {
-  const s = String(first ?? "");
-  return s === "me" || s === "hub" || s.startsWith("lever:hub:");
-}
-
-function clearWorkbenchQueries() {
-  queryClient.removeQueries({
-    predicate: (query) => !isHubQueryKey(query.queryKey[0]),
-  });
-}
 
 export function HubApp({
   transport,
@@ -159,13 +153,6 @@ function Entry({
       setBusy(false);
     }
   };
-  useEffect(() => {
-    if (!me.data) {
-      setPeerNode(null);
-      clearWorkbenchQueries();
-    }
-  }, [me.data]);
-
   if (me.isLoading) {
     return (
       <main className="hub-login">
@@ -252,7 +239,6 @@ function Entry({
       onThemeChange={setTheme}
       onLogout={() =>
         void act(async () => {
-          setPeerNode(null);
           await transport.request("/api/logout", "POST", {});
           clearSaved(me.data.hub.id, me.data.userId);
           qc.clear();
@@ -315,11 +301,13 @@ function Workbench({
   const section: HubPrimaryPage =
     parts[2] === "tasks"
       ? "tasks"
-      : parts[2] === "settings" || parts[2] === "me"
-        ? "settings"
-        : isDevicesTab
-          ? "devices"
-          : "agents";
+      : parts[2] === "automations"
+        ? "automations"
+        : parts[2] === "settings" || parts[2] === "me"
+          ? "settings"
+          : isDevicesTab
+            ? "devices"
+            : "agents";
 
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -364,14 +352,12 @@ function Workbench({
     void qc.invalidateQueries({ queryKey: [key] });
   }, [qc, key]);
 
+  const peerHostsRef = useRef<Map<string, HostRuntime>>(new Map());
+
   useEffect(() => {
     const sync = () => {
       void qc.invalidateQueries(
         { queryKey: [key] },
-        { cancelRefetch: false },
-      );
-      void queryClient.invalidateQueries(
-        { queryKey: ["overview"] },
         { cancelRefetch: false },
       );
     };
@@ -454,15 +440,13 @@ function Workbench({
           !d.revoked &&
           d.role !== "controller" &&
           !!d.node &&
-          canUsePeerChat(d.node) &&
-          d.online,
+          canUsePeerChat(d.node),
       ),
     [list],
   );
-
-  const [savedDeviceId, setSavedDeviceId] = useSavedFilter(
-    key + ":active-peer-device",
-    "",
+  const onlinePeerDevices = useMemo(
+    () => peerDevices.filter((d) => d.online),
+    [peerDevices],
   );
 
   const routeDevice = isConversationRoute
@@ -481,66 +465,7 @@ function Workbench({
     : undefined;
   const routeRecordId = routeRecordKind ? parts.at(-1) : undefined;
 
-  const activePeerDevice = useMemo(() => {
-    if (routeDevice && peerDevices.some((d) => d.id === routeDevice.id)) {
-      return routeDevice;
-    }
-    if (savedDeviceId) {
-      const saved = peerDevices.find((d) => d.id === savedDeviceId);
-      if (saved) return saved;
-    }
-    return peerDevices.find((d) => d.online) ?? peerDevices[0];
-  }, [routeDevice, peerDevices, savedDeviceId]);
-
-  const activeNodeDescriptor = useMemo<NodeDescriptor | undefined>(() => {
-    if (!activePeerDevice?.node) return undefined;
-    return {
-      ...activePeerDevice.node,
-      name: activePeerDevice.name,
-      online: activePeerDevice.online,
-      draining: activePeerDevice.draining,
-    };
-  }, [activePeerDevice]);
-
-  // Synchronously bind peer transport before <App /> mounts or switches devices.
-  const prevPeerIdRef = useRef<string | null>(null);
-  const nextPeerId = activeNodeDescriptor ? activePeerDevice!.id : null;
-  if (nextPeerId !== prevPeerIdRef.current) {
-    prevPeerIdRef.current = nextPeerId;
-    setPeerNode(
-      activeNodeDescriptor && activePeerDevice
-        ? {
-            nodeId: activePeerDevice.id,
-            node: activeNodeDescriptor,
-            spaceId: space.id,
-          }
-        : null,
-    );
-    clearWorkbenchQueries();
-  } else if (activeNodeDescriptor && activePeerDevice) {
-    setPeerNode({
-      nodeId: activePeerDevice.id,
-      node: activeNodeDescriptor,
-      spaceId: space.id,
-    });
-  }
-
-  useEffect(() => {
-    return () => {
-      setPeerNode(null);
-    };
-  }, []);
-
-  const prevPeerOnlineRef = useRef<boolean | undefined>(undefined);
-  useEffect(() => {
-    const online = activeNodeDescriptor?.online;
-    if (prevPeerOnlineRef.current === false && online === true) {
-      void queryClient.invalidateQueries();
-    }
-    prevPeerOnlineRef.current = online;
-  }, [activeNodeDescriptor?.nodeId, activeNodeDescriptor?.online]);
-
-  // Translate Hub conversation URLs into Desktop App navigation targets.
+  // Translate Hub conversation URLs into flat App navigation targets.
   const routeNavSig =
     isConversationRoute && routeDevice
       ? `${routeDevice.id}|${routeAgent ?? ""}|${routeChat ?? ""}|${routeTopic ?? ""}|${routeRecordKind ?? ""}|${routeRecordId ?? ""}`
@@ -551,9 +476,11 @@ function Workbench({
     HubNavigateTarget | undefined
   >(undefined);
   useEffect(() => {
-    if (!routeNavSig || routeNavSig === lastNavSigRef.current) return;
+    if (!routeNavSig || routeNavSig === lastNavSigRef.current || !routeDevice)
+      return;
     lastNavSigRef.current = routeNavSig;
     setNavigateTarget({
+      hostId: routeDevice.id,
       agentId: routeAgent,
       chatId: routeChat,
       topicId: routeTopic,
@@ -561,7 +488,15 @@ function Workbench({
       requestId: routeRecordKind === "requests" ? routeRecordId : undefined,
       key: ++navKeyRef.current,
     });
-  }, [routeNavSig, routeAgent, routeChat, routeTopic, routeRecordKind, routeRecordId]);
+  }, [
+    routeNavSig,
+    routeDevice,
+    routeAgent,
+    routeChat,
+    routeTopic,
+    routeRecordKind,
+    routeRecordId,
+  ]);
 
   const [search, setSearch] = useSavedFilter(
     key + ":" + section + ":search",
@@ -625,6 +560,21 @@ function Workbench({
           >
             <HubNavIcon name="tasks" />
             <span>{t("hub.nav.tasks")}</span>
+          </button>
+
+          <button
+            type="button"
+            className={cn(
+              "navigation-item",
+              section === "automations" && "active",
+            )}
+            aria-label={t("nav.automations")}
+            title={t("nav.automations")}
+            aria-current={section === "automations" ? "page" : undefined}
+            onClick={() => go("automations")}
+          >
+            <HubNavIcon name="automations" />
+            <span>{t("nav.automations")}</span>
           </button>
 
           <button
@@ -715,19 +665,29 @@ function Workbench({
 
   // The aggregate may include other workstations. Only expose peers available
   // to the current space and session, using the same allowlist as navigation.
+  // Live per-host updates flow over each host's Centrifuge subscription, so
+  // re-seed from /api/nodes only on initial mount, online-set changes, or space sync.
+  const onlinePeerSignature = useMemo(
+    () =>
+      onlinePeerDevices
+        .map((d) => d.id)
+        .sort()
+        .join(","),
+    [onlinePeerDevices],
+  );
   const directory = useQuery({
-    queryKey: [key, "agent-directory"],
+    queryKey: [key, "agent-directory", onlinePeerSignature],
     queryFn: () => transport.request<NodeOverview[]>("/api/nodes"),
-    enabled: section === "agents" && peerDevices.length > 1,
-    refetchInterval: 5000,
+    enabled: onlinePeerDevices.length > 0,
+    staleTime: 30_000,
     retry: false,
   });
-  const nodeDirectory = useMemo(() => {
+  const nodeDirectory = useMemo<NodeOverview[]>(() => {
     const byId = new Map(
       directory.data?.map((entry) => [entry.node.nodeId, entry]),
     );
     return peerDevices.map((device) => {
-      const node = {
+      const node: NodeDescriptor = {
         ...device.node!,
         name: device.name,
         online: device.online,
@@ -739,19 +699,93 @@ function Workbench({
         : { node, agents: [], chats: [], conversations: [], cursor: 0 };
     });
   }, [directory.data, peerDevices]);
-  const [sidebarState] = useState(createAgentSidebarState);
-  const [nodeFilter, setNodeFilter] = useState("all");
+
+  const prevRemoteHostsRef = useRef<readonly HostRuntime[]>([]);
+  const remoteHosts = useMemo<readonly HostRuntime[]>(() => {
+    const listHosts: HostRuntime[] = [];
+    for (const entry of nodeDirectory) {
+      const cacheKey = `${space.id}:${entry.node.nodeId}`;
+      let host = peerHostsRef.current.get(cacheKey);
+      if (!host) {
+        host = createHostRuntime({
+          id: entry.node.nodeId,
+          node: entry.node,
+          route: entry.route,
+          rttMs: entry.rttMs,
+          spaceId: space.id,
+        });
+        peerHostsRef.current.set(cacheKey, host);
+        if (entry.agents?.length) {
+          host.client.setQueryData(
+            ["overview"],
+            preparePeerOverview(entry, entry.node, host.client),
+          );
+        }
+      }
+      listHosts.push(host);
+    }
+    if (sameHostList(prevRemoteHostsRef.current, listHosts)) {
+      return prevRemoteHostsRef.current;
+    }
+    prevRemoteHostsRef.current = listHosts;
+    return listHosts;
+  }, [nodeDirectory, space.id]);
+
+  useLayoutEffect(() => {
+    for (const entry of nodeDirectory) {
+      const cacheKey = `${space.id}:${entry.node.nodeId}`;
+      const host = peerHostsRef.current.get(cacheKey);
+      if (!host) continue;
+      host.updateDescriptor(entry.node, entry.route, entry.rttMs, space.id);
+      if (entry.agents?.length) {
+        const cache = host.client;
+        const previous = cache.getQueryData<Overview>(["overview"]);
+        if (
+          !previous ||
+          previous.syncCursor?.epoch !== entry.syncCursor?.epoch ||
+          previous.cursor < entry.cursor
+        ) {
+          cache.setQueryData(
+            ["overview"],
+            preparePeerOverview(entry, entry.node, cache),
+          );
+        }
+      }
+    }
+  }, [nodeDirectory, space.id]);
+
   useEffect(() => {
-    if (!peerDevices.some((device) => device.id === nodeFilter))
-      setNodeFilter("all");
-  }, [nodeFilter, peerDevices]);
-  const switchDevice = useEventCallback((nodeId: string) => {
-    setSavedDeviceId(nodeId);
-    if (isConversationRoute) go("agents");
-  });
+    if (!devices.isSuccess) return;
+    const activeKeys = new Set(
+      nodeDirectory.map((entry) => `${space.id}:${entry.node.nodeId}`),
+    );
+    for (const [cacheKey, host] of peerHostsRef.current) {
+      if (activeKeys.has(cacheKey)) continue;
+      clearPeerCache(host.client);
+      host.client.clear();
+      peerHostsRef.current.delete(cacheKey);
+    }
+  }, [devices.isSuccess, nodeDirectory, space.id]);
+
+  useEffect(
+    () => () => {
+      for (const host of peerHostsRef.current.values()) {
+        clearPeerCache(host.client);
+        host.client.clear();
+      }
+      peerHostsRef.current.clear();
+    },
+    [],
+  );
+
+  const defaultRemoteHost = useMemo(
+    () =>
+      remoteHosts.find((host) => host.node?.online) ?? remoteHosts[0] ?? null,
+    [remoteHosts],
+  );
 
   const renderHubPage = useCallback(
-    (page: Exclude<HubPrimaryPage, "agents" | "tasks">) => (
+    (page: Exclude<HubPrimaryPage, "agents" | "tasks" | "automations">) => (
       <div
         className={cn(
           "workspace-frame",
@@ -1038,45 +1072,40 @@ function Workbench({
   );
 
   const hubHost = useMemo<HubWorkbenchHost | undefined>(() => {
-    if (!activeNodeDescriptor || !activePeerDevice) return undefined;
+    if (!defaultRemoteHost || onlinePeerDevices.length === 0) return undefined;
     return {
       page: section,
       onPageChange: handlePageChange,
-      activeNode: activeNodeDescriptor,
-      directory: {
-        nodeDirectory,
-        sidebarState,
-        nodeFilter,
-        onNodeFilterChange: setNodeFilter,
-        onSelectRemote(node, target) {
-          switchDevice(node.nodeId);
-          setNavigateTarget({ ...target, key: ++navKeyRef.current });
-        },
-      },
-      onSwitchDevice: switchDevice,
       onNavigateHandled(id) {
-        setNavigateTarget(current => current?.key === id ? undefined : current);
+        setNavigateTarget((current) => (current?.key === id ? undefined : current));
       },
       renderNavigation,
       renderPage: renderHubPage,
       navigateTarget,
     };
   }, [
-    activeNodeDescriptor,
-    activePeerDevice,
+    defaultRemoteHost,
+    onlinePeerDevices.length,
     section,
     handlePageChange,
-    nodeDirectory,
-    sidebarState,
-    nodeFilter,
-    switchDevice,
     renderNavigation,
     renderHubPage,
     navigateTarget,
   ]);
 
-  if (hubHost && activePeerDevice) {
-    return <App key={activePeerDevice.id} hub={hubHost} />;
+  if (hubHost && defaultRemoteHost && remoteHosts.length > 0) {
+    return (
+      <HostRegistryProvider
+        hosts={remoteHosts}
+        localHost={null}
+        nodeDirectory={nodeDirectory}
+        nodeDirectoryLoaded={!directory.isPending}
+      >
+        <HostProvider host={defaultRemoteHost}>
+          <App key={space.id} hub={hubHost} />
+        </HostProvider>
+      </HostRegistryProvider>
+    );
   }
 
   // Fallback shell when no peer_v1 device is paired yet.
@@ -1091,13 +1120,15 @@ function Workbench({
       onPreview={noop}
       onAgents={() => go("agents")}
       onTasks={() => go("tasks")}
-      onAutomations={noop}
+      onAutomations={() => go("automations")}
       onSkills={noop}
       onUsageStats={noop}
       onSettings={() => go("settings")}
       onPlugins={noop}
     >
-      {section !== "agents" && section !== "tasks" ? (
+      {section !== "agents" &&
+      section !== "tasks" &&
+      section !== "automations" ? (
         renderHubPage(section)
       ) : (
         <div className="workspace-frame agents-frame">
@@ -1109,7 +1140,11 @@ function Workbench({
                     <LeverMark size={52} />
                   </div>
                   <EmptyTitle>
-                    {section === "tasks" ? t("hub.nav.tasks") : "Lever Hub"}
+                    {section === "tasks"
+                      ? t("hub.nav.tasks")
+                      : section === "automations"
+                        ? t("nav.automations")
+                        : "Lever Hub"}
                   </EmptyTitle>
                   <EmptyDescription>
                     {devices.isLoading

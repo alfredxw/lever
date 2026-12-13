@@ -1,4 +1,4 @@
-import { useCallback, useContext, useMemo, useRef, useState } from "react";
+import { useCallback, useContext, useMemo, useRef, useState, type ReactNode } from "react";
 import { useInfiniteQuery, useMutation, useQuery } from "@tanstack/react-query";
 import {
   ArrowUpRight,
@@ -11,7 +11,8 @@ import {
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import { active, api, queryClient } from "@/api/client";
+import { active } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import type {
   Agent,
   Automation,
@@ -61,6 +62,7 @@ import {
 import {
   automationPath,
   automationsQuery,
+  canEditHostAutomations,
   canReopenAutomationRun,
   deliveryModeOf,
   formatCompactTime,
@@ -105,6 +107,7 @@ type AutomationRunReaderProps = {
   onOpenAgent: (id: string) => void;
   onForward: (message: MessageQuote) => void;
   onDispatchWorkItem: OpenAutomationDispatch;
+  hostBadge?: ReactNode;
 };
 
 export function AutomationRunReader(props: AutomationRunReaderProps) {
@@ -138,8 +141,11 @@ function AutomationRunReaderContent({
   onOpenAgent,
   onForward,
   onDispatchWorkItem,
+  hostBadge,
 }: AutomationRunReaderProps) {
   const { t, i18n } = useTranslation();
+  const host = useHost();
+  const canEdit = canEditHostAutomations(host);
   const preview = useImagePreview();
   const composer = useContext(ComposerContext);
   const [promotedRuns, setPromotedRuns] = useState<Record<string, string>>({});
@@ -177,7 +183,7 @@ function AutomationRunReaderContent({
   const rootRunQuery = useQuery({
     queryKey: ["run", rootRunId ?? ""],
     queryFn: ({ signal }) =>
-      api<Run>(`/runs/${rootRunId}`, undefined, "GET", signal),
+      host.api<Run>(`/runs/${rootRunId}`, undefined, "GET", signal),
     enabled:
       !!rootRunId && !knownRoot && (!sessionId || !sessionQuery.isPending),
   });
@@ -265,7 +271,11 @@ function AutomationRunReaderContent({
   );
   const sessionBusy = Boolean(activeRun);
   const canReply = Boolean(
-    run.execution && !run.nextFireSequence && session && agent,
+    host.capabilities.canControl &&
+      run.execution &&
+      !run.nextFireSequence &&
+      session &&
+      agent,
   );
   const composerKey = session
     ? session.kind === "topic"
@@ -296,11 +306,11 @@ function AutomationRunReaderContent({
   }, []);
 
   const invalidateAutomationRuns = useCallback(() => {
-    void queryClient.invalidateQueries({ queryKey: ["automation-runs"] });
-    void queryClient.invalidateQueries({
+    void host.client.invalidateQueries({ queryKey: ["automation-runs"] });
+    void host.client.invalidateQueries({
       queryKey: ["automation-runs", run.automationId],
     });
-  }, [run.automationId]);
+  }, [host.client, run.automationId]);
 
   const promoteRule = useMutation({
     mutationFn: async ({
@@ -312,6 +322,7 @@ function AutomationRunReaderContent({
       scope: "global" | "target";
     }) => {
       if (!plan) throw new Error(t("automations.notFound"));
+      if (!canEdit) throw new Error(t("hub.devices.remoteReadOnlyAutomation"));
       const nextTargets = plan.targets?.map((target) =>
         scope === "target" && target.id === run.targetId
           ? {
@@ -340,11 +351,11 @@ function AutomationRunReaderContent({
         workItem: plan.workItem,
         quiet: plan.quiet,
       };
-      return api<Automation>(`${automationPath}/${plan.id}`, input, "PUT");
+      return host.api<Automation>(`${automationPath}/${plan.id}`, input, "PUT");
     },
     onSuccess: (saved, { runKey, scope }) => {
       setPromotedRuns((prev) => ({ ...prev, [runKey]: scope }));
-      queryClient.setQueryData<Automation[]>(
+      host.client.setQueryData<Automation[]>(
         automationsQuery.queryKey,
         (cached) =>
           cached?.map((item) =>
@@ -361,7 +372,7 @@ function AutomationRunReaderContent({
       const text = runTextOutput(rootRun) || run.summary || run.error || "";
       const titleBase = `${plan?.name ?? run.name}`;
       const title = Array.from(titleBase).slice(0, 80).join("");
-      return api<Issue>("/tasks/issues", {
+      return host.api<Issue>("/tasks/issues", {
         title,
         originRunId: rootRunId,
         body: text.slice(0, 8000),
@@ -369,8 +380,8 @@ function AutomationRunReaderContent({
       } satisfies IssueCreate);
     },
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ["issues"] });
-      void queryClient.invalidateQueries({ queryKey: ["automation-runs"] });
+      void host.client.invalidateQueries({ queryKey: ["issues"] });
+      void host.client.invalidateQueries({ queryKey: ["automation-runs"] });
       toast.success(t("automations.convertedToWorkItem"));
     },
     onError: (error) => toast.error(error.message),
@@ -444,8 +455,9 @@ function AutomationRunReaderContent({
       <header className="automation-reader-head">
         {agent && <AgentAvatar agent={agent} size="sm" />}
         <div className="min-w-0 flex-1">
-          <div className="automation-reader-title truncate">
-            {plan?.name ?? run.name}
+          <div className="automation-reader-title flex items-center gap-1.5">
+            <span className="truncate">{plan?.name ?? run.name}</span>
+            {hostBadge}
           </div>
           <div className="automation-reader-meta truncate tabular-nums">
             {agent?.name ?? t("tasks.unassigned")}

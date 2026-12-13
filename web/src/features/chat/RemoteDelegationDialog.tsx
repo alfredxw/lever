@@ -3,7 +3,8 @@ import { useMutation, useQuery } from "@tanstack/react-query";
 import { FileDiff, LoaderCircle, Monitor, Square } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import { active, api, queryClient } from "@/api/client";
+import { active } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import { MaxHistoryPageSize } from "@/api/hub.gen";
 import type { Answer, ChatView } from "@/api/types.gen";
 import { Badge } from "@/components/ui/badge";
@@ -39,6 +40,7 @@ export function RemoteDelegationDialog({
   onOpenChange: (open: boolean) => void;
 }) {
   const { t } = useTranslation();
+  const host = useHost();
   const canPoll = Boolean(
     target && target.hubId && target.spaceId && target.deviceId && target.chatId,
   );
@@ -56,7 +58,7 @@ export function RemoteDelegationDialog({
       const path = target!.sessionId
         ? `/api/spaces/${encodeURIComponent(target!.spaceId)}/nodes/${encodeURIComponent(target!.deviceId)}/sessions/${encodeURIComponent(target!.sessionId)}/runs?limit=${MaxHistoryPageSize}&steps=lazy`
         : `/api/spaces/${encodeURIComponent(target!.spaceId)}/nodes/${encodeURIComponent(target!.deviceId)}/chats/${encodeURIComponent(target!.chatId)}?limit=${MaxHistoryPageSize}&steps=lazy`;
-      return api<Pick<ChatView, "runs" | "requests">>(
+      return host.api<Pick<ChatView, "runs" | "requests">>(
         "/remote",
         {
           action: "control",
@@ -73,9 +75,9 @@ export function RemoteDelegationDialog({
 
   const stopMutation = useMutation({
     mutationFn: () =>
-      api(`/delegations/remote/${target!.remoteRowId}/stop`, {}),
+      host.api(`/delegations/remote/${target!.remoteRowId}/stop`, {}),
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ["delegations"] });
+      void host.client.invalidateQueries({ queryKey: ["delegations"] });
       void chatView.refetch();
     },
     onError: (err) =>
@@ -253,7 +255,7 @@ export function RemoteDelegationDialog({
                     agent: target.agentName,
                   })}
                   onSubmit={async (value: Answer | "allow-run") => {
-                    await api(
+                    await host.api(
                       `/delegations/remote/${target.remoteRowId}/answer`,
                       value === "allow-run"
                         ? { requestId: request.id, allowRun: true }

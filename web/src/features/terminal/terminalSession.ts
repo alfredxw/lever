@@ -1,4 +1,5 @@
-import { api, APIError } from "@/api/client";
+import type { QueryClient } from "@tanstack/react-query";
+import { APIError, clientApi, localQueryClient } from "@/api/client";
 export {
   normalizeTerminalId,
   terminalLeaves,
@@ -38,9 +39,13 @@ export function terminalsPath(agentId: string, sessionId?: string) {
 export async function listTerminals(
   agentId: string,
   sessionId?: string,
+  client: QueryClient = localQueryClient,
 ): Promise<TerminalSummary[]> {
   try {
-    return await api<TerminalSummary[]>(terminalsPath(agentId, sessionId));
+    return await clientApi<TerminalSummary[]>(
+      client,
+      terminalsPath(agentId, sessionId),
+    );
   } catch (error) {
     if (error instanceof APIError && (error.status === 404 || error.status === 405)) {
       return [];
@@ -53,6 +58,7 @@ export function closeTerminals(
   agentId: string,
   sessionId: string | undefined,
   ids: string[],
+  client: QueryClient = localQueryClient,
 ) {
-  return api(terminalPath(agentId, sessionId), { ids }, "DELETE");
+  return clientApi(client, terminalPath(agentId, sessionId), { ids }, "DELETE");
 }

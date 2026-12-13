@@ -6,9 +6,20 @@ import {
 } from "@tiptap/pm/model";
 import { NodeSelection, type Selection } from "@tiptap/pm/state";
 import type { EditorView, NodeView } from "@tiptap/pm/view";
-import { api, apiUrl } from "@/api/client";
+import type { QueryClient } from "@tanstack/react-query";
+import { clientApi, clientApiUrl, localQueryClient } from "@/api/client";
 import { formatImageAltLayout, type NoteAlignment } from "./noteMarkdownCodec";
 import { isolateNoteEdit } from "./taskEditing";
+
+let activeNoteClient: QueryClient = localQueryClient;
+
+export function setActiveNoteClient(client: QueryClient) {
+  activeNoteClient = client;
+}
+
+export function getActiveNoteClient(): QueryClient {
+  return activeNoteClient;
+}
 
 export type NoteAsset = { path: string; name: string; image: boolean };
 type NoteImageLayout = {
@@ -23,10 +34,17 @@ export function markdownTitle(title?: string) {
     : "";
 }
 
-export function noteAssetURL(path: string, name: string) {
+export function noteAssetURL(
+  path: string,
+  name: string,
+  client: QueryClient = activeNoteClient,
+) {
   const id = /^\.assets\/([a-f0-9]{64})$/.exec(path)?.[1];
   return id
-    ? apiUrl("/tasks/note-assets/" + id + "?name=" + encodeURIComponent(name))
+    ? clientApiUrl(
+        client,
+        "/tasks/note-assets/" + id + "?name=" + encodeURIComponent(name),
+      )
     : undefined;
 }
 
@@ -320,8 +338,12 @@ export const NoteAssetBlock = Node.create({
   },
 });
 
-export function uploadNoteAsset(noteId: string, file: File) {
+export function uploadNoteAsset(
+  noteId: string,
+  file: File,
+  client: QueryClient = activeNoteClient,
+) {
   const form = new FormData();
   form.append("file", file);
-  return api<NoteAsset>("/tasks/notes/" + noteId + "/assets", form);
+  return clientApi<NoteAsset>(client, "/tasks/notes/" + noteId + "/assets", form);
 }

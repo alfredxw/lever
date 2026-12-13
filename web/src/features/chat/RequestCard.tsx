@@ -10,7 +10,8 @@ import {
   ShieldCheck,
   X,
 } from "lucide-react";
-import { api, queryClient } from "@/api/client";
+import { localQueryClient } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import type { Answer, Overview, Request } from "@/api/types.gen";
 import { CodeSnippet } from "@/components/ai-elements/code-block";
 import { KeepConversationOpen } from "./ComposerContext";
@@ -49,6 +50,7 @@ export function RequestCard({
   onAnswered?: (value: Answer | "allow-run") => void;
 }) {
   const { t } = useTranslation();
+  const host = useHost();
   const keepOpen = useContext(KeepConversationOpen);
   const [clarifyOpen, setClarifyOpen] = useState(false);
   const [clarifyDraft, setClarifyDraft] = useState("");
@@ -58,14 +60,14 @@ export function RequestCard({
       onSubmit
         ? onSubmit(value)
         : value === "allow-run"
-          ? api(`/runs/${request.runId}/approvals`, { allow: true })
-          : api(`/requests/${request.id}/answer`, value),
+          ? host.api(`/runs/${request.runId}/approvals`, { allow: true })
+          : host.api(`/requests/${request.id}/answer`, value),
     onSuccess: (_data, value) => {
       onAnswered?.(value);
-      void queryClient.invalidateQueries({ queryKey: ["overview"] });
-      void queryClient.invalidateQueries({ queryKey: ["nodes"] });
+      void host.client.invalidateQueries({ queryKey: ["overview"] });
+      void localQueryClient.invalidateQueries({ queryKey: ["nodes"] });
       if (onSubmit) {
-        void queryClient.invalidateQueries({ queryKey: ["delegations"] });
+        void host.client.invalidateQueries({ queryKey: ["delegations"] });
       }
     },
   });
@@ -74,10 +76,10 @@ export function RequestCard({
     mutationFn: (question: string) =>
       onClarify
         ? onClarify(question)
-        : api<Request>(`/requests/${request.id}/clarify`, { question }),
+        : host.api<Request>(`/requests/${request.id}/clarify`, { question }),
     onSuccess: (updated) => {
       setClarifyDraft("");
-      queryClient.setQueryData<Overview>(["overview"], (old) =>
+      host.client.setQueryData<Overview>(["overview"], (old) =>
         old
           ? {
               ...old,
@@ -87,13 +89,13 @@ export function RequestCard({
             }
           : old,
       );
-      void queryClient.invalidateQueries({ queryKey: ["overview"] });
-      void queryClient.invalidateQueries({ queryKey: ["nodes"] });
-      void queryClient.invalidateQueries({ queryKey: ["chat", request.chatId] });
-      void queryClient.invalidateQueries({
+      void host.client.invalidateQueries({ queryKey: ["overview"] });
+      void localQueryClient.invalidateQueries({ queryKey: ["nodes"] });
+      void host.client.invalidateQueries({ queryKey: ["chat", request.chatId] });
+      void host.client.invalidateQueries({
         queryKey: ["session", request.sessionId],
       });
-      void queryClient.invalidateQueries({ queryKey: ["comparison"] });
+      void host.client.invalidateQueries({ queryKey: ["comparison"] });
     },
   });
 
@@ -115,7 +117,7 @@ export function RequestCard({
                 }
               : onAnswered
                 ? async (value) => {
-                    const res = await api(`/requests/${request.id}/answer`, value);
+                    const res = await host.api(`/requests/${request.id}/answer`, value);
                     onAnswered(value);
                     return res;
                   }

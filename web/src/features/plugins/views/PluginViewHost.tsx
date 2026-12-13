@@ -2,7 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import { api, APIError } from "@/api/client";
+import { APIError, clientApi } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import type {
   Agent,
   Chat,
@@ -112,6 +113,7 @@ export function PluginViewHost({
   const { i18n } = useTranslation();
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const portRef = useRef<MessagePort | null>(null);
+  const hostRuntime = useHost();
   const [localReload, setLocalReload] = useState(0);
 
   const permissions = useMemo(
@@ -128,8 +130,9 @@ export function PluginViewHost({
       reloadKey,
       localReload,
     ],
-    queryFn: ({ signal }) =>
-      api<PluginViewSession>(
+    queryFn: ({ client, signal }) =>
+      clientApi<PluginViewSession>(
+        client,
         `/plugins/${encodeURIComponent(descriptor.pluginId)}/views/${encodeURIComponent(descriptor.view.id)}/session`,
         {},
         "POST",
@@ -176,7 +179,7 @@ export function PluginViewHost({
           }
           const action = String(params.action ?? "").trim();
           if (!action) throw new Error("Action name is required");
-          const res = await api<PluginViewActionResponse>(
+          const res = await hostRuntime.api<PluginViewActionResponse>(
             `${pluginPath}/views/${encodeURIComponent(descriptor.view.id)}/actions/${encodeURIComponent(action)}`,
             {
               params: params.params ?? {},
@@ -189,7 +192,7 @@ export function PluginViewHost({
         case "storage.get": {
           requirePermission("storage:plugin");
           const key = String(params.key ?? "");
-          const res = await api<{ entry: PluginStorageEntry | null }>(
+          const res = await hostRuntime.api<{ entry: PluginStorageEntry | null }>(
             `${pluginPath}/storage?key=${encodeURIComponent(key)}`,
           );
           return res.entry ? res.entry.value : null;
@@ -198,7 +201,7 @@ export function PluginViewHost({
           requirePermission("storage:plugin");
           const key = String(params.key ?? "");
           const value = String(params.value ?? "");
-          return api<PluginStorageEntry>(
+          return hostRuntime.api<PluginStorageEntry>(
             `${pluginPath}/storage`,
             { key, value },
             "PUT",
@@ -207,7 +210,7 @@ export function PluginViewHost({
         case "storage.delete": {
           requirePermission("storage:plugin");
           const key = String(params.key ?? "");
-          return api<{ deleted: boolean }>(
+          return hostRuntime.api<{ deleted: boolean }>(
             `${pluginPath}/storage?key=${encodeURIComponent(key)}`,
             undefined,
             "DELETE",
@@ -216,7 +219,7 @@ export function PluginViewHost({
         case "storage.list": {
           requirePermission("storage:plugin");
           const prefix = String(params.prefix ?? "");
-          const res = await api<{ entries: PluginStorageEntry[] }>(
+          const res = await hostRuntime.api<{ entries: PluginStorageEntry[] }>(
             `${pluginPath}/storage${prefix ? `?prefix=${encodeURIComponent(prefix)}` : ""}`,
           );
           return res.entries;
@@ -256,7 +259,7 @@ export function PluginViewHost({
             1,
             Math.min(50, Number(params.limit ?? 20) || 20),
           );
-          return api<unknown>(
+          return hostRuntime.api<unknown>(
             `/sessions/${encodeURIComponent(sessionId)}?limit=${limit}`,
           );
         }
@@ -290,17 +293,17 @@ export function PluginViewHost({
         }
         case "tasks.list": {
           requirePermission("tasks:read");
-          return api<unknown>("/tasks/issues");
+          return hostRuntime.api<unknown>("/tasks/issues");
         }
         case "tasks.create": {
           requirePermission("tasks:write");
-          return api<unknown>("/tasks/issues", params, "POST");
+          return hostRuntime.api<unknown>("/tasks/issues", params, "POST");
         }
         case "tasks.update": {
           requirePermission("tasks:write");
           const id = String(params.id ?? "").trim();
           if (!id) throw new Error("task id is required");
-          return api<unknown>(
+          return hostRuntime.api<unknown>(
             `/tasks/issues/${encodeURIComponent(id)}`,
             params.patch ?? {},
             "PATCH",
@@ -308,23 +311,23 @@ export function PluginViewHost({
         }
         case "notes.list": {
           requirePermission("notes:read");
-          return api<unknown>("/tasks/notes");
+          return hostRuntime.api<unknown>("/tasks/notes");
         }
         case "notes.get": {
           requirePermission("notes:read");
           const id = String(params.id ?? "").trim();
           if (!id) throw new Error("note id is required");
-          return api<unknown>(`/tasks/notes/${encodeURIComponent(id)}`);
+          return hostRuntime.api<unknown>(`/tasks/notes/${encodeURIComponent(id)}`);
         }
         case "notes.create": {
           requirePermission("notes:write");
-          return api<unknown>("/tasks/notes", params, "POST");
+          return hostRuntime.api<unknown>("/tasks/notes", params, "POST");
         }
         case "notes.update": {
           requirePermission("notes:write");
           const id = String(params.id ?? "").trim();
           if (!id) throw new Error("note id is required");
-          return api<unknown>(
+          return hostRuntime.api<unknown>(
             `/tasks/notes/${encodeURIComponent(id)}`,
             params.patch ?? {},
             "PATCH",
@@ -366,7 +369,13 @@ export function PluginViewHost({
         }
       }
     },
-    [descriptor.pluginId, descriptor.view.backend?.driver, descriptor.view.id, requirePermission],
+    [
+      descriptor.pluginId,
+      descriptor.view.backend?.driver,
+      descriptor.view.id,
+      hostRuntime,
+      requirePermission,
+    ],
   );
 
   // Establish MessageChannel handshake once the sandboxed iframe sends lever:hello.

@@ -12,6 +12,7 @@ import {
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import {
   useIsMutating,
+  useQueryClient,
   useMutation,
   useQueries,
   useQuery,
@@ -38,7 +39,8 @@ import {
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import { api, APIError, fetchLocalOverview, queryClient } from "@/api/client";
+import { APIError, fetchLocalOverview } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import { MaxComparisonAgents } from "@/api/types.gen";
 import type {
   Agent,
@@ -93,6 +95,7 @@ import {
   saveComposerDraft,
   saveSubmission,
   useComposerDraft,
+  useDraftScope,
   type DraftSelection,
 } from "./composerDraft";
 import { useComposerModel } from "./useComposerModel";
@@ -315,21 +318,25 @@ export const Composer = memo(function Composer({
   onOpenHandoffTopic,
 }: ComposerProps) {
   const { t } = useTranslation();
+  const host = useHost();
   const composer = useContext(ComposerContext);
   const keepOpen = useContext(KeepConversationOpen);
   const preview = useImagePreview();
   const { preferences: appPreferences } = usePreferences();
   const shortcuts = useComposerShortcuts();
   const reduceMotion = useReducedMotion();
+  const queryClient = useQueryClient();
   const key = reply ? session!.id : chatId;
+  const scope = useDraftScope();
+  const draftKey = scope + key;
   useEffect(() => {
     if (!reply && !fixedSession && !draftAgentId)
-      recoverTopicLauncherDraft(chatId);
-  }, [chatId, draftAgentId, fixedSession, reply]);
+      recoverTopicLauncherDraft(chatId, scope);
+  }, [chatId, draftAgentId, fixedSession, reply, scope]);
   const sending = useIsMutating({ mutationKey: ["message", key] }) > 0;
-  const [draft, setDraft] = useComposerDraft(key);
+  const [draft, setDraft] = useComposerDraft(draftKey);
   const preferences = useRuntimePreferences(agentId);
-  const pending = readSubmission(key);
+  const pending = readSubmission(draftKey);
   const prompt = serializePrompt(draft.content);
   const launchTopic = !!topicLauncher && !draft.editing && !pending;
   const canStartSide = Boolean(
@@ -473,7 +480,7 @@ export const Composer = memo(function Composer({
         state.active = false;
         state.lastSent = 0;
         state.sessionId = undefined;
-        void api(`/sessions/${clearId}/typing`, { active: false }).catch(() => {});
+        void host.api(`/sessions/${clearId}/typing`, { active: false }).catch(() => {});
       }
       return;
     }
@@ -487,7 +494,7 @@ export const Composer = memo(function Composer({
     state.active = true;
     state.sessionId = targetSessionId;
     state.lastSent = nowMs;
-    void api(`/sessions/${targetSessionId}/typing`, { active: true }).catch(() => {});
+    void host.api(`/sessions/${targetSessionId}/typing`, { active: true }).catch(() => {});
   });
   const choosingDirectory =
     topicMode && !sideMode && !draft.editing && !comparisonAgents;
@@ -604,7 +611,7 @@ export const Composer = memo(function Composer({
     if (pendingEffortSyncRef.current === sig) return;
     pendingEffortSyncRef.current = sig;
     rememberModel(agentId, selection, undefined, model.efforts);
-    void persistAgentSelection(agentId, selection);
+    void persistAgentSelection(agentId, selection, host.client);
   }, [
     agentId,
     candidateEffortSource,
@@ -730,7 +737,7 @@ export const Composer = memo(function Composer({
     queries: missingAfterIds.map((id) => ({
       queryKey: ["run", id],
       queryFn: ({ signal }: { signal: AbortSignal }) =>
-        api<Run>(`/runs/${id}`, undefined, "GET", signal),
+        host.api<Run>(`/runs/${id}`, undefined, "GET", signal),
       staleTime: 10_000,
       retry: false,
     })),
@@ -913,8 +920,8 @@ export const Composer = memo(function Composer({
       preserveDraft?: boolean;
     }): Promise<Run | Comparison> =>
       "agentIds" in input
-        ? api<Comparison>("/comparisons", input)
-        : api<Run>("/messages", input),
+        ? host.api<Comparison>("/comparisons", input)
+        : host.api<Run>("/messages", input),
     onSuccess: async (result, { input, launchedFromTopicId, preserveDraft }) => {
       if (preview.file) preview.close({ restoreFocus: false });
       const isSessionMessage =
@@ -955,18 +962,18 @@ export const Composer = memo(function Composer({
         queryClient.invalidateQueries({ queryKey: ["overview"] }),
       ]);
       if (preserveDraft) {
-        if (draftAgentId) saveComposerDraft(result.chatId, draft);
+        if (draftAgentId) saveComposerDraft(scope + result.chatId, draft);
         onSent(result, launchedFromTopicId);
         return;
       }
-      clearSubmission(key);
+      clearSubmission(draftKey);
       setDraft(
         draftAgentId
           ? { ...nextDraft, sessionSelection: undefined }
           : nextDraft,
       );
-      if (draftAgentId) saveComposerDraft(result.chatId, nextDraft);
-      else if (!reply && !fixedSession) recoverTopicLauncherDraft(chatId);
+      if (draftAgentId) saveComposerDraft(scope + result.chatId, nextDraft);
+      else if (!reply && !fixedSession) recoverTopicLauncherDraft(chatId, scope);
       if ("operation" in input && input.replaceRunId)
         void queryClient.invalidateQueries({ queryKey: ["message-search"] });
       const openHandoffTopic =
@@ -1011,12 +1018,12 @@ export const Composer = memo(function Composer({
     resetSend();
   }, [key, resetSend]);
   const interrupt = useMutation({
-    mutationFn: interruptReply,
+    mutationFn: (run: Run) => interruptReply(run, host.client),
     onError: (error) => toast.error(error.message),
   });
   const resume = useMutation({
     mutationFn: ({ run, commandId }: { run: Run; commandId?: string }) =>
-      recoverRun(run, commandId),
+      recoverRun(run, commandId, host.client),
     onSuccess: async (_data, { run }) => {
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["overview"] }),
@@ -1044,7 +1051,7 @@ export const Composer = memo(function Composer({
         : "chat.stop",
   );
   function beginEdit(run: Run, sent: boolean) {
-    if (sending || uploading || draft.editing || readSubmission(key)) {
+    if (sending || uploading || draft.editing || readSubmission(draftKey)) {
       toast.error(t("chat.editUnavailable"));
       return;
     }
@@ -1062,7 +1069,7 @@ export const Composer = memo(function Composer({
   }
   function cancelEdit() {
     if (sending || uploading || !draft.editing) return;
-    clearSubmission(key);
+    clearSubmission(draftKey);
     setDraft(draft.editing.previous);
     send.reset();
     textbox.current?.focus();
@@ -1139,7 +1146,7 @@ export const Composer = memo(function Composer({
   };
   const changeRunPermission = useMutation({
     mutationFn: ({ run, ...change }: RunPermissionChange) =>
-      api(
+      host.api(
         `/runs/${run.id}/${"permission" in change ? "permission" : "approvals"}`,
         change,
       ),
@@ -1369,7 +1376,7 @@ export const Composer = memo(function Composer({
       return;
     }
     if (!canSend) return;
-    const pending = readSubmission(key);
+    const pending = readSubmission(draftKey);
     if (launchTopic && !draft.topic) setDraft((d) => ({ ...d, topic: true }));
     if (comparisonMessage) {
       const input: ComparisonInput = replayComparison ?? {
@@ -1377,7 +1384,7 @@ export const Composer = memo(function Composer({
         ...comparisonMessage,
         selections: comparisonSelections,
       };
-      saveSubmission(key, input);
+      saveSubmission(draftKey, input);
       // Freeze resolved defaults too, so a later edit or retry starts from what was sent.
       if (!replayComparison)
         setDraft((d) => ({ ...d, comparisonModels: input.selections }));
@@ -1429,7 +1436,7 @@ export const Composer = memo(function Composer({
       input.delivery = delivery;
       input.steerRunId = delivery === "steer" ? activeRun?.id : undefined;
     }
-    saveSubmission(key, input);
+    saveSubmission(draftKey, input);
     if (override && !replaySelection && override !== nextSelection)
       setSelection(nextSelection);
     send.mutate({
@@ -1542,6 +1549,7 @@ export const Composer = memo(function Composer({
         singleShotPath: job.singleShotPath,
         chunkedPath: job.chunkedPath,
         signal: controller.signal,
+        client: host.client,
         onProgress: (loaded, total) => {
           const current = uploadJobsRef.current.get(job.id);
           if (!current || current.controller !== controller) return;
@@ -1724,7 +1732,7 @@ export const Composer = memo(function Composer({
   }
   async function remove(file: Attachment) {
     try {
-      await api(`/attachments/${file.id}`, {}, "DELETE");
+      await host.api(`/attachments/${file.id}`, {}, "DELETE");
     } catch (error) {
       if (!(error instanceof APIError && error.status === 409)) {
         toast.error(String(error));
@@ -1917,14 +1925,14 @@ export const Composer = memo(function Composer({
       const next = { ...modelSelection(selection, model), effort };
       setSelection(next, permissionSource);
       rememberModel(agentId, next, undefined, model.efforts);
-      if (!draft.editing) void persistAgentSelection(agentId, next);
+      if (!draft.editing) void persistAgentSelection(agentId, next, host.client);
     },
     setSpeed: (speed: SpeedTier) => {
       if (!model || model.requiresVersion) return;
       const next = withSpeed(selection, speed);
       setSelection(next, permissionSource);
       rememberModel(agentId, next, undefined, model.efforts);
-      if (!draft.editing) void persistAgentSelection(agentId, next);
+      if (!draft.editing) void persistAgentSelection(agentId, next, host.client);
     },
     setPermission: (nextPermission: string) => {
       if (sending || archived || changeRunPermission.isPending) return;
@@ -2041,7 +2049,7 @@ export const Composer = memo(function Composer({
           queuePaused={session?.queuePaused}
           catalog={catalog.data}
           allowTopicBranch={!fixedSession}
-          disabled={sending || uploading || archived || !!readSubmission(key)}
+          disabled={sending || uploading || archived || !!readSubmission(draftKey)}
           editing={draft.editing?.runId}
           onEdit={(run) => beginEdit(run, false)}
           onTopicCreated={(run) => {
@@ -2676,10 +2684,10 @@ export const Composer = memo(function Composer({
                             meta?.modelEfforts,
                           );
                           if (!draft.editing) {
-                            void persistAgentSelection(agentId, next);
+                            void persistAgentSelection(agentId, next, host.client);
                           }
                         } else if (!draft.editing) {
-                          void persistAgentSelection(agentId, next);
+                          void persistAgentSelection(agentId, next, host.client);
                         }
                       }}
                       disabled={sending || changeRunPermission.isPending}

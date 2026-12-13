@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Check, LoaderCircle } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { api } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import type {
   CheckoutOptions,
   CopyCheckout,
@@ -127,6 +127,7 @@ function ScopeForm({
   options: CopyOptions;
 } & Callbacks) {
   const { t } = useTranslation();
+  const host = useHost();
   const client = useQueryClient();
   const creatingWorktree = edit.kind === "worktree";
   const source = edit.kind === "group" ? edit.source : undefined;
@@ -229,13 +230,13 @@ function ScopeForm({
   const save = useMutation<WorkingCopy | CopyCheckout>({
     mutationFn: () => {
       if (creatingWorktree)
-        return api<CopyCheckout>(worktreePath(agentId, owner), {
+        return host.api<CopyCheckout>(worktreePath(agentId, owner), {
           id: edit.requestId,
           name: name.trim(),
           choice: changed[0],
         });
       const path = copyPath(agentId, owner);
-      return api<WorkingCopy>(
+      return host.api<WorkingCopy>(
         editing ? `${path}/${editing.id}` : path,
         {
           id: edit.requestId,

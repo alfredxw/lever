@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { useMutation } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
-import { api, queryClient } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -27,18 +27,19 @@ export function RenameConversationDialog({
   onClose: () => void;
 }) {
   const { t } = useTranslation();
+  const host = useHost();
   const [name, setName] = useState(target.title);
   const title = name.trim();
   const tooLong = Array.from(title).length > 120;
   const save = useMutation({
     mutationFn: () =>
-      api(
+      host.api(
         "/chats/" + target.chatId + "/title",
         { title, topicId: target.topicId },
         "PUT",
       ),
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ["overview"] });
+      void host.client.invalidateQueries({ queryKey: ["overview"] });
       onClose();
     },
   });

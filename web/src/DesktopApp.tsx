@@ -1,313 +1,177 @@
-import { createAgentSidebarState } from "@/features/agents/useAgentOrder";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
-import { toast } from "sonner";
-import App, {
-  type DesktopRemoteHost,
-  type HubNavigateTarget,
-} from "./App";
-import { localApi, queryClient, setPeerNode } from "@/api/client";
-import { subscribeChannel } from "@/api/realtime";
-import type { NodeDescriptor } from "@/api/hub.gen";
-import type { Event as LeverEvent, Overview } from "@/api/types.gen";
-import type { PrimaryPage } from "@/components/workbench/PrimaryNavigation";
 import {
-  useNodeDirectory,
-  type RemoteOpenTarget,
-} from "@/features/nodes/NodeDirectory";
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import { toast } from "sonner";
+import App from "./App";
+import { migrateDeviceDrafts } from "@/features/chat/composerDraft";
+import { preparePeerOverview } from "@/api/peerTransport";
+import { clearPeerCache, localApi } from "@/api/client";
+import {
+  createHostRuntime,
+  HostProvider,
+  HostRegistryProvider,
+  LOCAL_HOST_ID,
+  sameHostList,
+  useHostRegistry,
+  type HostRuntime,
+} from "@/api/hostContext";
+import type { Overview } from "@/api/types.gen";
+import type { NodeOverview } from "@/features/nodes/nodes";
+import { useNodeDirectory } from "@/features/nodes/NodeDirectory";
 
-function isDesktopShellQueryKey(first: unknown): boolean {
-  const s = String(first ?? "");
-  return s === "desktop-local-overview" || s === "remote" || s === "node";
-}
+const noNodes: NodeOverview[] = [];
 
-function clearDesktopWorkbenchQueries() {
-  queryClient.removeQueries({
-    predicate: (query) => !isDesktopShellQueryKey(query.queryKey[0]),
-  });
+// Migrate legacy per-device draft keys once local + peer overviews exist.
+function DesktopDraftMigrator() {
+  const registry = useHostRegistry();
+  const localOverview = registry.overviews.get(LOCAL_HOST_ID)?.data;
+  const migratedRef = useRef<Set<string>>(new Set());
+
+  useLayoutEffect(() => {
+    if (!localOverview) return;
+    for (const entry of registry.nodeDirectory) {
+      const nodeId = entry.node.nodeId;
+      if (migratedRef.current.has(nodeId) || !entry.agents?.length) continue;
+      migrateDeviceDrafts(nodeId, entry, [
+        localOverview,
+        ...registry.nodeDirectory.filter((other) => other !== entry),
+      ]);
+      migratedRef.current.add(nodeId);
+    }
+  }, [localOverview, registry.nodeDirectory]);
+
+  return null;
 }
 
 export function DesktopApp() {
-  const nodeDirectory = useNodeDirectory(true);
-  const [sidebarState] = useState(createAgentSidebarState);
-  const [nodeFilter, setNodeFilter] = useState("all");
-  const [page, setPage] = useState<PrimaryPage>("agents");
-  const [agentsNode, setAgentsNode] = useState<NodeDescriptor | null>(null);
-  const [initialSettingsSection, setInitialSettingsSection] = useState<
-    "usage" | undefined
-  >(undefined);
-  const navKeyRef = useRef(0);
-  const [pendingNavigation, setPendingNavigation] = useState<
-    (HubNavigateTarget & { nodeId: string | null }) | undefined
-  >(undefined);
-
-  const liveNodeEntry = useMemo(
-    () =>
-      page === "agents" && agentsNode
-        ? nodeDirectory.data?.find((e) => e.node.nodeId === agentsNode.nodeId)
-        : undefined,
-    [page, agentsNode, nodeDirectory.data],
+  const localClient = useQueryClient();
+  const [localHost] = useState(() =>
+    createHostRuntime({ id: LOCAL_HOST_ID, client: localClient }),
   );
+  const peerHostsRef = useRef<Map<string, HostRuntime>>(new Map());
+  const prevRemoteHostsRef = useRef<readonly HostRuntime[]>([]);
+  const nodeDirectory = useNodeDirectory(true);
+  const directoryEntries = nodeDirectory.data ?? noNodes;
 
-  // Local pages use the local API even when Agents will resume on a peer.
-  const activeNode =
-    page === "agents"
-      ? (liveNodeEntry?.node ?? (nodeDirectory.isSuccess ? null : agentsNode))
-      : null;
-  const activeNodeId = activeNode?.nodeId ?? null;
-  const navigateTarget =
-    pendingNavigation?.nodeId === activeNodeId ? pendingNavigation : undefined;
-
-  // Keep a lightweight live copy of the local overview while operating on a
-  // remote node so Local Agents stay visible & up-to-date in the unified sidebar.
-  const localOverview = useQuery({
-    queryKey: ["desktop-local-overview"],
-    enabled: activeNodeId !== null,
-    staleTime: 5_000,
-    queryFn: () =>
-      localApi<Overview>("/overview?scope=local&toolOutput=lazy"),
-  });
-
-  useEffect(() => {
-    if (activeNodeId === null) return;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const scheduleRefresh = () => {
-      if (timer) return;
-      timer = setTimeout(() => {
-        timer = undefined;
-        void queryClient.invalidateQueries({
-          queryKey: ["desktop-local-overview"],
+  // Build stable HostRuntime instances for every known peer and synchronously
+  // pre-seed newly discovered peers from /api/nodes snapshots so switching never blocks.
+  const remoteHosts = useMemo<readonly HostRuntime[]>(() => {
+    const list: HostRuntime[] = [];
+    for (const entry of directoryEntries) {
+      const nodeId = entry.node.nodeId;
+      let host = peerHostsRef.current.get(nodeId);
+      if (!host) {
+        host = createHostRuntime({
+          id: nodeId,
+          node: entry.node,
+          route: entry.route,
+          rttMs: entry.rttMs,
+          spaceId: "",
         });
-      }, 300);
-    };
-    const stop = subscribeChannel<LeverEvent>(
-      "/api/realtime",
-      "local:overview",
-      {
-        onMessage: (e) => {
-          if (!e || typeof e !== "object") return;
-          if (
-            e.type === "reset" ||
-            e.type === "run" ||
-            e.type === "request" ||
-            e.type === "chats" ||
-            e.type === "agents" ||
-            e.type === "topic-created" ||
-            e.type === "conversation-title" ||
-            e.type === "conversation-read"
-          ) {
-            scheduleRefresh();
-          }
-        },
-        onGap: scheduleRefresh,
-      },
-    );
-    return () => {
-      stop();
-      if (timer) clearTimeout(timer);
-    };
-  }, [activeNodeId]);
+        peerHostsRef.current.set(nodeId, host);
+        if (entry.agents?.length) {
+          host.client.setQueryData(
+            ["overview"],
+            preparePeerOverview(entry, entry.node, host.client),
+          );
+        }
+      }
+      list.push(host);
+    }
+    if (sameHostList(prevRemoteHostsRef.current, list)) {
+      return prevRemoteHostsRef.current;
+    }
+    prevRemoteHostsRef.current = list;
+    return list;
+  }, [directoryEntries]);
 
-  // Synchronously bind peer transport before <App /> renders or switches nodes.
-  const prevNodeIdRef = useRef<string | null>(null);
-  const nextNodeId = activeNode ? activeNode.nodeId : null;
-  if (nextNodeId !== prevNodeIdRef.current) {
-    // Snapshot local overview right before switching away from local so
-    // the directory renders with zero flicker.
-    if (prevNodeIdRef.current === null && nextNodeId !== null) {
-      const currentLocal = queryClient.getQueryData<Overview>(["overview"]);
-      if (currentLocal) {
-        queryClient.setQueryData(["desktop-local-overview"], currentLocal);
+  // Propagate descriptor & fresher overview snapshots outside render so
+  // useSyncExternalStore listeners never fire synchronously during render.
+  useLayoutEffect(() => {
+    for (const entry of directoryEntries) {
+      const host = peerHostsRef.current.get(entry.node.nodeId);
+      if (!host) continue;
+      host.updateDescriptor(entry.node, entry.route, entry.rttMs, "");
+      if (entry.agents?.length) {
+        const cache = host.client;
+        const previous = cache.getQueryData<Overview>(["overview"]);
+        if (
+          !previous ||
+          previous.syncCursor?.epoch !== entry.syncCursor?.epoch ||
+          previous.cursor < entry.cursor
+        ) {
+          cache.setQueryData(
+            ["overview"],
+            preparePeerOverview(entry, entry.node, cache),
+          );
+        }
       }
     }
-    prevNodeIdRef.current = nextNodeId;
-    setPeerNode(
-      activeNode
-        ? {
-            nodeId: activeNode.nodeId,
-            node: activeNode,
-            spaceId: "",
-          }
-        : null,
-    );
-    clearDesktopWorkbenchQueries();
-  } else if (activeNode) {
-    setPeerNode({
-      nodeId: activeNode.nodeId,
-      node: activeNode,
-      spaceId: "",
-    });
-  }
-
-  useEffect(() => {
-    return () => {
-      setPeerNode(null);
-    };
-  }, []);
-
-  // Auto-refresh remote workbench when a disconnected node comes back online.
-  const prevOnlineRef = useRef<boolean | undefined>(undefined);
-  useEffect(() => {
-    const online = activeNode?.online;
-    if (prevOnlineRef.current === false && online === true) {
-      void queryClient.invalidateQueries({
-        predicate: (query) => !isDesktopShellQueryKey(query.queryKey[0]),
-      });
-    }
-    prevOnlineRef.current = online;
-  }, [activeNode?.nodeId, activeNode?.online]);
+  }, [directoryEntries]);
 
   useEffect(() => {
     if (!nodeDirectory.isSuccess) return;
-    const nodes = nodeDirectory.data;
-    setAgentsNode((current) =>
-      current
-        ? nodes.find(({ node }) => node.nodeId === current.nodeId)?.node ?? null
-        : null,
-    );
-    setNodeFilter((current) =>
-      current === "all" ||
-      current === "local" ||
-      nodes.some(({ node }) => node.nodeId === current)
-        ? current
-        : "all",
-    );
-  }, [nodeDirectory.isSuccess, nodeDirectory.data]);
-
-  const handleSelectLocal = useCallback<DesktopRemoteHost["onSelectLocal"]>(
-    (target) => {
-      setAgentsNode(null);
-      setNodeFilter((prev) =>
-        prev !== "all" && prev !== "local" ? "all" : prev,
-      );
-      setPage("agents");
-      if (
-        target?.agentId ||
-        target?.chatId ||
-        target?.topicId ||
-        target?.runId ||
-        target?.newChat ||
-        target?.openCreate
-      ) {
-        setPendingNavigation({
-          nodeId: null,
-          agentId: target.agentId,
-          chatId: target.chatId,
-          topicId: target.topicId,
-          runId: target.runId,
-          newChat: target.newChat,
-          openCreate: target.openCreate,
-          createDraft: target.createDraft,
-          key: ++navKeyRef.current,
-        });
-      } else {
-        setPendingNavigation(undefined);
-      }
-    },
-    [],
-  );
-
-  const handlePageChange = useCallback<DesktopRemoteHost["onPageChange"]>(
-    (next, settingsSection) => {
-      if (activeNodeId !== prevNodeIdRef.current) return;
-      // A local page opening its own conversation selects the local workspace.
-      if (next === "agents" && page !== "agents") {
-        handleSelectLocal();
-        return;
-      }
-      if (next !== "agents") {
-        setInitialSettingsSection(settingsSection);
-        setPendingNavigation(undefined);
-      }
-      setPage(next);
-    },
-    [activeNodeId, handleSelectLocal, page],
-  );
-
-  const handleResumeAgents = useCallback(() => setPage("agents"), []);
-
-  const handleSelectRemote = useCallback(
-    (node: NodeDescriptor, target: RemoteOpenTarget) => {
-      setPage("agents");
-      setInitialSettingsSection(undefined);
-      setAgentsNode(node);
-      setPendingNavigation({
-        nodeId: node.nodeId,
-        agentId: target.agentId,
-        chatId: target.chatId,
-        topicId: target.topicId,
-        newChat: target.newChat,
-        key: ++navKeyRef.current,
-      });
-    },
-    [],
-  );
-
-  const handleReconnectSSH = useCallback(async (nodeId: string) => {
-    try {
-      await localApi("/remote", { action: "ssh_reconnect", id: nodeId });
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["remote", "nodes"] }),
-        queryClient.invalidateQueries({ queryKey: ["remote", "ssh"] }),
-        queryClient.invalidateQueries({ queryKey: ["overview"] }),
-      ]);
-      toast.success("已重新发起 SSH 连接");
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : String(e));
+    const activeIds = new Set(directoryEntries.map((entry) => entry.node.nodeId));
+    for (const [nodeId, host] of peerHostsRef.current) {
+      if (activeIds.has(nodeId)) continue;
+      clearPeerCache(host.client);
+      host.client.clear();
+      peerHostsRef.current.delete(nodeId);
     }
-  }, []);
+  }, [nodeDirectory.isSuccess, directoryEntries]);
 
-  const handleNavigateHandled = useCallback((key: number) => {
-    setPendingNavigation((current) =>
-      current?.key === key ? undefined : current,
-    );
-  }, []);
+  useEffect(
+    () => () => {
+      for (const host of peerHostsRef.current.values()) {
+        clearPeerCache(host.client);
+        host.client.clear();
+      }
+      peerHostsRef.current.clear();
+    },
+    [],
+  );
 
-  const desktopRemote = useMemo<DesktopRemoteHost>(
-    () => ({
-      activeNode,
-      route: liveNodeEntry?.route,
-      rttMs: liveNodeEntry?.rttMs,
-      localOverview: localOverview.data,
-      nodeDirectory: nodeDirectory.data ?? [],
-      sidebarState,
-      nodeFilter,
-      onNodeFilterChange: setNodeFilter,
-      page,
-      initialSettingsSection:
-        page === "settings" ? initialSettingsSection : undefined,
-      onPageChange: handlePageChange,
-      onResumeAgents: handleResumeAgents,
-      navigateTarget,
-      onNavigateHandled: handleNavigateHandled,
-      onSelectLocal: handleSelectLocal,
-      onSelectRemote: handleSelectRemote,
-      onReconnectSSH: handleReconnectSSH,
-    }),
-    [
-      activeNode,
-      liveNodeEntry?.route,
-      liveNodeEntry?.rttMs,
-      localOverview.data,
-      nodeDirectory.data,
-      sidebarState,
-      nodeFilter,
-      page,
-      initialSettingsSection,
-      handlePageChange,
-      handleResumeAgents,
-      navigateTarget,
-      handleNavigateHandled,
-      handleSelectLocal,
-      handleSelectRemote,
-      handleReconnectSSH,
-    ],
+  const hosts = useMemo<readonly HostRuntime[]>(
+    () => [localHost, ...remoteHosts],
+    [localHost, remoteHosts],
+  );
+
+  const handleReconnectSSH = useCallback(
+    async (nodeId: string) => {
+      try {
+        await localApi("/remote", { action: "ssh_reconnect", id: nodeId });
+        const peerHost = peerHostsRef.current.get(nodeId);
+        await Promise.all([
+          localClient.invalidateQueries({ queryKey: ["remote", "nodes"] }),
+          localClient.invalidateQueries({ queryKey: ["remote", "ssh"] }),
+          peerHost?.client.invalidateQueries({ queryKey: ["overview"] }),
+        ]);
+        toast.success("已重新发起 SSH 连接");
+      } catch (e) {
+        toast.error(e instanceof Error ? e.message : String(e));
+      }
+    },
+    [localClient],
   );
 
   return (
-    <App
-      key={activeNode?.nodeId ?? "local"}
-      desktopRemote={desktopRemote}
-    />
+    <HostRegistryProvider
+      hosts={hosts}
+      localHost={localHost}
+      nodeDirectory={directoryEntries}
+      nodeDirectoryLoaded={nodeDirectory.isSuccess}
+      reconnectSSH={handleReconnectSSH}
+    >
+      <DesktopDraftMigrator />
+      <HostProvider host={localHost}>
+        <App />
+      </HostProvider>
+    </HostRegistryProvider>
   );
 }

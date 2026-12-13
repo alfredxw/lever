@@ -2,7 +2,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Check, ImagePlus, LoaderCircle, SmilePlus, Upload } from "lucide-react";
 import type { Agent, Avatar } from "@/api/types.gen";
-import { api, localApi } from "@/api/client";
+import { localApi } from "@/api/client";
+import { useHost, useOptionalHostRegistry } from "@/api/hostContext";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
@@ -310,6 +311,8 @@ export default function AvatarPicker({
   onChange: (avatar: Avatar) => void;
 }) {
   const { t } = useTranslation();
+  const host = useHost();
+  const registry = useOptionalHostRegistry();
   const { id, name, avatar: value } = agent;
   const recipe = avatarSourceOf(value);
   const [mode, setMode] = useState(() => pickerMode(recipe?.kind ?? value?.kind));
@@ -406,13 +409,18 @@ export default function AvatarPicker({
       replacePreviewUrl(URL.createObjectURL(prepared));
       const form = new FormData();
       form.append("file", prepared);
-      const uploaded = nodeId
-        ? await localApi<Avatar>(
-            `/nodes/${encodeURIComponent(nodeId)}/avatars`,
-            form,
-          )
-        : await api<Avatar>("/avatars", form);
-      const serverSrc = avatarImageSrc(uploaded, nodeId);
+      const targetHost = nodeId ? registry?.getHost(nodeId) : undefined;
+      const uploaded = targetHost
+        ? await targetHost.api<Avatar>("/avatars", form)
+        : nodeId
+          ? await localApi<Avatar>(
+              `/nodes/${encodeURIComponent(nodeId)}/avatars`,
+              form,
+            )
+          : await host.api<Avatar>("/avatars", form);
+      const serverSrc = targetHost
+        ? avatarImageSrc(uploaded, undefined, false, targetHost.apiUrl)
+        : avatarImageSrc(uploaded, nodeId, false, host.apiUrl);
       if (serverSrc) {
         const preload = new Image();
         preload.src = serverSrc;

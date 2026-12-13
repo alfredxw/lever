@@ -13,7 +13,7 @@ import { useQuery } from "@tanstack/react-query";
 import { AnimatePresence, motion } from "motion/react";
 import { ChevronDown, ChevronUp, LoaderCircle, Search, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { api } from "@/api/client";
+import { clientApi } from "@/api/client";
 import type { ConversationFindMatch } from "@/api/types.gen";
 import { Button } from "@/components/ui/button";
 import { useMessageScroller } from "@/components/ui/message-scroller";
@@ -278,11 +278,12 @@ export function useConversationFind({
 
   const backendQuery = useQuery({
     queryKey: ["message-search", "conversation", scopeKey, debouncedQuery],
-    queryFn: ({ signal }) => {
+    queryFn: ({ client, signal }) => {
       const params = new URLSearchParams({ query: debouncedQuery });
       if (scope.kind === "chat") params.set("chatId", scope.chatId);
       else if (scope.kind === "topic") params.set("sessionId", scope.sessionId);
-      return api<ConversationFindMatch[]>(
+      return clientApi<ConversationFindMatch[]>(
+        client,
         `/search/conversation?${params}`,
         undefined,
         "GET",

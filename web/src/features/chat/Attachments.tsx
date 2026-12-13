@@ -1,7 +1,8 @@
 import { Download, FileText, Film, Play, RotateCw, X } from "lucide-react";
 import { useContext, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
-import { apiBaseUrl, hasNodeBlobFetcher } from "@/api/client";
+import { hasNodeBlobFetcher } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import { downloadApiFile, useResolvedApiUrl } from "@/api/mediaUrl";
 import type { Attachment as FileAttachment } from "@/api/types.gen";
 import {
@@ -273,7 +274,7 @@ export function ImageAttachment({
 export function Attachments({
   files,
   pending,
-  apiBase = apiBaseUrl(),
+  apiBase,
   previewHTML = true,
   onRemove,
   onCancelPending,
@@ -292,12 +293,14 @@ export function Attachments({
   videoHint?: string;
 }) {
   const { t } = useTranslation();
+  const hostRuntime = useHost();
+  const resolvedApiBase = apiBase ?? hostRuntime.apiBaseUrl();
   const host = useContext(HtmlPreviewContext);
   if (!files.length && !pending?.length) return null;
   const group = (
     <AttachmentGroup className="attachment-strip max-w-full items-center">
       {files.map((file) => {
-        const url = `${apiBase}/attachments/${encodeURIComponent(file.id)}`;
+        const url = `${resolvedApiBase}/attachments/${encodeURIComponent(file.id)}`;
         const remove = onRemove && (
           <AttachmentActions>
             <AttachmentAction
@@ -348,7 +351,7 @@ export function Attachments({
             {previewHTML && fileKind(file.name) === "html" ? (
               <>
                 <HtmlAttachmentTrigger
-                  preview={attachmentPreview(file, apiBase)}
+                  preview={attachmentPreview(file, resolvedApiBase)}
                   title={
                     fileLinksOnly
                       ? t("composer.fileLinkOnly", { name: file.name })

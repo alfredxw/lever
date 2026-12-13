@@ -60,7 +60,7 @@ export function HubNavIcon({
   name,
   size = 19,
 }: {
-  name: "agents" | "tasks" | "devices" | "settings";
+  name: "agents" | "tasks" | "automations" | "devices" | "settings";
   size?: number;
 }) {
   const maskId = useId();
@@ -107,6 +107,36 @@ export function HubNavIcon({
           aria-hidden="true"
         >
           <path d="M6 2.5h12A3.5 3.5 0 0 1 21.5 6v12a3.5 3.5 0 0 1-3.5 3.5H6A3.5 3.5 0 0 1 2.5 18V6A3.5 3.5 0 0 1 6 2.5Zm1.5 4a1 1 0 0 0-1 1v6a1 1 0 1 0 2 0v-6a1 1 0 0 0-1-1Zm4.5 0a1 1 0 0 0-1 1v3a1 1 0 1 0 2 0v-3a1 1 0 0 0-1-1Zm4.5 0a1 1 0 0 0-1 1v8.5a1 1 0 1 0 2 0V7.5a1 1 0 0 0-1-1Z" />
+        </svg>
+      );
+    case "automations":
+      return (
+        <svg
+          width={size}
+          height={size}
+          viewBox="0 0 24 24"
+          aria-hidden="true"
+        >
+          <defs>
+            <mask id={maskId}>
+              <rect width="24" height="24" fill="white" />
+              <path
+                d="M7.8 14.8c3.5 0 4.9-5.6 8.4-5.6a2.8 2.8 0 0 1 0 5.6c-3.5 0-4.9-5.6-8.4-5.6a2.8 2.8 0 1 0 0 5.6"
+                fill="none"
+                stroke="black"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </mask>
+          </defs>
+          <circle
+            cx="12"
+            cy="12"
+            r="9.5"
+            fill="currentColor"
+            mask={`url(#${maskId})`}
+          />
         </svg>
       );
     case "devices":

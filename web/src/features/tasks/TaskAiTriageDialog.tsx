@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, Info, Search, Sparkles } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
+import { useHost } from "@/api/hostContext";
 import type {
   Agent,
   Project,
@@ -77,6 +78,7 @@ export function TaskAiTriageDialog({
   onStarted: (snapshot: TaskTriageSnapshot) => void;
 }) {
   const { t, i18n } = useTranslation();
+  const host = useHost();
   const [scope, setScope] = useState<AiTriageScope>(initialScope);
   const [agentId, setAgentId] = useState("");
   const [agentQuery, setAgentQuery] = useState("");
@@ -204,19 +206,22 @@ export function TaskAiTriageDialog({
       } catch {
         // Ignore storage quota errors.
       }
-      const snapshot = await startTaskTriage({
-        commandId: crypto.randomUUID(),
-        agentId: selectedAgent.id,
-        scopeLabel: scope,
-        tasks: currentBatch.batch.map((task) => ({
-          id: task.id,
-          record: task.record,
-          noteId: task.noteId,
-        })),
-        totalCandidates: currentBatch.totalCandidates,
-        confirmUnverified: isUnverified,
-        language: i18n.language,
-      });
+      const snapshot = await startTaskTriage(
+        {
+          commandId: crypto.randomUUID(),
+          agentId: selectedAgent.id,
+          scopeLabel: scope,
+          tasks: currentBatch.batch.map((task) => ({
+            id: task.id,
+            record: task.record,
+            noteId: task.noteId,
+          })),
+          totalCandidates: currentBatch.totalCandidates,
+          confirmUnverified: isUnverified,
+          language: i18n.language,
+        },
+        host.client,
+      );
       onOpenChange(false);
       onStarted(snapshot);
     } catch (error) {

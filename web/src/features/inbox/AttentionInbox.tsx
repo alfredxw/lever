@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery } from "@tanstack/react-query";
 import {
   ArrowLeft,
   Check,
@@ -16,10 +16,14 @@ import {
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import { api } from "@/api/client";
+import {
+  HostProvider,
+  useHost,
+  useHostRegistry,
+  type HostId,
+} from "@/api/hostContext";
 import type {
   Answer,
-  Request,
   Run,
   ScriptDecision,
   ScriptDecisionAnswer,
@@ -126,21 +130,14 @@ function ConversationContextDrawer({
   onToggle: () => void;
 }) {
   const { t } = useTranslation();
+  const host = useHost();
   const canLoad = Boolean(item.sessionId && item.online);
   const runsQuery = useQuery({
-    queryKey: [
-      "attention-context",
-      item.nodeId ?? "active",
-      item.sessionId ?? "",
-    ],
-    queryFn: () => {
-      const base = item.nodeId
-        ? `/nodes/${encodeURIComponent(item.nodeId)}`
-        : "";
-      return api<SessionRuns>(
-        `${base}/sessions/${encodeURIComponent(item.sessionId!)}/runs?limit=4&toolOutput=lazy`,
-      );
-    },
+    queryKey: ["attention-context", host.id, item.sessionId ?? ""],
+    queryFn: () =>
+      host.api<SessionRuns>(
+        `/sessions/${encodeURIComponent(item.sessionId!)}/runs?limit=4&toolOutput=lazy`,
+      ),
     enabled: open && canLoad,
     staleTime: 15_000,
     retry: false,
@@ -208,21 +205,31 @@ function ScriptDecisionDetailCard({
   onResolved: (summary: string) => void;
 }) {
   const { t } = useTranslation();
-  const qc = useQueryClient();
+  const host = useHost();
+  const registry = useHostRegistry();
   const [confirmOpt, setConfirmOpt] = useState<ScriptDecisionOption | null>(
     null,
   );
+  const invalidateDecisions = () => {
+    void host.client.invalidateQueries({ queryKey: ["script-decisions"] });
+    const shellClient = (registry.localHost ?? registry.defaultHost).client;
+    if (shellClient !== host.client) {
+      void shellClient.invalidateQueries({
+        queryKey: ["script-decisions", host.id],
+      });
+    }
+  };
 
   const answer = useMutation({
     mutationFn: ({ body }: { body: ScriptDecisionAnswer; summary: string }) =>
-      api<ScriptDecision>(
+      host.api<ScriptDecision>(
         `/script/decisions/${encodeURIComponent(decision.id)}/answer`,
         body,
         "POST",
       ),
     onSuccess: (_data, vars) => {
       setConfirmOpt(null);
-      void qc.invalidateQueries({ queryKey: ["script-decisions"] });
+      invalidateDecisions();
       onResolved(vars.summary);
     },
     onError: (err: Error) => toast.error(err.message),
@@ -230,14 +237,14 @@ function ScriptDecisionDetailCard({
 
   const withdraw = useMutation({
     mutationFn: () =>
-      api<ScriptDecision>(
+      host.api<ScriptDecision>(
         `/script/decisions/${encodeURIComponent(decision.id)}/withdraw`,
         {},
         "POST",
       ),
     onSuccess: () => {
       setConfirmOpt(null);
-      void qc.invalidateQueries({ queryKey: ["script-decisions"] });
+      invalidateDecisions();
       onResolved(t("attentionInbox.receiptDismissed"));
     },
     onError: (err: Error) => toast.error(err.message),
@@ -389,6 +396,7 @@ function ScriptDecisionDetailCard({
 export function AttentionInbox({
   items,
   resolved,
+  focusHostId,
   focusRequestId,
   focusAgentId,
   focusNonce = 0,
@@ -398,12 +406,14 @@ export function AttentionInbox({
 }: {
   items: AttentionItem[];
   resolved: ResolvedAttentionEntry[];
+  focusHostId?: HostId;
   focusRequestId?: string;
   focusAgentId?: string;
   focusNonce?: number;
   onRecordResolved: (entry: ResolvedAttentionEntry) => void;
   onClose: () => void;
   onOpenConversation: (item: {
+    hostId?: HostId;
     nodeId?: string;
     agentId?: string;
     chatId?: string;
@@ -411,6 +421,11 @@ export function AttentionInbox({
   }) => void;
 }) {
   const { t, i18n } = useTranslation();
+  const registry = useHostRegistry();
+  const resolveHost = (hostId?: HostId, nodeId?: string) =>
+    (hostId ? registry.getHost(hostId) : undefined) ??
+    (nodeId ? registry.getHost(nodeId) : undefined) ??
+    registry.defaultHost;
   const zh = i18n.language.toLowerCase().startsWith("zh");
   const [tab, setTab] = useState<InboxViewTab>("pending");
   const [kindFilter, setKindFilter] = useState<KindFilter>("all");
@@ -429,7 +444,11 @@ export function AttentionInbox({
   useEffect(() => {
     if (!focusNonce) return;
     if (focusRequestId) {
-      const match = items.find((it) => it.request?.id === focusRequestId);
+      const match = items.find(
+        (it) =>
+          (!focusHostId || it.hostId === focusHostId) &&
+          it.request?.id === focusRequestId,
+      );
       if (match) {
         setTab("pending");
         setKindFilter("all");
@@ -438,14 +457,18 @@ export function AttentionInbox({
       }
     }
     if (focusAgentId) {
-      const match = items.find((it) => it.agentId === focusAgentId);
+      const match = items.find(
+        (it) =>
+          (!focusHostId || it.hostId === focusHostId) &&
+          it.agentId === focusAgentId,
+      );
       if (match) {
         setTab("pending");
         setKindFilter("all");
         setSelectedId(match.id);
       }
     }
-  }, [focusNonce, focusRequestId, focusAgentId, items]);
+  }, [focusNonce, focusHostId, focusRequestId, focusAgentId, items]);
 
   const filteredPending = useMemo(() => {
     if (kindFilter === "all") return items;
@@ -519,6 +542,7 @@ export function AttentionInbox({
     if (next) setSelectedId(next.id);
     onRecordResolved({
       id: `${item.id}:${Date.now()}`,
+      hostId: item.hostId,
       kind: item.kind,
       title: item.title,
       agent: item.agent,
@@ -533,33 +557,6 @@ export function AttentionInbox({
       chatId: item.chatId,
       topicId: item.topicId,
     });
-  };
-
-  const renderRemoteHandlers = (item: AttentionItem) => {
-    const req = item.request;
-    if (!req || !item.isRemote || !item.nodeId) return {};
-    const nodePrefix = `/nodes/${encodeURIComponent(item.nodeId)}`;
-    return {
-      onSubmit: (value: Answer | "allow-run") =>
-        value === "allow-run"
-          ? api(`${nodePrefix}/runs/${encodeURIComponent(req.runId)}/approvals`, {
-              allow: true,
-            })
-          : api(
-              `${nodePrefix}/requests/${encodeURIComponent(req.id)}/answer`,
-              value,
-            ),
-      onClarify: (question: string) =>
-        api<Request>(
-          `${nodePrefix}/requests/${encodeURIComponent(req.id)}/clarify`,
-          { question },
-        ),
-      onCancelTimeout: () =>
-        api(
-          `${nodePrefix}/requests/${encodeURIComponent(req.id)}/cancel-timeout`,
-          {},
-        ),
-    };
   };
 
   const filterOptions: Array<{ id: KindFilter; label: string; count: number }> = [
@@ -726,12 +723,11 @@ export function AttentionInbox({
                             </span>
                           </span>
                           {item.agent ? (
-                            <AgentAvatar
-                              agent={item.agent}
-                              nodeId={item.nodeId}
-                              local={!item.isRemote}
-                              size="sm"
-                            />
+                            <HostProvider
+                              host={resolveHost(item.hostId, item.nodeId)}
+                            >
+                              <AgentAvatar agent={item.agent} size="sm" />
+                            </HostProvider>
                           ) : (
                             <span className="inline-flex size-5 shrink-0 items-center justify-center rounded-full bg-muted text-muted-foreground">
                               <Terminal className="size-3" />
@@ -801,12 +797,11 @@ export function AttentionInbox({
                           </span>
                         </span>
                         {entry.agent ? (
-                          <AgentAvatar
-                            agent={entry.agent}
-                            nodeId={entry.nodeId}
-                            local={!entry.isRemote}
-                            size="sm"
-                          />
+                          <HostProvider
+                            host={resolveHost(entry.hostId, entry.nodeId)}
+                          >
+                            <AgentAvatar agent={entry.agent} size="sm" />
+                          </HostProvider>
                         ) : (
                           <span className="inline-flex size-5 shrink-0 items-center justify-center rounded-full bg-muted text-muted-foreground">
                             <Terminal className="size-3" />
@@ -842,15 +837,14 @@ export function AttentionInbox({
         <div className="attention-inbox-detail-pane">
           {tab === "pending" ? (
             activePending ? (
+              <HostProvider
+                host={resolveHost(activePending.hostId, activePending.nodeId)}
+              >
               <div className="attention-inbox-detail-inner">
                 <div className="attention-inbox-identity">
                   <div className="attention-inbox-identity-left">
                     {activePending.agent ? (
-                      <AgentAvatar
-                        agent={activePending.agent}
-                        nodeId={activePending.nodeId}
-                        local={!activePending.isRemote}
-                      />
+                      <AgentAvatar agent={activePending.agent} />
                     ) : (
                       <span className="inline-flex size-9 shrink-0 items-center justify-center rounded-full bg-muted text-muted-foreground">
                         <Terminal className="size-4" />
@@ -908,6 +902,7 @@ export function AttentionInbox({
                       size="xs"
                       onClick={() =>
                         onOpenConversation({
+                          hostId: activePending.hostId,
                           nodeId: activePending.nodeId,
                           agentId: activePending.agentId,
                           chatId: activePending.chatId,
@@ -953,7 +948,6 @@ export function AttentionInbox({
                     disabled={
                       !activePending.online || !activePending.canControl
                     }
-                    {...renderRemoteHandlers(activePending)}
                     onAnswered={(val) =>
                       handleResolvedItem(activePending, summarizeAnswer(val, t))
                     }
@@ -973,6 +967,7 @@ export function AttentionInbox({
                   />
                 )}
               </div>
+              </HostProvider>
             ) : (
               <div className="flex h-full items-center justify-center">
                 <Empty>
@@ -995,15 +990,14 @@ export function AttentionInbox({
               </div>
             )
           ) : activeResolved ? (
+            <HostProvider
+              host={resolveHost(activeResolved.hostId, activeResolved.nodeId)}
+            >
             <div className="attention-inbox-detail-inner">
               <div className="attention-inbox-identity">
                 <div className="attention-inbox-identity-left">
                   {activeResolved.agent ? (
-                    <AgentAvatar
-                      agent={activeResolved.agent}
-                      nodeId={activeResolved.nodeId}
-                      local={!activeResolved.isRemote}
-                    />
+                    <AgentAvatar agent={activeResolved.agent} />
                   ) : (
                     <span className="inline-flex size-9 shrink-0 items-center justify-center rounded-full bg-muted text-muted-foreground">
                       <Terminal className="size-4" />
@@ -1029,6 +1023,7 @@ export function AttentionInbox({
                     size="xs"
                     onClick={() =>
                       onOpenConversation({
+                        hostId: activeResolved.hostId,
                         nodeId: activeResolved.nodeId,
                         agentId: activeResolved.agentId,
                         chatId: activeResolved.chatId,
@@ -1051,6 +1046,7 @@ export function AttentionInbox({
                 </span>
               </div>
             </div>
+            </HostProvider>
           ) : (
             <div className="flex h-full items-center justify-center">
               <Empty>

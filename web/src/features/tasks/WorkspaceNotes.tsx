@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { PanelRightClose, PanelRightOpen, Plus } from "lucide-react";
 import { motion } from "motion/react";
 import { useTranslation } from "react-i18next";
+import { useHost } from "@/api/hostContext";
 import { Button } from "@/components/ui/button";
 import { ToolbarButton } from "@/components/ui/toolbar-button";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -37,6 +38,7 @@ export default function WorkspaceNotes(
   >,
 ) {
   const { t } = useTranslation();
+  const host = useHost();
   const panel = useRef<HTMLDivElement>(null);
   const listToggle = useRef<HTMLButtonElement>(null);
   const createTrigger = useRef<HTMLButtonElement>(null);
@@ -169,7 +171,7 @@ export default function WorkspaceNotes(
                 });
             }}
             onSave={async (title, id) => {
-              selectNote((await createTaskNote({ id, title })).id);
+              selectNote((await createTaskNote({ id, title }, host.client)).id);
             }}
           />
         )}

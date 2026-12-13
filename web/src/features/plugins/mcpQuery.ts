@@ -1,5 +1,5 @@
-import { queryOptions } from "@tanstack/react-query";
-import { api, getPeerNode } from "@/api/client";
+import { queryOptions, type QueryClient } from "@tanstack/react-query";
+import { clientApi, localQueryClient } from "@/api/client";
 import type {
   AutomationEnvironment,
   CuaDriverSetup,
@@ -12,43 +12,69 @@ import type {
 
 export const mcpServersQuery = queryOptions({
   queryKey: ["mcp-servers"],
-  queryFn: () => api<MCPServer[]>("/mcp-servers"),
+  queryFn: ({ client, signal }) =>
+    clientApi<MCPServer[]>(client, "/mcp-servers", undefined, undefined, signal),
 });
 
-export function discoveredMcpServersQuery(enabled = true) {
-  const peerNodeId = getPeerNode()?.node.nodeId ?? "local";
+export function discoveredMcpServersQuery(enabled = true, hostId = "local") {
   return queryOptions({
-    queryKey: ["mcp-servers-discover", peerNodeId] as const,
-    queryFn: () => api<DiscoveredMCPServer[]>("/mcp-servers/discover"),
+    queryKey: ["mcp-servers-discover", hostId] as const,
+    queryFn: ({ client, signal }) =>
+      clientApi<DiscoveredMCPServer[]>(
+        client,
+        "/mcp-servers/discover",
+        undefined,
+        undefined,
+        signal,
+      ),
     enabled,
     staleTime: 30_000,
   });
 }
 
-export function automationEnvironmentQuery(enabled = true) {
-  const peerNodeId = getPeerNode()?.node.nodeId ?? "local";
+export function automationEnvironmentQuery(enabled = true, hostId = "local") {
   return queryOptions({
-    queryKey: ["automation-environment", peerNodeId] as const,
-    queryFn: () => api<AutomationEnvironment>("/automation/environment"),
+    queryKey: ["automation-environment", hostId] as const,
+    queryFn: ({ client, signal }) =>
+      clientApi<AutomationEnvironment>(
+        client,
+        "/automation/environment",
+        undefined,
+        undefined,
+        signal,
+      ),
     enabled,
     staleTime: 15_000,
   });
 }
 
-export function createMcpServer(input: MCPServerInput) {
-  return api<MCPServer>("/mcp-servers", input, "POST");
+export function createMcpServer(
+  input: MCPServerInput,
+  client: QueryClient = localQueryClient,
+) {
+  return clientApi<MCPServer>(client, "/mcp-servers", input, "POST");
 }
 
-export function updateMcpServer(id: string, input: MCPServerInput) {
-  return api<MCPServer>(
+export function updateMcpServer(
+  id: string,
+  input: MCPServerInput,
+  client: QueryClient = localQueryClient,
+) {
+  return clientApi<MCPServer>(
+    client,
     `/mcp-servers/${encodeURIComponent(id)}`,
     input,
     "PUT",
   );
 }
 
-export function setMcpServerEnabled(id: string, enabled: boolean) {
-  return api<MCPServer>(
+export function setMcpServerEnabled(
+  id: string,
+  enabled: boolean,
+  client: QueryClient = localQueryClient,
+) {
+  return clientApi<MCPServer>(
+    client,
     `/mcp-servers/${encodeURIComponent(id)}/enabled`,
     { enabled },
     "PATCH",
@@ -58,24 +84,34 @@ export function setMcpServerEnabled(id: string, enabled: boolean) {
 export function setMcpServerAgentScope(
   id: string,
   agentScope: "all" | "selected",
+  client: QueryClient = localQueryClient,
 ) {
-  return api<MCPServer>(
+  return clientApi<MCPServer>(
+    client,
     `/mcp-servers/${encodeURIComponent(id)}/scope`,
     { agentScope },
     "PATCH",
   );
 }
 
-export function deleteMcpServer(id: string) {
-  return api<{ deleted: boolean }>(
+export function deleteMcpServer(
+  id: string,
+  client: QueryClient = localQueryClient,
+) {
+  return clientApi<{ deleted: boolean }>(
+    client,
     `/mcp-servers/${encodeURIComponent(id)}`,
     undefined,
     "DELETE",
   );
 }
 
-export function probeMcpServer(id: string) {
-  return api<MCPServer>(
+export function probeMcpServer(
+  id: string,
+  client: QueryClient = localQueryClient,
+) {
+  return clientApi<MCPServer>(
+    client,
     `/mcp-servers/${encodeURIComponent(id)}/probe`,
     {},
     "POST",
@@ -85,15 +121,29 @@ export function probeMcpServer(id: string) {
 export function probeMcpServerInput(
   input: MCPServerInput,
   existingId?: string,
+  client: QueryClient = localQueryClient,
 ) {
   const qs = existingId
     ? `?existingId=${encodeURIComponent(existingId)}`
     : "";
-  return api<MCPProbeResult>(`/mcp-servers/probe${qs}`, input, "POST");
+  return clientApi<MCPProbeResult>(
+    client,
+    `/mcp-servers/probe${qs}`,
+    input,
+    "POST",
+  );
 }
 
-export function importDiscoveredMcpServer(input: ImportDiscoveredMCPInput) {
-  return api<MCPServer>("/mcp-servers/import-discovered", input, "POST");
+export function importDiscoveredMcpServer(
+  input: ImportDiscoveredMCPInput,
+  client: QueryClient = localQueryClient,
+) {
+  return clientApi<MCPServer>(
+    client,
+    "/mcp-servers/import-discovered",
+    input,
+    "POST",
+  );
 }
 
 export type MacPrivacyPane =
@@ -102,8 +152,16 @@ export type MacPrivacyPane =
   | "filesAndFolders"
   | "fullDiskAccess";
 
-export function openMacPrivacySettings(pane: MacPrivacyPane) {
-  return api<{ opened: boolean }>("/automation/open-privacy", { pane }, "POST");
+export function openMacPrivacySettings(
+  pane: MacPrivacyPane,
+  client: QueryClient = localQueryClient,
+) {
+  return clientApi<{ opened: boolean }>(
+    client,
+    "/automation/open-privacy",
+    { pane },
+    "POST",
+  );
 }
 
 export function isCuaSetupBusy(phase?: CuaDriverSetup["phase"]): boolean {
@@ -115,13 +173,28 @@ export function isCuaSetupBusy(phase?: CuaDriverSetup["phase"]): boolean {
 export function cuaDriverSetupQuery(enabled = true) {
   return queryOptions({
     queryKey: ["cua-driver-setup"] as const,
-    queryFn: () => api<CuaDriverSetup>("/automation/cua/setup"),
+    queryFn: ({ client, signal }) =>
+      clientApi<CuaDriverSetup>(
+        client,
+        "/automation/cua/setup",
+        undefined,
+        undefined,
+        signal,
+      ),
     enabled,
     refetchInterval: (query) =>
       isCuaSetupBusy(query.state.data?.phase) ? 1000 : false,
   });
 }
 
-export function runCuaDriverSetup(action: "install" | "cancel") {
-  return api<CuaDriverSetup>("/automation/cua/setup", { action }, "POST");
+export function runCuaDriverSetup(
+  action: "install" | "cancel",
+  client: QueryClient = localQueryClient,
+) {
+  return clientApi<CuaDriverSetup>(
+    client,
+    "/automation/cua/setup",
+    { action },
+    "POST",
+  );
 }

@@ -2,7 +2,7 @@ import { useMutation, useIsMutating } from "@tanstack/react-query";
 import { Pause, Square } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import { api, queryClient } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import { Button } from "@/components/ui/button";
 
 export function AutomationRunControls({
@@ -15,19 +15,21 @@ export function AutomationRunControls({
   canPause?: boolean;
 }) {
   const { t } = useTranslation();
-  const mutationKey = ["automation-run-control", id];
+  const host = useHost();
+  const mutationKey = ["automation-run-control", host.id, id];
   const busy = useIsMutating({ mutationKey }) > 0;
   const control = useMutation({
     mutationKey,
     mutationFn: (action: "pause" | "stop") =>
       status === "queued"
-        ? api(`/runs/${id}/queue`, { action: "remove" })
-        : api(`/runs/${id}/${action}`, {}),
+        ? host.api(`/runs/${id}/queue`, { action: "remove" })
+        : host.api(`/runs/${id}/${action}`, {}),
     onSettled: () =>
-      queryClient.invalidateQueries({ queryKey: ["automation-runs"] }),
+      host.client.invalidateQueries({ queryKey: ["automation-runs"] }),
     onError: (error) => toast.error(error.message),
   });
   if (
+    !host.capabilities.canControl ||
     ![
       "queued",
       "starting",

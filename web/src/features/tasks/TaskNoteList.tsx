@@ -12,6 +12,7 @@ import {
 import { ContextMenu, Slot } from "radix-ui";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
+import { useHost } from "@/api/hostContext";
 import type { TaskNoteState, TaskNoteSummary } from "@/api/types.gen";
 import { ErrorNotice } from "@/components/common";
 import { Button } from "@/components/ui/button";
@@ -62,13 +63,18 @@ function openNoteMenu(event: KeyboardEvent<HTMLButtonElement>) {
 export function TaskNoteList({
   notes,
   currentId,
+  scopeKey,
+  readOnly = false,
   onOpen,
 }: {
   notes: TaskNoteSummary[];
   currentId?: string;
+  scopeKey?: string;
+  readOnly?: boolean;
   onOpen: (id: string) => void;
 }) {
   const { t } = useTranslation();
+  const host = useHost();
   const drafts = useTaskDraftSummaries();
   const list = useRef<HTMLUListElement>(null);
   const [archiveOpen, setArchiveOpen] = useState(false);
@@ -87,7 +93,7 @@ export function TaskNoteList({
   const bookmarkNote = useQuery({ ...bookmarkNoteQuery, retry: false });
   const bookmarkNoteId = bookmarkNote.data?.noteId ?? "";
   const toggleBookmarkNote = useMutation({
-    mutationFn: (noteId: string) => setBookmarkNote(noteId),
+    mutationFn: (noteId: string) => setBookmarkNote(noteId, host.client),
     onSuccess: (saved, requested) => {
       toast.success(
         saved.noteId
@@ -109,7 +115,7 @@ export function TaskNoteList({
     }: {
       note: TaskNoteSummary;
       state: TaskNoteState;
-    }) => setTaskNoteState(note, state),
+    }) => setTaskNoteState(note, state, host.client),
     onSuccess: (_, { state }) => {
       if (state === "deleted") setDeleting(undefined);
     },
@@ -128,9 +134,10 @@ export function TaskNoteList({
         title={title}
         current={currentId === note.id}
         isDefaultBookmark={note.state === "active" && bookmarkNoteId === note.id}
-        pending={move.isPending}
+        pending={move.isPending || readOnly}
         unsaved={!!draft?.error}
         onOpen={() => onOpen(note.id)}
+        onRename={(nextTitle) => renameTaskNote(note, nextTitle, host.client)}
         onToggleDefaultBookmark={() =>
           toggleBookmarkNote.mutate(bookmarkNoteId === note.id ? "" : note.id)
         }
@@ -151,7 +158,7 @@ export function TaskNoteList({
     <>
       <ul className="task-nav-children" ref={list}>
         <TaskSidebarItems
-          scope="notes"
+          scope={scopeKey ? `notes:${scopeKey}` : "notes"}
           items={notes.filter(
             (note) => note.state !== "archived" && note.state !== "deleted",
           )}
@@ -249,6 +256,7 @@ function TaskNoteRow({
   pending,
   unsaved,
   onOpen,
+  onRename,
   onToggleDefaultBookmark,
   onMove,
   onDelete,
@@ -261,6 +269,7 @@ function TaskNoteRow({
   pending: boolean;
   unsaved: boolean;
   onOpen: () => void;
+  onRename: (value: string) => Promise<unknown>;
   onToggleDefaultBookmark: () => void;
   onMove: (state: TaskNoteState) => void;
   onDelete: (trigger: HTMLButtonElement | null) => void;
@@ -329,7 +338,7 @@ function TaskNoteRow({
             const input = event.currentTarget;
             setSaving(true);
             try {
-              await renameTaskNote(note, value);
+              await onRename(value);
               closeRename(document.activeElement === input);
             } catch (error) {
               toast.error(

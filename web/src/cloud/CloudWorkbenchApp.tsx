@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -29,12 +30,22 @@ import App, {
 import {
   bindMobileNodeRequests,
   bindNodeBlobFetcher,
-  queryClient,
+  clearPeerCache,
   setApiWebSocketFactory,
-  setPeerNode,
 } from "@/api/client";
-import type { Device } from "@/api/hub.gen";
-import { setRealtimeWebSocketFactory } from "@/api/realtime";
+import {
+  createHostRuntime,
+  HostProvider,
+  HostRegistryProvider,
+  sameHostList,
+  type HostRuntime,
+} from "@/api/hostContext";
+import type { Device, NodeDescriptor } from "@/api/hub.gen";
+import type { NodeOverview } from "@/features/nodes/nodes";
+import {
+  disconnectRealtimePath,
+  setRealtimeWebSocketFactory,
+} from "@/api/realtime";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -44,13 +55,6 @@ import {
   EmptyTitle,
 } from "@/components/ui/empty";
 import { Input } from "@/components/ui/input";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import {
@@ -109,10 +113,12 @@ import {
   WebE2EEHostSession,
   type WebE2EEStatus,
 } from "./webE2EESession";
+import { WebE2EERouter } from "./webE2EERouter";
 
 const DEFAULT_CONTROL_PLANE = "https://api.lever.wang";
 const STORAGE_KEY = "lever.cloud.web.session.v1";
 const OAUTH_PENDING_KEY = "lever.cloud.oauth.pending.v1";
+const MAX_EAGER_CLOUD_TUNNELS = 8;
 
 interface PendingWebOAuth {
   controlPlaneUrl: string;
@@ -215,12 +221,6 @@ function clearPersistedSession() {
   }
 }
 
-function clearWorkbenchQueries() {
-  queryClient.removeQueries({
-    predicate: (q) => !String(q.queryKey[0] ?? "").startsWith("cloud-web:"),
-  });
-}
-
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
   const units = ["B", "KB", "MB", "GB", "TB"];
@@ -314,9 +314,7 @@ export function CloudWorkbenchApp() {
     bindNodeBlobFetcher(undefined);
     setApiWebSocketFactory(undefined);
     setRealtimeWebSocketFactory(null);
-    setPeerNode(null);
     clearPersistedSession();
-    clearWorkbenchQueries();
     setStored(null);
     setIdentity(null);
     if (cur?.mode === "cloud") {
@@ -333,6 +331,11 @@ export function CloudWorkbenchApp() {
     }
     toast.success("已退出并彻底清除本浏览器临时密钥");
   }, [stored]);
+
+  const handleUpdatePersisted = useCallback((next: PersistedWebSession) => {
+    savePersistedSession(next);
+    setStored(next);
+  }, []);
 
   if (restoring) {
     return (
@@ -352,10 +355,7 @@ export function CloudWorkbenchApp() {
       identity={identity}
       theme={theme}
       onThemeChange={setTheme}
-      onUpdatePersisted={(next) => {
-        savePersistedSession(next);
-        setStored(next);
-      }}
+      onUpdatePersisted={handleUpdatePersisted}
       onBurnLogout={handleBurnLogout}
     />
   );
@@ -997,6 +997,18 @@ function CloudLoginView({
 // Authenticated Workbench: Reuses Lever's Full Desktop/Hub `<App hub={...} />`
 // ============================================================================
 
+interface CloudTunnelEntry {
+  status: WebE2EEStatus | "offline";
+  error?: string;
+  device?: Device;
+}
+
+interface CloudTargetSpec {
+  hostId: string;
+  publicKey: string;
+  name: string;
+}
+
 function AuthenticatedCloudWorkbench({
   persisted,
   identity,
@@ -1016,14 +1028,28 @@ function AuthenticatedCloudWorkbench({
   const { preferences } = usePreferences();
   const [section, setSection] = useState<HubPrimaryPage>("agents");
   const [sidebarOpen, setSidebarOpen] = useState(true);
-  const [tunnelStatus, setTunnelStatus] = useState<WebE2EEStatus>("connecting");
-  const [tunnelError, setTunnelError] = useState("");
-  const [hostDevice, setHostDevice] = useState<Device | null>(null);
-  const sessionRef = useRef<WebE2EEHostSession | null>(null);
+  const [tunnels, setTunnels] = useState<Record<string, CloudTunnelEntry>>({});
+  const [manualHostIds, setManualHostIds] = useState<string[]>([]);
+
+  const routerRef = useRef<WebE2EERouter | null>(null);
+  if (!routerRef.current) routerRef.current = new WebE2EERouter();
+  const sessionsRef = useRef<
+    Map<string, { session: WebE2EEHostSession; publicKey: string }>
+  >(new Map());
+  const hostRuntimesRef = useRef<Map<string, HostRuntime>>(new Map());
+  const tunnelsRef = useRef(tunnels);
+  tunnelsRef.current = tunnels;
   const persistedRef = useRef(persisted);
   persistedRef.current = persisted;
+  const inflightRefreshRef = useRef<Promise<string> | null>(null);
+  const endorsementCacheRef = useRef<{
+    fingerprint: string;
+    verifiedIds: Set<string>;
+  } | null>(null);
+  const prevVerifiedHostsRef = useRef<CloudDevice[]>([]);
 
-  // Token auto-refresh helper for Cloud mode
+  // Token auto-refresh helper for Cloud mode with singleflight deduplication so
+  // N concurrent host handshakes never race on single-use refresh tokens.
   const getValidAccessToken = useCallback(async (): Promise<string> => {
     const cur = persistedRef.current;
     if (cur.mode !== "cloud") return "";
@@ -1031,58 +1057,160 @@ function AuthenticatedCloudWorkbench({
     if (Number.isFinite(expMs) && expMs - Date.now() > 60_000) {
       return cur.session.accessToken;
     }
-    const refreshed = await refreshCloudSession(cur.controlPlaneUrl, cur.session.refreshToken);
-    const updated: PersistedCloudSession = {
-      ...cur,
-      account: refreshed.account,
-      session: refreshed.session,
-    };
-    onUpdatePersisted(updated);
-    return refreshed.session.accessToken;
+    if (inflightRefreshRef.current) {
+      return inflightRefreshRef.current;
+    }
+    const refreshPromise = (async () => {
+      const latest = persistedRef.current;
+      if (latest.mode !== "cloud") return "";
+      const latestExpMs = Date.parse(latest.session.accessExpiresAt);
+      if (Number.isFinite(latestExpMs) && latestExpMs - Date.now() > 60_000) {
+        return latest.session.accessToken;
+      }
+      const refreshed = await refreshCloudSession(
+        latest.controlPlaneUrl,
+        latest.session.refreshToken,
+      );
+      const updated: PersistedCloudSession = {
+        ...latest,
+        account: refreshed.account,
+        session: refreshed.session,
+      };
+      persistedRef.current = updated;
+      onUpdatePersisted(updated);
+      return refreshed.session.accessToken;
+    })().finally(() => {
+      inflightRefreshRef.current = null;
+    });
+    inflightRefreshRef.current = refreshPromise;
+    return refreshPromise;
   }, [onUpdatePersisted]);
+
+  // Refresh subscription & relay quota only when Settings is open (already populated on login).
+  const cloudMeQuery = useQuery({
+    queryKey: [
+      "cloud-web:me",
+      persisted.mode === "cloud" ? persisted.account.id : "none",
+    ],
+    enabled: persisted.mode === "cloud" && section === "settings",
+    staleTime: 60_000,
+    queryFn: async () => {
+      const cur = persistedRef.current;
+      if (cur.mode !== "cloud") return null;
+      const token = await getValidAccessToken();
+      const me = await getCloudMe(cur.controlPlaneUrl, token);
+      if (
+        me.entitlements &&
+        JSON.stringify(me.entitlements) !== JSON.stringify(cur.entitlements)
+      ) {
+        onUpdatePersisted({ ...persistedRef.current as PersistedCloudSession, entitlements: me.entitlements });
+      }
+      return me;
+    },
+    retry: false,
+  });
 
   // Fetch & locally verify Cloud devices (polls every 3s while unendorsed, 15s once endorsed)
   const cloudDevicesQuery = useQuery({
-    queryKey: ["cloud-web:devices", persisted.mode === "cloud" ? persisted.account.id : "none"],
+    queryKey: [
+      "cloud-web:devices",
+      persisted.mode === "cloud" ? persisted.account.id : "none",
+    ],
     enabled: persisted.mode === "cloud",
     queryFn: async () => {
       const cur = persistedRef.current;
       if (cur.mode !== "cloud") return null;
       const token = await getValidAccessToken();
-      const [{ devices, policyVersion }, me] = await Promise.all([
-        listCloudDevices(cur.controlPlaneUrl, token),
-        getCloudMe(cur.controlPlaneUrl, token).catch(() => null),
-      ]);
-      const pinned = cur.pinnedRootPubB64 ? b64Decode(cur.pinnedRootPubB64) : null;
-      const verifiedMap = await verifyEndorsementChain(cur.account.id, devices, pinned);
+      const { devices, policyVersion } = await listCloudDevices(
+        cur.controlPlaneUrl,
+        token,
+      );
 
-      // Pin root public key on first verified sync
+      // Skip Ed25519 re-verification when endorsement fields & policyVersion are unchanged.
+      const fingerprint =
+        `${cur.account.id}|${cur.pinnedRootPubB64 ?? ""}|${policyVersion}|` +
+        devices
+          .map(
+            (d) =>
+              `${d.id}:${d.role}:${d.publicKey}:${d.isRoot ? 1 : 0}:${d.endorsedBy ?? ""}:${d.endorsementSig ?? ""}:${d.endorsementExp ?? ""}:${d.revokedAt ?? ""}`,
+          )
+          .join(";");
+      let verifiedMap: Map<string, CloudDevice>;
+      const nowMs = Date.now();
+      const cached = endorsementCacheRef.current;
+      if (
+        cached &&
+        cached.fingerprint === fingerprint &&
+        devices.every(
+          (d) =>
+            !cached.verifiedIds.has(d.id) ||
+            !d.endorsementExp ||
+            Date.parse(d.endorsementExp) > nowMs,
+        )
+      ) {
+        verifiedMap = new Map<string, CloudDevice>();
+        for (const d of devices) {
+          if (cached.verifiedIds.has(d.id)) verifiedMap.set(d.id, d);
+        }
+      } else {
+        const pinned = cur.pinnedRootPubB64 ? b64Decode(cur.pinnedRootPubB64) : null;
+        verifiedMap = await verifyEndorsementChain(
+          cur.account.id,
+          devices,
+          pinned,
+          nowMs,
+        );
+        endorsementCacheRef.current = {
+          fingerprint,
+          verifiedIds: new Set(verifiedMap.keys()),
+        };
+      }
+
+      // Pin root public key once on first verified sync.
       if (!cur.pinnedRootPubB64) {
         for (const d of verifiedMap.values()) {
           if (d.isRoot && d.publicKey) {
-            onUpdatePersisted({
-              ...cur,
-              pinnedRootPubB64: d.publicKey,
-              entitlements: me?.entitlements ?? cur.entitlements,
-            });
+            const latest = persistedRef.current;
+            if (latest.mode === "cloud" && !latest.pinnedRootPubB64) {
+              const updated: PersistedCloudSession = {
+                ...latest,
+                pinnedRootPubB64: d.publicKey,
+              };
+              persistedRef.current = updated;
+              onUpdatePersisted(updated);
+            }
             break;
           }
         }
-      } else if (me?.entitlements) {
-        onUpdatePersisted({ ...cur, entitlements: me.entitlements });
       }
 
       const selfVerified = verifiedMap.get(identity.deviceId) ?? null;
-      const hosts = Array.from(verifiedMap.values()).filter(
-        (d) => d.id !== identity.deviceId && (d.role === "workstation" || d.role === "executor"),
+      const nextHosts = Array.from(verifiedMap.values()).filter(
+        (d) =>
+          d.id !== identity.deviceId &&
+          (d.role === "workstation" || d.role === "executor"),
       );
+      // Keep verifiedHosts referentially stable when only volatile telemetry (e.g. lastSeenAt) changed.
+      const prevHosts = prevVerifiedHostsRef.current;
+      const hosts =
+        prevHosts.length === nextHosts.length &&
+        prevHosts.every(
+          (prev, i) =>
+            prev.id === nextHosts[i].id &&
+            prev.name === nextHosts[i].name &&
+            prev.online === nextHosts[i].online &&
+            prev.publicKey === nextHosts[i].publicKey &&
+            prev.role === nextHosts[i].role &&
+            prev.revokedAt === nextHosts[i].revokedAt,
+        )
+          ? prevHosts
+          : (prevVerifiedHostsRef.current = nextHosts);
       return {
         policyVersion,
         devices,
         verifiedMap,
         selfVerified,
         hosts,
-        entitlements: me?.entitlements ?? cur.entitlements,
       };
     },
     refetchInterval: (q) => (q.state.data?.selfVerified ? 15_000 : 3_000),
@@ -1092,152 +1220,398 @@ function AuthenticatedCloudWorkbench({
     },
   });
 
-  // Select active host (prefer saved hostId -> online host -> first verified host)
   const verifiedHosts: CloudDevice[] = cloudDevicesQuery.data?.hosts ?? [];
-  const activeHostId = useMemo(() => {
-    if (persisted.mode === "standalone") return persisted.hostId;
-    if (persisted.activeHostId && verifiedHosts.some((h) => h.id === persisted.activeHostId)) {
-      return persisted.activeHostId;
-    }
-    const online = verifiedHosts.find((h) => h.online);
-    return online?.id ?? verifiedHosts[0]?.id ?? "";
-  }, [persisted, verifiedHosts]);
-
-  const activeCloudHost = useMemo(
-    () => verifiedHosts.find((h) => h.id === activeHostId) ?? null,
-    [verifiedHosts, activeHostId],
-  );
-
   const isCloudEndorsed =
-    persisted.mode === "standalone" || Boolean(cloudDevicesQuery.data?.selfVerified);
+    persisted.mode === "standalone" ||
+    Boolean(cloudDevicesQuery.data?.selfVerified);
 
-  // Establish & bind the `web-e2ee` v2 E2EE session whenever activeHostId changes
+  const sessionMode = persisted.mode;
+  const sessionAccountId =
+    persisted.mode === "cloud" ? persisted.account.id : "";
+  const standaloneHostId =
+    persisted.mode === "standalone" ? persisted.hostId : "";
+  const standaloneHostPubB64 =
+    persisted.mode === "standalone" ? persisted.hostPubB64 : "";
+  const standaloneHostName =
+    persisted.mode === "standalone"
+      ? persisted.hostName || persisted.hostId.slice(0, 8)
+      : "";
+  const standaloneRelayEndpoint =
+    persisted.mode === "standalone" ? persisted.relayEndpoint : "";
+  const standaloneRelaySecret =
+    persisted.mode === "standalone" ? persisted.relaySecret : "";
+  const browserDeviceName = persisted.deviceName;
+
+  // Bind all 4 global transport hooks ONCE to the stable multi-host router so
+  // individual E2EE tunnels can come and go without disrupting other hosts.
   useEffect(() => {
-    setHostDevice(null);
-    setTunnelError("");
-    bindMobileNodeRequests(undefined);
-    bindNodeBlobFetcher(undefined);
-    setApiWebSocketFactory(undefined);
-    setRealtimeWebSocketFactory(null);
-    setPeerNode(null);
-    clearWorkbenchQueries();
-
-    if (!isCloudEndorsed || !activeHostId) {
-      return;
-    }
-
-    let hostPubRaw: Uint8Array<ArrayBuffer>;
-    let authCfg: ConstructorParameters<typeof WebE2EEHostSession>[0]["auth"];
-
-    if (persisted.mode === "cloud") {
-      if (!activeCloudHost) return;
-      hostPubRaw = b64Decode(activeCloudHost.publicKey);
-      const accountId = persisted.account.id;
-      const deviceName = persisted.deviceName;
-      authCfg = {
-        mode: "cloud_ephemeral",
-        accountId,
-        deviceName,
-        getConnectTarget: async () => {
-          const cur = persistedRef.current;
-          if (cur.mode !== "cloud") throw new Error("not in cloud mode");
-          const token = await getValidAccessToken();
-          const ct = await mintWebE2EEConnectTicket(
-            cur.controlPlaneUrl,
-            token,
-            identity,
-            activeHostId,
-          );
-          const relayEndpoint = ct.customRelayUrl || ct.relay.endpoint;
-          return { relayEndpoint, ticket: ct.ticket };
-        },
-      };
-    } else {
-      hostPubRaw = b64Decode(persisted.hostPubB64);
-      authCfg = {
-        mode: "standalone",
-        relayEndpoint: persisted.relayEndpoint,
-        relaySecret: persisted.relaySecret,
-        deviceName: persisted.deviceName,
-        pairCode: persisted.pairCode,
-        grant: persisted.grant,
-        onGrantIssued: (grant) => {
-          const cur = persistedRef.current;
-          if (cur.mode === "standalone" && cur.grant !== grant) {
-            onUpdatePersisted({ ...cur, grant, pairCode: undefined });
-          }
-        },
-      };
-    }
-
-    const sess = new WebE2EEHostSession({
-      hostId: activeHostId,
-      hostPublicKeyRaw: hostPubRaw,
-      identity,
-      auth: authCfg,
-      onStatus: (st, detail) => {
-        setTunnelStatus(st);
-        if (detail) setTunnelError(detail);
-      },
-      onHostDescriptor: (dev) => {
-        setHostDevice(dev);
-        if (dev.node) {
-          setPeerNode({
-            nodeId: activeHostId,
-            node: dev.node,
-            spaceId: dev.spaceId || activeHostId,
-          });
-        }
-      },
-    });
-    sessionRef.current = sess;
-
+    const router = routerRef.current!;
     bindMobileNodeRequests((path, method, body, signal) =>
-      sess.requestNodeApi(path, method, body, signal),
+      router.requestNodeApi(path, method, body, signal),
     );
-    bindNodeBlobFetcher((path, signal) => sess.fetchNodeBlob(path, signal));
-    setApiWebSocketFactory((url, protocols) => sess.createWebSocket(url, protocols));
-    setRealtimeWebSocketFactory(sess.createWebSocketConstructor());
-
-    let cancelled = false;
-    sess.connect().catch((err) => {
-      if (cancelled) return;
-      setTunnelStatus("error");
-      setTunnelError(err instanceof Error ? err.message : String(err));
-    });
+    bindNodeBlobFetcher((path, signal) => router.fetchNodeBlob(path, signal));
+    setApiWebSocketFactory((url, protocols) =>
+      router.createWebSocket(url, protocols),
+    );
+    setRealtimeWebSocketFactory(router.createRealtimeWebSocketConstructor());
 
     return () => {
-      cancelled = true;
-      if (sessionRef.current === sess) {
-        sessionRef.current = null;
+      for (const [hostId, entry] of sessionsRef.current) {
+        entry.session.dispose();
+        disconnectRealtimePath(
+          `/api/spaces/${encodeURIComponent(hostId)}/realtime`,
+        );
       }
-      sess.dispose();
+      sessionsRef.current.clear();
+      router.clear();
       bindMobileNodeRequests(undefined);
       bindNodeBlobFetcher(undefined);
       setApiWebSocketFactory(undefined);
       setRealtimeWebSocketFactory(null);
-      setPeerNode(null);
+      for (const rt of hostRuntimesRef.current.values()) {
+        clearPeerCache(rt.client);
+        rt.client.clear();
+      }
+      hostRuntimesRef.current.clear();
     };
+  }, []);
+
+  const disposeHostSession = useCallback(
+    (hostId: string, options: { removeRuntime: boolean }) => {
+      const existing = sessionsRef.current.get(hostId);
+      if (existing) {
+        sessionsRef.current.delete(hostId);
+        routerRef.current?.deleteSession(hostId, existing.session);
+        existing.session.dispose();
+      }
+      disconnectRealtimePath(
+        `/api/spaces/${encodeURIComponent(hostId)}/realtime`,
+      );
+      if (options.removeRuntime) {
+        const rt = hostRuntimesRef.current.get(hostId);
+        if (rt) {
+          clearPeerCache(rt.client);
+          rt.client.clear();
+          hostRuntimesRef.current.delete(hostId);
+        }
+        setTunnels((prev) => {
+          if (!(hostId in prev)) return prev;
+          const next = { ...prev };
+          delete next[hostId];
+          return next;
+        });
+      } else {
+        setTunnels((prev) => {
+          const cur = prev[hostId];
+          if (!cur) return prev;
+          if (!cur.device) {
+            const next = { ...prev };
+            delete next[hostId];
+            return next;
+          }
+          if (cur.status === "offline" && !cur.error) return prev;
+          return {
+            ...prev,
+            [hostId]: {
+              device: cur.device,
+              status: "offline",
+              error: undefined,
+            },
+          };
+        });
+      }
+    },
+    [],
+  );
+
+  const openHostSession = useCallback(
+    (target: CloudTargetSpec) => {
+      const cur = persistedRef.current;
+      const hostId = target.hostId;
+      const prevEntry = sessionsRef.current.get(hostId);
+      if (prevEntry) {
+        sessionsRef.current.delete(hostId);
+        routerRef.current?.deleteSession(hostId, prevEntry.session);
+        prevEntry.session.dispose();
+      }
+
+      const hostPubRaw = b64Decode(target.publicKey);
+      let authCfg: ConstructorParameters<typeof WebE2EEHostSession>[0]["auth"];
+
+      if (cur.mode === "cloud") {
+        const accountId = cur.account.id;
+        const deviceName = cur.deviceName;
+        authCfg = {
+          mode: "cloud_ephemeral",
+          accountId,
+          deviceName,
+          getConnectTarget: async () => {
+            const latest = persistedRef.current;
+            if (latest.mode !== "cloud") throw new Error("not in cloud mode");
+            const token = await getValidAccessToken();
+            const ct = await mintWebE2EEConnectTicket(
+              latest.controlPlaneUrl,
+              token,
+              identity,
+              hostId,
+            );
+            const relayEndpoint = ct.customRelayUrl || ct.relay.endpoint;
+            return { relayEndpoint, ticket: ct.ticket };
+          },
+        };
+      } else {
+        authCfg = {
+          mode: "standalone",
+          relayEndpoint: cur.relayEndpoint,
+          relaySecret: cur.relaySecret,
+          deviceName: cur.deviceName,
+          pairCode: cur.pairCode,
+          grant: cur.grant,
+          onGrantIssued: (grant) => {
+            const latest = persistedRef.current;
+            if (latest.mode === "standalone" && latest.grant !== grant) {
+              onUpdatePersisted({ ...latest, grant, pairCode: undefined });
+            }
+          },
+        };
+      }
+
+      const isCurrent = (candidate: WebE2EEHostSession) =>
+        sessionsRef.current.get(hostId)?.session === candidate;
+
+      const sess = new WebE2EEHostSession({
+        hostId,
+        hostPublicKeyRaw: hostPubRaw,
+        identity,
+        auth: authCfg,
+        onStatus: (st, detail) => {
+          if (!isCurrent(sess)) return;
+          setTunnels((prev) => {
+            const existing = prev[hostId];
+            const nextError =
+              st === "connected" || st === "connecting"
+                ? undefined
+                : detail ?? existing?.error;
+            if (existing?.status === st && existing?.error === nextError) {
+              return prev;
+            }
+            return {
+              ...prev,
+              [hostId]: {
+                ...existing,
+                status: st,
+                error: nextError,
+              },
+            };
+          });
+        },
+        onHostDescriptor: (dev) => {
+          if (!isCurrent(sess)) return;
+          setTunnels((prev) => ({
+            ...prev,
+            [hostId]: {
+              status: prev[hostId]?.status ?? "connecting",
+              error: prev[hostId]?.error,
+              device: dev,
+            },
+          }));
+        },
+      });
+
+      sessionsRef.current.set(hostId, {
+        session: sess,
+        publicKey: target.publicKey,
+      });
+      routerRef.current?.setSession(hostId, sess);
+      setTunnels((prev) => ({
+        ...prev,
+        [hostId]: {
+          ...prev[hostId],
+          status: "connecting",
+          error: undefined,
+        },
+      }));
+
+      void sess.connect().catch((err) => {
+        if (!isCurrent(sess)) return;
+        const message = err instanceof Error ? err.message : String(err);
+        setTunnels((prev) => ({
+          ...prev,
+          [hostId]: {
+            ...prev[hostId],
+            status: "error",
+            error: message,
+          },
+        }));
+      });
+    },
+    [getValidAccessToken, identity, onUpdatePersisted],
+  );
+
+  // Compute the set of hosts that should currently hold active E2EE tunnels:
+  // - Standalone: the single paired host
+  // - Cloud: all online verified hosts (up to MAX_EAGER_CLOUD_TUNNELS) plus
+  //   any verified hosts explicitly requested by the user.
+  const targetHosts = useMemo<CloudTargetSpec[]>(() => {
+    if (!isCloudEndorsed) return [];
+    if (sessionMode === "standalone") {
+      if (!standaloneHostId || !standaloneHostPubB64) return [];
+      return [
+        {
+          hostId: standaloneHostId,
+          publicKey: standaloneHostPubB64,
+          name: standaloneHostName,
+        },
+      ];
+    }
+    const manualSet = new Set(manualHostIds);
+    const selected: CloudTargetSpec[] = [];
+    const seen = new Set<string>();
+    for (const h of verifiedHosts) {
+      if (!h.online) continue;
+      if (selected.length >= MAX_EAGER_CLOUD_TUNNELS && !manualSet.has(h.id)) {
+        continue;
+      }
+      seen.add(h.id);
+      selected.push({ hostId: h.id, publicKey: h.publicKey, name: h.name });
+    }
+    for (const h of verifiedHosts) {
+      if (!seen.has(h.id) && manualSet.has(h.id)) {
+        seen.add(h.id);
+        selected.push({ hostId: h.id, publicKey: h.publicKey, name: h.name });
+      }
+    }
+    return selected;
   }, [
-    activeHostId,
-    activeCloudHost?.publicKey,
     isCloudEndorsed,
-    persisted.mode,
-    identity,
-    getValidAccessToken,
+    sessionMode,
+    standaloneHostId,
+    standaloneHostPubB64,
+    standaloneHostName,
+    verifiedHosts,
+    manualHostIds,
   ]);
 
-  const handleFullLogout = useCallback(async () => {
-    if (persisted.mode === "standalone" && sessionRef.current) {
-      await sessionRef.current.unpair();
+  // Reconcile open E2EE tunnels in parallel against targetHosts & verifiedHosts.
+  useEffect(() => {
+    if (!isCloudEndorsed) {
+      for (const hostId of Array.from(sessionsRef.current.keys())) {
+        disposeHostSession(hostId, { removeRuntime: true });
+      }
+      return;
     }
-    sessionRef.current?.dispose();
+
+    const validHostIds =
+      sessionMode === "standalone"
+        ? new Set(standaloneHostId ? [standaloneHostId] : [])
+        : new Set(verifiedHosts.map((h) => h.id));
+    const targetById = new Map(targetHosts.map((t) => [t.hostId, t]));
+
+    // 1. Tear down revoked hosts completely; tear down offline hosts whose
+    //    tunnels are no longer connected (keeping cached HostRuntime read-only).
+    for (const hostId of Array.from(sessionsRef.current.keys())) {
+      if (!validHostIds.has(hostId)) {
+        disposeHostSession(hostId, { removeRuntime: true });
+        continue;
+      }
+      if (!targetById.has(hostId)) {
+        const curStatus = tunnelsRef.current[hostId]?.status;
+        if (curStatus !== "connected") {
+          disposeHostSession(hostId, { removeRuntime: false });
+        }
+      }
+    }
+
+    // Also prune cached HostRuntimes for hosts that were revoked while offline.
+    for (const hostId of Array.from(hostRuntimesRef.current.keys())) {
+      if (!validHostIds.has(hostId)) {
+        disposeHostSession(hostId, { removeRuntime: true });
+      }
+    }
+
+      // Prune revoked host IDs from manualHostIds so disconnected IDs do not accumulate.
+      setManualHostIds((prev) => {
+        const next = prev.filter((id) => validHostIds.has(id));
+        return next.length === prev.length ? prev : next;
+      });
+
+      // 2. Open or rotate tunnels for every desired target in parallel.
+    for (const target of targetHosts) {
+      const existing = sessionsRef.current.get(target.hostId);
+      if (existing && existing.publicKey === target.publicKey) {
+        continue;
+      }
+      openHostSession(target);
+    }
+  }, [
+    isCloudEndorsed,
+    sessionMode,
+    sessionAccountId,
+    standaloneHostId,
+    standaloneHostPubB64,
+    standaloneRelayEndpoint,
+    standaloneRelaySecret,
+    browserDeviceName,
+    verifiedHosts,
+    targetHosts,
+    disposeHostSession,
+    openHostSession,
+  ]);
+
+  const reconnectHost = useCallback(
+    (hostId: string) => {
+      if (persistedRef.current.mode === "standalone") {
+        if (hostId !== persistedRef.current.hostId) return;
+        openHostSession({
+          hostId: persistedRef.current.hostId,
+          publicKey: persistedRef.current.hostPubB64,
+          name:
+            persistedRef.current.hostName ||
+            persistedRef.current.hostId.slice(0, 8),
+        });
+        return;
+      }
+      const target = verifiedHosts.find((h) => h.id === hostId);
+      if (!target) return;
+      setManualHostIds((prev) =>
+        prev.includes(hostId) ? prev : [...prev, hostId],
+      );
+      openHostSession({
+        hostId: target.id,
+        publicKey: target.publicKey,
+        name: target.name,
+      });
+    },
+    [verifiedHosts, openHostSession],
+  );
+
+  const handleFullLogout = useCallback(async () => {
+    const entries = Array.from(sessionsRef.current.entries());
+    if (persisted.mode === "standalone") {
+      await Promise.allSettled(
+        entries.map(([, entry]) => entry.session.unpair()),
+      );
+    }
+    for (const [hostId, entry] of entries) {
+      entry.session.dispose();
+      disconnectRealtimePath(
+        `/api/spaces/${encodeURIComponent(hostId)}/realtime`,
+      );
+    }
+    sessionsRef.current.clear();
+    routerRef.current?.clear();
+    for (const rt of hostRuntimesRef.current.values()) {
+      clearPeerCache(rt.client);
+      rt.client.clear();
+    }
+    hostRuntimesRef.current.clear();
     await onBurnLogout();
   }, [persisted.mode, onBurnLogout]);
 
   const renderNavigation = useCallback(
     (navigation: NavigationSizing) => {
-      const { sizing, restingWidth, width, resizing, toggle, handleProps } = navigation;
+      const { sizing, restingWidth, width, resizing, toggle, handleProps } =
+        navigation;
       return (
         <nav
           aria-label="Lever Cloud 工作台导航"
@@ -1271,6 +1645,21 @@ function AuthenticatedCloudWorkbench({
           >
             <HubNavIcon name="tasks" />
             <span>Works</span>
+          </button>
+
+          <button
+            type="button"
+            className={cn(
+              "navigation-item",
+              section === "automations" && "active",
+            )}
+            aria-label="自动化"
+            title="自动化"
+            aria-current={section === "automations" ? "page" : undefined}
+            onClick={() => setSection("automations")}
+          >
+            <HubNavIcon name="automations" />
+            <span>自动化</span>
           </button>
 
           <button
@@ -1317,97 +1706,60 @@ function AuthenticatedCloudWorkbench({
     [section],
   );
 
+  // Only show the quiet E2EE status strip in Standalone Blind Relay mode;
+  // Cloud mode merges all connected hosts' Agents flat with zero switcher UI.
   const deviceSelector = useMemo(() => {
-    if (persisted.mode === "standalone") {
-      return (
-        <div className="mx-(--sidebar-gutter) mb-1 flex items-center gap-1.5 rounded-md border border-(--surface-border) bg-muted/40 px-2.5 py-1 text-[11px] text-muted-foreground">
-          <span
-            className={cn(
-              "size-1.5 shrink-0 rounded-full",
-              tunnelStatus === "connected"
-                ? "bg-emerald-500"
-                : tunnelStatus === "error"
-                  ? "bg-destructive"
-                  : "bg-amber-500",
-            )}
-          />
-          <span className="truncate">
-            {hostDevice?.name || persisted.hostId.slice(0, 8)} · 端到端加密
-          </span>
-        </div>
-      );
-    }
-    if (verifiedHosts.length === 0) return undefined;
+    if (persisted.mode !== "standalone") return undefined;
+    const standaloneTunnel = tunnels[persisted.hostId];
+    const status = standaloneTunnel?.status ?? "connecting";
     return (
-      <div className="mx-(--sidebar-gutter) mb-1 flex flex-col gap-1">
-        {verifiedHosts.length > 1 ? (
-          <Select
-            value={activeHostId}
-            onValueChange={(nextId) => {
-              onUpdatePersisted({ ...persisted, activeHostId: nextId });
-            }}
-          >
-            <SelectTrigger size="sm" className="h-8 w-full text-xs" aria-label="切换主机">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              {verifiedHosts.map((h) => (
-                <SelectItem key={h.id} value={h.id}>
-                  <span className="inline-flex items-center gap-1.5">
-                    <span
-                      className={cn(
-                        "size-1.5 rounded-full",
-                        h.online ? "bg-emerald-500" : "bg-muted-foreground/45",
-                      )}
-                    />
-                    <span>{h.name}</span>
-                  </span>
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-        ) : (
-          <div className="flex items-center gap-1.5 rounded-md border border-(--surface-border) bg-muted/40 px-2.5 py-1 text-[11px] text-muted-foreground">
-            <span
-              className={cn(
-                "size-1.5 shrink-0 rounded-full",
-                tunnelStatus === "connected"
-                  ? "bg-emerald-500"
-                  : tunnelStatus === "error"
-                    ? "bg-destructive"
-                    : "bg-amber-500",
-              )}
-            />
-            <span className="truncate">
-              {activeCloudHost?.name || hostDevice?.name || "主机"} ·{" "}
-              {tunnelStatus === "connected"
-                ? "E2EE 已连接"
-                : tunnelStatus === "reconnecting"
-                  ? "正在重连…"
-                  : tunnelStatus === "error"
-                    ? "连接中断"
-                    : "加密握手中…"}
-            </span>
-          </div>
-        )}
+      <div className="mx-(--sidebar-gutter) mb-1 flex items-center gap-1.5 rounded-md border border-(--surface-border) bg-muted/40 px-2.5 py-1 text-[11px] text-muted-foreground">
+        <span
+          className={cn(
+            "size-1.5 shrink-0 rounded-full",
+            status === "connected"
+              ? "bg-emerald-500"
+              : status === "error"
+                ? "bg-destructive"
+                : "bg-amber-500",
+          )}
+        />
+        <span className="truncate">
+          {standaloneTunnel?.device?.name ||
+            persisted.hostName ||
+            persisted.hostId.slice(0, 8)}{" "}
+          · 端到端加密
+        </span>
       </div>
     );
-  }, [persisted, verifiedHosts, activeHostId, activeCloudHost, hostDevice, tunnelStatus, onUpdatePersisted]);
+  }, [persisted, tunnels]);
+
+  const pageDataActive = section === "devices" || section === "settings";
+  const renderPageDevicesData = pageDataActive ? cloudDevicesQuery.data : undefined;
+  const renderPageEntitlements = pageDataActive
+    ? cloudMeQuery.data?.entitlements
+    : undefined;
+  const renderPageTunnels = pageDataActive ? tunnels : undefined;
 
   const renderPage = useCallback(
-    (page: Exclude<HubPrimaryPage, "agents" | "tasks">) => {
-      const devices = cloudDevicesQuery.data?.devices.filter((d) => !d.revokedAt) ?? [];
+    (page: Exclude<HubPrimaryPage, "agents" | "tasks" | "automations">) => {
+      const devices =
+        cloudDevicesQuery.data?.devices.filter((d) => !d.revokedAt) ?? [];
       const verifiedMap = cloudDevicesQuery.data?.verifiedMap;
       const entitlements =
         persisted.mode === "cloud"
-          ? cloudDevicesQuery.data?.entitlements ?? persisted.entitlements
+          ? cloudMeQuery.data?.entitlements ?? persisted.entitlements
           : undefined;
       const usedBytes = entitlements
         ? (entitlements.usedBytesIn ?? 0) + (entitlements.usedBytesOut ?? 0)
         : 0;
+      const standaloneTunnel =
+        persisted.mode === "standalone" ? tunnels[persisted.hostId] : undefined;
 
       return (
-        <div className={cn("workspace-frame", page === "settings" && "settings-page")}>
+        <div
+          className={cn("workspace-frame", page === "settings" && "settings-page")}
+        >
           <SecondarySidebar
             id={`cloud-${page}-sidebar`}
             open={sidebarOpen}
@@ -1422,7 +1774,11 @@ function AuthenticatedCloudWorkbench({
                   variant="ghost"
                   size="icon-sm"
                   aria-label="刷新设备列表"
-                  onClick={() => void qc.invalidateQueries({ queryKey: ["cloud-web:devices"] })}
+                  onClick={() =>
+                    void qc.invalidateQueries({
+                      queryKey: ["cloud-web:devices"],
+                    })
+                  }
                 >
                   <RefreshCw className="size-4" />
                 </Button>
@@ -1430,7 +1786,7 @@ function AuthenticatedCloudWorkbench({
             </div>
             <div className="px-(--sidebar-gutter) py-2 text-xs leading-relaxed text-muted-foreground">
               {page === "devices"
-                ? "所有主机公钥均在浏览器本地沿根设备背书链校验，盲中继无法解密任何对话或文件。"
+                ? "所有在线工作机均会自动并行建立端到端加密通道，并在 Agents 列表中打平展示；盲中继无法解密任何对话或文件。"
                 : "陌生电脑使用完毕后，点击「退出并清除本地密钥」即可彻底撤销并抹除本地临时身份。"}
             </div>
           </SecondarySidebar>
@@ -1441,13 +1797,33 @@ function AuthenticatedCloudWorkbench({
                 <SettingsGroup title="已连接的远端设备">
                   {persisted.mode === "standalone" ? (
                     <SettingsRow
-                      title={hostDevice?.name || persisted.hostId}
-                      description={`独立盲中继 ${persisted.relayEndpoint} · ${tunnelStatus === "connected" ? "端到端已连接" : tunnelError || "连接中"}`}
+                      title={
+                        standaloneTunnel?.device?.name ||
+                        persisted.hostName ||
+                        persisted.hostId
+                      }
+                      description={`独立盲中继 ${persisted.relayEndpoint} · ${
+                        standaloneTunnel?.status === "connected"
+                          ? "端到端已连接"
+                          : standaloneTunnel?.error || "连接中"
+                      }`}
                     >
-                      <Badge variant="outline">
-                        <Radio className="mr-1 size-3" />
-                        自部署中继
-                      </Badge>
+                      <div className="flex items-center gap-2">
+                        {standaloneTunnel?.status === "error" && (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={() => reconnectHost(persisted.hostId)}
+                          >
+                            <RefreshCw data-icon="inline-start" />
+                            重试连接
+                          </Button>
+                        )}
+                        <Badge variant="outline">
+                          <Radio className="mr-1 size-3" />
+                          自部署中继
+                        </Badge>
+                      </div>
                     </SettingsRow>
                   ) : devices.length === 0 ? (
                     <div className="px-4 py-6 text-center text-xs text-muted-foreground">
@@ -1456,8 +1832,44 @@ function AuthenticatedCloudWorkbench({
                   ) : (
                     devices.map((d) => {
                       const isSelf = d.id === identity.deviceId;
-                      const isHost = d.role === "workstation" || d.role === "executor";
+                      const isHost =
+                        d.role === "workstation" || d.role === "executor";
                       const isVerified = Boolean(verifiedMap?.has(d.id));
+                      const tunnel = tunnels[d.id];
+                      const dotClass =
+                        isHost && tunnel && tunnel.status !== "offline"
+                          ? tunnel.status === "connected"
+                            ? "bg-emerald-500"
+                            : tunnel.status === "error"
+                              ? "bg-destructive"
+                              : "bg-amber-500"
+                          : d.online
+                            ? "bg-emerald-500"
+                            : "bg-muted-foreground/40";
+                      const tunnelBadge =
+                        isHost && isVerified ? (
+                          tunnel?.status === "connected" ? (
+                            <Badge variant="secondary">E2EE 已连接</Badge>
+                          ) : tunnel?.status === "connecting" ? (
+                            <Badge variant="outline">握手中…</Badge>
+                          ) : tunnel?.status === "reconnecting" ? (
+                            <Badge variant="outline">重连中…</Badge>
+                          ) : tunnel?.status === "error" ? (
+                            <Badge variant="outline">连接失败</Badge>
+                          ) : d.online ? (
+                            <Badge variant="outline">待连接</Badge>
+                          ) : (
+                            <Badge variant="outline">离线</Badge>
+                          )
+                        ) : null;
+                      const baseDescription = `${d.platform} · ${d.role}${
+                        d.relayRegion ? ` · ${d.relayRegion}` : ""
+                      }`;
+                      const description =
+                        tunnel?.status === "error" && tunnel.error
+                          ? `${baseDescription} · ${tunnel.error}`
+                          : baseDescription;
+
                       return (
                         <SettingsRow
                           key={d.id}
@@ -1466,18 +1878,23 @@ function AuthenticatedCloudWorkbench({
                               <span
                                 className={cn(
                                   "size-1.5 shrink-0 rounded-full",
-                                  d.online ? "bg-emerald-500" : "bg-muted-foreground/40",
+                                  dotClass,
                                 )}
                               />
-                              {d.platform === "ios" || d.platform === "android" ? (
+                              {d.platform === "ios" ||
+                              d.platform === "android" ? (
                                 <Smartphone className="size-3.5 text-muted-foreground" />
                               ) : isHost ? (
                                 <Laptop className="size-3.5 text-muted-foreground" />
                               ) : (
                                 <Monitor className="size-3.5 text-muted-foreground" />
                               )}
-                              <span className="text-[13px] font-medium">{d.name}</span>
-                              {isSelf && <Badge variant="secondary">当前浏览器</Badge>}
+                              <span className="text-[13px] font-medium">
+                                {d.name}
+                              </span>
+                              {isSelf && (
+                                <Badge variant="secondary">当前浏览器</Badge>
+                              )}
                               {d.isRoot && <Badge variant="outline">根设备</Badge>}
                               {d.platform === "web_ephemeral" && (
                                 <Badge variant="outline">7 天临时</Badge>
@@ -1490,23 +1907,36 @@ function AuthenticatedCloudWorkbench({
                               ) : (
                                 <Badge variant="outline">待背书</Badge>
                               )}
+                              {tunnelBadge}
                             </span>
                           }
-                          description={`${d.platform} · ${d.role}${d.relayRegion ? ` · ${d.relayRegion}` : ""}`}
+                          description={description}
                         >
                           <div className="flex items-center gap-2">
-                            {isHost && isVerified && d.id !== activeHostId && (
-                              <Button
-                                size="sm"
-                                variant="outline"
-                                onClick={() => {
-                                  onUpdatePersisted({ ...persisted, activeHostId: d.id });
-                                  setSection("agents");
-                                }}
-                              >
-                                切换工作台
-                              </Button>
-                            )}
+                            {isHost &&
+                              isVerified &&
+                              tunnel?.status === "error" && (
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  onClick={() => reconnectHost(d.id)}
+                                >
+                                  <RefreshCw data-icon="inline-start" />
+                                  重试连接
+                                </Button>
+                              )}
+                            {isHost &&
+                              isVerified &&
+                              (!tunnel || tunnel.status === "offline") &&
+                              d.online && (
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  onClick={() => reconnectHost(d.id)}
+                                >
+                                  连接
+                                </Button>
+                              )}
                             {!isSelf && (
                               <Button
                                 size="sm"
@@ -1514,11 +1944,24 @@ function AuthenticatedCloudWorkbench({
                                 onClick={async () => {
                                   try {
                                     const tok = await getValidAccessToken();
-                                    await revokeCloudDevice(persisted.controlPlaneUrl, tok, d.id);
+                                    await revokeCloudDevice(
+                                      persisted.controlPlaneUrl,
+                                      tok,
+                                      d.id,
+                                    );
+                                    disposeHostSession(d.id, {
+                                      removeRuntime: true,
+                                    });
                                     toast.success("已撤销设备访问权限");
-                                    void qc.invalidateQueries({ queryKey: ["cloud-web:devices"] });
+                                    void qc.invalidateQueries({
+                                      queryKey: ["cloud-web:devices"],
+                                    });
                                   } catch (err) {
-                                    toast.error(err instanceof Error ? err.message : String(err));
+                                    toast.error(
+                                      err instanceof Error
+                                        ? err.message
+                                        : String(err),
+                                    );
                                   }
                                 }}
                               >
@@ -1535,7 +1978,10 @@ function AuthenticatedCloudWorkbench({
               ) : (
                 <>
                   <SettingsGroup title="外观">
-                    <SettingsRow title="主题模式" description="浅色与深色主题均采用黑白灰阶中性表面">
+                    <SettingsRow
+                      title="主题模式"
+                      description="浅色与深色主题均采用黑白灰阶中性表面"
+                    >
                       <ToggleGroup
                         type="single"
                         variant="segmented"
@@ -1563,7 +2009,9 @@ function AuthenticatedCloudWorkbench({
                         }
                       >
                         <Badge variant="secondary">
-                          {persisted.ephemeral ? "关闭标签页即焚" : "7 天记住本机"}
+                          {persisted.ephemeral
+                            ? "关闭标签页即焚"
+                            : "7 天记住本机"}
                         </Badge>
                       </SettingsRow>
                     )}
@@ -1589,41 +2037,166 @@ function AuthenticatedCloudWorkbench({
       );
     },
     [
-      cloudDevicesQuery.data,
+      renderPageDevicesData,
+      renderPageEntitlements,
       persisted,
       sidebarOpen,
-      hostDevice,
-      tunnelStatus,
-      tunnelError,
+      renderPageTunnels,
       identity.deviceId,
-      activeHostId,
       theme,
       onThemeChange,
-      onUpdatePersisted,
+      reconnectHost,
+      disposeHostSession,
       getValidAccessToken,
       handleFullLogout,
       qc,
     ],
   );
 
+  const prevCloudHostsRef = useRef<readonly HostRuntime[]>([]);
+
+  // Build concurrent HostRuntimes for every host whose E2EE handshake has
+  // yielded a NodeDescriptor. Always use `spaceId: hostId` so each host owns an
+  // isolated Centrifuge realtime connection in `realtime.ts`'s pool.
+  const cloudHostEntries = useMemo(() => {
+    const orderedIds =
+      sessionMode === "standalone"
+        ? standaloneHostId
+          ? [standaloneHostId]
+          : []
+        : verifiedHosts.map((h) => h.id);
+    const cloudById = new Map(verifiedHosts.map((h) => [h.id, h]));
+    const entries: Array<{
+      hostId: string;
+      node: NodeDescriptor;
+      reconnecting: boolean;
+    }> = [];
+    const list: HostRuntime[] = [];
+
+    for (const hostId of orderedIds) {
+      const tunnel = tunnels[hostId];
+      const dev = tunnel?.device;
+      if (!dev?.node) continue;
+      const cloudHost = cloudById.get(hostId);
+      const reconnecting = tunnel.status === "reconnecting";
+      const node: NodeDescriptor = {
+        ...dev.node,
+        nodeId: hostId,
+        name: cloudHost?.name || dev.name || dev.node.name,
+        online: tunnel.status === "connected",
+      };
+      let runtime = hostRuntimesRef.current.get(hostId);
+      if (!runtime) {
+        runtime = createHostRuntime({
+          id: hostId,
+          node,
+          spaceId: hostId,
+          reconnecting,
+        });
+        hostRuntimesRef.current.set(hostId, runtime);
+      }
+      entries.push({ hostId, node, reconnecting });
+      list.push(runtime);
+    }
+    const hosts = sameHostList(prevCloudHostsRef.current, list)
+      ? prevCloudHostsRef.current
+      : (prevCloudHostsRef.current = list);
+    return { hosts, entries };
+  }, [sessionMode, standaloneHostId, verifiedHosts, tunnels]);
+
+  const cloudHosts = cloudHostEntries.hosts;
+
+  // Apply descriptor/reconnecting changes outside render so useSyncExternalStore
+  // listeners are never notified synchronously during render.
+  useLayoutEffect(() => {
+    for (const { hostId, node, reconnecting } of cloudHostEntries.entries) {
+      hostRuntimesRef.current
+        .get(hostId)
+        ?.updateDescriptor(node, undefined, undefined, hostId, reconnecting);
+    }
+  }, [cloudHostEntries]);
+
+  const defaultCloudHost = useMemo(
+    () => cloudHosts.find((h) => h.node?.online) ?? cloudHosts[0] ?? null,
+    [cloudHosts],
+  );
+
+  const cloudDirectorySignature = cloudHostEntries.entries
+    .map(
+      ({ hostId, node }) =>
+        `${hostId}:${node.name}:${node.online ? 1 : 0}:${node.draining ? 1 : 0}:${node.accessLevel}`,
+    )
+    .join("|");
+
+  const cloudDirectory = useMemo<readonly NodeOverview[]>(
+    () =>
+      cloudHostEntries.entries.map(({ node }) => ({
+        node,
+        agents: [],
+        chats: [],
+        conversations: [],
+        cursor: 0,
+      })),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [cloudDirectorySignature],
+  );
+
   const hubHost = useMemo<HubWorkbenchHost | undefined>(() => {
-    if (!hostDevice?.node || !activeHostId) return undefined;
+    if (!defaultCloudHost || cloudHosts.length === 0) return undefined;
     return {
       page: section,
       onPageChange: setSection,
-      activeNode: hostDevice.node,
       deviceSelector,
       renderNavigation,
       renderPage,
     };
-  }, [hostDevice, activeHostId, section, deviceSelector, renderNavigation, renderPage]);
+  }, [
+    defaultCloudHost,
+    cloudHosts.length,
+    section,
+    deviceSelector,
+    renderNavigation,
+    renderPage,
+  ]);
 
-  // Once E2EE handshake completes and NodeDescriptor is loaded, mount Lever's FULL Workbench App!
-  if (hubHost && activeHostId) {
-    return <App key={activeHostId} hub={hubHost} />;
+  // Mount ONE persistent Workbench App once at least one E2EE host is ready;
+  // additional hosts seamlessly appear in HostRegistryProvider without remounting.
+  if (hubHost && defaultCloudHost && cloudHosts.length > 0) {
+    return (
+      <HostRegistryProvider
+        hosts={cloudHosts}
+        localHost={null}
+        nodeDirectory={cloudDirectory}
+        nodeDirectoryLoaded={true}
+      >
+        <HostProvider host={defaultCloudHost}>
+          <App
+            key={
+              persisted.mode === "cloud"
+                ? persisted.account.id
+                : persisted.hostId
+            }
+            hub={hubHost}
+          />
+        </HostProvider>
+      </HostRegistryProvider>
+    );
   }
 
-  // Fallback shell while waiting for endorsement, host selection, or initial E2EE handshake
+  // Fallback shell while waiting for endorsement, online hosts, or initial E2EE handshakes
+  const erroredTargets = targetHosts.filter(
+    (t) => tunnels[t.hostId]?.status === "error",
+  );
+  const allTargetsErrored =
+    targetHosts.length > 0 && erroredTargets.length === targetHosts.length;
+  const firstTargetError = erroredTargets
+    .map((t) => tunnels[t.hostId]?.error)
+    .find(Boolean);
+  const hasOfflineVerifiedHosts =
+    persisted.mode === "cloud" &&
+    verifiedHosts.length > 0 &&
+    targetHosts.length === 0;
+
   const noop = () => {};
   return (
     <WorkbenchShell
@@ -1635,13 +2208,15 @@ function AuthenticatedCloudWorkbench({
       onPreview={noop}
       onAgents={() => setSection("agents")}
       onTasks={() => setSection("tasks")}
-      onAutomations={noop}
+      onAutomations={() => setSection("automations")}
       onSkills={noop}
       onUsageStats={noop}
       onSettings={() => setSection("settings")}
       onPlugins={noop}
     >
-      {section !== "agents" && section !== "tasks" ? (
+      {section !== "agents" &&
+      section !== "tasks" &&
+      section !== "automations" ? (
         renderPage(section)
       ) : (
         <div className="workspace-frame agents-frame">
@@ -1655,32 +2230,66 @@ function AuthenticatedCloudWorkbench({
                   <EmptyTitle>
                     {!isCloudEndorsed
                       ? "等待已有设备批准背书"
-                      : tunnelStatus === "error"
+                      : allTargetsErrored
                         ? "无法连接到远端电脑"
-                        : activeHostId
+                        : targetHosts.length > 0
                           ? "正在建立端到端加密通道…"
-                          : "暂无已在线的云端工作机"}
+                          : hasOfflineVerifiedHosts
+                            ? "暂无在线的云端工作机"
+                            : "暂无已连接的云端工作机"}
                   </EmptyTitle>
                   <EmptyDescription>
                     {!isCloudEndorsed
                       ? `请在你的手机或电脑端「Lever Cloud → 云端设备」中找到「${persisted.deviceName}」并点击「背书」，批准后此处将自动进入工作台。`
-                      : tunnelStatus === "error"
-                        ? tunnelError || "目标电脑当前可能处于离线或休眠状态，请确认其已接入中继。"
-                        : activeHostId
-                          ? "正在验证主机 Ed25519 身份并协商 P-256 ECDH 会话密钥…"
-                          : "请先在你的 Mac / Linux / Windows 电脑端登录 Lever Cloud，之后即可在此端到端远程操控。"}
+                      : allTargetsErrored
+                        ? firstTargetError ||
+                          "目标电脑当前可能处于离线或休眠状态，请确认其已接入中继。"
+                        : targetHosts.length > 0
+                          ? targetHosts.length > 1
+                            ? `正在并行验证 ${targetHosts.length} 台主机的 Ed25519 身份并协商 P-256 ECDH 会话密钥…`
+                            : "正在验证主机 Ed25519 身份并协商 P-256 ECDH 会话密钥…"
+                          : hasOfflineVerifiedHosts
+                            ? "你的云端工作机当前均处于离线或休眠状态，上线后将自动建立端到端加密连接。"
+                            : "请先在你的 Mac / Linux / Windows 电脑端登录 Lever Cloud，之后即可在此端到端远程操控。"}
                   </EmptyDescription>
                 </EmptyHeader>
                 <div className="flex flex-wrap items-center justify-center gap-2">
-                  {tunnelStatus === "error" && (
+                  {allTargetsErrored && (
                     <Button
                       size="sm"
                       variant="outline"
-                      onClick={() => void sessionRef.current?.connect().catch(() => {})}
+                      onClick={() => {
+                        for (const target of erroredTargets) {
+                          reconnectHost(target.hostId);
+                        }
+                      }}
                     >
                       <RefreshCw data-icon="inline-start" />
                       重试连接
                     </Button>
+                  )}
+                  {hasOfflineVerifiedHosts && (
+                    <>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() =>
+                          void qc.invalidateQueries({
+                            queryKey: ["cloud-web:devices"],
+                          })
+                        }
+                      >
+                        <RefreshCw data-icon="inline-start" />
+                        刷新状态
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => setSection("devices")}
+                      >
+                        查看设备
+                      </Button>
+                    </>
                   )}
                   <Button
                     size="sm"

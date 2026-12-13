@@ -1,6 +1,7 @@
 import { useEffect, useSyncExternalStore } from "react";
 import { flushSync } from "react-dom";
-import { api, APIError, queryClient } from "@/api/client";
+import type { QueryClient } from "@tanstack/react-query";
+import { APIError, clientApi, localQueryClient } from "@/api/client";
 import type { FileEntry } from "@/api/types.gen";
 import i18n from "@/i18n";
 import { withFileOperation } from "./fileDrafts";
@@ -65,11 +66,13 @@ export async function changeEntry(
   target: DirectorySelection,
   operation: "copy" | "move" | "duplicate" | "delete",
   destination?: string,
+  client: QueryClient = localQueryClient,
 ) {
   return withFileOperation(target, async () => {
     let entry: FileEntry;
     try {
-      entry = await api<FileEntry>(
+      entry = await clientApi<FileEntry>(
+        client,
         fileEndpoint(source, "files/operation", {
           root: target.root.id,
           path: target.path,
@@ -92,7 +95,7 @@ export async function changeEntry(
     }
     await Promise.all(
       ["files", "file", "file-search", "diff", "git-summary", "skills"].map(
-        (key) => queryClient.invalidateQueries({ queryKey: [key] }),
+        (key) => client.invalidateQueries({ queryKey: [key] }),
       ),
     );
     return entry;

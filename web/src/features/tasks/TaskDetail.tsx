@@ -10,7 +10,7 @@ import {
   X,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { active, api } from "@/api/client";
+import { active, clientApi } from "@/api/client";
 import type {
   SessionRuns,
   TaskExecution,
@@ -60,8 +60,9 @@ export function TaskDetail({
       execution?.runId,
       execution?.status,
     ],
-    queryFn: ({ signal }) =>
-      api<SessionRuns>(
+    queryFn: ({ client, signal }) =>
+      clientApi<SessionRuns>(
+        client,
         "/sessions/" + execution!.sessionId + "/runs",
         undefined,
         "GET",

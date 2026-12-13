@@ -10,7 +10,7 @@ import {
   X,
 } from "lucide-react";
 import { toast } from "sonner";
-import { isPeerMode } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import { Browser, isDesktopApp, type BrowserProfile } from "@/api/desktop";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -45,7 +45,8 @@ import {
 
 export function SettingsBrowserProfiles() {
   const { t } = useTranslation();
-  const desktopLocal = isDesktopApp() && !isPeerMode();
+  const host = useHost();
+  const desktopLocal = isDesktopApp() && !host.isRemote;
   const { preferences, updatePreferences } = usePreferences();
 
   const persistentProfiles = useMemo(

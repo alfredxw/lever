@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ExternalLink } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { api } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import type { Reference, ResourceDocument } from "@/api/types.gen";
 import { ErrorNotice, Loading } from "@/components/common";
 import { Button } from "@/components/ui/button";
@@ -32,6 +32,7 @@ export function ExternalResourceDialog({
   onClose: () => void;
 }) {
   const { t } = useTranslation();
+  const host = useHost();
   const [chunks, setChunks] = useState<string[]>([]);
   const [nextOffset, setNextOffset] = useState(0);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -40,7 +41,7 @@ export function ExternalResourceDialog({
   const query = useQuery({
     queryKey: ["resource-document", id],
     queryFn: ({ signal }) =>
-      api<ResourceDocument>(
+      host.api<ResourceDocument>(
         `/references/resources/read?${new URLSearchParams({ id, offset: "0", limit: "32768" }).toString()}`,
         undefined,
         "GET",
@@ -64,7 +65,7 @@ export function ExternalResourceDialog({
     if (!id || !nextOffset || loadingMore) return;
     setLoadingMore(true);
     try {
-      const page = await api<ResourceDocument>(
+      const page = await host.api<ResourceDocument>(
         `/references/resources/read?${new URLSearchParams({
           id,
           offset: String(nextOffset),

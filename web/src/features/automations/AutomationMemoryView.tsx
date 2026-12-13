@@ -10,8 +10,8 @@ import { useMutation, useQuery } from "@tanstack/react-query";
 import { FolderOpen, RotateCcw, Trash2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import { api, queryClient } from "@/api/client";
 import { Dialogs, isDesktopApp } from "@/api/desktop";
+import { useHost } from "@/api/hostContext";
 import {
   MaxAutomationMemoryBytes,
   type Automation,
@@ -35,6 +35,7 @@ import {
   automationMemoryQuery,
   automationPath,
   automationsQuery,
+  canEditHostAutomations,
 } from "./automationsQuery";
 
 const FileEditor = lazy(() => import("@/features/files/Editor"));
@@ -85,8 +86,10 @@ export function AutomationMemoryView({
   onSaved: () => void;
 }) {
   const { t } = useTranslation();
+  const host = useHost();
+  const canEdit = canEditHostAutomations(host);
   const dark = useDocumentDark();
-  const desktop = isDesktopApp();
+  const desktop = isDesktopApp() && !host.isRemote;
   const memoryEnabled = automationMemoryEnabledOf(plan);
   const query = useMemo(() => automationMemoryQuery(plan.id), [plan.id]);
   const memoryQuery = useQuery({
@@ -113,7 +116,7 @@ export function AutomationMemoryView({
     setDraft("");
     setBaseContent("");
     setClearing(false);
-  }, [plan.id]);
+  }, [host.id, plan.id]);
 
   useEffect(() => {
     if (!memoryQuery.isSuccess) return;
@@ -140,20 +143,20 @@ export function AutomationMemoryView({
 
   const toggleMemory = useMutation({
     mutationFn: (enabled: boolean) =>
-      api(
+      host.api(
         `${automationPath}/${plan.id}`,
         { memoryEnabled: enabled },
         "PATCH",
       ),
     onSuccess: (_, enabled) => {
-      queryClient.setQueryData<Automation[]>(
+      host.client.setQueryData<Automation[]>(
         automationsQuery.queryKey,
         (cached) =>
           cached?.map((item) =>
             item.id === plan.id ? { ...item, memoryEnabled: enabled } : item,
           ),
       );
-      void queryClient.invalidateQueries({
+      void host.client.invalidateQueries({
         queryKey: automationsQuery.queryKey,
       });
       onSaved();
@@ -163,13 +166,13 @@ export function AutomationMemoryView({
 
   const saveMemory = useMutation({
     mutationFn: (content: string) =>
-      api<AutomationMemory>(
+      host.api<AutomationMemory>(
         `${automationPath}/${plan.id}/memory`,
         { content } satisfies AutomationMemoryUpdate,
         "PUT",
       ),
     onSuccess: (saved) => {
-      queryClient.setQueryData<AutomationMemory>(query.queryKey, saved);
+      host.client.setQueryData<AutomationMemory>(query.queryKey, saved);
       setDraft(saved.content);
       setBaseContent(saved.content);
       setInitialized(true);
@@ -188,7 +191,7 @@ export function AutomationMemoryView({
   function handleKeyDown(event: KeyboardEvent<HTMLDivElement>) {
     if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
       event.preventDefault();
-      if (dirty && !draftOverLimit && !saveMemory.isPending) {
+      if (canEdit && dirty && !draftOverLimit && !saveMemory.isPending) {
         saveMemory.mutate(draft);
       }
     }
@@ -214,7 +217,7 @@ export function AutomationMemoryView({
               <Switch
                 size="sm"
                 checked={memoryEnabled}
-                disabled={toggleMemory.isPending}
+                disabled={!canEdit || toggleMemory.isPending}
                 aria-label={t("automations.memoryEnabled")}
                 onCheckedChange={(checked) => toggleMemory.mutate(checked)}
               />
@@ -248,7 +251,7 @@ export function AutomationMemoryView({
                 </span>
               </div>
               <div className="flex flex-wrap items-center gap-1.5">
-                {!memoryQuery.isLoading && draft.trim() === "" && (
+                {canEdit && !memoryQuery.isLoading && draft.trim() === "" && (
                   <Button
                     type="button"
                     variant="ghost"
@@ -272,7 +275,7 @@ export function AutomationMemoryView({
                     {t("profile.memoryOpenFolder")}
                   </Button>
                 )}
-                {storedContent.trim() !== "" && (
+                {canEdit && storedContent.trim() !== "" && (
                   <Button
                     type="button"
                     variant="ghost"
@@ -285,16 +288,18 @@ export function AutomationMemoryView({
                     {t("automations.memoryClear")}
                   </Button>
                 )}
-                <Button
-                  type="button"
-                  size="xs"
-                  disabled={!dirty || draftOverLimit || saveMemory.isPending}
-                  onClick={() => saveMemory.mutate(draft)}
-                >
-                  {saveMemory.isPending
-                    ? t("automations.saving")
-                    : t("common.save")}
-                </Button>
+                {canEdit && (
+                  <Button
+                    type="button"
+                    size="xs"
+                    disabled={!dirty || draftOverLimit || saveMemory.isPending}
+                    onClick={() => saveMemory.mutate(draft)}
+                  >
+                    {saveMemory.isPending
+                      ? t("automations.saving")
+                      : t("common.save")}
+                  </Button>
+                )}
               </div>
             </div>
 
@@ -350,7 +355,7 @@ export function AutomationMemoryView({
                     path="MEMORY.md"
                     content={draft}
                     dark={dark}
-                    readOnly={false}
+                    readOnly={!canEdit}
                     wordWrap
                     active={active}
                     onChange={setDraft}

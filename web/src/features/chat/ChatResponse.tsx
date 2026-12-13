@@ -1,6 +1,6 @@
 import { memo, useMemo } from "react";
 import { defaultRehypePlugins, type Components } from "streamdown";
-import { apiUrl } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import type { Citation, Item, Root, Session } from "@/api/types.gen";
 import { MessageResponse } from "@/components/ai-elements/message-response";
 import {
@@ -68,6 +68,7 @@ export const ChatResponse = memo(function ChatResponse({
   onOpenFile: OpenChatFile;
   runId: string;
 }) {
+  const host = useHost();
   const files = useMemo<ChatFiles>(() => {
     const sessionId =
       session.kind === "topic" || session.workingCopyId
@@ -101,7 +102,7 @@ export const ChatResponse = memo(function ChatResponse({
       citations={citations}
       fallbackItems={fallbackItems}
       running={running}
-      endpoint={apiUrl(`/runs/${encodeURIComponent(runId)}/preview`)}
+      endpoint={host.apiUrl(`/runs/${encodeURIComponent(runId)}/preview`)}
       files={files}
     />
   );

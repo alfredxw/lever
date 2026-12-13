@@ -12,7 +12,13 @@ import {
 import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
-import { active, api } from "@/api/client";
+import { active } from "@/api/client";
+import {
+  LOCAL_HOST_ID,
+  useHostRegistry,
+  type HostId,
+  type HostRuntime,
+} from "@/api/hostContext";
 import type {
   Conversation,
   SharedConversation,
@@ -45,7 +51,7 @@ import {
 import { useEventCallback } from "@/hooks/useEventCallback";
 import { cn } from "@/lib/utils";
 
-import { pinId, type useRecentState } from "./useRecentState";
+import { pinId, type MultiHostRecentState } from "./useRecentState";
 import { EraserFillIcon } from "./sidebarIcons";
 import type { MenuTarget, SidebarNavigation } from "./AgentSidebarMenus";
 import {
@@ -59,7 +65,6 @@ import {
 } from "@/features/chat/sessionWatchModel";
 import { conversationIntent } from "@/features/chat/queries";
 import type { DirectoryRow } from "./useAgentOrder";
-import type { OpenDevice } from "./AgentSidebar";
 import { PressStableList } from "./PressStableList";
 
 type RecentDraftSource = {
@@ -80,8 +85,13 @@ type RecentTarget = Extract<
 >;
 const sharedRefreshInterval = 3000;
 const eagerRows = 24;
+const emptyStringSet: ReadonlySet<string> = new Set();
+const emptyReadCursors: Record<string, number> = {};
+
 type RecentEntry = {
-  otherDevice?: DirectoryRow;
+  entryKey: string;
+  hostId: HostId;
+  host: HostRuntime;
   deviceName?: string;
   source: Conversation | SharedConversation | RecentDraftSource;
   id: string;
@@ -119,15 +129,15 @@ function createRowObserver() {
 
 export function RecentConversations({
   rows,
-  showActive,
-  onOpenDevice,
-  overview,
+  showLocalShared,
+  activitiesByHost,
   visible,
+  selectedHostId,
   selected,
   selectedDraftKey,
-  draftKeys,
-  draftActivity,
-  readCursors,
+  draftKeysByHost,
+  draftActivityByHost,
+  readCursorsByHost,
   sessionWatchesBySession,
   onConversation,
   onOpenChat,
@@ -137,26 +147,27 @@ export function RecentConversations({
   onMenu,
 }: {
   rows: DirectoryRow[];
-  showActive: boolean;
-  onOpenDevice: OpenDevice;
-  overview?: WorkbenchOverview;
+  showLocalShared: boolean;
+  activitiesByHost: ReadonlyMap<HostId, WorkbenchOverview>;
   visible: boolean;
-  recent: ReturnType<typeof useRecentState>;
-  draftKeys: ReadonlySet<string>;
-  draftActivity?: ReadonlyMap<string, number>;
+  recent: MultiHostRecentState;
+  draftKeysByHost: ReadonlyMap<HostId, ReadonlySet<string>>;
+  draftActivityByHost: ReadonlyMap<HostId, ReadonlyMap<string, number>>;
   onMenu: (anchor: MenuAnchor, target: MenuTarget) => void;
+  selectedHostId: HostId;
   selected?: string;
   selectedDraftKey?: string;
-  readCursors: Record<string, number>;
+  readCursorsByHost: ReadonlyMap<HostId, Record<string, number>>;
   sessionWatchesBySession?: ReadonlyMap<string, SessionWatchSummary>;
-  onConversation: (conversation: Conversation) => void;
+  onConversation: (hostId: HostId, conversation: Conversation) => void;
   onOpenChat: SidebarNavigation["onOpenChat"];
   onNewChat: SidebarNavigation["onNewChat"];
   onShared: (conversation: SharedConversation) => void;
 }) {
   const { t, i18n } = useTranslation();
+  const registry = useHostRegistry();
+  const localHost = registry.localHost;
   const [observeRow] = useState(createRowObserver);
-  const { pins, cleared, pinnedIds, setPinned, clearConversations } = recent;
   const [today, setToday] = useState(() => {
     const date = new Date();
     date.setHours(0, 0, 0, 0);
@@ -175,52 +186,71 @@ export function RecentConversations({
     );
     return () => window.clearTimeout(timer);
   }, [today]);
+
   const sources = useQuery({
     queryKey: ["shared-conversations"],
     queryFn: ({ signal }) =>
-      api<SharedConversations>(
+      localHost!.api<SharedConversations>(
         sharedConversationsPath,
         undefined,
         "GET",
         signal,
       ),
-    enabled: visible && showActive,
+    enabled: visible && showLocalShared && localHost !== null,
     subscribed: visible,
     refetchOnWindowFocus: true,
     refetchInterval: visible ? sharedRefreshInterval : false,
     staleTime: sharedRefreshInterval,
     retry: false,
   });
+
   const openEntry = useEventCallback((target: RecentTarget) => {
     if (target.kind === "shared") onShared(target.session);
     else if (target.kind === "draft") {
-      if (target.chatId) onOpenChat(target.chatId);
-      else onNewChat(target.agentId);
-    } else onConversation(target.conversation);
+      if (target.chatId) onOpenChat(target.hostId, target.chatId);
+      else onNewChat(target.hostId, target.agentId);
+    } else onConversation(target.hostId, target.conversation);
   });
-  const { agents, chats, conversations, runs, requests } =
-    (showActive && overview) || {};
+
   const { groups, priority, eagerIds } = useMemo(() => {
-    const agentsById = new Map(agents?.map((agent) => [agent.id, agent]));
-    const chatsById = new Map(chats?.map((chat) => [chat.id, chat]));
-    const pending = new Set(requests?.map((request) => request.sessionId));
-    const statusBySession = new Map<string, string>();
-    for (const run of runs ?? []) {
-      if (active(run.status)) {
-        statusBySession.set(run.sessionId, run.status);
-      } else if (run.waiting && !statusBySession.has(run.sessionId)) {
-        statusBySession.set(
-          run.sessionId,
-          run.waitingBlocked ? "waiting_blocked" : "waiting",
-        );
-      }
+    const entries: RecentEntry[] = [];
+    const rowsByHost = new Map<HostId, DirectoryRow[]>();
+    for (const row of rows) {
+      const list = rowsByHost.get(row.hostId);
+      if (list) list.push(row);
+      else rowsByHost.set(row.hostId, [row]);
     }
-    const mainChats = new Set<string>();
-    const entries = (conversations ?? []).flatMap<RecentEntry>(
-      (conversation) => {
+
+    for (const [hostId, hostRows] of rowsByHost) {
+      const host = hostRows[0].host;
+      const overview = activitiesByHost.get(hostId);
+      if (!overview) continue;
+      const deviceName = host.isRemote ? host.node?.name : undefined;
+      const draftKeys = draftKeysByHost.get(hostId) ?? emptyStringSet;
+      const draftActivity = draftActivityByHost.get(hostId);
+      const visibleAgentIds = new Set(hostRows.map((row) => row.agent.id));
+      const agentsById = new Map(
+        hostRows.map((row) => [row.agent.id, row.agent]),
+      );
+      const chatsById = new Map(overview.chats.map((chat) => [chat.id, chat]));
+      const pending = new Set(overview.requests.map((req) => req.sessionId));
+      const statusBySession = new Map<string, string>();
+      for (const run of overview.runs) {
+        if (active(run.status)) {
+          statusBySession.set(run.sessionId, run.status);
+        } else if (run.waiting && !statusBySession.has(run.sessionId)) {
+          statusBySession.set(
+            run.sessionId,
+            run.waitingBlocked ? "waiting_blocked" : "waiting",
+          );
+        }
+      }
+      const mainChats = new Set<string>();
+      for (const conversation of overview.conversations) {
+        if (!visibleAgentIds.has(conversation.agentId)) continue;
         const agent = agentsById.get(conversation.agentId);
         const chat = chatsById.get(conversation.chatId);
-        if (!agent || agent.archived || !chat) return [];
+        if (!agent || agent.archived || !chat) continue;
         if (conversation.kind === "main") mainChats.add(conversation.chatId);
         const topic = conversation.kind === "topic";
         const messageAt = conversation.messageAt || chat.updatedAt;
@@ -233,145 +263,150 @@ export function RecentConversations({
         const draftIso = hasDraft
           ? draftUpdatedAtIso(draftActivity?.get(draftKey))
           : undefined;
-        return [
-          {
-            source: conversation,
-            id: conversation.id,
-            draftKey,
-            hasDraft,
-            title: topic
-              ? conversation.title || t("chat.topic")
-              : displayChatTitle(chat, t),
-            origin: topic
-              ? `${agent.name} · ${displayChatTitle(chat, t)}`
-              : agent.name,
-            updatedAt: latestIsoTimestamp(finishedAt, messageAt, draftIso),
-            status: pending.has(conversation.id)
-              ? "waiting_user"
-              : statusBySession.get(conversation.id),
-            watchSummary: sessionWatchesBySession?.get(conversation.id),
-            sequence,
-            finishedAt,
-          },
-        ];
-      },
-    );
-    for (const agent of agents ?? []) {
-      if (agent.archived) continue;
-      const newChatKey = draftChatId(agent.id);
-      if (draftKeys.has(newChatKey)) {
         entries.push({
-          source: { kind: "draft", agentId: agent.id, draftKey: newChatKey },
-          id: newChatKey,
-          draftKey: newChatKey,
-          hasDraft: true,
-          title: t("workspace.newChat"),
-          origin: agent.name,
-          updatedAt: draftUpdatedAtIso(draftActivity?.get(newChatKey)) ?? "",
-        });
-      }
-    }
-    for (const chat of chats ?? []) {
-      if (mainChats.has(chat.id) || !draftKeys.has(chat.id)) continue;
-      const agent = agentsById.get(chat.agentId);
-      if (!agent || agent.archived) continue;
-      entries.push({
-        source: {
-          kind: "draft",
-          agentId: agent.id,
-          chatId: chat.id,
-          draftKey: chat.id,
-        },
-        id: chat.id,
-        draftKey: chat.id,
-        hasDraft: true,
-        title: displayChatTitle(chat, t),
-        origin: agent.name,
-        updatedAt: latestIsoTimestamp(
-          chat.updatedAt || chat.createdAt,
-          draftUpdatedAtIso(draftActivity?.get(chat.id)),
-        ),
-      });
-    }
-    // A pinned native conversation can age out of the native recent list.
-    const shared = new Map<string, SharedConversation>();
-    for (const pin of showActive ? pins : []) {
-      if (typeof pin !== "string")
-        shared.set(sharedConversationKey(pin), { ...pin, activity: undefined });
-    }
-    for (const session of showActive ? (sources.data?.conversations ?? []) : [])
-      shared.set(sharedConversationKey(session), session);
-    for (const [id, session] of shared) {
-      const directory = session.cwd.split(/[\\/]/).filter(Boolean).at(-1) ?? "";
-      const hasDraft = draftKeys.has(id);
-      entries.push({
-        id,
-        draftKey: id,
-        hasDraft,
-        source: session,
-        title: session.title || t("shared.untitled"),
-        origin: directory,
-        updatedAt: latestIsoTimestamp(
-          session.updatedAt,
-          hasDraft ? draftUpdatedAtIso(draftActivity?.get(id)) : undefined,
-        ),
-        status: session.activity?.status,
-      });
-    }
-    const deviceName = rows.find((row) => !row.snapshot)?.node?.name;
-    if (deviceName) for (const entry of entries) entry.deviceName = deviceName;
-    for (const row of rows) {
-      if (!row.snapshot) continue;
-      const chats = new Map(row.snapshot.chats.map((chat) => [chat.id, chat]));
-      for (const item of row.snapshot.conversations) {
-        const chat = chats.get(item.chatId);
-        if (!chat || item.backgroundOnly) continue;
-        const topic = item.kind === "topic";
-        entries.push({
-          otherDevice: row,
-          deviceName: row.node?.name,
-          id: JSON.stringify([row.key, item.id]),
-          source: item,
-          draftKey: "",
-          hasDraft: false,
+          entryKey: `${hostId}:${conversation.id}`,
+          hostId,
+          host,
+          deviceName,
+          source: conversation,
+          id: conversation.id,
+          draftKey,
+          hasDraft,
           title: topic
-            ? item.title || t("chat.topic")
+            ? conversation.title || t("chat.topic")
             : displayChatTitle(chat, t),
           origin: topic
-            ? row.agent.name + " · " + displayChatTitle(chat, t)
-            : row.agent.name,
+            ? `${agent.name} · ${displayChatTitle(chat, t)}`
+            : agent.name,
+          updatedAt: latestIsoTimestamp(finishedAt, messageAt, draftIso),
+          status: pending.has(conversation.id)
+            ? "waiting_user"
+            : statusBySession.get(conversation.id),
+          watchSummary:
+            hostId === LOCAL_HOST_ID
+              ? sessionWatchesBySession?.get(conversation.id)
+              : undefined,
+          sequence,
+          finishedAt,
+        });
+      }
+      for (const row of hostRows) {
+        const agent = row.agent;
+        if (agent.archived) continue;
+        const newChatKey = draftChatId(agent.id);
+        if (draftKeys.has(newChatKey)) {
+          entries.push({
+            entryKey: `${hostId}:${newChatKey}`,
+            hostId,
+            host,
+            deviceName,
+            source: { kind: "draft", agentId: agent.id, draftKey: newChatKey },
+            id: newChatKey,
+            draftKey: newChatKey,
+            hasDraft: true,
+            title: t("workspace.newChat"),
+            origin: agent.name,
+            updatedAt: draftUpdatedAtIso(draftActivity?.get(newChatKey)) ?? "",
+          });
+        }
+      }
+      for (const chat of overview.chats) {
+        if (
+          !visibleAgentIds.has(chat.agentId) ||
+          mainChats.has(chat.id) ||
+          !draftKeys.has(chat.id)
+        ) {
+          continue;
+        }
+        const agent = agentsById.get(chat.agentId);
+        if (!agent || agent.archived) continue;
+        entries.push({
+          entryKey: `${hostId}:${chat.id}`,
+          hostId,
+          host,
+          deviceName,
+          source: {
+            kind: "draft",
+            agentId: agent.id,
+            chatId: chat.id,
+            draftKey: chat.id,
+          },
+          id: chat.id,
+          draftKey: chat.id,
+          hasDraft: true,
+          title: displayChatTitle(chat, t),
+          origin: agent.name,
           updatedAt: latestIsoTimestamp(
-            item.finishedAt,
-            item.messageAt || chat.updatedAt,
+            chat.updatedAt || chat.createdAt,
+            draftUpdatedAtIso(draftActivity?.get(chat.id)),
           ),
-          finishedAt: item.finishedAt,
-          sequence: item.unreadSequence,
         });
       }
     }
+
+    // Native CLI shared conversations on the local machine.
+    if (showLocalShared && localHost) {
+      const localRecent = recent.forHost(LOCAL_HOST_ID);
+      const localDraftKeys = draftKeysByHost.get(LOCAL_HOST_ID) ?? emptyStringSet;
+      const localDraftActivity = draftActivityByHost.get(LOCAL_HOST_ID);
+      const shared = new Map<string, SharedConversation>();
+      for (const pin of localRecent.pins) {
+        if (typeof pin !== "string")
+          shared.set(sharedConversationKey(pin), { ...pin, activity: undefined });
+      }
+      for (const session of sources.data?.conversations ?? [])
+        shared.set(sharedConversationKey(session), session);
+      for (const [id, session] of shared) {
+        const directory =
+          session.cwd.split(/[\\/]/).filter(Boolean).at(-1) ?? "";
+        const hasDraft = localDraftKeys.has(id);
+        entries.push({
+          entryKey: `${LOCAL_HOST_ID}:${id}`,
+          hostId: LOCAL_HOST_ID,
+          host: localHost,
+          id,
+          draftKey: id,
+          hasDraft,
+          source: session,
+          title: session.title || t("shared.untitled"),
+          origin: directory,
+          updatedAt: latestIsoTimestamp(
+            session.updatedAt,
+            hasDraft
+              ? draftUpdatedAtIso(localDraftActivity?.get(id))
+              : undefined,
+          ),
+          status: session.activity?.status,
+        });
+      }
+    }
+
     const entryTime = (entry: RecentEntry) =>
       Date.parse(entry.updatedAt) ||
       (isRecentDraft(entry.source) && !entry.source.chatId
         ? Number.MAX_SAFE_INTEGER
         : 0);
     entries.sort((a, b) => entryTime(b) - entryTime(a));
+
     const todayKey = today.toDateString();
     const yesterday = new Date(today);
     yesterday.setDate(yesterday.getDate() - 1);
     const yesterdayKey = yesterday.toDateString();
     const priority: RecentEntry[] = [];
-    const pinned = new Map<string, RecentEntry>();
+    const pinnedEntries = new Map<string, RecentEntry>();
     const dates = new Map<string, { title: string; entries: RecentEntry[] }>();
+
     for (const entry of entries) {
-      if (pinnedIds.has(entry.id)) {
-        pinned.set(entry.id, entry);
+      const hostRecent = recent.forHost(entry.hostId);
+      if (hostRecent.pinnedIds.has(entry.id)) {
+        pinnedEntries.set(entry.entryKey, entry);
       } else if (
         entry.hasDraft ||
         entry.status ||
         entry.watchSummary?.hasActive ||
         (entry.finishedAt &&
           Date.parse(entry.finishedAt) >= today.getTime() &&
-          (entry.sequence ?? 0) > (cleared[entry.id] ?? 0))
+          (entry.sequence ?? 0) > (hostRecent.cleared[entry.id] ?? 0))
       ) {
         priority.push(entry);
       } else {
@@ -399,22 +434,34 @@ export function RecentConversations({
         dates.set(day, { title, entries: [entry] });
       }
     }
+
+    // Order pinned items by each host's pin order, preserving host ordering.
+    const orderedPinned: RecentEntry[] = [];
+    const seenPinned = new Set<string>();
+    for (const host of registry.hosts) {
+      const hostRecent = recent.forHost(host.id);
+      for (const pin of hostRecent.pins) {
+        const key = `${host.id}:${pinId(pin)}`;
+        const entry = pinnedEntries.get(key);
+        if (entry && !seenPinned.has(key)) {
+          seenPinned.add(key);
+          orderedPinned.push(entry);
+        }
+      }
+    }
+    for (const [key, entry] of pinnedEntries) {
+      if (!seenPinned.has(key)) orderedPinned.push(entry);
+    }
+
     const groups = [
       { id: "priority", title: t("agents.recentPriority"), entries: priority },
-      {
-        id: "pinned",
-        title: t("agents.recentPinned"),
-        entries: pins.flatMap((pin) => {
-          const entry = pinned.get(pinId(pin));
-          return entry ? [entry] : [];
-        }),
-      },
+      { id: "pinned", title: t("agents.recentPinned"), entries: orderedPinned },
       ...Array.from(dates, ([id, group]) => ({ id, ...group })),
     ];
     const eagerIds = new Set<string>();
     for (const { entries } of groups) {
-      for (const { id } of entries.slice(0, eagerRows - eagerIds.size))
-        eagerIds.add(id);
+      for (const { entryKey } of entries.slice(0, eagerRows - eagerIds.size))
+        eagerIds.add(entryKey);
       if (eagerIds.size === eagerRows) break;
     }
     return {
@@ -424,43 +471,58 @@ export function RecentConversations({
     };
   }, [
     rows,
-    showActive,
-    agents,
-    chats,
-    conversations,
-    runs,
-    requests,
+    showLocalShared,
+    localHost,
+    registry.hosts,
+    activitiesByHost,
     sources.data,
-    pins,
-    pinnedIds,
-    cleared,
-    draftKeys,
-    draftActivity,
+    recent.byHost,
+    draftKeysByHost,
+    draftActivityByHost,
     sessionWatchesBySession,
     today,
     i18n.language,
     t,
   ]);
-  const isUnread = (entry: RecentEntry) =>
-    (entry.sequence ?? 0) >
-    (entry.otherDevice && "readSequence" in entry.source
-      ? (entry.source.readSequence ?? 0)
-      : (readCursors[entry.id] ?? 0));
-  const clearable = priority.flatMap((entry) =>
-    !entry.otherDevice &&
-    !entry.hasDraft &&
-    !entry.status &&
-    !entry.watchSummary?.hasActive &&
-    !isUnread(entry) &&
-    !("runtime" in entry.source) &&
-    !isRecentDraft(entry.source)
-      ? [entry.source]
-      : [],
-  );
+
+  const isUnread = (entry: RecentEntry) => {
+    const hostCursors =
+      readCursorsByHost.get(entry.hostId) ?? emptyReadCursors;
+    return (entry.sequence ?? 0) > (hostCursors[entry.id] ?? 0);
+  };
+
+  const clearableByHost = useMemo(() => {
+    const map = new Map<HostId, Conversation[]>();
+    for (const entry of priority) {
+      if (
+        entry.hasDraft ||
+        entry.status ||
+        entry.watchSummary?.hasActive ||
+        isUnread(entry) ||
+        "runtime" in entry.source ||
+        isRecentDraft(entry.source)
+      ) {
+        continue;
+      }
+      const list = map.get(entry.hostId);
+      if (list) list.push(entry.source);
+      else map.set(entry.hostId, [entry.source]);
+    }
+    return map;
+  }, [priority, readCursorsByHost]);
+
+  const hasClearable = clearableByHost.size > 0;
+  const clearAllRead = () => {
+    for (const [hostId, items] of clearableByHost) {
+      recent.clearConversations(hostId, items);
+    }
+  };
+  const anyOverview = activitiesByHost.size > 0;
   const clearLabel = t("agents.clearReadChats");
+
   const list = (
     <TooltipProvider delayDuration={350}>
-      {showActive && !groups.length && (!overview || sources.isLoading) && (
+      {!groups.length && (!anyOverview || (showLocalShared && sources.isLoading)) && (
         <Loading />
       )}
       {groups.map(({ id, title, entries }) => (
@@ -476,8 +538,8 @@ export function RecentConversations({
                       size="icon-xs"
                       className="agent-fill-action"
                       aria-label={clearLabel}
-                      disabled={!clearable.length}
-                      onClick={() => clearConversations(clearable)}
+                      disabled={!hasClearable}
+                      onClick={clearAllRead}
                     >
                       <EraserFillIcon />
                     </Button>
@@ -490,12 +552,13 @@ export function RecentConversations({
           <ul>
             {entries.map((entry) => (
               <RecentConversationRow
-                key={entry.id}
-                observe={eagerIds.has(entry.id) ? undefined : observeRow}
+                key={entry.entryKey}
+                observe={eagerIds.has(entry.entryKey) ? undefined : observeRow}
                 t={t}
-                otherDevice={entry.otherDevice}
+                entryKey={entry.entryKey}
+                hostId={entry.hostId}
+                host={entry.host}
                 deviceName={entry.deviceName}
-                onOpenDevice={onOpenDevice}
                 id={entry.id}
                 draftKey={entry.draftKey}
                 hasDraft={entry.hasDraft}
@@ -505,13 +568,14 @@ export function RecentConversations({
                 status={entry.status}
                 watchSummary={entry.watchSummary}
                 selected={
-                  isRecentDraft(entry.source)
+                  entry.hostId === selectedHostId &&
+                  (isRecentDraft(entry.source)
                     ? selectedDraftKey === entry.draftKey
-                    : selected === entry.id
+                    : selected === entry.id)
                 }
                 unread={isUnread(entry)}
-                isPinned={pinnedIds.has(entry.id)}
-                setPinned={setPinned}
+                isPinned={recent.forHost(entry.hostId).pinnedIds.has(entry.id)}
+                setPinned={recent.setPinned}
                 onOpen={openEntry}
                 onMenu={onMenu}
               />
@@ -519,16 +583,16 @@ export function RecentConversations({
           </ul>
         </section>
       ))}
-      {overview && !sources.isLoading && !groups.length && (
+      {anyOverview && !(showLocalShared && sources.isLoading) && !groups.length && (
         <p className="sidebar-empty">{t("shared.empty")}</p>
       )}
-      {showActive && sources.error && (
+      {showLocalShared && sources.error && (
         <ErrorNotice
           error={sources.error}
           retry={() => void sources.refetch()}
         />
       )}
-      {showActive && !!sources.data?.unavailable.length && (
+      {showLocalShared && !!sources.data?.unavailable.length && (
         <p role="status" className="sidebar-empty">
           {t("shared.sourceUnavailable", {
             sources: sources.data.unavailable.join(", "),
@@ -541,9 +605,10 @@ export function RecentConversations({
 }
 
 const RecentConversationRow = memo(function RecentConversationRow({
-  otherDevice,
+  entryKey,
+  hostId,
+  host,
   deviceName,
-  onOpenDevice,
   observe,
   t,
   id,
@@ -562,24 +627,25 @@ const RecentConversationRow = memo(function RecentConversationRow({
   onMenu,
 }: Pick<
   RecentEntry,
+  | "entryKey"
+  | "hostId"
+  | "host"
+  | "deviceName"
   | "id"
   | "draftKey"
   | "hasDraft"
-  | "otherDevice"
-  | "deviceName"
   | "source"
   | "title"
   | "origin"
   | "status"
   | "watchSummary"
 > & {
-  onOpenDevice: OpenDevice;
   observe?: ReturnType<typeof createRowObserver>;
   t: TFunction;
   selected: boolean;
   unread: boolean;
   isPinned: boolean;
-  setPinned: ReturnType<typeof useRecentState>["setPinned"];
+  setPinned: MultiHostRecentState["setPinned"];
   onOpen: (target: RecentTarget) => void;
   onMenu: (anchor: MenuAnchor, target: MenuTarget) => void;
 }) {
@@ -592,7 +658,10 @@ const RecentConversationRow = memo(function RecentConversationRow({
     },
     [observe, detailed, reveal],
   );
-  const draftSummary = useComposerDraftSummary(hasDraft ? draftKey : undefined);
+  const draftSummary = useComposerDraftSummary(
+    hasDraft ? draftKey : undefined,
+    host.draftPrefix,
+  );
   const draftPreview = hasDraft ? formatDraftPreview(draftSummary, t) : "";
   const isDraftOnly = isRecentDraft(source);
   const target: RecentTarget =
@@ -605,6 +674,7 @@ const RecentConversationRow = memo(function RecentConversationRow({
       : isRecentDraft(source)
         ? {
             kind: "draft",
+            hostId,
             agentId: source.agentId,
             chatId: source.chatId,
             draftKey: source.draftKey,
@@ -612,6 +682,7 @@ const RecentConversationRow = memo(function RecentConversationRow({
           }
         : {
             kind: "conversation",
+            hostId,
             conversation: source,
             draftKey: hasDraft ? draftKey : undefined,
           };
@@ -625,7 +696,7 @@ const RecentConversationRow = memo(function RecentConversationRow({
   const pinLabel = t(
     isPinned ? "agents.unpinConversation" : "agents.pinConversation",
   );
-  const pinButtonId = `recent-pin-${encodeURIComponent(id)}`;
+  const pinButtonId = `recent-pin-${encodeURIComponent(entryKey)}`;
   const waiting = status === "waiting";
   const waitingBlocked = status === "waiting_blocked";
   const StatusIcon =
@@ -702,27 +773,17 @@ const RecentConversationRow = memo(function RecentConversationRow({
         ]
           .filter(Boolean)
           .join("\n")}
-        {...(!otherDevice &&
-          rowMenuHandlers((anchor) => onMenu(anchor, target)))}
-        {...(!otherDevice &&
+        {...rowMenuHandlers((anchor) => onMenu(anchor, target))}
+        {...(host.capabilities.online &&
           target.kind === "conversation" &&
           conversationIntent(
             target.conversation.chatId,
             target.conversation.kind === "topic"
               ? target.conversation.id
               : undefined,
+            host.client,
           ))}
-        onClick={() => {
-          if (!otherDevice) return onOpen(target);
-          if (target.kind === "conversation") {
-            const item = target.conversation;
-            onOpenDevice(otherDevice.node, {
-              agentId: item.agentId,
-              chatId: item.chatId,
-              topicId: item.kind === "topic" ? item.id : undefined,
-            });
-          }
-        }}
+        onClick={() => onOpen(target)}
       >
         {detailed ? (
           <span className="conversation-content">
@@ -813,7 +874,7 @@ const RecentConversationRow = memo(function RecentConversationRow({
           </span>
         )}
       </button>
-      {!otherDevice && !isDraftOnly && (
+      {!isDraftOnly && (
         <Toggle
           id={pinButtonId}
           size="sm"
@@ -825,7 +886,11 @@ const RecentConversationRow = memo(function RecentConversationRow({
             const focused = document
               .getElementById(pinButtonId)
               ?.matches(":focus-visible");
-            setPinned(target.kind === "shared" ? target.session : id, pressed);
+            setPinned(
+              hostId,
+              target.kind === "shared" ? target.session : id,
+              pressed,
+            );
             if (focused)
               window.requestAnimationFrame(() =>
                 document.getElementById(pinButtonId)?.focus(),

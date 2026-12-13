@@ -3,7 +3,7 @@ import { useMutation, useQuery } from "@tanstack/react-query";
 import { ArrowUpRight, Pause, Play, Radio, Square } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import { api, queryClient } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import type { Automation } from "@/api/types.gen";
 import { Button } from "@/components/ui/button";
 import {
@@ -96,6 +96,7 @@ function SessionWatchBarContent({
   onOpenAutomation?: (id: string) => void;
 }) {
   const { t } = useTranslation();
+  const host = useHost();
   const [nowMs, setNowMs] = useState(Date.now);
   const hasActive = watches.some((w) => w.enabled);
 
@@ -107,9 +108,9 @@ function SessionWatchBarContent({
 
   const toggleMutation = useMutation({
     mutationFn: ({ id, enabled }: { id: string; enabled: boolean }) =>
-      api(`${automationPath}/${encodeURIComponent(id)}`, { enabled }, "PATCH"),
+      host.api(`${automationPath}/${encodeURIComponent(id)}`, { enabled }, "PATCH"),
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: automationsQuery.queryKey });
+      void host.client.invalidateQueries({ queryKey: automationsQuery.queryKey });
     },
     onError: (err) => {
       toast.error(err instanceof Error ? err.message : t("common.error"));
@@ -118,9 +119,9 @@ function SessionWatchBarContent({
 
   const stopMutation = useMutation({
     mutationFn: (id: string) =>
-      api(`${automationPath}/${encodeURIComponent(id)}`, undefined, "DELETE"),
+      host.api(`${automationPath}/${encodeURIComponent(id)}`, undefined, "DELETE"),
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: automationsQuery.queryKey });
+      void host.client.invalidateQueries({ queryKey: automationsQuery.queryKey });
     },
     onError: (err) => {
       toast.error(err instanceof Error ? err.message : t("common.error"));

@@ -1,8 +1,9 @@
 import { useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, type QueryClient } from "@tanstack/react-query";
 import { AlertTriangle, RotateCcw } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { api, fetchLocalOverview, queryClient } from "@/api/client";
+import { fetchLocalOverview, localQueryClient } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import type {
   Agent,
   Catalog,
@@ -59,11 +60,12 @@ function resolveCandidate(agent: Agent, value?: Selection): Selection {
 export function snapshotAgentSelection(
   agent: Agent,
   cwdOverride?: string,
+  client: QueryClient = localQueryClient,
 ): Selection {
   const cwd = cwdOverride ?? primaryDirectory(agent.profile);
   const base = agentProfileSelection(agent.profile);
   const catalog = base.provider
-    ? queryClient.getQueryData<Catalog | null>(
+    ? client.getQueryData<Catalog | null>(
         modelsQuery(base.provider, cwd).queryKey,
       )
     : undefined;
@@ -92,12 +94,13 @@ export function lockAutomationSelection(
   agent: Agent | undefined,
   value?: Selection,
   cwdOverride?: string,
+  client: QueryClient = localQueryClient,
 ): Selection | undefined {
   if (!agent) return value;
   const cwd = cwdOverride ?? primaryDirectory(agent.profile);
   const candidate = resolveCandidate(agent, value);
   const catalog = candidate.provider
-    ? queryClient.getQueryData<Catalog | null>(
+    ? client.getQueryData<Catalog | null>(
         modelsQuery(candidate.provider, cwd).queryKey,
       )
     : undefined;
@@ -246,6 +249,7 @@ export function AutomationRuntimeControls({
   idPrefix?: string;
 }) {
   const { t } = useTranslation();
+  const host = useHost();
   const [modelOpen, setModelOpen] = useState(false);
   const preferences = useRuntimePreferences(agent?.id ?? "");
   const {
@@ -266,7 +270,7 @@ export function AutomationRuntimeControls({
 
   const preferFavorites =
     preferences?.favoriteSelections?.[selection.provider] === selection.model;
-  const agentLatest = snapshotAgentSelection(agent, cwd);
+  const agentLatest = snapshotAgentSelection(agent, cwd, host.client);
   const differsFromAgent =
     selection.provider !== agentLatest.provider ||
     selection.model !== agentLatest.model ||
@@ -283,7 +287,7 @@ export function AutomationRuntimeControls({
     const providerChanged = next.provider !== candidate.provider;
     let nextPermission = value?.permission || effectivePermission;
     if (providerChanged) {
-      const nextCatalog = queryClient.getQueryData<Catalog | null>(
+      const nextCatalog = host.client.getQueryData<Catalog | null>(
         modelsQuery(next.provider, cwd).queryKey,
       );
       nextPermission = resolveAgentPermissionForCatalog(

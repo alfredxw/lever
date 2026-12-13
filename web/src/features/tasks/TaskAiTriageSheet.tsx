@@ -18,6 +18,7 @@ import {
 import { Dialog as DialogPrimitive } from "radix-ui";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
+import { useHost } from "@/api/hostContext";
 import type {
   Agent,
   Request,
@@ -228,6 +229,7 @@ export function TaskAiTriageSheet({
   const [rowErrors, setRowErrors] = useState<Record<string, string>>({});
   const [partialBanner, setPartialBanner] = useState<PartialBanner | null>(null);
   const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(() => new Set());
+  const host = useHost();
   const [unclassifiedOpen, setUnclassifiedOpen] = useState(false);
   const [openAgentPickerId, setOpenAgentPickerId] = useState<string | null>(null);
   const [snoozeMenuOpen, setSnoozeMenuOpen] = useState(false);
@@ -434,7 +436,7 @@ export function TaskAiTriageSheet({
     if (!snapshot || stopping) return;
     setStopping(true);
     try {
-      await stopTaskTriageRun(snapshot.runId);
+      await stopTaskTriageRun(snapshot.runId, host.client);
       toast(t("tasks.aiTriage.toast.stopped"));
     } catch (error) {
       toast.error(error instanceof Error ? error.message : String(error));
@@ -445,7 +447,7 @@ export function TaskAiTriageSheet({
 
   async function handleClear() {
     try {
-      await clearTaskTriage();
+      await clearTaskTriage(host.client);
       onOpenChange(false);
       toast(t("tasks.aiTriage.toast.cleared"));
     } catch (error) {
@@ -509,10 +511,14 @@ export function TaskAiTriageSheet({
     setBusy(true);
     setPartialBanner(null);
     try {
-      const outcome = await batchEnqueueTasks(entries, {
-        sourceRemoved: t("tasks.sourceRemoved"),
-        imagesChanged: t("tasks.dispatchImagesChanged"),
-      });
+      const outcome = await batchEnqueueTasks(
+        entries,
+        {
+          sourceRemoved: t("tasks.sourceRemoved"),
+          imagesChanged: t("tasks.dispatchImagesChanged"),
+        },
+        host.client,
+      );
 
       const nextApplied: Record<string, string> = {};
       const clearedErrorIds: string[] = [];
@@ -565,7 +571,7 @@ export function TaskAiTriageSheet({
                 count: outcome.applied.length,
               });
         registerUndo(msg, async () => {
-          const undone = await undoBatchEnqueue(appliedSnapshot);
+          const undone = await undoBatchEnqueue(appliedSnapshot, host.client);
           const withdrawnIds = new Set(undone.withdrawn.map((e) => e.task.id));
           setAppliedLabels((prev) => {
             const next = { ...prev };
@@ -618,9 +624,12 @@ export function TaskAiTriageSheet({
 
     setBusy(true);
     try {
-      const result = await batchChangeTaskWorkflow(targets, "snooze", {
-        snoozedUntil: untilMs,
-      });
+      const result = await batchChangeTaskWorkflow(
+        targets,
+        "snooze",
+        { snoozedUntil: untilMs },
+        host.client,
+      );
       if (result.updated > 0) {
         const updatedIds = new Set(
           result.results
@@ -652,7 +661,12 @@ export function TaskAiTriageSheet({
             time: untilLabel,
           }),
           async () => {
-            await batchChangeTaskWorkflow(applied, "unsnooze");
+            await batchChangeTaskWorkflow(
+              applied,
+              "unsnooze",
+              undefined,
+              host.client,
+            );
             setAppliedLabels((prev) => {
               const next = { ...prev };
               for (const task of applied) delete next[task.id];
@@ -680,7 +694,12 @@ export function TaskAiTriageSheet({
     if (!targets.length || busy) return;
     setBusy(true);
     try {
-      const result = await batchChangeTaskWorkflow(targets, "close");
+      const result = await batchChangeTaskWorkflow(
+        targets,
+        "close",
+        undefined,
+        host.client,
+      );
       if (result.updated > 0) {
         const updatedIds = new Set(
           result.results
@@ -701,7 +720,12 @@ export function TaskAiTriageSheet({
         registerUndo(
           t("tasks.toast.archivedCount", { count: result.updated }),
           async () => {
-            await batchChangeTaskWorkflow(applied, "reopen");
+            await batchChangeTaskWorkflow(
+              applied,
+              "reopen",
+              undefined,
+              host.client,
+            );
             setAppliedLabels((prev) => {
               const next = { ...prev };
               for (const task of applied) delete next[task.id];

@@ -1,5 +1,5 @@
-import { queryOptions } from "@tanstack/react-query";
-import { api } from "@/api/client";
+import { queryOptions, type QueryClient } from "@tanstack/react-query";
+import { clientApi, localQueryClient } from "@/api/client";
 import type {
   TextGenerationSettings,
   TextGenerator,
@@ -12,21 +12,37 @@ import type {
 
 export const textGeneratorsQuery = queryOptions({
   queryKey: ["text-generators"],
-  queryFn: () => api<TextGenerator[]>("/text-generators"),
+  queryFn: ({ client, signal }) =>
+    clientApi<TextGenerator[]>(
+      client,
+      "/text-generators",
+      undefined,
+      undefined,
+      signal,
+    ),
 });
 
 export const textGenerationSettingsQuery = queryOptions({
   queryKey: ["text-generation-settings"],
-  queryFn: () => api<TextGenerationSettings>("/settings/text-generation"),
+  queryFn: ({ client, signal }) =>
+    clientApi<TextGenerationSettings>(
+      client,
+      "/settings/text-generation",
+      undefined,
+      undefined,
+      signal,
+    ),
 });
 
 export function fetchTextGeneratorModels(
   id: string,
   refresh = false,
   signal?: AbortSignal,
+  client: QueryClient = localQueryClient,
 ) {
   const suffix = refresh ? "?refresh=true" : "";
-  return api<TextGeneratorModel[]>(
+  return clientApi<TextGeneratorModel[]>(
+    client,
     `/text-generators/${encodeURIComponent(id)}/models${suffix}`,
     undefined,
     "GET",
@@ -37,8 +53,10 @@ export function fetchTextGeneratorModels(
 export function listTextGeneratorModels(
   input: TextGeneratorModelsInput,
   signal?: AbortSignal,
+  client: QueryClient = localQueryClient,
 ) {
-  return api<TextGeneratorModel[]>(
+  return clientApi<TextGeneratorModel[]>(
+    client,
     "/text-generators/models",
     input,
     "POST",
@@ -46,38 +64,71 @@ export function listTextGeneratorModels(
   );
 }
 
-export function createTextGenerator(input: TextGeneratorInput) {
-  return api<TextGenerator>("/text-generators", input, "POST");
+export function createTextGenerator(
+  input: TextGeneratorInput,
+  client: QueryClient = localQueryClient,
+) {
+  return clientApi<TextGenerator>(client, "/text-generators", input, "POST");
 }
 
-export function updateTextGenerator(id: string, input: TextGeneratorInput) {
-  return api<TextGenerator>(
+export function updateTextGenerator(
+  id: string,
+  input: TextGeneratorInput,
+  client: QueryClient = localQueryClient,
+) {
+  return clientApi<TextGenerator>(
+    client,
     `/text-generators/${encodeURIComponent(id)}`,
     input,
     "PUT",
   );
 }
 
-export function setTextGeneratorEnabled(id: string, enabled: boolean) {
-  return api<TextGenerator>(
+export function setTextGeneratorEnabled(
+  id: string,
+  enabled: boolean,
+  client: QueryClient = localQueryClient,
+) {
+  return clientApi<TextGenerator>(
+    client,
     `/text-generators/${encodeURIComponent(id)}/enabled`,
     { enabled },
     "PATCH",
   );
 }
 
-export function deleteTextGenerator(id: string) {
-  return api<{ deleted: boolean }>(
+export function deleteTextGenerator(
+  id: string,
+  client: QueryClient = localQueryClient,
+) {
+  return clientApi<{ deleted: boolean }>(
+    client,
     `/text-generators/${encodeURIComponent(id)}`,
     undefined,
     "DELETE",
   );
 }
 
-export function testTextGenerator(input: TextGeneratorTestInput) {
-  return api<TextGeneratorTestResult>("/text-generators/test", input, "POST");
+export function testTextGenerator(
+  input: TextGeneratorTestInput,
+  client: QueryClient = localQueryClient,
+) {
+  return clientApi<TextGeneratorTestResult>(
+    client,
+    "/text-generators/test",
+    input,
+    "POST",
+  );
 }
 
-export function saveTextGenerationSettings(input: TextGenerationSettings) {
-  return api<TextGenerationSettings>("/settings/text-generation", input, "PUT");
+export function saveTextGenerationSettings(
+  input: TextGenerationSettings,
+  client: QueryClient = localQueryClient,
+) {
+  return clientApi<TextGenerationSettings>(
+    client,
+    "/settings/text-generation",
+    input,
+    "PUT",
+  );
 }

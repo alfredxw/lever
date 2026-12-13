@@ -23,7 +23,8 @@ import {
   useAnalyticsPreferences,
   useSaveAnalyticsPreferences,
 } from "./api";
-import { isPeerMode, queryClient } from "@/api/client";
+import { localQueryClient } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 
 export const analyticsSearchFields = [
   "privacy",
@@ -34,9 +35,10 @@ export const analyticsSearchFields = [
 
 export function AnalyticsNoticeDialog({ blocked }: { blocked: boolean }) {
   const { t } = useTranslation();
+  const host = useHost();
   const titleId = useId();
   const descriptionId = useId();
-  const query = useAnalyticsPreferences(!isPeerMode());
+  const query = useAnalyticsPreferences(!host.isRemote);
   const save = useSaveAnalyticsPreferences();
   const prefs = query.data;
 
@@ -53,7 +55,7 @@ export function AnalyticsNoticeDialog({ blocked }: { blocked: boolean }) {
         toast.error(t("settings.analyticsSaveFailed"));
         void fetchAnalyticsPreferences()
           .then((current) =>
-            queryClient.setQueryData(ANALYTICS_QUERY_KEY, current),
+            localQueryClient.setQueryData(ANALYTICS_QUERY_KEY, current),
           )
           .catch(() => {});
       },
@@ -109,12 +111,13 @@ export function AnalyticsNoticeDialog({ blocked }: { blocked: boolean }) {
 
 export function AnalyticsSettings({ visible }: { visible: boolean }) {
   const { t } = useTranslation();
+  const host = useHost();
   const switchId = "settings-analytics-enabled";
-  const query = useAnalyticsPreferences(visible && !isPeerMode());
+  const query = useAnalyticsPreferences(visible && !host.isRemote);
   const save = useSaveAnalyticsPreferences();
   const prefs = query.data;
 
-  if (isPeerMode()) return null;
+  if (host.isRemote) return null;
 
   const available = prefs?.available === true;
   const checked = available && prefs?.enabled === true;
@@ -126,7 +129,7 @@ export function AnalyticsSettings({ visible }: { visible: boolean }) {
         toast.error(t("settings.analyticsSaveFailed"));
         void fetchAnalyticsPreferences()
           .then((current) =>
-            queryClient.setQueryData(ANALYTICS_QUERY_KEY, current),
+            localQueryClient.setQueryData(ANALYTICS_QUERY_KEY, current),
           )
           .catch(() => {});
       },

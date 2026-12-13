@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { api } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import type { DiffResult, Run } from "@/api/types.gen";
 
 export function AutomationDiffExcerpt({
@@ -11,6 +11,7 @@ export function AutomationDiffExcerpt({
   rootId: string;
   path: string;
 }) {
+  const host = useHost();
   const patch = useQuery({
     queryKey: ["automation-diff-excerpt", run.id, rootId, path],
     queryFn: async ({ signal }) => {
@@ -21,7 +22,7 @@ export function AutomationDiffExcerpt({
         root: rootId,
         path,
       });
-      const result = await api<DiffResult>(
+      const result = await host.api<DiffResult>(
         `/agents/${run.agentId}/diff?${params}`,
         undefined,
         "GET",

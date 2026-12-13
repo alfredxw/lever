@@ -2,7 +2,7 @@ import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ChevronRight, GitFork } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { api } from "@/api/client";
+import { clientApi } from "@/api/client";
 import type {
   Agent,
   InheritedRuns,
@@ -41,8 +41,9 @@ export function InheritedContextPanel({
 
   const inherited = useQuery({
     queryKey: ["session", session.id, "inherited-runs"],
-    queryFn: ({ signal }) =>
-      api<InheritedRuns>(
+    queryFn: ({ client, signal }) =>
+      clientApi<InheritedRuns>(
+        client,
         `/sessions/${encodeURIComponent(session.id)}/inherited-runs`,
         undefined,
         "GET",

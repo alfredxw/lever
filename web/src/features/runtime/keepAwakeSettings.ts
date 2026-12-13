@@ -1,5 +1,6 @@
 import { useMutation, useQuery } from "@tanstack/react-query";
-import { api, queryClient } from "@/api/client";
+import { clientApi } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import type { KeepAwakeSettings } from "@/api/types.gen";
 export {
   defaultKeepAwakeSettings,
@@ -10,18 +11,26 @@ export {
 export function useKeepAwakeSettings(enabled = true) {
   return useQuery({
     queryKey: ["keep-awake-settings"],
-    queryFn: () => api<KeepAwakeSettings>("/settings/keep-awake"),
+    queryFn: ({ client, signal }) =>
+      clientApi<KeepAwakeSettings>(
+        client,
+        "/settings/keep-awake",
+        undefined,
+        "GET",
+        signal,
+      ),
     enabled,
   });
 }
 
 export function useSaveKeepAwakeSettings() {
+  const host = useHost();
   return useMutation({
     mutationFn: (settings: KeepAwakeSettings) =>
-      api<KeepAwakeSettings>("/settings/keep-awake", settings, "PUT"),
+      host.api<KeepAwakeSettings>("/settings/keep-awake", settings, "PUT"),
     onSuccess: (saved) => {
-      queryClient.setQueryData(["keep-awake-settings"], saved);
-      void queryClient.invalidateQueries({ queryKey: ["overview"] });
+      host.client.setQueryData(["keep-awake-settings"], saved);
+      void host.client.invalidateQueries({ queryKey: ["overview"] });
     },
   });
 }

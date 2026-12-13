@@ -1,4 +1,5 @@
-import { api, APIError } from "../../api/client.ts";
+import type { QueryClient } from "@tanstack/react-query";
+import { APIError, clientApi, localQueryClient } from "../../api/client.ts";
 import type { Attachment, AttachmentUploadSession } from "../../api/types.gen.ts";
 import {
   ATTACHMENT_UPLOAD_CHUNK_BYTES,
@@ -13,6 +14,7 @@ export interface UploadAttachmentOptions {
   chunkedPath: string;
   signal?: AbortSignal;
   onProgress?: (loaded: number, total: number) => void;
+  client?: QueryClient;
 }
 
 const CHUNK_RETRY_DELAYS_MS = [300, 900];
@@ -43,6 +45,7 @@ export function isAbortError(error: unknown): boolean {
 }
 
 async function uploadSingleShot(
+  client: QueryClient,
   file: File,
   path: string,
   signal?: AbortSignal,
@@ -51,12 +54,13 @@ async function uploadSingleShot(
   onProgress?.(0, file.size);
   const body = new FormData();
   body.append("file", file);
-  const saved = await api<Attachment>(path, body, "POST", signal);
+  const saved = await clientApi<Attachment>(client, path, body, "POST", signal);
   onProgress?.(file.size, file.size);
   return saved;
 }
 
 async function putChunkWithRetry(
+  client: QueryClient,
   uploadId: string,
   offset: number,
   chunk: Blob,
@@ -69,7 +73,7 @@ async function putChunkWithRetry(
       throw signal.reason ?? new DOMException("Aborted", "AbortError");
     }
     try {
-      await api<{ offset: number }>(path, chunk, "PUT", signal);
+      await clientApi<{ offset: number }>(client, path, chunk, "PUT", signal);
       return;
     } catch (error) {
       if (isAbortError(error)) throw error;
@@ -98,13 +102,15 @@ export async function uploadAttachmentFile({
   chunkedPath,
   signal,
   onProgress,
+  client = localQueryClient,
 }: UploadAttachmentOptions): Promise<Attachment> {
   if (file.size <= ATTACHMENT_UPLOAD_CHUNK_BYTES) {
-    return uploadSingleShot(file, singleShotPath, signal, onProgress);
+    return uploadSingleShot(client, file, singleShotPath, signal, onProgress);
   }
   let session: AttachmentUploadSession;
   try {
-    session = await api<AttachmentUploadSession>(
+    session = await clientApi<AttachmentUploadSession>(
+      client,
       chunkedPath,
       { name: file.name, size: file.size },
       "POST",
@@ -114,7 +120,13 @@ export async function uploadAttachmentFile({
     if (error instanceof APIError) {
       if (error.status === 404 || error.status === 405) {
         if (file.size <= MAX_SINGLE_SHOT_ATTACHMENT_BYTES) {
-          return uploadSingleShot(file, singleShotPath, signal, onProgress);
+          return uploadSingleShot(
+            client,
+            file,
+            singleShotPath,
+            signal,
+            onProgress,
+          );
         }
         throw new APIError(
           error.message,
@@ -147,11 +159,12 @@ export async function uploadAttachmentFile({
     while (offset < file.size) {
       const end = Math.min(offset + chunkBytes, file.size);
       const chunk = file.slice(offset, end);
-      await putChunkWithRetry(session.uploadId, offset, chunk, signal);
+      await putChunkWithRetry(client, session.uploadId, offset, chunk, signal);
       offset = end;
       onProgress?.(offset, file.size);
     }
-    const saved = await api<Attachment>(
+    const saved = await clientApi<Attachment>(
+      client,
       `/attachment-uploads/${encodeURIComponent(session.uploadId)}/complete`,
       {},
       "POST",
@@ -161,7 +174,8 @@ export async function uploadAttachmentFile({
     return saved;
   } finally {
     if (!committed) {
-      void api(
+      void clientApi(
+        client,
         `/attachment-uploads/${encodeURIComponent(session.uploadId)}`,
         undefined,
         "DELETE",

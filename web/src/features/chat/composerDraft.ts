@@ -1,10 +1,11 @@
-import { useCallback, useMemo, useSyncExternalStore } from "react";
+import { createContext, useContext, useCallback, useMemo, useSyncExternalStore } from "react";
 import type { JSONContent } from "@tiptap/core";
 import type {
   Attachment,
   ComparisonInput,
   Conversation,
   MessageQuote,
+  Overview,
   Reference,
   Selection,
   SendInput,
@@ -56,6 +57,10 @@ type SavedDraft = Omit<Partial<Draft>, "editing"> & {
 };
 
 export const defaultComposerTopic = true;
+
+export const DraftScope = createContext("");
+export const deviceDraftPrefix = (id: string) => `node/${encodeURIComponent(id)}/`;
+export const useDraftScope = () => useContext(DraftScope);
 
 const composerPrefix = "lever:composer:";
 const submissionPrefix = "lever:submission:";
@@ -690,8 +695,9 @@ export function clearComposerDraft(key: string) {
 
 // Older versions kept a second draft under the expanded Chat. Keep both when
 // they contain text: the older launcher draft can be recovered once Chat clears.
-export function recoverTopicLauncherDraft(chatId: string) {
-  const old = `new-topic:${chatId}`;
+export function recoverTopicLauncherDraft(id: string, scope = "") {
+  const chatId = scope + id;
+  const old = `${scope}new-topic:${id}`;
   if (!hasStoredComposerInput(old) || hasStoredComposerInput(chatId)) return;
   const pending = readSubmission(old);
   const draft = readDraft(old, getStoredRaw(storageKey(old)), pending);
@@ -727,6 +733,45 @@ export function transferComposerDraft(fromKey: string, toKey: string): boolean {
   return true;
 }
 
+type DraftDirectory = Pick<Overview, "agents" | "chats" | "conversations">;
+
+// Older desktop versions stored all devices under bare conversation IDs.
+// Only move drafts when the directory identifies exactly one owner.
+export function migrateDeviceDrafts(
+  nodeId: string,
+  target: DraftDirectory,
+  others: DraftDirectory[],
+) {
+  const pending = new Set([...ensureDraftKeys()].filter((key) => !key.startsWith("node/")));
+  if (!pending.size) return;
+  function visit(source: DraftDirectory, accept: (key: string) => void) {
+    for (const agent of source.agents ?? []) accept(draftChatId(agent.id));
+    for (const chat of source.chats ?? []) {
+      accept(chat.id);
+      accept(`new-topic:${chat.id}`);
+    }
+    for (const item of source.conversations ?? []) accept(conversationDraftKey(item));
+  }
+  for (const other of others) visit(other, (key) => pending.delete(key));
+  if (!pending.size) return;
+  const scope = deviceDraftPrefix(nodeId);
+  visit(target, (key) => {
+    if (!pending.delete(key)) return;
+    const next = scope + key;
+    const prefixes = [composerPrefix, submissionPrefix, legacyDraftPrefix];
+    if (prefixes.some((prefix) => getStoredRaw(prefix + next) !== null)) return;
+    for (const prefix of prefixes) {
+      const raw = getStoredRaw(prefix + key);
+      if (raw !== null) setStoredRaw(prefix + next, raw);
+    }
+    for (const prefix of prefixes) removeStoredRaw(prefix + key);
+    syncDraftKey(key);
+    syncDraftKey(next);
+    draftEvents.dispatchEvent(new Event(key));
+    draftEvents.dispatchEvent(new Event(next));
+  });
+}
+
 export function useComposerDraft(key: string) {
   const subscribe = useCallback(
     (notify: () => void) => {
@@ -759,8 +804,32 @@ function subscribeDraftKeys(notify: () => void) {
   };
 }
 
-export function useComposerDraftKeys(): ReadonlySet<string> {
+export function useAllComposerDraftKeys(): ReadonlySet<string> {
   return useSyncExternalStore(subscribeDraftKeys, ensureDraftKeys);
+}
+
+export function scopeDraftKeys(
+  keys: ReadonlySet<string>,
+  scope: string,
+): ReadonlySet<string> {
+  if (scope) {
+    const out = new Set<string>();
+    for (const key of keys) {
+      if (key.startsWith(scope)) out.add(key.slice(scope.length));
+    }
+    return out;
+  }
+  const out = new Set<string>();
+  for (const key of keys) {
+    if (!key.startsWith("node/")) out.add(key);
+  }
+  return out;
+}
+
+export function useComposerDraftKeys(): ReadonlySet<string> {
+  const scope = useDraftScope();
+  const keys = useAllComposerDraftKeys();
+  return useMemo(() => scopeDraftKeys(keys, scope), [keys, scope]);
 }
 
 function subscribeDraftActivity(notify: () => void) {
@@ -774,7 +843,7 @@ function subscribeDraftActivity(notify: () => void) {
 const emptyDraftActivity: ReadonlyMap<string, number> = new Map();
 const emptyDraftActivitySnapshot = () => emptyDraftActivity;
 
-export function useComposerDraftActivity(
+export function useAllComposerDraftActivity(
   enabled = true,
 ): ReadonlyMap<string, number> {
   return useSyncExternalStore(
@@ -783,12 +852,40 @@ export function useComposerDraftActivity(
   );
 }
 
+export function scopeDraftActivity(
+  activity: ReadonlyMap<string, number>,
+  scope: string,
+): ReadonlyMap<string, number> {
+  const scoped = new Map<string, number>();
+  if (scope) {
+    for (const [key, time] of activity) {
+      if (key.startsWith(scope)) scoped.set(key.slice(scope.length), time);
+    }
+    return scoped;
+  }
+  for (const [key, time] of activity) {
+    if (!key.startsWith("node/")) scoped.set(key, time);
+  }
+  return scoped;
+}
+
+export function useComposerDraftActivity(
+  enabled = true,
+): ReadonlyMap<string, number> {
+  const scope = useDraftScope();
+  const activity = useAllComposerDraftActivity(enabled);
+  return useMemo(() => scopeDraftActivity(activity, scope), [activity, scope]);
+}
+
 const noopSubscribe = () => () => {};
 const nullSnapshot = () => null;
 
 export function useComposerDraftSummary(
-  key?: string,
+  id?: string,
+  scopeOverride?: string,
 ): ComposerDraftSummary | null {
+  const scope = useDraftScope();
+  const key = id && (scopeOverride ?? scope) + id;
   const subscribe = useCallback(
     (notify: () => void) => {
       if (!key) return () => {};

@@ -55,6 +55,20 @@ export function selectWorkbenchOverview({
 
 export type WorkbenchOverview = ReturnType<typeof selectWorkbenchOverview>;
 
+export function visibleActivityRun(
+  run: Pick<Overview["runs"][number], "quiet" | "status" | "localDelegation">,
+  settings?: Overview["delegationSettings"],
+) {
+  return (
+    !run.quiet ||
+    run.status === "waiting_user" ||
+    run.status === "unknown" ||
+    (run.localDelegation &&
+      isActiveRunStatus(run.status) &&
+      effectiveDelegationVisibility(settings) === "running")
+  );
+}
+
 export function selectAgentActivity(
   overview: WorkbenchOverview,
   pinned: ReadonlySet<string>,
@@ -65,19 +79,11 @@ export function selectAgentActivity(
     !overview.runs.some((run) => run.quiet)
   )
     return overview;
-  const showRunningDelegations =
-    effectiveDelegationVisibility(overview.delegationSettings) === "running";
   const pendingSessions = new Set(
     overview.requests.map((request) => request.sessionId),
   );
-  const runs = overview.runs.filter(
-    (run) =>
-      !run.quiet ||
-      run.status === "waiting_user" ||
-      run.status === "unknown" ||
-      (showRunningDelegations &&
-        Boolean(run.localDelegation) &&
-        isActiveRunStatus(run.status)),
+  const runs = overview.runs.filter((run) =>
+    visibleActivityRun(run, overview.delegationSettings),
   );
   const activeRunSessions = new Set(runs.map((run) => run.sessionId));
   const conversations = overview.conversations.filter(

@@ -14,7 +14,8 @@ import { createPortal } from "react-dom";
 import { Bookmark, NotebookPen } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import { APIError, queryClient } from "@/api/client";
+import { useQueryClient } from "@tanstack/react-query";
+import { APIError } from "@/api/client";
 import type { MessageQuote, Overview } from "@/api/types.gen";
 import { Button } from "@/components/ui/button";
 import type { AddToNoteTarget } from "@/features/tasks/AddToNoteDialog";
@@ -135,6 +136,7 @@ export function ChatClipProvider({
   children: ReactNode;
 }) {
   const { t } = useTranslation();
+  const queryClient = useQueryClient();
   const composer = useContext(ComposerContext);
   const [dialogTarget, setDialogTarget] = useState<AddToNoteTarget>();
 
@@ -160,14 +162,14 @@ export function ChatClipProvider({
         agentId: session.agentId || chat?.agentId || "",
       };
     },
-    [t],
+    [queryClient, t],
   );
 
   const quickBookmark = useCallback(
     (clip: NoteClipPayload) => {
       void import("@/features/tasks/useTaskNote")
         .then(({ saveClipToDefaultNote }) =>
-          saveClipToDefaultNote(clip, t("tasks.bookmarksNoteTitle")),
+          saveClipToDefaultNote(clip, t("tasks.bookmarksNoteTitle"), queryClient),
         )
         .then(({ note, insertedBlocks }) => {
           const title = note.title.trim() || t("tasks.note");

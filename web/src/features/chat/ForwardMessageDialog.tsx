@@ -2,8 +2,15 @@ import { useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useMutation } from "@tanstack/react-query";
 import { Forward, LoaderCircle } from "lucide-react";
-import { api, queryClient } from "@/api/client";
-import type { MessageQuote, Overview, Run, SendInput } from "@/api/types.gen";
+import {
+  agentAddressKey,
+  HostProvider,
+  useHostRegistry,
+  type HostId,
+  type HostRuntime,
+} from "@/api/hostContext";
+import type { Agent, MessageQuote, Run, SendInput } from "@/api/types.gen";
+import type { WorkbenchOverview } from "@/components/workbench/workbenchOverview";
 import { ErrorNotice } from "@/components/common";
 import { Button } from "@/components/ui/button";
 import {
@@ -18,7 +25,7 @@ import { Field, FieldDescription, FieldLabel } from "@/components/ui/field";
 import { SearchableSelect } from "@/components/ui/searchable-select";
 import { Textarea } from "@/components/ui/textarea";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import { TaskAgentSelect } from "@/features/tasks/TaskAgentSelect";
+import { AgentAvatar } from "@/features/agents/AgentAvatar";
 import { displayChatTitle } from "./conversationTitle";
 import {
   buildForwardSendInput,
@@ -29,6 +36,7 @@ import {
 import { QuotedMessage } from "./QuotedMessage";
 
 export type ForwardMessageResult = {
+  hostId: HostId;
   run: Run;
   agentId: string;
   agentName: string;
@@ -37,27 +45,36 @@ export type ForwardMessageResult = {
   chatTitle?: string;
 };
 
+type ForwardAgentEntry = {
+  key: string;
+  host: HostRuntime;
+  agent: Agent;
+  deviceName?: string;
+};
+
 export function ForwardMessageDialog({
   message,
+  sourceHostId,
   sourceChatId,
-  overview,
+  overviewsByHost,
   onClose,
   onForwarded,
 }: {
   message: MessageQuote;
+  sourceHostId: HostId;
   sourceChatId?: string;
-  overview: Pick<Overview, "agents" | "chats"> & {
-    runs: readonly Pick<Run, "id" | "chatId">[];
-  };
+  overviewsByHost: ReadonlyMap<HostId, WorkbenchOverview>;
   onClose: () => void;
   onForwarded: (result: ForwardMessageResult) => void;
 }) {
   const { t } = useTranslation();
-  const [agentId, setAgentId] = useState("");
+  const registry = useHostRegistry();
+  const [selectedKey, setSelectedKey] = useState("");
   const [mode, setMode] = useState<ForwardDestinationMode>("topic");
   const [chatId, setChatId] = useState("");
   const [note, setNote] = useState("");
   const submission = useRef<{
+    hostId: HostId;
     input: SendInput;
     createdNewChat: boolean;
     chatTitle?: string;
@@ -66,30 +83,79 @@ export function ForwardMessageDialog({
     submission.current = undefined;
   };
 
-  const agents = useMemo(
-    () => overview.agents.filter((agent) => !agent.archived),
-    [overview.agents],
+  const agentEntries = useMemo<ForwardAgentEntry[]>(() => {
+    const out: ForwardAgentEntry[] = [];
+    for (const host of registry.hosts) {
+      if (
+        !host.capabilities.online ||
+        !host.capabilities.canControl ||
+        host.capabilities.draining
+      ) {
+        continue;
+      }
+      const overview = overviewsByHost.get(host.id);
+      if (!overview) continue;
+      const deviceName = host.isRemote ? host.node?.name : undefined;
+      for (const agent of overview.agents) {
+        if (agent.archived) continue;
+        out.push({
+          key: agentAddressKey(host.id, agent.id),
+          host,
+          agent,
+          deviceName,
+        });
+      }
+    }
+    return out;
+  }, [registry.hosts, overviewsByHost]);
+
+  const agentOptions = useMemo(
+    () =>
+      agentEntries.map((entry) => ({
+        id: entry.key,
+        label: entry.agent.name,
+        description: entry.deviceName,
+        keywords: entry.deviceName ? [entry.deviceName] : undefined,
+        icon: (
+          <HostProvider host={entry.host}>
+            <AgentAvatar agent={entry.agent} size="sm" />
+          </HostProvider>
+        ),
+      })),
+    [agentEntries],
   );
-  const selectedAgent = agents.find((agent) => agent.id === agentId);
-  const resolvedSourceChatId =
-    sourceChatId ||
-    overview.runs.find((run) => run.id === message.runId)?.chatId;
+
+  const selectedEntry = agentEntries.find((entry) => entry.key === selectedKey);
+  const selectedAgent = selectedEntry?.agent;
+  const targetHost = selectedEntry?.host;
+  const targetOverview = targetHost
+    ? overviewsByHost.get(targetHost.id)
+    : undefined;
+  const sourceOverview = overviewsByHost.get(sourceHostId);
+  const sameHostAsSource = targetHost?.id === sourceHostId;
+  const resolvedSourceChatId = sameHostAsSource
+    ? sourceChatId ||
+      sourceOverview?.runs.find((run) => run.id === message.runId)?.chatId
+    : undefined;
 
   const ownedChats = useMemo(
-    () => (selectedAgent ? eligibleForwardChats(overview.chats, selectedAgent.id) : []),
-    [overview.chats, selectedAgent],
+    () =>
+      selectedAgent && targetOverview
+        ? eligibleForwardChats(targetOverview.chats, selectedAgent.id)
+        : [],
+    [targetOverview, selectedAgent],
   );
   const effectiveChatId = useMemo(
     () =>
-      selectedAgent
+      selectedAgent && targetOverview
         ? resolveForwardChatId(
-            overview.chats,
+            targetOverview.chats,
             selectedAgent.id,
             chatId,
             resolvedSourceChatId,
           )
         : "",
-    [overview.chats, selectedAgent, chatId, resolvedSourceChatId],
+    [targetOverview, selectedAgent, chatId, resolvedSourceChatId],
   );
   const targetChat =
     mode === "topic" && effectiveChatId
@@ -111,7 +177,7 @@ export function ForwardMessageDialog({
 
   const forward = useMutation({
     mutationFn: async (): Promise<ForwardMessageResult> => {
-      if (!selectedAgent) {
+      if (!selectedEntry || !targetHost || !selectedAgent) {
         throw new Error(t("chat.chooseAgent"));
       }
       // Retrying a lost send response must replay the exact same commandId and
@@ -119,6 +185,7 @@ export function ForwardMessageDialog({
       // overview; only explicit user edits clear the staged submission.
       if (!submission.current) {
         submission.current = {
+          hostId: targetHost.id,
           input: buildForwardSendInput({
             commandId: crypto.randomUUID(),
             agentId: selectedAgent.id,
@@ -132,34 +199,41 @@ export function ForwardMessageDialog({
         };
       }
       const staged = submission.current;
-      const run = await api<Run>("/messages", staged.input);
+      const run = await targetHost.api<Run>("/messages", staged.input);
       return {
+        hostId: targetHost.id,
         run,
         agentId: selectedAgent.id,
-        agentName: selectedAgent.name,
+        agentName: selectedEntry.deviceName
+          ? `${selectedAgent.name} · ${selectedEntry.deviceName}`
+          : selectedAgent.name,
         mode,
         createdNewChat: staged.createdNewChat,
         chatTitle: staged.chatTitle,
       };
     },
     onSuccess: (result) => {
-      void queryClient.invalidateQueries({ queryKey: ["overview"] });
-      void queryClient.invalidateQueries({
-        queryKey: ["agent-topics", result.agentId],
-      });
-      if (result.run.chatId) {
-        void queryClient.invalidateQueries({
-          queryKey: ["chat", result.run.chatId],
+      const host = registry.getHost(result.hostId);
+      if (host) {
+        void host.client.invalidateQueries({ queryKey: ["overview"] });
+        void host.client.invalidateQueries({
+          queryKey: ["agent-topics", result.agentId],
         });
+        if (result.run.chatId) {
+          void host.client.invalidateQueries({
+            queryKey: ["chat", result.run.chatId],
+          });
+        }
       }
       onForwarded(result);
     },
     onSettled: () => {
-      void queryClient.invalidateQueries({ queryKey: ["overview"] });
+      const host = targetHost ?? registry.getHost(sourceHostId);
+      void host?.client.invalidateQueries({ queryKey: ["overview"] });
     },
   });
 
-  const canSubmit = Boolean(selectedAgent) && !forward.isPending;
+  const canSubmit = Boolean(selectedEntry) && !forward.isPending;
 
   return (
     <Dialog
@@ -183,17 +257,19 @@ export function ForwardMessageDialog({
           <FieldLabel htmlFor="forward-agent">
             {t("chat.forwardAgent")}
           </FieldLabel>
-          <TaskAgentSelect
+          <SearchableSelect
             id="forward-agent"
             label={t("chat.forwardAgent")}
             placeholder={t("chat.chooseAgent")}
-            agents={agents}
-            value={selectedAgent?.id}
+            searchLabel={t("tasks.searchAgents")}
+            emptyLabel={t("tasks.noAgents")}
+            options={agentOptions}
+            value={selectedEntry?.key}
             className="w-full"
-            disabled={forward.isPending}
-            onChange={(nextAgentId) => {
+            disabled={forward.isPending || !agentOptions.length}
+            onChange={(nextKey) => {
               clearPendingSubmission();
-              setAgentId(nextAgentId);
+              setSelectedKey(nextKey);
               setChatId("");
             }}
           />

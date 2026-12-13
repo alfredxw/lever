@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { useMutation } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import { api, queryClient } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import type {
   Agent,
   ChangeAction,
@@ -43,6 +43,7 @@ export function ChangeActionsDialog({
   settings: ChangeActionSettings;
 }) {
   const { t } = useTranslation();
+  const host = useHost();
   const isProjectScoped = Boolean(agent?.profile.projectId && project);
   const canEditScoped = Boolean(
     agent && !agent.archived && (!agent.profile.projectId || project),
@@ -61,10 +62,10 @@ export function ChangeActionsDialog({
         ...project,
         changeActions: next.length ? next : undefined,
       };
-      return api<Project>(`/projects/${project.id}`, payload, "PUT");
+      return host.api<Project>(`/projects/${project.id}`, payload, "PUT");
     },
     onSuccess: (saved) => {
-      queryClient.setQueryData<Overview>(["overview"], (current) =>
+      host.client.setQueryData<Overview>(["overview"], (current) =>
         current
           ? {
               ...current,
@@ -87,11 +88,11 @@ export function ChangeActionsDialog({
             }
           : current,
       );
-      void queryClient.invalidateQueries({ queryKey: ["overview"] });
+      void host.client.invalidateQueries({ queryKey: ["overview"] });
     },
     onError: (error) => {
       toast.error(error.message);
-      void queryClient.invalidateQueries({ queryKey: ["overview"] });
+      void host.client.invalidateQueries({ queryKey: ["overview"] });
     },
   });
 
@@ -105,10 +106,10 @@ export function ChangeActionsDialog({
           changeActions: next.length ? next : undefined,
         },
       };
-      return api<Agent>(`/agents/${agent.id}`, payload, "PUT");
+      return host.api<Agent>(`/agents/${agent.id}`, payload, "PUT");
     },
     onSuccess: (saved) => {
-      queryClient.setQueryData<Overview>(["overview"], (current) =>
+      host.client.setQueryData<Overview>(["overview"], (current) =>
         current
           ? {
               ...current,
@@ -118,11 +119,11 @@ export function ChangeActionsDialog({
             }
           : current,
       );
-      void queryClient.invalidateQueries({ queryKey: ["overview"] });
+      void host.client.invalidateQueries({ queryKey: ["overview"] });
     },
     onError: (error) => {
       toast.error(error.message);
-      void queryClient.invalidateQueries({ queryKey: ["overview"] });
+      void host.client.invalidateQueries({ queryKey: ["overview"] });
     },
   });
 

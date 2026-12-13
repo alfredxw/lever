@@ -12,7 +12,7 @@ import {
 import { useQuery } from "@tanstack/react-query";
 import { ArrowLeft } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { api } from "@/api/client";
+import { clientApi } from "@/api/client";
 import { Dialogs } from "@/api/desktop";
 import type {
   NativeCommand,
@@ -224,12 +224,13 @@ export function ComposerInput({
       lookupKind,
       kind === "mention" ? fileQuery : "",
     ],
-    queryFn: ({ signal }) => {
+    queryFn: ({ client, signal }) => {
       const params = new URLSearchParams({ kind: lookupKind, provider });
       if (sessionId) params.set("sessionId", sessionId);
       if (workingCopyId) params.set("workingCopyId", workingCopyId);
       if (kind === "mention") params.set("query", fileQuery);
-      return api<Reference[]>(
+      return clientApi<Reference[]>(
+        client,
         `${draftAgentId ? `/agents/${draftAgentId}` : `/chats/${chatId}`}/suggestions?${params}`,
         undefined,
         "GET",

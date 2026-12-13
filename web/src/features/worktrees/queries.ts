@@ -1,6 +1,6 @@
 import { queryOptions, useQuery } from "@tanstack/react-query";
 import type { CopyCheckout, CopyOptions, WorkingCopy } from "@/api/types.gen";
-import { api } from "@/api/client";
+import { clientApi } from "@/api/client";
 import { directoryName } from "@/lib/paths";
 
 export type WorktreeOwner = "agent" | "project";
@@ -31,7 +31,8 @@ export const workingCopiesQuery = (
 ) =>
   queryOptions({
     queryKey: copyKey(id, owner),
-    queryFn: () => api<WorkingCopy[]>(copyPath(id, owner)),
+    queryFn: ({ client, signal }) =>
+      clientApi<WorkingCopy[]>(client, copyPath(id, owner), undefined, undefined, signal),
   });
 
 export function useWorkingCopies(
@@ -55,8 +56,14 @@ export function useWorkingCopyOptions(
 ) {
   return useQuery({
     queryKey: [...worktreeOptionsKey(id, owner), requestId],
-    queryFn: () =>
-      api<CopyOptions>(`${copyPath(id, owner)}/options?requestId=${requestId}`),
+    queryFn: ({ client, signal }) =>
+      clientApi<CopyOptions>(
+        client,
+        `${copyPath(id, owner)}/options?requestId=${requestId}`,
+        undefined,
+        undefined,
+        signal,
+      ),
     enabled: !!id,
   });
 }

@@ -1,20 +1,157 @@
-import { createContext, useEffect, useMemo, useState } from "react";
+import { createContext, useCallback, useMemo, useState, useSyncExternalStore } from "react";
 import { useTranslation } from "react-i18next";
 import { arrayMove } from "@dnd-kit/sortable";
-import type { Agent, Overview } from "@/api/types.gen";
-import type { WorkbenchOverview } from "@/components/workbench/workbenchOverview";
+import {
+  agentAddressKey,
+  type HostId,
+  type HostRegistry,
+  type HostRuntime,
+} from "@/api/hostContext";
+import type { NodeDescriptor } from "@/api/hub.gen";
+import type { Agent } from "@/api/types.gen";
+import {
+  visibleActivityRun,
+  type WorkbenchOverview,
+} from "@/components/workbench/workbenchOverview";
 import {
   conversationDraftKey,
   draftChatId,
 } from "@/features/chat/composerDraft";
-import type { NodeDescriptor } from "@/api/hub.gen";
-import { nodeAgentKey, type NodeOverview } from "@/features/nodes/nodes";
+import { parseStringList, toggleListKey } from "@/features/nodes/hostScopeLogic";
 
 export type AgentSort = "recent" | "name" | "manual";
 
-// Stored on the shell so changing the active transport doesn't reset the list.
+const PINNED_STORAGE_KEY = "lever:agent-pinned";
+const HIDDEN_STORAGE_KEY = "lever:agent-hidden";
+const PINNED_ONLY_STORAGE_KEY = "lever:agent-pinned-only";
+const GROUP_DEVICE_STORAGE_KEY = "lever:agent-group-device";
+const COLLAPSED_DEVICES_STORAGE_KEY = "lever:agent-collapsed-devices";
+
+function readStringBoolMap(key: string): Record<string, boolean> {
+  try {
+    const raw: unknown = JSON.parse(localStorage.getItem(key) ?? "{}");
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+    const out: Record<string, boolean> = {};
+    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+      if (v === true) out[k] = true;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
 export function createAgentSidebarState() {
+  const saved = localStorage.getItem("lever:agent-sort");
+  const listeners = new Set<() => void>();
+  let settings: {
+    sort: AgentSort;
+    manualOrder: string[];
+    filter: "recent" | "all";
+    pinnedAgents: string[];
+    hiddenAgents: string[];
+    pinnedOnly: boolean;
+    groupByDevice: boolean;
+    collapsedDevices: Record<string, boolean>;
+  } = {
+    sort: saved === "name" || saved === "manual" ? saved : "recent",
+    manualOrder: readOrder(),
+    filter:
+      localStorage.getItem("lever:agent-view") === "recent" ? "recent" : "all",
+    pinnedAgents: parseStringList(localStorage.getItem(PINNED_STORAGE_KEY)),
+    hiddenAgents: parseStringList(localStorage.getItem(HIDDEN_STORAGE_KEY)),
+    pinnedOnly: localStorage.getItem(PINNED_ONLY_STORAGE_KEY) === "1",
+    groupByDevice: localStorage.getItem(GROUP_DEVICE_STORAGE_KEY) === "1",
+    collapsedDevices: readStringBoolMap(COLLAPSED_DEVICES_STORAGE_KEY),
+  };
+  function update(change: Partial<typeof settings>) {
+    settings = { ...settings, ...change };
+    for (const listener of listeners) listener();
+  }
   return {
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    getSnapshot: () => settings,
+    setSort(sort: AgentSort, manualOrder = settings.manualOrder) {
+      localStorage.setItem("lever:agent-sort", sort);
+      if (manualOrder !== settings.manualOrder)
+        localStorage.setItem("lever:agent-order", JSON.stringify(manualOrder));
+      update({ sort, manualOrder });
+    },
+    setFilter(filter: "recent" | "all") {
+      if (filter === settings.filter) return;
+      localStorage.setItem("lever:agent-view", filter);
+      update({ filter });
+    },
+    togglePinAgent(key: string) {
+      const next = toggleListKey(settings.pinnedAgents, key, true);
+      if (next.length) {
+        localStorage.setItem(PINNED_STORAGE_KEY, JSON.stringify(next));
+      } else {
+        localStorage.removeItem(PINNED_STORAGE_KEY);
+      }
+      const pinnedOnly = next.length === 0 ? false : settings.pinnedOnly;
+      if (!pinnedOnly) localStorage.removeItem(PINNED_ONLY_STORAGE_KEY);
+      update({ pinnedAgents: next, pinnedOnly });
+    },
+    hideAgent(key: string) {
+      if (settings.hiddenAgents.includes(key)) return;
+      const next = [...settings.hiddenAgents, key];
+      localStorage.setItem(HIDDEN_STORAGE_KEY, JSON.stringify(next));
+      update({ hiddenAgents: next });
+    },
+    unhideAgent(key: string) {
+      if (!settings.hiddenAgents.includes(key)) return;
+      const next = settings.hiddenAgents.filter((item) => item !== key);
+      if (next.length) {
+        localStorage.setItem(HIDDEN_STORAGE_KEY, JSON.stringify(next));
+      } else {
+        localStorage.removeItem(HIDDEN_STORAGE_KEY);
+      }
+      update({ hiddenAgents: next });
+    },
+    unhideAgents(keys?: readonly string[]) {
+      const next = keys?.length
+        ? settings.hiddenAgents.filter((item) => !keys.includes(item))
+        : [];
+      if (next.length === settings.hiddenAgents.length) return;
+      if (next.length) {
+        localStorage.setItem(HIDDEN_STORAGE_KEY, JSON.stringify(next));
+      } else {
+        localStorage.removeItem(HIDDEN_STORAGE_KEY);
+      }
+      update({ hiddenAgents: next });
+    },
+    setPinnedOnly(pinnedOnly: boolean) {
+      if (pinnedOnly === settings.pinnedOnly) return;
+      if (pinnedOnly) localStorage.setItem(PINNED_ONLY_STORAGE_KEY, "1");
+      else localStorage.removeItem(PINNED_ONLY_STORAGE_KEY);
+      update({ pinnedOnly });
+    },
+    setGroupByDevice(groupByDevice: boolean) {
+      if (groupByDevice === settings.groupByDevice) return;
+      if (groupByDevice) localStorage.setItem(GROUP_DEVICE_STORAGE_KEY, "1");
+      else localStorage.removeItem(GROUP_DEVICE_STORAGE_KEY);
+      update({ groupByDevice });
+    },
+    toggleDeviceCollapsed(hostId: string) {
+      const next = { ...settings.collapsedDevices };
+      if (next[hostId]) delete next[hostId];
+      else next[hostId] = true;
+      if (Object.keys(next).length) {
+        localStorage.setItem(
+          COLLAPSED_DEVICES_STORAGE_KEY,
+          JSON.stringify(next),
+        );
+      } else {
+        localStorage.removeItem(COLLAPSED_DEVICES_STORAGE_KEY);
+      }
+      update({ collapsedDevices: next });
+    },
     expanded: new Map<string, boolean>(),
     scroll: new Map<string, number>(),
   };
@@ -22,19 +159,17 @@ export function createAgentSidebarState() {
 export type AgentSidebarState = ReturnType<typeof createAgentSidebarState>;
 
 const noAgents: Agent[] = [];
+
 export type DirectoryRow = {
   key: string;
+  hostId: HostId;
+  host: HostRuntime;
   agent: Agent;
   node?: NodeDescriptor;
-  // Only inactive workspaces need a snapshot. Their actions must switch transport first.
-  snapshot?: {
-    chats: Overview["chats"];
-    conversations: Overview["conversations"];
-    waiting: number;
-    working: number;
-  };
+  overview?: WorkbenchOverview;
   lastActivity: number;
 };
+
 export const AgentOrderContext = createContext<readonly Agent[]>(noAgents);
 
 function readOrder(): string[] {
@@ -51,127 +186,155 @@ function readOrder(): string[] {
 }
 
 export function useAgentOrder(
-  activity: WorkbenchOverview | undefined,
-  draftActivity: ReadonlyMap<string, number> | undefined,
-  nodes: NodeOverview[],
-  activeNode?: NodeDescriptor | null,
-  local?: Overview,
+  registry: HostRegistry,
+  activitiesByHost: ReadonlyMap<HostId, WorkbenchOverview>,
+  draftActivityByHost: ReadonlyMap<HostId, ReadonlyMap<string, number>>,
+  sharedSidebar?: AgentSidebarState,
 ) {
   const { i18n } = useTranslation();
 
-  const [sort, setSort] = useState<AgentSort>(() => {
-    const saved = localStorage.getItem("lever:agent-sort");
-    return saved === "name" || saved === "manual" ? saved : "recent";
-  });
-  const [manualOrder, setManualOrder] = useState(readOrder);
-  useEffect(() => localStorage.setItem("lever:agent-sort", sort), [sort]);
-  useEffect(
-    () =>
-      localStorage.setItem("lever:agent-order", JSON.stringify(manualOrder)),
-    [manualOrder],
-  );
+  const [sidebar] = useState(() => sharedSidebar ?? createAgentSidebarState());
+  const {
+    sort,
+    manualOrder,
+    filter,
+    pinnedAgents,
+    hiddenAgents,
+    pinnedOnly,
+    groupByDevice,
+    collapsedDevices,
+  } = useSyncExternalStore(sidebar.subscribe, sidebar.getSnapshot);
+
+  const pinnedSet = useMemo(() => new Set(pinnedAgents), [pinnedAgents]);
+  const hiddenSet = useMemo(() => new Set(hiddenAgents), [hiddenAgents]);
 
   const rows = useMemo(() => {
     const result: DirectoryRow[] = [];
-    function append(
-      source: WorkbenchOverview | NodeOverview | Overview | undefined,
-      node?: NodeDescriptor,
-      inactive = false,
-    ) {
-      if (!source?.agents?.length) return;
-      const snapshot = inactive ? source : undefined;
-      const drafts = inactive ? undefined : draftActivity;
+    for (const host of registry.hosts) {
+      const overview = activitiesByHost.get(host.id);
+      if (!overview?.agents?.length) continue;
+      const drafts = draftActivityByHost.get(host.id);
+      const recordDraft = (row: DirectoryRow, key: string) => {
+        const time = drafts?.get(key);
+        if (time !== undefined) {
+          row.lastActivity = Math.max(row.lastActivity, time);
+        }
+      };
       const byId = new Map<string, DirectoryRow>();
-      for (const agent of source.agents) {
+      for (const agent of overview.agents) {
         const row: DirectoryRow = {
+          key: agentAddressKey(host.id, agent.id),
+          hostId: host.id,
+          host,
           agent,
-          node,
-          snapshot: snapshot
-            ? { chats: [], conversations: [], waiting: 0, working: 0 }
-            : undefined,
-          key: node ? nodeAgentKey(node.nodeId, agent.id) : agent.id,
-          lastActivity: Math.max(
-            Date.parse(agent.createdAt) || 0,
-            drafts?.get(draftChatId(agent.id)) ?? 0,
-          ),
+          node: host.isRemote ? host.node : undefined,
+          overview,
+          lastActivity: Date.parse(agent.createdAt) || 0,
         };
+        recordDraft(row, draftChatId(agent.id));
         byId.set(agent.id, row);
         result.push(row);
       }
-      const pending = new Set(
-        snapshot?.requests
-          ?.filter((req) => req.status === "pending")
-          .map((req) => req.chatId),
+
+      const requests = overview.requests.filter(
+        (req) => req.status === "pending",
       );
-      for (const run of snapshot?.runs ?? []) {
-        const info = byId.get(run.agentId)?.snapshot;
-        if (!info) continue;
-        if (run.status === "waiting_user") pending.add(run.chatId);
-        if (run.status === "running" || run.status === "starting")
-          info.working++;
+      const visibleSessions = new Set(requests.map((req) => req.sessionId));
+      for (const run of overview.runs) {
+        if (!visibleActivityRun(run, overview.delegationSettings)) continue;
+        visibleSessions.add(run.sessionId);
       }
-      for (const chat of source.chats ?? []) {
-        const row = byId.get(chat.agentId);
-        if (row?.snapshot) {
-          row.snapshot.chats.push(chat);
-          if (pending.has(chat.id)) row.snapshot.waiting++;
-        }
-        if (row)
-          row.lastActivity = Math.max(
-            row.lastActivity,
-            Date.parse(chat.updatedAt) || 0,
-            drafts?.get(chat.id) ?? 0,
-          );
-      }
-      for (const item of source.conversations ?? []) {
+      const backgroundChats = new Set<string>();
+      const visibleChats = new Set<string>();
+      for (const item of overview.conversations) {
         const row = byId.get(item.agentId);
-        row?.snapshot?.conversations.push(item);
-        if (row)
-          row.lastActivity = Math.max(
-            row.lastActivity,
-            Date.parse(item.messageAt) || 0,
-            Date.parse(item.finishedAt ?? "") || 0,
-            drafts?.get(conversationDraftKey(item)) ?? 0,
-          );
+        if (!row) continue;
+        const key = conversationDraftKey(item);
+        recordDraft(row, key);
+        if (
+          item.backgroundOnly &&
+          !item.pinnedAt &&
+          !visibleSessions.has(item.id) &&
+          !drafts?.has(key)
+        ) {
+          backgroundChats.add(item.chatId);
+          continue;
+        }
+        visibleChats.add(item.chatId);
+        row.lastActivity = Math.max(
+          row.lastActivity,
+          Date.parse(item.messageAt) || 0,
+          Date.parse(item.finishedAt ?? "") || 0,
+        );
+      }
+      for (const chat of overview.chats) {
+        const row = byId.get(chat.agentId);
+        if (!row) continue;
+        recordDraft(row, chat.id);
+        if (
+          chat.source &&
+          chat.source !== "user" &&
+          backgroundChats.has(chat.id) &&
+          !visibleChats.has(chat.id) &&
+          !drafts?.has(chat.id)
+        ) {
+          continue;
+        }
+        row.lastActivity = Math.max(
+          row.lastActivity,
+          Date.parse(chat.updatedAt) || 0,
+        );
       }
     }
-    // Keep the same tie order before and after a workbench switch.
-    if (activeNode) append(local, undefined, true);
-    else append(activity ?? local, undefined, !activity);
-    for (const entry of nodes) {
-      if (entry.node.nodeId === activeNode?.nodeId && activity)
-        append(activity, entry.node);
-      else append(entry, entry.node, true);
-    }
+
     const positions = new Map(manualOrder.map((id, index) => [id, index]));
     const position = (id: string) => positions.get(id) ?? manualOrder.length;
     const collator = new Intl.Collator(i18n.language, {
       numeric: true,
       sensitivity: "base",
     });
-    return result.sort((a, b) =>
-      sort === "manual"
-        ? position(a.key) - position(b.key) ||
-          (a.agent.createdAt ?? "").localeCompare(b.agent.createdAt ?? "") ||
-          a.key.localeCompare(b.key)
-        : (sort === "recent" ? b.lastActivity - a.lastActivity : 0) ||
-          collator.compare(a.agent.name, b.agent.name),
-    );
+    return result.sort((a, b) => {
+      if (sort === "manual") {
+        return (
+          position(a.key) - position(b.key) ||
+          (a.agent.createdAt ?? "").localeCompare(b.agent.createdAt ?? "")
+        );
+      }
+      const pinDiff =
+        Number(pinnedSet.has(b.key)) - Number(pinnedSet.has(a.key));
+      if (pinDiff !== 0) return pinDiff;
+      return sort === "name"
+        ? collator.compare(a.agent.name, b.agent.name) ||
+            collator.compare(a.node?.name ?? "", b.node?.name ?? "")
+        : b.lastActivity - a.lastActivity ||
+            collator.compare(a.agent.name, b.agent.name);
+    });
   }, [
-    activity,
-    nodes,
-    activeNode,
-    local,
-    draftActivity,
+    registry.hosts,
+    activitiesByHost,
+    draftActivityByHost,
     manualOrder,
+    pinnedSet,
     sort,
     i18n.language,
   ]);
 
-  // The rest of the workbench can only use native IDs on its active transport.
-  const agents = useMemo(
-    () => rows.filter((row) => !row.snapshot).map((row) => row.agent),
-    [rows],
+  const agentsByHost = useMemo(() => {
+    const map = new Map<HostId, Agent[]>();
+    for (const row of rows) {
+      let list = map.get(row.hostId);
+      if (!list) {
+        list = [];
+        map.set(row.hostId, list);
+      }
+      list.push(row.agent);
+    }
+    return map;
+  }, [rows]);
+
+  const agentsForHost = useCallback(
+    (hostId: HostId): readonly Agent[] => agentsByHost.get(hostId) ?? noAgents,
+    [agentsByHost],
   );
 
   function moveAgent(id: string, overId: string, visible: DirectoryRow[]) {
@@ -188,19 +351,34 @@ export function useAgentOrder(
       movable.has(key) ? next[index++] : key,
     );
     const present = new Set(ordered);
-    setManualOrder([
+    sidebar.setSort("manual", [
       ...ordered,
       ...manualOrder.filter((key) => !present.has(key)),
     ]);
-    setSort("manual");
   }
 
   return {
-    agents,
     rows,
+    agentsForHost,
     sort,
-    setSort,
+    setSort: sidebar.setSort,
+    filter,
+    setFilter: sidebar.setFilter,
+    pinnedAgents,
+    pinnedSet,
+    togglePinAgent: sidebar.togglePinAgent,
+    hiddenAgents,
+    hiddenSet,
+    hideAgent: sidebar.hideAgent,
+    unhideAgent: sidebar.unhideAgent,
+    unhideAgents: sidebar.unhideAgents,
+    pinnedOnly,
+    setPinnedOnly: sidebar.setPinnedOnly,
+    groupByDevice,
+    setGroupByDevice: sidebar.setGroupByDevice,
+    collapsedDevices,
+    toggleDeviceCollapsed: sidebar.toggleDeviceCollapsed,
     moveAgent,
-    activeId: activeNode?.nodeId ?? "local",
+    sidebar,
   };
 }

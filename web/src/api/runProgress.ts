@@ -1,7 +1,7 @@
 import type { InfiniteData } from "@tanstack/react-query";
 import type { Event, Run } from "./types.gen";
 
-// Track the highest applied latest-wins revision per (runId:itemId) so
+// Track the highest applied latest-wins revision per device and run item so
 // out-of-order frames never regress visible streaming text.
 const latestProgressRev = new Map<string, number>();
 
@@ -13,7 +13,7 @@ export function applyRunProgress(run: Run, event: Event): Run {
   if (!item || item.kind !== patch.kind || item.status !== "running")
     return run;
 
-  const key = `${run.id}:${patch.id}`;
+  const key = `${event.nodeId ?? ""}:${run.id}:${patch.id}`;
   const rev = patch.rev ?? 0;
   const prevRev = latestProgressRev.get(key) ?? 0;
   if (rev > 0 && rev < prevRev) return run;

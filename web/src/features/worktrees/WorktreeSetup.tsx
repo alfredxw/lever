@@ -1,6 +1,6 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { api } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import type { CopyCheckout } from "@/api/types.gen";
 import { ErrorNotice, Loading } from "@/components/common";
 import { Button } from "@/components/ui/button";
@@ -32,7 +32,8 @@ const setupKey = (id: string, owner: WorktreeOwner = "agent") =>
     : `lever:worktree-setup:${id}`;
 
 export function useWorktreeSetup(id: string, owner: WorktreeOwner = "agent") {
-  const key = setupKey(id, owner);
+  const host = useHost();
+  const key = `${host.draftPrefix}${setupKey(id, owner)}`;
   const [batch, setBatch] = useState<Batch | undefined>(() => {
     const value = sessionStorage.getItem(key);
     if (!value) return;
@@ -88,8 +89,8 @@ export function useWorktreeSetup(id: string, owner: WorktreeOwner = "agent") {
   });
   const launch = async (job: Job, previous?: Job) => {
     try {
-      if (previous) await api(pathFor(previous), {}, "DELETE");
-      await api(pathFor(job), { path: job.path, command: job.command });
+      if (previous) await host.api(pathFor(previous), {}, "DELETE");
+      await host.api(pathFor(job), { path: job.path, command: job.command });
       if (
         current.current?.jobs.find((item) => item.id === job.id)?.state ===
         "starting"
@@ -157,7 +158,7 @@ export function useWorktreeSetup(id: string, owner: WorktreeOwner = "agent") {
         latest.jobs
           .filter((job) => job.state !== "done")
           .map(async (job) => {
-            await api(pathFor(job), {}, "DELETE");
+            await host.api(pathFor(job), {}, "DELETE");
             if (
               current.current?.jobs.find((item) => item.id === job.id)
                 ?.state !== "done"

@@ -1,4 +1,4 @@
-import { useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import {
   ArrowUpRight,
   Bell,
@@ -13,7 +13,7 @@ import {
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import { api, queryClient } from "@/api/client";
+import { useHost, type HostId, type HostRuntime } from "@/api/hostContext";
 import type {
   Agent,
   Issue,
@@ -38,9 +38,18 @@ import {
   PopoverContent,
   PopoverTrigger,
 } from "@/components/ui/popover";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { AgentAvatar } from "@/features/agents/AgentAvatar";
+import { HostIcon } from "@/features/nodes/HostScopeMenu";
+import { hostDisplayName } from "@/features/nodes/useHostScope";
 import { TaskAgentSelect } from "./TaskAgentSelect";
 import {
   defaultReminderSettings,
@@ -60,6 +69,9 @@ export function TaskQuickCreate({
   defaultAgentId,
   defaultProject,
   reminderSettings = defaultReminderSettings,
+  targetHosts,
+  selectedHostId,
+  onTargetHostChange,
   onNeedsDispatch,
 }: {
   agents: Agent[];
@@ -67,6 +79,9 @@ export function TaskQuickCreate({
   defaultAgentId?: string;
   defaultProject?: string;
   reminderSettings?: TaskReminderSettings;
+  targetHosts?: readonly HostRuntime[];
+  selectedHostId?: HostId;
+  onTargetHostChange?: (hostId: HostId) => void;
   onNeedsDispatch: (task: TaskDispatchTarget, trigger: HTMLButtonElement) => void;
 }) {
   const { t, i18n } = useTranslation();
@@ -77,6 +92,8 @@ export function TaskQuickCreate({
 
   const [title, setTitle] = useState("");
   const [priority, setPriority] = useState<WorkItemPriority | "">("");
+  const host = useHost();
+  const queryClient = host.client;
   const [project, setProject] = useState(defaultProject ?? "");
   const [assigneeAgentId, setAssigneeAgentId] = useState(defaultAgentId ?? "");
   const [deadline, setDeadline] = useState<TaskDeadlineInput | null>(null);
@@ -91,6 +108,17 @@ export function TaskQuickCreate({
   const [dialogError, setDialogError] = useState<unknown>();
 
   const selectedAgent = activeAgents.find((a) => a.id === assigneeAgentId);
+  const showHostPicker =
+    !!targetHosts && targetHosts.length > 1 && !!onTargetHostChange;
+  const hostOnline = !host.isRemote || host.capabilities.online;
+  useEffect(() => {
+    if (
+      assigneeAgentId &&
+      !activeAgents.some((agent) => agent.id === assigneeAgentId)
+    ) {
+      setAssigneeAgentId("");
+    }
+  }, [activeAgents, assigneeAgentId, host.id]);
   const effectiveProject = project.trim();
   const titleId = useId();
   const bodyId = useId();
@@ -126,7 +154,7 @@ export function TaskQuickCreate({
         assigneeAgentId: assigneeAgentId || undefined,
         deadline: deadline ?? undefined,
       };
-      const created = await api<Issue>("/tasks/issues", payload, "POST");
+      const created = await host.api<Issue>("/tasks/issues", payload, "POST");
       await queryClient.invalidateQueries({ queryKey: ["issues"] });
       setTitle("");
       setDialogBody("");
@@ -138,7 +166,7 @@ export function TaskQuickCreate({
           (activeAgents.length === 1 ? activeAgents[0] : undefined);
         if (targetAgent) {
           await dispatch(
-            { id: created.id, record: "workItem" },
+            { id: created.id, record: "workItem", hostId: host.id },
             { agentId: targetAgent.id },
           );
         } else {
@@ -146,6 +174,7 @@ export function TaskQuickCreate({
             {
               id: created.id,
               record: "workItem",
+              hostId: host.id,
               title: created.title,
               agentId: created.assigneeAgentId || undefined,
             },
@@ -199,6 +228,36 @@ export function TaskQuickCreate({
           />
         </div>
         <div className="task-quick-create-controls">
+          {showHostPicker && (
+            <Select
+              value={selectedHostId ?? host.id}
+              onValueChange={onTargetHostChange}
+              disabled={submitting}
+            >
+              <SelectTrigger
+                className="task-quick-chip h-6 w-auto max-w-36 gap-1 border-0 bg-transparent px-1.5 text-xs shadow-none"
+                aria-label={t("hub.devices.targetDevice")}
+                title={t("hub.devices.targetDevice")}
+              >
+                <HostIcon host={host} className="size-3 shrink-0" />
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent align="end">
+                {targetHosts.map((item) => (
+                  <SelectItem
+                    key={item.id}
+                    value={item.id}
+                    disabled={item.isRemote && !item.capabilities.online}
+                  >
+                    <span className="flex items-center gap-1.5">
+                      <HostIcon host={item} className="size-3 shrink-0" />
+                      <span className="truncate">{hostDisplayName(item, t)}</span>
+                    </span>
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          )}
           <TaskDeadlinePicker
             value={deadline ?? undefined}
             defaultRemindOffsets={reminderSettings.defaultRemindOffsets}
@@ -437,7 +496,7 @@ export function TaskQuickCreate({
               type="submit"
               variant="outline"
               size="xs"
-              disabled={!title.trim() || submitting}
+              disabled={!title.trim() || submitting || !hostOnline}
             >
               {t("tasks.quickCreateAdd")}
             </Button>
@@ -447,7 +506,7 @@ export function TaskQuickCreate({
                 type="button"
                 variant={title.trim() ? "default" : "outline"}
                 size="xs"
-                disabled={!title.trim() || submitting}
+                disabled={!title.trim() || submitting || !hostOnline}
                 onClick={() => void submit(true)}
               >
                 <ArrowUpRight data-icon="inline-start" />
@@ -487,6 +546,36 @@ export function TaskQuickCreate({
             }}
           >
             <FieldGroup className="gap-3">
+              {showHostPicker && (
+                <Field className="gap-1.5">
+                  <FieldLabel>{t("hub.devices.targetDevice")}</FieldLabel>
+                  <Select
+                    value={selectedHostId ?? host.id}
+                    onValueChange={onTargetHostChange}
+                    disabled={submitting}
+                  >
+                    <SelectTrigger className="w-full">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {targetHosts.map((item) => (
+                        <SelectItem
+                          key={item.id}
+                          value={item.id}
+                          disabled={item.isRemote && !item.capabilities.online}
+                        >
+                          <span className="flex items-center gap-1.5">
+                            <HostIcon host={item} className="size-3.5 shrink-0" />
+                            <span className="truncate">
+                              {hostDisplayName(item, t)}
+                            </span>
+                          </span>
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </Field>
+              )}
               <Field className="gap-1.5">
                 <FieldLabel htmlFor={titleId}>
                   {t("tasks.quickCreateLabel")}

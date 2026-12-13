@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { ErrorNotice } from "@/components/common";
 import { Button } from "@/components/ui/button";
@@ -18,6 +18,7 @@ export function TaskLabelDialog({
   initialValue = "",
   allowEmpty = false,
   suggestions,
+  extra,
   saveLabel,
   onClose,
   onCloseAutoFocus,
@@ -28,6 +29,7 @@ export function TaskLabelDialog({
   initialValue?: string;
   allowEmpty?: boolean;
   suggestions?: string[];
+  extra?: ReactNode;
   saveLabel?: string;
   onClose: () => void;
   onCloseAutoFocus?: (event: Event) => void;
@@ -63,6 +65,7 @@ export function TaskLabelDialog({
             }
           }}
         >
+          {extra}
           <Input
             autoFocus
             aria-label={label}

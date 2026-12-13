@@ -1,12 +1,14 @@
 import { queryOptions } from "@tanstack/react-query";
 import type { TFunction } from "i18next";
-import { api } from "@/api/client";
+import { clientApi } from "@/api/client";
+import type { HostRuntime } from "@/api/hostContext";
 import type {
   Automation,
   AutomationEventSource,
   AutomationInput,
   AutomationMemory,
   AutomationRun,
+  AutomationSnapshot,
   AutomationTarget,
   EventSourceContribution,
   Issue,
@@ -21,23 +23,55 @@ export {
 
 export const automationPath = "/tasks/automations";
 
+export function canEditHostAutomations(host: HostRuntime): boolean {
+  if (!host.isRemote) return true;
+  return Boolean(
+    host.capabilities.automations &&
+      host.capabilities.online &&
+      host.node?.accessLevel === "admin",
+  );
+}
+
+export function canRunHostAutomations(host: HostRuntime): boolean {
+  return canEditHostAutomations(host) && !host.capabilities.draining;
+}
+
 export const automationsQuery = queryOptions({
   queryKey: ["automations"],
-  queryFn: ({ signal }) =>
-    api<Automation[]>(automationPath, undefined, "GET", signal),
+  queryFn: ({ client, signal }) =>
+    clientApi<Automation[]>(client, automationPath, undefined, "GET", signal),
+});
+
+export const automationSnapshotQuery = queryOptions({
+  queryKey: ["automation-snapshot"],
+  queryFn: ({ client, signal }) =>
+    clientApi<AutomationSnapshot>(
+      client,
+      "/tasks/automation-snapshot",
+      undefined,
+      "GET",
+      signal,
+    ),
 });
 
 export const automationRunsFeedQuery = queryOptions({
   queryKey: ["automation-runs"],
-  queryFn: ({ signal }) =>
-    api<AutomationRun[]>("/tasks/automation-runs", undefined, "GET", signal),
+  queryFn: ({ client, signal }) =>
+    clientApi<AutomationRun[]>(
+      client,
+      "/tasks/automation-runs",
+      undefined,
+      "GET",
+      signal,
+    ),
 });
 
 export function automationHistoryQuery(id: string) {
   return queryOptions({
     queryKey: ["automation-runs", id],
-    queryFn: ({ signal }) =>
-      api<AutomationRun[]>(
+    queryFn: ({ client, signal }) =>
+      clientApi<AutomationRun[]>(
+        client,
         `${automationPath}/${id}/history`,
         undefined,
         "GET",
@@ -49,8 +83,9 @@ export function automationHistoryQuery(id: string) {
 export function automationMemoryQuery(id: string) {
   return queryOptions({
     queryKey: ["automation-memory", id],
-    queryFn: ({ signal }) =>
-      api<AutomationMemory>(
+    queryFn: ({ client, signal }) =>
+      clientApi<AutomationMemory>(
+        client,
         `${automationPath}/${id}/memory`,
         undefined,
         "GET",
@@ -61,8 +96,8 @@ export function automationMemoryQuery(id: string) {
 
 export const automationWorkItemsQuery = queryOptions({
   queryKey: ["issues"],
-  queryFn: ({ signal }) =>
-    api<Issue[]>("/tasks/issues", undefined, "GET", signal),
+  queryFn: ({ client, signal }) =>
+    clientApi<Issue[]>(client, "/tasks/issues", undefined, "GET", signal),
 });
 
 export type NotifyPolicy = "always" | "actionable" | "silent";

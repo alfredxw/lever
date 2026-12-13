@@ -3,11 +3,12 @@ import { useTranslation } from "react-i18next";
 import { ErrorNotice } from "@/components/common";
 import { Button } from "@/components/ui/button";
 import { trackFeatureUsed, trackFrontendError } from "./api";
-import { isPeerMode } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 
 export function useGlobalAnalyticsSignals(page: string, enabled = true) {
+  const host = useHost();
   useEffect(() => {
-    if (!enabled || isPeerMode()) return;
+    if (!enabled || host.isRemote) return;
     const onError = () => trackFrontendError("window_error");
     const onRejection = () => trackFrontendError("unhandled_rejection");
     window.addEventListener("error", onError);
@@ -16,10 +17,10 @@ export function useGlobalAnalyticsSignals(page: string, enabled = true) {
       window.removeEventListener("error", onError);
       window.removeEventListener("unhandledrejection", onRejection);
     };
-  }, [enabled]);
+  }, [enabled, host.isRemote]);
 
   useEffect(() => {
-    if (!enabled || isPeerMode()) return;
+    if (!enabled || host.isRemote) return;
     switch (page) {
       case "skills":
         trackFeatureUsed("skills", "browse");

@@ -190,12 +190,59 @@ export function workspaceView(workspace: Workspace, compact: boolean) {
   };
 }
 
+const legacyRemoteWorkspacesPrefix = "lever:node:workspaces:";
+
+function migrateLegacyRemoteWorkspaces(
+  saved: Record<
+    string,
+    Omit<Workspace, "tabHistory"> & { tabHistory?: (TabVisit | string)[] }
+  >,
+) {
+  let migrated = false;
+  const legacyKeys: string[] = [];
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (key?.startsWith(legacyRemoteWorkspacesPrefix)) {
+        legacyKeys.push(key);
+      }
+    }
+    for (const key of legacyKeys) {
+      const nodeId = key.slice(legacyRemoteWorkspacesPrefix.length);
+      if (!nodeId) continue;
+      const parsed = JSON.parse(localStorage.getItem(key) ?? "null") as Record<
+        string,
+        Omit<Workspace, "tabHistory"> & { tabHistory?: (TabVisit | string)[] }
+      > | null;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        for (const [agentId, ws] of Object.entries(parsed)) {
+          if (!agentId || agentId === "shared-conversations") continue;
+          const flatKey = `node/${nodeId}/${agentId}`;
+          if (!(flatKey in saved)) {
+            saved[flatKey] = ws;
+            migrated = true;
+          }
+        }
+      }
+      localStorage.removeItem(key);
+    }
+    if (migrated) {
+      localStorage.setItem("lever:workspaces", JSON.stringify(saved));
+    }
+  } catch {
+    // Ignore storage read/write failures during one-time migration.
+  }
+}
+
 function readWorkspaces(storageKey = "lever:workspaces"): WorkspaceState {
   try {
     const saved: Record<
       string,
       Omit<Workspace, "tabHistory"> & { tabHistory?: (TabVisit | string)[] }
     > = JSON.parse(localStorage.getItem(storageKey) ?? "{}");
+    if (storageKey === "lever:workspaces") {
+      migrateLegacyRemoteWorkspaces(saved);
+    }
     let order = 0;
     const workspaces = Object.fromEntries(
       Object.entries(saved).map(([id, workspace]) => {

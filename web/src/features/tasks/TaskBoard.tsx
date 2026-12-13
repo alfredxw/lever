@@ -56,7 +56,13 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { api, queryClient } from "@/api/client";
+import {
+  HostProvider,
+  useHost,
+  useHostRegistry,
+  type HostId,
+  type HostRuntime,
+} from "@/api/hostContext";
 import {
   TaskSourceKindIssue,
   TaskSourceKindPR,
@@ -142,6 +148,27 @@ type ActiveCardDrag = {
   rect: ClientRect;
 };
 
+function boardTaskKey(task: Pick<BoardTask, "id" | "hostId">): string {
+  return task.hostId ? `${task.hostId}::${task.id}` : task.id;
+}
+
+function agentQueueKey(hostId: HostId | undefined, agentId: string): string {
+  return hostId ? `${hostId}::${agentId}` : agentId;
+}
+
+function queueDragId(task: Pick<BoardTask, "hostId" | "queue">): string {
+  return task.hostId ? `${task.hostId}::${task.queue!.id}` : task.queue!.id;
+}
+
+function parseAgentDockId(overId: string): { hostId?: HostId; agentId: string } {
+  const rest = overId.slice("agent-dock:".length);
+  const sep = rest.indexOf(":");
+  if (sep < 0) return { agentId: rest };
+  const hostId = rest.slice(0, sep) || undefined;
+  const agentId = rest.slice(sep + 1);
+  return { hostId, agentId };
+}
+
 export function TaskBoard({
   viewKey,
   name,
@@ -162,6 +189,13 @@ export function TaskBoard({
   view,
   search,
   selectedTaskId,
+  selectedTaskHostId,
+  showHostBadge = false,
+  createTargetHosts,
+  createHostId,
+  onCreateHostChange,
+  createHostAgents,
+  agentsByHost,
   visibleTasksRef,
   detail,
   saveLabel,
@@ -195,6 +229,13 @@ export function TaskBoard({
   view: BoardView;
   search: string;
   selectedTaskId?: string;
+  selectedTaskHostId?: HostId;
+  showHostBadge?: boolean;
+  createTargetHosts?: readonly HostRuntime[];
+  createHostId?: HostId;
+  onCreateHostChange?: (hostId: HostId) => void;
+  createHostAgents?: Agent[];
+  agentsByHost?: ReadonlyMap<HostId, Agent[]>;
   visibleTasksRef?: MutableRefObject<BoardTask[]>;
   detail?: ReactNode;
   saveLabel?: string;
@@ -214,6 +255,13 @@ export function TaskBoard({
   }) => void;
 }) {
   const { t } = useTranslation();
+  const host = useHost();
+  const registry = useHostRegistry();
+  const resolveHost = useCallback(
+    (hostId?: string) => (hostId && registry.getHost(hostId)) || host,
+    [host, registry],
+  );
+  const createHost = resolveHost(createHostId);
   const dispatch = useTaskDispatch();
   const pendingDispatch = usePendingDispatch();
   const { group, filters, quickFilter } = view;
@@ -234,12 +282,13 @@ export function TaskBoard({
   const handleChangeDeadline = useCallback(
     (task: BoardTask, next: TaskDeadlineInput | null) => {
       if (next === null) {
-        clearDeadline.mutate(task.id, {
-          onError: (error) => toast.error(error.message),
-        });
+        clearDeadline.mutate(
+          { taskId: task.id, hostId: task.hostId },
+          { onError: (error) => toast.error(error.message) },
+        );
       } else {
         saveDeadline.mutate(
-          { taskId: task.id, input: next },
+          { taskId: task.id, input: next, hostId: task.hostId },
           { onError: (error) => toast.error(error.message) },
         );
       }
@@ -335,8 +384,11 @@ export function TaskBoard({
       task.remote &&
       task.remote !== "open" &&
       task.status === "todo" &&
-      workflows.get(task.id)?.disposition !== "todo" &&
-      !executions.has(task.id)
+      (workflows.get(boardTaskKey(task)) ?? workflows.get(task.id))
+        ?.disposition !== "todo" &&
+      !executions.has(boardTaskKey(task)) &&
+      !executions.has(task.id) &&
+      !task.execution
     )
       return false;
     const values = {
@@ -394,54 +446,83 @@ export function TaskBoard({
   }
 
   const queueSizes = new Map<string, number>();
-  for (const { queue } of workflows.values()) {
-    if (queue?.position)
+  for (const task of tasks) {
+    if (task.queue?.position) {
+      const qKey = agentQueueKey(task.hostId, task.queue.agentId);
       queueSizes.set(
-        queue.agentId,
-        Math.max(queueSizes.get(queue.agentId) ?? 0, queue.position),
+        qKey,
+        Math.max(queueSizes.get(qKey) ?? 0, task.queue.position),
       );
+    }
   }
 
   const reorder = useMutation({
-    mutationFn: ({ agentId, ids }: { agentId: string; ids: string[] }) =>
-      api("/tasks/queue/order", { agentId, ids }, "PUT"),
+    mutationFn: ({
+      hostId,
+      agentId,
+      ids,
+    }: {
+      hostId?: HostId;
+      agentId: string;
+      ids: string[];
+    }) => resolveHost(hostId).api("/tasks/queue/order", { agentId, ids }, "PUT"),
     onError: (error) => toast.error(error.message),
-    onSettled: () =>
-      queryClient.invalidateQueries({ queryKey: ["issues"] }),
+    onSettled: (_data, _error, vars) =>
+      resolveHost(vars.hostId).client.invalidateQueries({
+        queryKey: ["issues"],
+      }),
   });
 
   const acceptTask = useMutation({
-    mutationFn: (task: BoardTask) => changeTaskWorkflow(task, "accept"),
+    mutationFn: (task: BoardTask) =>
+      changeTaskWorkflow(task, "accept", undefined, resolveHost(task.hostId).client),
     onError: (error) => toast.error(error.message),
   });
 
   const completeTask = useMutation({
     mutationFn: ({ task, done }: { task: BoardTask; done: boolean }) =>
-      setTaskDoneState(task, done, t("tasks.sourceRemoved")),
+      setTaskDoneState(
+        task,
+        done,
+        t("tasks.sourceRemoved"),
+        resolveHost(task.hostId).client,
+      ),
     onError: (error) => toast.error(error.message),
   });
 
   const approveRequest = useMutation({
-    mutationFn: (requestId: string) =>
-      api(`/requests/${requestId}/answer`, { allow: true }),
+    mutationFn: ({
+      hostId,
+      requestId,
+    }: {
+      hostId?: HostId;
+      requestId: string;
+    }) => resolveHost(hostId).api(`/requests/${requestId}/answer`, { allow: true }),
     onError: (error) => toast.error(error.message),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ["overview"] });
-      void queryClient.invalidateQueries({ queryKey: ["issues"] });
+    onSuccess: (_data, vars) => {
+      const targetClient = resolveHost(vars.hostId).client;
+      void targetClient.invalidateQueries({ queryKey: ["overview"] });
+      void targetClient.invalidateQueries({ queryKey: ["issues"] });
     },
   });
 
   const retryRun = useMutation({
-    mutationFn: (runId: string) =>
-      api(`/runs/${runId}/retry`, { commandId: crypto.randomUUID() }),
+    mutationFn: ({ hostId, runId }: { hostId?: HostId; runId: string }) =>
+      resolveHost(hostId).api(`/runs/${runId}/retry`, {
+        commandId: crypto.randomUUID(),
+      }),
     onError: (error) => toast.error(error.message),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ["overview"] });
-      void queryClient.invalidateQueries({ queryKey: ["issues"] });
+    onSuccess: (_data, vars) => {
+      const targetClient = resolveHost(vars.hostId).client;
+      void targetClient.invalidateQueries({ queryKey: ["overview"] });
+      void targetClient.invalidateQueries({ queryKey: ["issues"] });
     },
   });
 
-  const columns = new Map<string, { label: string; tasks: BoardTask[] }>();
+  const columns = new Map<
+    string,
+    { label: string; hostId?: HostId; tasks: BoardTask[] }
+  >();
   if (group === "status") {
     const visibleColumns = new Set(
       shown.map(({ status }) => taskColumn(status)),
@@ -465,7 +546,7 @@ export function TaskBoard({
       group === "status"
         ? taskColumn(task.status)
         : group === "agent"
-          ? (task.agentId ?? "")
+          ? agentQueueKey(task.hostId, task.agentId ?? "")
           : task.project;
     let column = columns.get(key);
     if (!column) {
@@ -474,6 +555,7 @@ export function TaskBoard({
           group === "agent"
             ? (task.agent?.name ?? t("tasks.unassigned"))
             : task.project || t("tasks.noProject"),
+        hostId: group === "agent" ? task.hostId : undefined,
         tasks: [],
       };
       columns.set(key, column);
@@ -482,24 +564,27 @@ export function TaskBoard({
   }
 
   const queuedIdsByAgent = useMemo(() => {
-    const map = new Map<string, string[]>();
+    const map = new Map<string, { hostId?: HostId; agentId: string; dragIds: string[]; queueIds: string[] }>();
     const queuedColumn = columns.get("queued")?.tasks ?? [];
     const byAgent = new Map<string, BoardTask[]>();
     for (const task of queuedColumn) {
       if (!task.queue?.position) continue;
-      const list = byAgent.get(task.queue.agentId) ?? [];
+      const qKey = agentQueueKey(task.hostId, task.queue.agentId);
+      const list = byAgent.get(qKey) ?? [];
       list.push(task);
-      byAgent.set(task.queue.agentId, list);
+      byAgent.set(qKey, list);
     }
-    for (const [agentId, list] of byAgent) {
+    for (const [qKey, list] of byAgent) {
       list.sort(
         (a, b) =>
           (a.queue?.position ?? Infinity) - (b.queue?.position ?? Infinity),
       );
-      map.set(
-        agentId,
-        list.map((item) => item.queue!.id),
-      );
+      map.set(qKey, {
+        hostId: list[0]?.hostId,
+        agentId: list[0]!.queue!.agentId,
+        dragIds: list.map((item) => queueDragId(item)),
+        queueIds: list.map((item) => item.queue!.id),
+      });
     }
     return map;
   }, [columns]);
@@ -524,9 +609,12 @@ export function TaskBoard({
 
     const draggedTask = args.active.data.current?.task as BoardTask | undefined;
     if (draggedTask?.queue?.position) {
+      const draggedQueueKey = agentQueueKey(
+        draggedTask.hostId,
+        draggedTask.queue.agentId,
+      );
       const sameAgentContainer = args.droppableContainers.filter(
-        (item) =>
-          item.data.current?.queueAgentId === draggedTask.queue?.agentId,
+        (item) => item.data.current?.queueGroupKey === draggedQueueKey,
       );
       const hitSameAgent = hits.some(
         (hit) =>
@@ -549,8 +637,16 @@ export function TaskBoard({
     return closestCenter(args);
   }, []);
 
+  function activeAgentsForTask(task: BoardTask): Agent[] {
+    const list =
+      (task.hostId && agentsByHost?.get(task.hostId)) ??
+      (task.hostId ? registry.overviews.get(task.hostId)?.data?.agents : undefined) ??
+      agents;
+    return list.filter((item) => !item.archived);
+  }
+
   async function enqueueTaskDirect(task: BoardTask, agentId: string) {
-    const agent = activeAgents.find((item) => item.id === agentId);
+    const agent = activeAgentsForTask(task).find((item) => item.id === agentId);
     if (!agent) return;
     try {
       await dispatch(task, { agentId: agent.id });
@@ -561,21 +657,32 @@ export function TaskBoard({
 
   async function reassignQueuedTask(task: BoardTask, targetAgentId: string) {
     if (!task.queue) return;
-    const agent = activeAgents.find((item) => item.id === targetAgentId);
+    const agent = activeAgentsForTask(task).find((item) => item.id === targetAgentId);
     if (!agent) return;
+    const targetClient = resolveHost(task.hostId).client;
     try {
-      await changeTaskWorkflow(task, "withdraw", { queueId: task.queue.id });
+      await changeTaskWorkflow(
+        task,
+        "withdraw",
+        { queueId: task.queue.id },
+        targetClient,
+      );
       await dispatch(task, { agentId: agent.id });
     } catch (error) {
       toast.error(error instanceof Error ? error.message : String(error));
-      void queryClient.invalidateQueries({ queryKey: ["issues"] });
+      void targetClient.invalidateQueries({ queryKey: ["issues"] });
     }
   }
 
   async function withdrawQueuedTask(task: BoardTask) {
     if (!task.queue) return;
     try {
-      await changeTaskWorkflow(task, "withdraw", { queueId: task.queue.id });
+      await changeTaskWorkflow(
+        task,
+        "withdraw",
+        { queueId: task.queue.id },
+        resolveHost(task.hostId).client,
+      );
     } catch (error) {
       toast.error(error instanceof Error ? error.message : String(error));
     }
@@ -586,9 +693,10 @@ export function TaskBoard({
       pendingDispatch.smartDispatch(task, { trigger });
       return;
     }
+    const hostActiveAgents = activeAgentsForTask(task);
     const directAgent =
-      activeAgents.find((item) => item.id === task.agentId) ??
-      (activeAgents.length === 1 ? activeAgents[0] : undefined);
+      hostActiveAgents.find((item) => item.id === task.agentId) ??
+      (hostActiveAgents.length === 1 ? hostActiveAgents[0] : undefined);
     if (directAgent) {
       void enqueueTaskDirect(task, directAgent.id);
     } else if (trigger || quickAssignFallbackRef.current) {
@@ -601,7 +709,16 @@ export function TaskBoard({
     if (!overId || !task) return;
 
     if (overId.startsWith("agent-dock:")) {
-      const targetAgentId = overId.slice("agent-dock:".length);
+      const { hostId: targetHostId, agentId: targetAgentId } =
+        parseAgentDockId(overId);
+      if (targetHostId && task.hostId && targetHostId !== task.hostId) {
+        toast.info(
+          t("tasks.crossDeviceDropUnsupported", {
+            defaultValue: "不能跨设备拖放派发到另一台设备的 Agent",
+          }),
+        );
+        return;
+      }
       if (canHandOffTask(task)) {
         void enqueueTaskDirect(task, targetAgentId);
       } else if (task.queue && task.queue.agentId !== targetAgentId) {
@@ -611,13 +728,18 @@ export function TaskBoard({
     }
 
     if (task.queue?.position) {
-      const agentId = task.queue.agentId;
-      const ids = queuedIdsByAgent.get(agentId) ?? [];
-      if (ids.includes(overId) && activeId !== overId) {
-        const from = ids.indexOf(activeId);
-        const to = ids.indexOf(overId);
-        if (from >= 0 && to >= 0 && ids.length === (queueSizes.get(agentId) ?? 0)) {
-          reorder.mutate({ agentId, ids: arrayMove(ids, from, to) });
+      const qKey = agentQueueKey(task.hostId, task.queue.agentId);
+      const groupInfo = queuedIdsByAgent.get(qKey);
+      const dragIds = groupInfo?.dragIds ?? [];
+      if (groupInfo && dragIds.includes(overId) && activeId !== overId) {
+        const from = dragIds.indexOf(activeId);
+        const to = dragIds.indexOf(overId);
+        if (from >= 0 && to >= 0 && dragIds.length === (queueSizes.get(qKey) ?? 0)) {
+          reorder.mutate({
+            hostId: groupInfo.hostId,
+            agentId: groupInfo.agentId,
+            ids: arrayMove(groupInfo.queueIds, from, to),
+          });
         }
         return;
       }
@@ -642,7 +764,12 @@ export function TaskBoard({
     }
 
     if (overId === "column:todo" && task.status !== "todo") {
-      void changeTaskWorkflow(task, "todo").catch((error: Error) => toast.error(error.message));
+      void changeTaskWorkflow(
+        task,
+        "todo",
+        undefined,
+        resolveHost(task.hostId).client,
+      ).catch((error: Error) => toast.error(error.message));
     }
   }
 
@@ -661,13 +788,20 @@ export function TaskBoard({
       ? filters.project[0]
       : undefined;
 
-  function moveQueuedTask(agentId: string, queueId: string, delta: -1 | 1) {
-    const ids = queuedIdsByAgent.get(agentId) ?? [];
+  function moveQueuedTask(
+    hostId: HostId | undefined,
+    agentId: string,
+    queueId: string,
+    delta: -1 | 1,
+  ) {
+    const qKey = agentQueueKey(hostId, agentId);
+    const groupInfo = queuedIdsByAgent.get(qKey);
+    const ids = groupInfo?.queueIds ?? [];
     const from = ids.indexOf(queueId);
     const to = from + delta;
     if (from < 0 || to < 0 || to >= ids.length) return;
-    if (ids.length !== (queueSizes.get(agentId) ?? 0)) return;
-    reorder.mutate({ agentId, ids: arrayMove(ids, from, to) });
+    if (ids.length !== (queueSizes.get(qKey) ?? 0)) return;
+    reorder.mutate({ hostId, agentId, ids: arrayMove(ids, from, to) });
   }
 
   function renderCard(
@@ -682,7 +816,8 @@ export function TaskBoard({
     const sortable = options?.sortable ?? false;
     const canDragCrossColumn = display === "board";
     const agentMetrics = task.queue
-      ? agentMetricsMap.get(task.queue.agentId)
+      ? agentMetricsMap.get(agentQueueKey(task.hostId, task.queue.agentId)) ??
+        agentMetricsMap.get(task.queue.agentId)
       : undefined;
     const waitState = queueWaitState(task.queue, agentMetrics, nowMs);
     const pendingRequest = task.execution?.runId
@@ -699,13 +834,19 @@ export function TaskBoard({
       task.status !== "closed";
     return (
       <TaskCard
-        key={task.id}
+        key={boardTaskKey(task)}
         task={task}
         group={group}
+        showHostBadge={showHostBadge}
         sourceLabel={sourceLabels.get(task.source) ?? task.source}
         nowMs={nowMs}
         reminderSettings={reminderSettings}
-        selected={task.id === selectedTaskId}
+        selected={
+          task.id === selectedTaskId &&
+          (!selectedTaskHostId ||
+            !task.hostId ||
+            task.hostId === selectedTaskHostId)
+        }
         sortable={sortable}
         draggable={canDragCrossColumn}
         activeDrag={activeDrag}
@@ -724,11 +865,21 @@ export function TaskBoard({
         }
         onApproveRequest={
           pendingRequest
-            ? () => approveRequest.mutate(pendingRequest.id)
+            ? () =>
+                approveRequest.mutate({
+                  hostId: task.hostId,
+                  requestId: pendingRequest.id,
+                })
             : undefined
         }
         onRetryRun={
-          canRetry ? () => retryRun.mutate(task.execution!.runId) : undefined
+          canRetry
+            ? () =>
+                retryRun.mutate({
+                  hostId: task.hostId,
+                  runId: task.execution!.runId,
+                })
+            : undefined
         }
         onMoveUp={options?.onMoveUp}
         onMoveDown={options?.onMoveDown}
@@ -739,7 +890,7 @@ export function TaskBoard({
             : undefined
         }
         onAcceptAndEnqueue={
-          task.status === "unconfirmed" && activeAgents.length > 0
+          task.status === "unconfirmed" && activeAgentsForTask(task).length > 0
             ? (trigger) => handleQuickEnqueue(task, trigger)
             : undefined
         }
@@ -799,6 +950,8 @@ export function TaskBoard({
         agentMetrics={agentMetricsMap}
         reminderSettings={reminderSettings}
         selectedTaskId={selectedTaskId}
+        selectedTaskHostId={selectedTaskHostId}
+        showHostBadge={showHostBadge}
         activeDrag={activeDrag}
         nowMs={nowMs}
         onOpen={onOpen}
@@ -819,8 +972,9 @@ export function TaskBoard({
         data-group={group}
         data-column-count={columns.size}
       >
-        {[...columns].map(([key, { label, tasks: columnTasks }]) => {
+        {[...columns].map(([key, { label, hostId: columnHostId, tasks: columnTasks }]) => {
           const agent = group === "agent" ? columnTasks[0]?.agent : undefined;
+          const columnHost = resolveHost(columnHostId);
           const droppableColumn =
             group === "status" &&
             (key === "todo" || key === "queued" || key === "done");
@@ -847,6 +1001,12 @@ export function TaskBoard({
               count={columnTasks.length}
               group={group}
               agent={agent}
+              agentHost={columnHost}
+              hostName={
+                showHostBadge && group === "agent"
+                  ? columnTasks[0]?.hostName
+                  : undefined
+              }
               GroupIcon={GroupIcon}
               droppable={droppableColumn}
               activeDragTask={activeDrag?.task}
@@ -886,6 +1046,7 @@ export function TaskBoard({
                   tasks={columnTasks}
                   queueSizes={queueSizes}
                   agentMetricsMap={agentMetricsMap}
+                  showHostBadge={showHostBadge}
                   pendingReorder={pendingReorder}
                   onMoveItem={moveQueuedTask}
                   onWithdrawItem={(task) => void withdrawQueuedTask(task)}
@@ -1181,6 +1342,7 @@ export function TaskBoard({
         <TaskAgentDock
           metrics={agentMetricsList}
           selectedAgents={filters.agent ?? []}
+          showHostBadge={showHostBadge}
           draggingTask={
             !!activeDrag &&
             (canHandOffTask(activeDrag.task) ||
@@ -1196,14 +1358,19 @@ export function TaskBoard({
         />
 
         <div className="task-board-subbar">
-          <TaskQuickCreate
-            agents={agents}
-            projects={namedProjects}
-            defaultAgentId={defaultCreateAgent}
-            defaultProject={defaultCreateProject}
-            reminderSettings={reminderSettings}
-            onNeedsDispatch={onAssign}
-          />
+          <HostProvider host={createHost}>
+            <TaskQuickCreate
+              agents={createHostAgents ?? agents}
+              projects={namedProjects}
+              defaultAgentId={defaultCreateAgent}
+              defaultProject={defaultCreateProject}
+              reminderSettings={reminderSettings}
+              targetHosts={createTargetHosts}
+              selectedHostId={createHost.id}
+              onTargetHostChange={onCreateHostChange}
+              onNeedsDispatch={onAssign}
+            />
+          </HostProvider>
         </div>
         {triageBanner}
 
@@ -1230,6 +1397,8 @@ function BoardColumn({
   count,
   group,
   agent,
+  agentHost,
+  hostName,
   GroupIcon,
   droppable,
   activeDragTask,
@@ -1241,6 +1410,8 @@ function BoardColumn({
   count: number;
   group: Group;
   agent?: Agent;
+  agentHost?: HostRuntime;
+  hostName?: string;
   GroupIcon: LucideIcon;
   droppable: boolean;
   activeDragTask?: BoardTask;
@@ -1290,7 +1461,13 @@ function BoardColumn({
             aria-hidden="true"
           />
         ) : agent ? (
-          <AgentAvatar agent={agent} size="sm" />
+          agentHost ? (
+            <HostProvider host={agentHost}>
+              <AgentAvatar agent={agent} size="sm" />
+            </HostProvider>
+          ) : (
+            <AgentAvatar agent={agent} size="sm" />
+          )
         ) : (
           <GroupIcon
             className="size-3.5 shrink-0 text-muted-foreground"
@@ -1300,6 +1477,11 @@ function BoardColumn({
         <span className="truncate" title={label}>
           {label}
         </span>
+        {hostName && (
+          <span className="task-list-tag task-host-tag shrink-0">
+            {hostName}
+          </span>
+        )}
         <small className="task-board-column-count">{count}</small>
         {accepts && isOver && dropHint ? (
           <span className="task-board-column-drop-hint">{dropHint}</span>
@@ -1316,6 +1498,7 @@ function QueuedColumn({
   tasks,
   queueSizes,
   agentMetricsMap,
+  showHostBadge = false,
   pendingReorder,
   onMoveItem,
   onWithdrawItem,
@@ -1324,8 +1507,14 @@ function QueuedColumn({
   tasks: BoardTask[];
   queueSizes: Map<string, number>;
   agentMetricsMap: Map<string, AgentQueueMetrics>;
-  pendingReorder?: { agentId: string; ids: string[] };
-  onMoveItem: (agentId: string, queueId: string, delta: -1 | 1) => void;
+  showHostBadge?: boolean;
+  pendingReorder?: { hostId?: HostId; agentId: string; ids: string[] };
+  onMoveItem: (
+    hostId: HostId | undefined,
+    agentId: string,
+    queueId: string,
+    delta: -1 | 1,
+  ) => void;
   onWithdrawItem: (task: BoardTask) => void;
   renderCard: (
     task: BoardTask,
@@ -1337,23 +1526,42 @@ function QueuedColumn({
     },
   ) => ReactNode;
 }) {
-  const grouped = new Map<string, BoardTask[]>();
+  const grouped = new Map<
+    string,
+    { hostId?: HostId; hostName?: string; agentId: string; tasks: BoardTask[] }
+  >();
   for (const task of tasks) {
     if (!task.queue) continue;
     const agentId = task.queue.agentId;
-    const items = grouped.get(agentId) ?? [];
-    items.push(task);
-    grouped.set(agentId, items);
+    const qKey = agentQueueKey(task.hostId, agentId);
+    let entry = grouped.get(qKey);
+    if (!entry) {
+      entry = {
+        hostId: task.hostId,
+        hostName: task.hostName,
+        agentId,
+        tasks: [],
+      };
+      grouped.set(qKey, entry);
+    }
+    entry.tasks.push(task);
   }
-  return [...grouped].map(([agentId, groupTasks]) => (
+  return [...grouped].map(([qKey, entry]) => (
     <QueuedGroup
-      key={agentId}
-      agentId={agentId}
-      tasks={groupTasks}
-      queueSize={queueSizes.get(agentId) ?? 0}
-      metrics={agentMetricsMap.get(agentId)}
+      key={qKey}
+      hostId={entry.hostId}
+      hostName={entry.hostName}
+      showHostBadge={showHostBadge}
+      agentId={entry.agentId}
+      tasks={entry.tasks}
+      queueSize={queueSizes.get(qKey) ?? 0}
+      metrics={agentMetricsMap.get(qKey) ?? agentMetricsMap.get(entry.agentId)}
       pendingOrder={
-        pendingReorder?.agentId === agentId ? pendingReorder.ids : undefined
+        pendingReorder &&
+        pendingReorder.agentId === entry.agentId &&
+        pendingReorder.hostId === entry.hostId
+          ? pendingReorder.ids
+          : undefined
       }
       onMoveItem={onMoveItem}
       onWithdrawItem={onWithdrawItem}
@@ -1363,6 +1571,9 @@ function QueuedColumn({
 }
 
 function QueuedGroup({
+  hostId,
+  hostName,
+  showHostBadge = false,
   agentId,
   tasks,
   queueSize,
@@ -1372,12 +1583,20 @@ function QueuedGroup({
   onWithdrawItem,
   renderCard,
 }: {
+  hostId?: HostId;
+  hostName?: string;
+  showHostBadge?: boolean;
   agentId: string;
   tasks: BoardTask[];
   queueSize: number;
   metrics?: AgentQueueMetrics;
   pendingOrder?: string[];
-  onMoveItem: (agentId: string, queueId: string, delta: -1 | 1) => void;
+  onMoveItem: (
+    hostId: HostId | undefined,
+    agentId: string,
+    queueId: string,
+    delta: -1 | 1,
+  ) => void;
   onWithdrawItem: (task: BoardTask) => void;
   renderCard: (
     task: BoardTask,
@@ -1390,19 +1609,26 @@ function QueuedGroup({
   ) => ReactNode;
 }) {
   const { t } = useTranslation();
+  const host = useHost();
+  const registry = useHostRegistry();
+  const groupHost = (hostId && registry.getHost(hostId)) || host;
   const agent = tasks[0].agent;
   const ordered = [...tasks].sort(
     (a, b) => (a.queue?.position ?? Infinity) - (b.queue?.position ?? Infinity),
   );
-  const ids = ordered.flatMap(({ queue }) =>
+  const queueIds = ordered.flatMap(({ queue }) =>
     queue?.position ? [queue.id] : [],
   );
-  const sortable = ids.length > 1 && ids.length === queueSize && !pendingOrder;
+  const dragIds = ordered.flatMap((item) =>
+    item.queue?.position ? [queueDragId(item)] : [],
+  );
+  const sortable =
+    queueIds.length > 1 && queueIds.length === queueSize && !pendingOrder;
 
   if (
     pendingOrder &&
-    ids.length === pendingOrder.length &&
-    ids.every((id) => pendingOrder.includes(id))
+    queueIds.length === pendingOrder.length &&
+    queueIds.every((id) => pendingOrder.includes(id))
   ) {
     const ranks = new Map(pendingOrder.map((id, i) => [id, i + 1]));
     for (let i = 0; i < ordered.length; i++) {
@@ -1425,10 +1651,19 @@ function QueuedGroup({
   return (
     <div className="task-board-subgroup">
       <h3 className="task-board-subheading">
-        {agent && <AgentAvatar agent={agent} size="sm" />}
+        {agent && (
+          <HostProvider host={groupHost}>
+            <AgentAvatar agent={agent} size="sm" />
+          </HostProvider>
+        )}
         <span className="truncate">
           {agent?.name ?? t("tasks.unavailableAgent")}
         </span>
+        {showHostBadge && hostName && (
+          <span className="task-list-tag task-host-tag shrink-0">
+            {hostName}
+          </span>
+        )}
         <span className="task-board-subgroup-stat tabular-nums">
           {isPaused
             ? t("tasks.queuePaused")
@@ -1437,7 +1672,7 @@ function QueuedGroup({
               : null}
         </span>
       </h3>
-      <SortableContext items={ids} strategy={verticalListSortingStrategy}>
+      <SortableContext items={dragIds} strategy={verticalListSortingStrategy}>
         <ul className="task-board-cards">
           {ordered.map((task, index) => {
             const queueId = task.queue?.id;
@@ -1446,11 +1681,11 @@ function QueuedGroup({
               sortable: canReorder,
               onMoveUp:
                 canReorder && index > 0
-                  ? () => onMoveItem(agentId, queueId, -1)
+                  ? () => onMoveItem(hostId, agentId, queueId, -1)
                   : undefined,
               onMoveDown:
                 canReorder && index < ordered.length - 1
-                  ? () => onMoveItem(agentId, queueId, 1)
+                  ? () => onMoveItem(hostId, agentId, queueId, 1)
                   : undefined,
               onWithdraw: task.queue ? () => onWithdrawItem(task) : undefined,
             });
@@ -1464,6 +1699,7 @@ function QueuedGroup({
 function TaskCard({
   task,
   group,
+  showHostBadge = false,
   sourceLabel,
   nowMs,
   reminderSettings,
@@ -1491,6 +1727,7 @@ function TaskCard({
 }: {
   task: BoardTask;
   group: Group;
+  showHostBadge?: boolean;
   sourceLabel: string;
   nowMs: number;
   reminderSettings: TaskReminderSettings;
@@ -1517,13 +1754,22 @@ function TaskCard({
   onQuickComplete?: () => void;
 }) {
   const { t } = useTranslation();
+  const host = useHost();
+  const registry = useHostRegistry();
+  const taskHost = (task.hostId && registry.getHost(task.hostId)) || host;
   const pendingDispatch = usePendingDispatch();
-  const dragId = task.queue?.id ?? `card:${task.id}`;
+  const dragId = task.queue ? queueDragId(task) : `card:${boardTaskKey(task)}`;
   const useSortableMode = sortable && !!task.queue?.position;
   const sortableHook = useSortable({
     id: dragId,
     disabled: !useSortableMode,
-    data: { task, queueAgentId: task.queue?.agentId },
+    data: {
+      task,
+      queueAgentId: task.queue?.agentId,
+      queueGroupKey: task.queue
+        ? agentQueueKey(task.hostId, task.queue.agentId)
+        : undefined,
+    },
   });
   const draggableHook = useDraggable({
     id: dragId,
@@ -1672,7 +1918,7 @@ function TaskCard({
               )}
             </span>
             <span className="task-board-card-badges">
-              {pendingDispatch?.entries.has(task.id) && (
+              {pendingDispatch?.hasPending(task) && (
                 <span className="task-status-chip" data-status="running">
                   {t("tasks.dispatchPendingBadge")}
                 </span>
@@ -1706,8 +1952,20 @@ function TaskCard({
           >
             {task.title}
           </span>
-          {(showStatus || showNote || task.remote || cardTags.length > 0) && (
+          {(showStatus ||
+            showNote ||
+            task.remote ||
+            cardTags.length > 0 ||
+            (showHostBadge && !!task.hostName)) && (
             <span className="task-board-card-tags">
+              {showHostBadge && task.hostName && (
+                <span
+                  className="task-list-tag task-host-tag truncate"
+                  title={task.hostName}
+                >
+                  {task.hostName}
+                </span>
+              )}
               {showStatus && (
                 <span className="task-status-chip" data-status={task.status}>
                   <span
@@ -1856,7 +2114,9 @@ function TaskCard({
               {sourceLabel}
             </span>
           ) : (
-            <TaskAssignee agent={task.agent} assigned={!!task.agentId} />
+            <HostProvider host={taskHost}>
+              <TaskAssignee agent={task.agent} assigned={!!task.agentId} />
+            </HostProvider>
           )}
 
           {task.status === "unconfirmed" && (onAccept || onAcceptAndEnqueue) ? (

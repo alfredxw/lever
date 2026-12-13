@@ -125,12 +125,18 @@ import {
   type NotificationTarget,
 } from "@/api/desktop";
 import {
-  api,
   APIError,
-  connectEvents,
   fetchLocalOverview,
-  queryClient,
 } from "@/api/client";
+import {
+  agentAddressKey,
+  HostProvider,
+  LOCAL_HOST_ID,
+  parseAgentAddress,
+  useHostRegistry,
+  type HostId,
+  type HostRuntime,
+} from "@/api/hostContext";
 import { Chat } from "@/features/chat/Chat";
 import { SharedChat } from "@/features/chat/SharedChat";
 import { sharedConversationKey } from "@/features/chat/sharedConversations";
@@ -144,8 +150,10 @@ import {
   conversationDraftKey,
   hasStoredComposerInput,
   saveComposerDraft,
-  useComposerDraftActivity,
-  useComposerDraftKeys,
+  scopeDraftActivity,
+  scopeDraftKeys,
+  useAllComposerDraftActivity,
+  useAllComposerDraftKeys,
 } from "@/features/chat/composerDraft";
 import { textPrompt } from "@/features/chat/prompt";
 import { pluginsQuery } from "@/features/plugins/pluginsQuery";
@@ -194,12 +202,8 @@ import {
   hasSidebarActivity,
   type AutoClearEvaluation,
 } from "@/features/agents/autoClear";
-import {
-  RemoteWorkbenchBanner,
-  useNodeDirectory,
-  type RemoteOpenTarget,
-} from "@/features/nodes/NodeDirectory";
-import { canUseFiles, nodeAgentKey, type NodeOverview } from "@/features/nodes/nodes";
+import { RemoteWorkbenchBanner } from "@/features/nodes/NodeDirectory";
+import { useHostScope } from "@/features/nodes/useHostScope";
 import {
   canManage,
   NodeAgentForm,
@@ -209,7 +213,6 @@ import { SSHHostConnectDialog } from "@/features/settings/SSHHostDialog";
 import { AgentSidebar } from "@/features/agents/AgentSidebar";
 import {
   AgentOrderContext,
-  type AgentSidebarState,
   useAgentOrder,
 } from "@/features/agents/useAgentOrder";
 import type { OpenConversationMode } from "@/features/agents/AgentSidebarMenus";
@@ -253,7 +256,7 @@ import {
   selectAttentionItems,
   type ResolvedAttentionEntry,
 } from "@/features/inbox/attentionModel";
-import { usePendingScriptDecisions } from "@/features/inbox/usePendingScriptDecisions";
+import { useAllPendingScriptDecisions } from "@/features/inbox/usePendingScriptDecisions";
 import { HtmlPreviewHost, HtmlPreviewPanel } from "@/features/chat/HtmlPreview";
 import type { HtmlPreview } from "@/features/chat/chatFileLinks";
 const SettingsPage = lazy(() =>
@@ -283,6 +286,7 @@ import {
   cycleComposerPermission,
 } from "@/components/workbench/workbenchCommands";
 import { automationsQuery } from "@/features/automations/automationsQuery";
+import type { AutomationSelection } from "@/features/automations/AutomationsPage";
 import {
   binding,
   isCommandPaletteOpen,
@@ -323,20 +327,18 @@ const Files = lazy(() =>
   import("@/features/files/Files").then(({ Files }) => ({ default: Files })),
 );
 const Terminal = lazy(() => import("@/features/terminal/Terminal"));
-const NodeWorkspace = lazy(() =>
-  import("@/features/nodes/NodeWorkspace").then((m) => ({ default: m.NodeWorkspace })),
-);
 const WorkspaceNotes = lazy(() => import("@/features/tasks/WorkspaceNotes"));
 const BrowserPanel = lazy(() => import("@/features/browser/BrowserPanel"));
 const windowsDesktop = isDesktop && desktopRuntime().platform === "win32";
 const noAgents: Agent[] = [];
-const noNodes: NodeOverview[] = [];
+const emptyStringSet: ReadonlySet<string> = new Set();
+const emptyDraftActivity: ReadonlyMap<string, number> = new Map();
 const noAutoClearPlan = {
-  warnings: new Map<string, AutoClearEvaluation>() as ReadonlyMap<
-    string,
-    AutoClearEvaluation
+  warningsByHost: new Map<HostId, Map<string, AutoClearEvaluation>>() as ReadonlyMap<
+    HostId,
+    ReadonlyMap<string, AutoClearEvaluation>
   >,
-  due: [] as Conversation[],
+  due: [] as Array<{ hostId: HostId; conversation: Conversation }>,
 };
 const noProjects: Project[] = [];
 const noProviders: ProviderInfo[] = [];
@@ -353,9 +355,11 @@ const reducedMotionTransition = { duration: 0, ease: motionEase };
 
 type ChatProps = ComponentProps<typeof Chat>;
 type ChatHubPatch = Parameters<NonNullable<ChatProps["onHubChange"]>>[0];
+type TopicPanelProps = ComponentProps<typeof TopicConversation>;
 
-// Memoized adapter so hub ("chats") tabs pass stable callbacks without churning Chat renders.
+// Memoized adapter so hub ("chats") tabs pass stable host-scoped callbacks without churning Chat renders.
 const HubChatPanel = memo(function HubChatPanel({
+  hostId,
   isHub,
   ownerAgentId,
   pane,
@@ -366,6 +370,19 @@ const HubChatPanel = memo(function HubChatPanel({
   onDraftCreated,
   onSearchHistoryMessages,
   onPrefetchHistoryChat,
+  onForwardHost,
+  onOpenFileHost,
+  onOpenComparisonTopicHost,
+  onOpenRunHost,
+  onOpenAgentHost,
+  onReadHost,
+  onSelectTopicHost,
+  onOpenTopicToolHost,
+  onOpenTopicHost,
+  onPinTopicHost,
+  onOpenChatHost,
+  onClearTopicHost,
+  onRestoreTopicHost,
   ...chatProps
 }: Omit<
   ChatProps,
@@ -375,27 +392,87 @@ const HubChatPanel = memo(function HubChatPanel({
   | "onNewChat"
   | "onSearchMessages"
   | "onDraftSent"
+  | "onForward"
+  | "onOpenFile"
+  | "onOpenComparisonTopic"
+  | "onOpenRun"
+  | "onOpenAgent"
+  | "onRead"
+  | "onSelectTopic"
+  | "onOpenTopicTool"
+  | "onOpenTopic"
+  | "onPinTopic"
+  | "onOpenChat"
+  | "onClearTopic"
+  | "onRestoreTopic"
 > & {
+  hostId: HostId;
   isHub: boolean;
   tabId: string;
   readCursors: Record<string, number>;
   ownerAgentId: string;
   pane: Pane;
   canSplit: boolean;
-  onUpdateHub: (agentId: string, patch: ChatHubPatch) => void;
+  onUpdateHub: (agentKey: string, patch: ChatHubPatch) => void;
   onDetach: (
-    agentId: string,
+    agentKey: string,
     tabId: string,
     chatId: string,
     title: string,
   ) => void;
-  onCreateChat: (agentId: string, pane: Pane) => void;
-  onDraftCreated: (agentId: string, createdId: string, active: boolean) => void;
+  onCreateChat: (agentKey: string, pane: Pane) => void;
+  onDraftCreated: (agentKey: string, createdId: string, active: boolean) => void;
   onSearchHistoryMessages: (
-    agentId: string,
+    agentKey: string,
     trigger: HTMLElement | null,
   ) => void;
-  onPrefetchHistoryChat: (chatId: string) => void;
+  onPrefetchHistoryChat: (hostId: HostId, chatId: string) => void;
+  onForwardHost: (hostId: HostId, message: MessageQuote) => void;
+  onOpenFileHost: (
+    hostId: HostId,
+    file: FileSelection & { source?: SkillFileSource | HostFileSource },
+    source: AgentFileSource,
+    pane?: Pane,
+  ) => void;
+  onOpenComparisonTopicHost: (hostId: HostId, session: Session) => void;
+  onOpenRunHost: (
+    hostId: HostId,
+    run: RunLocation & { agentId: string },
+    title: string,
+    options?: { sideBySide?: boolean; sourceSessionId?: string },
+  ) => void;
+  onOpenAgentHost: (hostId: HostId, agentId: string) => void;
+  onReadHost: (hostId: HostId, sessionId: string, cursor: number) => void;
+  onSelectTopicHost: (agentKey: string, tabId: string, sessionId?: string) => void;
+  onOpenTopicToolHost: (
+    agentKey: string,
+    tabId: string,
+    sessionId: string,
+    kind: "files" | "diff" | "terminal",
+  ) => void;
+  onOpenTopicHost: (
+    hostId: HostId,
+    view: SessionView,
+    quote?: MessageQuote,
+  ) => void;
+  onPinTopicHost: (hostId: HostId, id: string, pinned: boolean) => void;
+  onOpenChatHost: (
+    hostId: HostId,
+    chatId: string,
+    agentId: string,
+    title: string,
+  ) => void;
+  onClearTopicHost: (
+    hostId: HostId,
+    sessionId: string,
+    unreadSequence: number,
+    title: string,
+  ) => void;
+  onRestoreTopicHost: (
+    hostId: HostId,
+    sessionId: string,
+    title: string,
+  ) => void;
 }) {
   const { tabId, enabled } = chatProps;
   const handleHubChange = useCallback(
@@ -405,6 +482,10 @@ const HubChatPanel = memo(function HubChatPanel({
   const handleDetachChat = useCallback(
     (cid: string, title: string) => onDetach(ownerAgentId, tabId, cid, title),
     [onDetach, ownerAgentId, tabId],
+  );
+  const handlePrefetchChat = useCallback(
+    (cid: string) => onPrefetchHistoryChat(hostId, cid),
+    [onPrefetchHistoryChat, hostId],
   );
   const handleNewChat = useCallback(
     () => onCreateChat(ownerAgentId, pane),
@@ -419,15 +500,206 @@ const HubChatPanel = memo(function HubChatPanel({
       onSearchHistoryMessages(ownerAgentId, trigger),
     [onSearchHistoryMessages, ownerAgentId],
   );
+  const handleForward = useCallback(
+    (message: MessageQuote) => onForwardHost(hostId, message),
+    [onForwardHost, hostId],
+  );
+  const handleOpenFile = useCallback(
+    (
+      file: FileSelection & { source?: SkillFileSource | HostFileSource },
+      source: AgentFileSource,
+    ) => onOpenFileHost(hostId, file, source),
+    [onOpenFileHost, hostId],
+  );
+  const handleOpenComparisonTopic = useCallback(
+    (session: Session) => onOpenComparisonTopicHost(hostId, session),
+    [onOpenComparisonTopicHost, hostId],
+  );
+  const handleOpenRun = useCallback(
+    (
+      run: RunLocation & { agentId: string },
+      title: string,
+      options?: { sideBySide?: boolean; sourceSessionId?: string },
+    ) => onOpenRunHost(hostId, run, title, options),
+    [onOpenRunHost, hostId],
+  );
+  const handleOpenAgent = useCallback(
+    (id: string) => onOpenAgentHost(hostId, id),
+    [onOpenAgentHost, hostId],
+  );
+  const handleRead = useCallback(
+    (sessionId: string, cursor: number) => onReadHost(hostId, sessionId, cursor),
+    [onReadHost, hostId],
+  );
+  const handleSelectTopic = useCallback(
+    (_agentId: string, chatTabId: string, sessionId?: string) =>
+      onSelectTopicHost(ownerAgentId, chatTabId, sessionId),
+    [onSelectTopicHost, ownerAgentId],
+  );
+  const handleOpenTopicTool = useCallback(
+    (
+      chatTabId: string,
+      sessionId: string,
+      kind: "files" | "diff" | "terminal",
+    ) => onOpenTopicToolHost(ownerAgentId, chatTabId, sessionId, kind),
+    [onOpenTopicToolHost, ownerAgentId],
+  );
+  const handleOpenTopic = useCallback(
+    (view: SessionView, quote?: MessageQuote) =>
+      onOpenTopicHost(hostId, view, quote),
+    [onOpenTopicHost, hostId],
+  );
+  const handlePinTopic = useCallback(
+    (id: string, pinned: boolean) => onPinTopicHost(hostId, id, pinned),
+    [onPinTopicHost, hostId],
+  );
+  const handleOpenChat = useCallback(
+    (cid: string, agentId: string, title: string) =>
+      onOpenChatHost(hostId, cid, agentId, title),
+    [onOpenChatHost, hostId],
+  );
+  const handleClearTopic = useCallback(
+    (sessionId: string, unreadSequence: number, title: string) =>
+      onClearTopicHost(hostId, sessionId, unreadSequence, title),
+    [onClearTopicHost, hostId],
+  );
+  const handleRestoreTopic = useCallback(
+    (sessionId: string, title: string) =>
+      onRestoreTopicHost(hostId, sessionId, title),
+    [onRestoreTopicHost, hostId],
+  );
   return (
     <Chat
       {...chatProps}
       onHubChange={isHub ? handleHubChange : undefined}
       onDetachChat={isHub && canSplit ? handleDetachChat : undefined}
-      onPrefetchChat={isHub ? onPrefetchHistoryChat : undefined}
+      onPrefetchChat={isHub ? handlePrefetchChat : undefined}
       onNewChat={isHub ? handleNewChat : undefined}
       onSearchMessages={isHub ? handleSearchMessages : undefined}
       onDraftSent={isHub ? handleDraftSent : undefined}
+      onForward={handleForward}
+      onOpenFile={handleOpenFile}
+      onOpenComparisonTopic={handleOpenComparisonTopic}
+      onOpenRun={handleOpenRun}
+      onOpenAgent={handleOpenAgent}
+      onRead={handleRead}
+      onSelectTopic={handleSelectTopic}
+      onOpenTopicTool={handleOpenTopicTool}
+      onOpenTopic={handleOpenTopic}
+      onPinTopic={handlePinTopic}
+      onOpenChat={handleOpenChat}
+      onClearTopic={handleClearTopic}
+      onRestoreTopic={handleRestoreTopic}
+    />
+  );
+});
+
+const HostTopicPanel = memo(function HostTopicPanel({
+  hostId,
+  onOpenFileHost,
+  onOpenToolHost,
+  onOpenRunHost,
+  onOpenAgentHost,
+  onOpenTopicHost,
+  onReadHost,
+  onForwardHost,
+  onLocateHost,
+  ...topicProps
+}: Omit<
+  TopicPanelProps,
+  | "onOpenFile"
+  | "onOpenTool"
+  | "onOpenRun"
+  | "onOpenAgent"
+  | "onOpenTopic"
+  | "onRead"
+  | "onForward"
+  | "onLocate"
+> & {
+  hostId: HostId;
+  onOpenFileHost: (
+    hostId: HostId,
+    file: FileSelection & { source?: SkillFileSource | HostFileSource },
+    source: AgentFileSource,
+    pane?: Pane,
+  ) => void;
+  onOpenToolHost: (
+    hostId: HostId,
+    kind: "files" | "diff" | "terminal",
+    sessionId: string,
+    agentId: string,
+  ) => void;
+  onOpenRunHost: (
+    hostId: HostId,
+    run: RunLocation & { agentId: string },
+    title: string,
+    options?: { sideBySide?: boolean; sourceSessionId?: string },
+  ) => void;
+  onOpenAgentHost: (hostId: HostId, agentId: string) => void;
+  onOpenTopicHost: (
+    hostId: HostId,
+    view: SessionView,
+    quote?: MessageQuote,
+  ) => void;
+  onReadHost: (hostId: HostId, sessionId: string, cursor: number) => void;
+  onForwardHost: (hostId: HostId, message: MessageQuote) => void;
+  onLocateHost: (hostId: HostId, session: Session) => void;
+}) {
+  const handleOpenFile = useCallback(
+    (
+      file: FileSelection & { source?: SkillFileSource | HostFileSource },
+      source: AgentFileSource,
+    ) => onOpenFileHost(hostId, file, source),
+    [onOpenFileHost, hostId],
+  );
+  const handleOpenTool = useCallback(
+    (
+      kind: "files" | "diff" | "terminal",
+      sessionId: string,
+      agentId: string,
+    ) => onOpenToolHost(hostId, kind, sessionId, agentId),
+    [onOpenToolHost, hostId],
+  );
+  const handleOpenRun = useCallback(
+    (
+      run: RunLocation & { agentId: string },
+      title: string,
+      options?: { sideBySide?: boolean; sourceSessionId?: string },
+    ) => onOpenRunHost(hostId, run, title, options),
+    [onOpenRunHost, hostId],
+  );
+  const handleOpenAgent = useCallback(
+    (id: string) => onOpenAgentHost(hostId, id),
+    [onOpenAgentHost, hostId],
+  );
+  const handleOpenTopic = useCallback(
+    (view: SessionView, quote?: MessageQuote) =>
+      onOpenTopicHost(hostId, view, quote),
+    [onOpenTopicHost, hostId],
+  );
+  const handleRead = useCallback(
+    (sessionId: string, cursor: number) => onReadHost(hostId, sessionId, cursor),
+    [onReadHost, hostId],
+  );
+  const handleForward = useCallback(
+    (message: MessageQuote) => onForwardHost(hostId, message),
+    [onForwardHost, hostId],
+  );
+  const handleLocate = useCallback(
+    (session: Session) => onLocateHost(hostId, session),
+    [onLocateHost, hostId],
+  );
+  return (
+    <TopicConversation
+      {...topicProps}
+      onOpenFile={handleOpenFile}
+      onOpenTool={handleOpenTool}
+      onOpenRun={handleOpenRun}
+      onOpenAgent={handleOpenAgent}
+      onOpenTopic={handleOpenTopic}
+      onRead={handleRead}
+      onForward={handleForward}
+      onLocate={handleLocate}
     />
   );
 });
@@ -444,6 +716,7 @@ function defaultTerminalLayout(id: string): TerminalLayout {
 }
 
 const TerminalTabSlot = memo(function TerminalTabSlot({
+  workspaceKey,
   agentId,
   item,
   pane,
@@ -459,6 +732,7 @@ const TerminalTabSlot = memo(function TerminalTabSlot({
   onCreateTerminal,
   onCloseTab,
 }: {
+  workspaceKey: string;
   agentId: string;
   item: WorkspaceTab;
   pane: Pane;
@@ -470,14 +744,14 @@ const TerminalTabSlot = memo(function TerminalTabSlot({
   isDesktop: boolean;
   onFocusPane: (pane: Pane) => void;
   onUpdateLayout: (
-    agentId: string,
+    agentKey: string,
     tabId: string,
     change: (layout: TerminalLayout) => TerminalLayout,
   ) => void;
-  onOpenPreview: (url: string, agentId: string, item: WorkspaceTab) => void;
+  onOpenPreview: (url: string, agentKey: string, item: WorkspaceTab) => void;
   onCreateTerminal: (
     sessionId: string | undefined,
-    agentId: string,
+    agentKey: string,
     pane: Pane,
   ) => void;
   onCloseTab: (tabId: string) => void;
@@ -488,18 +762,18 @@ const TerminalTabSlot = memo(function TerminalTabSlot({
   );
   const handleLayoutChange = useCallback(
     (change: (layout: TerminalLayout) => TerminalLayout) =>
-      onUpdateLayout(agentId, item.id, change),
-    [onUpdateLayout, agentId, item.id],
+      onUpdateLayout(workspaceKey, item.id, change),
+    [onUpdateLayout, workspaceKey, item.id],
   );
   const handleOpenLocalPreview = useCallback(
     (url: string) => {
-      if (active) onOpenPreview(url, agentId, item);
+      if (active) onOpenPreview(url, workspaceKey, item);
     },
-    [active, onOpenPreview, agentId, item],
+    [active, onOpenPreview, workspaceKey, item],
   );
   const handleNew = useCallback(
-    () => onCreateTerminal(item.sessionId, agentId, pane),
-    [onCreateTerminal, item.sessionId, agentId, pane],
+    () => onCreateTerminal(item.sessionId, workspaceKey, pane),
+    [onCreateTerminal, item.sessionId, workspaceKey, pane],
   );
   const handleClose = useCallback(
     () => onCloseTab(item.id),
@@ -559,6 +833,78 @@ const KeepTabOpenProvider = memo(function KeepTabOpenProvider({
     <KeepConversationOpen value={value}>{children}</KeepConversationOpen>
   );
 });
+const HostComposerProvider = memo(function HostComposerProvider({
+  hostId,
+  base,
+  allInsertions,
+  onQuote,
+  onEdit,
+  onFillText,
+  onInserted,
+  onOpenReference,
+  onOpenFileReference,
+  children,
+}: {
+  hostId: HostId;
+  base: NonNullable<ContextType<typeof ComposerContext>>;
+  allInsertions: ReadonlyMap<string, ComposerInsertion>;
+  onQuote: (hostId: HostId, composer: string, quote: MessageQuote) => void;
+  onEdit: (hostId: HostId, composer: string, run: Run) => void;
+  onFillText: (hostId: HostId, composer: string, text: string) => void;
+  onInserted: (hostId: HostId, composer: string, id: string) => void;
+  onOpenReference: (
+    hostId: HostId,
+    ref: Reference,
+    scope: ReferenceScope,
+  ) => Promise<void>;
+  onOpenFileReference?: (
+    hostId: HostId,
+    ref: Reference,
+    scope: ReferenceScope,
+  ) => Promise<void>;
+  children: ReactNode;
+}) {
+  const prefix = `${hostId}:`;
+  const insertions = useMemo(() => {
+    const scoped = new Map<string, ComposerInsertion>();
+    for (const [key, value] of allInsertions) {
+      if (key.startsWith(prefix)) {
+        scoped.set(key.slice(prefix.length), value);
+      }
+    }
+    return scoped;
+  }, [allInsertions, prefix]);
+
+  const value = useMemo<NonNullable<ContextType<typeof ComposerContext>>>(
+    () => ({
+      ...base,
+      openReference: (ref, scope) => onOpenReference(hostId, ref, scope),
+      openFileReference: onOpenFileReference
+        ? (ref, scope) => onOpenFileReference(hostId, ref, scope)
+        : undefined,
+      quote: (composer, quote) => onQuote(hostId, composer, quote),
+      edit: (composer, run) => onEdit(hostId, composer, run),
+      fillText: (composer, text) => onFillText(hostId, composer, text),
+      insertions,
+      inserted: (composer, id) => onInserted(hostId, composer, id),
+    }),
+    [
+      base,
+      hostId,
+      insertions,
+      onOpenReference,
+      onOpenFileReference,
+      onQuote,
+      onEdit,
+      onFillText,
+      onInserted,
+    ],
+  );
+  return (
+    <ComposerContext.Provider value={value}>{children}</ComposerContext.Provider>
+  );
+});
+
 type WorkspaceTabTarget = { agentId: string; tab: WorkspaceTab };
 type RevealTarget = { tabId: string; focusEntry?: boolean } & (
   | { topicId: string; runId?: never; comparisonId?: never; highlight?: never }
@@ -627,9 +973,15 @@ function MountOnVisit({
   ) : null;
 }
 
-export type HubPrimaryPage = "agents" | "tasks" | "devices" | "settings";
+export type HubPrimaryPage =
+  | "agents"
+  | "tasks"
+  | "automations"
+  | "devices"
+  | "settings";
 
 export type HubNavigateTarget = {
+  hostId?: HostId;
   agentId?: string;
   chatId?: string;
   topicId?: string;
@@ -641,98 +993,118 @@ export type HubNavigateTarget = {
   key: number;
 };
 
-type AgentDirectoryHost = {
-  nodeDirectory: NodeOverview[];
-  nodeFilter: string;
-  sidebarState: AgentSidebarState;
-  onNodeFilterChange: (next: string) => void;
-  onSelectRemote: (node: NodeDescriptor, target: RemoteOpenTarget) => void;
-};
-
 export type HubWorkbenchHost = {
-  // Cloud opens one encrypted tunnel at a time.
+  // Optional status/control strip at top of sidebar (e.g. Standalone Blind Relay pill).
   deviceSelector?: ReactNode;
-  directory?: AgentDirectoryHost;
   page: HubPrimaryPage;
   onPageChange: (page: HubPrimaryPage) => void;
-  activeNode: NodeDescriptor;
-  onSwitchDevice?: (nodeId: string) => void;
   renderNavigation: (navigation: NavigationSizing) => ReactNode;
-  renderPage: (page: Exclude<HubPrimaryPage, "agents" | "tasks">) => ReactNode;
+  renderPage: (
+    page: Exclude<HubPrimaryPage, "agents" | "tasks" | "automations">,
+  ) => ReactNode;
   navigateTarget?: HubNavigateTarget;
   onNavigateHandled?: (key: number) => void;
-};
-
-export type DesktopRemoteHost = AgentDirectoryHost & {
-  activeNode: NodeDescriptor | null;
-  route?: string;
-  rttMs?: number;
-  localOverview?: Overview;
-  page: PrimaryPage;
-  initialSettingsSection?: "usage";
-  onPageChange: (page: PrimaryPage, settingsSection?: "usage") => void;
-  onResumeAgents: () => void;
-  navigateTarget?: HubNavigateTarget;
-  onNavigateHandled?: (key: number) => void;
-  onSelectLocal: (target?: {
-    agentId?: string;
-    chatId?: string;
-    topicId?: string;
-    runId?: string;
-    newChat?: boolean;
-    openCreate?: boolean;
-    createDraft?: CreateAgentDraftSeed;
-  }) => void;
-  onReconnectSSH?: (nodeId: string) => Promise<void>;
 };
 
 export default function App({
   hub,
-  desktopRemote,
 }: {
   hub?: HubWorkbenchHost;
-  desktopRemote?: DesktopRemoteHost;
 } = {}) {
+  const registry = useHostRegistry();
   const isHub = Boolean(hub);
-  const isDesktopRemote = Boolean(desktopRemote?.activeNode);
-  const isRemotePeer = isHub || isDesktopRemote;
-  const activeRemoteNode =
-    hub?.activeNode ?? desktopRemote?.activeNode ?? undefined;
+  const shellHost = registry.localHost ?? registry.defaultHost;
   useUnsavedFileWarning();
   const { t, i18n } = useTranslation();
   const { preferences, updatePreferences } = usePreferences();
-  const recentState = useRecentState();
-  const draftKeys = useComposerDraftKeys();
-  const draftActivity = useComposerDraftActivity();
-  const overview = useQuery({
+  const recentState = useRecentState(registry);
+  const allDraftKeys = useAllComposerDraftKeys();
+  const allDraftActivity = useAllComposerDraftActivity();
+
+  const shellOverviewQuery = useQuery({
     queryKey: ["overview"],
     queryFn: fetchLocalOverview,
     staleTime: Infinity,
     select: selectWorkbenchOverview,
   });
-  const pendingRequests = overview.data?.requests;
-  const agentActivity = useMemo(
+
+  const draftKeysByHost = useMemo(() => {
+    const map = new Map<HostId, ReadonlySet<string>>();
+    for (const host of registry.hosts) {
+      map.set(host.id, scopeDraftKeys(allDraftKeys, host.draftPrefix));
+    }
+    return map;
+  }, [registry.hosts, allDraftKeys]);
+
+  const draftActivityByHost = useMemo(() => {
+    const map = new Map<HostId, ReadonlyMap<string, number>>();
+    for (const host of registry.hosts) {
+      map.set(host.id, scopeDraftActivity(allDraftActivity, host.draftPrefix));
+    }
+    return map;
+  }, [registry.hosts, allDraftActivity]);
+
+  const overviewsByHost = useMemo(() => {
+    const map = new Map<HostId, WorkbenchOverview>();
+    for (const host of registry.hosts) {
+      const wb = registry.overviews.get(host.id)?.data;
+      if (wb) map.set(host.id, wb);
+    }
+    return map;
+  }, [registry.hosts, registry.overviews]);
+
+  const activitiesByHost = useMemo(() => {
+    const map = new Map<HostId, WorkbenchOverview>();
+    for (const host of registry.hosts) {
+      const wb = overviewsByHost.get(host.id);
+      if (!wb) continue;
+      map.set(
+        host.id,
+        selectAgentActivity(
+          wb,
+          recentState.forHost(host.id).pinnedIds,
+          draftKeysByHost.get(host.id) ?? emptyStringSet,
+        ),
+      );
+    }
+    return map;
+  }, [registry.hosts, overviewsByHost, recentState.byHost, draftKeysByHost]);
+
+  const anyOverviewReady = useMemo(
     () =>
-      overview.data &&
-      selectAgentActivity(overview.data, recentState.pinnedIds, draftKeys),
-    [overview.data, recentState.pinnedIds, draftKeys],
+      registry.hosts.some((host) => {
+        const entry = registry.overviews.get(host.id);
+        return Boolean(entry?.isSuccess || entry?.data);
+      }),
+    [registry.hosts, registry.overviews],
   );
 
+  // Prune stale question drafts across all connected hosts.
+  const allPendingRequests = useMemo(() => {
+    const list: Overview["requests"] = [];
+    for (const wb of overviewsByHost.values()) {
+      for (const req of wb.requests) list.push(req);
+    }
+    return list;
+  }, [overviewsByHost]);
   useEffect(() => {
-    if (pendingRequests) pruneQuestionDrafts(pendingRequests);
-  }, [pendingRequests]);
+    if (anyOverviewReady) pruneQuestionDrafts(allPendingRequests);
+  }, [anyOverviewReady, allPendingRequests]);
+
+  const shellOverviewData =
+    overviewsByHost.get(shellHost.id) ?? shellOverviewQuery.data;
   const awaitingInitialSetup =
-    !hub &&
-    !isDesktopRemote &&
-    (overview.isPending || Boolean(overview.data?.permissionSettings?.needsSetup));
+    !isHub &&
+    (shellOverviewQuery.isPending ||
+      Boolean(shellOverviewData?.permissionSettings?.needsSetup));
   useEffect(() => {
-    if (!isRemotePeer && overview.isSuccess && !awaitingInitialSetup)
+    if (!isHub && shellOverviewQuery.isSuccess && !awaitingInitialSetup)
       return schedulePrimaryPagePrefetch();
-  }, [isRemotePeer, overview.isSuccess, awaitingInitialSetup]);
+  }, [isHub, shellOverviewQuery.isSuccess, awaitingInitialSetup]);
   const providers = useProviders(!awaitingInitialSetup);
   const pluginsQueryResult = useQuery({
     ...pluginsQuery,
-    enabled: !isRemotePeer,
+    enabled: !isHub,
   });
   const pluginViews = useMemo(
     () => collectEnabledPluginViews(pluginsQueryResult.data),
@@ -767,30 +1139,34 @@ export default function App({
   }, []);
   const availableConnections = providers.data?.filter((p) => p.available);
   const needsConnection = providers.isSuccess && !availableConnections?.length;
-  const ownNodeDirectory = useNodeDirectory(!isHub && !desktopRemote);
-  const directoryHost = desktopRemote ?? hub?.directory;
-  const effectiveNodes =
-    directoryHost?.nodeDirectory ??
-    (isHub ? noNodes : ownNodeDirectory.data) ??
-    noNodes;
-  const [ownNodeFilter, setOwnNodeFilter] = useState("all");
-  const nodeFilter = directoryHost?.nodeFilter ?? ownNodeFilter;
-  const setNodeFilter = directoryHost?.onNodeFilterChange ?? setOwnNodeFilter;
+  const effectiveNodes = registry.nodeDirectory;
+  const agentHostScope = useHostScope(
+    isHub ? "lever:hub:scope:agents" : "lever:scope:agents",
+    registry.hosts,
+  );
   const agentOrder = useAgentOrder(
-    agentActivity,
-    draftActivity,
-    effectiveNodes,
-    directoryHost ? activeRemoteNode : undefined,
-    desktopRemote?.localOverview,
+    registry,
+    activitiesByHost,
+    draftActivityByHost,
   );
   const nodeRoutes = useMemo(
-    () => new Map(effectiveNodes.map((n) => [n.node.nodeId, n.route ?? ""])),
-    [effectiveNodes],
+    () =>
+      new Map(
+        registry.remoteHosts.map((host) => [host.id, host.route ?? ""]),
+      ),
+    [registry.remoteHosts],
   );
-  const adminNodes = effectiveNodes.map(({ node }) => node).filter(canManage);
+  const adminNodes = useMemo(
+    () =>
+      registry.remoteHosts
+        .map((host) => host.node)
+        .filter((node): node is NodeDescriptor => Boolean(node && canManage(node))),
+    [registry.remoteHosts],
+  );
   const [sshConnectOpen, setSshConnectOpen] = useState(false);
   const [attentionOpen, setAttentionOpen] = useState(false);
   const [attentionFocus, setAttentionFocus] = useState<{
+    hostId?: HostId;
     requestId?: string;
     agentId?: string;
     nonce: number;
@@ -798,28 +1174,24 @@ export default function App({
   const [resolvedAttention, setResolvedAttention] = useState<
     ResolvedAttentionEntry[]
   >([]);
-  const pendingScriptDecisions = usePendingScriptDecisions(overview.isSuccess);
+  const pendingScriptDecisionsByHost = useAllPendingScriptDecisions(
+    registry,
+    anyOverviewReady,
+  );
   const attentionItems = useMemo(
     () =>
       selectAttentionItems({
-        overview: overview.data,
-        localOverview: desktopRemote?.localOverview,
-        remoteNodes: effectiveNodes,
-        scriptDecisions: pendingScriptDecisions.data,
-        localNodeId: (overview.data as { localNodeId?: string } | undefined)
-          ?.localNodeId,
-        activeRemoteNode,
+        hosts: registry.hosts.map((host) => ({
+          hostId: host.id,
+          overview: overviewsByHost.get(host.id),
+          node: host.isRemote ? host.node : undefined,
+          isRemote: host.isRemote,
+          scriptDecisions: pendingScriptDecisionsByHost.get(host.id),
+        })),
         fallbackTopicTitle: t("chat.topic"),
         cliSourceFallback: t("script.cliRequest"),
       }),
-    [
-      overview.data,
-      desktopRemote?.localOverview,
-      effectiveNodes,
-      pendingScriptDecisions.data,
-      activeRemoteNode,
-      t,
-    ],
+    [registry.hosts, overviewsByHost, pendingScriptDecisionsByHost, t],
   );
   const recordResolvedAttention = useCallback(
     (entry: ResolvedAttentionEntry) => {
@@ -827,26 +1199,39 @@ export default function App({
     },
     [],
   );
-  const agentStorageKey = hub
-    ? `lever:hub:agent:${hub.activeNode.nodeId}`
-    : desktopRemote?.activeNode
-      ? `lever:node:agent:${desktopRemote.activeNode.nodeId}`
-      : "lever:agent";
-  const workspaceStorageKey = hub
-    ? `lever:hub:workspaces:${hub.activeNode.nodeId}`
-    : desktopRemote?.activeNode
-      ? `lever:node:workspaces:${desktopRemote.activeNode.nodeId}`
-      : "lever:workspaces";
-  const [selected, setSelected] = useState(
+  const agentStorageKey = isHub ? "lever:hub:agent" : "lever:agent";
+  const workspaceStorageKey = isHub ? "lever:hub:workspaces" : "lever:workspaces";
+  const [selected, setSelected] = useState(() => {
+    if (hub?.navigateTarget?.agentId) {
+      return agentAddressKey(
+        hub.navigateTarget.hostId ?? registry.defaultHost.id,
+        hub.navigateTarget.agentId,
+      );
+    }
+    return localStorage.getItem(agentStorageKey) || "";
+  });
+  const selectedAddr = useMemo(
     () =>
-      (hub?.navigateTarget?.agentId ?? desktopRemote?.navigateTarget?.agentId) ||
-      localStorage.getItem(agentStorageKey) ||
-      "",
+      selected && selected !== sharedWorkspaceId
+        ? parseAgentAddress(selected)
+        : null,
+    [selected],
   );
+  const selectedHost =
+    (selectedAddr ? registry.getHost(selectedAddr.hostId) : undefined) ??
+    registry.defaultHost;
+  const selectedHostId = selectedHost.id;
+  const selectedOverviewEntry = registry.overviews.get(selectedHostId);
+  const selectedOverview = overviewsByHost.get(selectedHostId);
+  const selectedActivity = activitiesByHost.get(selectedHostId);
+  const selectedAllowedTools = selectedHost.capabilities.allowedTools;
+  const selectedRecent = recentState.forHost(selectedHostId);
+
   const [create, setCreate] = useState<{
     nodeId?: string;
     defaultAgent?: Agent;
     source?: Agent;
+    sourceHostId?: HostId;
   }>();
   const createDraftRef = useRef<CreateAgentDraftSeed | undefined>(undefined);
   const [localPage, setLocalPage] = useState<PrimaryPage>("agents");
@@ -855,32 +1240,36 @@ export default function App({
       ? "agents"
       : hub.page === "tasks"
         ? "tasks"
-        : hub.page === "settings"
-          ? "settings"
-          : ("plugin:hub:devices" as PrimaryPage)
-    : (desktopRemote?.page ?? localPage);
+        : hub.page === "automations"
+          ? "automations"
+          : hub.page === "settings"
+            ? "settings"
+            : ("plugin:hub:devices" as PrimaryPage)
+    : localPage;
   const setPage = useCallback(
     (next: PrimaryPage) => {
       if (hub) {
-        if (next === "agents" || next === "tasks" || next === "settings") {
+        if (
+          next === "agents" ||
+          next === "tasks" ||
+          next === "automations" ||
+          next === "settings"
+        ) {
           hub.onPageChange(next);
         }
         return;
       }
-      if (desktopRemote) {
-        desktopRemote.onPageChange(next);
-        return;
-      }
       setLocalPage(next);
     },
-    [hub, desktopRemote],
+    [hub],
   );
   const openAttentionInbox = useCallback(
-    (target?: { requestId?: string; agentId?: string }) => {
+    (target?: { hostId?: HostId; requestId?: string; agentId?: string }) => {
       setPage("agents");
       setAttentionOpen(true);
       if (target?.requestId || target?.agentId) {
         setAttentionFocus((prev) => ({
+          hostId: target.hostId,
           requestId: target.requestId,
           agentId: target.agentId,
           nonce: prev.nonce + 1,
@@ -896,32 +1285,11 @@ export default function App({
       openAttentionInbox();
     }
   }, [page, attentionOpen, openAttentionInbox]);
-  const resumeAgents = () => {
-    if (desktopRemote) desktopRemote.onResumeAgents();
-    else setPage("agents");
-  };
+  const resumeAgents = () => setPage("agents");
   const activePrimaryPlugin = useMemo(
-    () => (isRemotePeer ? null : parsePluginPrimaryPage(page)),
-    [isRemotePeer, page],
+    () => (isHub ? null : parsePluginPrimaryPage(page)),
+    [isHub, page],
   );
-  const hubAllowedTools = useMemo<readonly WorkspaceTool[] | undefined>(() => {
-    if (!activeRemoteNode) return undefined;
-    const node = activeRemoteNode;
-    const tools: WorkspaceTool[] = [];
-    if (canUseFiles(node)) {
-      tools.push("files", "diff");
-    }
-    if (
-      node.accessLevel === "admin" &&
-      node.features?.includes("terminal_v1")
-    ) {
-      tools.push("terminal");
-    }
-    if (canManage(node)) {
-      tools.push("profile");
-    }
-    return tools;
-  }, [activeRemoteNode]);
   useEffect(() => {
     if (
       activePrimaryPlugin &&
@@ -930,7 +1298,7 @@ export default function App({
     ) {
       setPage("agents");
     }
-  }, [activePrimaryPlugin, pluginsQueryResult.isSuccess, pluginViews.byKey]);
+  }, [activePrimaryPlugin, pluginsQueryResult.isSuccess, pluginViews.byKey, setPage]);
   const [pluginTarget, setPluginTarget] = useState<string>();
   const [providerTarget, setProviderTarget] = useState<{
     id?: string;
@@ -943,9 +1311,7 @@ export default function App({
     agentId?: string;
   }>({ open: false });
   const [updatesTarget, setUpdatesTarget] = useState(0);
-  const [usageStatsTarget, setUsageStatsTarget] = useState(() =>
-    desktopRemote?.initialSettingsSection === "usage" ? 1 : 0,
-  );
+  const [usageStatsTarget, setUsageStatsTarget] = useState(0);
   const [shortcutsTarget, setShortcutsTarget] = useState(0);
   const openGeneralSettings = useCallback(() => {
     setProviderTarget(undefined);
@@ -963,14 +1329,10 @@ export default function App({
     setPage("settings");
   }, [setPage]);
   const openUsageStats = useCallback(() => {
-    if (desktopRemote?.activeNode) {
-      desktopRemote.onPageChange("settings", "usage");
-      return;
-    }
     setProviderTarget(undefined);
     setUsageStatsTarget((count) => count + 1);
     setPage("settings");
-  }, [desktopRemote, setPage]);
+  }, [setPage]);
   const openShortcutSettings = useCallback(() => {
     setProviderTarget(undefined);
     setShortcutsTarget((count) => count + 1);
@@ -980,14 +1342,16 @@ export default function App({
     onOpenUpdates: openUpdatesSettings,
     viewingUpdates: page === "settings",
   });
-  const [selectedAutomation, setSelectedAutomation] = useState<string>();
+  const [selectedAutomation, setSelectedAutomation] =
+    useState<AutomationSelection>();
   const [tasksOpened, setTasksOpened] = useState(
-    () => desktopRemote?.page === "tasks",
+    () => hub?.page === "tasks",
   );
   const [taskAlert, setTaskAlert] = useState(false);
   const [revealTask, setRevealTask] = useState<TaskDestination>();
   const onTaskLocated = useCallback(() => setRevealTask(undefined), []);
   const [forward, setForward] = useState<{
+    hostId: HostId;
     message: MessageQuote;
     sourceChatId?: string;
   }>();
@@ -998,6 +1362,7 @@ export default function App({
     initialQuery?: string;
     initialSubViewId?: string;
     fileSource?: AgentFileSource;
+    fileHostId?: HostId;
     returnFocus: HTMLElement | null;
   }>();
   const [recentCommandIds, setRecentCommandIds] = useState<string[]>(() =>
@@ -1005,18 +1370,12 @@ export default function App({
   );
   const paletteAutomations = useQuery({
     ...automationsQuery,
-    enabled: !isRemotePeer && Boolean(workspaceSearch),
+    enabled: !isHub && Boolean(workspaceSearch),
     retry: false,
   });
   const sessionWatchesBySession = useSessionWatchesBySession(
-    overview.isSuccess,
+    !isHub && shellOverviewQuery.isSuccess,
   );
-  const [remoteNavTarget, setRemoteNavTarget] = useState<{
-    key: string;
-    chatId?: string;
-    topicId?: string;
-    runId?: string;
-  }>();
   const [sidebar, setSidebar] = useState(
     () => !(isHub && typeof window !== "undefined" && window.innerWidth <= 760),
   );
@@ -1034,19 +1393,33 @@ export default function App({
   const [composerInsertions, setComposerInsertions] = useState(
     () => new Map<string, ComposerInsertion>(),
   );
-  const [messagePositions] = useState<MessagePositions>(() => new Map());
-  useEffect(
-    () =>
-      queryClient.getQueryCache().subscribe((event) => {
+  const messagePositionsByHostRef = useRef<Map<HostId, MessagePositions>>(
+    new Map(),
+  );
+  const getMessagePositions = useCallback((hostId: HostId): MessagePositions => {
+    let map = messagePositionsByHostRef.current.get(hostId);
+    if (!map) {
+      map = new Map();
+      messagePositionsByHostRef.current.set(hostId, map);
+    }
+    return map;
+  }, []);
+  useEffect(() => {
+    const unsubs = registry.hosts.map((host) =>
+      host.client.getQueryCache().subscribe((event) => {
         if (event.type !== "removed") return;
-        // A reading position is only usable while its history is cached.
         const positionKey = messagePositionKeyForRemovedQuery(
           event.query.queryKey,
         );
-        if (positionKey) messagePositions.delete(positionKey);
+        if (positionKey) {
+          messagePositionsByHostRef.current.get(host.id)?.delete(positionKey);
+        }
       }),
-    [messagePositions],
-  );
+    );
+    return () => {
+      for (const unsub of unsubs) unsub();
+    };
+  }, [registry.hosts]);
   const lastConversation = useRef(new Map<string, string>());
   const [floatingBrowser, setFloatingBrowser] = useState("");
   const [closingTerminals, setClosingTerminals] = useState<Set<string>>(
@@ -1095,24 +1468,13 @@ export default function App({
   }, []);
   const reduceMotion = usePrefersReducedMotion();
   const { dark, theme, setTheme } = useTheme();
-  useGlobalAnalyticsSignals(page, !hub);
-  const {
-    cursors: readCursors,
-    focused,
-    markRead,
-    markConversationsRead,
-  } = useConversationReadState(
-    overview.data?.conversations,
+  useGlobalAnalyticsSignals(page, !isHub);
+  const readState = useConversationReadState(
+    registry,
     recentState.touchConversations,
   );
-  useEffect(() => {
-    recentState.syncServerCleared(overview.data?.conversations);
-    recentState.syncServerPinned(overview.data?.conversations);
-  }, [
-    overview.data?.conversations,
-    recentState.syncServerCleared,
-    recentState.syncServerPinned,
-  ]);
+  const { focused, markRead, markConversationsRead } = readState;
+  const readCursors = readState.getCursors(selectedHostId);
   const seenTaskReminders = useRef(new Set<string>());
   const seenScriptNotifications = useRef(new Set<string>());
   const notifyTaskReminder = useEffectEvent((notice: TaskReminderNotice) => {
@@ -1145,13 +1507,14 @@ export default function App({
       cancel: {
         label: t("tasks.reminder.snooze15m"),
         onClick: () => {
-          void api(
-            `/tasks/issues/${notice.taskId}/remind-snooze`,
-            { minutes: 15 },
-            "POST",
-          )
+          void shellHost
+            .api(
+              `/tasks/issues/${notice.taskId}/remind-snooze`,
+              { minutes: 15 },
+              "POST",
+            )
             .then(() => {
-              void queryClient.invalidateQueries({
+              void shellHost.client.invalidateQueries({
                 queryKey: ["issues"],
               });
               toast.success(t("tasks.reminder.snoozed", { count: 15 }));
@@ -1186,235 +1549,274 @@ export default function App({
       requestNoticeToastsRef.current.delete(requestId);
     }
   };
-  const notifyAgentActivity = useEffectEvent((notice: AgentNotice) => {
-    const agentName = queryClient
-      .getQueryData<Overview>(["overview"])
-      ?.agents.find((agent) => agent.id === notice.agentId)?.name;
-    const title = t(`agents.notification.${notice.kind}`);
-    const detailParts = [
-      agentName,
-      notice.target.topicId && notice.sessionTitle && notice.sessionTitle !== agentName
-        ? notice.sessionTitle
-        : undefined,
-      isAttentionNoticeKind(notice.kind) &&
-      notice.requestTitle &&
-      notice.requestTitle !== "Agent needs your input" &&
-      notice.requestTitle !== "Tool permission"
-        ? notice.requestTitle
-        : undefined,
-    ].filter(Boolean);
-    const description = detailParts.join(" · ");
-    const windowFocused =
-      typeof document !== "undefined" &&
-      document.visibilityState === "visible" &&
-      document.hasFocus();
-    if (windowFocused) {
-      if (
-        isAttentionNoticeKind(notice.kind) &&
-        page === "agents" &&
-        attentionOpen
-      ) {
-        return;
-      }
-      if (
-        !shouldShowInAppNotice(notice, {
-          windowFocused,
-          conversationVisible: isNoticeVisibleRef.current(notice.target),
-          desktopNotifications: preferences.desktopNotifications,
-        })
-      ) {
-        return;
-      }
-      const convKey = agentNoticeConversationKey(notice.target);
-      const toastId = `agent-notice:${notice.id}`;
-      const options = {
-        id: toastId,
-        description: description || undefined,
-        duration: isAttentionNoticeKind(notice.kind) ? 12_000 : 5_000,
-        action: notice.target.chatId
-          ? {
-              label: t("agents.notification.open"),
-              onClick: () => {
-                toast.dismiss(toastId);
-                forgetAgentToast(toastId, convKey, notice.requestId);
-                void openNotifiedConversation(notice.target);
-              },
-            }
+  const notifyAgentActivity = useEffectEvent(
+    (host: HostRuntime, notice: AgentNotice) => {
+      const agentName = host.client
+        .getQueryData<Overview>(["overview"])
+        ?.agents.find((item) => item.id === notice.agentId)?.name;
+      const deviceLabel = host.isRemote ? host.node?.name : undefined;
+      const title = t(`agents.notification.${notice.kind}`);
+      const detailParts = [
+        agentName,
+        deviceLabel,
+        notice.target.topicId &&
+        notice.sessionTitle &&
+        notice.sessionTitle !== agentName
+          ? notice.sessionTitle
           : undefined,
-        onDismiss: () => forgetAgentToast(toastId, convKey, notice.requestId),
-        onAutoClose: () => forgetAgentToast(toastId, convKey, notice.requestId),
-      };
-      if (notice.kind === "failed") {
-        toast.error(title, options);
-      } else if (isAttentionNoticeKind(notice.kind) || notice.kind === "unknown") {
-        toast.warning(title, options);
-      } else {
-        toast(title, options);
-      }
-      if (convKey) {
-        let bucket = agentNoticeToastsRef.current.get(convKey);
-        if (!bucket) {
-          bucket = new Set();
-          agentNoticeToastsRef.current.set(convKey, bucket);
+        isAttentionNoticeKind(notice.kind) &&
+        notice.requestTitle &&
+        notice.requestTitle !== "Agent needs your input" &&
+        notice.requestTitle !== "Tool permission"
+          ? notice.requestTitle
+          : undefined,
+      ].filter(Boolean);
+      const description = detailParts.join(" · ");
+      const windowFocused =
+        typeof document !== "undefined" &&
+        document.visibilityState === "visible" &&
+        document.hasFocus();
+      if (windowFocused) {
+        if (
+          isAttentionNoticeKind(notice.kind) &&
+          page === "agents" &&
+          attentionOpen
+        ) {
+          return;
         }
-        bucket.add(toastId);
-      }
-      if (notice.requestId) {
-        requestNoticeToastsRef.current.set(notice.requestId, toastId);
-      }
-      return;
-    }
-    if (!hasDesktopNotifications || !preferences.desktopNotifications) return;
-    const inlineApproval =
-      notice.kind === "approval" && notice.requestId
-        ? {
-            requestId: notice.requestId,
-            nodeId: notice.nodeId,
-            detail: notice.requestDetail,
-            canControl: activeRemoteNode ? activeRemoteNode.canControl !== false : true,
-            hasCustomOptions: notice.requestHasCustomOptions,
-            allowLabel: t("chat.allow"),
-            denyLabel: t("chat.deny"),
+        if (
+          !shouldShowInAppNotice(notice, {
+            windowFocused,
+            conversationVisible: isNoticeVisibleRef.current(notice.target),
+            desktopNotifications: preferences.desktopNotifications,
+          })
+        ) {
+          return;
+        }
+        const convKey = agentNoticeConversationKey(notice.target);
+        const toastId = `agent-notice:${host.id}:${notice.id}`;
+        const options = {
+          id: toastId,
+          description: description || undefined,
+          duration: isAttentionNoticeKind(notice.kind) ? 12_000 : 5_000,
+          action: notice.target.chatId
+            ? {
+                label: t("agents.notification.open"),
+                onClick: () => {
+                  toast.dismiss(toastId);
+                  forgetAgentToast(toastId, convKey, notice.requestId);
+                  void openNotifiedConversation(notice.target);
+                },
+              }
+            : undefined,
+          onDismiss: () => forgetAgentToast(toastId, convKey, notice.requestId),
+          onAutoClose: () =>
+            forgetAgentToast(toastId, convKey, notice.requestId),
+        };
+        if (notice.kind === "failed") {
+          toast.error(title, options);
+        } else if (
+          isAttentionNoticeKind(notice.kind) ||
+          notice.kind === "unknown"
+        ) {
+          toast.warning(title, options);
+        } else {
+          toast(title, options);
+        }
+        if (convKey) {
+          let bucket = agentNoticeToastsRef.current.get(convKey);
+          if (!bucket) {
+            bucket = new Set();
+            agentNoticeToastsRef.current.set(convKey, bucket);
           }
-        : undefined;
-    void Notifications.show(
-      notice.id,
-      notice.target,
-      title,
-      description || agentName || "",
-      inlineApproval,
-    ).catch((error: unknown) => console.warn("Agent notification", error));
-  });
+          bucket.add(toastId);
+        }
+        if (notice.requestId) {
+          requestNoticeToastsRef.current.set(notice.requestId, toastId);
+        }
+        return;
+      }
+      if (!hasDesktopNotifications || !preferences.desktopNotifications) return;
+      const inlineApproval =
+        notice.kind === "approval" && notice.requestId
+          ? {
+              requestId: notice.requestId,
+              nodeId: notice.nodeId,
+              detail: notice.requestDetail,
+              canControl: host.capabilities.canControl,
+              hasCustomOptions: notice.requestHasCustomOptions,
+              allowLabel: t("chat.allow"),
+              denyLabel: t("chat.deny"),
+            }
+          : undefined;
+      void Notifications.show(
+        notice.id,
+        notice.target,
+        title,
+        description || agentName || "",
+        inlineApproval,
+      ).catch((error: unknown) => console.warn("Agent notification", error));
+    },
+  );
   useEffect(() => {
     if (!isDesktop) return;
     void Tray.setDesktopNotifications(preferences.desktopNotifications).catch(
       () => undefined,
     );
   }, [preferences.desktopNotifications]);
-  // Subscribe BEFORE or alongside initial overview fetch so events emitted
-  // during bootstrap are never missed in the snapshot-to-subscribe gap.
+
+  // Subscribe to realtime events across ALL hosts simultaneously so background
+  // completions, approvals, and script notifications work seamlessly everywhere.
   useEffect(() => {
-    if (activeRemoteNode && !activeRemoteNode.online) return;
-    const observeAgent = observeAgentNotifications((notice) =>
-      notifyAgentActivity(notice),
-    );
-    return connectEvents(0, (event) => {
-      observeAgent(event);
-      if (
-        event.type === "request" &&
-        event.request &&
-        event.request.status !== "pending"
-      ) {
-        const toastId = requestNoticeToastsRef.current.get(event.request.id);
-        if (toastId !== undefined) {
-          toast.dismiss(toastId);
-          requestNoticeToastsRef.current.delete(event.request.id);
+    const unsubs = registry.hosts.map((host) => {
+      const observeAgent = observeAgentNotifications(
+        (notice) => notifyAgentActivity(host, notice),
+        host.isRemote ? host.id : undefined,
+      );
+      return host.observeEvents((event) => {
+        observeAgent(event);
+        if (
+          event.type === "request" &&
+          event.request &&
+          event.request.status !== "pending"
+        ) {
+          const toastId = requestNoticeToastsRef.current.get(event.request.id);
+          if (toastId !== undefined) {
+            toast.dismiss(toastId);
+            requestNoticeToastsRef.current.delete(event.request.id);
+          }
+          if (hasDesktopNotifications) {
+            void Notifications.dismiss(event.request.id).catch(() => undefined);
+          }
         }
-        if (hasDesktopNotifications) {
-          void Notifications.dismiss(event.request.id).catch(() => undefined);
+        if (event.type === "script-decision") {
+          void host.client.invalidateQueries({
+            queryKey: ["script-decisions"],
+          });
+          if (shellHost.client !== host.client) {
+            void shellHost.client.invalidateQueries({
+              queryKey: ["script-decisions", host.id],
+            });
+          }
         }
-      }
-      if (event.type === "script-decision") {
-        void queryClient.invalidateQueries({ queryKey: ["script-decisions"] });
-      }
-      if (event.type === "task-reminder" && event.taskReminder) {
-        notifyTaskReminder(event.taskReminder);
-      }
-      if (event.type === "script-notification" && event.scriptNotification) {
-        const notice = event.scriptNotification;
-        if (seenScriptNotifications.current.has(notice.id)) return;
-        if (seenScriptNotifications.current.size >= 256) {
-          const oldest = seenScriptNotifications.current.values().next().value;
-          if (oldest !== undefined) seenScriptNotifications.current.delete(oldest);
+        if (
+          event.type === "task-reminder" &&
+          event.taskReminder &&
+          host === shellHost
+        ) {
+          notifyTaskReminder(event.taskReminder);
         }
-        seenScriptNotifications.current.add(notice.id);
-        const overviewData = queryClient.getQueryData<Overview>(["overview"]);
-        const matchedConv =
-          event.conversation ??
-          (event.sessionId
-            ? overviewData?.conversations.find(
-                (item) =>
-                  item.id === event.sessionId &&
-                  (!event.nodeId || event.nodeId === item.nodeId),
-              )
-            : undefined);
-        const topicId =
-          matchedConv?.kind === "topic" ? matchedConv.id : undefined;
-        const target: NotificationTarget = {
-          kind: "chat",
-          chatId: event.chatId || "",
-          topicId,
-          runId: event.runId || undefined,
-        };
-        const toastId = `script-notify:${notice.id}`;
-        const toastOptions = {
-          id: toastId,
-          description: notice.body || undefined,
-          action:
-            target.chatId && !isNoticeVisibleRef.current(target)
-              ? {
-                  label: t("agents.notification.open"),
-                  onClick: () => {
-                    toast.dismiss(toastId);
-                    void openNotifiedConversation(target);
-                  },
-                }
-              : undefined,
-        };
-        if (notice.severity === "error") {
-          toast.error(notice.title, toastOptions);
-        } else {
-          toast(notice.title, toastOptions);
+        if (event.type === "script-notification" && event.scriptNotification) {
+          const notice = event.scriptNotification;
+          const seenKey = `${host.id}:${notice.id}`;
+          if (seenScriptNotifications.current.has(seenKey)) return;
+          if (seenScriptNotifications.current.size >= 256) {
+            const oldest = seenScriptNotifications.current.values().next().value;
+            if (oldest !== undefined)
+              seenScriptNotifications.current.delete(oldest);
+          }
+          seenScriptNotifications.current.add(seenKey);
+          const overviewData = host.client.getQueryData<Overview>(["overview"]);
+          const matchedConv =
+            event.conversation ??
+            (event.sessionId
+              ? overviewData?.conversations.find(
+                  (item) =>
+                    item.id === event.sessionId &&
+                    (!event.nodeId || event.nodeId === item.nodeId),
+                )
+              : undefined);
+          const topicId =
+            matchedConv?.kind === "topic" ? matchedConv.id : undefined;
+          const target: NotificationTarget = {
+            kind: "chat",
+            chatId: event.chatId || "",
+            topicId,
+            runId: event.runId || undefined,
+            nodeId: host.isRemote ? host.id : undefined,
+          };
+          const toastId = `script-notify:${host.id}:${notice.id}`;
+          const toastOptions = {
+            id: toastId,
+            description: notice.body || undefined,
+            action:
+              target.chatId && !isNoticeVisibleRef.current(target)
+                ? {
+                    label: t("agents.notification.open"),
+                    onClick: () => {
+                      toast.dismiss(toastId);
+                      void openNotifiedConversation(target);
+                    },
+                  }
+                : undefined,
+          };
+          if (notice.severity === "error") {
+            toast.error(notice.title, toastOptions);
+          } else {
+            toast(notice.title, toastOptions);
+          }
+          if (hasDesktopNotifications && preferences.desktopNotifications) {
+            void Notifications.show(
+              toastId,
+              target,
+              notice.title,
+              notice.body || "",
+            ).catch(() => {});
+          }
         }
-        if (hasDesktopNotifications && preferences.desktopNotifications) {
-          void Notifications.show(
-            toastId,
-            target,
-            notice.title,
-            notice.body || "",
-          ).catch(() => {});
-        }
-      }
+      });
     });
-  }, [activeRemoteNode?.nodeId, activeRemoteNode?.online]);
+    return () => {
+      for (const unsub of unsubs) unsub();
+    };
+  }, [registry.hosts, shellHost]);
+
   useEffect(() => {
     localStorage.setItem(agentStorageKey, selected);
   }, [agentStorageKey, selected]);
-  const agents = overview.data?.agents ?? noAgents;
-  const projects = overview.data?.projects ?? noProjects;
-  const agent = agents.find((a) => a.id === selected);
+
+  const agents = selectedOverview?.agents ?? noAgents;
+  const projects = selectedOverview?.projects ?? noProjects;
+  const agent = selectedAddr
+    ? agents.find((a) => a.id === selectedAddr.agentId)
+    : undefined;
   const sharedWorkspace = selected === sharedWorkspaceId;
-  const remoteSelection = !isHub && !desktopRemote && selected.startsWith("node/") ? selected.split("/") : undefined;
-  const remoteNode = effectiveNodes.find(({ node }) => node.nodeId === remoteSelection?.[1]);
-  const createTarget =
-    activeRemoteNode && create?.nodeId === activeRemoteNode.nodeId
-      ? activeRemoteNode
-      : adminNodes.find((node) => node.nodeId === create?.nodeId);
+  const createTarget = adminNodes.find((node) => node.nodeId === create?.nodeId);
+
   if (
     !agent &&
     !sharedWorkspace &&
-    !remoteSelection &&
-    agents.length > 0 &&
-    (isRemotePeer || (agents.length === 1 && !agents[0].archived))
+    agentOrder.rows.length > 0 &&
+    (isHub || (agentOrder.rows.length === 1 && !agentOrder.rows[0].agent.archived))
   ) {
     const preferred =
-      agentOrder.agents.find((item) => !item.archived) ??
-      agents.find((item) => !item.archived) ??
-      agents[0];
-    if (preferred) choose(preferred.id);
+      agentOrder.rows.find((row) => !row.agent.archived) ?? agentOrder.rows[0];
+    if (preferred) choose(preferred.key);
   }
   const chats = useMemo(
-    () => overview.data?.chats.filter((c) => c.agentId === selected) ?? [],
-    [overview.data?.chats, selected],
+    () =>
+      selectedAddr
+        ? selectedOverview?.chats.filter(
+            (c) => c.agentId === selectedAddr.agentId,
+          ) ?? []
+        : [],
+    [selectedOverview?.chats, selectedAddr],
   );
   const activityChats = useMemo(
     () =>
-      agentActivity?.chats.filter((chat) => chat.agentId === selected) ?? [],
-    [agentActivity?.chats, selected],
+      selectedAddr
+        ? selectedActivity?.chats.filter(
+            (chat) => chat.agentId === selectedAddr.agentId,
+          ) ?? []
+        : [],
+    [selectedActivity?.chats, selectedAddr],
   );
   const firstChat = useMemo(
-    () => preferredAgentChat(activityChats, selected),
-    [activityChats, selected],
+    () =>
+      selectedAddr
+        ? preferredAgentChat(activityChats, selectedAddr.agentId)
+        : undefined,
+    [activityChats, selectedAddr],
   );
   const fallback = useMemo<Workspace>(
     () => ({
@@ -1451,7 +1853,7 @@ export default function App({
     toggleSideMaximized,
     resizePanes,
   } = useWorkspaces(selected, fallback, workspaceStorageKey);
-  const allChats = overview.data?.chats ?? noChats;
+  const allChats = selectedOverview?.chats ?? noChats;
   const tabStrips = useMemo(() => {
     const strips: Record<Pane, WorkspaceTab[]> = { main: [], side: [] };
     if (!agent && !sharedWorkspace) return strips;
@@ -1459,7 +1861,7 @@ export default function App({
       allChats.map((chat) => [chat.id, displayChatTitle(chat, t)]),
     );
     const topicTitles = new Map(
-      overview.data?.conversations.map((item) => [item.id, item.title]),
+      selectedOverview?.conversations.map((item) => [item.id, item.title]),
     );
     for (const tab of workspace.tabs) {
       let title = tab.title;
@@ -1492,7 +1894,7 @@ export default function App({
     agent,
     sharedWorkspace,
     allChats,
-    overview.data?.conversations,
+    selectedOverview?.conversations,
     workspace.tabs,
     pluginViews.byKey,
     pluginTabTitles,
@@ -1530,6 +1932,8 @@ export default function App({
     if (page !== "agents" || target.kind !== "chat" || !target.chatId) {
       return false;
     }
+    const targetHostId = target.nodeId || LOCAL_HOST_ID;
+    if (targetHostId !== selectedHostId) return false;
     const visibleTabs =
       sideVisible && sideTab ? [mainTab, sideTab] : [mainTab];
     return visibleTabs.some((tab) => {
@@ -1558,13 +1962,16 @@ export default function App({
   useEffect(() => {
     if (agentNoticeToastsRef.current.size === 0) return;
     for (const [convKey, toastIds] of agentNoticeToastsRef.current) {
-      const sep = convKey.indexOf(":");
-      const chatId = sep >= 0 ? convKey.slice(0, sep) : convKey;
-      const rawTopic = sep >= 0 ? convKey.slice(sep + 1) : "main";
+      const parts = convKey.split(":");
+      const hasNode = parts.length >= 3;
+      const nodeId = hasNode ? parts[0] : undefined;
+      const chatId = hasNode ? parts[1] : parts[0];
+      const rawTopic = hasNode ? parts.slice(2).join(":") : (parts[1] ?? "main");
       const target: NotificationTarget = {
         kind: "chat",
         chatId,
         topicId: rawTopic === "main" ? undefined : rawTopic,
+        nodeId,
       };
       if (!isNoticeVisibleRef.current(target)) continue;
       for (const id of toastIds) toast.dismiss(id);
@@ -1595,7 +2002,10 @@ export default function App({
     }
   }, [workspaces, selected, page, activeTab]);
   const searchTab = page === "agents" && agent ? activeTab : undefined;
-  function sessionIdFor(tab?: WorkspaceTab) {
+  function sessionIdFor(
+    tab?: WorkspaceTab,
+    hostId: HostId = selectedHostId,
+  ) {
     if (tab?.kind === "topic") return tab.topic.sessionId;
     if ((tab?.kind === "chat" || tab?.kind === "chats") && tab.expandedTopicId)
       return tab.expandedTopicId;
@@ -1611,17 +2021,21 @@ export default function App({
           ? tab.id
           : tab?.reviewChatId;
     if (chatId)
-      return overview.data?.conversations.find(
-        (item) => item.chatId === chatId && item.kind === "main",
-      )?.id;
+      return overviewsByHost
+        .get(hostId)
+        ?.conversations.find(
+          (item) => item.chatId === chatId && item.kind === "main",
+        )?.id;
   }
-  const selectedSessionId = sessionIdFor(activeTab);
+  const selectedSessionId = sessionIdFor(activeTab, selectedHostId);
   const selectedDraftKey =
     activeTab?.kind === "draft"
       ? activeTab.id
       : activeTab?.kind === "chats" && !activeTab.expandedTopicId
         ? activeTab.chatMode === "draft"
-          ? draftChatId(selected)
+          ? selectedAddr
+            ? draftChatId(selectedAddr.agentId)
+            : undefined
           : activeTab.chatMode === "all"
             ? (activeTab.sendChatId ?? activeTab.chatId)
             : activeTab.chatId
@@ -1651,146 +2065,191 @@ export default function App({
     };
   }, [autoClearDays, autoClearNoticeHours]);
 
-  const openSessionIds = useMemo(() => {
+  const openSessionIdsByHost = useMemo(() => {
     const allWorkspaces = selected
       ? { ...workspaces, [selected]: workspace }
       : workspaces;
-    return collectOpenSessionIds(
-      allWorkspaces,
-      overview.data?.conversations ?? [],
-      selectedSessionId,
-    );
+    const grouped = new Map<HostId, Record<string, Workspace>>();
+    for (const [key, ws] of Object.entries(allWorkspaces)) {
+      if (key === sharedWorkspaceId) continue;
+      const { hostId } = parseAgentAddress(key);
+      let bucket = grouped.get(hostId);
+      if (!bucket) {
+        bucket = {};
+        grouped.set(hostId, bucket);
+      }
+      bucket[key] = ws;
+    }
+    const result = new Map<HostId, ReadonlySet<string>>();
+    for (const host of registry.hosts) {
+      const hostWorkspaces = grouped.get(host.id);
+      const conversations = overviewsByHost.get(host.id)?.conversations ?? [];
+      if (!hostWorkspaces && host.id !== selectedHostId) continue;
+      result.set(
+        host.id,
+        collectOpenSessionIds(
+          hostWorkspaces ?? {},
+          conversations,
+          host.id === selectedHostId ? selectedSessionId : undefined,
+        ),
+      );
+    }
+    return result;
   }, [
     workspaces,
     workspace,
     selected,
-    overview.data?.conversations,
+    registry.hosts,
+    overviewsByHost,
+    selectedHostId,
     selectedSessionId,
   ]);
 
-  const prevOpenSessionIdsRef = useRef<Set<string> | null>(null);
+  const prevOpenSessionIdsRef = useRef<Map<HostId, Set<string>> | null>(null);
   useEffect(() => {
     const prev = prevOpenSessionIdsRef.current;
     if (prev) {
-      const closed: string[] = [];
-      for (const id of prev) {
-        if (!openSessionIds.has(id)) closed.push(id);
+      for (const [hostId, prevSet] of prev) {
+        const nextSet = openSessionIdsByHost.get(hostId);
+        const closed: string[] = [];
+        for (const id of prevSet) {
+          if (!nextSet?.has(id)) closed.push(id);
+        }
+        if (closed.length) {
+          recentState.touchConversations(hostId, closed, {
+            minIntervalMs: 60_000,
+          });
+        }
       }
-      if (closed.length)
-        recentState.touchConversations(closed, { minIntervalMs: 60_000 });
     }
-    prevOpenSessionIdsRef.current = new Set(openSessionIds);
-  }, [openSessionIds, recentState.touchConversations]);
+    const snapshot = new Map<HostId, Set<string>>();
+    for (const [hostId, set] of openSessionIdsByHost) {
+      snapshot.set(hostId, new Set(set));
+    }
+    prevOpenSessionIdsRef.current = snapshot;
+  }, [openSessionIdsByHost, recentState.touchConversations]);
 
   useEffect(() => {
     if (page === "agents" && selectedSessionId) {
-      recentState.touchConversations([selectedSessionId], {
+      recentState.touchConversations(selectedHostId, [selectedSessionId], {
         minIntervalMs: 60_000,
       });
     }
-  }, [page, selectedSessionId, recentState.touchConversations]);
+  }, [page, selectedHostId, selectedSessionId, recentState.touchConversations]);
 
   const autoClearPlan = useMemo(() => {
-    if (autoClearDays === null || !agentActivity) {
+    if (autoClearDays === null) {
       return noAutoClearPlan;
     }
-    const warnings = new Map<string, AutoClearEvaluation>();
-    const due: Conversation[] = [];
-    const agentsById = new Map(
-      agentActivity.agents.map((item) => [item.id, item]),
-    );
-    const chatsById = new Map(
-      agentActivity.chats.map((item) => [item.id, item]),
-    );
-    const runsBySession = new Map<string, WorkbenchOverview["runs"]>();
-    for (const run of agentActivity.runs) {
-      const list = runsBySession.get(run.sessionId);
-      if (list) list.push(run);
-      else runsBySession.set(run.sessionId, [run]);
-    }
-    const pendingSessions = new Set(
-      agentActivity.requests.map((request) => request.sessionId),
-    );
-    for (const conversation of agentActivity.conversations) {
-      const owner = agentsById.get(conversation.agentId);
-      const chat = chatsById.get(conversation.chatId);
-      if (!owner || owner.archived || !chat) continue;
-      const sessionRuns = runsBySession.get(conversation.id);
-      const hasActiveOrWaitingRun = Boolean(
-        sessionRuns?.some(
-          (run) =>
-            (run.status !== "queued" && run.status !== "paused") || run.waiting,
-        ),
+    const warningsByHost = new Map<HostId, Map<string, AutoClearEvaluation>>();
+    const due: Array<{ hostId: HostId; conversation: Conversation }> = [];
+    for (const host of registry.hosts) {
+      if (!host.capabilities.online) continue;
+      const activity = activitiesByHost.get(host.id);
+      if (!activity) continue;
+      const hostCursors = readState.getCursors(host.id);
+      const hostRecent = recentState.forHost(host.id);
+      const hostDrafts = draftKeysByHost.get(host.id) ?? emptyStringSet;
+      const hostOpenSessions =
+        openSessionIdsByHost.get(host.id) ?? emptyStringSet;
+      const agentsById = new Map(
+        activity.agents.map((item) => [item.id, item]),
       );
-      const hasPausedOrQueuedRun = Boolean(
-        sessionRuns?.some(
-          (run) => run.status === "paused" || run.status === "queued",
-        ),
-      );
-      const draftKey = conversationDraftKey(conversation);
-      const unread =
-        conversation.unreadSequence > (readCursors[conversation.id] ?? 0);
-      const clearedSequence = Math.max(
-        recentState.cleared[conversation.id] ?? 0,
-        conversation.clearedSequence ?? 0,
-      );
-      const pinned =
-        recentState.pinnedIds.has(conversation.id) ||
-        (conversation.pinnedAt ?? 0) > 0;
-      const evaluation = evaluateAutoClear(
-        {
-          id: conversation.id,
-          unreadSequence: conversation.unreadSequence,
-          clearedSequence,
-          hasForegroundActivity: hasSidebarActivity(conversation),
-          unread,
-          hasActiveOrWaitingRun,
-          hasPausedOrQueuedRun,
-          pending: pendingSessions.has(conversation.id),
-          hasDraft: draftKeys.has(draftKey),
-          hasActiveWatch: Boolean(
-            sessionWatchesBySession.get(conversation.id)?.hasActive,
-          ),
-          pinned,
-          openInTab: openSessionIds.has(conversation.id),
-          lastActiveAtMs: conversationAutoClearBaseMs(
-            conversation,
-            chat,
-            recentState.touched[conversation.id],
-          ),
-        },
-        {
-          autoClearDays,
-          noticeHours: autoClearNoticeHours,
-          nowMs: autoClearNowMs,
-        },
-      );
-      if (evaluation.phase === "warning") {
-        warnings.set(conversation.id, evaluation);
-      } else if (evaluation.phase === "due") {
-        due.push(conversation);
+      const chatsById = new Map(activity.chats.map((item) => [item.id, item]));
+      const runsBySession = new Map<string, WorkbenchOverview["runs"]>();
+      for (const run of activity.runs) {
+        const list = runsBySession.get(run.sessionId);
+        if (list) list.push(run);
+        else runsBySession.set(run.sessionId, [run]);
       }
+      const pendingSessions = new Set(
+        activity.requests.map((request) => request.sessionId),
+      );
+      let hostWarnings: Map<string, AutoClearEvaluation> | undefined;
+      for (const conversation of activity.conversations) {
+        const owner = agentsById.get(conversation.agentId);
+        const chat = chatsById.get(conversation.chatId);
+        if (!owner || owner.archived || !chat) continue;
+        const sessionRuns = runsBySession.get(conversation.id);
+        const hasActiveOrWaitingRun = Boolean(
+          sessionRuns?.some(
+            (run) =>
+              (run.status !== "queued" && run.status !== "paused") ||
+              run.waiting,
+          ),
+        );
+        const hasPausedOrQueuedRun = Boolean(
+          sessionRuns?.some(
+            (run) => run.status === "paused" || run.status === "queued",
+          ),
+        );
+        const draftKey = conversationDraftKey(conversation);
+        const unread =
+          conversation.unreadSequence > (hostCursors[conversation.id] ?? 0);
+        const clearedSequence = Math.max(
+          hostRecent.cleared[conversation.id] ?? 0,
+          conversation.clearedSequence ?? 0,
+        );
+        const pinned =
+          hostRecent.pinnedIds.has(conversation.id) ||
+          (conversation.pinnedAt ?? 0) > 0;
+        const evaluation = evaluateAutoClear(
+          {
+            id: conversation.id,
+            unreadSequence: conversation.unreadSequence,
+            clearedSequence,
+            hasForegroundActivity: hasSidebarActivity(conversation),
+            unread,
+            hasActiveOrWaitingRun,
+            hasPausedOrQueuedRun,
+            pending: pendingSessions.has(conversation.id),
+            hasDraft: hostDrafts.has(draftKey),
+            hasActiveWatch:
+              host.id === LOCAL_HOST_ID
+                ? Boolean(sessionWatchesBySession.get(conversation.id)?.hasActive)
+                : false,
+            pinned,
+            openInTab: hostOpenSessions.has(conversation.id),
+            lastActiveAtMs: conversationAutoClearBaseMs(
+              conversation,
+              chat,
+              hostRecent.touched[conversation.id],
+            ),
+          },
+          {
+            autoClearDays,
+            noticeHours: autoClearNoticeHours,
+            nowMs: autoClearNowMs,
+          },
+        );
+        if (evaluation.phase === "warning") {
+          if (!hostWarnings) hostWarnings = new Map();
+          hostWarnings.set(conversation.id, evaluation);
+        } else if (evaluation.phase === "due") {
+          due.push({ hostId: host.id, conversation });
+        }
+      }
+      if (hostWarnings) warningsByHost.set(host.id, hostWarnings);
     }
-    return warnings.size === 0 && due.length === 0
+    return warningsByHost.size === 0 && due.length === 0
       ? noAutoClearPlan
-      : { warnings, due };
+      : { warningsByHost, due };
   }, [
     autoClearDays,
     autoClearNoticeHours,
     autoClearNowMs,
-    agentActivity,
-    readCursors,
-    recentState.cleared,
-    recentState.pinnedIds,
-    recentState.touched,
-    draftKeys,
-    openSessionIds,
+    registry.hosts,
+    activitiesByHost,
+    readState,
+    recentState,
+    draftKeysByHost,
+    openSessionIdsByHost,
     sessionWatchesBySession,
   ]);
 
   useEffect(() => {
     if (
-      !overview.isSuccess ||
+      !anyOverviewReady ||
       autoClearDays === null ||
       sidebarInteracting ||
       autoClearPlan.due.length === 0
@@ -1798,14 +2257,31 @@ export default function App({
       return;
     }
     const items = autoClearPlan.due;
-    const ids = items.map((item) => item.id);
-    recentState.clearConversations(items);
+    const grouped = new Map<HostId, Conversation[]>();
+    for (const { hostId, conversation } of items) {
+      const list = grouped.get(hostId);
+      if (list) list.push(conversation);
+      else grouped.set(hostId, [conversation]);
+    }
+    for (const [hostId, list] of grouped) {
+      recentState.clearConversations(hostId, list);
+    }
+    const toastKey = items
+      .map((item) => `${item.hostId}:${item.conversation.id}`)
+      .join(",");
     toast(t("agents.autoClearedToast", { count: items.length }), {
-      id: `sidebar-auto-clear:${ids.join(",")}`,
+      id: `sidebar-auto-clear:${toastKey}`,
       duration: 8000,
       action: {
         label: t("agents.autoClearUndo"),
-        onClick: () => recentState.restoreConversations(ids),
+        onClick: () => {
+          for (const [hostId, list] of grouped) {
+            recentState.restoreConversations(
+              hostId,
+              list.map((c) => c.id),
+            );
+          }
+        },
       },
       cancel: {
         label: t("agents.autoClearViewCleared"),
@@ -1817,20 +2293,24 @@ export default function App({
       },
     });
   }, [
-    overview.isSuccess,
+    anyOverviewReady,
     autoClearDays,
     sidebarInteracting,
     autoClearPlan.due,
     recentState.clearConversations,
     recentState.restoreConversations,
+    setPage,
     t,
   ]);
+
   const activeSessionId =
     activeTab?.sessionId ?? activeTab?.diff?.sessionId ?? selectedSessionId;
   const gitConversation = useMemo(
     () =>
-      overview.data?.conversations.find((item) => item.id === activeSessionId),
-    [activeSessionId, overview.data?.conversations],
+      selectedOverview?.conversations.find(
+        (item) => item.id === activeSessionId,
+      ),
+    [activeSessionId, selectedOverview?.conversations],
   );
   const gitSessionId =
     activeTab?.kind === "shared" ||
@@ -1839,19 +2319,27 @@ export default function App({
       !gitConversation.comparison)
       ? undefined
       : activeSessionId;
-  const gitAgent = gitConversation && activeTab?.kind !== "shared"
-    ? agents.find((item) => item.id === gitConversation.agentId)
-    : agent;
-  const gitRoots = useGitRoots(gitAgent?.id, gitAgent?.profile.roots, gitSessionId);
-  const canOpenDiff = !!gitRoots.data?.length;
+  const gitAgent =
+    gitConversation && activeTab?.kind !== "shared"
+      ? agents.find((item) => item.id === gitConversation.agentId)
+      : agent;
+  const gitRoots = useGitRoots(
+    selectedHost.capabilities.diff ? gitAgent?.id : undefined,
+    gitAgent?.profile.roots,
+    gitSessionId,
+    undefined,
+    selectedHost.client,
+  );
+  const canOpenDiff = selectedHost.capabilities.diff && !!gitRoots.data?.length;
   function contextualTool(tab: WorkspaceTab, source?: WorkspaceTab) {
+    const rawAgentId = selectedAddr?.agentId ?? "";
     if (tab.kind === "browser")
       return {
         ...tab,
         sourceConversation:
           source?.kind === "chats"
             ? source.chatMode === "draft"
-              ? draftChatId(selected)
+              ? draftChatId(rawAgentId)
               : (source.chatMode === "all"
                   ? (source.sendChatId ?? source.chatId)
                   : source.chatId) ?? source.id
@@ -1878,11 +2366,10 @@ export default function App({
       source.expandedTopicId
     )
       return toolTab("diff", source.expandedTopicId);
-    // A Chat can contain only Topics and have no main session yet.
     const chatId =
       source?.kind === "chats"
         ? source.chatMode === "draft"
-          ? draftChatId(selected)
+          ? draftChatId(rawAgentId)
           : source.chatMode === "all"
             ? (source.sendChatId ?? source.chatId)
             : source.chatId
@@ -1895,75 +2382,61 @@ export default function App({
   }
   function openTerminalPreview(
     url: string,
-    agentId: string,
+    agentKey: string,
     terminal: WorkspaceTab,
   ) {
+    const { hostId, agentId } = parseAgentAddress(agentKey);
     const { id, title } = toolTab("browser");
-    const session = overview.data?.conversations.find(
-      (item) => item.agentId === agentId && item.id === terminal.sessionId,
-    );
+    const session = overviewsByHost
+      .get(hostId)
+      ?.conversations.find(
+        (item) => item.agentId === agentId && item.id === terminal.sessionId,
+      );
     const sourceConversation = terminal.sessionId
       ? session?.kind === "main"
         ? session.chatId
         : "topic:" + terminal.sessionId
-      : lastConversation.current.get(agentId);
+      : lastConversation.current.get(agentKey);
     openTab(
       { id, title, kind: "browser", url, sourceConversation },
-      agentId,
+      agentKey,
       paneOf(terminal) === "main" ? "side" : "main",
     );
   }
-  const openBrowserFromEvent = useEventCallback((url: string, agentId: string) => {
-    const targetAgent = agentId || agent?.id;
-    if (!targetAgent) return;
-    const { id, title } = toolTab("browser");
-    openTab(
-      {
-        id,
-        title,
-        kind: "browser",
-        url,
-        sourceConversation: lastConversation.current.get(targetAgent),
-      },
-      targetAgent,
-      "side",
-    );
-  });
+  const openBrowserFromEvent = useEventCallback(
+    (url: string, agentId: string) => {
+      const targetKey = agentId
+        ? agentId.startsWith("node/")
+          ? agentId
+          : agentAddressKey(selectedHostId, agentId)
+        : selected;
+      if (!targetKey || targetKey === sharedWorkspaceId) return;
+      const { id, title } = toolTab("browser");
+      openTab(
+        {
+          id,
+          title,
+          kind: "browser",
+          url,
+          sourceConversation: lastConversation.current.get(targetKey),
+        },
+        targetKey,
+        "side",
+      );
+    },
+  );
   useEffect(() => {
     const onOpenBrowser = (event: Event) => {
-      const detail = (event as CustomEvent<{ url?: string; agentId?: string }>).detail;
+      const detail = (
+        event as CustomEvent<{ url?: string; agentId?: string }>
+      ).detail;
       if (detail?.url) {
         openBrowserFromEvent(detail.url, detail.agentId ?? "");
       }
     };
-    const onOpenRemoteAgent = (event: Event) => {
-      const detail = (
-        event as CustomEvent<{
-          nodeId?: string;
-          agentId?: string;
-          chatId?: string;
-          topicId?: string;
-          runId?: string;
-        }>
-      ).detail;
-      if (detail?.nodeId && detail?.agentId) {
-        const key = `node/${detail.nodeId}/${detail.agentId}`;
-        setRemoteNavTarget({
-          key,
-          chatId: detail.chatId,
-          topicId: detail.topicId,
-          runId: detail.runId,
-        });
-        setSelected(key);
-        setPage("agents");
-        setWorkspaceSearch(undefined);
-      }
-    };
     window.addEventListener("lever:open-browser", onOpenBrowser);
-    window.addEventListener("lever:open-remote-agent", onOpenRemoteAgent);
     return () => {
       window.removeEventListener("lever:open-browser", onOpenBrowser);
-      window.removeEventListener("lever:open-remote-agent", onOpenRemoteAgent);
     };
   }, [openBrowserFromEvent]);
   function showWorkspaceSearch({
@@ -1989,7 +2462,7 @@ export default function App({
       initialQuery,
       initialSubViewId,
       fileSource:
-        !scope && agent
+        !scope && agent && selectedHost.capabilities.files
           ? {
               kind: "agent",
               id: agent.id,
@@ -1997,27 +2470,40 @@ export default function App({
               workingCopyId: searchTab?.workingCopyId,
             }
           : undefined,
+      fileHostId:
+        !scope && agent && selectedHost.capabilities.files
+          ? selectedHostId
+          : undefined,
       returnFocus: trigger instanceof HTMLElement ? trigger : null,
     }));
   }
-  function canPreviewConversation(tab: WorkspaceTab) {
+  function canPreviewConversation(
+    tab: WorkspaceTab,
+    hostId: HostId = selectedHostId,
+  ) {
     if (tab.kind === "chats") return false;
+    const host = registry.getHost(hostId);
+    const prefix = host?.draftPrefix ?? "";
     const keys =
       tab.kind === "chat" && tab.expandedTopicId
         ? [tab.id, tab.expandedTopicId]
         : [tab.topic?.sessionId ?? tab.id];
+    const hostRequests = overviewsByHost.get(hostId)?.requests;
     return (
       keys.every(
-        (key) => !composerInsertions.has(key) && !hasStoredComposerInput(key),
+        (key) =>
+          !composerInsertions.has(`${hostId}:${key}`) &&
+          !hasStoredComposerInput(prefix + key),
       ) &&
-      !pendingRequests?.some(
-        (r) => hasQuestionDraft(r.id) && r.sessionId === sessionIdFor(tab),
+      !hostRequests?.some(
+        (r) =>
+          hasQuestionDraft(r.id) && r.sessionId === sessionIdFor(tab, hostId),
       )
     );
   }
   function openTab(
     tab: WorkspaceTab,
-    agentId = selected,
+    agentKey = selected,
     pane?: Pane,
     {
       mode = "browse",
@@ -2027,7 +2513,12 @@ export default function App({
       activatePane?: boolean;
     } = {},
   ) {
-    prefetchConversation(tab);
+    const targetHostId =
+      agentKey && agentKey !== sharedWorkspaceId
+        ? parseAgentAddress(agentKey).hostId
+        : selectedHostId;
+    const targetHost = registry.getHost(targetHostId);
+    if (targetHost) prefetchConversation(tab, targetHost.client);
     if (
       activatePane &&
       (tab.kind === "chats" ||
@@ -2035,11 +2526,11 @@ export default function App({
         tab.kind === "topic" ||
         tab.kind === "draft")
     )
-      lastConversation.current.set(agentId, tab.id);
-    openWorkspaceTab(tab, agentId, pane, {
+      lastConversation.current.set(agentKey, tab.id);
+    openWorkspaceTab(tab, agentKey, pane, {
       canPreview:
         mode === "browse" && isConversationTab(tab) && tab.kind !== "chats"
-          ? canPreviewConversation
+          ? (candidate) => canPreviewConversation(candidate, targetHostId)
           : undefined,
       activatePane,
     });
@@ -2057,7 +2548,7 @@ export default function App({
   function selectTab(id: string) {
     if (id === floatingBrowser) setFloatingBrowser("");
     const tab = workspace.tabs.find((item) => item.id === id);
-    if (tab) prefetchConversation(tab);
+    if (tab) prefetchConversation(tab, selectedHost.client);
     rememberConversation(id);
     selectWorkspaceTab(id);
   }
@@ -2091,6 +2582,8 @@ export default function App({
     const panels: {
       key: string;
       owner: string;
+      hostId: HostId;
+      host: HostRuntime;
       agent?: Agent;
       tab: WorkspaceTab;
       inTabStrip: boolean;
@@ -2101,6 +2594,8 @@ export default function App({
             .map((tab) => ({
               key: conversationRetentionKey(tab),
               owner: selected,
+              hostId: sharedWorkspace ? shellHost.id : selectedHostId,
+              host: sharedWorkspace ? shellHost : selectedHost,
               agent,
               tab,
               inTabStrip: true,
@@ -2110,50 +2605,57 @@ export default function App({
       panels.map((item) => `${item.owner}:${item.key}`),
     );
     for (const entry of recent) {
+      if (entry.agentId === sharedWorkspaceId) continue;
       const entryKey = conversationRetentionKey(entry.tab);
       if (mountedKeys.has(`${entry.agentId}:${entryKey}`)) continue;
+      const entryAddr = parseAgentAddress(entry.agentId);
+      const entryHost = registry.getHost(entryAddr.hostId);
+      const entryOverview = overviewsByHost.get(entryAddr.hostId);
+      if (!entryHost || !entryOverview) continue;
       const retainedChatId =
         entry.tab.kind === "chats" && entry.tab.chatMode === "chat"
           ? entry.tab.chatId
           : undefined;
       if (
         retainedChatId &&
-        !allChats.some(
+        !entryOverview.chats.some(
           (chat) =>
-            chat.id === retainedChatId && chat.agentId === entry.agentId,
+            chat.id === retainedChatId && chat.agentId === entryAddr.agentId,
         )
       ) {
         continue;
       }
-      const owner = overview.data?.agents.find(
-        (item) => item.id === entry.agentId,
+      const owner = entryOverview.agents.find(
+        (item) => item.id === entryAddr.agentId,
       );
-      // Replacing a preview or switching chats inside a hub tab leaves the
-      // prior transcript warm in one of the bounded recent-panel slots.
       if (owner) {
-        mountedKeys.add(`${owner.id}:${entryKey}`);
+        mountedKeys.add(`${entry.agentId}:${entryKey}`);
         panels.push({
           key: entryKey,
-          owner: owner.id,
+          owner: entry.agentId,
+          hostId: entryHost.id,
+          host: entryHost,
           agent: owner,
           tab: entry.tab,
           inTabStrip: false,
         });
       }
     }
-    // Tab order only belongs to the strip. Keep mounted panel keys in DOM order.
     return panels.sort(
       (a, b) =>
         a.owner.localeCompare(b.owner) || a.key.localeCompare(b.key),
     );
   }, [
     agent,
-    allChats,
     sharedWorkspace,
     workspace.tabs,
     selected,
+    selectedHostId,
+    selectedHost,
+    shellHost,
     recent,
-    overview.data?.agents,
+    registry,
+    overviewsByHost,
   ]);
   const mainTopicId = maximized ? undefined : mainTab?.topic?.sessionId;
   const sideTopicId = split ? sideTab?.topic?.sessionId : undefined;
@@ -2161,35 +2663,42 @@ export default function App({
     () => [mainTopicId, sideTopicId].filter((id): id is string => !!id),
     [mainTopicId, sideTopicId],
   );
-  function prefetchAgent(id: string) {
-    if (id === selected) return;
-    const target = workspaces[id];
+  function prefetchAgent(agentKey: string) {
+    if (agentKey === selected || agentKey === sharedWorkspaceId) return;
+    const { hostId, agentId } = parseAgentAddress(agentKey);
+    const host = registry.getHost(hostId);
+    if (!host || !host.capabilities.online) return;
+    const target = workspaces[agentKey];
     if (target) {
       const { mainTab, sideTab, maximized, split } = workspaceView(
         target,
         compactWorkbench,
       );
-      if (mainTab && !maximized) prefetchConversation(mainTab);
-      if (sideTab && split) prefetchConversation(sideTab);
+      if (mainTab && !maximized) prefetchConversation(mainTab, host.client);
+      if (sideTab && split) prefetchConversation(sideTab, host.client);
     } else {
-      const chat = agentActivity
-        ? preferredAgentChat(agentActivity.chats, id)
+      const activity = activitiesByHost.get(hostId);
+      const chat = activity
+        ? preferredAgentChat(activity.chats, agentId)
         : undefined;
       if (chat)
-        prefetchConversation({ id: chat.id, kind: "chat", title: chat.title });
+        prefetchConversation(
+          { id: chat.id, kind: "chat", title: chat.title },
+          host.client,
+        );
     }
   }
-  function choose(id: string) {
-    setSelected(id);
+  function choose(agentKey: string) {
+    setSelected(agentKey);
     if (innerWidth < 760) setSidebar(false);
   }
-  function openAgentProfile(id: string) {
-    openTab(toolTab("profile"), id);
-    choose(id);
+  function openAgentProfile(agentKey: string) {
+    openTab(toolTab("profile"), agentKey);
+    choose(agentKey);
   }
-  function switchAgent(id: string) {
-    prefetchAgent(id);
-    choose(id);
+  function switchAgent(agentKey: string) {
+    prefetchAgent(agentKey);
+    choose(agentKey);
   }
   function openSharedConversation(conversation: SharedConversation) {
     const { id, provider, runtime, title } = conversation;
@@ -2212,17 +2721,21 @@ export default function App({
     setPage("agents");
   }
   const showTasks = useCallback(
-    (id?: string, kind: TaskDestination["kind"] = "task") => {
-      if (!isRemotePeer) prefetchPrimaryPage("tasks");
+    (
+      id?: string,
+      kind: TaskDestination["kind"] = "task",
+      hostId?: HostId,
+    ) => {
+      if (!isHub) prefetchPrimaryPage("tasks");
       setTasksOpened(true);
       setTaskAlert(false);
-      setRevealTask(id ? { id, kind } : undefined);
+      setRevealTask(id ? { id, kind, hostId } : undefined);
       setPage("tasks");
     },
-    [isRemotePeer, setPage],
+    [isHub, setPage],
   );
   function openChatInHub(
-    agentId: string,
+    agentKey: string,
     chatId: string,
     {
       chatMode = "chat",
@@ -2240,8 +2753,8 @@ export default function App({
       preserveExistingMode?: boolean;
     } = {},
   ): string {
-    const tabs = workspaceFor(agentId)?.tabs ?? [];
-    const hubId = chatHubTabId(agentId);
+    const tabs = workspaceFor(agentKey)?.tabs ?? [];
+    const hubId = chatHubTabId(agentKey);
     const existingHub = tabs.find(
       (item): item is Extract<WorkspaceTab, { kind: "chats" }> =>
         item.id === hubId && item.kind === "chats",
@@ -2266,70 +2779,88 @@ export default function App({
         chatId: resolvedChatId,
         ...(clearExpandedTopic ? { expandedTopicId: undefined } : {}),
       },
-      agentId,
+      agentKey,
       primaryTabPane(tabs, hubId, pane),
       { mode: "keep", activatePane },
     );
     return hubId;
   }
   function detachChatToOtherPane(
-    agentId: string,
+    agentKey: string,
     sourceTabId: string,
     chatId: string,
     title: string,
   ) {
-    const tabs = workspaceFor(agentId)?.tabs ?? [];
+    const { hostId } = parseAgentAddress(agentKey);
+    const tabs = workspaceFor(agentKey)?.tabs ?? [];
     const source = tabs.find((item) => item.id === sourceTabId);
-    const chat = overview.data?.chats.find((item) => item.id === chatId);
+    const chat = overviewsByHost
+      .get(hostId)
+      ?.chats.find((item) => item.id === chatId);
     openTab(
       {
         id: chatId,
         kind: "chat",
         title: chat ? displayChatTitle(chat, t) : title,
       },
-      agentId,
+      agentKey,
       source ? oppositePane(paneOf(source)) : "side",
       { mode: "keep" },
     );
   }
-  function openChat(chatId: string, agentId: string, title: string): string {
-    const tabs = workspaceFor(agentId)?.tabs ?? [];
+  function openChat(
+    hostId: HostId,
+    chatId: string,
+    agentId: string,
+    title: string,
+  ): string {
+    const agentKey = agentAddressKey(hostId, agentId);
+    const tabs = workspaceFor(agentKey)?.tabs ?? [];
     const detached = tabs.find(
       (item) => item.kind === "chat" && item.id === chatId,
     );
     let tabId: string;
     if (detached) {
-      const chat = overview.data?.chats.find((item) => item.id === chatId);
+      const chat = overviewsByHost
+        .get(hostId)
+        ?.chats.find((item) => item.id === chatId);
       openTab(
         { id: chatId, kind: "chat", title: chat?.title ?? title },
-        agentId,
+        agentKey,
         paneOf(detached),
       );
       tabId = chatId;
     } else {
-      tabId = openChatInHub(agentId, chatId, {
+      tabId = openChatInHub(agentKey, chatId, {
         chatMode: "chat",
         clearExpandedTopic: true,
       });
     }
-    choose(agentId);
+    choose(agentKey);
     setPage("agents");
     return tabId;
   }
-  function showAutomations(id?: string) {
-    if (id) setSelectedAutomation(id);
-    prefetchPrimaryPage("automations");
+  function showAutomations(id?: string, hostId?: HostId) {
+    if (id) setSelectedAutomation({ hostId: hostId ?? shellHost.id, id });
+    if (!isHub) prefetchPrimaryPage("automations");
     setPage("automations");
   }
   function openRun(
+    hostId: HostId,
     run: RunLocation & { agentId: string },
     title: string,
     options?: { sideBySide?: boolean; sourceSessionId?: string },
   ) {
-    if (options?.sideBySide && page === "agents" && agent) {
-      const pane = companionPaneFor(agent.id, options.sourceSessionId);
+    const hostOverview = overviewsByHost.get(hostId);
+    if (
+      options?.sideBySide &&
+      page === "agents" &&
+      agent &&
+      hostId === selectedHostId
+    ) {
+      const pane = companionPaneFor(selected, options.sourceSessionId);
       if (run.topic) {
-        const topic = overview.data?.conversations.find(
+        const topic = hostOverview?.conversations.find(
           ({ id }) => id === run.sessionId,
         );
         const id = "topic:" + run.sessionId;
@@ -2340,42 +2871,44 @@ export default function App({
             title: topic?.title || title,
             topic: { chatId: run.chatId, sessionId: run.sessionId },
           },
-          agent.id,
+          selected,
           pane,
         );
         requestFocusComposer(undefined);
         if (run.runId) requestReveal({ tabId: id, runId: run.runId });
         return;
       }
-      const chat = overview.data?.chats.find((item) => item.id === run.chatId);
+      const chat = hostOverview?.chats.find((item) => item.id === run.chatId);
       openTab(
         {
           id: run.chatId,
           kind: "chat",
           title: chat ? displayChatTitle(chat, t) : title,
         },
-        agent.id,
+        selected,
         pane,
       );
       requestFocusComposer(undefined);
       requestReveal({ tabId: run.chatId, runId: run.runId });
       return;
     }
+    const targetKey = agentAddressKey(hostId, run.agentId);
     let revealedChatTabId = run.chatId;
     if (run.topic) {
-      const topic = overview.data?.conversations.find(
+      const topic = hostOverview?.conversations.find(
         ({ id }) => id === run.sessionId,
       );
       openTopicTab(
+        hostId,
         run.chatId,
         run.sessionId,
         run.agentId,
         topic?.title || title,
       );
-      choose(run.agentId);
+      choose(targetKey);
       setPage("agents");
     } else {
-      revealedChatTabId = openChat(run.chatId, run.agentId, title);
+      revealedChatTabId = openChat(hostId, run.chatId, run.agentId, title);
     }
     requestFocusComposer(undefined);
     if (run.runId) {
@@ -2385,15 +2918,22 @@ export default function App({
       });
     }
   }
-  function openTaskChat(execution: TaskExecution, title: string) {
-    if (execution.topic || execution.automationId) openRun(execution, title);
-    else openChat(execution.chatId, execution.agentId, title);
+  function openTaskChat(
+    hostId: HostId,
+    execution: TaskExecution,
+    title: string,
+  ) {
+    if (execution.topic || execution.automationId)
+      openRun(hostId, execution, title);
+    else openChat(hostId, execution.chatId, execution.agentId, title);
   }
   function openLinkedConversation(
+    hostId: HostId,
     target: ConversationLinkAttrs,
     mode?: OpenConversationMode,
   ) {
-    const data = queryClient.getQueryData<Overview>(["overview"]);
+    const host = registry.getHost(hostId);
+    const data = host?.client.getQueryData<Overview>(["overview"]);
     const session = data?.conversations.find((item) => item.id === target.id);
     const chatId = session?.chatId || target.chatId;
     const chat = chatId
@@ -2412,6 +2952,7 @@ export default function App({
         }
       : undefined;
     openConversation(
+      hostId,
       chat.id,
       session.kind === "topic" ? session.id : undefined,
       target.runId || undefined,
@@ -2420,11 +2961,11 @@ export default function App({
   }
   const showPlugin = useCallback(
     (id?: string) => {
-      if (!isRemotePeer) prefetchPrimaryPage("plugins");
+      if (!isHub) prefetchPrimaryPage("plugins");
       setPluginTarget(id);
       setPage("plugins");
     },
-    [isRemotePeer, setPage],
+    [isHub, setPage],
   );
   const showProviderSettings = useCallback(
     (id?: string, pluginId?: string) => {
@@ -2434,12 +2975,14 @@ export default function App({
     [setPage],
   );
   const showChannel = useCallback(
-    (channel: string) => showPlugin(channel === "feishu" ? "lever.feishu" : channel),
+    (channel: string) =>
+      showPlugin(channel === "feishu" ? "lever.feishu" : channel),
     [showPlugin],
   );
-  function newChat(agentId: string, pane?: Pane) {
-    const tabs = workspaceFor(agentId)?.tabs ?? [];
-    const hubId = chatHubTabId(agentId);
+  function newChat(hostId: HostId, agentId: string, pane?: Pane) {
+    const agentKey = agentAddressKey(hostId, agentId);
+    const tabs = workspaceFor(agentKey)?.tabs ?? [];
+    const hubId = chatHubTabId(agentKey);
     const existingHub = tabs.find(
       (item): item is Extract<WorkspaceTab, { kind: "chats" }> =>
         item.id === hubId && item.kind === "chats",
@@ -2462,11 +3005,11 @@ export default function App({
         };
     openTab(
       tab,
-      agentId,
+      agentKey,
       openStandaloneDraft ? "side" : primaryTabPane(tabs, hubId, pane),
       { mode: openStandaloneDraft ? "browse" : "keep" },
     );
-    choose(agentId);
+    choose(agentKey);
     requestAnimationFrame(() =>
       document
         .getElementById(`panel-${encodeURIComponent(tab.id)}`)
@@ -2475,42 +3018,45 @@ export default function App({
     );
     return tab;
   }
-  function openNewWorkspaceChat(agentId: string) {
+  function openNewWorkspaceChat(agentKey: string) {
+    const { hostId, agentId } = parseAgentAddress(agentKey);
     setPage("agents");
-    newChat(agentId, "main");
+    newChat(hostId, agentId, "main");
   }
   function finishDraft(
-    agentId: string,
+    agentKey: string,
     chatId: string,
     focus: boolean,
     fallbackPane?: Pane,
   ) {
+    const { agentId } = parseAgentAddress(agentKey);
     const id = draftChatId(agentId);
-    const tabs = workspaceFor(agentId)?.tabs ?? [];
+    const tabs = workspaceFor(agentKey)?.tabs ?? [];
     if (tabs.some((tab) => tab.kind === "draft" && tab.id === id)) {
       replaceTab(
         id,
         { id: chatId, kind: "chat", title: t("workspace.newChat") },
-        agentId,
+        agentKey,
         fallbackPane,
       );
       if (focus) requestFocusComposer(chatId);
-      if (lastConversation.current.get(agentId) === id)
-        lastConversation.current.set(agentId, chatId);
+      if (lastConversation.current.get(agentKey) === id)
+        lastConversation.current.set(agentKey, chatId);
       return;
     }
-    const hubId = openChatInHub(agentId, chatId, {
+    const hubId = openChatInHub(agentKey, chatId, {
       chatMode: "chat",
       pane: fallbackPane,
       activatePane: focus,
       clearExpandedTopic: true,
     });
-    updateChatHub(agentId, { sendChatId: chatId });
+    updateChatHub(agentKey, { sendChatId: chatId });
     if (focus) requestFocusComposer(hubId);
-    if (lastConversation.current.get(agentId) === id)
-      lastConversation.current.set(agentId, hubId);
+    if (lastConversation.current.get(agentKey) === id)
+      lastConversation.current.set(agentKey, hubId);
   }
   function composerTarget(preferred?: string) {
+    const rawAgentId = selectedAddr?.agentId ?? "";
     const isConversation = (tab: WorkspaceTab) =>
       tab.kind === "chats" ||
       tab.kind === "chat" ||
@@ -2518,9 +3064,9 @@ export default function App({
       tab.kind === "draft";
     const source =
       preferred && !workspace.tabs.some((tab) => tab.id === preferred)
-        ? overview.data?.conversations.find(
+        ? selectedOverview?.conversations.find(
             (item) =>
-              item.agentId === selected &&
+              item.agentId === rawAgentId &&
               (item.kind === "topic" ? "topic:" + item.id : item.chatId) ===
                 preferred,
           )
@@ -2555,20 +3101,20 @@ export default function App({
             title: t("workspace.chat"),
             chatId: chats[0].id,
           } satisfies WorkspaceTab)
-        : newChat(selected, "main"));
+        : newChat(selectedHostId, rawAgentId, "main"));
     openTab(target, selected, undefined, {
       mode: target.kind === "chats" ? "keep" : "browse",
     });
     if (target.kind === "topic") return target.topic.sessionId;
     if (target.kind === "chats") {
       if (target.expandedTopicId) return target.expandedTopicId;
-      if (target.chatMode === "draft") return draftChatId(selected);
+      if (target.chatMode === "draft") return draftChatId(rawAgentId);
       return (
         (target.chatMode === "all"
           ? (target.sendChatId ?? target.chatId)
           : target.chatId) ??
         chats[0]?.id ??
-        draftChatId(selected)
+        draftChatId(rawAgentId)
       );
     }
     if (target.kind === "chat" && target.expandedTopicId)
@@ -2576,7 +3122,7 @@ export default function App({
     return target.id;
   }
   function addToChat(reference: Reference) {
-    insertIntoComposer({
+    insertIntoComposer(selectedHostId, {
       id: crypto.randomUUID(),
       composer: composerTarget(),
       kind: "reference",
@@ -2587,7 +3133,7 @@ export default function App({
     const composer = composerTarget(source);
     const id = crypto.randomUUID();
     if ("file" in context) {
-      insertIntoComposer({
+      insertIntoComposer(selectedHostId, {
         kind: "files",
         composer,
         id,
@@ -2599,7 +3145,7 @@ export default function App({
     const label = element.text
       ? element.tag + " «" + element.text.slice(0, 60) + "»"
       : element.tag;
-    insertIntoComposer({
+    insertIntoComposer(selectedHostId, {
       kind: "reference",
       composer,
       id,
@@ -2611,14 +3157,17 @@ export default function App({
       },
     });
   }
-  const insertIntoComposer = useCallback((insertion: ComposerInsertion) => {
-    setComposerInsertions((current) =>
-      new Map(current).set(insertion.composer, insertion),
-    );
-  }, []);
+  const insertIntoComposer = useCallback(
+    (hostId: HostId, insertion: ComposerInsertion) => {
+      setComposerInsertions((current) =>
+        new Map(current).set(`${hostId}:${insertion.composer}`, insertion),
+      );
+    },
+    [],
+  );
   const insertQuote = useCallback(
-    (composer: string, quote: MessageQuote) => {
-      insertIntoComposer({
+    (hostId: HostId, composer: string, quote: MessageQuote) => {
+      insertIntoComposer(hostId, {
         id: crypto.randomUUID(),
         composer,
         kind: "quote",
@@ -2627,21 +3176,21 @@ export default function App({
     },
     [insertIntoComposer],
   );
-  function workspaceFor(agentId: string) {
-    return agentId === selected ? workspace : workspaces[agentId];
+  function workspaceFor(agentKey: string) {
+    return agentKey === selected ? workspace : workspaces[agentKey];
   }
-  function companionPaneFor(ownerId: string, sessionId?: string): Pane {
-    const targetTabs = workspaceFor(ownerId)?.tabs ?? [];
+  function companionPaneFor(ownerKey: string, sessionId?: string): Pane {
+    const targetTabs = workspaceFor(ownerKey)?.tabs ?? [];
     const sourceTab =
-      page === "agents" && ownerId === selected
+      page === "agents" && ownerKey === selected
         ? ((sessionId
             ? targetTabs.find((tab) => tab.id === `topic:${sessionId}`)
             : undefined) ?? activeTab)
         : undefined;
     return companionPane(targetTabs, sourceTab ? paneOf(sourceTab) : undefined);
   }
-  function conversationTabState(conversation: Conversation) {
-    const target = workspaceFor(conversation.agentId);
+  function conversationTabState(hostId: HostId, conversation: Conversation) {
+    const target = workspaceFor(agentAddressKey(hostId, conversation.agentId));
     if (conversation.kind === "topic") {
       const id = "topic:" + conversation.id;
       if (target?.previews?.main === id || target?.previews?.side === id)
@@ -2662,6 +3211,7 @@ export default function App({
       : "closed";
   }
   function openTopicTab(
+    hostId: HostId,
     chatId: string,
     sessionId: string,
     agentId: string,
@@ -2676,12 +3226,13 @@ export default function App({
       revealInChat?: { comparisonId?: string };
     } = {},
   ) {
+    const agentKey = agentAddressKey(hostId, agentId);
     const id = `topic:${sessionId}`;
-    const targetTabs = workspaceFor(agentId)?.tabs ?? [];
+    const targetTabs = workspaceFor(agentKey)?.tabs ?? [];
     const detachedChat = targetTabs.find(
       (item) => item.kind === "chat" && item.id === chatId,
     );
-    const parentTabId = detachedChat ? chatId : chatHubTabId(agentId);
+    const parentTabId = detachedChat ? chatId : chatHubTabId(agentKey);
     const { topicPane, chatPane } = resolveTopicPanes({
       tabs: targetTabs,
       chatId: parentTabId,
@@ -2692,9 +3243,9 @@ export default function App({
     if (revealInChat && chatPane) {
       const { comparisonId } = revealInChat;
       if (detachedChat) {
-        openTab(detachedChat, agentId, chatPane, { activatePane: false });
+        openTab(detachedChat, agentKey, chatPane, { activatePane: false });
       } else {
-        openChatInHub(agentId, chatId, {
+        openChatInHub(agentKey, chatId, {
           chatMode: "chat",
           pane: chatPane,
           activatePane: false,
@@ -2714,16 +3265,18 @@ export default function App({
         title: title.replace(/\s+/g, " ").slice(0, 80),
         topic: { chatId, sessionId },
       },
-      agentId,
+      agentKey,
       topicPane,
       { mode },
     );
     requestFocusComposer(id);
   }
-  function openTopic(view: SessionView, quote?: MessageQuote) {
+  function openTopic(hostId: HostId, view: SessionView, quote?: MessageQuote) {
     const { session, root } = view;
-    queryClient.setQueryData(["session", session.id, "info"], view);
+    const host = registry.getHost(hostId);
+    host?.client.setQueryData(["session", session.id, "info"], view);
     openTopicTab(
+      hostId,
       session.chatId,
       session.id,
       session.agentId,
@@ -2733,34 +3286,37 @@ export default function App({
         root?.attachments[0]?.name ||
         t("chat.topic"),
     );
-    if (quote) insertQuote(session.id, quote);
+    if (quote) insertQuote(hostId, session.id, quote);
   }
-  function openComparisonTopic(session: Session) {
-    const chat = overview.data?.chats.find(
-      (item) => item.id === session.chatId,
-    );
-    const topic = overview.data?.conversations.find(
+  function openComparisonTopic(hostId: HostId, session: Session) {
+    const hostOverview = overviewsByHost.get(hostId);
+    const chat = hostOverview?.chats.find((item) => item.id === session.chatId);
+    const topic = hostOverview?.conversations.find(
       (item) => item.id === session.id,
     );
     openTopicTab(
+      hostId,
       session.chatId,
       session.id,
       session.agentId,
       topic?.title || chat?.title || t("chat.topic"),
     );
-    choose(session.agentId);
+    choose(agentAddressKey(hostId, session.agentId));
   }
   function locateComparison(
+    hostId: HostId,
     origin: NonNullable<Session["comparison"]>,
     sourceSessionId?: string,
   ) {
-    const chat = overview.data?.chats.find((item) => item.id === origin.chatId);
+    const hostOverview = overviewsByHost.get(hostId);
+    const chat = hostOverview?.chats.find((item) => item.id === origin.chatId);
     if (!chat) return;
-    const tabs = workspaceFor(chat.agentId)?.tabs ?? [];
+    const agentKey = agentAddressKey(hostId, chat.agentId);
+    const tabs = workspaceFor(agentKey)?.tabs ?? [];
     const detached = tabs.find(
       (item) => item.kind === "chat" && item.id === chat.id,
     );
-    const parentTabId = detached ? chat.id : chatHubTabId(chat.agentId);
+    const parentTabId = detached ? chat.id : chatHubTabId(agentKey);
     const targetPane = locateChatPane({
       tabs,
       chatId: parentTabId,
@@ -2771,26 +3327,27 @@ export default function App({
     if (detached) {
       openTab(
         { id: chat.id, kind: "chat", title: displayChatTitle(chat, t) },
-        chat.agentId,
+        agentKey,
         targetPane,
       );
     } else {
-      openChatInHub(chat.agentId, chat.id, {
+      openChatInHub(agentKey, chat.id, {
         chatMode: "chat",
         pane: targetPane,
         clearExpandedTopic: true,
       });
     }
-    choose(chat.agentId);
+    choose(agentKey);
     setPage("agents");
     requestFocusComposer(undefined);
     requestReveal({ tabId: parentTabId, comparisonId: origin.id });
   }
-  function selectChatTopic(agentId: string, tabId: string, topicId?: string) {
-    setChatTopic(agentId, tabId, topicId);
+  function selectChatTopic(agentKey: string, tabId: string, topicId?: string) {
+    setChatTopic(agentKey, tabId, topicId);
     requestFocusComposer(topicId ? tabId : undefined);
   }
   function openConversation(
+    hostId: HostId,
     chatId: string,
     topicId?: string,
     runId?: string,
@@ -2804,10 +3361,14 @@ export default function App({
       highlight?: ClipHighlight;
     } = {},
   ): string | undefined {
-    const data = queryClient.getQueryData<Overview>(["overview"]);
+    const host = registry.getHost(hostId);
+    const data =
+      host?.client.getQueryData<Overview>(["overview"]) ??
+      overviewsByHost.get(hostId);
     const chat = data?.chats.find((item) => item.id === chatId);
     if (!chat) return undefined;
-    const target = workspaceFor(chat.agentId);
+    const agentKey = agentAddressKey(hostId, chat.agentId);
+    const target = workspaceFor(agentKey);
     const targetTabs = target?.tabs ?? [];
     const pane =
       mode === "other"
@@ -2821,7 +3382,7 @@ export default function App({
       fromSidebar && !mode && target
         ? expandedChatPane(target, compactWorkbench)
         : undefined;
-    let openedTabId = chatHubTabId(chat.agentId);
+    let openedTabId = chatHubTabId(agentKey);
     if (inlinePane) {
       const detached = targetTabs.find(
         (item) =>
@@ -2830,22 +3391,23 @@ export default function App({
           paneOf(item) === inlinePane,
       );
       if (detached) {
-        openTab(detached, chat.agentId, inlinePane);
+        openTab(detached, agentKey, inlinePane);
         openedTabId = detached.id;
       } else {
-        openedTabId = openChatInHub(chat.agentId, chatId, {
+        openedTabId = openChatInHub(agentKey, chatId, {
           chatMode: "chat",
           pane: inlinePane,
           keepAggregateIfActive: Boolean(topicId),
         });
       }
-      selectChatTopic(chat.agentId, openedTabId, topicId);
+      selectChatTopic(agentKey, openedTabId, topicId);
       requestReveal(undefined);
     } else if (topicId) {
       const topic = data?.conversations.find((item) => item.id === topicId);
       const comparison = topic?.comparison;
       openedTabId = `topic:${topicId}`;
       openTopicTab(
+        hostId,
         chatId,
         topicId,
         chat.agentId,
@@ -2866,7 +3428,7 @@ export default function App({
       openedTabId = chatId;
       openTab(
         { id: chatId, kind: "chat", title: displayChatTitle(chat, t) },
-        chat.agentId,
+        agentKey,
         pane ?? "side",
         { mode: "keep" },
       );
@@ -2878,13 +3440,13 @@ export default function App({
         openedTabId = chatId;
         openTab(
           { id: chatId, kind: "chat", title: displayChatTitle(chat, t) },
-          chat.agentId,
+          agentKey,
           paneOf(detached),
           { mode: tabMode },
         );
-        if (fromSidebar && !mode) setChatTopic(chat.agentId, chatId);
+        if (fromSidebar && !mode) setChatTopic(agentKey, chatId);
       } else {
-        openedTabId = openChatInHub(chat.agentId, chatId, {
+        openedTabId = openChatInHub(agentKey, chatId, {
           chatMode: "chat",
           clearExpandedTopic: Boolean(
             (fromSidebar && !mode) || (runId && !topicId),
@@ -2892,7 +3454,7 @@ export default function App({
         });
       }
     }
-    choose(chat.agentId);
+    choose(agentKey);
     setPage("agents");
     if (runId) {
       requestFocusComposer(undefined);
@@ -2908,10 +3470,14 @@ export default function App({
       topicId,
       runId,
       requestId,
+      nodeId,
       section,
     }: NotificationTarget) => {
       if (kind === "inbox") {
-        openAttentionInbox({ requestId });
+        openAttentionInbox({
+          hostId: nodeId || LOCAL_HOST_ID,
+          requestId,
+        });
         return;
       }
       if (kind === "settings") {
@@ -2925,48 +3491,48 @@ export default function App({
         return;
       }
       if (kind === "task" && taskId) {
-        showTasks(taskId, "card");
+        showTasks(taskId, "card", nodeId || LOCAL_HOST_ID);
         return;
       }
       if (!chatId) return;
-      const data = queryClient.getQueryData<Overview>(["overview"]);
+      const targetHostId: HostId = nodeId || LOCAL_HOST_ID;
+      const host = registry.getHost(targetHostId);
+      if (!host) return;
+      const data = host.client.getQueryData<Overview>(["overview"]);
       if (!data?.chats.some((chat) => chat.id === chatId)) {
-        if (desktopRemote?.activeNode) {
-          const localChat = desktopRemote.localOverview?.chats.find(
-            (c) => c.id === chatId,
-          );
-          if (localChat) {
-            desktopRemote.onSelectLocal({
-              agentId: localChat.agentId,
-              chatId,
-              topicId,
-              runId,
-            });
-            return;
-          }
-        }
-        await overview.refetch();
+        await registry.overviews.get(targetHostId)?.refetch();
       }
-      openConversation(chatId, topicId, runId);
+      openConversation(targetHostId, chatId, topicId, runId);
     },
   );
   const handleHubNavigate = useEffectEvent(
     async (target: HubNavigateTarget) => {
+      const targetHostId: HostId = target.hostId ?? registry.defaultHost.id;
+      const host = registry.getHost(targetHostId);
       if (target.openCreate) {
         createDraftRef.current = target.createDraft;
-        setCreate({ defaultAgent: agent });
+        setCreate({
+          nodeId: targetHostId === LOCAL_HOST_ID ? undefined : targetHostId,
+          defaultAgent: agent,
+        });
       } else if (target.newChat && target.agentId) {
-        newChat(target.agentId, "main");
+        newChat(targetHostId, target.agentId, "main");
         setPage("agents");
-      } else if (target.chatId) {
-        const data = queryClient.getQueryData<Overview>(["overview"]);
+      } else if (target.chatId && host) {
+        const data = host.client.getQueryData<Overview>(["overview"]);
         if (!data?.chats.some((chat) => chat.id === target.chatId)) {
-          await overview.refetch();
+          await registry.overviews.get(targetHostId)?.refetch();
+          if (lastHubNavigateKey.current !== target.key) return;
         }
-        openConversation(target.chatId, target.topicId, target.runId);
+        openConversation(
+          targetHostId,
+          target.chatId,
+          target.topicId,
+          target.runId,
+        );
         if (innerWidth < 760) setSidebar(false);
       } else if (target.agentId) {
-        switchAgent(target.agentId);
+        switchAgent(agentAddressKey(targetHostId, target.agentId));
         setPage("agents");
       }
       if (target.requestId) {
@@ -2984,21 +3550,23 @@ export default function App({
         };
         window.setTimeout(scrollRecord, 100);
       }
-      (hub ?? desktopRemote)?.onNavigateHandled?.(target.key);
+      hub?.onNavigateHandled?.(target.key);
     },
   );
   const lastHubNavigateKey = useRef<number | undefined>(undefined);
-  const activeNavigateTarget =
-    hub?.navigateTarget ?? desktopRemote?.navigateTarget;
+  const activeNavigateTarget = hub?.navigateTarget;
   useEffect(() => {
     const target = activeNavigateTarget;
-    if (!target || !overview.isSuccess) return;
+    if (!target || !anyOverviewReady) return;
+    const targetHostId = target.hostId ?? registry.defaultHost.id;
+    const targetEntry = registry.overviews.get(targetHostId);
+    if (!targetEntry?.isSuccess && !targetEntry?.data) return;
     if (lastHubNavigateKey.current === target.key) return;
     lastHubNavigateKey.current = target.key;
     void handleHubNavigate(target);
-  }, [activeNavigateTarget, overview.isSuccess]);
+  }, [activeNavigateTarget, anyOverviewReady, registry]);
   useEffect(() => {
-    if (!hasDesktopNotifications || !overview.isSuccess) return;
+    if (!hasDesktopNotifications || !anyOverviewReady) return;
     const openClick = () => {
       void Notifications.takeClick()
         .then((target) => target && openNotifiedConversation(target))
@@ -3010,15 +3578,17 @@ export default function App({
       desktopEvents.leverAgentNotificationClicked.on(openClick);
     openClick();
     return unsubscribe;
-  }, [overview.isSuccess]);
-  function locateTopic(chatId: string, sessionId: string) {
-    const chat = overview.data?.chats.find((item) => item.id === chatId);
+  }, [anyOverviewReady]);
+  function locateTopic(hostId: HostId, chatId: string, sessionId: string) {
+    const hostOverview = overviewsByHost.get(hostId);
+    const chat = hostOverview?.chats.find((item) => item.id === chatId);
     if (!chat) return;
-    const tabs = workspaceFor(chat.agentId)?.tabs ?? [];
+    const agentKey = agentAddressKey(hostId, chat.agentId);
+    const tabs = workspaceFor(agentKey)?.tabs ?? [];
     const detached = tabs.find(
       (item) => item.kind === "chat" && item.id === chatId,
     );
-    const parentTabId = detached ? chatId : chatHubTabId(chat.agentId);
+    const parentTabId = detached ? chatId : chatHubTabId(agentKey);
     const targetPane = locateChatPane({
       tabs,
       chatId: parentTabId,
@@ -3027,30 +3597,34 @@ export default function App({
     if (detached) {
       openTab(
         { id: chatId, kind: "chat", title: displayChatTitle(chat, t) },
-        chat.agentId,
+        agentKey,
         targetPane,
       );
     } else {
-      openChatInHub(chat.agentId, chatId, {
+      openChatInHub(agentKey, chatId, {
         chatMode: "chat",
         pane: targetPane,
         keepAggregateIfActive: true,
         clearExpandedTopic: true,
       });
     }
-    choose(chat.agentId);
+    choose(agentKey);
     setPage("agents");
     requestReveal({ tabId: parentTabId, topicId: sessionId });
   }
   function findInlineTopicTab(
+    hostId: HostId,
     agentId: string,
     sessionId: string,
   ): Extract<WorkspaceTab, { kind: "chat" | "chats" }> | undefined {
-    const targetWorkspace = workspaceFor(agentId);
+    const agentKey = agentAddressKey(hostId, agentId);
+    const targetWorkspace = workspaceFor(agentKey);
     if (!targetWorkspace) return undefined;
     const view = workspaceView(targetWorkspace, compactWorkbench);
     const hasAgentChats =
-      overview.data?.chats.some((item) => item.agentId === agentId) ?? false;
+      overviewsByHost
+        .get(hostId)
+        ?.chats.some((item) => item.agentId === agentId) ?? false;
     const matched = resolveOpenTopicTab({
       tabs: targetWorkspace.tabs,
       sessionId,
@@ -3067,64 +3641,77 @@ export default function App({
   }
   function focusInlineTopicTab(
     tab: Extract<WorkspaceTab, { kind: "chat" | "chats" }>,
-    agentId: string,
+    agentKey: string,
   ) {
-    openTab(tab, agentId, paneOf(tab), { mode: "keep" });
+    openTab(tab, agentKey, paneOf(tab), { mode: "keep" });
     if (revealEntry?.tabId === tab.id) requestReveal(undefined);
     requestFocusComposer(tab.id);
   }
-  function focusTopicComposer(view: SessionView) {
+  function focusTopicComposer(hostId: HostId, view: SessionView) {
     const { session } = view;
-    const inlineTab = findInlineTopicTab(session.agentId, session.id);
+    const agentKey = agentAddressKey(hostId, session.agentId);
+    const inlineTab = findInlineTopicTab(hostId, session.agentId, session.id);
     if (inlineTab) {
-      queryClient.setQueryData(["session", session.id, "info"], view);
-      focusInlineTopicTab(inlineTab, session.agentId);
+      registry
+        .getHost(hostId)
+        ?.client.setQueryData(["session", session.id, "info"], view);
+      focusInlineTopicTab(inlineTab, agentKey);
       return;
     }
-    openTopic(view);
+    openTopic(hostId, view);
   }
   async function openFeedbackComposer(
+    hostId: HostId,
     target: DiffFeedbackTarget,
   ): Promise<string> {
+    const host = registry.getHost(hostId);
+    if (!host) throw new Error(t("composer.sourceUnavailable"));
+    const hostOverview = overviewsByHost.get(hostId);
+    const hostActivity = activitiesByHost.get(hostId);
     if (target.sessionId) {
-      const known = overview.data?.conversations.find(
+      const known = hostOverview?.conversations.find(
         (item) => item.id === target.sessionId,
       );
       if (known?.kind === "topic") {
-        const inlineTab = findInlineTopicTab(known.agentId, known.id);
+        const inlineTab = findInlineTopicTab(hostId, known.agentId, known.id);
         if (inlineTab) {
-          choose(known.agentId);
-          focusInlineTopicTab(inlineTab, known.agentId);
+          const agentKey = agentAddressKey(hostId, known.agentId);
+          choose(agentKey);
+          focusInlineTopicTab(inlineTab, agentKey);
           return known.id;
         }
       }
-      const view = await queryClient.fetchQuery(
-        sessionQuery(target.sessionId),
-      );
+      const view = await host.client.fetchQuery(sessionQuery(target.sessionId));
       const { session } = view;
-      choose(session.agentId);
-      if (session.kind === "topic") focusTopicComposer(view);
+      choose(agentAddressKey(hostId, session.agentId));
+      if (session.kind === "topic") focusTopicComposer(hostId, view);
       else {
-        const chat = overview.data?.chats.find(
+        const chat = hostOverview?.chats.find(
           (item) => item.id === session.chatId,
         );
         if (!chat) throw new Error(t("composer.sourceUnavailable"));
-        openChat(session.chatId, session.agentId, displayChatTitle(chat, t));
+        openChat(
+          hostId,
+          session.chatId,
+          session.agentId,
+          displayChatTitle(chat, t),
+        );
       }
       return session.kind === "topic" ? session.id : session.chatId;
     }
 
-    const targetWorkspace = workspaceFor(target.agentId);
+    const agentKey = agentAddressKey(hostId, target.agentId);
+    const targetWorkspace = workspaceFor(agentKey);
     const tabs = targetWorkspace?.tabs ?? [];
     const openChatForReply = (chatId: string) => {
       const draftId = draftChatId(target.agentId);
       if (chatId === draftId) {
-        newChat(target.agentId, "main");
+        newChat(hostId, target.agentId, "main");
         return draftId;
       }
-      const chat = overview.data?.chats.find((item) => item.id === chatId);
+      const chat = hostOverview?.chats.find((item) => item.id === chatId);
       if (!chat) return undefined;
-      openChat(chat.id, chat.agentId, displayChatTitle(chat, t));
+      openChat(hostId, chat.id, chat.agentId, displayChatTitle(chat, t));
       return chat.id;
     };
 
@@ -3145,23 +3732,23 @@ export default function App({
             tab.kind === "topic",
         );
       if (openConversationTab?.kind === "topic") {
-        const view = await queryClient.fetchQuery(
+        const view = await host.client.fetchQuery(
           sessionQuery(openConversationTab.topic.sessionId),
         );
-        choose(view.session.agentId);
-        openTopic(view);
+        choose(agentAddressKey(hostId, view.session.agentId));
+        openTopic(hostId, view);
         composerKey = view.session.id;
       } else if (openConversationTab?.kind === "chats") {
         const hasAgentChats =
-          overview.data?.chats.some((item) => item.agentId === target.agentId) ??
+          hostOverview?.chats.some((item) => item.agentId === target.agentId) ??
           false;
         if (
           openConversationTab.chatMode !== "draft" &&
           openConversationTab.expandedTopicId &&
           hasAgentChats
         ) {
-          choose(target.agentId);
-          focusInlineTopicTab(openConversationTab, target.agentId);
+          choose(agentKey);
+          focusInlineTopicTab(openConversationTab, agentKey);
           composerKey = openConversationTab.expandedTopicId;
         } else {
           const hubChat =
@@ -3176,16 +3763,16 @@ export default function App({
         openConversationTab?.kind === "chat" &&
         openConversationTab.expandedTopicId
       ) {
-        choose(target.agentId);
-        focusInlineTopicTab(openConversationTab, target.agentId);
+        choose(agentKey);
+        focusInlineTopicTab(openConversationTab, agentKey);
         composerKey = openConversationTab.expandedTopicId;
       } else if (openConversationTab) {
         composerKey = openChatForReply(openConversationTab.id);
       }
     }
     if (!composerKey) {
-      const preferred = agentActivity
-        ? preferredAgentChat(agentActivity.chats, target.agentId)
+      const preferred = hostActivity
+        ? preferredAgentChat(hostActivity.chats, target.agentId)
         : undefined;
       composerKey =
         (preferred && openChatForReply(preferred.id)) ||
@@ -3195,12 +3782,13 @@ export default function App({
     return composerKey;
   }
   async function replyToDiff(
+    hostId: HostId,
     target: DiffFeedbackTarget,
     content: JSONContent[],
   ) {
     try {
-      const composerKey = await openFeedbackComposer(target);
-      insertIntoComposer({
+      const composerKey = await openFeedbackComposer(hostId, target);
+      insertIntoComposer(hostId, {
         id: crypto.randomUUID(),
         composer: composerKey,
         kind: "reply",
@@ -3212,13 +3800,17 @@ export default function App({
     }
   }
   async function resolveBackgroundTopicTarget(
+    hostId: HostId,
     target: DiffFeedbackTarget,
   ): Promise<{ chatId?: string; workingCopyId?: string }> {
-    const chats = overview.data?.chats ?? [];
-    const conversations = overview.data?.conversations ?? [];
+    const host = registry.getHost(hostId);
+    const hostOverview = overviewsByHost.get(hostId);
+    const hostActivity = activitiesByHost.get(hostId);
+    const hostChats = hostOverview?.chats ?? [];
+    const conversations = hostOverview?.conversations ?? [];
     const findRealChat = (id?: string) =>
       id
-        ? chats.find(
+        ? hostChats.find(
             (item) => item.id === id && item.agentId === target.agentId,
           )
         : undefined;
@@ -3238,13 +3830,15 @@ export default function App({
           workingCopyId: known.workingCopyId || undefined,
         };
       }
-      const view = await queryClient.fetchQuery(
-        sessionQuery(target.sessionId),
-      );
-      return {
-        chatId: view.session.chatId,
-        workingCopyId: view.session.workingCopyId || undefined,
-      };
+      if (host) {
+        const view = await host.client.fetchQuery(
+          sessionQuery(target.sessionId),
+        );
+        return {
+          chatId: view.session.chatId,
+          workingCopyId: view.session.workingCopyId || undefined,
+        };
+      }
     }
 
     const explicitChat = findRealChat(target.chatId);
@@ -3255,7 +3849,8 @@ export default function App({
       };
     }
 
-    const targetWorkspace = workspaceFor(target.agentId);
+    const agentKey = agentAddressKey(hostId, target.agentId);
+    const targetWorkspace = workspaceFor(agentKey);
     const tabs = targetWorkspace?.tabs ?? [];
     const openConversationTab =
       tabs.find((tab) => tab.kind === "chats") ??
@@ -3268,7 +3863,9 @@ export default function App({
       const known = conversations.find(
         (item) => item.id === openConversationTab.topic.sessionId,
       );
-      const chat = findRealChat(known?.chatId ?? openConversationTab.topic.chatId);
+      const chat = findRealChat(
+        known?.chatId ?? openConversationTab.topic.chatId,
+      );
       if (chat) {
         return {
           chatId: chat.id,
@@ -3314,7 +3911,7 @@ export default function App({
     }
 
     const preferred = preferredAgentChat(
-      agentActivity?.chats ?? chats,
+      hostActivity?.chats ?? hostChats,
       target.agentId,
     );
     return preferred
@@ -3326,11 +3923,16 @@ export default function App({
   }
   const runChangeAction = useEventCallback(
     async ({ target, text, mode, label }: ChangeActionDispatch) => {
+      const hostId = selectedHostId;
+      const host = selectedHost;
       try {
         if (isBackgroundTopicMode(mode)) {
           const quiet = mode === "silent_topic";
-          const destination = await resolveBackgroundTopicTarget(target);
-          const run = await api<Run>("/messages", {
+          const destination = await resolveBackgroundTopicTarget(
+            hostId,
+            target,
+          );
+          const run = await host.api<Run>("/messages", {
             commandId: crypto.randomUUID(),
             ...(destination.chatId
               ? { chatId: destination.chatId }
@@ -3343,15 +3945,15 @@ export default function App({
             text,
             attachmentIds: [],
           });
-          void queryClient.invalidateQueries({ queryKey: ["overview"] });
+          void host.client.invalidateQueries({ queryKey: ["overview"] });
           const openCreatedTopic = () => {
             if (!run.sessionId) return;
-            void queryClient
+            void host.client
               .fetchQuery(sessionQuery(run.sessionId))
               .then((view) => {
                 setPage("agents");
-                choose(view.session.agentId);
-                openTopic(view);
+                choose(agentAddressKey(hostId, view.session.agentId));
+                openTopic(hostId, view);
               })
               .catch((error: unknown) => {
                 toast.error(
@@ -3380,9 +3982,9 @@ export default function App({
           });
           return;
         }
-        const composerKey = await openFeedbackComposer(target);
+        const composerKey = await openFeedbackComposer(hostId, target);
         setPage("agents");
-        insertIntoComposer({
+        insertIntoComposer(hostId, {
           id: crypto.randomUUID(),
           composer: composerKey,
           kind: "quickAction",
@@ -3399,61 +4001,82 @@ export default function App({
   const openChangeActionsManager = useEventCallback((agentId?: string) => {
     setChangeActionsDialog({ open: true, agentId });
   });
-  const startForward = useEventCallback((message: MessageQuote) => {
-    const runChatId = overview.data?.runs.find(
-      (item) => item.id === message.runId,
-    )?.chatId;
-    let activeChatId: string | undefined;
-    if (page === "agents" && activeTab) {
-      if (activeTab.kind === "topic") {
-        activeChatId = activeTab.topic?.chatId;
-      } else if (activeTab.kind === "chat") {
-        activeChatId = activeTab.id;
-      } else if (activeTab.kind === "chats" && activeTab.chatMode !== "draft") {
-        const expanded = activeTab.expandedTopicId
-          ? overview.data?.conversations.find(
-              (item) => item.id === activeTab.expandedTopicId,
-            )
-          : undefined;
-        activeChatId =
-          expanded?.chatId ??
-          (activeTab.chatMode === "all"
-            ? (activeTab.sendChatId ?? activeTab.chatId)
-            : activeTab.chatId);
+  const startForward = useEventCallback(
+    (hostId: HostId, message: MessageQuote) => {
+      const hostOverview = overviewsByHost.get(hostId);
+      const runChatId = hostOverview?.runs.find(
+        (item) => item.id === message.runId,
+      )?.chatId;
+      let activeChatId: string | undefined;
+      if (page === "agents" && activeTab && hostId === selectedHostId) {
+        if (activeTab.kind === "topic") {
+          activeChatId = activeTab.topic?.chatId;
+        } else if (activeTab.kind === "chat") {
+          activeChatId = activeTab.id;
+        } else if (
+          activeTab.kind === "chats" &&
+          activeTab.chatMode !== "draft"
+        ) {
+          const expanded = activeTab.expandedTopicId
+            ? hostOverview?.conversations.find(
+                (item) => item.id === activeTab.expandedTopicId,
+              )
+            : undefined;
+          activeChatId =
+            expanded?.chatId ??
+            (activeTab.chatMode === "all"
+              ? (activeTab.sendChatId ?? activeTab.chatId)
+              : activeTab.chatId);
+        }
       }
-    }
-    setForward({
-      message,
-      sourceChatId: runChatId ?? activeChatId,
-    });
-  });
+      setForward({
+        hostId,
+        message,
+        sourceChatId: runChatId ?? activeChatId,
+      });
+    },
+  );
   const handleForwarded = useEventCallback((result: ForwardMessageResult) => {
+    const targetHostId = result.hostId ?? selectedHostId;
+    const targetHost = registry.getHost(targetHostId);
     const openForwardedTarget = () => {
       if (result.mode === "topic" && result.run.sessionId) {
-        void queryClient
-          .fetchQuery(sessionQuery(result.run.sessionId))
-          .then((view) => {
-            setPage("agents");
-            choose(view.session.agentId || result.agentId);
-            openTopic(view);
-          })
-          .catch(() => {
-            setPage("agents");
-            choose(result.agentId);
-            openTopicTab(
-              result.run.chatId,
-              result.run.sessionId,
-              result.agentId,
-              t("chat.topic"),
-            );
-          });
+        const targetKey = agentAddressKey(targetHostId, result.agentId);
+        if (targetHost) {
+          void targetHost.client
+            .fetchQuery(sessionQuery(result.run.sessionId))
+            .then((view) => {
+              setPage("agents");
+              choose(
+                agentAddressKey(
+                  targetHostId,
+                  view.session.agentId || result.agentId,
+                ),
+              );
+              openTopic(targetHostId, view);
+            })
+            .catch(() => {
+              setPage("agents");
+              choose(targetKey);
+              openTopicTab(
+                targetHostId,
+                result.run.chatId,
+                result.run.sessionId,
+                result.agentId,
+                t("chat.topic"),
+              );
+            });
+        }
         return;
       }
-      const latestOverview = queryClient.getQueryData<Overview>(["overview"]);
+      const latestOverview = targetHost?.client.getQueryData<Overview>([
+        "overview",
+      ]);
       const createdChat = latestOverview?.chats.find(
         (item) => item.id === result.run.chatId,
       );
       openChat(
+        targetHostId,
         result.run.chatId,
         result.agentId,
         createdChat ? displayChatTitle(createdChat, t) : t("workspace.newChat"),
@@ -3481,24 +4104,30 @@ export default function App({
   const changeActionsValue = useMemo(
     () => ({
       settings:
-        overview.data?.changeActionSettings ?? defaultChangeActionSettings,
+        selectedOverview?.changeActionSettings ??
+        shellOverviewData?.changeActionSettings ??
+        defaultChangeActionSettings,
       runAction: (dispatch: ChangeActionDispatch) => {
         void runChangeAction(dispatch);
       },
-      openManager: isRemotePeer ? undefined : openChangeActionsManager,
+      openManager:
+        selectedHost.isRemote || isHub ? undefined : openChangeActionsManager,
     }),
     [
-      isRemotePeer,
-      overview.data?.changeActionSettings,
+      selectedHost.isRemote,
+      isHub,
+      selectedOverview?.changeActionSettings,
+      shellOverviewData?.changeActionSettings,
       openChangeActionsManager,
       runChangeAction,
     ],
   );
+  const localAgents = shellOverviewData?.agents ?? noAgents;
   const changeActionsDialogAgent = changeActionsDialog.agentId
-    ? agents.find((item) => item.id === changeActionsDialog.agentId)
+    ? localAgents.find((item) => item.id === changeActionsDialog.agentId)
     : undefined;
   const changeActionsDialogProject = changeActionsDialogAgent?.profile.projectId
-    ? (overview.data?.projects ?? []).find(
+    ? (shellOverviewData?.projects ?? []).find(
         (item) => item.id === changeActionsDialogAgent.profile.projectId,
       )
     : undefined;
@@ -3518,7 +4147,11 @@ export default function App({
         const ids = byAgent.get(agentId) ?? new Set<string>();
         ids.add(tab.id);
         byAgent.set(agentId, ids);
-        messagePositions.delete(tab.id);
+        const targetHostId =
+          agentId === sharedWorkspaceId
+            ? shellHost.id
+            : parseAgentAddress(agentId).hostId;
+        messagePositionsByHostRef.current.get(targetHostId)?.delete(tab.id);
         if (restoreFocus && agentId === selected)
           focusAfterClose.current = { agentId, id: tab.id };
       }
@@ -3538,17 +4171,23 @@ export default function App({
     if (ordinary.length) remove(ordinary);
     const pending = pendingTerminalCloses.current;
     for (const entry of tabs) {
-      const { agentId, tab } = entry;
+      const { agentId: agentKey, tab } = entry;
       if (tab.kind !== "terminal" || pending.has(tab.id)) continue;
       pending.add(tab.id);
       setClosingTerminals(new Set(pending));
-      void closeTerminals(
-        agentId,
-        tab.sessionId,
-        terminalLeaves(tab.terminalLayout ?? defaultTerminalLayout(tab.id)).map(
-          (pane) => pane.id,
-        ),
-      )
+      const { hostId, agentId: rawAgentId } = parseAgentAddress(agentKey);
+      const targetHost = registry.getHost(hostId);
+      const closePromise = targetHost
+        ? closeTerminals(
+            rawAgentId,
+            tab.sessionId,
+            terminalLeaves(tab.terminalLayout ?? defaultTerminalLayout(tab.id)).map(
+              (pane) => pane.id,
+            ),
+            targetHost.client,
+          )
+        : Promise.resolve();
+      void closePromise
         .then(
           () => remove([entry]),
           (error) => toast.error(String(error)),
@@ -3598,28 +4237,33 @@ export default function App({
   }, [preferences.maxWorkspaceTabs, workspaces, workspace, selected]);
 
   function reopenWorkspaceTab() {
-    const data = overview.data;
-    if (!data) return;
     let entry: (typeof closedTabs.current)[number] | undefined;
     while ((entry = closedTabs.current.shift())) {
-      const { agentId, tab } = entry;
-      const target = data.agents.find((item) => item.id === agentId);
-      if (
-        tab.kind !== "shared" &&
-        (!target || (target.archived && agentId !== selected))
-      )
-        continue;
-      if (workspaces[agentId]?.tabs.some((item) => item.id === tab.id))
+      const { agentId: agentKey, tab } = entry;
+      if (tab.kind === "shared") {
+        if (workspaces[agentKey]?.tabs.some((item) => item.id === tab.id))
+          continue;
+        openTab(tab, agentKey, paneOf(tab), { mode: "keep" });
+        choose(agentKey);
+        focusWorkspaceTab(tab.id);
+        return;
+      }
+      const { hostId, agentId: rawAgentId } = parseAgentAddress(agentKey);
+      const data = overviewsByHost.get(hostId);
+      if (!data) continue;
+      const target = data.agents.find((item) => item.id === rawAgentId);
+      if (!target || (target.archived && agentKey !== selected)) continue;
+      if (workspaces[agentKey]?.tabs.some((item) => item.id === tab.id))
         continue;
       if (tab.kind === "chat" && !data.chats.some((chat) => chat.id === tab.id))
         continue;
       if (
         tab.kind === "chats" &&
-        target?.archived &&
-        !data.chats.some((chat) => chat.agentId === agentId)
+        target.archived &&
+        !data.chats.some((chat) => chat.agentId === rawAgentId)
       )
         continue;
-      if (tab.kind === "draft" && target?.archived) continue;
+      if (tab.kind === "draft" && target.archived) continue;
       if (
         tab.kind === "topic" &&
         !data.conversations.some(
@@ -3627,8 +4271,8 @@ export default function App({
         )
       )
         continue;
-      openTab(tab, agentId, paneOf(tab), { mode: "keep" });
-      choose(agentId);
+      openTab(tab, agentKey, paneOf(tab), { mode: "keep" });
+      choose(agentKey);
       focusWorkspaceTab(tab.id);
       return;
     }
@@ -3636,7 +4280,7 @@ export default function App({
 
   const openSettings = () => setPage("settings");
   const toggleAgentSidebar = () => setSidebar((open) => !open);
-  const canUseAgentActions = overview.isSuccess && page === "agents";
+  const canUseAgentActions = anyOverviewReady && page === "agents";
   const findTarget = useMemo(() => {
     if (page !== "agents" || !activeTab) return undefined;
     if (activeTab.kind === "chat" || activeTab.kind === "chats") {
@@ -3701,8 +4345,8 @@ export default function App({
 
   function openWorkspaceTool(tool: WorkspaceTool, focus = false) {
     if (!agent) return;
-    if (hubAllowedTools && !hubAllowedTools.includes(tool)) return;
-    if (!hub) {
+    if (selectedAllowedTools && !selectedAllowedTools.includes(tool)) return;
+    if (!isHub) {
       if (tool === "diff" && canOpenDiff) {
         trackFeatureUsed("review", "diff");
       } else if (tool === "files" || tool === "terminal" || tool === "browser") {
@@ -3716,7 +4360,7 @@ export default function App({
       const baseTab = contextualTool(toolTab("diff"), activeTab);
       const existing = workspace.tabs.find((tab) => tab.id === baseTab.id);
       const pane = existing ? paneOf(existing) : companionPane(workspace.tabs);
-      openTab(existing ?? baseTab, agent.id, pane);
+      openTab(existing ?? baseTab, selected, pane);
       if (existing) focusWorkspaceTab(existing.id);
       return;
     }
@@ -3742,7 +4386,7 @@ export default function App({
         ? undefined
         : workspace.tabs.find((tab) => tab.id === created.id);
     const pane = existing ? paneOf(existing) : companionPane(workspace.tabs);
-    openTab(existing ?? created, agent.id, pane);
+    openTab(existing ?? created, selected, pane);
     if (tool === "terminal" && focus) {
       requestAnimationFrame(() => resolveTerminalHandle(pane)?.focus());
     }
@@ -3750,10 +4394,11 @@ export default function App({
 
   function openNewTerminalTab() {
     if (!agent) return;
-    if (hubAllowedTools && !hubAllowedTools.includes("terminal")) return;
+    if (selectedAllowedTools && !selectedAllowedTools.includes("terminal"))
+      return;
     const created = contextualTool(toolTab("terminal"), activeTab);
     const pane = companionPane(workspace.tabs);
-    openTab(created, agent.id, pane);
+    openTab(created, selected, pane);
     requestAnimationFrame(() => resolveTerminalHandle(pane)?.focus());
   }
 
@@ -3796,7 +4441,7 @@ export default function App({
             !workspaceSearch.initialSubViewId
           ) {
             setWorkspaceSearch(undefined);
-          } else if (overview.isSuccess) {
+          } else if (anyOverviewReady) {
             showWorkspaceSearch({
               type: "command",
               trigger: workspaceSearch?.returnFocus ?? null,
@@ -3823,7 +4468,7 @@ export default function App({
         canOpenDiff:
           hasWorkspace &&
           canOpenDiff &&
-          (!hubAllowedTools || hubAllowedTools.includes("diff")),
+          (!selectedAllowedTools || selectedAllowedTools.includes("diff")),
         hasActiveComposer: Boolean(composerHandle && composerSnap),
         composerEmpty: Boolean(composerSnap?.empty),
         turnRunning: Boolean(composerSnap?.running),
@@ -3855,13 +4500,11 @@ export default function App({
             resumeAgents();
             return true;
           case "goTasks":
-            if (!isHub) {
-              setTasksOpened(true);
-              setPage("tasks");
-            }
+            setTasksOpened(true);
+            setPage("tasks");
             return true;
           case "goAutomations":
-            if (!isHub) setPage("automations");
+            setPage("automations");
             return true;
           case "goSkills":
             if (!isHub) setPage("skills");
@@ -3891,14 +4534,14 @@ export default function App({
             return true;
           case "search":
           case "quickSearch":
-            if (!overview.isSuccess) return;
+            if (!anyOverviewReady) return;
             showWorkspaceSearch({
               type:
                 command === "quickSearch" ? quickSearchType(searchTab) : "all",
             });
             return true;
           case "commandPalette":
-            if (!overview.isSuccess) return;
+            if (!anyOverviewReady) return;
             showWorkspaceSearch({ type: "command" });
             return true;
           case "pickSpeed":
@@ -3907,8 +4550,8 @@ export default function App({
           case "pickTheme":
           case "pickChatWidth":
           case "pickChatFontSize":
-            if (!overview.isSuccess) return;
-            if (command === "runAutomation" && isRemotePeer) return;
+            if (!anyOverviewReady) return;
+            if (command === "runAutomation" && isHub) return;
             if (command === "pickSpeed" && !composerSnap?.speeds.length) {
               toast.info(t("commands.speedUnsupported"));
               return true;
@@ -3966,7 +4609,7 @@ export default function App({
             return true;
           case "newChat":
             if (!agent || page !== "agents") return;
-            if (!agent.archived) openNewWorkspaceChat(agent.id);
+            if (!agent.archived) openNewWorkspaceChat(selected);
             return true;
           case "find":
             if (!hasWorkspace) return;
@@ -4051,7 +4694,7 @@ export default function App({
       }
 
       if (focusCtx.terminalFocus && isPlainCtrlShortcut(shortcut)) return;
-      if (!overview.isSuccess || !hasWorkspace) return;
+      if (!anyOverviewReady || !hasWorkspace) return;
       const number = isDesktop ? tabNumber(shortcut) : undefined;
       if (!number) return;
       return switchPaneTab(1, number);
@@ -4061,6 +4704,7 @@ export default function App({
   );
 
   function openFile(
+    hostId: HostId,
     file: FileSelection & { source?: SkillFileSource | HostFileSource },
     source: AgentFileSource,
     pane?: Pane,
@@ -4073,6 +4717,7 @@ export default function App({
         : scope
           ? `files:${JSON.stringify([scope, root.id, path])}`
           : `files:${root.id}:${path}`;
+    const agentKey = agentAddressKey(hostId, source.id);
     openTab(
       {
         id,
@@ -4080,25 +4725,26 @@ export default function App({
         workingCopyId: file.source ? undefined : source.workingCopyId,
         kind: "files",
         title: selectionTitle(file),
-        // Each open request can reveal the same file and line again.
         file: {
           ...file,
           location: file.location && { ...file.location },
         },
       },
-      source.id,
+      agentKey,
       pane,
     );
     return id;
   }
   function openChatFile(
+    hostId: HostId,
     file: FileSelection & { source?: SkillFileSource | HostFileSource },
     source: AgentFileSource,
     pane?: Pane,
   ) {
-    const resolvedPane = pane ?? companionPaneFor(source.id, source.sessionId);
-    if (source.id !== selected) choose(source.id);
-    const id = openFile(file, source, resolvedPane);
+    const agentKey = agentAddressKey(hostId, source.id);
+    const resolvedPane = pane ?? companionPaneFor(agentKey, source.sessionId);
+    if (agentKey !== selected) choose(agentKey);
+    const id = openFile(hostId, file, source, resolvedPane);
     if (!file.location) focusWorkspaceTab(id);
   }
   const openSharedHostFile = useEventCallback(
@@ -4126,15 +4772,21 @@ export default function App({
   );
 
   async function openSkill(
+    hostId: HostId,
     reference: Reference,
     { sessionId, workingCopyId }: ReferenceScope,
   ) {
+    const host = registry.getHost(hostId);
+    if (!host) return;
+    const hostOverview = overviewsByHost.get(hostId);
     const session = sessionId
-      ? (await queryClient.ensureQueryData(sessionQuery(sessionId))).session
+      ? (await host.client.ensureQueryData(sessionQuery(sessionId))).session
       : undefined;
     const owner = session
-      ? overview.data?.agents.find((item) => item.id === session.agentId)
-      : agent;
+      ? hostOverview?.agents.find((item) => item.id === session.agentId)
+      : hostId === selectedHostId
+        ? agent
+        : undefined;
     if (!owner) return;
     const params = new URLSearchParams({
       agentId: owner.id,
@@ -4144,7 +4796,7 @@ export default function App({
       ...scopeParams(sessionId, workingCopyId),
     });
     try {
-      const skill = await api<Skill>(`/skills/reference?${params}`);
+      const skill = await host.api<Skill>(`/skills/reference?${params}`);
       const file = skillEntryTarget(
         skill,
         sessionId || workingCopyId
@@ -4152,12 +4804,13 @@ export default function App({
           : undefined,
       );
       const id = `files:skill:${skill.id}`;
+      const ownerKey = agentAddressKey(hostId, owner.id);
       openTab(
         { id, kind: "files", title: skill.name, file },
-        owner.id,
-        companionPaneFor(owner.id, sessionId),
+        ownerKey,
+        companionPaneFor(ownerKey, sessionId),
       );
-      if (owner.id !== selected) choose(owner.id);
+      if (ownerKey !== selected) choose(ownerKey);
       if (page !== "agents") setPage("agents");
       focusWorkspaceTab(id);
     } catch (error) {
@@ -4172,46 +4825,57 @@ export default function App({
   }
 
   const openAutomation = useEventCallback(showAutomations);
-  // Stable handlers let retained Chats skip rendering when selection changes.
-  const chatNavigation = {
-    onOpenFile: useEventCallback(openChatFile),
-    onOpenComparisonTopic: useEventCallback(openComparisonTopic),
-    onOpenRun: useEventCallback(openRun),
-    onOpenAgent: useEventCallback(openAgentProfile),
-    onOpenAutomation: hub ? undefined : openAutomation,
-    onOpenTopic: useEventCallback(openTopic),
-    onOpenChat: useEventCallback(openChat),
-    onSelectTopic: useEventCallback(selectChatTopic),
-    onClearTopic: useEventCallback(
-      (sessionId: string, unreadSequence: number, title: string) => {
-        recentState.clearConversations([{ id: sessionId, unreadSequence }]);
-        toast(t("chat.topicClearedToast", { title }), {
-          action: {
-            label: t("agents.autoClearUndo"),
-            onClick: () => recentState.restoreConversation(sessionId),
-          },
-        });
-      },
-    ),
-    onRestoreTopic: useEventCallback((sessionId: string, title: string) => {
-      recentState.restoreConversation(sessionId);
+  const stableOpenChatFile = useEventCallback(openChatFile);
+  const stableOpenComparisonTopic = useEventCallback(openComparisonTopic);
+  const stableOpenRun = useEventCallback(openRun);
+  const stableOpenAgentProfile = useEventCallback(
+    (hostId: HostId, rawAgentId: string) =>
+      openAgentProfile(agentAddressKey(hostId, rawAgentId)),
+  );
+  const stableOpenTopic = useEventCallback(openTopic);
+  const stableOpenChat = useEventCallback(openChat);
+  const stableSelectChatTopic = useEventCallback(selectChatTopic);
+  const stableClearTopic = useEventCallback(
+    (
+      hostId: HostId,
+      sessionId: string,
+      unreadSequence: number,
+      title: string,
+    ) => {
+      recentState.clearConversations(hostId, [
+        { id: sessionId, unreadSequence },
+      ]);
+      toast(t("chat.topicClearedToast", { title }), {
+        action: {
+          label: t("agents.autoClearUndo"),
+          onClick: () => recentState.restoreConversation(hostId, sessionId),
+        },
+      });
+    },
+  );
+  const stableRestoreTopic = useEventCallback(
+    (hostId: HostId, sessionId: string, title: string) => {
+      recentState.restoreConversation(hostId, sessionId);
       toast(t("chat.topicRestoredToast", { title }));
-    }),
-    onOpenTopicTool: useEventCallback(
-      (
-        sourceId: string,
-        sessionId: string,
-        kind: "files" | "diff" | "terminal",
-      ) => {
-        const source = workspace.tabs.find((tab) => tab.id === sourceId);
-        openTab(
-          toolTab(kind, sessionId),
-          selected,
-          source && paneOf(source) === "side" ? "main" : "side",
-        );
-      },
-    ),
-  };
+    },
+  );
+  const stableOpenTopicTool = useEventCallback(
+    (
+      ownerKey: string,
+      sourceId: string,
+      sessionId: string,
+      kind: "files" | "diff" | "terminal",
+    ) => {
+      const source = workspaceFor(ownerKey)?.tabs.find(
+        (tab) => tab.id === sourceId,
+      );
+      openTab(
+        toolTab(kind, sessionId),
+        ownerKey,
+        source && paneOf(source) === "side" ? "main" : "side",
+      );
+    },
+  );
   const openChatTabIds = useMemo(
     () =>
       new Set(
@@ -4224,49 +4888,62 @@ export default function App({
   const stableKeepTab = useEventCallback(keepTab);
   const stableUpdateChatHub = useEventCallback(updateChatHub);
   const stableDetachChat = useEventCallback(detachChatToOtherPane);
-  const stableNewChat = useEventCallback(newChat);
+  const stableNewChatByKey = useEventCallback((agentKey: string, pane?: Pane) => {
+    const { hostId, agentId } = parseAgentAddress(agentKey);
+    return newChat(hostId, agentId, pane);
+  });
   const stableFinishDraft = useEventCallback(finishDraft);
   const stableSearchHistoryMessages = useEventCallback(
-    (agentId: string, trigger: HTMLElement | null) =>
+    (agentKey: string, trigger: HTMLElement | null) =>
       showWorkspaceSearch({
         type: "message",
-        scope: `agent:${agentId}`,
+        scope: `agent:${agentKey}`,
         trigger,
       }),
   );
-  const stablePrefetchHistoryChat = useEventCallback((cid: string) =>
-    prefetchConversation({ id: cid, kind: "chat", title: "" }),
+  const stablePrefetchHistoryChat = useEventCallback(
+    (hostId: HostId, cid: string) => {
+      const host = registry.getHost(hostId);
+      if (host) {
+        prefetchConversation({ id: cid, kind: "chat", title: "" }, host.client);
+      }
+    },
   );
   const stableFocusPane = useEventCallback(focusPane);
   const stableUpdateTerminalLayout = useEventCallback(updateTerminalLayout);
   const stableOpenTerminalPreview = useEventCallback(openTerminalPreview);
   const stableCreateTerminal = useEventCallback(
-    (sessionId: string | undefined, agentId: string, pane: Pane) =>
-      openTab(toolTab("terminal", sessionId), agentId, pane),
+    (sessionId: string | undefined, agentKey: string, pane: Pane) =>
+      openTab(toolTab("terminal", sessionId), agentKey, pane),
   );
   const stableCloseWorkspaceTab = useEventCallback(closeWorkspaceTab);
   const openTopicPanelTool = useEventCallback(
     (
+      hostId: HostId,
       kind: "files" | "diff" | "terminal",
       sessionId: string,
-      agentId: string,
+      rawAgentId: string,
     ) => {
-      const tab = workspaceFor(agentId)?.tabs.find(
+      const agentKey = agentAddressKey(hostId, rawAgentId);
+      const tab = workspaceFor(agentKey)?.tabs.find(
         (item) => item.id === `topic:${sessionId}`,
       );
       openTab(
         toolTab(kind, sessionId),
-        agentId,
+        agentKey,
         tab && paneOf(tab) === "side" ? "main" : "side",
       );
     },
   );
-  const locateTopicSession = useEventCallback((session: Session) => {
-    if (session.taskId) showTasks(session.taskId);
-    else if (session.comparison)
-      locateComparison(session.comparison, session.id);
-    else locateTopic(session.chatId, session.id);
-  });
+  const locateTopicSession = useEventCallback(
+    (hostId: HostId, session: Session) => {
+      if (session.taskId && registry.getHost(hostId)?.capabilities.works)
+        showTasks(session.taskId, "task", hostId);
+      else if (session.comparison)
+        locateComparison(hostId, session.comparison, session.id);
+      else locateTopic(hostId, session.chatId, session.id);
+    },
+  );
   const selectStripTab = useEventCallback(selectTab);
   const closeStripTab = useEventCallback(closeWorkspaceTab);
   const closeStripTabs = useEventCallback(closePaneTabs);
@@ -4280,15 +4957,15 @@ export default function App({
   const prefetchStripTab = useEventCallback((id: string) => {
     if (isVisible(id)) return;
     const tab = workspace.tabs.find((item) => item.id === id);
-    if (tab) prefetchConversation(tab);
+    if (tab) prefetchConversation(tab, selectedHost.client);
   });
   const toolOpenFile = useEventCallback(openFile);
   const toolFeedback = useEventCallback(replyToDiff);
   const toolReference = useEventCallback(
-    (view: SessionView, reference: Reference) => {
+    (hostId: HostId, view: SessionView, reference: Reference) => {
       if (!view.root) return;
-      focusTopicComposer(view);
-      insertIntoComposer({
+      focusTopicComposer(hostId, view);
+      insertIntoComposer(hostId, {
         id: crypto.randomUUID(),
         composer: view.session.id,
         kind: "reference",
@@ -4299,21 +4976,28 @@ export default function App({
   const addReferenceToChat = useEventCallback(addToChat);
   const revealFileReference = useEventCallback(
     async (
+      hostId: HostId,
       { path }: Reference,
       { sessionId, workingCopyId }: ReferenceScope,
     ) => {
+      const host = registry.getHost(hostId);
+      if (!host) return;
+      const hostOverview = overviewsByHost.get(hostId);
       try {
         const session = sessionId
-          ? (await queryClient.ensureQueryData(sessionQuery(sessionId))).session
+          ? (await host.client.ensureQueryData(sessionQuery(sessionId))).session
           : undefined;
         const owner = session
-          ? overview.data?.agents.find((item) => item.id === session.agentId)
-          : agent;
+          ? hostOverview?.agents.find((item) => item.id === session.agentId)
+          : hostId === selectedHostId
+            ? agent
+            : undefined;
         if (!owner) return;
-        const pane = companionPaneFor(owner.id, sessionId);
+        const ownerKey = agentAddressKey(hostId, owner.id);
+        const pane = companionPaneFor(ownerKey, sessionId);
         const copies =
           !sessionId && workingCopyId
-            ? await queryClient.ensureQueryData(
+            ? await host.client.ensureQueryData(
                 workingCopiesQuery(
                   owner.profile.projectId || owner.id,
                   owner.profile.projectId ? "project" : "agent",
@@ -4332,6 +5016,7 @@ export default function App({
         if (file) {
           if (page !== "agents") setPage("agents");
           openChatFile(
+            hostId,
             file,
             { kind: "agent", id: owner.id, sessionId, workingCopyId },
             pane,
@@ -4349,63 +5034,88 @@ export default function App({
   const [externalResourceRef, setExternalResourceRef] =
     useState<Reference | null>(null);
   const openReference = useEventCallback(
-    async (ref: Reference, scope: ReferenceScope) => {
-      if (ref.kind === "skill") return openSkill(ref, scope);
+    async (hostId: HostId, ref: Reference, scope: ReferenceScope) => {
+      if (ref.kind === "skill") return openSkill(hostId, ref, scope);
       if (!ref.id) return;
       if (ref.kind === "externalContext") {
         setExternalResourceRef(ref);
         return;
       }
+      const hostOverview = overviewsByHost.get(hostId);
       if (ref.kind === "chat" || ref.kind === "topic") {
-        const session = overview.data?.conversations.find(
+        const session = hostOverview?.conversations.find(
           ({ id }) => id === ref.id,
         );
         if (session)
           openConversation(
+            hostId,
             session.chatId,
             ref.kind === "topic" ? session.id : undefined,
           );
         else toast.info(t("composer.sourceUnavailable"));
       } else if (ref.kind === "agent") {
-        if (overview.data?.agents.some(({ id }) => id === ref.id)) {
-          openAgentProfile(ref.id);
+        if (hostOverview?.agents.some(({ id }) => id === ref.id)) {
+          openAgentProfile(agentAddressKey(hostId, ref.id));
           setPage("agents");
         } else toast.info(t("composer.sourceUnavailable"));
-      } else showTasks(ref.id, ref.kind === "note" ? "note" : "card");
+      } else showTasks(ref.id, ref.kind === "note" ? "note" : "card", hostId);
     },
   );
   const addReference =
     agent && !agent.archived ? addReferenceToChat : undefined;
-  const composer = useMemo<ContextType<typeof ComposerContext>>(
+  const handleHostEdit = useCallback(
+    (hostId: HostId, composer: string, run: Run) =>
+      insertIntoComposer(hostId, {
+        id: crypto.randomUUID(),
+        composer,
+        kind: "edit",
+        run,
+      }),
+    [insertIntoComposer],
+  );
+  const handleHostFillText = useCallback(
+    (hostId: HostId, composer: string, text: string) =>
+      insertIntoComposer(hostId, {
+        id: crypto.randomUUID(),
+        composer,
+        kind: "quickAction",
+        text,
+        mode: "fill",
+      }),
+    [insertIntoComposer],
+  );
+  const handleHostInserted = useCallback(
+    (hostId: HostId, composer: string, id: string) =>
+      setComposerInsertions((current) => {
+        const key = `${hostId}:${composer}`;
+        if (current.get(key)?.id !== id) return current;
+        const next = new Map(current);
+        next.delete(key);
+        return next;
+      }),
+    [],
+  );
+  const shellInsertions = useMemo(() => {
+    const prefix = `${shellHost.id}:`;
+    const scoped = new Map<string, ComposerInsertion>();
+    for (const [key, value] of composerInsertions) {
+      if (key.startsWith(prefix)) scoped.set(key.slice(prefix.length), value);
+    }
+    return scoped;
+  }, [composerInsertions, shellHost.id]);
+  const composer = useMemo<NonNullable<ContextType<typeof ComposerContext>>>(
     () => ({
       addToChat: addReference,
-      openReference,
-      openFileReference,
+      openReference: (ref, scope) => openReference(shellHost.id, ref, scope),
+      openFileReference: openFileReference
+        ? (ref, scope) => openFileReference(shellHost.id, ref, scope)
+        : undefined,
       openRuntimeSettings: showProviderSettings,
-      quote: insertQuote,
-      edit: (composer, run) =>
-        insertIntoComposer({
-          id: crypto.randomUUID(),
-          composer,
-          kind: "edit",
-          run,
-        }),
-      fillText: (composer, text) =>
-        insertIntoComposer({
-          id: crypto.randomUUID(),
-          composer,
-          kind: "quickAction",
-          text,
-          mode: "fill",
-        }),
-      insertions: composerInsertions,
-      inserted: (composer, id) =>
-        setComposerInsertions((current) => {
-          if (current.get(composer)?.id !== id) return current;
-          const next = new Map(current);
-          next.delete(composer);
-          return next;
-        }),
+      quote: (target, quote) => insertQuote(shellHost.id, target, quote),
+      edit: (target, run) => handleHostEdit(shellHost.id, target, run),
+      fillText: (target, text) => handleHostFillText(shellHost.id, target, text),
+      insertions: shellInsertions,
+      inserted: (target, id) => handleHostInserted(shellHost.id, target, id),
     }),
     [
       addReference,
@@ -4413,16 +5123,20 @@ export default function App({
       openFileReference,
       showProviderSettings,
       insertQuote,
-      insertIntoComposer,
-      composerInsertions,
+      handleHostEdit,
+      handleHostFillText,
+      shellInsertions,
+      handleHostInserted,
+      shellHost.id,
     ],
   );
   const openTurnChanges = useEventCallback(
     (selection: TurnSelection, owner: string) => {
-      const targetAgent = page === "automations" ? owner : selected;
-      const pane = companionPaneFor(targetAgent, selection.sessionId);
+      const targetAgentKey =
+        page === "automations" ? agentAddressKey(shellHost.id, owner) : selected;
+      const pane = companionPaneFor(targetAgentKey, selection.sessionId);
       if (page === "automations") {
-        if (selected !== owner) choose(owner);
+        if (selected !== targetAgentKey) choose(targetAgentKey);
         setPage("agents");
       }
       openTab(
@@ -4433,7 +5147,7 @@ export default function App({
           diff: selection,
           sessionId: selection.sessionId,
         },
-        targetAgent,
+        targetAgentKey,
         pane,
       );
     },
@@ -4444,58 +5158,65 @@ export default function App({
     const existing = workspace.tabs.find((tab) => tab.id === baseTab.id);
     openTab(
       { ...baseTab, diffTarget: target },
-      agent.id,
+      selected,
       existing ? paneOf(existing) : companionPane(workspace.tabs),
     );
   });
   const gitStatus =
     gitAgent && canOpenDiff ? (
-      <GitStatusControl
-        key={JSON.stringify([gitAgent.id, gitSessionId])}
-        agent={gitAgent}
-        chatId={gitConversation?.chatId}
-        sessionId={gitSessionId}
-        actionSessionId={
-          activeTab?.kind !== "shared" ? activeSessionId : undefined
-        }
-        primaryRootId={
-          gitConversation?.primaryRootId || gitAgent.profile.primaryRootId
-        }
-        enabled={page === "agents" && canOpenDiff}
-        active={!split && mainTab?.kind === "diff"}
-        onOpenDiff={openGitDiff}
-      />
+      <HostProvider host={selectedHost}>
+        <GitStatusControl
+          key={JSON.stringify([selectedHostId, gitAgent.id, gitSessionId])}
+          agent={gitAgent}
+          chatId={gitConversation?.chatId}
+          sessionId={gitSessionId}
+          actionSessionId={
+            activeTab?.kind !== "shared" ? activeSessionId : undefined
+          }
+          primaryRootId={
+            gitConversation?.primaryRootId || gitAgent.profile.primaryRootId
+          }
+          enabled={page === "agents" && canOpenDiff}
+          active={!split && mainTab?.kind === "diff"}
+          onOpenDiff={openGitDiff}
+        />
+      </HostProvider>
     ) : undefined;
 
-  function openAgentChat(target: Agent) {
-    const remembered = workspaces[target.id]?.lastChatId;
+  function openAgentChat(hostId: HostId, target: Agent) {
+    const agentKey = agentAddressKey(hostId, target.id);
+    const hostOverview = overviewsByHost.get(hostId);
+    const hostActivity = activitiesByHost.get(hostId);
+    const remembered = workspaces[agentKey]?.lastChatId;
     const chat =
-      overview.data?.chats.find(
+      hostOverview?.chats.find(
         (chat) => chat.agentId === target.id && chat.id === remembered,
       ) ??
-      (agentActivity
-        ? preferredAgentChat(agentActivity.chats, target.id)
+      (hostActivity
+        ? preferredAgentChat(hostActivity.chats, target.id)
         : undefined);
     if (chat) {
-      openChatInHub(target.id, chat.id, { preserveExistingMode: true });
-      choose(target.id);
+      openChatInHub(agentKey, chat.id, { preserveExistingMode: true });
+      choose(agentKey);
     } else if (!target.archived) {
-      newChat(target.id, "main");
+      newChat(hostId, target.id, "main");
+    } else {
+      choose(agentKey);
     }
   }
 
   function openPluginWorkspaceTab(
     pluginId: string,
     viewId: string,
-    targetAgentId?: string,
+    targetAgentKey?: string,
   ) {
     const descriptor = pluginViews.byKey.get(pluginViewKey(pluginId, viewId));
     if (!descriptor || descriptor.view.surface !== "workspaceTab") return;
     const ownerId =
-      targetAgentId ||
-      selected ||
-      agents.find((item) => !item.archived)?.id ||
-      agents[0]?.id;
+      targetAgentKey ||
+      (selected && !selectedHost.isRemote ? selected : undefined) ||
+      localAgents.find((item) => !item.archived)?.id ||
+      localAgents[0]?.id;
     if (!ownerId) return;
     const tabs = workspaceFor(ownerId)?.tabs ?? [];
     openTab(
@@ -4507,31 +5228,37 @@ export default function App({
     setPage("agents");
   }
 
-  function composeAgentDraft({
-    agentId,
-    chatId,
-    mode,
-    text,
-  }: {
-    agentId: string;
-    chatId?: string;
-    mode?: "chat" | "topic";
-    text: string;
-  }) {
-    const target = agents.find((item) => item.id === agentId);
-    if (!target || target.archived) {
+  function composeAgentDraft(
+    hostId: HostId,
+    {
+      agentId,
+      chatId,
+      mode,
+      text,
+    }: {
+      agentId: string;
+      chatId?: string;
+      mode?: "chat" | "topic";
+      text: string;
+    },
+  ) {
+    const host = registry.getHost(hostId);
+    const hostOverview = overviewsByHost.get(hostId);
+    const hostAgents = hostOverview?.agents ?? noAgents;
+    const hostChats = hostOverview?.chats ?? noChats;
+    const target = hostAgents.find((item) => item.id === agentId);
+    if (!host || !target || target.archived) {
       toast.error(t("plugins.views.agentUnavailable"));
       return;
     }
     const existingChat =
       (chatId
-        ? allChats.find(
+        ? hostChats.find(
             (item) => item.id === chatId && item.agentId === agentId,
           )
-        : undefined) ??
-      preferredAgentChat(allChats, agentId);
+        : undefined) ?? preferredAgentChat(hostChats, agentId);
     const draftKey = existingChat ? existingChat.id : draftChatId(agentId);
-    saveComposerDraft(draftKey, {
+    saveComposerDraft(host.draftPrefix + draftKey, {
       content: textPrompt(text),
       topic: mode === "topic",
       files: [],
@@ -4539,41 +5266,46 @@ export default function App({
     });
     if (existingChat) {
       const openedId = openChat(
+        hostId,
         existingChat.id,
         agentId,
         displayChatTitle(existingChat, t),
       );
       requestFocusComposer(openedId);
     } else {
-      const draftTab = newChat(agentId, "main");
-      choose(agentId);
+      const draftTab = newChat(hostId, agentId, "main");
+      choose(agentAddressKey(hostId, agentId));
       setPage("agents");
       requestFocusComposer(draftTab.id);
     }
   }
 
+  const shellChats = shellOverviewData?.chats ?? noChats;
   const pluginBridgeHost: PluginBridgeHostActions = {
-    agents,
-    chats: allChats,
-    conversations: overview.data?.conversations ?? [],
-    onCompose: composeAgentDraft,
+    agents: localAgents,
+    chats: shellChats,
+    conversations: shellOverviewData?.conversations ?? [],
+    onCompose: (input) => composeAgentDraft(shellHost.id, input),
     onSend: async ({ agentId, chatId, mode, text, commandId }) => {
-      const target = agents.find((item) => item.id === agentId);
+      const target = localAgents.find((item) => item.id === agentId);
       if (!target || target.archived) {
         throw new Error(t("plugins.views.agentUnavailable"));
       }
       let targetChatId =
         (chatId
-          ? allChats.find(
+          ? shellChats.find(
               (item) => item.id === chatId && item.agentId === agentId,
             )?.id
-          : undefined) ??
-        preferredAgentChat(allChats, agentId)?.id;
+          : undefined) ?? preferredAgentChat(shellChats, agentId)?.id;
       if (!targetChatId) {
-        const created = await api<ChatData>("/chats", { agentId }, "POST");
+        const created = await shellHost.api<ChatData>(
+          "/chats",
+          { agentId },
+          "POST",
+        );
         targetChatId = created.id;
       }
-      const run = await api<Run>(
+      const run = await shellHost.api<Run>(
         "/messages",
         {
           commandId: commandId || crypto.randomUUID(),
@@ -4592,19 +5324,25 @@ export default function App({
     onNavigate: (target) => {
       switch (target.target) {
         case "agent": {
-          const item = agents.find((entry) => entry.id === target.agentId);
+          const item = localAgents.find((entry) => entry.id === target.agentId);
           if (!item) return;
-          openAgentChat(item);
+          openAgentChat(shellHost.id, item);
           setPage("agents");
           return;
         }
         case "chat": {
-          openChat(target.chatId, target.agentId, "");
+          openChat(shellHost.id, target.chatId, target.agentId, "");
           return;
         }
         case "topic": {
-          openTopicTab(target.chatId, target.sessionId, target.agentId, "");
-          choose(target.agentId);
+          openTopicTab(
+            shellHost.id,
+            target.chatId,
+            target.sessionId,
+            target.agentId,
+            "",
+          );
+          choose(agentAddressKey(shellHost.id, target.agentId));
           setPage("agents");
           return;
         }
@@ -4613,7 +5351,9 @@ export default function App({
           return;
         }
         case "file": {
-          const owner = agents.find((entry) => entry.id === target.agentId);
+          const owner = localAgents.find(
+            (entry) => entry.id === target.agentId,
+          );
           if (!owner) return;
           const root =
             (target.rootId
@@ -4624,10 +5364,12 @@ export default function App({
             ) ??
             owner.profile.roots[0];
           if (!root) return;
+          const ownerKey = agentAddressKey(shellHost.id, owner.id);
           openChatFile(
+            shellHost.id,
             { root, path: target.path },
             { kind: "agent", id: owner.id },
-            companionPane(workspaceFor(owner.id)?.tabs ?? []),
+            companionPane(workspaceFor(ownerKey)?.tabs ?? []),
           );
           setPage("agents");
           return;
@@ -4647,6 +5389,46 @@ export default function App({
       }
     },
   };
+
+  const handleCreateAgent = useMemo(() => {
+    const singleScoped = agentHostScope.singleActiveHost;
+    const filteredRemote = singleScoped?.isRemote ? singleScoped : undefined;
+    if (hub) {
+      const targetNodeId =
+        (filteredRemote?.capabilities.canManage ? filteredRemote.id : undefined) ??
+        (selectedHost.isRemote && selectedHost.capabilities.canManage
+          ? selectedHost.id
+          : undefined) ??
+        adminNodes[0]?.nodeId;
+      return targetNodeId
+        ? () => setCreate({ nodeId: targetNodeId })
+        : undefined;
+    }
+    return () => {
+      const targetNodeId =
+        singleScoped && !singleScoped.isRemote
+          ? undefined
+          : filteredRemote?.capabilities.canManage
+            ? filteredRemote.id
+            : selectedHost.isRemote && selectedHost.capabilities.canManage
+              ? selectedHost.id
+              : needsConnection && adminNodes.length
+                ? adminNodes[0]?.nodeId
+                : undefined;
+      setCreate({
+        defaultAgent: !selectedHost.isRemote ? agent : localAgents[0],
+        nodeId: targetNodeId,
+      });
+    };
+  }, [
+    hub,
+    agentHostScope.singleActiveHost,
+    selectedHost,
+    adminNodes,
+    needsConnection,
+    agent,
+    localAgents,
+  ]);
 
   const workbenchContent = (
     <RuntimeProbesEnabledProvider value={!awaitingInitialSetup}>
@@ -4716,65 +5498,55 @@ export default function App({
               >
                 <AgentSidebar
                   connectionControl={hub?.deviceSelector}
-                  hubSwitchDevice={hub?.onSwitchDevice}
-                  sidebarState={directoryHost?.sidebarState}
-                  nodes={effectiveNodes}
-                  nodeFilter={nodeFilter}
-                  setNodeFilter={setNodeFilter}
-                  onOpenDevice={(node, target) => {
-                    setAttentionOpen(false);
-                    if (!node) desktopRemote?.onSelectLocal(target);
-                    else if (directoryHost)
-                      directoryHost.onSelectRemote(node, target);
-                    else choose(nodeAgentKey(node.nodeId, target.agentId));
-                  }}
+                  hostScope={agentHostScope}
                   attentionCount={attentionItems.length}
                   attentionOpen={attentionOpen}
-                  onOpenAttention={(agentId) =>
-                    openAttentionInbox(agentId ? { agentId } : undefined)
-                  }
-                  overview={overview}
-                  activity={agentActivity}
+                  onOpenAttention={(target) => openAttentionInbox(target)}
+                  overviewsByHost={overviewsByHost}
+                  activitiesByHost={activitiesByHost}
                   ordering={agentOrder}
                   recent={recentState}
-                  draftKeys={draftKeys}
-                  draftActivity={draftActivity}
+                  draftKeysByHost={draftKeysByHost}
+                  draftActivityByHost={draftActivityByHost}
                   selected={selected}
-                  readCursors={readCursors}
+                  selectedHostId={selectedHostId}
+                  readCursorsByHost={readState.cursorsByHost}
                   markRead={markConversationsRead}
                   canSplit={!compactWorkbench}
                   tabState={conversationTabState}
-                  onNewChat={(agentId) => {
+                  onNewChat={(hostId, agentId) => {
                     setAttentionOpen(false);
-                    newChat(agentId, "main");
+                    newChat(hostId, agentId, "main");
                   }}
-                  onOpenChat={(chatId, mode) => {
+                  onOpenChat={(hostId, chatId, mode) => {
                     setAttentionOpen(false);
-                    openConversation(chatId, undefined, undefined, {
+                    openConversation(hostId, chatId, undefined, undefined, {
                       mode,
                       fromSidebar: true,
                     });
                   }}
-                  onLocate={(item) => {
+                  onLocate={(hostId, item) => {
                     setAttentionOpen(false);
-                    if (item.comparison) locateComparison(item.comparison, item.id);
-                    else locateTopic(item.chatId, item.id);
+                    if (item.comparison)
+                      locateComparison(hostId, item.comparison, item.id);
+                    else locateTopic(hostId, item.chatId, item.id);
                   }}
                   selectedSessionId={selectedSessionId}
                   selectedDraftKey={selectedDraftKey}
                   visible={page === "agents" && sidebar}
-                  autoClearWarnings={autoClearPlan.warnings}
+                  autoClearWarningsByHost={autoClearPlan.warningsByHost}
                   sessionWatchesBySession={sessionWatchesBySession}
-                  onOpenAutomation={chatNavigation.onOpenAutomation}
+                  onOpenAutomation={openAutomation}
                   revealClearedNonce={revealClearedNonce}
                   onInteractingChange={setSidebarInteracting}
                   onShared={openSharedConversation}
                   onSearch={(event) =>
                     showWorkspaceSearch({ trigger: event.currentTarget })
                   }
-                  onConversation={(conversation, mode) => {
+                  onConversation={(hostId, conversation, mode) => {
                     setAttentionOpen(false);
                     openConversation(
+                      hostId,
                       conversation.chatId,
                       conversation.kind === "topic"
                         ? conversation.id
@@ -4783,43 +5555,27 @@ export default function App({
                       { mode, fromSidebar: true },
                     );
                   }}
-                  onCreate={
-                    hub
-                      ? canManage(hub.activeNode)
-                        ? () => setCreate({ nodeId: hub.activeNode.nodeId })
-                        : undefined
-                      : desktopRemote?.activeNode
-                        ? () =>
-                            setCreate({
-                              nodeId: canManage(desktopRemote.activeNode!)
-                                ? desktopRemote.activeNode!.nodeId
-                                : adminNodes[0]?.nodeId,
-                            })
-                        : () =>
-                            setCreate({
-                              defaultAgent: agent,
-                              nodeId:
-                                needsConnection && adminNodes.length
-                                  ? adminNodes[0]?.nodeId
-                                  : undefined,
-                            })
+                  onCreate={handleCreateAgent}
+                  onDuplicate={(hostId, source) =>
+                    setCreate({
+                      defaultAgent: !selectedHost.isRemote ? agent : undefined,
+                      source,
+                      sourceHostId: hostId,
+                    })
                   }
-                  onDuplicate={(source) =>
-                    setCreate({ defaultAgent: agent, source })
-                  }
-                  onChoose={(agentId) => {
+                  onChoose={(agentKey) => {
                     setAttentionOpen(false);
-                    switchAgent(agentId);
+                    switchAgent(agentKey);
                   }}
                   onPreview={prefetchAgent}
-                  onChat={(a) => {
+                  onChat={(hostId, a) => {
                     setAttentionOpen(false);
-                    openAgentChat(a);
+                    openAgentChat(hostId, a);
                   }}
-                  onOpen={(tab, agentId) => {
+                  onOpen={(tab, agentKey) => {
                     setAttentionOpen(false);
-                    openTab(tab, agentId);
-                    choose(agentId);
+                    openTab(tab, agentKey);
+                    choose(agentKey);
                   }}
                 />
               </SecondarySidebar>
@@ -4828,30 +5584,25 @@ export default function App({
                   <AttentionInbox
                     items={attentionItems}
                     resolved={resolvedAttention}
+                    focusHostId={attentionFocus.hostId}
                     focusRequestId={attentionFocus.requestId}
                     focusAgentId={attentionFocus.agentId}
                     focusNonce={attentionFocus.nonce}
                     onRecordResolved={recordResolvedAttention}
                     onClose={() => setAttentionOpen(false)}
-                    onOpenConversation={({ nodeId, agentId, chatId, topicId }) => {
+                    onOpenConversation={({
+                      hostId,
+                      nodeId,
+                      agentId,
+                      chatId,
+                      topicId,
+                    }) => {
                       setAttentionOpen(false);
-                      if (nodeId && directoryHost) {
-                        const targetNode = effectiveNodes.find(
-                          (entry) => entry.node.nodeId === nodeId,
-                        )?.node;
-                        if (targetNode && agentId) {
-                          directoryHost.onSelectRemote(targetNode, {
-                            agentId,
-                            chatId,
-                            topicId,
-                          });
-                          return;
-                        }
-                      }
+                      const targetHostId = hostId ?? nodeId ?? LOCAL_HOST_ID;
                       if (chatId) {
-                        void openConversation(chatId, topicId);
+                        void openConversation(targetHostId, chatId, topicId);
                       } else if (agentId) {
-                        switchAgent(agentId);
+                        switchAgent(agentAddressKey(targetHostId, agentId));
                       }
                     }}
                   />
@@ -4861,51 +5612,18 @@ export default function App({
                   hidden={attentionOpen}
                   inert={attentionOpen}
                 >
-                {desktopRemote?.activeNode && (
+                {selectedHost.isRemote && selectedHost.node && (
                   <RemoteWorkbenchBanner
-                    node={desktopRemote.activeNode}
-                    route={desktopRemote.route}
-                    rttMs={desktopRemote.rttMs}
+                    node={selectedHost.node}
+                    route={selectedHost.route}
                     onReconnect={
-                      desktopRemote.onReconnectSSH
-                        ? () =>
-                            desktopRemote.onReconnectSSH!(
-                              desktopRemote.activeNode!.nodeId,
-                            )
+                      registry.reconnectSSH
+                        ? () => registry.reconnectSSH!(selectedHost.id)
                         : undefined
                     }
-                    onReturnLocal={() => desktopRemote.onSelectLocal()}
                   />
                 )}
-                {remoteSelection && (remoteNode ? (
-                  <Suspense fallback={<Loading />}>
-                    <NodeWorkspace
-                      key={selected}
-                      node={remoteNode.node}
-                      agentId={remoteSelection[2]}
-                      index={remoteNode}
-                      dark={dark}
-                      initialChat={
-                        remoteNavTarget?.key === selected
-                          ? remoteNavTarget.chatId
-                          : undefined
-                      }
-                      initialTopic={
-                        remoteNavTarget?.key === selected
-                          ? remoteNavTarget.topicId
-                          : undefined
-                      }
-                      targetRecord={
-                        remoteNavTarget?.key === selected
-                          ? remoteNavTarget.runId
-                          : undefined
-                      }
-                    />
-                  </Suspense>
-                ) : (
-                  <div className="p-4 text-muted-foreground">设备未连接</div>
-                ))}
-                {!remoteSelection && <WorkspaceDrag
+                <WorkspaceDrag
                   scope={selected}
                   onDrop={(id, targetId) => {
                     const target = workspace.tabs.find(
@@ -4968,13 +5686,19 @@ export default function App({
                                   }
                                   archived={agent.archived}
                                   canOpenDiff={canOpenDiff}
-                                  allowedTools={hubAllowedTools}
-                                  pluginViews={pluginViews.workspaceTabs}
-                                  onNewChat={() => newChat(agent.id, pane)}
+                                  allowedTools={selectedAllowedTools}
+                                  pluginViews={
+                                    selectedHost.isRemote || isHub
+                                      ? []
+                                      : pluginViews.workspaceTabs
+                                  }
+                                  onNewChat={() =>
+                                    newChat(selectedHostId, agent.id, pane)
+                                  }
                                   onOpen={(item) =>
                                     openTab(
                                       contextualTool(item, currentTab),
-                                      agent.id,
+                                      selected,
                                       pane,
                                     )
                                   }
@@ -5001,13 +5725,19 @@ export default function App({
                         onMaximize={toggleSideMaximized}
                         archived={agent.archived}
                         canOpenDiff={canOpenDiff}
-                        allowedTools={hubAllowedTools}
-                        pluginViews={pluginViews.workspaceTabs}
-                        onNewChat={() => newChat(agent.id, "side")}
+                        allowedTools={selectedAllowedTools}
+                        pluginViews={
+                          selectedHost.isRemote || isHub
+                            ? []
+                            : pluginViews.workspaceTabs
+                        }
+                        onNewChat={() =>
+                          newChat(selectedHostId, agent.id, "side")
+                        }
                         onOpen={(item) =>
                           openTab(
                             contextualTool(item, activeTab),
-                            agent.id,
+                            selected,
                             "side",
                           )
                         }
@@ -5022,7 +5752,7 @@ export default function App({
                     <div className="workspace-body">
                       {!agent && !(sharedWorkspace && (mainTab || sideTab)) ? (
                         hub ? (
-                          overview.isPending ? (
+                          !anyOverviewReady ? (
                             <Loading />
                           ) : (
                             <div className="welcome">
@@ -5033,24 +5763,23 @@ export default function App({
                                 height={88}
                                 alt="Lever"
                               />
-                              <h2>{hub.activeNode.name}</h2>
+                              <h2>{t("workspace.welcome")}</h2>
                               <p>
-                                {agents.length === 0
-                                  ? "该设备尚未开放任何智能体，请在设备端「设置 → 远程与设备」中开放。"
+                                {agentOrder.rows.length === 0
+                                  ? "当前设备尚未开放任何智能体，请在设备端「设置 → 远程与设备」中开放。"
                                   : t("workspace.description")}
                               </p>
-                              {canManage(hub.activeNode) && (
-                                <Button
-                                  onClick={() =>
-                                    setCreate({ nodeId: hub.activeNode.nodeId })
-                                  }
-                                >
+                              {handleCreateAgent && (
+                                <Button onClick={handleCreateAgent}>
                                   <Plus size={16} />
                                   {t("agents.create")}
                                 </Button>
                               )}
                             </div>
                           )
+                        ) : selectedHost.isRemote &&
+                          selectedOverviewEntry?.isPending ? (
+                          <Loading />
                         ) : (
                           <div className="welcome">
                             <img
@@ -5069,7 +5798,7 @@ export default function App({
                                 {t("connections.connectRuntime")}
                               </Button>
                             ) : (
-                              <Button onClick={() => setCreate({})}>
+                              <Button onClick={handleCreateAgent}>
                                 <Plus size={16} />
                                 {t("agents.create")}
                               </Button>
@@ -5087,664 +5816,917 @@ export default function App({
                           </div>
                         )
                       ) : agent && !mainTab && !maximized ? (
-                        <WorkspaceStart
-                          key={agent.id}
-                          agent={agent}
-                          agents={overview.data!.agents}
-                          chats={activityChats}
-                          conversations={agentActivity!.conversations}
-                          visible={page === "agents"}
-                          hasDraft={workspace.tabs.some(
-                            (tab) =>
-                              tab.kind === "draft" ||
-                              (tab.kind === "chats" &&
-                                tab.chatMode === "draft"),
-                          )}
-                          onFocus={() => focusPane("main")}
-                          onOpenDraft={() => newChat(agent.id, "main")}
-                          onConversation={(chatId, topicId) => {
-                            const targetTabId = openConversation(
-                              chatId,
-                              topicId,
-                            );
-                            if (!topicId && targetTabId)
-                              focusWorkspaceTab(targetTabId);
-                          }}
-                          onOpen={(tab) => {
-                            openTab(tab, agent.id, "main");
-                            focusWorkspaceTab(tab.id);
-                          }}
-                          onSent={(chatId) =>
-                            finishDraft(
-                              agent.id,
-                              chatId,
-                              page === "agents" && activePane === "main",
-                              "main",
-                            )
-                          }
-                        />
-                      ) : null}
-                      {panels.map(({ key: panelKey, owner, agent, tab: t, inTabStrip }) => {
-                        const current = owner === selected;
-                        const shown = inTabStrip && current && isVisible(t.id);
-                        const active = shown && page === "agents";
-                        const reveal =
-                          inTabStrip &&
-                          revealEntry &&
-                          revealEntry.tabId === t.id &&
-                          revealEntry.key !== handledRevealKey.current
-                            ? revealEntry
-                            : undefined;
-                        const conversation = isConversationTab(t);
-                        const retained = recent.some(
-                          (entry) =>
-                            entry.agentId === owner &&
-                            conversationRetentionKey(entry.tab) === panelKey,
-                        );
-                        const browserSourceTopic =
-                          t.kind === "browser" &&
-                          t.sourceConversation?.startsWith("topic:")
-                            ? t.sourceConversation.slice("topic:".length)
-                            : undefined;
-                        const readable =
-                          active &&
-                          focused &&
-                          !create &&
-                          !forward &&
-                          !workspaceSearch &&
-                          !overview.data?.permissionSettings?.needsSetup;
-                        const panel = (
-                          <div
-                            key={`${owner}:${panelKey}`}
-                            className="tab-panel"
-                            data-visible={active}
-                            data-conversation={conversation || undefined}
-                            data-pane={paneOf(t)}
-                            onPointerDownCapture={() => {
-                              rememberConversation(t.id);
-                              focusPane(paneOf(t));
-                            }}
-                            onFocusCapture={() => {
-                              rememberConversation(t.id);
-                              focusPane(paneOf(t));
-                            }}
-                            role="tabpanel"
-                            id={
-                              inTabStrip || t.kind !== "chats"
-                                ? `panel-${encodeURIComponent(t.id)}`
-                                : undefined
-                            }
-                            aria-labelledby={
-                              inTabStrip
-                                ? `tab-${encodeURIComponent(t.id)}`
-                                : undefined
-                            }
-                            hidden={!conversation && !isSelected(t.id)}
-                            inert={!active}
-                            aria-hidden={!active}
+                        <HostProvider host={selectedHost}>
+                          <HostComposerProvider
+                            hostId={selectedHostId}
+                            base={composer}
+                            allInsertions={composerInsertions}
+                            onQuote={insertQuote}
+                            onEdit={handleHostEdit}
+                            onFillText={handleHostFillText}
+                            onInserted={handleHostInserted}
+                            onOpenReference={openReference}
+                            onOpenFileReference={openFileReference}
                           >
-                            <KeepTabOpenProvider
-                              tabId={t.id}
-                              owner={owner}
-                              preview={
-                                (workspaces[owner] ?? workspace).previews?.[
-                                  paneOf(t)
-                                ] === t.id
-                              }
-                              keepTab={stableKeepTab}
+                            <AgentOrderContext
+                              value={agentOrder.agentsForHost(selectedHostId)}
                             >
-                              <MountOnVisit
-                                visible={active || t.kind === "draft"}
-                                fallback={<Loading />}
-                              >
-                                {t.kind === "browser" && t.htmlPreview ? (
-                                  <HtmlPreviewPanel
-                                    preview={{
-                                      src: t.htmlPreview,
-                                      title: t.title,
-                                    }}
-                                    onNavigate={(next) =>
-                                      replaceTab(
-                                        t.id,
-                                        {
-                                          ...t,
-                                          htmlPreview: next.src,
-                                          title: next.title,
-                                        },
-                                        owner,
-                                      )
-                                    }
-                                  />
-                                ) : t.kind === "browser" && agent ? (
-                                  <BrowserPanel
-                                    tab={t}
-                                    agent={owner}
-                                    visible={active}
-                                    floating={
-                                      current &&
-                                      page === "agents" &&
-                                      floatingBrowser === t.id
-                                    }
-                                    onFloat={(float) => {
-                                      setFloatingBrowser(float ? t.id : "");
-                                      if (float && !agent.archived)
-                                        composerTarget(t.sourceConversation);
-                                      else selectTab(t.id);
-                                    }}
-                                    onLocation={(url, title) =>
-                                      updateBrowserLocation(
-                                        owner,
-                                        t.id,
-                                        url,
-                                        title,
-                                      )
-                                    }
-                                    onProfileChange={(profileId) =>
-                                      updateBrowserProfile(
-                                        owner,
-                                        t.id,
-                                        profileId,
-                                      )
-                                    }
-                                    onFocus={() => focusPane(paneOf(t))}
-                                    onAdd={
-                                      current &&
-                                      !agent.archived &&
-                                      (!browserSourceTopic ||
-                                        overview.data?.conversations.some(
-                                          (item) =>
-                                            item.agentId === owner &&
-                                            item.kind === "topic" &&
-                                            item.id === browserSourceTopic,
-                                        ))
-                                        ? (context) =>
-                                            addBrowserContext(
-                                              context,
-                                              t.sourceConversation,
-                                            )
-                                        : undefined
-                                    }
-                                  />
-                                ) : t.kind === "notes" ? (
-                                  <WorkspaceNotes
-                                    visible={active}
-                                    agents={overview.data?.agents ?? noAgents}
-                                    chats={overview.data?.chats ?? noChats}
-                                    canOpenOtherPane={!compactWorkbench}
-                                    onOpenChat={openTaskChat}
-                                    onOpenConversation={openLinkedConversation}
-                                    onOpenRun={chatNavigation.onOpenRun}
-                                  />
-                                ) : t.kind === "shared" ? (
-                                  active && (
-                                    <SharedChat
-                                      conversation={t.shared}
-                                      onOpenFile={openSharedHostFile}
-                                      active={readable}
-                                      focusedPane={
-                                        current &&
-                                        page === "agents" &&
-                                        activeTab?.id === t.id
-                                      }
-                                      findRequestKey={
-                                        current &&
-                                        activeFindRequest?.tabId === t.id &&
-                                        activeFindRequest.scopeId ===
-                                          `shared:${t.id}`
-                                          ? activeFindRequest.key
-                                          : 0
-                                      }
-                                      onFindHandled={onFindHandled}
-                                    />
+                              <WorkspaceStart
+                                key={selected}
+                                agent={agent}
+                                agents={agents}
+                                chats={activityChats}
+                                conversations={
+                                  selectedActivity?.conversations ?? []
+                                }
+                                allowedTools={selectedAllowedTools}
+                                visible={page === "agents"}
+                                hasDraft={workspace.tabs.some(
+                                  (tab) =>
+                                    tab.kind === "draft" ||
+                                    (tab.kind === "chats" &&
+                                      tab.chatMode === "draft"),
+                                )}
+                                onFocus={() => focusPane("main")}
+                                onOpenDraft={() =>
+                                  newChat(selectedHostId, agent.id, "main")
+                                }
+                                onConversation={(chatId, topicId) => {
+                                  const targetTabId = openConversation(
+                                    selectedHostId,
+                                    chatId,
+                                    topicId,
+                                  );
+                                  if (!topicId && targetTabId)
+                                    focusWorkspaceTab(targetTabId);
+                                }}
+                                onOpen={(tab) => {
+                                  openTab(tab, selected, "main");
+                                  focusWorkspaceTab(tab.id);
+                                }}
+                                onSent={(chatId) =>
+                                  finishDraft(
+                                    selected,
+                                    chatId,
+                                    page === "agents" && activePane === "main",
+                                    "main",
                                   )
-                                ) : t.kind === "files" &&
-                                  t.file?.source?.kind === "host" &&
-                                  !agent ? (
-                                  <Files
-                                    source={t.file.source}
-                                    scope={{
-                                      roots: [t.file.root],
-                                      primaryRootId: t.file.root.id,
-                                    }}
-                                    dark={dark}
-                                    initialFile={t.file}
-                                    initialDirectoryOpen={false}
-                                    initialPreview
-                                    active={
-                                      page === "agents" &&
-                                      activeTab?.id === t.id
-                                    }
-                                    onOpenExternalFile={openSharedHostFile}
-                                  />
-                                ) : !agent ? null : conversation &&
-                                  !retained &&
-                                  !active ? null : t.kind === "draft" ? (
-                                  <NewChat
-                                    visible={active}
-                                    agent={agent}
-                                    agents={overview.data!.agents}
-                                    onSent={(chatId) =>
-                                      finishDraft(agent.id, chatId, active)
-                                    }
-                                  />
-                                ) : t.kind === "chats" || t.kind === "chat" ? (
-                                  (() => {
-                                    const isHub = t.kind === "chats";
-                                    const resolvedChatId = isHub
-                                      ? ((t.chatId &&
-                                        allChats.some(
-                                          (item) =>
-                                            item.id === t.chatId &&
-                                            item.agentId === agent.id,
-                                        )
-                                          ? t.chatId
-                                          : undefined) ??
-                                        firstChat?.id ??
-                                        "")
-                                      : t.id;
-                                    const chatOwnerId = isHub
-                                      ? agent.id
-                                      : allChats.find(
-                                          (item) => item.id === t.id,
-                                        )?.agentId;
-                                    const chatAgent =
-                                      (chatOwnerId
-                                        ? agents.find(
-                                            (item) => item.id === chatOwnerId,
-                                          )
-                                        : undefined) ?? agent;
-                                    const mainConversation =
-                                      active && resolvedChatId
-                                        ? overview.data?.conversations.find(
-                                            (item) =>
-                                              item.chatId === resolvedChatId &&
-                                              item.kind === "main",
-                                          )
-                                        : undefined;
-                                    const expandedTopicConversation =
-                                      active && t.expandedTopicId
-                                        ? overview.data?.conversations.find(
-                                            (item) =>
-                                              item.id === t.expandedTopicId,
-                                          )
-                                        : undefined;
-                                    return (
-                                      <HubChatPanel
-                                        {...chatNavigation}
-                                        isHub={isHub}
-                                        ownerAgentId={agent.id}
-                                        pane={paneOf(t)}
-                                        canSplit={!compactWorkbench}
-                                        onUpdateHub={stableUpdateChatHub}
-                                        onDetach={stableDetachChat}
-                                        onCreateChat={stableNewChat}
-                                        onDraftCreated={stableFinishDraft}
-                                        onSearchHistoryMessages={
-                                          stableSearchHistoryMessages
-                                        }
-                                        onPrefetchHistoryChat={
-                                          stablePrefetchHistoryChat
-                                        }
-                                        positions={messagePositions}
-                                        tabId={t.id}
-                                        standalone={!isHub}
-                                        chatMode={isHub ? t.chatMode : "chat"}
-                                        chatId={resolvedChatId}
-                                        agent={chatAgent}
-                                        onLocateTask={showTasks}
-                                        onLocateChannel={showChannel}
-                                        onForward={startForward}
-                                        visible={readable}
-                                        enabled={active}
-                                        focusedPane={
-                                          inTabStrip &&
-                                          current &&
-                                          page === "agents" &&
-                                          activeTab?.id === t.id
-                                        }
-                                        findRequest={
-                                          inTabStrip &&
-                                          current &&
-                                          activeFindRequest?.tabId === t.id
-                                            ? activeFindRequest
-                                            : undefined
-                                        }
-                                        onFindHandled={onFindHandled}
-                                        focus={
-                                          activeFocusComposer?.tabId === t.id &&
-                                          active
-                                            ? activeFocusComposer.key
-                                            : 0
-                                        }
-                                        onFocused={onComposerFocused}
-                                        lastReadCursor={
-                                          mainConversation
-                                            ? (readCursors[
-                                                mainConversation.id
-                                              ] ?? 0)
-                                            : 0
-                                        }
-                                        unreadSequence={
-                                          mainConversation?.unreadSequence ?? 0
-                                        }
-                                        expandedTopicReadCursor={
-                                          active && t.expandedTopicId
-                                            ? (readCursors[t.expandedTopicId] ??
-                                              0)
-                                            : 0
-                                        }
-                                        expandedTopicUnreadSequence={
-                                          expandedTopicConversation?.unreadSequence ??
-                                          0
-                                        }
-                                        onRead={markRead}
-                                        expandedTopicId={t.expandedTopicId}
-                                        openTopics={
-                                          active ? visibleTopicIds : noTopicIds
-                                        }
-                                        pinnedTopicIds={
-                                          active
-                                            ? recentState.pinnedIds
-                                            : noPinnedIds
-                                        }
-                                        onPinTopic={recentState.setPinned}
-                                        readCursors={
-                                          active
-                                            ? readCursors
-                                            : emptyReadCursors
-                                        }
-                                        clearedCursors={
-                                          active
-                                            ? recentState.cleared
-                                            : emptyClearedCursors
-                                        }
-                                        openChatTabIds={
-                                          active ? openChatTabIds : noChatTabIds
-                                        }
-                                        revealKey={reveal?.key}
-                                        revealTopic={reveal?.topicId}
-                                        revealRun={reveal?.runId}
-                                        revealHighlight={reveal?.highlight}
-                                        revealComparison={reveal?.comparisonId}
-                                        focusRevealedEntry={reveal?.focusEntry}
-                                        onRevealed={onRevealed}
-                                      />
-                                    );
-                                  })()
-                                ) : t.kind === "topic" && t.topic ? (
-                                  (() => {
-                                    const topicConversation = active
-                                      ? overview.data?.conversations.find(
-                                          (item) =>
-                                            item.id === t.topic!.sessionId,
-                                        )
-                                      : undefined;
-                                    return (
-                                      <TopicConversation
-                                        positions={messagePositions}
-                                        onOpenFile={chatNavigation.onOpenFile}
-                                        onOpenTool={openTopicPanelTool}
-                                        chatId={t.topic.chatId}
-                                        sessionId={t.topic.sessionId}
-                                        onOpenRun={chatNavigation.onOpenRun}
-                                        onOpenAgent={chatNavigation.onOpenAgent}
-                                        onOpenAutomation={
-                                          chatNavigation.onOpenAutomation
-                                        }
-                                        onOpenTopic={openTopic}
-                                        agent={agent}
-                                        visible={readable}
-                                        enabled={active}
-                                        focusedPane={
-                                          current &&
-                                          page === "agents" &&
-                                          activeTab?.id === t.id
-                                        }
-                                        findRequestKey={
-                                          current &&
-                                          activeFindRequest?.tabId === t.id &&
-                                          activeFindRequest.scopeId ===
-                                            `topic:${t.topic.sessionId}`
-                                            ? activeFindRequest.key
-                                            : 0
-                                        }
-                                        onFindHandled={onFindHandled}
-                                        lastReadCursor={
-                                          active
-                                            ? (readCursors[t.topic.sessionId] ??
-                                              0)
-                                            : 0
-                                        }
-                                        unreadSequence={
-                                          topicConversation?.unreadSequence ?? 0
-                                        }
-                                        onRead={markRead}
-                                        onForward={startForward}
-                                        onLocate={locateTopicSession}
-                                        onLocateChannel={showChannel}
-                                        focus={
-                                          activeFocusComposer?.tabId === t.id &&
-                                          active
-                                            ? activeFocusComposer.key
-                                            : 0
-                                        }
-                                        onFocused={onComposerFocused}
-                                        revealKey={reveal?.key}
-                                        revealRun={reveal?.runId}
-                                        revealHighlight={reveal?.highlight}
-                                        onRevealed={onRevealed}
-                                      />
-                                    );
-                                  })()
-                                ) : t.kind === "plugin" ? (
-                                  (() => {
-                                    const viewKey = pluginViewKey(
-                                      t.pluginView.pluginId,
-                                      t.pluginView.viewId,
-                                    );
-                                    const descriptor =
-                                      pluginViews.byKey.get(viewKey);
-                                    if (!descriptor) {
-                                      return (
-                                        <div className="plugin-view-state">
-                                          <div className="flex flex-col items-center gap-3 text-center text-sm text-muted-foreground">
-                                            <p>
-                                              {i18n.t(
-                                                "plugins.views.unavailable",
-                                              )}
-                                            </p>
-                                            <div className="flex items-center gap-2">
-                                              <Button
-                                                variant="outline"
-                                                size="sm"
-                                                onClick={() =>
-                                                  showPlugin(
-                                                    t.pluginView.pluginId,
-                                                  )
-                                                }
-                                              >
-                                                {i18n.t(
-                                                  "plugins.views.pluginSettings",
-                                                )}
-                                              </Button>
-                                              <Button
-                                                variant="ghost"
-                                                size="sm"
-                                                onClick={() =>
-                                                  closeWorkspaceTabs(
-                                                    [{ agentId: agent.id, tab: t }],
-                                                    true,
-                                                  )
-                                                }
-                                              >
-                                                {i18n.t("common.close")}
-                                              </Button>
-                                            </div>
-                                          </div>
-                                        </div>
-                                      );
-                                    }
-                                    const companionChat =
-                                      mainTab?.kind === "chat"
-                                        ? mainTab.id
-                                        : mainTab?.kind === "topic"
-                                          ? mainTab.topic.chatId
-                                          : sideTab?.kind === "chat"
-                                            ? sideTab.id
-                                            : undefined;
-                                    const companionSession =
-                                      mainTab?.kind === "topic"
-                                        ? mainTab.topic.sessionId
-                                        : undefined;
-                                    return (
-                                      <PluginViewHost
-                                        descriptor={descriptor}
-                                        dark={dark}
-                                        context={{
-                                          surface: "workspaceTab",
-                                          agentId: agent.id,
-                                          chatId: companionChat,
-                                          sessionId: companionSession,
-                                          scopePaths: agent.profile.roots.map(
-                                            (root) => root.path,
-                                          ),
-                                        }}
-                                        reloadKey={
-                                          pluginViewReloadKeys.get(viewKey) ?? 0
-                                        }
-                                        host={pluginBridgeHost}
-                                        onTitleChange={(nextTitle) =>
-                                          setPluginTabTitles((prev) => {
-                                            if (prev.get(t.id) === nextTitle)
-                                              return prev;
-                                            const next = new Map(prev);
-                                            next.set(t.id, nextTitle);
-                                            return next;
-                                          })
-                                        }
-                                      />
-                                    );
-                                  })()
-                                ) : t.kind === "profile" ? (
-                                  <div className="profile-scroll">
-                                    <Profile
-                                      key={agent.id}
-                                      agent={agent}
-                                      agents={overview.data!.agents}
-                                      projects={projects}
-                                      homeDir={overview.data?.homeDir ?? ""}
-                                      onOpenAutomation={
-                                        hub ? undefined : showAutomations
+                                }
+                              />
+                            </AgentOrderContext>
+                          </HostComposerProvider>
+                        </HostProvider>
+                      ) : null}
+                      {panels.map(
+                        ({
+                          key: panelKey,
+                          owner,
+                          hostId: panelHostId,
+                          host: panelHost,
+                          agent: panelAgent,
+                          tab: t,
+                          inTabStrip,
+                        }) => {
+                          const current = owner === selected;
+                          const shown = inTabStrip && current && isVisible(t.id);
+                          const active = shown && page === "agents";
+                          const reveal =
+                            inTabStrip &&
+                            revealEntry &&
+                            revealEntry.tabId === t.id &&
+                            revealEntry.key !== handledRevealKey.current
+                              ? revealEntry
+                              : undefined;
+                          const conversation = isConversationTab(t);
+                          const retained = recent.some(
+                            (entry) =>
+                              entry.agentId === owner &&
+                              conversationRetentionKey(entry.tab) === panelKey,
+                          );
+                          const panelOverview = overviewsByHost.get(panelHostId);
+                          const panelActivity = activitiesByHost.get(panelHostId);
+                          const panelAgents = panelOverview?.agents ?? noAgents;
+                          const panelChats = panelOverview?.chats ?? noChats;
+                          const panelProjects =
+                            panelOverview?.projects ?? noProjects;
+                          const panelReadCursors =
+                            readState.getCursors(panelHostId);
+                          const panelRecent = recentState.forHost(panelHostId);
+                          const panelPositions =
+                            getMessagePositions(panelHostId);
+                          const browserSourceTopic =
+                            t.kind === "browser" &&
+                            t.sourceConversation?.startsWith("topic:")
+                              ? t.sourceConversation.slice("topic:".length)
+                              : undefined;
+                          const readable =
+                            active &&
+                            focused &&
+                            !create &&
+                            !forward &&
+                            !workspaceSearch &&
+                            !shellOverviewData?.permissionSettings?.needsSetup;
+                          const panel = (
+                            <div
+                              key={`${owner}:${panelKey}`}
+                              className="tab-panel"
+                              data-visible={active}
+                              data-conversation={conversation || undefined}
+                              data-pane={paneOf(t)}
+                              onPointerDownCapture={() => {
+                                rememberConversation(t.id);
+                                focusPane(paneOf(t));
+                              }}
+                              onFocusCapture={() => {
+                                rememberConversation(t.id);
+                                focusPane(paneOf(t));
+                              }}
+                              role="tabpanel"
+                              id={
+                                inTabStrip || t.kind !== "chats"
+                                  ? `panel-${encodeURIComponent(t.id)}`
+                                  : undefined
+                              }
+                              aria-labelledby={
+                                inTabStrip
+                                  ? `tab-${encodeURIComponent(t.id)}`
+                                  : undefined
+                              }
+                              hidden={!conversation && !isSelected(t.id)}
+                              inert={!active}
+                              aria-hidden={!active}
+                            >
+                              <HostProvider host={panelHost}>
+                                <HostComposerProvider
+                                  hostId={panelHostId}
+                                  base={composer}
+                                  allInsertions={composerInsertions}
+                                  onQuote={insertQuote}
+                                  onEdit={handleHostEdit}
+                                  onFillText={handleHostFillText}
+                                  onInserted={handleHostInserted}
+                                  onOpenReference={openReference}
+                                  onOpenFileReference={openFileReference}
+                                >
+                                  <AgentOrderContext
+                                    value={agentOrder.agentsForHost(panelHostId)}
+                                  >
+                                    <KeepTabOpenProvider
+                                      tabId={t.id}
+                                      owner={owner}
+                                      preview={
+                                        (workspaces[owner] ?? workspace)
+                                          .previews?.[paneOf(t)] === t.id
                                       }
-                                      onOpenSession={(target) => {
-                                        const isTopic =
-                                          overview.data?.conversations.some(
-                                            (c) =>
-                                              c.id === target.sessionId &&
-                                              c.kind === "topic",
-                                          ) ?? false;
-                                        openRun(
-                                          {
-                                            agentId: agent.id,
-                                            chatId: target.chatId,
-                                            sessionId: target.sessionId,
-                                            runId: target.runId ?? "",
-                                            topic: isTopic,
-                                          },
-                                          target.title || agent.name,
-                                        );
-                                      }}
-                                    />
-                                  </div>
-                                ) : t.kind === "files" || isSelected(t.id) ? (
-                                  <ScopedTool
-                                    tab={t}
-                                    sessionId={
-                                      t.sessionId ??
-                                      t.diff?.sessionId ??
-                                      sessionIdFor(t)
-                                    }
-                                    agent={agent}
-                                    agents={agents}
-                                    dark={dark}
-                                    active={
-                                      page === "agents" &&
-                                      activeTab?.id === t.id
-                                    }
-                                    openFile={toolOpenFile}
-                                    onFeedback={toolFeedback}
-                                    onReference={toolReference}
-                                  />
-                                ) : null}
-                              </MountOnVisit>
-                            </KeepTabOpenProvider>
-                          </div>
-                        );
-                        const source = conversation || t.kind === "shared";
-                        if (!source && !(t.kind === "browser" && t.htmlPreview))
-                          return panel;
-                        return (
-                          <HtmlPreviewHost
-                            key={`${owner}:${panelKey}`}
-                            onOpenTab={
-                              source
-                                ? (preview, file) =>
-                                    openHtmlTab(owner, t.id, preview, file)
-                                : undefined
-                            }
-                          >
-                            {panel}
-                          </HtmlPreviewHost>
-                        );
-                      })}
-                      {/* Keep terminal surfaces mounted across Agent switches and reconnect
-                          hidden shells on reload before the backend detach timeout. */}
-                      {Object.entries(workspaces).flatMap(([agentId, state]) =>
-                        overview.data?.agents.some(
-                          (item) => item.id === agentId,
-                        )
-                          ? state.tabs
-                              .filter((item) => item.kind === "terminal")
-                              .sort((a, b) => a.id.localeCompare(b.id))
-                              .map((item) => {
-                                const pane = paneOf(item);
-                                const active =
-                                  page === "agents" &&
-                                  agentId === selected &&
-                                  isVisible(item.id);
-                                return (
+                                      keepTab={stableKeepTab}
+                                    >
+                                      <MountOnVisit
+                                        visible={active || t.kind === "draft"}
+                                        fallback={<Loading />}
+                                      >
+                                        {t.kind === "browser" &&
+                                        t.htmlPreview ? (
+                                          <HtmlPreviewPanel
+                                            preview={{
+                                              src: t.htmlPreview,
+                                              title: t.title,
+                                            }}
+                                            onNavigate={(next) =>
+                                              replaceTab(
+                                                t.id,
+                                                {
+                                                  ...t,
+                                                  htmlPreview: next.src,
+                                                  title: next.title,
+                                                },
+                                                owner,
+                                              )
+                                            }
+                                          />
+                                        ) : t.kind === "browser" &&
+                                          panelAgent ? (
+                                          <BrowserPanel
+                                            tab={t}
+                                            agent={panelAgent.id}
+                                            visible={active}
+                                            floating={
+                                              current &&
+                                              page === "agents" &&
+                                              floatingBrowser === t.id
+                                            }
+                                            onFloat={(float) => {
+                                              setFloatingBrowser(
+                                                float ? t.id : "",
+                                              );
+                                              if (
+                                                float &&
+                                                !panelAgent.archived
+                                              )
+                                                composerTarget(
+                                                  t.sourceConversation,
+                                                );
+                                              else selectTab(t.id);
+                                            }}
+                                            onLocation={(url, title) =>
+                                              updateBrowserLocation(
+                                                owner,
+                                                t.id,
+                                                url,
+                                                title,
+                                              )
+                                            }
+                                            onProfileChange={(profileId) =>
+                                              updateBrowserProfile(
+                                                owner,
+                                                t.id,
+                                                profileId,
+                                              )
+                                            }
+                                            onFocus={() =>
+                                              focusPane(paneOf(t))
+                                            }
+                                            onAdd={
+                                              current &&
+                                              !panelAgent.archived &&
+                                              (!browserSourceTopic ||
+                                                panelOverview?.conversations.some(
+                                                  (item) =>
+                                                    item.agentId ===
+                                                      panelAgent.id &&
+                                                    item.kind === "topic" &&
+                                                    item.id ===
+                                                      browserSourceTopic,
+                                                ))
+                                                ? (context) =>
+                                                    addBrowserContext(
+                                                      context,
+                                                      t.sourceConversation,
+                                                    )
+                                                : undefined
+                                            }
+                                          />
+                                        ) : t.kind === "notes" ? (
+                                          <WorkspaceNotes
+                                            visible={active}
+                                            agents={panelAgents}
+                                            chats={panelChats}
+                                            canOpenOtherPane={!compactWorkbench}
+                                            onOpenChat={(exec, title) =>
+                                              openTaskChat(
+                                                panelHostId,
+                                                exec,
+                                                title,
+                                              )
+                                            }
+                                            onOpenConversation={(
+                                              target,
+                                              mode,
+                                            ) =>
+                                              openLinkedConversation(
+                                                panelHostId,
+                                                target,
+                                                mode,
+                                              )
+                                            }
+                                            onOpenRun={(run, title, opts) =>
+                                              stableOpenRun(
+                                                panelHostId,
+                                                run,
+                                                title,
+                                                opts,
+                                              )
+                                            }
+                                          />
+                                        ) : t.kind === "shared" ? (
+                                          active && (
+                                            <SharedChat
+                                              conversation={t.shared}
+                                              onOpenFile={openSharedHostFile}
+                                              active={readable}
+                                              focusedPane={
+                                                current &&
+                                                page === "agents" &&
+                                                activeTab?.id === t.id
+                                              }
+                                              findRequestKey={
+                                                current &&
+                                                activeFindRequest?.tabId ===
+                                                  t.id &&
+                                                activeFindRequest.scopeId ===
+                                                  `shared:${t.id}`
+                                                  ? activeFindRequest.key
+                                                  : 0
+                                              }
+                                              onFindHandled={onFindHandled}
+                                            />
+                                          )
+                                        ) : t.kind === "files" &&
+                                          t.file?.source?.kind === "host" &&
+                                          !panelAgent ? (
+                                          <Files
+                                            source={t.file.source}
+                                            scope={{
+                                              roots: [t.file.root],
+                                              primaryRootId: t.file.root.id,
+                                            }}
+                                            dark={dark}
+                                            initialFile={t.file}
+                                            initialDirectoryOpen={false}
+                                            initialPreview
+                                            active={
+                                              page === "agents" &&
+                                              activeTab?.id === t.id
+                                            }
+                                            onOpenExternalFile={
+                                              openSharedHostFile
+                                            }
+                                          />
+                                        ) : !panelAgent ? null : conversation &&
+                                          !retained &&
+                                          !active ? null : t.kind ===
+                                          "draft" ? (
+                                          <NewChat
+                                            visible={active}
+                                            agent={panelAgent}
+                                            agents={panelAgents}
+                                            onSent={(chatId) =>
+                                              finishDraft(owner, chatId, active)
+                                            }
+                                          />
+                                        ) : t.kind === "chats" ||
+                                          t.kind === "chat" ? (
+                                          (() => {
+                                            const isChatHub =
+                                              t.kind === "chats";
+                                            const panelFirstChat =
+                                              preferredAgentChat(
+                                                (
+                                                  panelActivity?.chats ??
+                                                  panelChats
+                                                ).filter(
+                                                  (item) =>
+                                                    item.agentId ===
+                                                    panelAgent.id,
+                                                ),
+                                                panelAgent.id,
+                                              );
+                                            const resolvedChatId = isChatHub
+                                              ? ((t.chatId &&
+                                                panelChats.some(
+                                                  (item) =>
+                                                    item.id === t.chatId &&
+                                                    item.agentId ===
+                                                      panelAgent.id,
+                                                )
+                                                  ? t.chatId
+                                                  : undefined) ??
+                                                panelFirstChat?.id ??
+                                                "")
+                                              : t.id;
+                                            const chatOwnerId = isChatHub
+                                              ? panelAgent.id
+                                              : panelChats.find(
+                                                  (item) => item.id === t.id,
+                                                )?.agentId;
+                                            const chatAgent =
+                                              (chatOwnerId
+                                                ? panelAgents.find(
+                                                    (item) =>
+                                                      item.id === chatOwnerId,
+                                                  )
+                                                : undefined) ?? panelAgent;
+                                            const mainConversation =
+                                              active && resolvedChatId
+                                                ? panelOverview?.conversations.find(
+                                                    (item) =>
+                                                      item.chatId ===
+                                                        resolvedChatId &&
+                                                      item.kind === "main",
+                                                  )
+                                                : undefined;
+                                            const expandedTopicConversation =
+                                              active && t.expandedTopicId
+                                                ? panelOverview?.conversations.find(
+                                                    (item) =>
+                                                      item.id ===
+                                                      t.expandedTopicId,
+                                                  )
+                                                : undefined;
+                                            return (
+                                              <HubChatPanel
+                                                hostId={panelHostId}
+                                                isHub={isChatHub}
+                                                ownerAgentId={owner}
+                                                pane={paneOf(t)}
+                                                canSplit={!compactWorkbench}
+                                                onUpdateHub={
+                                                  stableUpdateChatHub
+                                                }
+                                                onDetach={stableDetachChat}
+                                                onCreateChat={stableNewChatByKey}
+                                                onDraftCreated={
+                                                  stableFinishDraft
+                                                }
+                                                onSearchHistoryMessages={
+                                                  stableSearchHistoryMessages
+                                                }
+                                                onPrefetchHistoryChat={
+                                                  stablePrefetchHistoryChat
+                                                }
+                                                onForwardHost={startForward}
+                                                onOpenFileHost={
+                                                  stableOpenChatFile
+                                                }
+                                                onOpenComparisonTopicHost={
+                                                  stableOpenComparisonTopic
+                                                }
+                                                onOpenRunHost={stableOpenRun}
+                                                onOpenAgentHost={
+                                                  stableOpenAgentProfile
+                                                }
+                                                onOpenAutomation={
+                                                  panelHost.capabilities
+                                                    .automations
+                                                    ? (id) =>
+                                                        openAutomation(
+                                                          id,
+                                                          panelHostId,
+                                                        )
+                                                    : undefined
+                                                }
+                                                onReadHost={markRead}
+                                                onSelectTopicHost={
+                                                  stableSelectChatTopic
+                                                }
+                                                onOpenTopicToolHost={
+                                                  stableOpenTopicTool
+                                                }
+                                                onOpenTopicHost={
+                                                  stableOpenTopic
+                                                }
+                                                onPinTopicHost={
+                                                  recentState.setPinned
+                                                }
+                                                onOpenChatHost={stableOpenChat}
+                                                onClearTopicHost={
+                                                  stableClearTopic
+                                                }
+                                                onRestoreTopicHost={
+                                                  stableRestoreTopic
+                                                }
+                                                positions={panelPositions}
+                                                tabId={t.id}
+                                                standalone={!isChatHub}
+                                                chatMode={
+                                                  isChatHub
+                                                    ? t.chatMode
+                                                    : "chat"
+                                                }
+                                                chatId={resolvedChatId}
+                                                agent={chatAgent}
+                                                onLocateTask={(id) =>
+                                                  showTasks(
+                                                    id,
+                                                    "task",
+                                                    panelHost.id,
+                                                  )
+                                                }
+                                                onLocateChannel={showChannel}
+                                                visible={readable}
+                                                enabled={active}
+                                                focusedPane={
+                                                  inTabStrip &&
+                                                  current &&
+                                                  page === "agents" &&
+                                                  activeTab?.id === t.id
+                                                }
+                                                findRequest={
+                                                  inTabStrip &&
+                                                  current &&
+                                                  activeFindRequest?.tabId ===
+                                                    t.id
+                                                    ? activeFindRequest
+                                                    : undefined
+                                                }
+                                                onFindHandled={onFindHandled}
+                                                focus={
+                                                  activeFocusComposer?.tabId ===
+                                                    t.id && active
+                                                    ? activeFocusComposer.key
+                                                    : 0
+                                                }
+                                                onFocused={onComposerFocused}
+                                                lastReadCursor={
+                                                  mainConversation
+                                                    ? (panelReadCursors[
+                                                        mainConversation.id
+                                                      ] ?? 0)
+                                                    : 0
+                                                }
+                                                unreadSequence={
+                                                  mainConversation?.unreadSequence ??
+                                                  0
+                                                }
+                                                expandedTopicReadCursor={
+                                                  active && t.expandedTopicId
+                                                    ? (panelReadCursors[
+                                                        t.expandedTopicId
+                                                      ] ?? 0)
+                                                    : 0
+                                                }
+                                                expandedTopicUnreadSequence={
+                                                  expandedTopicConversation?.unreadSequence ??
+                                                  0
+                                                }
+                                                expandedTopicId={
+                                                  t.expandedTopicId
+                                                }
+                                                openTopics={
+                                                  active
+                                                    ? visibleTopicIds
+                                                    : noTopicIds
+                                                }
+                                                pinnedTopicIds={
+                                                  active
+                                                    ? panelRecent.pinnedIds
+                                                    : noPinnedIds
+                                                }
+                                                readCursors={
+                                                  active
+                                                    ? panelReadCursors
+                                                    : emptyReadCursors
+                                                }
+                                                clearedCursors={
+                                                  active
+                                                    ? panelRecent.cleared
+                                                    : emptyClearedCursors
+                                                }
+                                                openChatTabIds={
+                                                  active
+                                                    ? openChatTabIds
+                                                    : noChatTabIds
+                                                }
+                                                revealKey={reveal?.key}
+                                                revealTopic={reveal?.topicId}
+                                                revealRun={reveal?.runId}
+                                                revealHighlight={
+                                                  reveal?.highlight
+                                                }
+                                                revealComparison={
+                                                  reveal?.comparisonId
+                                                }
+                                                focusRevealedEntry={
+                                                  reveal?.focusEntry
+                                                }
+                                                onRevealed={onRevealed}
+                                              />
+                                            );
+                                          })()
+                                        ) : t.kind === "topic" && t.topic ? (
+                                          (() => {
+                                            const topicConversation = active
+                                              ? panelOverview?.conversations.find(
+                                                  (item) =>
+                                                    item.id ===
+                                                    t.topic!.sessionId,
+                                                )
+                                              : undefined;
+                                            return (
+                                              <HostTopicPanel
+                                                hostId={panelHostId}
+                                                positions={panelPositions}
+                                                onOpenFileHost={
+                                                  stableOpenChatFile
+                                                }
+                                                onOpenToolHost={
+                                                  openTopicPanelTool
+                                                }
+                                                chatId={t.topic.chatId}
+                                                sessionId={t.topic.sessionId}
+                                                onOpenRunHost={stableOpenRun}
+                                                onOpenAgentHost={
+                                                  stableOpenAgentProfile
+                                                }
+                                                onOpenAutomation={
+                                                  panelHost.capabilities
+                                                    .automations
+                                                    ? (id) =>
+                                                        openAutomation(
+                                                          id,
+                                                          panelHostId,
+                                                        )
+                                                    : undefined
+                                                }
+                                                onOpenTopicHost={
+                                                  stableOpenTopic
+                                                }
+                                                agent={panelAgent}
+                                                visible={readable}
+                                                enabled={active}
+                                                focusedPane={
+                                                  current &&
+                                                  page === "agents" &&
+                                                  activeTab?.id === t.id
+                                                }
+                                                findRequestKey={
+                                                  current &&
+                                                  activeFindRequest?.tabId ===
+                                                    t.id &&
+                                                  activeFindRequest.scopeId ===
+                                                    `topic:${t.topic.sessionId}`
+                                                    ? activeFindRequest.key
+                                                    : 0
+                                                }
+                                                onFindHandled={onFindHandled}
+                                                lastReadCursor={
+                                                  active
+                                                    ? (panelReadCursors[
+                                                        t.topic.sessionId
+                                                      ] ?? 0)
+                                                    : 0
+                                                }
+                                                unreadSequence={
+                                                  topicConversation?.unreadSequence ??
+                                                  0
+                                                }
+                                                onReadHost={markRead}
+                                                onForwardHost={startForward}
+                                                onLocateHost={locateTopicSession}
+                                                onLocateChannel={showChannel}
+                                                focus={
+                                                  activeFocusComposer?.tabId ===
+                                                    t.id && active
+                                                    ? activeFocusComposer.key
+                                                    : 0
+                                                }
+                                                onFocused={onComposerFocused}
+                                                revealKey={reveal?.key}
+                                                revealRun={reveal?.runId}
+                                                revealHighlight={
+                                                  reveal?.highlight
+                                                }
+                                                onRevealed={onRevealed}
+                                              />
+                                            );
+                                          })()
+                                        ) : t.kind === "plugin" ? (
+                                          (() => {
+                                            const viewKey = pluginViewKey(
+                                              t.pluginView.pluginId,
+                                              t.pluginView.viewId,
+                                            );
+                                            const descriptor =
+                                              pluginViews.byKey.get(viewKey);
+                                            if (!descriptor) {
+                                              return (
+                                                <div className="plugin-view-state">
+                                                  <div className="flex flex-col items-center gap-3 text-center text-sm text-muted-foreground">
+                                                    <p>
+                                                      {i18n.t(
+                                                        "plugins.views.unavailable",
+                                                      )}
+                                                    </p>
+                                                    <div className="flex items-center gap-2">
+                                                      <Button
+                                                        variant="outline"
+                                                        size="sm"
+                                                        onClick={() =>
+                                                          showPlugin(
+                                                            t.pluginView
+                                                              .pluginId,
+                                                          )
+                                                        }
+                                                      >
+                                                        {i18n.t(
+                                                          "plugins.views.pluginSettings",
+                                                        )}
+                                                      </Button>
+                                                      <Button
+                                                        variant="ghost"
+                                                        size="sm"
+                                                        onClick={() =>
+                                                          closeWorkspaceTabs(
+                                                            [
+                                                              {
+                                                                agentId: owner,
+                                                                tab: t,
+                                                              },
+                                                            ],
+                                                            true,
+                                                          )
+                                                        }
+                                                      >
+                                                        {i18n.t("common.close")}
+                                                      </Button>
+                                                    </div>
+                                                  </div>
+                                                </div>
+                                              );
+                                            }
+                                            const companionChat =
+                                              mainTab?.kind === "chat"
+                                                ? mainTab.id
+                                                : mainTab?.kind === "topic"
+                                                  ? mainTab.topic.chatId
+                                                  : sideTab?.kind === "chat"
+                                                    ? sideTab.id
+                                                    : undefined;
+                                            const companionSession =
+                                              mainTab?.kind === "topic"
+                                                ? mainTab.topic.sessionId
+                                                : undefined;
+                                            return (
+                                              <PluginViewHost
+                                                descriptor={descriptor}
+                                                dark={dark}
+                                                context={{
+                                                  surface: "workspaceTab",
+                                                  agentId: panelAgent.id,
+                                                  chatId: companionChat,
+                                                  sessionId: companionSession,
+                                                  scopePaths:
+                                                    panelAgent.profile.roots.map(
+                                                      (root) => root.path,
+                                                    ),
+                                                }}
+                                                reloadKey={
+                                                  pluginViewReloadKeys.get(
+                                                    viewKey,
+                                                  ) ?? 0
+                                                }
+                                                host={pluginBridgeHost}
+                                                onTitleChange={(nextTitle) =>
+                                                  setPluginTabTitles((prev) => {
+                                                    if (
+                                                      prev.get(t.id) ===
+                                                      nextTitle
+                                                    )
+                                                      return prev;
+                                                    const next = new Map(prev);
+                                                    next.set(t.id, nextTitle);
+                                                    return next;
+                                                  })
+                                                }
+                                              />
+                                            );
+                                          })()
+                                        ) : t.kind === "profile" ? (
+                                          <div className="profile-scroll">
+                                            <Profile
+                                              key={owner}
+                                              agent={panelAgent}
+                                              agents={panelAgents}
+                                              projects={panelProjects}
+                                              homeDir={
+                                                panelOverview?.homeDir ?? ""
+                                              }
+                                              onOpenAutomation={
+                                                panelHost.capabilities
+                                                  .automations
+                                                  ? (id) =>
+                                                      showAutomations(
+                                                        id,
+                                                        panelHostId,
+                                                      )
+                                                  : undefined
+                                              }
+                                              onOpenSession={(target) => {
+                                                const isTopic =
+                                                  panelOverview?.conversations.some(
+                                                    (c) =>
+                                                      c.id ===
+                                                        target.sessionId &&
+                                                      c.kind === "topic",
+                                                  ) ?? false;
+                                                openRun(
+                                                  panelHostId,
+                                                  {
+                                                    agentId: panelAgent.id,
+                                                    chatId: target.chatId,
+                                                    sessionId: target.sessionId,
+                                                    runId: target.runId ?? "",
+                                                    topic: isTopic,
+                                                  },
+                                                  target.title ||
+                                                    panelAgent.name,
+                                                );
+                                              }}
+                                            />
+                                          </div>
+                                        ) : t.kind === "files" ||
+                                          isSelected(t.id) ? (
+                                          <ScopedTool
+                                            hostId={panelHostId}
+                                            tab={t}
+                                            sessionId={
+                                              t.sessionId ??
+                                              t.diff?.sessionId ??
+                                              sessionIdFor(t, panelHostId)
+                                            }
+                                            agent={panelAgent}
+                                            agents={panelAgents}
+                                            dark={dark}
+                                            active={
+                                              page === "agents" &&
+                                              activeTab?.id === t.id
+                                            }
+                                            openFile={toolOpenFile}
+                                            onFeedback={toolFeedback}
+                                            onReference={toolReference}
+                                          />
+                                        ) : null}
+                                      </MountOnVisit>
+                                    </KeepTabOpenProvider>
+                                  </AgentOrderContext>
+                                </HostComposerProvider>
+                              </HostProvider>
+                            </div>
+                          );
+                          const source = conversation || t.kind === "shared";
+                          if (
+                            !source &&
+                            !(t.kind === "browser" && t.htmlPreview)
+                          )
+                            return panel;
+                          return (
+                            <HtmlPreviewHost
+                              key={`${owner}:${panelKey}`}
+                              onOpenTab={
+                                source
+                                  ? (preview, file) =>
+                                      openHtmlTab(owner, t.id, preview, file)
+                                  : undefined
+                              }
+                            >
+                              {panel}
+                            </HtmlPreviewHost>
+                          );
+                        },
+                      )}
+                      {/* Keep terminal surfaces mounted across Agent switches (including
+                          across devices) and reconnect hidden shells on reload before
+                          the backend detach timeout. */}
+                      {Object.entries(workspaces).flatMap(
+                        ([agentKey, state]) => {
+                          if (agentKey === sharedWorkspaceId) return [];
+                          const { hostId: termHostId, agentId: rawAgentId } =
+                            parseAgentAddress(agentKey);
+                          const termHost = registry.getHost(termHostId);
+                          if (
+                            !termHost ||
+                            !overviewsByHost
+                              .get(termHostId)
+                              ?.agents.some((item) => item.id === rawAgentId)
+                          ) {
+                            return [];
+                          }
+                          return state.tabs
+                            .filter((item) => item.kind === "terminal")
+                            .sort((a, b) => a.id.localeCompare(b.id))
+                            .map((item) => {
+                              const pane = paneOf(item);
+                              const active =
+                                page === "agents" &&
+                                agentKey === selected &&
+                                isVisible(item.id);
+                              return (
+                                <HostProvider
+                                  key={`${agentKey}:${item.id}`}
+                                  host={termHost}
+                                >
                                   <TerminalTabSlot
-                                    key={`${agentId}:${item.id}`}
-                                    agentId={agentId}
+                                    workspaceKey={agentKey}
+                                    agentId={rawAgentId}
                                     item={item}
                                     pane={pane}
                                     active={active}
                                     selected={
-                                      agentId === selected &&
+                                      agentKey === selected &&
                                       isSelected(item.id)
                                     }
                                     focused={active && activePane === pane}
                                     closingTab={closingTerminals.has(item.id)}
                                     dark={dark}
-                                    isDesktop={isDesktop}
+                                    isDesktop={isDesktop && !termHost.isRemote}
                                     onFocusPane={stableFocusPane}
                                     onUpdateLayout={stableUpdateTerminalLayout}
                                     onOpenPreview={stableOpenTerminalPreview}
                                     onCreateTerminal={stableCreateTerminal}
                                     onCloseTab={stableCloseWorkspaceTab}
                                   />
-                                );
-                              })
-                          : [],
+                                </HostProvider>
+                              );
+                            });
+                        },
                       )}
                     </div>
                   </WorkspaceLayout>
-                </WorkspaceDrag>}
+                </WorkspaceDrag>
                 </div>
               </main>
             </div>
           </MotionConfig>
-          {workspaceSearch && overview.data && (
+          {workspaceSearch && anyOverviewReady && (
             <WorkspaceSearch
               key={workspaceSearch.key}
               initialType={workspaceSearch.type}
@@ -5756,17 +6738,20 @@ export default function App({
                 page,
                 isHub,
                 agent,
-                agents: overview.data.agents,
+                agents: selectedOverview?.agents ?? noAgents,
                 hasWorkspace: Boolean(agent || sharedWorkspace),
                 canOpenDiff,
-                allowedTools: hubAllowedTools,
+                allowedTools: selectedAllowedTools,
                 sidebarOpen: sidebar,
                 split,
                 hasSideTab: Boolean(sideTab),
                 maximized,
                 hasActiveTab: Boolean(activeTab),
                 canReopenTab: closedTabs.current.length > 0,
-                pluginWorkspaceTabs: pluginViews.workspaceTabs,
+                pluginWorkspaceTabs:
+                  selectedHost.isRemote || isHub
+                    ? []
+                    : pluginViews.workspaceTabs,
                 pluginPrimaryViews: pluginViews.primary,
                 attentionCount: attentionItems.length,
                 automations: paletteAutomations.data,
@@ -5816,7 +6801,7 @@ export default function App({
                   openNewTerminal: openNewTerminalTab,
                   openDiff: () => openWorkspaceTool("diff"),
                   newChat: () => {
-                    if (agent && !agent.archived) openNewWorkspaceChat(agent.id);
+                    if (agent && !agent.archived) openNewWorkspaceChat(selected);
                   },
                   find: () => {
                     findInCurrentConversation();
@@ -5852,22 +6837,23 @@ export default function App({
                 setRecentCommandIds(recordRecentCommand(id))
               }
               fileSource={workspaceSearch.fileSource}
-              overview={overview.data}
-              readCursors={readCursors}
+              fileHostId={workspaceSearch.fileHostId}
+              overviewsByHost={overviewsByHost}
+              readCursorsByHost={readState.cursorsByHost}
               returnFocus={workspaceSearch.returnFocus}
               onClose={() => setWorkspaceSearch(undefined)}
-              onAgent={(id) => {
-                switchAgent(id);
+              onAgent={(hostId, id) => {
+                switchAgent(agentAddressKey(hostId, id));
                 setPage("agents");
               }}
-              onFile={(root, path, source) => {
-                const id = openFile({ root, path }, source);
-                choose(source.id);
+              onFile={(hostId, root, path, source) => {
+                const id = openFile(hostId, { root, path }, source);
+                choose(agentAddressKey(hostId, source.id));
                 setPage("agents");
                 focusWorkspaceTab(id);
               }}
-              onSelect={(chatId, topicId, runId) => {
-                void openConversation(chatId, topicId, runId);
+              onSelect={(hostId, chatId, topicId, runId) => {
+                void openConversation(hostId, chatId, topicId, runId);
                 if (!topicId && !runId)
                   requestAnimationFrame(() =>
                     document
@@ -5877,11 +6863,12 @@ export default function App({
               }}
             />
           )}
-          {forward && overview.data && (
+          {forward && anyOverviewReady && (
             <ForwardMessageDialog
               message={forward.message}
+              sourceHostId={forward.hostId}
               sourceChatId={forward.sourceChatId}
-              overview={overview.data}
+              overviewsByHost={overviewsByHost}
               onClose={() => setForward(undefined)}
               onForwarded={handleForwarded}
             />
@@ -5898,28 +6885,68 @@ export default function App({
             <DialogContent className="agent-dialog">
               {(() => {
                 const createDeviceSelector =
-                  create && !create.source && !isHub ? (
+                  create && !create.source && (!isHub || adminNodes.length > 1) ? (
                     <NodeTargetSelect
-                      local
+                      local={!isHub}
                       nodes={adminNodes}
                       routes={nodeRoutes}
                       value={create.nodeId ?? ""}
-                      onAddSSHHost={() => setSshConnectOpen(true)}
+                      onAddSSHHost={
+                        !isHub ? () => setSshConnectOpen(true) : undefined
+                      }
                       change={(nodeId) => {
-                        if (!nodeId && desktopRemote?.activeNode) {
-                          const draftSeed = createDraftRef.current;
-                          createDraftRef.current = undefined;
-                          setCreate(undefined);
-                          desktopRemote.onSelectLocal({
-                            openCreate: true,
-                            createDraft: draftSeed,
-                          });
-                          return;
-                        }
-                        setCreate({ ...create, nodeId });
+                        setCreate({ ...create, nodeId: nodeId || undefined });
                       }}
                     />
                   ) : undefined;
+                if (create?.source) {
+                  const duplicateHost =
+                    (create.sourceHostId
+                      ? registry.getHost(create.sourceHostId)
+                      : undefined) ?? shellHost;
+                  const duplicateOverview = overviewsByHost.get(
+                    duplicateHost.id,
+                  );
+                  return (
+                    <HostProvider host={duplicateHost}>
+                      <Profile
+                        key={`${duplicateHost.id}:${create.source.id}`}
+                        agents={duplicateOverview?.agents ?? noAgents}
+                        projects={duplicateOverview?.projects ?? noProjects}
+                        homeDir={duplicateOverview?.homeDir ?? ""}
+                        creation={{
+                          defaultAgent: create.defaultAgent,
+                          source: create.source,
+                          initialDraft: createDraftRef.current,
+                          onDraftChange: (seed) => {
+                            createDraftRef.current = seed;
+                          },
+                          onSave: (saved) => {
+                            createDraftRef.current = undefined;
+                            duplicateHost.client.setQueryData<Overview>(
+                              ["overview"],
+                              (current) =>
+                                current &&
+                                !current.agents.some(
+                                  ({ id }) => id === saved.id,
+                                )
+                                  ? {
+                                      ...current,
+                                      agents: [...current.agents, saved],
+                                    }
+                                  : current,
+                            );
+                            void duplicateHost.client.invalidateQueries({
+                              queryKey: ["overview"],
+                            });
+                            setCreate(undefined);
+                            newChat(duplicateHost.id, saved.id, "main");
+                          },
+                        }}
+                      />
+                    </HostProvider>
+                  );
+                }
                 if (create?.nodeId) {
                   if (!createTarget) {
                     return (
@@ -5940,9 +6967,11 @@ export default function App({
                     );
                   }
                   const targetNodeAgents =
+                    overviewsByHost.get(createTarget.nodeId)?.agents ??
                     effectiveNodes.find(
                       (n) => n.node.nodeId === createTarget.nodeId,
-                    )?.agents ?? noAgents;
+                    )?.agents ??
+                    noAgents;
                   return (
                     <NodeAgentForm
                       key={createTarget.nodeId}
@@ -5957,65 +6986,62 @@ export default function App({
                       done={(saved) => {
                         createDraftRef.current = undefined;
                         setCreate(undefined);
-                        if (isHub) {
-                          void queryClient.invalidateQueries({
+                        const targetHost = registry.getHost(createTarget.nodeId);
+                        if (targetHost) {
+                          targetHost.client.setQueryData<Overview>(
+                            ["overview"],
+                            (current) =>
+                              current &&
+                              !current.agents.some(({ id }) => id === saved.id)
+                                ? {
+                                    ...current,
+                                    agents: [...current.agents, saved],
+                                  }
+                                : current,
+                          );
+                          void targetHost.client.invalidateQueries({
                             queryKey: ["overview"],
                           });
-                          choose(saved.id);
-                        } else if (desktopRemote) {
-                          if (
-                            desktopRemote.activeNode?.nodeId ===
-                            createTarget.nodeId
-                          ) {
-                            void queryClient.invalidateQueries({
-                              queryKey: ["overview"],
-                            });
-                            newChat(saved.id, "main");
-                          } else {
-                            desktopRemote.onSelectRemote(createTarget, {
-                              agentId: saved.id,
-                              newChat: true,
-                            });
-                          }
-                        } else {
-                          choose(nodeAgentKey(createTarget.nodeId, saved.id));
                         }
+                        newChat(createTarget.nodeId, saved.id, "main");
                       }}
                     />
                   );
                 }
                 if (!create) return null;
                 return (
-                  <Profile
-                    key={create.source?.id ?? "new"}
-                    agents={overview.data?.agents ?? noAgents}
-                    projects={projects}
-                    homeDir={overview.data?.homeDir ?? ""}
-                    creation={{
-                      ...create,
-                      deviceSelector: createDeviceSelector,
-                      initialDraft: createDraftRef.current,
-                      onDraftChange: (seed) => {
-                        createDraftRef.current = seed;
-                      },
-                      onSave: (saved) => {
-                        createDraftRef.current = undefined;
-                        queryClient.setQueryData<Overview>(
-                          ["overview"],
-                          (current) =>
-                            current &&
-                            !current.agents.some(({ id }) => id === saved.id)
-                              ? {
-                                  ...current,
-                                  agents: [...current.agents, saved],
-                                }
-                              : current,
-                        );
-                        setCreate(undefined);
-                        newChat(saved.id, "main");
-                      },
-                    }}
-                  />
+                  <HostProvider host={shellHost}>
+                    <Profile
+                      key="new"
+                      agents={localAgents}
+                      projects={shellOverviewData?.projects ?? noProjects}
+                      homeDir={shellOverviewData?.homeDir ?? ""}
+                      creation={{
+                        ...create,
+                        deviceSelector: createDeviceSelector,
+                        initialDraft: createDraftRef.current,
+                        onDraftChange: (seed) => {
+                          createDraftRef.current = seed;
+                        },
+                        onSave: (saved) => {
+                          createDraftRef.current = undefined;
+                          shellHost.client.setQueryData<Overview>(
+                            ["overview"],
+                            (current) =>
+                              current &&
+                              !current.agents.some(({ id }) => id === saved.id)
+                                ? {
+                                    ...current,
+                                    agents: [...current.agents, saved],
+                                  }
+                                : current,
+                          );
+                          setCreate(undefined);
+                          newChat(shellHost.id, saved.id, "main");
+                        },
+                      }}
+                    />
+                  </HostProvider>
                 );
               })()}
             </DialogContent>
@@ -6031,73 +7057,92 @@ export default function App({
               }}
             />
           )}
+          {page === "automations" && (
+            <AutomationsPage
+              defaultHostId={selectedHostId}
+              defaultAgentId={agent?.id}
+              selectedTarget={selectedAutomation}
+              onSelect={setSelectedAutomation}
+              onOpenChat={(hostId, exec, title) =>
+                openTaskChat(hostId, exec, title)
+              }
+              onOpenRun={(hostId, run, title, opts) =>
+                stableOpenRun(hostId, run, title, opts)
+              }
+              onOpenAgent={(hostId, id) => {
+                stableOpenAgentProfile(hostId, id);
+                setPage("agents");
+              }}
+              onForward={(hostId, message) => startForward(hostId, message)}
+              onOpenFile={(hostId, file, source) => {
+                openChatFile(
+                  hostId,
+                  file,
+                  source,
+                  companionPane(
+                    workspaceFor(agentAddressKey(hostId, source.id))?.tabs ??
+                      [],
+                  ),
+                );
+                setPage("agents");
+              }}
+            />
+          )}
+          {(tasksOpened || page === "tasks") && (
+            <TasksPage
+              visible={page === "tasks"}
+              revealTask={revealTask}
+              onLocated={onTaskLocated}
+              onOpenChat={openTaskChat}
+              onOpenConversation={openLinkedConversation}
+              onOpenRun={openRun}
+              onComposeDraft={composeAgentDraft}
+              onOpenAutomation={showAutomations}
+            />
+          )}
           {hub ? (
             <>
-              {(tasksOpened || hub.page === "tasks") &&
-                (["workspace", "admin"].includes(hub.activeNode.accessLevel) ? (
-                  <TasksPage
-                    visible={hub.page === "tasks"}
-                    agents={overview.data?.agents ?? noAgents}
-                    chats={overview.data?.chats ?? noChats}
-                    requests={overview.data?.requests ?? noRequests}
-                    revealTask={revealTask}
-                    onLocated={onTaskLocated}
-                    onOpenChat={openTaskChat}
-                    onOpenConversation={openLinkedConversation}
-                    onOpenRun={openRun}
-                    onComposeDraft={composeAgentDraft}
-                    onOpenAutomation={showAutomations}
-                  />
-                ) : hub.page === "tasks" ? (
-                  <div className="workspace-frame">
-                    <main className="workbench">
-                      <div className="flex flex-1 items-center justify-center p-6">
-                        <Empty>
-                          <EmptyHeader>
-                            <EmptyTitle>{t("nav.tasks")}</EmptyTitle>
-                            <EmptyDescription>
-                              当前设备未开放工作区权限，请在电脑端「设置 → 远程设备」将访问级别调整为「工作区」或「管理」后查看 Works。
-                            </EmptyDescription>
-                          </EmptyHeader>
-                        </Empty>
-                      </div>
-                    </main>
-                  </div>
-                ) : null)}
-              {hub.page !== "agents" && hub.page !== "tasks"
+              {hub.page !== "agents" &&
+              hub.page !== "tasks" &&
+              hub.page !== "automations"
                 ? hub.renderPage(hub.page)
                 : null}
             </>
-          ) : !isDesktopRemote ? (
+          ) : (
             <>
               <PermissionSetupDialog
-                open={Boolean(overview.data?.permissionSettings?.needsSetup)}
+                open={Boolean(shellOverviewData?.permissionSettings?.needsSetup)}
               />
               <AnalyticsNoticeDialog
-                blocked={Boolean(overview.data?.permissionSettings?.needsSetup)}
+                blocked={Boolean(
+                  shellOverviewData?.permissionSettings?.needsSetup,
+                )}
               />
               {page === "skills" && (
                 <SkillsPage
-                  agents={overview.data?.agents ?? noAgents}
-                  selectedAgentId={selected}
+                  agents={localAgents}
+                  selectedAgentId={selectedHost.isRemote ? "" : selected}
                   providers={providers.data ?? noProviders}
-                  homeDir={overview.data?.homeDir ?? ""}
+                  homeDir={shellOverviewData?.homeDir ?? ""}
                   dark={dark}
                 />
               )}
               {page === "plugins" && (
                 <PluginsPage
                   key={pluginTarget ?? "all"}
-                  agents={overview.data?.agents ?? noAgents}
+                  agents={localAgents}
                   initialPlugin={pluginTarget}
                   onManageConnections={(pluginId) =>
                     showProviderSettings(undefined, pluginId)
                   }
                   onOpenBrowserComputerSettings={openBrowserComputerSettings}
-                  onOpenChat={openChat}
+                  onOpenChat={(chatId, agentId, title) =>
+                    openChat(shellHost.id, chatId, agentId, title)
+                  }
                   onOpenTopic={(chatId, sessionId, agentId, title, kind) => {
                     if (kind === "topic" && sessionId) {
                       openRun(
+                        shellHost.id,
                         {
                           chatId,
                           sessionId,
@@ -6108,12 +7153,13 @@ export default function App({
                         title,
                       );
                     } else {
-                      openChat(chatId, agentId, title);
+                      openChat(shellHost.id, chatId, agentId, title);
                     }
                   }}
                   onOpenPersonalReceipt={(receipt, title) => {
                     if (receipt.topic && receipt.sessionId)
                       openRun(
+                        shellHost.id,
                         {
                           chatId: receipt.chatId,
                           sessionId: receipt.sessionId,
@@ -6123,7 +7169,13 @@ export default function App({
                         },
                         title,
                       );
-                    else openChat(receipt.chatId, receipt.agentId, title);
+                    else
+                      openChat(
+                        shellHost.id,
+                        receipt.chatId,
+                        receipt.agentId,
+                        title,
+                      );
                   }}
                   onOpenWorks={() => showTasks()}
                   onOpenAutomations={showAutomations}
@@ -6134,46 +7186,6 @@ export default function App({
                     openPluginWorkspaceTab(pluginId, viewId)
                   }
                   onReloadView={reloadPluginView}
-                />
-              )}
-              {page === "automations" && (
-                <AutomationsPage
-                  agents={overview.data?.agents ?? noAgents}
-                  defaultAgentId={selected}
-                  chats={overview.data?.chats ?? noChats}
-                  requests={overview.data?.requests ?? noRequests}
-                  selectedId={selectedAutomation}
-                  onSelect={setSelectedAutomation}
-                  onOpenChat={openTaskChat}
-                  onOpenRun={chatNavigation.onOpenRun}
-                  onOpenAgent={(id) => {
-                    chatNavigation.onOpenAgent(id);
-                    setPage("agents");
-                  }}
-                  onForward={startForward}
-                  onOpenFile={(file, source) => {
-                    openChatFile(
-                      file,
-                      source,
-                      companionPane(workspaceFor(source.id)?.tabs ?? []),
-                    );
-                    setPage("agents");
-                  }}
-                />
-              )}
-              {tasksOpened && (
-                <TasksPage
-                  visible={page === "tasks"}
-                  agents={overview.data?.agents ?? noAgents}
-                  chats={overview.data?.chats ?? noChats}
-                  requests={overview.data?.requests ?? noRequests}
-                  revealTask={revealTask}
-                  onLocated={onTaskLocated}
-                  onOpenChat={openTaskChat}
-                  onOpenConversation={openLinkedConversation}
-                  onOpenRun={openRun}
-                  onComposeDraft={composeAgentDraft}
-                  onOpenAutomation={showAutomations}
                 />
               )}
               <PrimaryPluginViews
@@ -6189,7 +7201,7 @@ export default function App({
                     visible={page === "settings"}
                     theme={theme}
                     onThemeChange={setTheme}
-                    overview={overview}
+                    overview={shellOverviewQuery}
                     providerTarget={providerTarget}
                     browserComputerTarget={browserComputerTarget}
                     generalTarget={generalSettingsTarget}
@@ -6199,20 +7211,20 @@ export default function App({
                     desktopUpdates={desktopUpdates}
                     onOpenPlugin={showPlugin}
                     onOpenChat={(chatId, agentId, title) => {
-                      openChat(chatId, agentId, title);
+                      openChat(shellHost.id, chatId, agentId, title);
                       setPage("agents");
                     }}
                     onOpenArchivedAgent={(target) => {
-                      openAgentChat(target);
+                      openAgentChat(shellHost.id, target);
                       setPage("agents");
                     }}
                   />
                 </Suspense>
               </MountOnVisit>
             </>
-          ) : null}
+          )}
         </WorkbenchShell>
-        {!isRemotePeer && (
+        {!isHub && (
           <ChangeActionsDialog
             open={changeActionsDialog.open}
             onOpenChange={(open) =>
@@ -6221,7 +7233,7 @@ export default function App({
             agent={changeActionsDialogAgent}
             project={changeActionsDialogProject}
             settings={
-              overview.data?.changeActionSettings ??
+              shellOverviewData?.changeActionSettings ??
               defaultChangeActionSettings
             }
           />
@@ -6240,15 +7252,15 @@ export default function App({
   );
   return (
     <TooltipProvider delayDuration={300}>
-      <AgentOrderContext value={agentOrder.agents}>
+      <AgentOrderContext value={agentOrder.agentsForHost(selectedHostId)}>
         {windowsDesktop ? (
           <div className="desktop-shell">
             <DesktopTitlebar
               dark={dark}
               sidebarOpen={sidebar}
               onNewChat={
-                overview.isSuccess && agent && !agent.archived
-                  ? () => openNewWorkspaceChat(agent.id)
+                anyOverviewReady && agent && !agent.archived
+                  ? () => openNewWorkspaceChat(selected)
                   : undefined
               }
               onCloseTab={
@@ -6257,7 +7269,7 @@ export default function App({
                   : undefined
               }
               onSearch={
-                overview.isSuccess
+                anyOverviewReady
                   ? (trigger) => showWorkspaceSearch({ trigger })
                   : undefined
               }
@@ -6287,6 +7299,7 @@ export default function App({
 }
 
 const ScopedTool = memo(function ScopedTool({
+  hostId,
   tab,
   sessionId,
   agent: workspaceAgent,
@@ -6297,6 +7310,7 @@ const ScopedTool = memo(function ScopedTool({
   onFeedback,
   onReference,
 }: {
+  hostId: HostId;
   tab: WorkspaceTab;
   sessionId?: string;
   agent: Agent;
@@ -6304,14 +7318,16 @@ const ScopedTool = memo(function ScopedTool({
   dark: boolean;
   active: boolean;
   openFile: (
+    hostId: HostId,
     file: FileSelection & { source?: SkillFileSource | HostFileSource },
     source: AgentFileSource,
   ) => void;
   onFeedback: (
+    hostId: HostId,
     target: DiffFeedbackTarget,
     content: JSONContent[],
   ) => Promise<void>;
-  onReference: (view: SessionView, reference: Reference) => void;
+  onReference: (hostId: HostId, view: SessionView, reference: Reference) => void;
 }) {
   const { t: translate } = useTranslation();
   const composer = useContext(ComposerContext);
@@ -6365,7 +7381,8 @@ const ScopedTool = memo(function ScopedTool({
           ...composer,
           addToChat: agent.archived
             ? undefined
-            : (reference: Reference) => onReference(view.data!, reference),
+            : (reference: Reference) =>
+                onReference(hostId, view.data!, reference),
         }
       : composer;
   return (
@@ -6383,7 +7400,7 @@ const ScopedTool = memo(function ScopedTool({
                 : scopedAgent.profile
             }
             workspaceRoots={scopedAgent.profile.roots}
-            onOpenExternalFile={(next) => openFile(next, fileSource)}
+            onOpenExternalFile={(next) => openFile(hostId, next, fileSource)}
             dark={dark}
             initialFile={tab.file}
             initialDirectoryOpen={!tab.file}
@@ -6396,10 +7413,14 @@ const ScopedTool = memo(function ScopedTool({
             dark={dark}
             canReview={!tab.reviewChatId || !!sessionId}
             reviewChatId={tab.reviewChatId}
-            openFile={(root, path) => openFile({ root, path }, fileSource)}
+            openFile={(root, path) =>
+              openFile(hostId, { root, path }, fileSource)
+            }
             initialTurn={tab.diff}
             target={tab.diffTarget}
-            onFeedback={onFeedback}
+            onFeedback={(target, content) =>
+              onFeedback(hostId, target, content)
+            }
           />
         )}
       </WorkspaceSession.Provider>

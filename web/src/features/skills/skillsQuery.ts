@@ -1,5 +1,5 @@
 import { queryOptions, useQuery } from "@tanstack/react-query";
-import { api } from "@/api/client";
+import { clientApi } from "@/api/client";
 import type {
   Scope,
   Skill,
@@ -30,21 +30,34 @@ export type SkillGroup = {
 
 export const skillsQuery = queryOptions({
   queryKey: ["skills"],
-  queryFn: ({ signal }) => api<Skill[]>("/skills", undefined, "GET", signal),
+  queryFn: ({ client, signal }) =>
+    clientApi<Skill[]>(client, "/skills", undefined, "GET", signal),
   refetchOnWindowFocus: true,
 });
 
 export const skillSubscriptionsQuery = queryOptions({
   queryKey: ["skill-subscriptions"],
-  queryFn: ({ signal }) =>
-    api<SkillSubscription[]>("/skill-subscriptions", undefined, "GET", signal),
+  queryFn: ({ client, signal }) =>
+    clientApi<SkillSubscription[]>(
+      client,
+      "/skill-subscriptions",
+      undefined,
+      "GET",
+      signal,
+    ),
   refetchOnWindowFocus: true,
 });
 
 export const skillUpdateSettingsQuery = queryOptions({
   queryKey: ["skill-update-settings"],
-  queryFn: ({ signal }) =>
-    api<UpdateSettings>("/skill-update-settings", undefined, "GET", signal),
+  queryFn: ({ client, signal }) =>
+    clientApi<UpdateSettings>(
+      client,
+      "/skill-update-settings",
+      undefined,
+      "GET",
+      signal,
+    ),
 });
 
 export function skillEntryTarget(
@@ -71,8 +84,14 @@ export function useSkillSources(
 ) {
   return useQuery({
     queryKey: ["skills", "scope", provider, scope],
-    queryFn: ({ signal }) =>
-      api<SkillSource[]>("/skills/scope", { provider, scope }, "POST", signal),
+    queryFn: ({ client, signal }) =>
+      clientApi<SkillSource[]>(
+        client,
+        "/skills/scope",
+        { provider, scope },
+        "POST",
+        signal,
+      ),
     enabled,
   });
 }

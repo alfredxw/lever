@@ -6,7 +6,7 @@ import {
   type Components,
   type StreamdownProps,
 } from "streamdown";
-import { apiUrl } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import { useResolvedApiUrl } from "@/api/mediaUrl";
 import type { Root } from "@/api/types.gen";
 import { CodeSnippet } from "@/components/ai-elements/code-block";
@@ -116,10 +116,6 @@ function documentDirectory(root: Root, path: string) {
   return root.path;
 }
 
-function hostImageURL(path: string, fragment = "") {
-  return apiUrl(`/host-file?${new URLSearchParams({ path, asset: "true" })}${fragment}`);
-}
-
 export function MarkdownPreview({
   file: { root, path },
   text,
@@ -163,8 +159,13 @@ function MarkdownDocument({
   onOpenExternalFile?: (file: ExternalFileSelection) => void;
   allowCarousel: boolean;
 }) {
+  const hostRuntime = useHost();
   const fileSource = useFileSource();
   const components = useMemo<Components>(() => {
+    const hostImageURL = (imagePath: string, fragment = "") =>
+      hostRuntime.apiUrl(
+        `/host-file?${new URLSearchParams({ path: imagePath, asset: "true" })}${fragment}`,
+      );
     const host = fileSource.kind === "host";
     const docDir = documentDirectory(root, path);
     const origin = window.location.origin;
@@ -187,7 +188,7 @@ function MarkdownDocument({
         const local = resolveMarkdownPath(path, src);
         if (local) {
           const fragment = src.match(/#.*$/)?.[0] ?? "";
-          return `${apiUrl(fileURL({ source: fileSource, root, path: local }))}&asset=true${fragment}`;
+          return `${hostRuntime.apiUrl(fileURL({ source: fileSource, root, path: local }))}&asset=true${fragment}`;
         }
       }
       const target = chatFileTarget(src, origin);
@@ -196,7 +197,7 @@ function MarkdownDocument({
       if (!resolved) return;
       const inside = resolveWorkspaceFile(resolved, undefined, [root]);
       if (inside && inside.path !== ".") {
-        return `${apiUrl(fileURL({ source: fileSource, root: inside.root, path: inside.path }))}&asset=true${target.fragment}`;
+        return `${hostRuntime.apiUrl(fileURL({ source: fileSource, root: inside.root, path: inside.path }))}&asset=true${target.fragment}`;
       }
       if (isHostPath(resolved)) return hostImageURL(resolved, target.fragment);
     };
@@ -337,6 +338,7 @@ function MarkdownDocument({
     };
   }, [
     allowCarousel,
+    hostRuntime,
     fileSource,
     root,
     path,

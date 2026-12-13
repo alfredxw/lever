@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
+import { useHost, useHostRegistry } from "@/api/hostContext";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -79,6 +80,9 @@ export function TaskBoardActions({
   ) => void;
 }) {
   const { t, i18n } = useTranslation();
+  const host = useHost();
+  const registry = useHostRegistry();
+  const taskHost = (task.hostId && registry.getHost(task.hostId)) || host;
   const [confirming, setConfirming] = useState(false);
   const update = useTaskWorkflowUpdate(task);
   const busy = disabled || update.isPending;
@@ -129,7 +133,7 @@ export function TaskBoardActions({
           onDeleted?.();
         } else if (action === "close") {
           showUndoToast(t("tasks.toast.archivedOne"), () =>
-            changeTaskWorkflow(task, "reopen"),
+            changeTaskWorkflow(task, "reopen", undefined, taskHost.client),
           );
         }
         onActionApplied?.(action, { previousSnoozedUntil: prevSnoozed });
@@ -157,10 +161,15 @@ export function TaskBoardActions({
             t("tasks.toast.snoozedOne", { time: untilLabel }),
             () =>
               prevSnoozed && prevSnoozed > Date.now()
-                ? changeTaskWorkflow(task, "snooze", {
-                    snoozedUntil: prevSnoozed,
-                  })
-                : changeTaskWorkflow(task, "unsnooze"),
+                ? changeTaskWorkflow(
+                    task,
+                    "snooze",
+                    {
+                      snoozedUntil: prevSnoozed,
+                    },
+                    taskHost.client,
+                  )
+                : changeTaskWorkflow(task, "unsnooze", undefined, taskHost.client),
           );
           onActionApplied?.("snooze", {
             previousSnoozedUntil: prevSnoozed,
@@ -178,7 +187,12 @@ export function TaskBoardActions({
       onSuccess: () => {
         if (prevSnoozed && prevSnoozed > Date.now()) {
           showUndoToast(t("tasks.toast.unsnoozedOne"), () =>
-            changeTaskWorkflow(task, "snooze", { snoozedUntil: prevSnoozed }),
+            changeTaskWorkflow(
+              task,
+              "snooze",
+              { snoozedUntil: prevSnoozed },
+              taskHost.client,
+            ),
           );
         }
         onActionApplied?.("unsnooze", { previousSnoozedUntil: prevSnoozed });

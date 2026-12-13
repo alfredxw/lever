@@ -1,5 +1,6 @@
 import { useMutation, useQuery } from "@tanstack/react-query";
-import { api, queryClient } from "@/api/client";
+import { clientApi } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import type { GuardrailSettings } from "@/api/types.gen";
 
 export const defaultGuardrailSettings: GuardrailSettings = {
@@ -9,18 +10,26 @@ export const defaultGuardrailSettings: GuardrailSettings = {
 export function useGuardrailSettings(enabled = true) {
   return useQuery({
     queryKey: ["guardrail-settings"],
-    queryFn: () => api<GuardrailSettings>("/settings/guardrails"),
+    queryFn: ({ client, signal }) =>
+      clientApi<GuardrailSettings>(
+        client,
+        "/settings/guardrails",
+        undefined,
+        "GET",
+        signal,
+      ),
     enabled,
   });
 }
 
 export function useSaveGuardrailSettings() {
+  const host = useHost();
   return useMutation({
     mutationFn: (settings: GuardrailSettings) =>
-      api<GuardrailSettings>("/settings/guardrails", settings, "PUT"),
+      host.api<GuardrailSettings>("/settings/guardrails", settings, "PUT"),
     onSuccess: (saved) => {
-      queryClient.setQueryData(["guardrail-settings"], saved);
-      void queryClient.invalidateQueries({ queryKey: ["overview"] });
+      host.client.setQueryData(["guardrail-settings"], saved);
+      void host.client.invalidateQueries({ queryKey: ["overview"] });
     },
   });
 }

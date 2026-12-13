@@ -13,13 +13,14 @@ import {
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { useQuery } from "@tanstack/react-query";
-import { api } from "@/api/client";
+import { clientApi } from "@/api/client";
 import { ErrorNotice, Loading } from "@/components/common";
 import type { TFunction } from "i18next";
 import type { Item } from "@/api/types.gen";
 import { CodeSnippet } from "@/components/ai-elements/code-block";
 import { MessageResponse } from "@/components/ai-elements/message-response";
 import { AttachmentGroup } from "@/components/ui/attachment";
+import { Button } from "@/components/ui/button";
 import {
   Trace,
   TraceCollapsible,
@@ -128,6 +129,8 @@ export function RunActivity({
   runningSubagents = 0,
   runningBackgroundCommands = 0,
   backgroundCommand,
+  onFinishWaiting,
+  finishingWaiting = false,
   thinking = false,
   detailPath,
   previewEndpoint,
@@ -139,6 +142,8 @@ export function RunActivity({
   runningSubagents?: number;
   runningBackgroundCommands?: number;
   backgroundCommand?: Item;
+  onFinishWaiting?: () => void;
+  finishingWaiting?: boolean;
   thinking?: boolean;
   detailPath?: string;
   previewEndpoint?: string;
@@ -237,7 +242,24 @@ export function RunActivity({
           </TraceCollapsibleContent>
         </TraceCollapsible>
       ) : (
-        state.running && line
+        state.running &&
+        (state.mode === "waiting_background_commands" && onFinishWaiting ? (
+          <div className="flex min-w-0 items-center gap-2">
+            {line}
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              className="text-muted-foreground hover:text-foreground"
+              disabled={finishingWaiting}
+              onClick={onFinishWaiting}
+            >
+              {t("chat.finishWaiting")}
+            </Button>
+          </div>
+        ) : (
+          line
+        ))
       )}
     </Trace>
   );
@@ -451,10 +473,10 @@ function ActivityDetail({
     queryKey: ["activity-detail", path, ids, status],
     // A virtual row can remount while opening its details. Let an explicit
     // request finish so the next observer can reuse it.
-    queryFn: async () => {
+    queryFn: async ({ client }) => {
       const parts = await Promise.all(
         ids.map((id) =>
-          api<string>(`${path}/details/${encodeURIComponent(id)}`),
+          clientApi<string>(client, `${path}/details/${encodeURIComponent(id)}`),
         ),
       );
       return parts.filter(Boolean).join("\n\n");

@@ -1,7 +1,7 @@
 import { useMemo } from "react";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
-import { api, fetchLocalOverview } from "@/api/client";
+import { clientApi, fetchLocalOverview } from "@/api/client";
 import type {
   Overview,
   Reference,
@@ -34,16 +34,28 @@ export function useMentionSources(
   });
   const notes = useQuery({
     queryKey: ["task-notes", "references"],
-    queryFn: ({ signal }) =>
-      api<Reference[]>("/tasks/notes/references", undefined, "GET", signal),
+    queryFn: ({ client, signal }) =>
+      clientApi<Reference[]>(
+        client,
+        "/tasks/notes/references",
+        undefined,
+        "GET",
+        signal,
+      ),
     enabled,
     subscribed: enabled,
     retry: false,
   });
   const board = useQuery({
     queryKey: ["board-references"],
-    queryFn: ({ signal }) =>
-      api<Reference[]>("/tasks/board/references", undefined, "GET", signal),
+    queryFn: ({ client, signal }) =>
+      clientApi<Reference[]>(
+        client,
+        "/tasks/board/references",
+        undefined,
+        "GET",
+        signal,
+      ),
     enabled,
     subscribed: enabled,
     retry: false,
@@ -51,10 +63,11 @@ export function useMentionSources(
   const trimmedQuery = query.trim();
   const resources = useQuery({
     queryKey: ["resource-references", trimmedQuery],
-    queryFn: ({ signal }) => {
+    queryFn: ({ client, signal }) => {
       const qs = new URLSearchParams({ limit: "25" });
       if (trimmedQuery) qs.set("q", trimmedQuery);
-      return api<ResourceReferenceGroup[]>(
+      return clientApi<ResourceReferenceGroup[]>(
+        client,
         `/references/resources?${qs.toString()}`,
         undefined,
         "GET",

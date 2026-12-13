@@ -5650,3 +5650,63 @@ button.task-ai-triage-item-title:focus-visible {
   background: var(--control-focus);
   color: var(--foreground);
 }
+
+
+/* Multi-device Works scope, per-device notes grouping, and host tags */
+.task-sidebar-scope {
+  flex-shrink: 0;
+  margin: 0 var(--sidebar-gutter) 8px;
+}
+.task-note-device-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.task-note-device-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.task-note-device-header {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 4px 0 8px;
+}
+.task-note-device-toggle {
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted-foreground);
+  font-size: 11px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  outline: none;
+  box-shadow: none;
+}
+.task-note-device-toggle:hover,
+.task-note-device-toggle:focus-visible {
+  background: var(--control-hover);
+  color: var(--foreground);
+}
+.task-host-tag {
+  background: color-mix(in srgb, var(--foreground) 6%, transparent);
+  color: var(--muted-foreground);
+  font-size: 10.5px;
+}
+.task-note-readonly-banner {
+  flex-shrink: 0;
+  padding: 6px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--muted);
+  color: var(--muted-foreground);
+  font-size: 12px;
+}

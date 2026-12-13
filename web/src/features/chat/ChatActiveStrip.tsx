@@ -29,7 +29,7 @@ import {
   X,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { queryClient } from "@/api/client";
+import { useQueryClient } from "@tanstack/react-query";
 import type { Overview } from "@/api/types.gen";
 import {
   ActionContextMenu,
@@ -217,6 +217,7 @@ export const ChatActiveStrip = memo(function ChatActiveStrip({
   onFoldClearedChange: (next: boolean) => void;
 }) {
   const { t, i18n } = useTranslation();
+  const queryClient = useQueryClient();
   const { preferences } = usePreferences();
   const searchShortcut = binding(preferences.shortcutOverrides, "search");
   const stripRef = useRef<HTMLDivElement>(null);
@@ -542,14 +543,14 @@ export const ChatActiveStrip = memo(function ChatActiveStrip({
           onPointerDown={(event) => {
             if (event.button !== 0) return;
             if (item.kind === "topic") {
-              prefetchTopic(item.sessionId, item.chatId);
+              prefetchTopic(item.sessionId, item.chatId, queryClient);
             } else {
               onPrefetchChat?.(item.chatId);
             }
           }}
           onMouseEnter={() => {
             if (item.kind === "topic") {
-              prefetchTopic(item.sessionId, item.chatId);
+              prefetchTopic(item.sessionId, item.chatId, queryClient);
             } else {
               onPrefetchChat?.(item.chatId);
             }

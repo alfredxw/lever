@@ -14,7 +14,8 @@ import {
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import { api, apiUrl, createApiWebSocket, getPeerNode } from "@/api/client";
+import { createApiWebSocket } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import type { BrowserElement } from "@/api/desktop";
 import type { DiscoveredPort } from "@/api/types.gen";
 import { Button } from "@/components/ui/button";
@@ -33,7 +34,11 @@ import { browserAddress } from "./browserAddress";
 import type { BrowserContext } from "./BrowserPanel";
 import ScreenSharePanel from "./ScreenSharePanel";
 
-function toWebSocketURL(path: string, params: Record<string, string>) {
+function toWebSocketURL(
+  apiUrl: (path: string) => string,
+  path: string,
+  params: Record<string, string>,
+) {
   const raw = apiUrl(path);
   const url = new URL(raw, window.location.origin);
   url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
@@ -68,7 +73,8 @@ export default function RemotePreviewPanel({
   onAdd?: (context: BrowserContext) => void;
 }) {
   const { t } = useTranslation();
-  const peerNodeId = getPeerNode()?.nodeId ?? "local";
+  const host = useHost();
+  const peerNodeId = host.id;
   const [url, setUrl] = useState(initialUrl);
   const [draft, setDraft] = useState<string | null>(null);
   const [mobile, setMobile] = useState(false);
@@ -118,7 +124,7 @@ export default function RemotePreviewPanel({
 
   const ports = useQuery({
     queryKey: ["discovered-ports", peerNodeId],
-    queryFn: () => api<DiscoveredPort[]>("/ports"),
+    queryFn: ({ signal }) => host.api<DiscoveredPort[]>("/ports", undefined, undefined, signal),
     enabled: visible && mode === "preview",
     refetchInterval: visible && mode === "preview" ? 15_000 : false,
     retry: false,
@@ -166,7 +172,7 @@ export default function RemotePreviewPanel({
     // Note: apiUrl("/preview/connect") automatically produces "/api/preview/connect"
     // locally and "/api/nodes/{nodeId}/preview/connect" in Peer / Hub mode.
     const ws = createApiWebSocket(
-      toWebSocketURL("/preview/connect", {
+      toWebSocketURL(host.apiUrl, "/preview/connect", {
         url: targetUrl,
         width: String(width),
         height: String(height),

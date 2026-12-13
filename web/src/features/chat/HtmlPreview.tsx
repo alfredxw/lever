@@ -7,7 +7,12 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { queryOptions, skipToken, useQuery } from "@tanstack/react-query";
+import {
+  queryOptions,
+  skipToken,
+  useQuery,
+  type QueryClient,
+} from "@tanstack/react-query";
 import { cn } from "cn";
 import {
   ChevronLeft,
@@ -26,7 +31,8 @@ import {
 import { isDesktopApp, desktopRuntime } from "@/api/desktop";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import { api, APIError } from "@/api/client";
+import { APIError, clientApi, localQueryClient } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import { Dialogs } from "@/api/desktop";
 import { ErrorNotice, Loading } from "@/components/common";
 import {
@@ -48,24 +54,37 @@ import {
   type HtmlPreview,
 } from "./chatFileLinks";
 
-function previewFile(src: string) {
+function previewFile(
+  src: string,
+  client: QueryClient = localQueryClient,
+  signal?: AbortSignal,
+) {
   const url = new URL(src, location.origin);
   url.searchParams.set("info", "true");
-  return api<{ path: string; needsImages?: boolean }>(
+  return clientApi<{ path: string; needsImages?: boolean }>(
+    client,
     url.pathname.slice("/api".length) + url.search,
+    undefined,
+    "GET",
+    signal,
   );
 }
 
 function previewFileQuery(src?: string) {
   return queryOptions({
     queryKey: ["html-preview-file", src],
-    queryFn: src ? () => previewFile(src) : skipToken,
+    queryFn: src
+      ? ({ client, signal }) => previewFile(src, client, signal)
+      : skipToken,
     retry: false,
   });
 }
 
-export async function openOriginalHtml(src: string) {
-  const { path } = await previewFile(src);
+export async function openOriginalHtml(
+  src: string,
+  client: QueryClient = localQueryClient,
+) {
+  const { path } = await previewFile(src, client);
   await Dialogs.openPreviewInBrowser(path, new URL(src, location.origin).hash);
 }
 
@@ -187,8 +206,9 @@ export function HtmlPreviewActions({
   menu?: PreviewMenu & { close: (restoreFocus: boolean) => void };
 }) {
   const host = useContext(HtmlPreviewContext);
+  const hostRuntime = useHost();
   const { t } = useTranslation();
-  const desktop = isDesktopApp();
+  const desktop = isDesktopApp() && !hostRuntime.isRemote;
   const { src } = preview;
   const file = useQuery(previewFileQuery(host ? src : undefined));
   if (!host || (menu && desktop && file.isLoading)) return null;
@@ -222,7 +242,7 @@ export function HtmlPreviewActions({
       label: t("browser.external"),
       icon: ExternalLink,
       disabled: !file.isSuccess,
-      run: () => openOriginalHtml(src),
+      run: () => openOriginalHtml(src, hostRuntime.client),
     });
   } else {
     items.push({
@@ -263,7 +283,10 @@ export function HtmlPreviewActions({
       ),
       icon: FolderOpen,
       disabled: !file.isSuccess,
-      run: async () => Dialogs.showItemInFolder((await previewFile(src)).path),
+      run: async () =>
+        Dialogs.showItemInFolder(
+          (await previewFile(src, hostRuntime.client)).path,
+        ),
     });
   if (menu)
     return (
@@ -304,6 +327,7 @@ export function HtmlPreviewHost({
   onOpenTab?: (preview: HtmlPreview, file: string) => void;
 }) {
   const { t } = useTranslation();
+  const hostRuntime = useHost();
   const [menu, setMenu] = useState<PreviewMenu & { preview: HtmlPreview }>();
   const [quick, setQuick] = useState<{
     preview: HtmlPreview;
@@ -314,7 +338,7 @@ export function HtmlPreviewHost({
   const returnFocus = useRef<HTMLElement | null>(null);
   const open = useEventCallback(async (preview: HtmlPreview) => {
     try {
-      const { path } = await previewFile(preview.src);
+      const { path } = await previewFile(preview.src, hostRuntime.client);
       returnFocus.current = null;
       setQuick(undefined);
       onOpenTab?.(preview, path);

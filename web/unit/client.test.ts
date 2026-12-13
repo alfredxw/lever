@@ -4,10 +4,11 @@ import {
   api,
   bindMobileNodeRequests,
   connectEvents,
+  createQueryClient,
   queryClient,
   resolveHttpMethod,
 } from "../src/api/client.ts";
-import { peerApi, setPeerNode, type PeerNodeConfig } from "../src/api/peerTransport.ts";
+import { peerApi, type PeerNodeConfig } from "../src/api/peerTransport.ts";
 import {
   setRealtimeSubscribeOverride,
   type ChannelHandlers,
@@ -70,6 +71,45 @@ const run: Run = {
   items: [],
   handoff: false,
 };
+
+test("local and two peers receive concurrent updates for identical session IDs", () => {
+  const channels = new Map<string, ChannelHandlers<unknown>>();
+  setRealtimeSubscribeOverride((_path, channel, handlers) => {
+    channels.set(channel, handlers);
+    return () => channels.delete(channel);
+  });
+  const key = ["session", run.sessionId, "runs", 12];
+  const clients = ["local", "mac", "linux"].map((nodeId) => {
+    const client = createQueryClient();
+    const peer = nodeId === "local" ? null : { nodeId, spaceId: "" } as PeerNodeConfig;
+    client.setQueryData(key, {
+      pages: [{ runs: [{ ...run, items: [{ id: "answer", kind: "text", text: "a", status: "running" }] }] }],
+      pageParams: [0],
+    });
+    const close = connectEvents(0, undefined, { client, peer });
+    return { client, close, nodeId };
+  });
+  try {
+    for (const { nodeId } of clients) {
+      const prefix = nodeId === "local" ? "local" : "node:" + nodeId;
+      channels.get(prefix + ":overview")!.onMessage({
+        type: "run-progress", sequence: 0, runId: run.id, sessionId: run.sessionId,
+        chatId: run.chatId, progress: { id: "answer", kind: "text", base: "a", append: nodeId, rev: nodeId === "local" ? 42 : 1 },
+      });
+    }
+    for (const { nodeId, client } of clients) {
+      const data = client.getQueryData<{ pages: SessionRuns[] }>(key)!;
+      assert.equal(data.pages[0].runs[0].items[0].text, "a" + nodeId);
+    }
+  } finally {
+    for (const { close, client } of clients) {
+      close();
+      client.clear();
+    }
+    setRealtimeSubscribeOverride(null);
+  }
+  assert.equal(channels.size, 0);
+});
 
 test("cursorless frames patch loaded text without advancing history or notifying", () => {
   const notifications: Event[] = [];
@@ -567,7 +607,6 @@ test("api() and rawApi() preserve explicit DELETE/POST/PUT/PATCH methods when bo
 
   const mobileSeen: { path: string; method: string; body: unknown }[] = [];
   try {
-    setPeerNode(null);
     await api("/overview");
     await api("/pair", { token: "t" });
     await api("/mcp-servers/srv-1", undefined, "DELETE");
@@ -605,7 +644,6 @@ test("api() and rawApi() preserve explicit DELETE/POST/PUT/PATCH methods when bo
   } finally {
     bindMobileNodeRequests(undefined as unknown as Parameters<typeof bindMobileNodeRequests>[0]);
     globalThis.fetch = originalFetch;
-    setPeerNode(null);
   }
 });
 

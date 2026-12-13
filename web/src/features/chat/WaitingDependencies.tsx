@@ -2,7 +2,7 @@ import { useMutation } from "@tanstack/react-query";
 import { Pencil, Play, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import { api, queryClient } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import type { Run, RunDependency } from "@/api/types.gen";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -27,14 +27,15 @@ export function WaitingDependencies({
   onOpenRun?: OpenRun;
 }) {
   const { t } = useTranslation();
+  const host = useHost();
   const deps = run.waitingOn;
   const action = useMutation({
     mutationFn: (kind: "run_now" | "remove") =>
-      api(`/runs/${run.id}/queue`, { action: kind }),
+      host.api(`/runs/${run.id}/queue`, { action: kind }),
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ["overview"] });
-      void queryClient.invalidateQueries({ queryKey: ["chat", run.chatId] });
-      void queryClient.invalidateQueries({
+      void host.client.invalidateQueries({ queryKey: ["overview"] });
+      void host.client.invalidateQueries({ queryKey: ["chat", run.chatId] });
+      void host.client.invalidateQueries({
         queryKey: ["session", run.sessionId],
       });
     },

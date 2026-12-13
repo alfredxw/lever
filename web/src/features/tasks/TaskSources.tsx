@@ -1,9 +1,10 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { RefreshCw } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import { api, APIError, queryClient } from "@/api/client";
+import { APIError, clientApi } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import {
   TaskSourceIntakeModeAutoAssign,
   TaskSourceIntakeModeTodo,
@@ -45,6 +46,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { pluginsQuery } from "@/features/plugins/pluginsQuery";
+import { HostBadge } from "@/features/nodes/HostScopeMenu";
 import { Switch } from "@/components/ui/switch";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import {
@@ -78,33 +80,39 @@ const sourceTypeKey = (
 export function useTaskSources(visible: boolean) {
   return useQuery({
     queryKey: taskSourcesKey,
-    queryFn: ({ signal }) =>
-      api<TaskSource[]>("/tasks/sources", undefined, "GET", signal),
+    queryFn: ({ client, signal }) =>
+      clientApi<TaskSource[]>(client, "/tasks/sources", undefined, "GET", signal),
     enabled: visible,
     refetchOnWindowFocus: true,
   });
 }
-
-const refreshTaskSources = () =>
-  queryClient.invalidateQueries({ queryKey: taskSourcesKey });
-const refreshSourceFeed = () =>
-  Promise.all([
-    refreshTaskSources(),
-    queryClient.invalidateQueries({ queryKey: ["issues"] }),
-  ]);
 
 export function TaskSourceDetail({
   source,
   agents = [],
   visible,
   embedded = false,
+  showHostBadge = false,
 }: {
   source: TaskSource;
   agents?: Agent[];
   visible: boolean;
   embedded?: boolean;
+  showHostBadge?: boolean;
 }) {
   const { t } = useTranslation();
+  const host = useHost();
+  const queryClient = host.client;
+  const canEdit =
+    !host.isRemote ||
+    (host.capabilities.online && host.node?.accessLevel === "admin");
+  const refreshTaskSources = () =>
+    queryClient.invalidateQueries({ queryKey: taskSourcesKey });
+  const refreshSourceFeed = () =>
+    Promise.all([
+      refreshTaskSources(),
+      queryClient.invalidateQueries({ queryKey: ["issues"] }),
+    ]);
   const activeAgents = agents.filter((agent) => !agent.archived);
   const defaultAgentId = source.defaultAgentId ?? "";
   const defaultAgent = activeAgents.find((agent) => agent.id === defaultAgentId);
@@ -131,7 +139,7 @@ export function TaskSourceDetail({
   const [accountLabel, setAccountLabel] = useState("");
   const change = useMutation({
     mutationFn: (update: TaskSourceUpdate) =>
-      api("/tasks/sources/" + source.id, update, "PUT"),
+      host.api("/tasks/sources/" + source.id, update, "PUT"),
     onSuccess: (_result, update) =>
       update.syncKind ||
       update.intakeMode ||
@@ -146,7 +154,7 @@ export function TaskSourceDetail({
     onError: (error) => toast.error(error.message),
   });
   const sync = useMutation({
-    mutationFn: () => api("/tasks/sources/" + source.id + "/sync", {}),
+    mutationFn: () => host.api("/tasks/sources/" + source.id + "/sync", {}),
     onSuccess: refreshTaskSources,
     onError: (error) =>
       toast.error(
@@ -164,7 +172,7 @@ export function TaskSourceDetail({
   const safePlanId = useId();
   const [removeOpen, setRemoveOpen] = useState(false);
   const remove = useMutation({
-    mutationFn: () => api("/tasks/sources/" + source.id, {}, "DELETE"),
+    mutationFn: () => host.api("/tasks/sources/" + source.id, {}, "DELETE"),
     onSuccess: () => {
       queryClient.setQueryData<TaskSource[]>(taskSourcesKey, (items) =>
         items?.filter((item) => item.id !== source.id),
@@ -193,13 +201,26 @@ export function TaskSourceDetail({
                 size={18}
               />
               <span className="truncate">{source.name}</span>
+              {showHostBadge && <HostBadge host={host} />}
             </h2>
             <p className="text-xs text-muted-foreground">
               {accountLabel ? `${typeName} · ${accountLabel}` : typeName}
             </p>
+            {!canEdit && (
+              <p className="mt-1 text-xs text-muted-foreground">
+                {t(
+                  host.isRemote && !host.capabilities.online
+                    ? "hub.device.status.offline"
+                    : "hub.devices.readOnly",
+                )}
+              </p>
+            )}
           </header>
         )}
-        <div className="flex flex-col gap-5">
+        <fieldset
+          disabled={!canEdit}
+          className="flex flex-col gap-5 border-0 p-0 m-0 min-w-0"
+        >
           {allowCustomName && (
             <SettingsGroup title={t("tasks.sourceGeneral")}>
               <SourceNameRow
@@ -390,7 +411,7 @@ export function TaskSourceDetail({
                 </Button>
                 <Button
                   variant="destructive"
-                  disabled={remove.isPending}
+                  disabled={remove.isPending || !canEdit}
                   onClick={() => remove.mutate()}
                 >
                   {t("tasks.removeSource")}
@@ -398,7 +419,7 @@ export function TaskSourceDetail({
               </DialogFooter>
             </DialogContent>
           </Dialog>
-        </div>
+        </fieldset>
       </div>
     </section>
   );
@@ -560,17 +581,26 @@ function IntakeModePicker({
 export function AddTaskSourceDialog({
   pluginId,
   agents = [],
+  hostPicker,
   onAdded,
   onClose,
   onCloseAutoFocus,
 }: {
   pluginId?: string;
   agents?: Agent[];
+  hostPicker?: ReactNode;
   onAdded: (source: TaskSource) => void;
   onClose: () => void;
   onCloseAutoFocus: (event: Event) => void;
 }) {
   const { t } = useTranslation();
+  const host = useHost();
+  const queryClient = host.client;
+  const refreshSourceFeed = () =>
+    Promise.all([
+      queryClient.invalidateQueries({ queryKey: taskSourcesKey }),
+      queryClient.invalidateQueries({ queryKey: ["issues"] }),
+    ]);
   const activeAgents = agents.filter((agent) => !agent.archived);
   const plugins = useQuery(pluginsQuery);
   const types = (plugins.data ?? [])
@@ -600,7 +630,7 @@ export function AddTaskSourceDialog({
   const externalStdio = type?.driver === "task-stdio-v1";
   const add = useMutation({
     mutationFn: (input: TaskSourceCreate) =>
-      api<TaskSource>("/tasks/sources", input),
+      host.api<TaskSource>("/tasks/sources", input),
     onSuccess: (source) => {
       queryClient.setQueryData<TaskSource[]>(taskSourcesKey, (items = []) => [
         ...items.filter((item) => item.id !== source.id),
@@ -817,6 +847,7 @@ export function AddTaskSourceDialog({
         {externalStdio && type ? (
           <div className="flex min-h-0 flex-1 flex-col">
             <div className="shrink-0 space-y-3 px-6 pt-4">
+              {hostPicker}
               {typeAndNameFields}
               {errorNotice}
             </div>
@@ -856,6 +887,7 @@ export function AddTaskSourceDialog({
                 });
             }}
           >
+            {hostPicker}
             {typeAndNameFields}
             {errorNotice}
             {lark ? (

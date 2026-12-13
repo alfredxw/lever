@@ -54,7 +54,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { api, isPeerMode } from "@/api/client";
+import { useHost } from "@/api/hostContext";
 import type { DiscoveredPort } from "@/api/types.gen";
 import { usePreferences } from "@/features/settings/Preferences";
 import { useEventCallback } from "@/hooks/useEventCallback";
@@ -86,7 +86,8 @@ type BrowserPanelProps = {
 };
 
 export default function BrowserPanel(props: BrowserPanelProps) {
-  if (!isDesktopApp() || isPeerMode()) {
+  const host = useHost();
+  if (!isDesktopApp() || host.isRemote) {
     return (
       <RemotePreviewPanel
         initialUrl={props.tab.url ?? ""}
@@ -112,6 +113,7 @@ function DesktopBrowserPanel({
   onAdd,
 }: BrowserPanelProps) {
   const { t } = useTranslation();
+  const host = useHost();
   const { preferences, updatePreferences } = usePreferences();
   const desktop = isDesktopApp();
   const slot = useRef<HTMLDivElement>(null);
@@ -166,8 +168,8 @@ function DesktopBrowserPanel({
   const address = state?.url || tab.url || "";
   const loaded = !!state?.url && !state.error;
   const ports = useQuery({
-    queryKey: ["discovered-ports", "local"],
-    queryFn: () => api<DiscoveredPort[]>("/ports"),
+    queryKey: ["discovered-ports", host.id],
+    queryFn: ({ signal }) => host.api<DiscoveredPort[]>("/ports", undefined, undefined, signal),
     enabled: shown && desktop && (menu || !address),
     staleTime: 10_000,
     retry: false,
