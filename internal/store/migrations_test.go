@@ -20,10 +20,13 @@ func TestStoreSchemaVersionUpgradeAndDowngradeGuard(t *testing.T) {
 		t.Fatalf("fresh user_version = %d (%v), want %d", ver, err, CurrentSchemaVersion)
 	}
 
-	// Simulate a v0.5.0 database (user_version=6) with legacy peer_clock and
-	// without provider_catalogs.updated_at.
+	// Simulate a version 6 database with legacy peer_clock and without
+	// provider_catalogs.updated_at or tables added after the v6 stamp.
 	if _, err := s.DB.Exec(`
 CREATE TABLE peer_clock(hub TEXT, space TEXT, seq INTEGER);
+DROP TABLE run_tool_outputs;
+DROP TABLE provider_usage;
+DELETE FROM settings WHERE key = '` + toolOutputsExtractedFlag + `';
 DROP TABLE provider_catalogs;
 CREATE TABLE provider_catalogs(
   provider_id TEXT NOT NULL REFERENCES providers(id) ON DELETE CASCADE,
@@ -53,6 +56,11 @@ PRAGMA user_version=6;`); err != nil {
 	}
 	if hasPeerClock, err := TableExists(upgraded.DB, "peer_clock"); err != nil || hasPeerClock {
 		t.Fatalf("expected peer_clock dropped: exists=%v err=%v", hasPeerClock, err)
+	}
+	for _, table := range []string{"run_tool_outputs", "provider_usage"} {
+		if exists, err := TableExists(upgraded.DB, table); err != nil || !exists {
+			t.Fatalf("expected %s created: exists=%v err=%v", table, exists, err)
+		}
 	}
 	var hasUpdatedAt bool
 	if err := upgraded.DB.QueryRow("SELECT EXISTS(SELECT 1 FROM pragma_table_info('provider_catalogs') WHERE name='updated_at')").Scan(&hasUpdatedAt); err != nil || !hasUpdatedAt {

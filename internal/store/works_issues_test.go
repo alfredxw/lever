@@ -48,6 +48,8 @@ func TestLegacyV03WorksMigrationAndCleanup(t *testing.T) {
 	if err := seed.Write(context.Background(), func(tx *sql.Tx) error {
 		stmts := []string{
 			`PRAGMA user_version=6`,
+			`DROP TABLE issue_queue`,
+			`DROP TABLE issues`,
 			`DELETE FROM settings WHERE key IN ('` + WorksIssuesMigratedKey + `','` + WorksNoteIssuesMigratedKey + `')`,
 			`INSERT INTO plugins(id,data) VALUES('lever.github','{"id":"lever.github"}')`,
 			`INSERT INTO agents(id,data) VALUES('` + agentID + `','{"id":"` + agentID + `","name":"Codex"}')`,

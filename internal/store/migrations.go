@@ -42,7 +42,7 @@ func storeMigrateOptions(dbPath string, onProgress func(sqlitedb.MigrationProgre
 }
 
 func initFreshStore(ctx context.Context, tx *sql.Tx) error {
-	if _, err := tx.ExecContext(ctx, freshStoreDDL); err != nil {
+	if _, err := tx.ExecContext(ctx, freshStoreDDL+lateCoreTablesDDL); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, remoteCoreSchema); err != nil {
@@ -84,6 +84,10 @@ func migrateV06UnifiedStorage(ctx context.Context, tx *sql.Tx) error {
 	if err := addStoreColumns(tx); err != nil {
 		return err
 	}
+	// Legacy databases could already be stamped v6 before these tables existed.
+	if _, err := tx.ExecContext(ctx, worksIssuesDDL+lateCoreTablesDDL); err != nil {
+		return err
+	}
 	if err := createWorksIssuesIndexes(tx); err != nil {
 		return err
 	}
@@ -100,7 +104,7 @@ func migrateV06UnifiedStorage(ctx context.Context, tx *sql.Tx) error {
 }
 
 func applyLegacyCoreSchema(ctx context.Context, tx *sql.Tx) error {
-	if _, err := tx.ExecContext(ctx, legacyCoreSchemaDDL); err != nil {
+	if _, err := tx.ExecContext(ctx, legacyCoreSchemaDDL+lateCoreTablesDDL); err != nil {
 		return err
 	}
 	if err := addStoreColumns(tx); err != nil {
@@ -152,6 +156,87 @@ CREATE INDEX IF NOT EXISTS agent_run_positions ON runs(agent_id, position);
 CREATE INDEX IF NOT EXISTS chat_title_runs ON chats(title_run_id) WHERE title_run_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS comparison_runs ON runs(session_id, sequence) WHERE json_type(data,'$.comparisonId') = 'text';`
 
+const lateCoreTablesDDL = `
+CREATE TABLE IF NOT EXISTS run_tool_outputs(
+  run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  item_id TEXT NOT NULL,
+  text TEXT NOT NULL,
+  PRIMARY KEY(run_id, item_id)
+);
+CREATE TABLE IF NOT EXISTS provider_usage(
+  provider_id TEXT NOT NULL REFERENCES providers(id) ON DELETE CASCADE,
+  config_dir TEXT NOT NULL, data TEXT NOT NULL,
+  PRIMARY KEY(provider_id,config_dir)
+);
+CREATE TABLE IF NOT EXISTS mcp_servers(id TEXT PRIMARY KEY, data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS text_generators(id TEXT PRIMARY KEY, data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS plugin_kv(
+  plugin_id TEXT NOT NULL REFERENCES plugins(id) ON DELETE CASCADE,
+  key TEXT NOT NULL,
+  value TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY(plugin_id,key)
+);
+CREATE TABLE IF NOT EXISTS channel_routes(
+  channel TEXT NOT NULL,
+  bot_id TEXT NOT NULL,
+  route_kind TEXT NOT NULL CHECK(route_kind IN ('chat','session')),
+  route_key TEXT NOT NULL,
+  chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+  session_id TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY(channel, bot_id, route_kind, route_key)
+);
+CREATE INDEX IF NOT EXISTS channel_routes_session ON channel_routes(session_id) WHERE session_id<>'';
+CREATE TABLE IF NOT EXISTS remote_delegation_runs(
+  id TEXT PRIMARY KEY,
+  delegation_id TEXT NOT NULL REFERENCES delegations(id) ON DELETE CASCADE,
+  parent_session_id TEXT NOT NULL,
+  parent_run_id TEXT NOT NULL REFERENCES runs(id),
+  command_id TEXT NOT NULL UNIQUE,
+  request_key TEXT NOT NULL,
+  input_hash TEXT NOT NULL,
+  turn INTEGER NOT NULL,
+  hub_id TEXT NOT NULL,
+  space_id TEXT NOT NULL,
+  device_id TEXT NOT NULL,
+  device_name TEXT NOT NULL DEFAULT '',
+  agent_id TEXT NOT NULL,
+  agent_name TEXT NOT NULL DEFAULT '',
+  title TEXT NOT NULL DEFAULT '',
+  chat_id TEXT NOT NULL DEFAULT '',
+  session_id TEXT NOT NULL DEFAULT '',
+  run_id TEXT NOT NULL DEFAULT '',
+  provider TEXT NOT NULL DEFAULT '',
+  model TEXT NOT NULL DEFAULT '',
+  working_copy_id TEXT NOT NULL DEFAULT '',
+  working_copy_name TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'starting',
+  output TEXT NOT NULL DEFAULT '',
+  summary TEXT NOT NULL DEFAULT '',
+  error TEXT NOT NULL DEFAULT '',
+  requests TEXT NOT NULL DEFAULT '[]',
+  auto_wake INTEGER NOT NULL DEFAULT 1,
+  receipt_consumed INTEGER NOT NULL DEFAULT 0,
+  wake_run_id TEXT NOT NULL DEFAULT '',
+  pending_cancel INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(parent_run_id, request_key)
+);
+CREATE INDEX IF NOT EXISTS remote_delegation_runs_parent_session ON remote_delegation_runs(parent_session_id, created_at);
+CREATE INDEX IF NOT EXISTS remote_delegation_runs_delegation ON remote_delegation_runs(delegation_id, turn);
+CREATE INDEX IF NOT EXISTS remote_delegation_runs_active ON remote_delegation_runs(status, pending_cancel);
+CREATE TABLE IF NOT EXISTS script_decisions(
+  id TEXT PRIMARY KEY,
+  ref TEXT UNIQUE,
+  status TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  data TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS script_decisions_status ON script_decisions(status, created_at);
+`
+
 const freshStoreDDL = `
 CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 INSERT INTO settings(key,value) VALUES
@@ -186,21 +271,7 @@ CREATE TABLE provider_catalogs(
   updated_at INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY(provider_id,config_dir,cwd)
 );
-CREATE TABLE provider_usage(
-  provider_id TEXT NOT NULL REFERENCES providers(id) ON DELETE CASCADE,
-  config_dir TEXT NOT NULL, data TEXT NOT NULL,
-  PRIMARY KEY(provider_id,config_dir)
-);
 CREATE TABLE plugins(id TEXT PRIMARY KEY, data TEXT NOT NULL);
-CREATE TABLE mcp_servers(id TEXT PRIMARY KEY, data TEXT NOT NULL);
-CREATE TABLE text_generators(id TEXT PRIMARY KEY, data TEXT NOT NULL);
-CREATE TABLE plugin_kv(
-  plugin_id TEXT NOT NULL REFERENCES plugins(id) ON DELETE CASCADE,
-  key TEXT NOT NULL,
-  value TEXT NOT NULL,
-  updated_at INTEGER NOT NULL,
-  PRIMARY KEY(plugin_id,key)
-);
 CREATE TABLE chats(
   id TEXT PRIMARY KEY,
   agent_id TEXT NOT NULL REFERENCES agents(id),
@@ -275,12 +346,6 @@ CREATE TABLE runs(
   ) VIRTUAL
 );
 CREATE TABLE run_turn_diffs(run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE, patch TEXT NOT NULL);
-CREATE TABLE run_tool_outputs(
-  run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
-  item_id TEXT NOT NULL,
-  text TEXT NOT NULL,
-  PRIMARY KEY(run_id, item_id)
-);
 CREATE INDEX session_runs ON runs(session_id, sequence);
 CREATE INDEX chat_runs ON runs(chat_id, sequence);
 CREATE INDEX session_run_positions ON runs(session_id, position);
@@ -336,17 +401,6 @@ CREATE TABLE automation_event_sources(
   error TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE channel_connections(kind TEXT PRIMARY KEY, data TEXT NOT NULL);
-CREATE TABLE channel_routes(
-  channel TEXT NOT NULL,
-  bot_id TEXT NOT NULL,
-  route_kind TEXT NOT NULL CHECK(route_kind IN ('chat','session')),
-  route_key TEXT NOT NULL,
-  chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
-  session_id TEXT NOT NULL DEFAULT '',
-  updated_at TEXT NOT NULL,
-  PRIMARY KEY(channel, bot_id, route_kind, route_key)
-);
-CREATE INDEX channel_routes_session ON channel_routes(session_id) WHERE session_id<>'';
 CREATE TABLE channel_deliveries(
   run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
   binding_id TEXT NOT NULL, message_id TEXT NOT NULL,
@@ -402,54 +456,7 @@ CREATE TABLE delegation_runs(
 );
 CREATE INDEX delegation_runs_parent_session ON delegation_runs(parent_session_id, created_at);
 CREATE INDEX delegation_runs_delegation ON delegation_runs(delegation_id, turn);
-CREATE TABLE remote_delegation_runs(
-  id TEXT PRIMARY KEY,
-  delegation_id TEXT NOT NULL REFERENCES delegations(id) ON DELETE CASCADE,
-  parent_session_id TEXT NOT NULL,
-  parent_run_id TEXT NOT NULL REFERENCES runs(id),
-  command_id TEXT NOT NULL UNIQUE,
-  request_key TEXT NOT NULL,
-  input_hash TEXT NOT NULL,
-  turn INTEGER NOT NULL,
-  hub_id TEXT NOT NULL,
-  space_id TEXT NOT NULL,
-  device_id TEXT NOT NULL,
-  device_name TEXT NOT NULL DEFAULT '',
-  agent_id TEXT NOT NULL,
-  agent_name TEXT NOT NULL DEFAULT '',
-  title TEXT NOT NULL DEFAULT '',
-  chat_id TEXT NOT NULL DEFAULT '',
-  session_id TEXT NOT NULL DEFAULT '',
-  run_id TEXT NOT NULL DEFAULT '',
-  provider TEXT NOT NULL DEFAULT '',
-  model TEXT NOT NULL DEFAULT '',
-  working_copy_id TEXT NOT NULL DEFAULT '',
-  working_copy_name TEXT NOT NULL DEFAULT '',
-  status TEXT NOT NULL DEFAULT 'starting',
-  output TEXT NOT NULL DEFAULT '',
-  summary TEXT NOT NULL DEFAULT '',
-  error TEXT NOT NULL DEFAULT '',
-  requests TEXT NOT NULL DEFAULT '[]',
-  auto_wake INTEGER NOT NULL DEFAULT 1,
-  receipt_consumed INTEGER NOT NULL DEFAULT 0,
-  wake_run_id TEXT NOT NULL DEFAULT '',
-  pending_cancel INTEGER NOT NULL DEFAULT 0,
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL,
-  UNIQUE(parent_run_id, request_key)
-);
-CREATE INDEX remote_delegation_runs_parent_session ON remote_delegation_runs(parent_session_id, created_at);
-CREATE INDEX remote_delegation_runs_delegation ON remote_delegation_runs(delegation_id, turn);
-CREATE INDEX remote_delegation_runs_active ON remote_delegation_runs(status, pending_cancel);
 CREATE TABLE events(sequence INTEGER PRIMARY KEY AUTOINCREMENT, data TEXT NOT NULL);
-CREATE TABLE script_decisions(
-  id TEXT PRIMARY KEY,
-  ref TEXT UNIQUE,
-  status TEXT NOT NULL,
-  created_at TEXT NOT NULL,
-  data TEXT NOT NULL
-);
-CREATE INDEX script_decisions_status ON script_decisions(status, created_at);
 `
 
 const legacyCoreSchemaDDL = `
@@ -484,21 +491,7 @@ CREATE TABLE IF NOT EXISTS provider_catalogs(
   updated_at INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY(provider_id,config_dir,cwd)
 );
-CREATE TABLE IF NOT EXISTS provider_usage(
-  provider_id TEXT NOT NULL REFERENCES providers(id) ON DELETE CASCADE,
-  config_dir TEXT NOT NULL, data TEXT NOT NULL,
-  PRIMARY KEY(provider_id,config_dir)
-);
 CREATE TABLE IF NOT EXISTS plugins(id TEXT PRIMARY KEY, data TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS mcp_servers(id TEXT PRIMARY KEY, data TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS text_generators(id TEXT PRIMARY KEY, data TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS plugin_kv(
-  plugin_id TEXT NOT NULL REFERENCES plugins(id) ON DELETE CASCADE,
-  key TEXT NOT NULL,
-  value TEXT NOT NULL,
-  updated_at INTEGER NOT NULL,
-  PRIMARY KEY(plugin_id,key)
-);
 CREATE TABLE IF NOT EXISTS chats(id TEXT PRIMARY KEY, agent_id TEXT NOT NULL REFERENCES agents(id), data TEXT NOT NULL);
 CREATE UNIQUE INDEX IF NOT EXISTS chat_task ON chats(json_extract(data,'$.taskId')) WHERE json_type(data,'$.taskId') = 'text';
 CREATE UNIQUE INDEX IF NOT EXISTS note_chat ON chats(agent_id,json_extract(data,'$.noteId')) WHERE json_type(data,'$.noteId')='text';
@@ -531,12 +524,6 @@ DROP TABLE IF EXISTS runtime_events;
 DROP TABLE IF EXISTS runtime_commands;
 DROP TABLE IF EXISTS runtime_hosts;
 CREATE TABLE IF NOT EXISTS run_turn_diffs(run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE, patch TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS run_tool_outputs(
-  run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
-  item_id TEXT NOT NULL,
-  text TEXT NOT NULL,
-  PRIMARY KEY(run_id, item_id)
-);
 CREATE INDEX IF NOT EXISTS session_runs ON runs(session_id, sequence);
 CREATE INDEX IF NOT EXISTS chat_runs ON runs(chat_id, sequence);
 ` + worksIssuesDDL + `
@@ -585,17 +572,6 @@ CREATE TABLE IF NOT EXISTS automation_event_sources(
 CREATE TABLE IF NOT EXISTS channel_connections(
   kind TEXT PRIMARY KEY, data TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS channel_routes(
-  channel TEXT NOT NULL,
-  bot_id TEXT NOT NULL,
-  route_kind TEXT NOT NULL CHECK(route_kind IN ('chat','session')),
-  route_key TEXT NOT NULL,
-  chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
-  session_id TEXT NOT NULL DEFAULT '',
-  updated_at TEXT NOT NULL,
-  PRIMARY KEY(channel, bot_id, route_kind, route_key)
-);
-CREATE INDEX IF NOT EXISTS channel_routes_session ON channel_routes(session_id) WHERE session_id<>'';
 CREATE TABLE IF NOT EXISTS channel_deliveries(
   run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
   binding_id TEXT NOT NULL, message_id TEXT NOT NULL,
@@ -652,54 +628,7 @@ CREATE TABLE IF NOT EXISTS delegation_runs(
 );
 CREATE INDEX IF NOT EXISTS delegation_runs_parent_session ON delegation_runs(parent_session_id, created_at);
 CREATE INDEX IF NOT EXISTS delegation_runs_delegation ON delegation_runs(delegation_id, turn);
-CREATE TABLE IF NOT EXISTS remote_delegation_runs(
-  id TEXT PRIMARY KEY,
-  delegation_id TEXT NOT NULL REFERENCES delegations(id) ON DELETE CASCADE,
-  parent_session_id TEXT NOT NULL,
-  parent_run_id TEXT NOT NULL REFERENCES runs(id),
-  command_id TEXT NOT NULL UNIQUE,
-  request_key TEXT NOT NULL,
-  input_hash TEXT NOT NULL,
-  turn INTEGER NOT NULL,
-  hub_id TEXT NOT NULL,
-  space_id TEXT NOT NULL,
-  device_id TEXT NOT NULL,
-  device_name TEXT NOT NULL DEFAULT '',
-  agent_id TEXT NOT NULL,
-  agent_name TEXT NOT NULL DEFAULT '',
-  title TEXT NOT NULL DEFAULT '',
-  chat_id TEXT NOT NULL DEFAULT '',
-  session_id TEXT NOT NULL DEFAULT '',
-  run_id TEXT NOT NULL DEFAULT '',
-  provider TEXT NOT NULL DEFAULT '',
-  model TEXT NOT NULL DEFAULT '',
-  working_copy_id TEXT NOT NULL DEFAULT '',
-  working_copy_name TEXT NOT NULL DEFAULT '',
-  status TEXT NOT NULL DEFAULT 'starting',
-  output TEXT NOT NULL DEFAULT '',
-  summary TEXT NOT NULL DEFAULT '',
-  error TEXT NOT NULL DEFAULT '',
-  requests TEXT NOT NULL DEFAULT '[]',
-  auto_wake INTEGER NOT NULL DEFAULT 1,
-  receipt_consumed INTEGER NOT NULL DEFAULT 0,
-  wake_run_id TEXT NOT NULL DEFAULT '',
-  pending_cancel INTEGER NOT NULL DEFAULT 0,
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL,
-  UNIQUE(parent_run_id, request_key)
-);
-CREATE INDEX IF NOT EXISTS remote_delegation_runs_parent_session ON remote_delegation_runs(parent_session_id, created_at);
-CREATE INDEX IF NOT EXISTS remote_delegation_runs_delegation ON remote_delegation_runs(delegation_id, turn);
-CREATE INDEX IF NOT EXISTS remote_delegation_runs_active ON remote_delegation_runs(status, pending_cancel);
 CREATE TABLE IF NOT EXISTS events(sequence INTEGER PRIMARY KEY AUTOINCREMENT, data TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS script_decisions(
-  id TEXT PRIMARY KEY,
-  ref TEXT UNIQUE,
-  status TEXT NOT NULL,
-  created_at TEXT NOT NULL,
-  data TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS script_decisions_status ON script_decisions(status, created_at);
 UPDATE agents SET data = CASE
   WHEN json_extract(data, '$.avatar') = '' THEN json_remove(data, '$.avatar')
   ELSE json_set(data, '$.avatar', json_object('kind', 'emoji', 'value', json_extract(data, '$.avatar')))
