@@ -121,7 +121,7 @@ final class AppDatabase: Sendable {
 
     func prepare() async throws {
         try await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, Error>) in
-            writer.async { done.resume(with: Self.pool.map { _ in () }) }
+            writer.async(qos: .userInitiated) { done.resume(with: Self.pool.map { _ in () }) }
         }
     }
 
@@ -305,6 +305,137 @@ final class AppDatabase: Sendable {
         await read(nil) { db in
             try Data.fetchOne(db, sql: "SELECT payload FROM kv WHERE key=?", arguments: [key])
                 .map { try JSONDecoder().decode(type, from: $0) }
+        }
+    }
+
+    struct WorkspaceBootstrapSnapshot: Sendable {
+        var localReadCursors: [String: Int64] = [:]
+        var localClearedCursors: [String: Int64] = [:]
+        var localClearedRestoreBase: [String: Int64] = [:]
+        var failedSendCommandIds: [String: String] = [:]
+        var localTopicPinOverrides: [String: LocalPinOverride] = [:]
+        var starredModelsByDevice: [String: [String: [String]]] = [:]
+        var providersByDevice: [String: [ProviderCatalog]] = [:]
+        var delegationSettingsByDevice: [String: DelegationSettingsSpec] = [:]
+        var permissionSettingsByDevice: [String: PermissionSettingsSpec] = [:]
+        var usageOverviewByDevice: [String: DeviceUsageOverview] = [:]
+        var rememberedSelectionsByAgent: [String: RememberedModelSelection] = [:]
+        var rememberedSelectionsBySession: [String: RememberedSessionSelection] = [:]
+        var lastExitedChatByAgent: [String: String] = [:]
+        var composerDrafts: [String: ComposerDraft] = [:]
+        var account: AccountInfo? = nil
+        var devices: [DeviceInfo] = []
+        var hubReadCursors: [String: [String: Int64]] = [:]
+        var hubClearedCursors: [String: [String: Int64]] = [:]
+        var indexByDevice: [String: [ArchiveRecord]] = [:]
+        var outboxPendingCount: Int = 0
+    }
+
+    /// Loads the entire cold-start workspace cache (all KV entries, host index records,
+    /// and pending outbox count) in a single WAL snapshot read instead of 20+ serial hops.
+    func loadWorkspaceBootstrapSnapshot() async -> WorkspaceBootstrapSnapshot {
+        await withCheckedContinuation { continuation in
+            writer.async(qos: .userInitiated) {
+                self.flushPendingStreamingOnWriter()
+                do {
+                    try Self.pool.get().asyncRead { result in
+                        do {
+                            let db = try result.get()
+                            let keys = [
+                                "read_cursors",
+                                "cleared_cursors",
+                                "cleared_restore_base",
+                                "failed_send_command_ids",
+                                "pinned_topics",
+                                "starred_models",
+                                "providers_by_device",
+                                "delegation_settings_by_device",
+                                "permission_settings_by_device",
+                                "usage_overview_by_device",
+                                "composer_selections",
+                                "composer_session_selections",
+                                "last_exited_chat_by_agent",
+                                "composer_drafts",
+                                "account",
+                                "devices",
+                                "hub_read_cursors",
+                                "hub_cleared_cursors",
+                            ]
+                            let placeholders = keys.map { _ in "?" }.joined(separator: ",")
+                            let kvRows = try Row.fetchAll(
+                                db,
+                                sql: "SELECT key, payload FROM kv WHERE key IN (\(placeholders))",
+                                arguments: StatementArguments(keys)
+                            )
+                            var kvMap: [String: Data] = Dictionary(minimumCapacity: kvRows.count)
+                            for row in kvRows {
+                                if let k = row["key"] as String?, let data = row["payload"] as Data? {
+                                    kvMap[k] = data
+                                }
+                            }
+                            let decoder = JSONDecoder()
+                            func decode<T: Decodable>(_ key: String, as type: T.Type) -> T? {
+                                guard let data = kvMap[key] else { return nil }
+                                return try? decoder.decode(type, from: data)
+                            }
+
+                            var snap = WorkspaceBootstrapSnapshot()
+                            snap.localReadCursors = decode("read_cursors", as: [String: Int64].self) ?? [:]
+                            snap.localClearedCursors = decode("cleared_cursors", as: [String: Int64].self) ?? [:]
+                            snap.localClearedRestoreBase = decode("cleared_restore_base", as: [String: Int64].self) ?? [:]
+                            snap.failedSendCommandIds = decode("failed_send_command_ids", as: [String: String].self) ?? [:]
+                            snap.localTopicPinOverrides = decode("pinned_topics", as: [String: LocalPinOverride].self) ?? [:]
+                            snap.starredModelsByDevice = decode("starred_models", as: [String: [String: [String]]].self) ?? [:]
+                            snap.providersByDevice = decode("providers_by_device", as: [String: [ProviderCatalog]].self) ?? [:]
+                            snap.delegationSettingsByDevice = decode("delegation_settings_by_device", as: [String: DelegationSettingsSpec].self) ?? [:]
+                            snap.permissionSettingsByDevice = decode("permission_settings_by_device", as: [String: PermissionSettingsSpec].self) ?? [:]
+                            snap.usageOverviewByDevice = decode("usage_overview_by_device", as: [String: DeviceUsageOverview].self) ?? [:]
+                            snap.rememberedSelectionsByAgent = decode("composer_selections", as: [String: RememberedModelSelection].self) ?? [:]
+                            snap.rememberedSelectionsBySession = decode("composer_session_selections", as: [String: RememberedSessionSelection].self) ?? [:]
+                            snap.lastExitedChatByAgent = decode("last_exited_chat_by_agent", as: [String: String].self) ?? [:]
+                            snap.composerDrafts = decode("composer_drafts", as: [String: ComposerDraft].self) ?? [:]
+                            snap.account = decode("account", as: AccountInfo.self)
+                            snap.devices = decode("devices", as: [DeviceInfo].self) ?? []
+                            snap.hubReadCursors = decode("hub_read_cursors", as: [String: [String: Int64]].self) ?? [:]
+                            snap.hubClearedCursors = decode("hub_cleared_cursors", as: [String: [String: Int64]].self) ?? [:]
+
+                            let hostIds = snap.devices.filter { $0.role != "controller" && !$0.revoked }.map(\.id)
+                            if !hostIds.isEmpty {
+                                let scopes = hostIds.map { "index:\($0)" }
+                                let scopePlaceholders = scopes.map { _ in "?" }.joined(separator: ",")
+                                let recRows = try Row.fetchAll(
+                                    db,
+                                    sql: "SELECT scope, payload FROM records WHERE scope IN (\(scopePlaceholders)) ORDER BY scope, kind, id",
+                                    arguments: StatementArguments(scopes)
+                                )
+                                var byDevice: [String: [ArchiveRecord]] = [:]
+                                for row in recRows {
+                                    guard let scope = row["scope"] as String?,
+                                          scope.hasPrefix("index:"),
+                                          let payload = row["payload"] as Data?,
+                                          let rec = try? decoder.decode(ArchiveRecord.self, from: payload) else {
+                                        continue
+                                    }
+                                    let devId = String(scope.dropFirst("index:".count))
+                                    byDevice[devId, default: []].append(rec)
+                                }
+                                snap.indexByDevice = byDevice
+                            }
+
+                            snap.outboxPendingCount = try Int.fetchOne(
+                                db,
+                                sql: "SELECT COUNT(*) FROM outbox WHERE state IN ('queued', 'sending')"
+                            ) ?? 0
+                            continuation.resume(returning: snap)
+                        } catch {
+                            Self.log.error("Bootstrap snapshot read failed: \(error.localizedDescription, privacy: .private)")
+                            continuation.resume(returning: WorkspaceBootstrapSnapshot())
+                        }
+                    }
+                } catch {
+                    continuation.resume(returning: WorkspaceBootstrapSnapshot())
+                }
+            }
         }
     }
 

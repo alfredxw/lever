@@ -163,6 +163,7 @@ final class LeverStore {
     var comparisonErrorByKey: [String: String] = [:]
     var loadingComparisonKeys: Set<String> = []
     var overviewRunsByDevice: [String: [ArchiveRecord]] = [:]
+    var overviewRequestsByDevice: [String: [ArchiveRecord]] = [:]
     var delegationSettingsByDevice: [String: DelegationSettingsSpec] = [:]
     var permissionSettingsByDevice: [String: PermissionSettingsSpec] = [:]
     var usageOverviewByDevice: [String: DeviceUsageOverview] = [:]
@@ -229,6 +230,147 @@ final class LeverStore {
         let readOnly: Bool
         let decision: ScriptDecision
         var id: String { "\(deviceId):\(decision.id)" }
+    }
+
+    struct PendingAttentionRequestItem: Identifiable, Equatable {
+        let deviceId: String
+        let deviceName: String
+        let readOnly: Bool
+        let canControl: Bool
+        let canClarify: Bool
+        let agentId: String
+        let agentName: String
+        let agentAvatar: String?
+        let agentAvatarSpec: AvatarSpec?
+        let chatId: String
+        let isPrivate: Bool
+        let sessionId: String
+        let isTopicSession: Bool
+        let topicTitle: String?
+        let request: ArchiveRecord
+
+        var id: String { "\(deviceId):\(request.id)" }
+        var isQuestion: Bool { request.type == "question" || !(request.questions ?? []).isEmpty }
+        var createdTimestamp: TimeInterval { LeverDate.timestamp(request.createdAt ?? request.updatedAt) }
+    }
+
+    func applyOverviewRequestUpdate(deviceId: String, record: ArchiveRecord) {
+        var list = overviewRequestsByDevice[deviceId] ?? []
+        if record.status == "pending" {
+            if let idx = list.firstIndex(where: { $0.id == record.id }) {
+                list[idx] = record
+            } else {
+                list.append(record)
+            }
+        } else {
+            list.removeAll { $0.id == record.id }
+        }
+        overviewRequestsByDevice[deviceId] = list
+    }
+
+    func removeOverviewRequests(deviceId: String, requestId: String? = nil, runId: String? = nil) {
+        guard var list = overviewRequestsByDevice[deviceId], !list.isEmpty else { return }
+        let before = list.count
+        if let rid = runId, !rid.isEmpty {
+            list.removeAll { $0.runId == rid }
+        } else if let id = requestId, !id.isEmpty {
+            list.removeAll { $0.id == id }
+        }
+        if list.count != before {
+            overviewRequestsByDevice[deviceId] = list
+        }
+    }
+
+    func pendingAttentionRequests(deviceIdFilter: String? = nil) -> [PendingAttentionRequestItem] {
+        let _ = dataVersion
+        var out: [PendingAttentionRequestItem] = []
+        var seen = Set<String>()
+
+        for dev in hostDevices where dev.online {
+            if let filter = deviceIdFilter, dev.id != filter { continue }
+
+            let indexRecords = mergedIndex(for: dev.id)
+            var agentsById: [String: ArchiveRecord] = [:]
+            var chatsById: [String: ArchiveRecord] = [:]
+            var sessionsById: [String: ArchiveRecord] = [:]
+            for rec in indexRecords {
+                switch rec.kind {
+                case "agent": agentsById[rec.id] = rec
+                case "chat": chatsById[rec.id] = rec
+                case "session": sessionsById[rec.id] = rec
+                default: break
+                }
+            }
+
+            // Overlay latest request states from open chat caches so resolved/clarified records win immediately.
+            var resolvedIds = Set<String>()
+            var chatPendingById: [String: ArchiveRecord] = [:]
+            let prefix = "\(dev.id)|"
+            for (cKey, records) in chatRecordsByKey where cKey.hasPrefix(prefix) {
+                for rec in records where rec.kind == "request" {
+                    if rec.status == "pending" {
+                        chatPendingById[rec.id] = rec
+                    } else {
+                        resolvedIds.insert(rec.id)
+                    }
+                }
+            }
+
+            var merged: [ArchiveRecord] = []
+            for req in overviewRequestsByDevice[dev.id] ?? [] where req.status == "pending" {
+                if resolvedIds.contains(req.id) { continue }
+                merged.append(chatPendingById.removeValue(forKey: req.id) ?? req)
+            }
+            for (_, req) in chatPendingById where !resolvedIds.contains(req.id) {
+                merged.append(req)
+            }
+
+            let readOnly = dev.node?.readOnlyFs == true
+            let canControl = !dev.draining && !readOnly
+            let canClarify = canControl && hasNativeOwner(dev.id)
+
+            for req in merged {
+                let dedupeKey = "\(dev.id):\(req.id)"
+                guard seen.insert(dedupeKey).inserted else { continue }
+
+                let sessionId = req.sessionId ?? ""
+                let session = sessionsById[sessionId]
+                let chatId = req.chatId?.isEmpty == false ? req.chatId! : (session?.chatId ?? "")
+                let chat = chatsById[chatId]
+                let agentId = session?.agentId ?? chat?.agentId ?? ""
+                let agent = agentsById[agentId]
+                let isTopicSession = session?.type == "topic"
+                let topicTitle = isTopicSession ? (session?.title?.isEmpty == false ? session?.title : L("未命名话题", "Untitled topic")) : nil
+
+                out.append(PendingAttentionRequestItem(
+                    deviceId: dev.id,
+                    deviceName: dev.name.isEmpty ? dev.id : dev.name,
+                    readOnly: readOnly,
+                    canControl: canControl,
+                    canClarify: canClarify,
+                    agentId: agentId,
+                    agentName: agent?.title?.isEmpty == false ? agent!.title! : (agentId.isEmpty ? "Agent" : agentId),
+                    agentAvatar: agent?.avatar,
+                    agentAvatarSpec: agent?.avatarSpec,
+                    chatId: chatId,
+                    isPrivate: session?.isPrivate ?? chat?.isPrivate ?? false,
+                    sessionId: sessionId,
+                    isTopicSession: isTopicSession,
+                    topicTitle: topicTitle,
+                    request: req
+                ))
+            }
+        }
+
+        out.sort { lhs, rhs in
+            if lhs.createdTimestamp != rhs.createdTimestamp {
+                if lhs.createdTimestamp == 0 { return false }
+                if rhs.createdTimestamp == 0 { return true }
+                return lhs.createdTimestamp < rhs.createdTimestamp
+            }
+            return lhs.id < rhs.id
+        }
+        return out
     }
 
     var pendingScriptDecisions: [PendingScriptDecisionItem] {
@@ -633,6 +775,8 @@ final class LeverStore {
     @ObservationIgnored private var pushSyncTask: Task<Void, Never>?
     @ObservationIgnored var isSceneActive = true
     @ObservationIgnored private var backgroundedAt: Date?
+    @ObservationIgnored private var isInitialBootstrapSyncInFlight = false
+    @ObservationIgnored private var lastBootstrapCompletedAt: Date?
     @ObservationIgnored private var pendingNetworkChangeOnForeground = false
     @ObservationIgnored var foregroundSyncGeneration: Int = 0
     @ObservationIgnored var foregroundSyncRevealTask: Task<Void, Never>?
@@ -795,14 +939,15 @@ final class LeverStore {
 
     // MARK: - Localization Sync
 
-    func syncCoreLocale() async {
+    func syncCoreLocale(syncPush: Bool? = nil) async {
         struct LocalePayload: Encodable {
             let locale: String
+            let syncPush: Bool?
         }
         try? await bridge.requestVoid(
             "POST",
             path: "/native/locale",
-            body: LocalePayload(locale: AppLocalization.shared.languageTag)
+            body: LocalePayload(locale: AppLocalization.shared.languageTag, syncPush: syncPush)
         )
     }
 
@@ -824,7 +969,8 @@ final class LeverStore {
             UserDefaults.standard.set(AppLocalization.shared.languageTag, forKey: "lever.lastDemoLocale")
         }
         invalidateAllProjections()
-        await syncCoreLocale()
+        await syncCoreLocale(syncPush: true)
+        UserDefaults.standard.set(AppLocalization.shared.languageTag, forKey: "lever.lastSyncedPushLocale")
         if isPaired {
             if wasDemo {
                 await refreshAll(silent: true)
@@ -838,42 +984,85 @@ final class LeverStore {
     // MARK: - Lifecycle
 
     func bootstrap() async {
-        do { try await db.prepare() } catch {
-            errorMessage = L(
-                "本地缓存不可用：\(error.localizedDescription)",
-                "Local cache unavailable: \(error.localizedDescription)"
-            )
-        }
         bridge.start()
         startEventListener()
-        await syncCoreLocale()
 
-        do {
-            coreStatus = try await bridge.status()
-        } catch {
-            coreStatus = CoreStatus(
-                paired: false, direct: nil, hostName: nil, hostPlatform: nil,
-                origin: nil, hubId: nil, spaceId: nil, deviceId: nil, userId: nil, pushEnabled: nil
-            )
+        let currentLocaleTag = AppLocalization.shared.languageTag
+        Task { [weak self] in
+            await self?.syncCoreLocale(syncPush: false)
         }
-        if coreStatus.demo == true {
-            let tag = AppLocalization.shared.languageTag
-            if UserDefaults.standard.string(forKey: "lever.lastDemoLocale") != tag {
-                db.clearAll()
-                UserDefaults.standard.set(tag, forKey: "lever.lastDemoLocale")
+
+        // Open SQLite and read Go Keychain pairing status concurrently instead of serially.
+        async let dbPrepTask: Error? = {
+            do {
+                try await db.prepare()
+                return nil
+            } catch {
+                return error
             }
-        }
+        }()
+        async let statusTask: CoreStatus = {
+            do {
+                return try await bridge.status()
+            } catch {
+                return CoreStatus(
+                    paired: false, direct: nil, hostName: nil, hostPlatform: nil,
+                    origin: nil, hubId: nil, spaceId: nil, deviceId: nil, userId: nil, pushEnabled: nil
+                )
+            }
+        }()
 
+        let fetchedStatus = await statusTask
+        coreStatus = fetchedStatus
+
+        // Kick off Hub/LAN WebSocket handshake and direct-peer metadata lookup immediately
+        // while SQLite finishes opening and restoring the cached workspace.
+        var autoPairLink: String? = nil
         #if DEBUG
         if let autoLink = ProcessInfo.processInfo.environment["LEVER_AUTO_PAIR_LINK"],
            !autoLink.isEmpty,
            bridge.isValidPairLink(autoLink) {
+            autoPairLink = autoLink
+        }
+        #endif
+
+        var earlyWatchTask: Task<Void, Never>? = nil
+        var earlyDirectPeersTask: Task<Void, Never>? = nil
+        if autoPairLink == nil && fetchedStatus.paired {
+            isInitialBootstrapSyncInFlight = true
+            earlyWatchTask = Task { [bridge] in
+                await bridge.watch(true)
+            }
+            earlyDirectPeersTask = Task { @MainActor [weak self] in
+                await self?.refreshDirectPeerEndpoints()
+            }
+        }
+
+        if let dbErr = await dbPrepTask {
+            errorMessage = L(
+                "本地缓存不可用：\(dbErr.localizedDescription)",
+                "Local cache unavailable: \(dbErr.localizedDescription)"
+            )
+        }
+
+        if coreStatus.demo == true {
+            if UserDefaults.standard.string(forKey: "lever.lastDemoLocale") != currentLocaleTag {
+                db.clearAll()
+                UserDefaults.standard.set(currentLocaleTag, forKey: "lever.lastDemoLocale")
+            }
+        }
+
+        if let autoLink = autoPairLink {
             if coreStatus.paired {
                 await unpair()
             }
             isBootstrapping = false
             await pair(link: autoLink)
         } else if coreStatus.paired {
+            defer {
+                isInitialBootstrapSyncInFlight = false
+                lastBootstrapCompletedAt = Date()
+            }
             await restoreCachedWorkspace()
             _ = await ingestStagedPushPrefetches()
             _ = await ingestStagedPushReceipts()
@@ -881,40 +1070,18 @@ final class LeverStore {
             isBootstrapping = false
             if pendingPushPayload != nil { consumePendingPushNotice() }
             let syncGen = beginForegroundSync(immediate: true)
-            await refreshDirectPeerEndpoints()
-            scheduleFeedDiskHydration()
             activities.startBackgroundObservers()
-            await bridge.watch(true)
             syncActiveChatWatch(forceRestart: true)
             await refreshAll(silent: true)
+            if let earlyWatchTask { await earlyWatchTask.value }
+            if let earlyDirectPeersTask { await earlyDirectPeersTask.value }
             endForegroundSync(generation: syncGen)
+            scheduleFeedDiskHydration()
             startPollingLoop()
             scheduleForegroundPushSync()
         } else {
             isBootstrapping = false
         }
-        #else
-        if coreStatus.paired {
-            await restoreCachedWorkspace()
-            _ = await ingestStagedPushPrefetches()
-            _ = await ingestStagedPushReceipts()
-            await consumePendingPushNoticeNow(triggerBackgroundRefresh: false)
-            isBootstrapping = false
-            if pendingPushPayload != nil { consumePendingPushNotice() }
-            let syncGen = beginForegroundSync(immediate: true)
-            await refreshDirectPeerEndpoints()
-            scheduleFeedDiskHydration()
-            activities.startBackgroundObservers()
-            await bridge.watch(true)
-            syncActiveChatWatch(forceRestart: true)
-            await refreshAll(silent: true)
-            endForegroundSync(generation: syncGen)
-            startPollingLoop()
-            scheduleForegroundPushSync()
-        } else {
-            isBootstrapping = false
-        }
-        #endif
         #if DEBUG
         if isPaired, let openAgent = ProcessInfo.processInfo.environment["LEVER_DEBUG_OPEN_AGENT"], !openAgent.isEmpty {
             if let row = cachedFeedRows.first(where: { $0.agentId == openAgent }) {
@@ -936,6 +1103,12 @@ final class LeverStore {
         let revision = workspaceRevision
         pushSyncTask = Task { [weak self] in
             guard let self, self.isPaired, self.workspaceRevision == revision else { return }
+            let tag = AppLocalization.shared.languageTag
+            if UserDefaults.standard.string(forKey: "lever.lastSyncedPushLocale") != tag {
+                await self.syncCoreLocale(syncPush: true)
+                UserDefaults.standard.set(tag, forKey: "lever.lastSyncedPushLocale")
+            }
+            guard !Task.isCancelled, self.isPaired, self.workspaceRevision == revision else { return }
             await self.refreshNotificationDiagnostics()
             guard !Task.isCancelled, self.isPaired, self.workspaceRevision == revision else { return }
             await self.syncPushStateOnForeground(reconcileLiveActivity: false)
@@ -946,6 +1119,7 @@ final class LeverStore {
         switch phase {
         case .active:
             isSceneActive = true
+            let wasBackgrounded = backgroundedAt != nil
             let bgDuration = backgroundedAt.map { Date().timeIntervalSince($0) } ?? 0
             let wasBackgroundedLong = bgDuration >= 5
             let shouldShowImmediateSync = bgDuration >= 3 || !pushCompletionHints.isEmpty
@@ -953,6 +1127,18 @@ final class LeverStore {
             let effectiveNetworkChanged = networkChanged || pendingNetworkChangeOnForeground
             pendingNetworkChangeOnForeground = false
             guard isPaired else { return }
+            // Avoid tearing down warm sockets or triggering a duplicate refresh on the
+            // routine `.inactive -> .active` transition fired right during cold launch.
+            if !effectiveNetworkChanged {
+                if isInitialBootstrapSyncInFlight {
+                    return
+                }
+                if !wasBackgrounded,
+                   let completedAt = lastBootstrapCompletedAt,
+                   Date().timeIntervalSince(completedAt) < 2.0 {
+                    return
+                }
+            }
             prewarmActiveConversationMarkdown()
             let syncGen = beginForegroundSync(immediate: shouldShowImmediateSync)
             sceneLifecycleTask?.cancel()
@@ -1666,6 +1852,7 @@ final class LeverStore {
         comparisonErrorByKey = [:]
         loadingComparisonKeys = []
         overviewRunsByDevice = [:]
+        overviewRequestsByDevice = [:]
         delegationSettingsByDevice = [:]
         permissionSettingsByDevice = [:]
         usageOverviewByDevice = [:]
@@ -1695,6 +1882,7 @@ final class LeverStore {
         pushCompletionHints = []
         lastReconnectPreparedAt = nil
         lastReconnectWasForceRestart = false
+        lastBootstrapCompletedAt = nil
         loadingOlderKeys = []
         loadingAgentTopicsKeys = []
         loadingOlderAgentTopicsKeys = []

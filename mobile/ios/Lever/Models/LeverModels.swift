@@ -3680,6 +3680,7 @@ struct PeerHistory: Decodable {
         let expiresAt: String?
         let autoAnswered: Bool?
         let clarifications: [RequestClarification]?
+        let createdAt, updatedAt: String?
         var record: ArchiveRecord {
             var r = ArchiveRecord(kind: "request", id: id, chatId: chatId, sessionId: sessionId, runId: runId, title: title,
                                   status: status, type: kind, text: detail, questions: questions, options: options, answer: answer, allowOnce: allowOnce)
@@ -3689,6 +3690,8 @@ struct PeerHistory: Decodable {
             r.expiresAt = expiresAt
             r.autoAnswered = autoAnswered
             r.clarifications = clarifications
+            r.createdAt = createdAt
+            r.updatedAt = updatedAt
             return r
         }
     }

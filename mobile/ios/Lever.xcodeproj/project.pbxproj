@@ -102,6 +102,7 @@ D8298818B7734E0834D62B26 = {isa = XCBuildConfiguration; buildSettings = {
 		39F95DEC07F755CBA70D5AF6 = {isa = PBXBuildFile; fileRef = 4C47665D1BA4105DF9684DC4; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		E45433C7292B694C4B6ADE6F = {isa = PBXBuildFile; fileRef = F3DC80A29F5E87E5616CFF0C; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		68F22B0A38A8B50DCCF1EFD6 /* LeverApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = C3BDA077271B0671437109A1 /* LeverApp.swift */; };
+		E00E127445E3A2AF6254B0B5 /* CloudOAuthCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 102F7199D4BA9648B3EC70AF /* CloudOAuthCoordinator.swift */; };
 		BFA307E0ED3901728E43B4B4 /* AppDatabase.swift in Sources */ = {isa = PBXBuildFile; fileRef = 99E805EAEC735C860E1A0019 /* AppDatabase.swift */; };
 		C76B1A55A6F6CF3A4C339739 /* LegacyCacheMigrator.swift in Sources */ = {isa = PBXBuildFile; fileRef = EBE3B814789D5ABC26AD2521 /* LegacyCacheMigrator.swift */; };
 		BC74B2F561EA4038AF403413 /* KeychainStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = DF458FF520B178EFFCC596A9 /* KeychainStore.swift */; };
@@ -201,6 +202,7 @@ D8298818B7734E0834D62B26 = {isa = XCBuildConfiguration; buildSettings = {
 		4C47665D1BA4105DF9684DC4 = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; path = LeverLiveActivityExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		F3DC80A29F5E87E5616CFF0C = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; path = LeverNotificationServiceExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		C3BDA077271B0671437109A1 /* LeverApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "LeverApp.swift"; path = "Lever/App/LeverApp.swift"; sourceTree = "<group>"; };
+		102F7199D4BA9648B3EC70AF /* CloudOAuthCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CloudOAuthCoordinator.swift"; path = "Lever/Core/CloudOAuthCoordinator.swift"; sourceTree = "<group>"; };
 		99E805EAEC735C860E1A0019 /* AppDatabase.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "AppDatabase.swift"; path = "Lever/Core/Database/AppDatabase.swift"; sourceTree = "<group>"; };
 		EBE3B814789D5ABC26AD2521 /* LegacyCacheMigrator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "LegacyCacheMigrator.swift"; path = "Lever/Core/Database/LegacyCacheMigrator.swift"; sourceTree = "<group>"; };
 		DF458FF520B178EFFCC596A9 /* KeychainStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "KeychainStore.swift"; path = "Lever/Core/KeychainStore.swift"; sourceTree = "<group>"; };
@@ -312,6 +314,7 @@ D8298818B7734E0834D62B26 = {isa = XCBuildConfiguration; buildSettings = {
 				C1C8FE8237116D844446C696 /* InfoPlist.strings */,
 				37B9F4F1B1BB51ED42DBF0EA /* NoteEditor */,
 				C3BDA077271B0671437109A1 /* LeverApp.swift */,
+				102F7199D4BA9648B3EC70AF /* CloudOAuthCoordinator.swift */,
 				99E805EAEC735C860E1A0019 /* AppDatabase.swift */,
 				EBE3B814789D5ABC26AD2521 /* LegacyCacheMigrator.swift */,
 				DF458FF520B178EFFCC596A9 /* KeychainStore.swift */,
@@ -491,6 +494,7 @@ D8298818B7734E0834D62B26 = {isa = XCBuildConfiguration; buildSettings = {
 			buildActionMask = 2147483647;
 			files = (
 				68F22B0A38A8B50DCCF1EFD6 /* LeverApp.swift in Sources */,
+				E00E127445E3A2AF6254B0B5 /* CloudOAuthCoordinator.swift in Sources */,
 				BFA307E0ED3901728E43B4B4 /* AppDatabase.swift in Sources */,
 				C76B1A55A6F6CF3A4C339739 /* LegacyCacheMigrator.swift in Sources */,
 				BC74B2F561EA4038AF403413 /* KeychainStore.swift in Sources */,

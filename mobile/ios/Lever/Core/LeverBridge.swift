@@ -317,9 +317,9 @@ final class LeverBridge: @unchecked Sendable {
     }
 
     func setLANAvailable(_ available: Bool) {
-        lifecycleQueue.async {
-            LeverCore_SetLANAvailable(available ? 1 : 0)
-        }
+        // Non-blocking mutex toggle in Go; call synchronously so cold-start
+        // cellular/Wi-Fi state is visible before the first /devices probe.
+        LeverCore_SetLANAvailable(available ? 1 : 0)
     }
 
     func networkChanged() async {

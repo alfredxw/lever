@@ -7,6 +7,11 @@ final class KeychainStore: @unchecked Sendable {
 
     private let service = "app.lever.mobile.credentials"
     private let lock = NSLock()
+    /// In-memory read-through cache for this process's private Keychain items.
+    /// Extensions only read these keys; all mutations flow through this singleton.
+    /// Definite not-found (`errSecItemNotFound`) is cached as `.some(nil)`, whereas
+    /// transient errors (e.g. `errSecInteractionNotAllowed`) are never cached.
+    private var cache: [String: String?] = [:]
     #if targetEnvironment(simulator)
     private let simFallbackURL: URL = {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -22,6 +27,10 @@ final class KeychainStore: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
 
+        if let cached = cache[key] {
+            return cached
+        }
+
         let query: [CFString: Any] = [
             kSecClass: kSecClassGenericPassword,
             kSecAttrService: service,
@@ -32,11 +41,19 @@ final class KeychainStore: @unchecked Sendable {
         var result: AnyObject?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
         if status == errSecSuccess, let data = result as? Data {
-            return String(data: data, encoding: .utf8)
+            let value = String(data: data, encoding: .utf8)
+            cache[key] = value
+            return value
+        }
+        if status == errSecItemNotFound {
+            cache[key] = .some(nil)
+            return nil
         }
         #if targetEnvironment(simulator)
         if status == errSecMissingEntitlement {
-            return loadSimFallback()[key]
+            let value = loadSimFallback()[key]
+            cache[key] = value
+            return value
         }
         #endif
         return nil
@@ -59,6 +76,7 @@ final class KeychainStore: @unchecked Sendable {
         ]
         let updateStatus = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
         if updateStatus == errSecSuccess {
+            cache[key] = value
             return true
         }
         var addQuery = query
@@ -67,13 +85,18 @@ final class KeychainStore: @unchecked Sendable {
         }
         let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
         if addStatus == errSecSuccess {
+            cache[key] = value
             return true
         }
         #if targetEnvironment(simulator)
         if addStatus == errSecMissingEntitlement {
             var map = loadSimFallback()
             map[key] = value
-            return saveSimFallback(map)
+            if saveSimFallback(map) {
+                cache[key] = value
+                return true
+            }
+            return false
         }
         #endif
         return false
@@ -91,13 +114,18 @@ final class KeychainStore: @unchecked Sendable {
         ]
         let status = SecItemDelete(query as CFDictionary)
         if status == errSecSuccess || status == errSecItemNotFound {
+            cache[key] = .some(nil)
             return true
         }
         #if targetEnvironment(simulator)
         if status == errSecMissingEntitlement {
             var map = loadSimFallback()
             map.removeValue(forKey: key)
-            return saveSimFallback(map)
+            if saveSimFallback(map) {
+                cache[key] = .some(nil)
+                return true
+            }
+            return false
         }
         #endif
         return false

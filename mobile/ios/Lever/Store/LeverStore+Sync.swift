@@ -95,7 +95,6 @@ extension LeverStore {
                 }()
                 async let readReq: [String: [String: Int64]]? = isDirect ? nil : (try? bridge.request("GET", path: "\(sPath)/read"))
                 async let clearedReq: [String: [String: Int64]]? = isDirect ? nil : (try? bridge.request("GET", path: "\(sPath)/cleared"))
-                async let tasksReq: [SharedTask]? = isDirect ? nil : (try? bridge.request("GET", path: "\(sPath)/tasks"))
                 async let indexSummary = syncHostIndices(cachedHosts, spacePath: sPath, revision: revision)
                 async let activeRefreshDone: Void = refreshActiveConversation(
                     spacePath: sPath,
@@ -105,12 +104,32 @@ extension LeverStore {
                     schedulePreloads: false
                 )
 
-                let (meRes, devicesRes, cursors, cleared, fetchedTasks, initialIndex, _) = await (
-                    meResult, devicesResult, readReq, clearedReq, tasksReq, indexSummary, activeRefreshDone
+                // Apply /devices as soon as it returns so online status flips in UI immediately
+                // without waiting behind slower host overviews or active chat payloads.
+                let devicesRes = await devicesResult
+                guard revision == workspaceRevision else { return }
+
+                var projectionsDirty = false
+                var devicesError: Error? = nil
+                switch devicesRes {
+                case .success(let fetchedDevices):
+                    if applyFetchedDevices(fetchedDevices) {
+                        invalidateAllProjections()
+                    }
+                    syncActiveChatWatch()
+                    scheduleDurableOutboxDrain()
+                case .failure(let err):
+                    devicesError = err
+                }
+
+                let (meRes, cursors, cleared, initialIndex, _) = await (
+                    meResult, readReq, clearedReq, indexSummary, activeRefreshDone
                 )
                 guard revision == workspaceRevision else { return }
 
-                var projectionsDirty = initialIndex.changed
+                if initialIndex.changed {
+                    projectionsDirty = true
+                }
                 var anyHostSucceeded = initialIndex.anySucceeded
                 var effectiveSpacePath = sPath
 
@@ -129,18 +148,9 @@ extension LeverStore {
                     }
                 }
 
-                switch devicesRes {
-                case .success(let fetchedDevices):
-                    if applyFetchedDevices(fetchedDevices) {
-                        projectionsDirty = true
-                    }
-                case .failure(let err):
-                    if !anyHostSucceeded {
-                        throw err
-                    }
+                if let devicesError, !anyHostSucceeded {
+                    throw devicesError
                 }
-
-                scheduleDurableOutboxDrain()
 
                 if !isDirect {
                     if let cursors, hubReadCursors != cursors {
@@ -153,18 +163,20 @@ extension LeverStore {
                         db.saveKV(cleared, forKey: "hub_cleared_cursors")
                         projectionsDirty = true
                     }
-                    if let fetchedTasks, tasks != fetchedTasks {
-                        tasks = fetchedTasks
-                    }
                 }
 
-                // If any newly paired host appeared (or spacePath changed), sync it now.
+                // Sync any newly paired hosts, space changes, or hosts whose initial parallel
+                // overview failed (e.g. cold-start direct peer before /devices populated Go's
+                // MobileDirectory) and are now reported online.
                 let latestHosts = hostDevices.filter { !$0.revoked }
-                let unqueriedHosts = (effectiveSpacePath != sPath)
+                let hostsToSync: [DeviceInfo] = (effectiveSpacePath != sPath)
                     ? latestHosts
-                    : latestHosts.filter { !cachedHostIDs.contains($0.id) }
-                if !unqueriedHosts.isEmpty {
-                    let extra = await syncHostIndices(unqueriedHosts, spacePath: effectiveSpacePath, revision: revision)
+                    : latestHosts.filter { host in
+                        !cachedHostIDs.contains(host.id)
+                            || (initialIndex.failedHostIds.contains(host.id) && host.online)
+                    }
+                if !hostsToSync.isEmpty {
+                    let extra = await syncHostIndices(hostsToSync, spacePath: effectiveSpacePath, revision: revision)
                     guard revision == workspaceRevision else { return }
                     if extra.changed { projectionsDirty = true }
                     if extra.anySucceeded { anyHostSucceeded = true }
@@ -177,11 +189,25 @@ extension LeverStore {
                 }
                 syncActiveChatWatch()
 
-                // If the user switched to a different conversation while the parallel batch was in flight,
-                // refresh the newly active one; otherwise schedule normal background preloads.
+                let activeDeviceId: String? = {
+                    if let agentKey = activeAgentTopicsKey, activeTopicId == nil, let colon = agentKey.firstIndex(of: ":") {
+                        return String(agentKey[..<colon])
+                    }
+                    if let key = activeChatKey, let parsed = parseChatKey(key) {
+                        return parsed.deviceId
+                    }
+                    return nil
+                }()
+                let activeDeviceRecovered = activeDeviceId.map { devId in
+                    initialIndex.failedHostIds.contains(devId) && latestHosts.contains { $0.id == devId && $0.online }
+                } ?? false
+
+                // If the user switched conversations while in flight, or the active conversation's
+                // device only became routable after /devices finished, refresh it now.
                 if activeAgentTopicsKey != snapshotActiveAgentKey
                     || activeChatKey != snapshotActiveChatKey
-                    || activeTopicId != snapshotActiveTopicId {
+                    || activeTopicId != snapshotActiveTopicId
+                    || activeDeviceRecovered {
                     await refreshActiveConversation(
                         spacePath: effectiveSpacePath,
                         activeAgentKey: activeAgentTopicsKey,
@@ -243,8 +269,7 @@ extension LeverStore {
             if !isDirectMode {
                 async let readReq: [String: [String: Int64]]? = try? bridge.request("GET", path: "\(sPath)/read")
                 async let clearedReq: [String: [String: Int64]]? = try? bridge.request("GET", path: "\(sPath)/cleared")
-                async let tasksReq: [SharedTask]? = try? bridge.request("GET", path: "\(sPath)/tasks")
-                let (cursors, cleared, fetchedTasks) = await (readReq, clearedReq, tasksReq)
+                let (cursors, cleared) = await (readReq, clearedReq)
                 guard revision == workspaceRevision else { return }
                 if let cursors, hubReadCursors != cursors {
                     hubReadCursors = cursors
@@ -255,9 +280,6 @@ extension LeverStore {
                     hubClearedCursors = cleared
                     db.saveKV(cleared, forKey: "hub_cleared_cursors")
                     projectionsDirty = true
-                }
-                if let fetchedTasks, tasks != fetchedTasks {
-                    tasks = fetchedTasks
                 }
             }
 
@@ -322,6 +344,7 @@ extension LeverStore {
         for removedId in oldIds.subtracting(activeIds) {
             liveRunsByDevice[removedId] = nil
             overviewRunsByDevice.removeValue(forKey: removedId)
+            overviewRequestsByDevice.removeValue(forKey: removedId)
             delegationSettingsByDevice.removeValue(forKey: removedId)
             permissionSettingsByDevice.removeValue(forKey: removedId)
             if usageOverviewByDevice.removeValue(forKey: removedId) != nil {
@@ -383,23 +406,29 @@ extension LeverStore {
         _ hosts: [DeviceInfo],
         spacePath sPath: String,
         revision: Int
-    ) async -> (changed: Bool, anySucceeded: Bool) {
-        guard !hosts.isEmpty else { return (false, true) }
+    ) async -> (changed: Bool, anySucceeded: Bool, failedHostIds: Set<String>) {
+        guard !hosts.isEmpty else { return (false, true, []) }
         var changed = false
         var anySucceeded = false
-        await withTaskGroup(of: IndexSyncResult.self) { group in
+        var failedHostIds = Set<String>()
+        await withTaskGroup(of: (String, IndexSyncResult).self) { group in
             for host in hosts {
+                let hostId = host.id
                 group.addTask { @MainActor [weak self] in
-                    guard let self, revision == self.workspaceRevision else { return .failed }
-                    return await self.syncDeviceIndex(deviceId: host.id, spacePath: sPath)
+                    guard let self, revision == self.workspaceRevision else { return (hostId, .failed) }
+                    return (hostId, await self.syncDeviceIndex(deviceId: hostId, spacePath: sPath))
                 }
             }
-            for await result in group {
+            for await (hostId, result) in group {
                 if result.changed { changed = true }
-                if result.succeeded { anySucceeded = true }
+                if result.succeeded {
+                    anySucceeded = true
+                } else {
+                    failedHostIds.insert(hostId)
+                }
             }
         }
-        return (changed, anySucceeded)
+        return (changed, anySucceeded, failedHostIds)
     }
 
     private func refreshActiveConversation(
@@ -674,6 +703,13 @@ extension LeverStore {
             } else if fromCache && (overviewRunsByDevice[deviceId]?.isEmpty ?? true) && !nextOverviewRuns.isEmpty {
                 overviewRunsByDevice[deviceId] = nextOverviewRuns
             }
+            let nextOverviewRequests = (index.requests ?? []).map(\.record).filter { $0.status == "pending" }
+            let overviewRequestsChanged = !fromCache && overviewRequestsByDevice[deviceId] != nextOverviewRequests
+            if !fromCache && overviewRequestsChanged {
+                overviewRequestsByDevice[deviceId] = nextOverviewRequests
+            } else if fromCache && (overviewRequestsByDevice[deviceId]?.isEmpty ?? true) && !nextOverviewRequests.isEmpty {
+                overviewRequestsByDevice[deviceId] = nextOverviewRequests
+            }
             let overviewMetaById = Dictionary(
                 nextOverviewRuns.map { ($0.id, ($0.quiet, $0.localDelegation)) },
                 uniquingKeysWith: { first, _ in first }
@@ -736,6 +772,7 @@ extension LeverStore {
             let changed = indexRowsChanged
                 || overlayChanged
                 || overviewRunsChanged
+                || overviewRequestsChanged
                 || delegationSettingsChanged
                 || permissionSettingsChanged
                 || pinReconciled
@@ -753,6 +790,7 @@ extension LeverStore {
                [401, 403, 404].contains(code) {
                 liveRunsByDevice[deviceId] = nil
                 overviewRunsByDevice.removeValue(forKey: deviceId)
+                overviewRequestsByDevice.removeValue(forKey: deviceId)
                 for old in indexByDevice[deviceId] ?? [] where old.kind == "chat" { forgetHistory(device: deviceId, chat: old.id) }
                 let hadRows = !(indexByDevice[deviceId] ?? []).isEmpty
                 indexByDevice[deviceId] = []
@@ -3367,31 +3405,27 @@ extension LeverStore {
     }
 
     func restoreCachedWorkspace() async {
-        localReadCursors = await db.loadKVAsync("read_cursors", as: [String: Int64].self) ?? [:]
-        localClearedCursors = await db.loadKVAsync("cleared_cursors", as: [String: Int64].self) ?? [:]
-        localClearedRestoreBase = await db.loadKVAsync("cleared_restore_base", as: [String: Int64].self) ?? [:]
-        failedSendCommandIds = await db.loadKVAsync("failed_send_command_ids", as: [String: String].self) ?? [:]
-        localTopicPinOverrides = await db.loadKVAsync("pinned_topics", as: [String: LocalPinOverride].self) ?? [:]
-        starredModelsByDevice = await db.loadKVAsync("starred_models", as: [String: [String: [String]]].self) ?? [:]
-        providersByDevice = await db.loadKVAsync("providers_by_device", as: [String: [ProviderCatalog]].self) ?? [:]
-        delegationSettingsByDevice = await db.loadKVAsync("delegation_settings_by_device", as: [String: DelegationSettingsSpec].self) ?? [:]
-        permissionSettingsByDevice = await db.loadKVAsync("permission_settings_by_device", as: [String: PermissionSettingsSpec].self) ?? [:]
-        usageOverviewByDevice = await db.loadKVAsync("usage_overview_by_device", as: [String: DeviceUsageOverview].self) ?? [:]
-        rememberedSelectionsByAgent = await db.loadKVAsync("composer_selections", as: [String: RememberedModelSelection].self) ?? [:]
-        rememberedSelectionsBySession = await db.loadKVAsync("composer_session_selections", as: [String: RememberedSessionSelection].self) ?? [:]
-        lastExitedChatByAgent = await db.loadKVAsync("last_exited_chat_by_agent", as: [String: String].self) ?? [:]
-        composerDrafts = await db.loadKVAsync("composer_drafts", as: [String: ComposerDraft].self) ?? [:]
-        account = await db.loadKVAsync("account", as: AccountInfo.self)
-        devices = await db.loadKVAsync("devices", as: [DeviceInfo].self) ?? []
-        hubReadCursors = await db.loadKVAsync("hub_read_cursors", as: [String: [String: Int64]].self) ?? [:]
-        hubClearedCursors = await db.loadKVAsync("hub_cleared_cursors", as: [String: [String: Int64]].self) ?? [:]
-        for dev in hostDevices {
-            let idxRecords = await db.loadAllRecordsAsync(scope: "index:\(dev.id)")
-            if !idxRecords.isEmpty {
-                indexByDevice[dev.id] = idxRecords
-            }
-        }
-        outboxPendingCount = await db.loadPendingOutbox().count
+        let snap = await db.loadWorkspaceBootstrapSnapshot()
+        localReadCursors = snap.localReadCursors
+        localClearedCursors = snap.localClearedCursors
+        localClearedRestoreBase = snap.localClearedRestoreBase
+        failedSendCommandIds = snap.failedSendCommandIds
+        localTopicPinOverrides = snap.localTopicPinOverrides
+        starredModelsByDevice = snap.starredModelsByDevice
+        providersByDevice = snap.providersByDevice
+        delegationSettingsByDevice = snap.delegationSettingsByDevice
+        permissionSettingsByDevice = snap.permissionSettingsByDevice
+        usageOverviewByDevice = snap.usageOverviewByDevice
+        rememberedSelectionsByAgent = snap.rememberedSelectionsByAgent
+        rememberedSelectionsBySession = snap.rememberedSelectionsBySession
+        lastExitedChatByAgent = snap.lastExitedChatByAgent
+        composerDrafts = snap.composerDrafts
+        account = snap.account
+        devices = snap.devices
+        hubReadCursors = snap.hubReadCursors
+        hubClearedCursors = snap.hubClearedCursors
+        indexByDevice = snap.indexByDevice
+        outboxPendingCount = snap.outboxPendingCount
         invalidateAllProjections()
     }
 
@@ -4834,7 +4868,9 @@ extension LeverStore {
             }
         }
         if let req = ev.request {
-            incoming.append(req.record)
+            let rec = req.record
+            incoming.append(rec)
+            applyOverviewRequestUpdate(deviceId: env.nodeId, record: rec)
             scheduleTargetedIndexSync(deviceId: env.nodeId)
         }
         if let conv = ev.conversation {
@@ -5074,7 +5110,7 @@ extension LeverStore {
                 // Centrifuge provides continuous real-time push + automatic (offset, epoch)
                 // recovery; keep polling purely as a low-frequency safety net.
                 let intervalNs: UInt64
-                if self.isDirectMode && self.hostDevices.allSatisfy({ !$0.online }) {
+                if self.hostDevices.isEmpty || self.hostDevices.allSatisfy({ !$0.online }) {
                     intervalNs = 10_000_000_000
                 } else if self.cachedTotalRunning > 0 || self.cachedTotalPending > 0 {
                     intervalNs = 30_000_000_000

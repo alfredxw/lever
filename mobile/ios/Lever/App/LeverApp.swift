@@ -374,6 +374,12 @@ struct LeverApp: App {
 
     private func startNetworkMonitor() {
         guard pathMonitor == nil else { return }
+        // Seed initial LAN availability synchronously from physical en* IPv4
+        // interfaces before the first Hub request runs, avoiding a cold-start
+        // cellular race where NWPathMonitor's async callback arrives late.
+        let initialLANIPv4 = NetworkFingerprintTracker.physicalIPv4Fingerprint(allowedNames: nil)
+        LeverBridge.shared.setLANAvailable(!initialLANIPv4.isEmpty)
+
         let monitor = NWPathMonitor()
         let tracker = networkTracker
         monitor.pathUpdateHandler = { path in

@@ -700,6 +700,7 @@ extension LeverStore {
         )
         let rec = updated.record
         upsertRecordInChatCache(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate, record: rec)
+        applyOverviewRequestUpdate(deviceId: deviceId, record: rec)
         return rec
     }
 

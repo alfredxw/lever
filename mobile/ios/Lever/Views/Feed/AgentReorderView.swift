@@ -115,13 +115,6 @@ struct AgentReorderSheetView: View {
         NavigationStack {
             VStack(spacing: 0) {
                 VStack(spacing: 10) {
-                    if hasMultipleDevices {
-                        DeviceFilterStrip(
-                            hosts: store.hostDevices,
-                            selectedDeviceId: $selectedDeviceId
-                        )
-                    }
-
                     HStack(spacing: 6) {
                         Image(systemName: "line.3.horizontal")
                             .font(.system(size: 11.5, weight: .semibold))
@@ -190,6 +183,11 @@ struct AgentReorderSheetView: View {
                     .disabled(store.cachedFeedRows.count < 2)
                 }
 
+                if hasMultipleDevices {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        FeedDeviceMenu(hosts: store.hostDevices, selectedDeviceId: $selectedDeviceId)
+                    }
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button(L("完成", "Done")) {
                         Haptics.light()

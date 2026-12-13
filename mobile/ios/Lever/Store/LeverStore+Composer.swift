@@ -1566,6 +1566,11 @@ extension LeverStore {
             answer: nil
         )
         let _: InboxItem = try await enqueueDurableCommand(intent, space: sPath)
+        if var list = overviewRequestsByDevice[deviceId],
+           let idx = list.firstIndex(where: { $0.id == requestId }) {
+            list[idx].expiresAt = nil
+            overviewRequestsByDevice[deviceId] = list
+        }
         if let tid = activeTopicId {
             await refreshTopic(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate, topicId: tid, forceFresh: true)
         } else {
@@ -1819,6 +1824,11 @@ extension LeverStore {
         )
         let _: InboxItem = try await enqueueDurableCommand(intent, space: sPath)
         Haptics.success()
+        if allowRun {
+            removeOverviewRequests(deviceId: deviceId, runId: request.runId)
+        } else {
+            removeOverviewRequests(deviceId: deviceId, requestId: request.id)
+        }
         if let tid = activeTopicId, tid == request.sessionId {
             await refreshTopic(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate, topicId: tid)
         } else {

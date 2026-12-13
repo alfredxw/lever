@@ -32,6 +32,7 @@ struct FeedView: View {
     @State private var duplicateAgentContext: (deviceId: String, template: ArchiveRecord)? = nil
     @State private var editingProfileTarget: ProfileSheetTarget? = nil
     @State private var reconnectTargetDevice: DeviceInfo? = nil
+    @State private var showAttentionSheet = false
 
     private struct ProfileSheetTarget: Identifiable {
         let deviceId: String
@@ -63,6 +64,20 @@ struct FeedView: View {
             return store.cachedTotalUnread
         }
         return unreadCount(forDevice: deviceId)
+    }
+
+    private var pendingAttentionRequests: [LeverStore.PendingAttentionRequestItem] {
+        store.pendingAttentionRequests(deviceIdFilter: activeSelectedDeviceId)
+    }
+
+    private var pendingAttentionScripts: [LeverStore.PendingScriptDecisionItem] {
+        let all = store.pendingScriptDecisions
+        guard let deviceId = activeSelectedDeviceId else { return all }
+        return all.filter { $0.deviceId == deviceId }
+    }
+
+    private var totalAttentionCount: Int {
+        pendingAttentionRequests.count + pendingAttentionScripts.count
     }
 
     private func unreadCount(forDevice deviceId: String) -> Int {
@@ -133,6 +148,21 @@ struct FeedView: View {
                             scrollState: headerScrollState,
                             onOpenSearch: openInlineSearch
                         )
+
+                        if totalAttentionCount > 0 {
+                            FeedAttentionBanner(
+                                requestCount: pendingAttentionRequests.count,
+                                scriptCount: pendingAttentionScripts.count,
+                                leadTitle: pendingAttentionRequests.first?.agentName
+                                    ?? pendingAttentionScripts.first?.decision.title
+                                    ?? "",
+                                onOpen: {
+                                    Haptics.light()
+                                    swipeCoordinator.closeOpenRow()
+                                    showAttentionSheet = true
+                                }
+                            )
+                        }
 
                         if rows.isEmpty {
                             emptyFeedView
@@ -267,6 +297,20 @@ struct FeedView: View {
         .sheet(item: $reconnectTargetDevice) { device in
             DirectReconnectSheet(store: store, device: device)
         }
+        .sheet(isPresented: $showAttentionSheet) {
+            FeedAttentionSheet(
+                store: store,
+                deviceIdFilter: activeSelectedDeviceId,
+                onOpenChat: { route in
+                    showAttentionSheet = false
+                    onOpenChat(route)
+                },
+                onOpenTopic: { route in
+                    showAttentionSheet = false
+                    onOpenTopic(route)
+                }
+            )
+        }
     }
 
     private func triggerCreateAgent() {
@@ -323,6 +367,8 @@ struct FeedView: View {
                     .foregroundStyle(LeverTheme.inkPrimary)
                     .fixedSize()
 
+                deviceMenu
+
                 connectionDotPill
                     .layoutPriority(-1)
 
@@ -349,15 +395,18 @@ struct FeedView: View {
                     onCreateAgent: triggerCreateAgent
                 )
             }
-        } deviceStrip: {
-            if hasMultipleDevices {
-                DeviceFilterStrip(
-                    hosts: store.hostDevices,
-                    selectedDeviceId: $selectedDeviceId,
-                    unreadCount: { unreadCount(forDevice: $0) },
-                    onSelect: { swipeCoordinator.closeOpenRow() }
-                )
-            }
+        }
+    }
+
+    @ViewBuilder
+    private var deviceMenu: some View {
+        if hasMultipleDevices {
+            FeedDeviceMenu(
+                hosts: store.hostDevices,
+                selectedDeviceId: $selectedDeviceId,
+                unreadCount: { unreadCount(forDevice: $0) },
+                onSelect: { swipeCoordinator.closeOpenRow() }
+            )
         }
     }
 
@@ -380,15 +429,8 @@ struct FeedView: View {
 
                 Spacer(minLength: 4)
 
+                deviceMenu
                 reorderHeaderActions
-            }
-
-            if hasMultipleDevices {
-                DeviceFilterStrip(
-                    hosts: store.hostDevices,
-                    selectedDeviceId: $selectedDeviceId,
-                    unreadCount: { unreadCount(forDevice: $0) }
-                )
             }
         }
         .padding(.horizontal, 16)
@@ -478,8 +520,11 @@ struct FeedView: View {
     @ViewBuilder
     private var connectionDotPill: some View {
         let isSyncing = store.isShowingFeedSyncIndicator
-        let online = store.hostDevices.contains(where: \.online)
-        let offlineDirect = store.firstOfflineDirectDevice
+        let host = store.hostDevices.first { $0.id == activeSelectedDeviceId }
+        let online = host?.online ?? store.hostDevices.contains(where: \.online)
+        let offlineDirect = host == nil ? store.firstOfflineDirectDevice : host.flatMap {
+            !$0.online && store.isDirectPeer($0.id) ? $0 : nil
+        }
         let pill = HStack(spacing: 5) {
             if isSyncing {
                 ProgressView()
@@ -491,7 +536,7 @@ struct FeedView: View {
                     .fill(online ? LeverTheme.runningEmerald : LeverTheme.inkTertiary)
                     .frame(width: 6, height: 6)
             }
-            Text(isSyncing ? L("同步中…", "Syncing…") : store.connectionSummary)
+            Text(isSyncing ? L("同步中…", "Syncing…") : (host?.name ?? store.connectionSummary))
                 .font(.system(size: 11.5, weight: .medium))
                 .foregroundStyle(isSyncing ? LeverTheme.inkSecondary : (offlineDirect != nil && !online ? LeverTheme.inkPrimary : LeverTheme.inkTertiary))
                 .lineLimit(1)
@@ -832,36 +877,62 @@ private struct FeedHeaderActionsView: View {
 
 /// Isolates Search open/close animation observation to the header chrome only so `FeedView`'s
 /// Agent list and `SwipeableAgentRow` views never re-evaluate during Search transitions.
-private struct FeedSearchHeaderContainer<TitleRow: View, DeviceStrip: View>: View {
+private struct FeedSearchHeaderContainer<TitleRow: View>: View {
     var searchPresentation: SearchPresentationState
     var scrollState: FeedHeaderScrollState
     @ViewBuilder let titleRow: () -> TitleRow
-    @ViewBuilder let deviceStrip: () -> DeviceStrip
 
     var body: some View {
         let isExpanded = searchPresentation.isExpanded
-        let isMounted = searchPresentation.isMounted
 
-        VStack(spacing: 10) {
-            titleRow()
-                .opacity(isExpanded ? 0 : 1)
-                .offset(y: isExpanded ? -10 : 0)
-                .animation(
-                    isExpanded ? .easeOut(duration: 0.14) : .easeIn(duration: 0.22),
-                    value: isExpanded
-                )
-
-            deviceStrip()
-                .opacity(isMounted ? 0 : 1)
-        }
-        .padding(.horizontal, 16)
-        .padding(.top, 8)
-        .padding(.bottom, 10)
-        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
-            if height > 10, abs(scrollState.headerHeight - height) > 0.5 {
-                scrollState.headerHeight = height
+        titleRow()
+            .opacity(isExpanded ? 0 : 1)
+            .offset(y: isExpanded ? -10 : 0)
+            .animation(
+                isExpanded ? .easeOut(duration: 0.14) : .easeIn(duration: 0.22),
+                value: isExpanded
+            )
+            .padding(.horizontal, 16)
+            .padding(.top, 8)
+            .padding(.bottom, 10)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                if height > 10, abs(scrollState.headerHeight - height) > 0.5 {
+                    scrollState.headerHeight = height
+                }
             }
+    }
+}
+
+struct FeedDeviceMenu: View {
+    let hosts: [DeviceInfo]
+    @Binding var selectedDeviceId: String?
+    var unreadCount: (String) -> Int = { _ in 0 }
+    var onSelect: () -> Void = {}
+
+    var body: some View {
+        let current = hosts.first { $0.id == selectedDeviceId }
+        let all = L("全部设备", "All Devices")
+        Menu {
+            Picker(L("按设备筛选", "Filter by Device"), selection: $selectedDeviceId) {
+                Text(all).tag(nil as String?)
+                ForEach(hosts) { host in
+                    let count = unreadCount(host.id)
+                    let status = host.online ? "" : L(" · 离线", " · Offline")
+                    let unread = count > 0 ? L(" · \(count) 未读", " · \(count) unread") : ""
+                    Text(host.name + status + unread).tag(Optional(host.id))
+                }
+            }
+            .pickerStyle(.inline)
+        } label: {
+            Image(systemName: current == nil ? "line.3.horizontal.decrease.circle" : "line.3.horizontal.decrease.circle.fill")
+                .font(.system(size: 19, weight: .medium))
+                .foregroundStyle(current == nil ? LeverTheme.inkSecondary : LeverTheme.inkPrimary)
+                .frame(width: 32, height: 36)
+                .contentShape(Rectangle())
         }
+        .accessibilityLabel(L("按设备筛选", "Filter by Device"))
+        .accessibilityValue(current?.name ?? all)
+        .onChange(of: selectedDeviceId) { _, _ in onSelect() }
     }
 }
 
@@ -1607,5 +1678,826 @@ struct UnreadBadgePill: View {
             .frame(minWidth: 19, minHeight: 19)
             .background(LeverTheme.unreadRed, in: Capsule())
             .overlay(Capsule().stroke(LeverTheme.surface, lineWidth: 2))
+    }
+}
+
+// MARK: - Unified Attention Bar & Continuous Card Flow
+
+private struct FeedAttentionBanner: View {
+    let requestCount: Int
+    let scriptCount: Int
+    let leadTitle: String
+    let onOpen: () -> Void
+
+    private var totalCount: Int { requestCount + scriptCount }
+
+    private var summaryText: String {
+        var parts: [String] = []
+        if requestCount > 0 {
+            parts.append(L("\(requestCount) 项审批/提问", "\(requestCount) approvals/questions"))
+        }
+        if scriptCount > 0 {
+            parts.append(L("\(scriptCount) 项脚本确认", "\(scriptCount) script decisions"))
+        }
+        if !leadTitle.isEmpty {
+            parts.append(leadTitle)
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    var body: some View {
+        Button(action: onOpen) {
+            HStack(spacing: 10) {
+                Circle()
+                    .fill(LeverTheme.approvalAmberDot)
+                    .frame(width: 8, height: 8)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(L("\(totalCount) 项待处理", "\(totalCount) Needs Attention"))
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(LeverTheme.inkPrimary)
+                        .lineLimit(1)
+                    if !summaryText.isEmpty {
+                        Text(summaryText)
+                            .font(.system(size: 12))
+                            .foregroundStyle(LeverTheme.inkSecondary)
+                            .lineLimit(1)
+                    }
+                }
+
+                Spacer(minLength: 8)
+
+                Text(L("去处理", "Review"))
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(LeverTheme.inkPrimary)
+
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(LeverTheme.inkTertiary)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(LeverTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(LeverTheme.hairlineStrong, lineWidth: 0.75)
+            )
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 14)
+        .padding(.top, 2)
+        .padding(.bottom, 10)
+    }
+}
+
+private enum AttentionSheetTab: String, CaseIterable, Identifiable {
+    case pending
+    case resolved
+    var id: String { rawValue }
+}
+
+private enum UnifiedAttentionEntry: Identifiable, Equatable {
+    case request(LeverStore.PendingAttentionRequestItem)
+    case script(LeverStore.PendingScriptDecisionItem)
+
+    var id: String {
+        switch self {
+        case .request(let item): return "req:\(item.id)"
+        case .script(let item): return "scr:\(item.id)"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .request(let item): return item.agentName
+        case .script(let item):
+            let src = item.decision.source?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return src.isEmpty ? L("脚本", "CLI") : src
+        }
+    }
+
+    var kindLabel: String {
+        switch self {
+        case .request(let item):
+            return item.isQuestion ? L("提问", "Question") : L("审批", "Approval")
+        case .script:
+            return L("脚本", "Script")
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .request(let item):
+            let t = item.request.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return t.isEmpty ? kindLabel : t
+        case .script(let item):
+            return item.decision.title
+        }
+    }
+
+    var createdTimestamp: TimeInterval {
+        switch self {
+        case .request(let item): return item.createdTimestamp
+        case .script(let item): return LeverDate.timestamp(item.decision.createdAt)
+        }
+    }
+}
+
+private struct ResolvedAttentionReceipt: Identifiable, Equatable {
+    let id: String
+    let title: String
+    let subtitle: String
+    let summary: String
+    let deviceId: String
+    let agentId: String?
+    let chatId: String?
+    let sessionId: String?
+    let isPrivate: Bool
+    let isTopicSession: Bool
+    let resolvedAt: Date
+}
+
+private struct FeedAttentionSheet: View {
+    @Bindable var store: LeverStore
+    let deviceIdFilter: String?
+    let onOpenChat: (ChatRoute) -> Void
+    let onOpenTopic: (TopicRoute) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var tab: AttentionSheetTab = .pending
+    @State private var selectedEntryId: String? = nil
+    @State private var resolvedItems: [ResolvedAttentionReceipt] = []
+    @State private var armedDangerOptionKey: String? = nil
+
+    private var entries: [UnifiedAttentionEntry] {
+        let reqs = store.pendingAttentionRequests(deviceIdFilter: deviceIdFilter)
+            .map(UnifiedAttentionEntry.request)
+        let scripts = store.pendingScriptDecisions
+            .filter { deviceIdFilter == nil || $0.deviceId == deviceIdFilter }
+            .map(UnifiedAttentionEntry.script)
+        return (reqs + scripts).sorted { lhs, rhs in
+            if lhs.createdTimestamp != rhs.createdTimestamp {
+                if lhs.createdTimestamp == 0 { return false }
+                if rhs.createdTimestamp == 0 { return true }
+                return lhs.createdTimestamp < rhs.createdTimestamp
+            }
+            return lhs.id < rhs.id
+        }
+    }
+
+    private var activeIndex: Int {
+        guard !entries.isEmpty else { return 0 }
+        if let id = selectedEntryId, let idx = entries.firstIndex(where: { $0.id == id }) {
+            return idx
+        }
+        return 0
+    }
+
+    private var activeEntry: UnifiedAttentionEntry? {
+        guard !entries.isEmpty else { return nil }
+        return entries[activeIndex]
+    }
+
+    private var showDeviceBadge: Bool {
+        store.hostDevices.count > 1
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                Picker("", selection: $tab) {
+                    Text(L("待处理 \(entries.count)", "Pending \(entries.count)"))
+                        .tag(AttentionSheetTab.pending)
+                    Text(L("已处理 \(resolvedItems.count)", "Resolved \(resolvedItems.count)"))
+                        .tag(AttentionSheetTab.resolved)
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+
+                Rectangle()
+                    .fill(LeverTheme.hairline)
+                    .frame(height: 0.5)
+
+                if tab == .pending {
+                    pendingBody
+                } else {
+                    resolvedBody
+                }
+            }
+            .background(LeverTheme.canvas)
+            .navigationTitle(L("待处理", "Needs Attention"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(L("完成", "Done")) {
+                        dismiss()
+                    }
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(LeverTheme.inkPrimary)
+                }
+            }
+        }
+        .presentationDetents([.large, .medium])
+        .presentationDragIndicator(.visible)
+        .onChange(of: entries.map(\.id)) { _, ids in
+            if let current = selectedEntryId, !ids.contains(current) {
+                selectedEntryId = ids.first
+            }
+            armedDangerOptionKey = nil
+        }
+    }
+
+    @ViewBuilder
+    private var pendingBody: some View {
+        if let current = activeEntry {
+            VStack(spacing: 0) {
+                if entries.count > 1 {
+                    queueStrip(current: current)
+                    Rectangle()
+                        .fill(LeverTheme.hairline)
+                        .frame(height: 0.5)
+                }
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        switch current {
+                        case .request(let item):
+                            requestDetailView(item)
+                        case .script(let item):
+                            scriptDetailView(item)
+                        }
+                    }
+                    .padding(16)
+                }
+            }
+        } else {
+            VStack(spacing: 10) {
+                Spacer()
+                Image(systemName: "checkmark.circle")
+                    .font(.system(size: 34, weight: .light))
+                    .foregroundStyle(LeverTheme.inkTertiary)
+                Text(L("待处理已清空", "All caught up"))
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(LeverTheme.inkPrimary)
+                Text(L("当前没有等待审批、提问或脚本确认的事项", "No pending approvals, questions, or script decisions"))
+                    .font(.system(size: 13))
+                    .foregroundStyle(LeverTheme.inkTertiary)
+                    .multilineTextAlignment(.center)
+                if !resolvedItems.isEmpty {
+                    Button(L("查看已处理 (\(resolvedItems.count))", "View Resolved (\(resolvedItems.count))")) {
+                        tab = .resolved
+                    }
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(LeverTheme.inkPrimary)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(LeverTheme.surfaceInset, in: Capsule())
+                    .buttonStyle(.plain)
+                    .padding(.top, 4)
+                }
+                Spacer()
+            }
+            .padding(24)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private func queueStrip(current: UnifiedAttentionEntry) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                Text("\(activeIndex + 1)/\(entries.count)")
+                    .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(LeverTheme.inkTertiary)
+                    .padding(.trailing, 2)
+
+                ForEach(entries) { entry in
+                    let isSelected = entry.id == current.id
+                    Button {
+                        Haptics.light()
+                        selectedEntryId = entry.id
+                        armedDangerOptionKey = nil
+                    } label: {
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(LeverTheme.approvalAmberDot)
+                                .frame(width: 6, height: 6)
+                            Text(entry.shortLabel)
+                                .font(.system(size: 12.5, weight: isSelected ? .semibold : .medium))
+                                .lineLimit(1)
+                            Text(entry.kindLabel)
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(isSelected ? LeverTheme.surface.opacity(0.75) : LeverTheme.inkTertiary)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .foregroundStyle(isSelected ? LeverTheme.surface : LeverTheme.inkPrimary)
+                        .background(
+                            isSelected ? LeverTheme.inkPrimary : LeverTheme.surface,
+                            in: Capsule()
+                        )
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(isSelected ? Color.clear : LeverTheme.hairlineStrong, lineWidth: 0.75)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+        }
+        .background(LeverTheme.canvas)
+    }
+
+    private func requestDetailView(_ item: LeverStore.PendingAttentionRequestItem) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center, spacing: 10) {
+                AgentAvatarView(
+                    name: item.agentName,
+                    avatar: item.agentAvatar,
+                    avatarSpec: item.agentAvatarSpec,
+                    deviceId: item.deviceId,
+                    store: store,
+                    seed: "\(item.deviceId):\(item.agentId)",
+                    size: 38
+                )
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(item.agentName)
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(LeverTheme.inkPrimary)
+                            .lineLimit(1)
+                        if showDeviceBadge {
+                            Text(item.deviceName)
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(LeverTheme.inkSecondary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(LeverTheme.surfaceInset, in: Capsule())
+                                .lineLimit(1)
+                        }
+                    }
+
+                    let contextLine = [
+                        item.topicTitle ?? L("主对话", "Main Chat"),
+                        item.request.createdAt.map { LeverDate.compact($0) }
+                    ]
+                    .compactMap { $0 }
+                    .filter { !$0.isEmpty }
+                    .joined(separator: " · ")
+
+                    if !contextLine.isEmpty {
+                        Text(contextLine)
+                            .font(.system(size: 12))
+                            .foregroundStyle(LeverTheme.inkTertiary)
+                            .lineLimit(1)
+                    }
+                }
+
+                Spacer(minLength: 6)
+
+                if !item.agentId.isEmpty && !item.chatId.isEmpty {
+                    Button {
+                        Haptics.light()
+                        openRequestOrigin(item)
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text(L("原对话", "Open"))
+                            Image(systemName: "arrow.up.right")
+                                .font(.system(size: 10, weight: .semibold))
+                        }
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(LeverTheme.inkPrimary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(LeverTheme.surfaceInset, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            if !item.canControl {
+                HStack(spacing: 8) {
+                    Image(systemName: "lock")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(LeverTheme.inkSecondary)
+                    Text(
+                        item.readOnly
+                            ? L("当前设备为只读模式，请在桌面端处理", "This device is read-only; respond on Desktop")
+                            : L("当前设备暂不可写入，请稍后重试", "This device is currently unavailable for writes")
+                    )
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(LeverTheme.inkSecondary)
+                }
+                .padding(11)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(LeverTheme.surfaceInset, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+
+            RequestActionCard(
+                request: item.request,
+                disabled: !item.canControl,
+                sourceLabel: item.isQuestion ? L("待回答", "Question") : L("待审批", "Approval"),
+                onSubmit: { answer, allowRun in
+                    let summary: String
+                    if allowRun {
+                        summary = L("已允许本轮后续审批", "Allowed remaining in run")
+                    } else if answer?.allow == false {
+                        summary = L("已拒绝", "Denied")
+                    } else if item.isQuestion {
+                        summary = L("已提交回答", "Submitted answer")
+                    } else {
+                        summary = L("已允许", "Allowed")
+                    }
+                    Task {
+                        do {
+                            try await store.answerRequest(
+                                deviceId: item.deviceId,
+                                chatId: item.chatId,
+                                isPrivate: item.isPrivate,
+                                request: item.request,
+                                answer: answer,
+                                allowRun: allowRun
+                            )
+                            recordResolved(
+                                id: "req:\(item.id)",
+                                title: item.request.title?.isEmpty == false ? item.request.title! : (item.isQuestion ? L("提问", "Question") : L("审批", "Approval")),
+                                subtitle: [item.agentName, item.topicTitle].compactMap { $0 }.joined(separator: " · "),
+                                summary: summary,
+                                deviceId: item.deviceId,
+                                agentId: item.agentId,
+                                chatId: item.chatId,
+                                sessionId: item.sessionId,
+                                isPrivate: item.isPrivate,
+                                isTopicSession: item.isTopicSession
+                            )
+                        } catch {
+                            store.errorMessage = error.localizedDescription
+                        }
+                    }
+                },
+                onCancelTimeout: item.canControl ? {
+                    Task {
+                        do {
+                            try await store.cancelRequestTimeout(
+                                deviceId: item.deviceId,
+                                chatId: item.chatId,
+                                isPrivate: item.isPrivate,
+                                requestId: item.request.id
+                            )
+                        } catch {
+                            store.errorMessage = error.localizedDescription
+                        }
+                    }
+                } : nil,
+                onClarify: item.canClarify ? { question in
+                    _ = try await store.clarifyRequest(
+                        deviceId: item.deviceId,
+                        chatId: item.chatId,
+                        isPrivate: item.isPrivate,
+                        requestId: item.request.id,
+                        question: question
+                    )
+                } : nil
+            )
+            .id(item.id)
+        }
+    }
+
+    private func scriptDetailView(_ entry: LeverStore.PendingScriptDecisionItem) -> some View {
+        let d = entry.decision
+        let busy = store.busyScriptDecisionIds.contains(entry.id)
+        let sourceTitle = d.source?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            ? d.source!
+            : L("脚本请求", "CLI Request")
+
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Image(systemName: "terminal")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(LeverTheme.inkPrimary)
+                    .frame(width: 34, height: 34)
+                    .background(LeverTheme.surfaceInset, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(sourceTitle)
+                        .font(.system(size: 14.5, weight: .semibold))
+                        .foregroundStyle(LeverTheme.inkPrimary)
+                    Text([showDeviceBadge ? entry.deviceName : nil, LeverDate.compact(d.createdAt)]
+                        .compactMap { $0 }
+                        .filter { !$0.isEmpty }
+                        .joined(separator: " · "))
+                        .font(.system(size: 12))
+                        .foregroundStyle(LeverTheme.inkTertiary)
+                }
+
+                Spacer()
+
+                if !entry.readOnly {
+                    Button(L("忽略", "Dismiss")) {
+                        Haptics.light()
+                        Task {
+                            do {
+                                try await store.withdrawScriptDecision(deviceId: entry.deviceId, decisionId: d.id)
+                                recordResolved(
+                                    id: "scr:\(entry.id)",
+                                    title: d.title,
+                                    subtitle: sourceTitle,
+                                    summary: L("已忽略", "Dismissed"),
+                                    deviceId: entry.deviceId,
+                                    agentId: nil,
+                                    chatId: nil,
+                                    sessionId: nil,
+                                    isPrivate: false,
+                                    isTopicSession: false
+                                )
+                            } catch {
+                                store.errorMessage = error.localizedDescription
+                            }
+                        }
+                    }
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(LeverTheme.inkSecondary)
+                    .disabled(busy)
+                    .buttonStyle(.plain)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 10) {
+                Text(d.title)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(LeverTheme.inkPrimary)
+
+                if let body = d.body?.trimmingCharacters(in: .whitespacesAndNewlines), !body.isEmpty {
+                    Text(body)
+                        .font(.system(size: 13))
+                        .foregroundStyle(LeverTheme.inkSecondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(10)
+                        .background(LeverTheme.surfaceInset, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                }
+
+                if entry.readOnly {
+                    Text(L("当前设备为只读模式，请在桌面端处理", "Read-only mode on this device; respond on desktop"))
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(LeverTheme.inkTertiary)
+                } else if let opts = d.options, !opts.isEmpty {
+                    VStack(spacing: 8) {
+                        ForEach(opts) { opt in
+                            let isDanger = opt.style == "danger"
+                            let isPrimary = opt.style == "primary"
+                            let optKey = "\(entry.id):\(opt.id)"
+                            let armed = isDanger && armedDangerOptionKey == optKey
+                            Button {
+                                Haptics.light()
+                                if isDanger && !armed {
+                                    armedDangerOptionKey = optKey
+                                    return
+                                }
+                                armedDangerOptionKey = nil
+                                Task {
+                                    do {
+                                        try await store.answerScriptDecision(deviceId: entry.deviceId, decisionId: d.id, allow: true, selected: opt.id)
+                                        recordResolved(
+                                            id: "scr:\(entry.id)",
+                                            title: d.title,
+                                            subtitle: sourceTitle,
+                                            summary: opt.label,
+                                            deviceId: entry.deviceId,
+                                            agentId: nil,
+                                            chatId: nil,
+                                            sessionId: nil,
+                                            isPrivate: false,
+                                            isTopicSession: false
+                                        )
+                                    } catch {
+                                        store.errorMessage = error.localizedDescription
+                                    }
+                                }
+                            } label: {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(armed ? L("再次点击确认：\(opt.label)", "Tap again to confirm: \(opt.label)") : opt.label)
+                                        .font(.system(size: 13.5, weight: .semibold))
+                                    if let desc = opt.description, !desc.isEmpty {
+                                        Text(desc)
+                                            .font(.system(size: 11.5))
+                                            .opacity(0.8)
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 10)
+                                .background(
+                                    isDanger ? LeverTheme.unreadRed : (isPrimary ? LeverTheme.inkPrimary : LeverTheme.surfaceInset),
+                                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                )
+                                .foregroundStyle((isDanger || isPrimary) ? LeverTheme.surface : LeverTheme.inkPrimary)
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(busy)
+                        }
+                    }
+                } else {
+                    HStack(spacing: 8) {
+                        Button {
+                            Haptics.light()
+                            Task {
+                                do {
+                                    try await store.answerScriptDecision(deviceId: entry.deviceId, decisionId: d.id, allow: false)
+                                    recordResolved(
+                                        id: "scr:\(entry.id)",
+                                        title: d.title,
+                                        subtitle: sourceTitle,
+                                        summary: L("已拒绝", "Denied"),
+                                        deviceId: entry.deviceId,
+                                        agentId: nil,
+                                        chatId: nil,
+                                        sessionId: nil,
+                                        isPrivate: false,
+                                        isTopicSession: false
+                                    )
+                                } catch {
+                                    store.errorMessage = error.localizedDescription
+                                }
+                            }
+                        } label: {
+                            Text(L("拒绝", "Deny"))
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 40)
+                                .background(LeverTheme.surfaceInset, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .foregroundStyle(LeverTheme.inkPrimary)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(busy)
+
+                        Button {
+                            Haptics.light()
+                            Task {
+                                do {
+                                    try await store.answerScriptDecision(deviceId: entry.deviceId, decisionId: d.id, allow: true)
+                                    recordResolved(
+                                        id: "scr:\(entry.id)",
+                                        title: d.title,
+                                        subtitle: sourceTitle,
+                                        summary: L("已批准", "Approved"),
+                                        deviceId: entry.deviceId,
+                                        agentId: nil,
+                                        chatId: nil,
+                                        sessionId: nil,
+                                        isPrivate: false,
+                                        isTopicSession: false
+                                    )
+                                } catch {
+                                    store.errorMessage = error.localizedDescription
+                                }
+                            }
+                        } label: {
+                            Text(L("批准", "Approve"))
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 40)
+                                .background(LeverTheme.inkPrimary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .foregroundStyle(LeverTheme.surface)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(busy)
+                    }
+                }
+            }
+            .padding(14)
+            .background(LeverTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(LeverTheme.hairlineStrong, lineWidth: 0.75)
+            )
+        }
+    }
+
+    @ViewBuilder
+    private var resolvedBody: some View {
+        if resolvedItems.isEmpty {
+            VStack(spacing: 8) {
+                Spacer()
+                Text(L("本次会话尚未处理任何条目", "No items resolved in this session"))
+                    .font(.system(size: 14))
+                    .foregroundStyle(LeverTheme.inkTertiary)
+                Spacer()
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            ScrollView {
+                LazyVStack(spacing: 10) {
+                    ForEach(resolvedItems) { item in
+                        HStack(alignment: .center, spacing: 10) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 16))
+                                .foregroundStyle(LeverTheme.runningEmerald)
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(item.title)
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(LeverTheme.inkPrimary)
+                                    .lineLimit(1)
+                                Text([item.subtitle, item.summary].filter { !$0.isEmpty }.joined(separator: " · "))
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(LeverTheme.inkSecondary)
+                                    .lineLimit(1)
+                            }
+
+                            Spacer(minLength: 6)
+
+                            if let agentId = item.agentId, let chatId = item.chatId, !agentId.isEmpty, !chatId.isEmpty {
+                                Button(L("查看", "Open")) {
+                                    if item.isTopicSession, let sid = item.sessionId, !sid.isEmpty {
+                                        onOpenTopic(TopicRoute(
+                                            deviceId: item.deviceId,
+                                            agentId: agentId,
+                                            chatId: chatId,
+                                            isPrivate: item.isPrivate,
+                                            topicId: sid
+                                        ))
+                                    } else {
+                                        onOpenChat(ChatRoute(
+                                            deviceId: item.deviceId,
+                                            agentId: agentId,
+                                            chatId: chatId,
+                                            isPrivate: item.isPrivate,
+                                            initialTopicId: nil
+                                        ))
+                                    }
+                                }
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(LeverTheme.inkPrimary)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(LeverTheme.surfaceInset, in: Capsule())
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(12)
+                        .background(LeverTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(LeverTheme.hairline, lineWidth: 0.75)
+                        )
+                    }
+                }
+                .padding(16)
+            }
+        }
+    }
+
+    private func openRequestOrigin(_ item: LeverStore.PendingAttentionRequestItem) {
+        if item.isTopicSession, !item.sessionId.isEmpty {
+            onOpenTopic(TopicRoute(
+                deviceId: item.deviceId,
+                agentId: item.agentId,
+                chatId: item.chatId,
+                isPrivate: item.isPrivate,
+                topicId: item.sessionId
+            ))
+        } else {
+            onOpenChat(ChatRoute(
+                deviceId: item.deviceId,
+                agentId: item.agentId,
+                chatId: item.chatId,
+                isPrivate: item.isPrivate,
+                initialTopicId: nil
+            ))
+        }
+    }
+
+    private func recordResolved(
+        id: String,
+        title: String,
+        subtitle: String,
+        summary: String,
+        deviceId: String,
+        agentId: String?,
+        chatId: String?,
+        sessionId: String?,
+        isPrivate: Bool,
+        isTopicSession: Bool
+    ) {
+        resolvedItems.removeAll { $0.id == id }
+        resolvedItems.insert(
+            ResolvedAttentionReceipt(
+                id: id,
+                title: title,
+                subtitle: subtitle,
+                summary: summary,
+                deviceId: deviceId,
+                agentId: agentId,
+                chatId: chatId,
+                sessionId: sessionId,
+                isPrivate: isPrivate,
+                isTopicSession: isTopicSession,
+                resolvedAt: .now
+            ),
+            at: 0
+        )
     }
 }

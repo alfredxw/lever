@@ -1058,6 +1058,32 @@ struct MobileCloudDevice: Decodable, Identifiable, Equatable {
     let current: Bool?
 }
 
+struct MobileCloudAuthProvider: Decodable, Identifiable, Equatable {
+    let id: String
+    let name: String
+    let webFlow: Bool
+    let nativeIos: Bool?
+}
+
+struct MobileCloudAuthProvidersResponse: Decodable, Equatable {
+    let emailOtp: Bool
+    let oauth: [MobileCloudAuthProvider]
+}
+
+struct MobileCloudAuthIdentity: Decodable, Identifiable, Equatable {
+    let provider: String
+    let email: String?
+    let createdAt: String?
+
+    var id: String { "\(provider)-\(email ?? "")" }
+}
+
+private struct MobileCloudOAuthStartResponse: Decodable {
+    let loginId: String
+    let provider: String
+    let authUrl: String
+}
+
 struct MobileCloudStatus: Decodable, Equatable {
     let enabled: Bool
     let signedIn: Bool
@@ -1070,6 +1096,7 @@ struct MobileCloudStatus: Decodable, Equatable {
     let endorsed: Bool
     let entitlements: MobileCloudEntitlements?
     let devices: [MobileCloudDevice]?
+    let identities: [MobileCloudAuthIdentity]?
 }
 
 struct MobileRelayConfigStatus: Decodable, Equatable {
@@ -1108,13 +1135,15 @@ struct CloudRelaySettingsView: View {
     @State private var bannerMessage: String?
     @State private var errorMessage: String?
 
-    // Cloud OTP form
+    // Cloud OTP & OAuth form
     @State private var emailInput = ""
     @State private var codeInput = ""
     @State private var otpSent = false
     @State private var showAdvancedCloud = false
     @State private var controlPlaneInput = ""
     @State private var recoveryKeyBanner = ""
+    @State private var authProviders: [MobileCloudAuthProvider] = []
+    @State private var activeOAuthProvider: String? = nil
 
     // Root recovery, Web QR approver & delete account dialogs
     @State private var showRecoverDialog = false
@@ -1134,6 +1163,36 @@ struct CloudRelaySettingsView: View {
 
     private var activeCloudDevices: [MobileCloudDevice] {
         (cloudStatus?.devices ?? []).filter { ($0.revokedAt ?? "").isEmpty }
+    }
+
+    private var availableIOSProviders: [MobileCloudAuthProvider] {
+        let filtered = authProviders.filter { provider in
+            if provider.id == "apple" {
+                return (provider.nativeIos == true) || provider.webFlow
+            }
+            return provider.webFlow
+        }
+        // Place Sign in with Apple first on iOS to follow Apple HIG / Guideline 4.8.
+        return filtered.sorted { a, b in
+            let rank: (String) -> Int = { id in
+                switch id {
+                case "apple": return 0
+                case "google": return 1
+                case "github": return 2
+                default: return 3
+                }
+            }
+            return rank(a.id) < rank(b.id)
+        }
+    }
+
+    private var linkedIdentities: [MobileCloudAuthIdentity] {
+        cloudStatus?.identities ?? []
+    }
+
+    private var linkableProviders: [MobileCloudAuthProvider] {
+        let linked = Set(linkedIdentities.map(\.provider))
+        return availableIOSProviders.filter { !linked.contains($0.id) }
     }
 
     var body: some View {
@@ -1259,9 +1318,55 @@ struct CloudRelaySettingsView: View {
                     }
                     .disabled(isBusy)
                 } else {
-                    Text(L("使用邮箱验证码登录即可跨网端到端直连名下电脑，并自动启用推送与灵动岛。", "Sign in with email OTP to connect to your computers E2EE across networks with Push & Live Activity."))
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(LeverTheme.inkSecondary)
+                    Text(
+                        availableIOSProviders.isEmpty
+                            ? L("使用邮箱验证码登录即可跨网端到端直连名下电脑，并自动启用推送与灵动岛。", "Sign in with email OTP to connect to your computers E2EE across networks with Push & Live Activity.")
+                            : L("支持 Apple、Google、GitHub 一键登录或邮箱验证码登录，自动发现名下电脑并启用加密推送。", "Sign in with Apple, Google, GitHub, or email OTP to connect to your computers E2EE with Push & Live Activity.")
+                    )
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(LeverTheme.inkSecondary)
+
+                    if !availableIOSProviders.isEmpty {
+                        VStack(spacing: 10) {
+                            ForEach(availableIOSProviders) { provider in
+                                let isApple = provider.id == "apple"
+                                Button {
+                                    Haptics.light()
+                                    Task { await performOAuth(provider: provider, intent: "login") }
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        if activeOAuthProvider == provider.id {
+                                            ProgressView()
+                                                .tint(isApple ? LeverTheme.surface : LeverTheme.inkPrimary)
+                                                .scaleEffect(0.85)
+                                        } else {
+                                            Image(systemName: Self.providerSymbolName(provider.id))
+                                                .font(.system(size: 15, weight: .semibold))
+                                        }
+                                        Text(Self.providerSignInTitle(provider))
+                                            .font(.system(size: 15, weight: .semibold))
+                                    }
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 44)
+                                    .background(isApple ? LeverTheme.inkPrimary : LeverTheme.surfacePill)
+                                    .foregroundStyle(isApple ? LeverTheme.surface : LeverTheme.inkPrimary)
+                                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(isBusy)
+                            }
+                        }
+                        .padding(.vertical, 4)
+
+                        HStack(spacing: 10) {
+                            Rectangle().fill(LeverTheme.hairline).frame(height: 0.5)
+                            Text(L("或使用邮箱验证码", "Or continue with email"))
+                                .font(.system(size: 12))
+                                .foregroundStyle(LeverTheme.inkTertiary)
+                            Rectangle().fill(LeverTheme.hairline).frame(height: 0.5)
+                        }
+                        .padding(.vertical, 2)
+                    }
 
                     TextField(L("输入邮箱地址", "Email address"), text: $emailInput)
                         .keyboardType(.emailAddress)
@@ -1310,17 +1415,75 @@ struct CloudRelaySettingsView: View {
                     }
 
                     DisclosureGroup(L("自定义控制面地址（可选）", "Custom Control Plane URL (Optional)"), isExpanded: $showAdvancedCloud) {
-                        TextField("https://api.lever.wang", text: $controlPlaneInput)
-                            .keyboardType(.URL)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .font(.system(size: 13.5, design: .monospaced))
+                        HStack {
+                            TextField("https://api.lever.wang", text: $controlPlaneInput)
+                                .keyboardType(.URL)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .font(.system(size: 13.5, design: .monospaced))
+                            Button(L("刷新", "Refresh")) {
+                                Task { await loadProviders() }
+                            }
+                            .font(.system(size: 13, weight: .medium))
+                            .disabled(isBusy)
+                        }
                     }
                     .font(.system(size: 13))
                     .foregroundStyle(LeverTheme.inkSecondary)
                 }
             } header: {
                 Text("Lever Cloud")
+            }
+
+            // 1.5 Linked Sign-In Methods
+            if cloudStatus?.signedIn == true && (!linkedIdentities.isEmpty || !linkableProviders.isEmpty) {
+                Section(L("已关联登录方式", "Linked Sign-In Methods")) {
+                    ForEach(linkedIdentities) { identity in
+                        HStack(spacing: 10) {
+                            Image(systemName: Self.providerSymbolName(identity.provider))
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundStyle(LeverTheme.inkPrimary)
+                                .frame(width: 20)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(Self.providerDisplayName(identity.provider))
+                                    .font(.system(size: 14.5, weight: .medium))
+                                    .foregroundStyle(LeverTheme.inkPrimary)
+                                if let email = identity.email, !email.isEmpty {
+                                    Text(email)
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(LeverTheme.inkTertiary)
+                                }
+                            }
+                            Spacer()
+                        }
+                        .swipeActions {
+                            if linkedIdentities.count > 1 {
+                                Button(L("解绑", "Unlink"), role: .destructive) {
+                                    Task { await unlinkIdentity(identity.provider) }
+                                }
+                            }
+                        }
+                    }
+                    ForEach(linkableProviders) { provider in
+                        Button {
+                            Haptics.light()
+                            Task { await performOAuth(provider: provider, intent: "link") }
+                        } label: {
+                            HStack {
+                                Label(
+                                    L("关联 \(Self.providerDisplayName(provider.id)) 登录", "Link \(Self.providerDisplayName(provider.id))"),
+                                    systemImage: Self.providerSymbolName(provider.id)
+                                )
+                                .foregroundStyle(LeverTheme.inkPrimary)
+                                Spacer()
+                                if activeOAuthProvider == provider.id {
+                                    ProgressView().scaleEffect(0.8)
+                                }
+                            }
+                        }
+                        .disabled(isBusy)
+                    }
+                }
             }
 
             // 2. Cloud Devices (Endorse / Revoke)
@@ -1526,6 +1689,7 @@ struct CloudRelaySettingsView: View {
                 controlPlaneInput = url
             }
         }
+        await loadProviders()
         if let rs: MobileRelayConfigStatus = try? await LeverBridge.shared.request("GET", path: "/native/relay/config") {
             relayStatus = rs
             if !relayFormLoaded {
@@ -1584,6 +1748,154 @@ struct CloudRelaySettingsView: View {
             if dismissOnPair && store.isPaired && recoveryKeyBanner.isEmpty {
                 dismiss()
             }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private static func providerSymbolName(_ id: String) -> String {
+        switch id {
+        case "apple": return "apple.logo"
+        case "google": return "g.circle"
+        case "github": return "chevron.left.forwardslash.chevron.right"
+        case "email": return "envelope"
+        default: return "person.crop.circle"
+        }
+    }
+
+    private static func providerDisplayName(_ id: String) -> String {
+        switch id {
+        case "apple": return "Apple"
+        case "google": return "Google"
+        case "github": return "GitHub"
+        case "email": return L("邮箱验证码", "Email OTP")
+        default: return id
+        }
+    }
+
+    private static func providerSignInTitle(_ provider: MobileCloudAuthProvider) -> String {
+        switch provider.id {
+        case "apple": return L("通过 Apple 登录", "Sign in with Apple")
+        case "google": return L("通过 Google 登录", "Continue with Google")
+        case "github": return L("通过 GitHub 登录", "Continue with GitHub")
+        default: return L("通过 \(provider.name) 登录", "Continue with \(provider.name)")
+        }
+    }
+
+    @MainActor
+    private func loadProviders() async {
+        let cp = controlPlaneInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        var path = "/native/cloud/providers"
+        if !cp.isEmpty, let encoded = cp.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
+            path += "?controlPlaneUrl=\(encoded)"
+        }
+        if let res: MobileCloudAuthProvidersResponse = try? await LeverBridge.shared.request("GET", path: path) {
+            authProviders = res.oauth
+        }
+    }
+
+    @MainActor
+    private func performOAuth(provider: MobileCloudAuthProvider, intent: String) async {
+        isBusy = true
+        activeOAuthProvider = provider.id
+        errorMessage = nil
+        bannerMessage = nil
+        defer {
+            isBusy = false
+            activeOAuthProvider = nil
+        }
+
+        let cp = controlPlaneInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            if provider.id == "apple" && provider.nativeIos == true {
+                let cred = try await CloudOAuthCoordinator.shared.signInWithApple()
+                var body: [String: String] = [
+                    "idToken": cred.idToken,
+                    "authorizationCode": cred.authorizationCode,
+                    "rawNonce": cred.rawNonce,
+                    "deviceName": UIDevice.current.name,
+                    "intent": intent,
+                ]
+                if intent == "login" && !cp.isEmpty {
+                    body["controlPlaneUrl"] = cp
+                }
+                let res: MobileCloudVerifyResponse = try await LeverBridge.shared.request(
+                    "POST",
+                    path: "/native/cloud/oauth/apple/native",
+                    body: body
+                )
+                await finishOAuthSuccess(providerID: provider.id, intent: intent, res: res)
+                return
+            }
+
+            var startBody: [String: String] = [
+                "provider": provider.id,
+                "intent": intent,
+            ]
+            if intent == "login" && !cp.isEmpty {
+                startBody["controlPlaneUrl"] = cp
+            }
+            let started: MobileCloudOAuthStartResponse = try await LeverBridge.shared.request(
+                "POST",
+                path: "/native/cloud/oauth/start",
+                body: startBody
+            )
+            guard let authURL = URL(string: started.authUrl) else {
+                throw CloudOAuthError.invalidCallback(L("无效的授权链接", "Invalid authorization URL"))
+            }
+            let cb = try await CloudOAuthCoordinator.shared.runWebOAuth(authURL: authURL)
+            var exBody: [String: String] = [
+                "code": cb.code,
+                "loginId": cb.state ?? started.loginId,
+                "deviceName": UIDevice.current.name,
+            ]
+            if exBody["loginId"]?.isEmpty == true {
+                exBody["loginId"] = started.loginId
+            }
+            let res: MobileCloudVerifyResponse = try await LeverBridge.shared.request(
+                "POST",
+                path: "/native/cloud/oauth/exchange",
+                body: exBody
+            )
+            await finishOAuthSuccess(providerID: provider.id, intent: intent, res: res)
+        } catch is CancellationError {
+            // User dismissed the system sign-in sheet; no error toast needed.
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    @MainActor
+    private func finishOAuthSuccess(providerID: String, intent: String, res: MobileCloudVerifyResponse) async {
+        if intent == "link" {
+            bannerMessage = L("已关联 \(Self.providerDisplayName(providerID)) 登录", "Linked \(Self.providerDisplayName(providerID))")
+            Haptics.success()
+            await loadAll()
+            return
+        }
+        if let rk = res.recoveryKey, !rk.isEmpty {
+            recoveryKeyBanner = rk
+        }
+        bannerMessage = L("已登录 Lever Cloud", "Signed in to Lever Cloud")
+        Haptics.success()
+        await loadAll()
+        await store.reloadAfterCloudOrRelayChange()
+        if dismissOnPair && store.isPaired && recoveryKeyBanner.isEmpty {
+            dismiss()
+        }
+    }
+
+    @MainActor
+    private func unlinkIdentity(_ provider: String) async {
+        isBusy = true
+        errorMessage = nil
+        bannerMessage = nil
+        defer { isBusy = false }
+        do {
+            try await LeverBridge.shared.requestVoid("DELETE", path: "/native/cloud/identities/\(provider)")
+            bannerMessage = L("已解绑 \(Self.providerDisplayName(provider)) 登录", "Unlinked \(Self.providerDisplayName(provider))")
+            Haptics.light()
+            await loadAll()
         } catch {
             errorMessage = error.localizedDescription
         }

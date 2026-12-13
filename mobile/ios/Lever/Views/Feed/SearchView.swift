@@ -196,7 +196,7 @@ struct SearchView: View {
         self.onOpenChat = onOpenChat
         self.onOpenTopic = onOpenTopic
         _selectedDeviceId = State(initialValue: initialDeviceId)
-        _expandedHeaderHeight = State(initialValue: store.hostDevices.count > 1 ? 105 : 58)
+        _expandedHeaderHeight = State(initialValue: 58)
     }
 
     private var hasMultipleDevices: Bool {
@@ -387,6 +387,9 @@ struct SearchView: View {
                         .glassEffect(.regular.interactive(), in: Capsule())
                         .glassEffectID("searchBar", in: glassMorphNamespace)
 
+                    if isExpanded && hasMultipleDevices {
+                        FeedDeviceMenu(hosts: store.hostDevices, selectedDeviceId: $selectedDeviceId)
+                    }
                     if isExpanded {
                         Button {
                             Haptics.light()
@@ -406,13 +409,6 @@ struct SearchView: View {
                     }
                 }
             }
-
-            if hasMultipleDevices {
-                DeviceFilterStrip(
-                    hosts: store.hostDevices,
-                    selectedDeviceId: $selectedDeviceId
-                )
-            }
         }
         .padding(.horizontal, 16)
         .padding(.top, 8)
@@ -427,6 +423,9 @@ struct SearchView: View {
                     .frame(height: 40)
                     .background(LeverTheme.surfaceInset, in: Capsule())
 
+                if isExpanded && hasMultipleDevices {
+                    FeedDeviceMenu(hosts: store.hostDevices, selectedDeviceId: $selectedDeviceId)
+                }
                 Button {
                     Haptics.light()
                     presentation.close()
@@ -458,13 +457,6 @@ struct SearchView: View {
                             cancelButtonWidth = width
                         }
                     }
-            }
-
-            if hasMultipleDevices {
-                DeviceFilterStrip(
-                    hosts: store.hostDevices,
-                    selectedDeviceId: $selectedDeviceId
-                )
             }
         }
         .padding(.horizontal, 16)
