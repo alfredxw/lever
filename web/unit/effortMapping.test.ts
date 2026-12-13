@@ -126,6 +126,27 @@ test("ultra stays separate as an explicit multi-agent tier and steps down to sta
   );
 });
 
+test("persistent is opt-in and never substitutes for ultra", () => {
+  const astra = { ...gpt, efforts: [...gpt.efforts, "persistent"] };
+  const source = { effort: "persistent", efforts: astra.efforts };
+  assert.equal(resolveEffort(source, astra), "persistent");
+  assert.equal(resolveEffort(source, gpt), "max");
+  assert.equal(resolveEffort(source, neon), "xhigh");
+  assert.equal(resolveEffort("ultra", astra), "ultra");
+  assert.equal(
+    resolveEffort("ultra", { ...gpt, efforts: ["high", "persistent"] }),
+    "high",
+  );
+  assert.equal(
+    resolveEffort({ effort: "high", efforts: carbon.efforts }, astra),
+    "max",
+  );
+  assert.equal(
+    resolveEffort({ effort: "max", efforts: astra.efforts }, neon),
+    "xhigh",
+  );
+});
+
 test("non-ceiling standard efforts preserve their level without spurious escalation or drop", () => {
   // Low and medium stay low and medium even when minimal/off exist on target.
   assert.equal(

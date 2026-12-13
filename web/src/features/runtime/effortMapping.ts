@@ -6,7 +6,7 @@ export type EffortSource = {
 };
 
 const offEfforts = new Set(["off", "none"]);
-const superEfforts = new Set(["ultra"]);
+const specialEfforts = new Set(["ultra", "persistent"]);
 const defaultEfforts = new Set(["default"]);
 const standardRank = [
   "minimal",
@@ -30,8 +30,8 @@ function isOff(value: string): boolean {
   return offEfforts.has(normalizeEffortKey(value));
 }
 
-function isSuper(value: string): boolean {
-  return superEfforts.has(normalizeEffortKey(value));
+function isSpecial(value: string): boolean {
+  return specialEfforts.has(normalizeEffortKey(value));
 }
 
 function isDefaultOption(value: string): boolean {
@@ -45,10 +45,10 @@ function rankOf(value: string): number {
 }
 
 // Standard single-agent effort scale ordered from lowest to highest, excluding
-// explicit off/none switches, runtime-default placeholders, and multi-agent ultra.
+// explicit off/none switches, runtime-default placeholders, and special modes.
 function standardScale(efforts: readonly string[]): string[] {
   const items = efforts.filter(
-    (effort) => !isOff(effort) && !isSuper(effort) && !isDefaultOption(effort),
+    (effort) => !isOff(effort) && !isSpecial(effort) && !isDefaultOption(effort),
   );
   if (items.length > 1 && items.every((effort) => rankOf(effort) >= 0)) {
     return [...items].sort((a, b) => rankOf(a) - rankOf(b));
@@ -61,7 +61,7 @@ export function isMeaningfulEffortSource(
   efforts?: readonly string[],
 ): boolean {
   if (!effort) return false;
-  if (isOff(effort) || isSuper(effort)) return true;
+  if (isOff(effort) || isSpecial(effort)) return true;
   if (!efforts || efforts.length === 0) return true;
   return efforts.length >= 2;
 }
@@ -70,8 +70,8 @@ export function isMeaningfulEffortSource(
  * Maps a user's current effort habit onto a target model's effort scale.
  *
  * Models name their highest single-agent reasoning tier differently (e.g.
- * Carbon tops out at `high`, Neon at `xhigh`, GPT/Opus at `max` with multi-agent
- * `ultra` kept separate above the standard ceiling). Switching from a model's
+ * Carbon tops out at `high`, Neon at `xhigh`, GPT/Opus at `max` with `ultra` and
+ * `persistent` kept separate). Switching from a model's
  * standard ceiling therefore maps to the target model's standard ceiling rather
  * than matching literally by name.
  */
@@ -106,14 +106,11 @@ export function resolveEffort(
     return targetStandard[0] ?? target.efforts[0];
   }
 
-  if (isSuper(sourceEffort)) {
+  if (isSpecial(sourceEffort)) {
     const exact = target.efforts.find(
       (effort) => normalizeEffortKey(effort) === sourceKey,
     );
-    if (exact) return exact;
-    const anySuper = target.efforts.find(isSuper);
-    if (anySuper) return anySuper;
-    return targetCeiling;
+    return exact ?? targetCeiling;
   }
 
   if (target.efforts.length === 1) return target.efforts[0];
