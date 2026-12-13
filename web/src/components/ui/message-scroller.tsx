@@ -760,6 +760,12 @@ export function MessageTimeline<Item>({
           }
           if (el.scrollHeight - el.clientHeight - el.scrollTop > 2) {
             scrollToEndNowRef.current("instant");
+          } else {
+            stickingToEndRef.current = false;
+            lastScrollMetricsRef.current = {
+              top: el.scrollTop,
+              height: el.scrollHeight,
+            };
           }
         });
         return () => cancelAnimationFrame(frameId);
@@ -934,10 +940,7 @@ export function MessageTimeline<Item>({
         }}
         onScroll={({ currentTarget }) => {
           const rectHeight = list.scrollRect?.height ?? 0;
-          const top =
-            list.scrollOffset !== null
-              ? list.scrollOffset
-              : currentTarget.scrollTop;
+          const top = currentTarget.scrollTop;
           const height =
             rectHeight > 0 ? list.getTotalSize() : currentTarget.scrollHeight;
           const clientHeight =

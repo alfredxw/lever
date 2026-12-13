@@ -16,6 +16,12 @@ async function tabTitles(strip: Locator) {
     .evaluateAll((nodes) => nodes.map((node) => node.textContent?.trim() ?? ""));
 }
 
+async function visibleTabBox(strip: Locator, title: string) {
+  const tab = strip.locator(".workspace-tab", { hasText: title });
+  await tab.scrollIntoViewIfNeeded();
+  return (await tab.boundingBox())!;
+}
+
 async function moveToTabMenu(strip: Locator, title: string, itemLabel: string, page: Page) {
   await strip.getByRole("tab", { name: title, exact: true }).click({ button: "right" });
   await page.getByRole("menuitem", { name: itemLabel, exact: true }).click();
@@ -188,9 +194,7 @@ test("workspace tabs follow the pointer in both panes and drag accurately across
     .toEqual(["文件", "配置", "终端", "笔记"]);
 
   // 4. Drag from side into the now-empty main pane.
-  const movedConfigBox = (await sideStrip
-    .locator(".workspace-tab", { hasText: "配置" })
-    .boundingBox())!;
+  const movedConfigBox = await visibleTabBox(sideStrip, "配置");
   const mainStripBox = (await mainStrip.boundingBox())!;
   await page.mouse.move(
     movedConfigBox.x + movedConfigBox.width / 2,
@@ -208,9 +212,7 @@ test("workspace tabs follow the pointer in both panes and drag accurately across
 
   // 5. Drag from side onto main's toolbar shortcut zone to append after main's tab,
   //    then drag into the middle before main's second tab.
-  const movedNotesBox = (await sideStrip
-    .locator(".workspace-tab", { hasText: "笔记" })
-    .boundingBox())!;
+  const movedNotesBox = await visibleTabBox(sideStrip, "笔记");
   await page.mouse.move(
     movedNotesBox.x + movedNotesBox.width / 2,
     movedNotesBox.y + movedNotesBox.height / 2,
@@ -225,12 +227,8 @@ test("workspace tabs follow the pointer in both panes and drag accurately across
   await expect.poll(() => tabTitles(mainStrip)).toEqual(["配置", "笔记"]);
   await expect.poll(() => tabTitles(sideStrip)).toEqual(["文件", "终端"]);
 
-  const movedTerminalBox = (await sideStrip
-    .locator(".workspace-tab", { hasText: "终端" })
-    .boundingBox())!;
-  const mainSecondBox = (await mainStrip
-    .locator(".workspace-tab", { hasText: "笔记" })
-    .boundingBox())!;
+  const movedTerminalBox = await visibleTabBox(sideStrip, "终端");
+  const mainSecondBox = await visibleTabBox(mainStrip, "笔记");
   await page.mouse.move(
     movedTerminalBox.x + movedTerminalBox.width / 2,
     movedTerminalBox.y + movedTerminalBox.height / 2,
@@ -246,9 +244,7 @@ test("workspace tabs follow the pointer in both panes and drag accurately across
   await expect.poll(() => tabTitles(sideStrip)).toEqual(["文件"]);
 
   // 6. Drag from side across into main and cancel with Escape restores order.
-  const lastSideBox = (await sideStrip
-    .locator(".workspace-tab", { hasText: "文件" })
-    .boundingBox())!;
+  const lastSideBox = await visibleTabBox(sideStrip, "文件");
   await page.mouse.move(
     lastSideBox.x + lastSideBox.width / 2,
     lastSideBox.y + lastSideBox.height / 2,

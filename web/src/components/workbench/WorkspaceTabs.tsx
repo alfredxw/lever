@@ -45,7 +45,7 @@ import {
   X,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { queryClient } from "@/api/client";
+import { useQueryClient } from "@tanstack/react-query";
 import type { Agent, Overview } from "@/api/types.gen";
 import { AgentAvatar } from "@/features/agents/AgentAvatar";
 import { PluginViewIcon } from "@/features/plugins/views/PluginViewIcon";
@@ -411,6 +411,7 @@ const SortableTab = memo(function SortableTab({
   onKeyDown: (event: KeyboardEvent<HTMLButtonElement>, index: number) => void;
 }) {
   const { t } = useTranslation();
+  const queryClient = useQueryClient();
   const [menu, setMenu] = useState<MenuAnchor>();
   const [renaming, setRenaming] = useState<RenameTarget>();
   const [addingToNote, setAddingToNote] = useState<AddToNoteTarget>();
@@ -593,6 +594,7 @@ const SortableTab = memo(function SortableTab({
           onClick={() => onSelect(tab.id)}
           onDoubleClick={preview ? () => onKeep(tab.id) : undefined}
           onPointerDown={(event) => {
+            listeners?.onPointerDown?.(event);
             if (!drag && event.button === 0) onPrefetch?.(tab.id);
           }}
           onPointerEnter={() => {
