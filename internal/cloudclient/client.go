@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -154,6 +155,64 @@ type DevicesResult struct {
 	Devices       []Device `json:"devices"`
 }
 
+type AuthProviderInfo struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	WebFlow   bool   `json:"webFlow"`
+	NativeIOS bool   `json:"nativeIos"`
+}
+
+type AuthProvidersResult struct {
+	EmailOTP bool               `json:"emailOtp"`
+	OAuth    []AuthProviderInfo `json:"oauth"`
+}
+
+type AuthIdentity struct {
+	Provider  string    `json:"provider"`
+	Email     string    `json:"email,omitempty"`
+	CreatedAt time.Time `json:"createdAt"`
+}
+
+type OAuthStartInput struct {
+	ClientType    string `json:"clientType"`
+	HandoffMode   string `json:"handoffMode,omitempty"`
+	ReturnURL     string `json:"returnUrl,omitempty"`
+	CodeChallenge string `json:"codeChallenge,omitempty"`
+	Intent        string `json:"intent,omitempty"`
+}
+
+type OAuthStartResult struct {
+	LoginID     string    `json:"loginId"`
+	Provider    string    `json:"provider"`
+	AuthURL     string    `json:"authUrl"`
+	HandoffMode string    `json:"handoffMode"`
+	PollSecret  string    `json:"pollSecret,omitempty"`
+	ExpiresAt   time.Time `json:"expiresAt"`
+}
+
+type OAuthCompletionResult struct {
+	Status       string         `json:"status"` // pending | completed | failed | expired
+	Intent       string         `json:"intent,omitempty"`
+	Provider     string         `json:"provider,omitempty"`
+	Email        string         `json:"email,omitempty"`
+	Error        string         `json:"error,omitempty"`
+	Account      *Account       `json:"account,omitempty"`
+	Session      *SessionTokens `json:"session,omitempty"`
+	Entitlements *Entitlements  `json:"entitlements,omitempty"`
+}
+
+// NewPKCE generates an RFC 7636 S256 PKCE (verifier, challenge) pair.
+func NewPKCE() (verifier, challenge string, err error) {
+	var raw [32]byte
+	if _, err = rand.Read(raw[:]); err != nil {
+		return "", "", err
+	}
+	verifier = base64.RawURLEncoding.EncodeToString(raw[:])
+	sum := sha256.Sum256([]byte(verifier))
+	challenge = base64.RawURLEncoding.EncodeToString(sum[:])
+	return verifier, challenge, nil
+}
+
 // Client talks to a Lever Cloud control plane instance.
 type Client struct {
 	BaseURL    string
@@ -163,6 +222,7 @@ type Client struct {
 	DevicePriv ed25519.PrivateKey
 
 	mu                sync.Mutex
+	refreshMu         sync.Mutex
 	AccessToken       string
 	RefreshToken      string
 	OnTokensRefreshed func(Account, SessionTokens)
@@ -292,21 +352,42 @@ func (c *Client) do(ctx context.Context, method, path string, body any, out any,
 			return err
 		}
 	}
+	var usedAccess string
+	if auth {
+		usedAccess, _ = c.tokens()
+	}
 	err := c.doOnce(ctx, method, path, raw, out, auth, pop)
 	var apiErr *APIError
 	if auth && errors.As(err, &apiErr) && apiErr.Status == http.StatusUnauthorized {
-		_, refreshTok := c.tokens()
-		if refreshTok != "" {
-			if acc, toks, rerr := c.Refresh(ctx, refreshTok); rerr == nil {
-				c.SetTokens(toks.AccessToken, toks.RefreshToken)
-				if c.OnTokensRefreshed != nil {
-					c.OnTokensRefreshed(acc, toks)
-				}
-				return c.doOnce(ctx, method, path, raw, out, auth, pop)
-			}
+		if c.refreshIfStale(ctx, usedAccess) {
+			return c.doOnce(ctx, method, path, raw, out, auth, pop)
 		}
 	}
 	return err
+}
+
+// refreshIfStale serializes concurrent 401 session refreshes on this Client so
+// rotating refresh tokens are never submitted twice in parallel.
+func (c *Client) refreshIfStale(ctx context.Context, failedAccess string) bool {
+	c.refreshMu.Lock()
+	defer c.refreshMu.Unlock()
+
+	curAccess, curRefresh := c.tokens()
+	if curAccess != "" && curAccess != failedAccess {
+		return true
+	}
+	if curRefresh == "" {
+		return false
+	}
+	acc, toks, err := c.Refresh(ctx, curRefresh)
+	if err != nil {
+		return false
+	}
+	c.SetTokens(toks.AccessToken, toks.RefreshToken)
+	if c.OnTokensRefreshed != nil {
+		c.OnTokensRefreshed(acc, toks)
+	}
+	return true
 }
 
 func (c *Client) doOnce(ctx context.Context, method, path string, raw []byte, out any, auth, pop bool) error {
@@ -389,6 +470,79 @@ func (c *Client) EmailVerify(ctx context.Context, email, code string) (AuthResul
 		c.SetTokens(out.Session.AccessToken, out.Session.RefreshToken)
 	}
 	return out, err
+}
+
+func (c *Client) AuthProviders(ctx context.Context) (AuthProvidersResult, error) {
+	var out AuthProvidersResult
+	err := c.do(ctx, http.MethodGet, "/v1/auth/providers", nil, &out, false, false)
+	var apiErr *APIError
+	if errors.As(err, &apiErr) && apiErr.Status == http.StatusNotFound {
+		// Backward-compatible degradation against older control planes.
+		return AuthProvidersResult{EmailOTP: true, OAuth: []AuthProviderInfo{}}, nil
+	}
+	return out, err
+}
+
+func (c *Client) OAuthStart(ctx context.Context, provider string, in OAuthStartInput) (OAuthStartResult, error) {
+	var out OAuthStartResult
+	auth := strings.EqualFold(strings.TrimSpace(in.Intent), "link")
+	err := c.do(ctx, http.MethodPost, "/v1/auth/oauth/"+url.PathEscape(strings.ToLower(strings.TrimSpace(provider)))+"/start", in, &out, auth, false)
+	return out, err
+}
+
+func (c *Client) OAuthPoll(ctx context.Context, loginID, pollSecret, codeVerifier string) (OAuthCompletionResult, error) {
+	var out OAuthCompletionResult
+	err := c.do(ctx, http.MethodPost, "/v1/auth/oauth/poll", map[string]string{
+		"loginId":      strings.TrimSpace(loginID),
+		"pollSecret":   strings.TrimSpace(pollSecret),
+		"codeVerifier": strings.TrimSpace(codeVerifier),
+	}, &out, false, false)
+	if err == nil && out.Status == "completed" && out.Intent != "link" && out.Session != nil {
+		c.SetTokens(out.Session.AccessToken, out.Session.RefreshToken)
+	}
+	return out, err
+}
+
+func (c *Client) OAuthExchange(ctx context.Context, code, codeVerifier string) (OAuthCompletionResult, error) {
+	var out OAuthCompletionResult
+	err := c.do(ctx, http.MethodPost, "/v1/auth/oauth/exchange", map[string]string{
+		"code":         strings.TrimSpace(code),
+		"codeVerifier": strings.TrimSpace(codeVerifier),
+	}, &out, false, false)
+	if err == nil && out.Intent != "link" && out.Session != nil {
+		c.SetTokens(out.Session.AccessToken, out.Session.RefreshToken)
+	}
+	return out, err
+}
+
+func (c *Client) OAuthAppleNative(ctx context.Context, idToken, authorizationCode, rawNonce, intent string) (AuthResult, error) {
+	var out AuthResult
+	isLink := strings.EqualFold(strings.TrimSpace(intent), "link")
+	payload := map[string]string{
+		"idToken":           strings.TrimSpace(idToken),
+		"authorizationCode": strings.TrimSpace(authorizationCode),
+		"rawNonce":          strings.TrimSpace(rawNonce),
+	}
+	if isLink {
+		payload["intent"] = "link"
+	}
+	err := c.do(ctx, http.MethodPost, "/v1/auth/oauth/apple/native", payload, &out, isLink, false)
+	if err == nil && !isLink && out.Session.AccessToken != "" {
+		c.SetTokens(out.Session.AccessToken, out.Session.RefreshToken)
+	}
+	return out, err
+}
+
+func (c *Client) ListIdentities(ctx context.Context) ([]AuthIdentity, error) {
+	var out struct {
+		Identities []AuthIdentity `json:"identities"`
+	}
+	err := c.do(ctx, http.MethodGet, "/v1/auth/identities", nil, &out, true, false)
+	return out.Identities, err
+}
+
+func (c *Client) UnlinkIdentity(ctx context.Context, provider string) error {
+	return c.do(ctx, http.MethodDelete, "/v1/auth/identities/"+url.PathEscape(strings.ToLower(strings.TrimSpace(provider))), nil, nil, true, false)
 }
 
 func (c *Client) Refresh(ctx context.Context, refreshToken string) (Account, SessionTokens, error) {

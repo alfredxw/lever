@@ -94,9 +94,10 @@ type CloudStatus struct {
 	RelayID         string                    `json:"relayId,omitempty"`
 	RelayEndpoint   string                    `json:"relayEndpoint,omitempty"`
 	Error           string                    `json:"error,omitempty"`
-	PolicyVersion   int64                     `json:"policyVersion,omitempty"`
-	Entitlements    *cloudclient.Entitlements `json:"entitlements,omitempty"`
-	Devices         []CloudDeviceView         `json:"devices,omitempty"`
+	PolicyVersion   int64                      `json:"policyVersion,omitempty"`
+	Entitlements    *cloudclient.Entitlements  `json:"entitlements,omitempty"`
+	Devices         []CloudDeviceView          `json:"devices,omitempty"`
+	Identities      []cloudclient.AuthIdentity `json:"identities,omitempty"`
 }
 
 // CloudDeviceView augments a cloud device record with local endorsement verification.
@@ -146,6 +147,12 @@ type relayCloudManager struct {
 	wakeCh     chan struct{}
 	httpClient *http.Client
 
+	cloudCfgMu    sync.Mutex
+	cloudCliMu    sync.Mutex
+	cloudCli      *cloudclient.Client
+	cloudCliBase  string
+	cloudCliDevID string
+
 	mu               sync.RWMutex
 	standaloneOnline bool
 	standaloneTrans  string
@@ -158,7 +165,34 @@ type relayCloudManager struct {
 	cloudErr           string
 	verifiedDevices    map[string]cloudclient.Device
 	cloudHostIDs       map[string]bool
-	lastEntitlements *cloudclient.Entitlements
+	lastEntitlements   *cloudclient.Entitlements
+}
+
+// cloudTunnelSpec captures only the CloudConfig fields that change the
+// host<->relay tunnel topology. Volatile fields like rotated access/refresh
+// tokens, policyVersion, or endorsement flags must never tear down an active tunnel.
+type cloudTunnelSpec struct {
+	Enabled         bool
+	SignedIn        bool
+	Registered      bool
+	ControlPlaneURL string
+	AccountID       string
+	PreferredRegion string
+	CustomRelayURL  string
+	RelayTLSPin     string
+}
+
+func tunnelSpecForCloud(cfg CloudConfig) cloudTunnelSpec {
+	return cloudTunnelSpec{
+		Enabled:         cfg.Enabled,
+		SignedIn:        cfg.AccessToken != "",
+		Registered:      cfg.Registered,
+		ControlPlaneURL: cfg.ControlPlaneURL,
+		AccountID:       cfg.AccountID,
+		PreferredRegion: cfg.PreferredRegion,
+		CustomRelayURL:  cfg.CustomRelayURL,
+		RelayTLSPin:     cfg.RelayTLSPin,
+	}
 }
 
 func newRelayCloudManager(h *Host) *relayCloudManager {
@@ -224,7 +258,7 @@ func (m *relayCloudManager) saveRelayConfig(ctx context.Context, cfg RelayConfig
 	return err
 }
 
-func (m *relayCloudManager) loadCloudConfig(ctx context.Context) CloudConfig {
+func (m *relayCloudManager) loadCloudConfigLocked(ctx context.Context) CloudConfig {
 	var raw string
 	cfg := CloudConfig{ControlPlaneURL: defaultCloudControlPlaneURL}
 	if err := m.host.App.Store.DB.QueryRowContext(ctx, "SELECT value FROM settings WHERE key=?", cloudConfigSettingKey).Scan(&raw); err == nil && raw != "" {
@@ -236,17 +270,49 @@ func (m *relayCloudManager) loadCloudConfig(ctx context.Context) CloudConfig {
 	return cfg
 }
 
-func (m *relayCloudManager) saveCloudConfig(ctx context.Context, cfg CloudConfig) error {
+func (m *relayCloudManager) loadCloudConfig(ctx context.Context) CloudConfig {
+	m.cloudCfgMu.Lock()
+	defer m.cloudCfgMu.Unlock()
+	return m.loadCloudConfigLocked(ctx)
+}
+
+func (m *relayCloudManager) persistCloudConfigLocked(ctx context.Context, cfg CloudConfig) error {
 	cfg.ControlPlaneURL = strings.TrimRight(strings.TrimSpace(cfg.ControlPlaneURL), "/")
 	if cfg.ControlPlaneURL == "" {
 		cfg.ControlPlaneURL = defaultCloudControlPlaneURL
 	}
-	err := m.host.App.Store.Write(ctx, func(tx *sql.Tx) error {
+	return m.host.App.Store.Write(ctx, func(tx *sql.Tx) error {
 		_, err := tx.Exec("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
 			cloudConfigSettingKey, store.JSON(cfg))
 		return err
 	})
+}
+
+func (m *relayCloudManager) syncCloudClientTokens(cfg CloudConfig) {
+	base := strings.TrimRight(strings.TrimSpace(cfg.ControlPlaneURL), "/")
+	if base == "" {
+		base = defaultCloudControlPlaneURL
+	}
+	m.cloudCliMu.Lock()
+	defer m.cloudCliMu.Unlock()
+	if m.cloudCli == nil {
+		return
+	}
+	if m.cloudCliBase != base || cfg.AccessToken == "" {
+		m.cloudCli = nil
+		m.cloudCliBase = ""
+		m.cloudCliDevID = ""
+		return
+	}
+	m.cloudCli.SetTokens(cfg.AccessToken, cfg.RefreshToken)
+}
+
+func (m *relayCloudManager) saveCloudConfig(ctx context.Context, cfg CloudConfig) error {
+	m.cloudCfgMu.Lock()
+	err := m.persistCloudConfigLocked(ctx, cfg)
+	m.cloudCfgMu.Unlock()
 	if err == nil {
+		m.syncCloudClientTokens(cfg)
 		m.wake()
 		m.host.wakeDirectPush()
 		m.host.reload()
@@ -254,30 +320,56 @@ func (m *relayCloudManager) saveCloudConfig(ctx context.Context, cfg CloudConfig
 	return err
 }
 
+// updateCloudConfigQuiet atomically mutates non-topology CloudConfig metadata
+// (such as refreshed tokens, pinned root key, endorsement status, or policyVersion)
+// without tearing down the live Cloud Relay tunnel or triggering host.reload().
+func (m *relayCloudManager) updateCloudConfigQuiet(ctx context.Context, mutate func(cfg *CloudConfig) bool) error {
+	m.cloudCfgMu.Lock()
+	defer m.cloudCfgMu.Unlock()
+	cur := m.loadCloudConfigLocked(ctx)
+	if !mutate(&cur) {
+		return nil
+	}
+	return m.persistCloudConfigLocked(ctx, cur)
+}
+
 func (m *relayCloudManager) cloudClientFor(ctx context.Context, cfg CloudConfig) (*cloudclient.Client, error) {
 	devID, priv, _, err := m.hostIdentity(ctx)
 	if err != nil {
 		return nil, err
 	}
+	base := strings.TrimRight(strings.TrimSpace(cfg.ControlPlaneURL), "/")
+	if base == "" {
+		base = defaultCloudControlPlaneURL
+	}
+	m.cloudCliMu.Lock()
+	defer m.cloudCliMu.Unlock()
+	if m.cloudCli != nil && m.cloudCliBase == base && m.cloudCliDevID == devID {
+		return m.cloudCli, nil
+	}
 	cli := &cloudclient.Client{
-		BaseURL:      cfg.ControlPlaneURL,
+		BaseURL:      base,
 		HTTPClient:   m.httpClient,
 		DeviceID:     devID,
 		DevicePriv:   priv,
 		AccessToken:  cfg.AccessToken,
 		RefreshToken: cfg.RefreshToken,
 		OnTokensRefreshed: func(acc cloudclient.Account, toks cloudclient.SessionTokens) {
-			cur := m.loadCloudConfig(m.host.ctx)
-			cur.AccessToken = toks.AccessToken
-			cur.RefreshToken = toks.RefreshToken
-			cur.AccessExpiresAt = toks.AccessExpiresAt
-			cur.RefreshExpiresAt = toks.RefreshExpiresAt
-			if acc.ID != "" {
-				cur.AccountID = acc.ID
-			}
-			_ = m.saveCloudConfig(m.host.ctx, cur)
+			_ = m.updateCloudConfigQuiet(m.host.ctx, func(cur *CloudConfig) bool {
+				cur.AccessToken = toks.AccessToken
+				cur.RefreshToken = toks.RefreshToken
+				cur.AccessExpiresAt = toks.AccessExpiresAt
+				cur.RefreshExpiresAt = toks.RefreshExpiresAt
+				if acc.ID != "" {
+					cur.AccountID = acc.ID
+				}
+				return true
+			})
 		},
 	}
+	m.cloudCli = cli
+	m.cloudCliBase = base
+	m.cloudCliDevID = devID
 	return cli, nil
 }
 
@@ -293,7 +385,7 @@ func (m *relayCloudManager) run() {
 		standaloneDone    chan struct{}
 
 		cloudRunning bool
-		cloudCfgJSON string
+		cloudSpec    cloudTunnelSpec
 		cloudCancel  context.CancelFunc
 		cloudDone    chan struct{}
 	)
@@ -318,7 +410,7 @@ func (m *relayCloudManager) run() {
 		cloudRunning = false
 		cloudCancel = nil
 		cloudDone = nil
-		cloudCfgJSON = ""
+		cloudSpec = cloudTunnelSpec{}
 		m.setCloudStatus(false, "", "", "", "")
 	}
 	defer func() {
@@ -352,22 +444,22 @@ func (m *relayCloudManager) run() {
 			m.setStandaloneStatus(false, "", "")
 		}
 
-		wantCloud := ccfg.Enabled && ccfg.AccessToken != "" && ccfg.Registered
-		nextCloudJSON := store.JSON(ccfg)
-		if cloudRunning && (!wantCloud || cloudCfgJSON != nextCloudJSON) {
+		nextSpec := tunnelSpecForCloud(ccfg)
+		wantCloud := nextSpec.Enabled && nextSpec.SignedIn && nextSpec.Registered
+		if cloudRunning && (!wantCloud || cloudSpec != nextSpec) {
 			stopCloud()
 		}
 		if wantCloud && !cloudRunning {
 			ctx, cancel := context.WithCancel(m.host.ctx)
 			done := make(chan struct{})
 			cloudRunning = true
-			cloudCfgJSON = nextCloudJSON
+			cloudSpec = nextSpec
 			cloudCancel = cancel
 			cloudDone = done
-			go func(cfg CloudConfig) {
+			go func() {
 				defer close(done)
-				m.runCloudLoop(ctx, cfg)
-			}(ccfg)
+				m.runCloudLoop(ctx)
+			}()
 		} else if !wantCloud {
 			m.setCloudStatus(false, "", "", "", "")
 		}
@@ -387,10 +479,13 @@ func (m *relayCloudManager) runStandaloneLoop(ctx context.Context, cfg RelayConf
 			m.setStandaloneStatus(false, "", "")
 			return
 		}
-		err := m.connectStandaloneOnce(ctx, cfg)
+		connectedAt, err := m.connectStandaloneOnce(ctx, cfg)
 		if ctx.Err() != nil {
 			m.setStandaloneStatus(false, "", "")
 			return
+		}
+		if !connectedAt.IsZero() && time.Since(connectedAt) >= 30*time.Second {
+			backoff = time.Second
 		}
 		if err != nil {
 			m.setStandaloneStatus(false, "", err.Error())
@@ -407,13 +502,13 @@ func (m *relayCloudManager) runStandaloneLoop(ctx context.Context, cfg RelayConf
 	}
 }
 
-func (m *relayCloudManager) connectStandaloneOnce(ctx context.Context, cfg RelayConfig) error {
+func (m *relayCloudManager) connectStandaloneOnce(ctx context.Context, cfg RelayConfig) (time.Time, error) {
 	devID, _, _, err := m.hostIdentity(ctx)
 	if err != nil {
-		return err
+		return time.Time{}, err
 	}
 	if _, _, err := m.host.ensureDirectScope(ctx, true); err != nil {
-		return err
+		return time.Time{}, err
 	}
 	var tlsCfg *tls.Config
 	if cfg.TLSPin != "" {
@@ -427,13 +522,17 @@ func (m *relayCloudManager) connectStandaloneOnce(ctx context.Context, cfg Relay
 		TLSConfig: tlsCfg,
 	})
 	if err != nil {
-		return err
+		return time.Time{}, err
 	}
 	defer hc.Close()
+	connectedAt := time.Now()
 	m.setStandaloneStatus(true, hc.Transport, "")
 
+	connCtx, connCancel := context.WithCancel(ctx)
+	defer connCancel()
+
 	drainFn := func() {
-		dCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		dCtx, cancel := context.WithTimeout(connCtx, 15*time.Second)
 		defer cancel()
 		m.drainDropbox(dCtx, cfg.Endpoint, cfg.TLSPin, cfg.Secret, devID)
 	}
@@ -441,24 +540,28 @@ func (m *relayCloudManager) connectStandaloneOnce(ctx context.Context, cfg Relay
 		go drainFn()
 	}
 
-	return m.serveHostConnOverLAN(ctx, hc, func(f relay.ControlFrame) {
+	return connectedAt, m.serveHostConnOverLAN(connCtx, hc, func(f relay.ControlFrame) {
 		if f.Type == "dropbox_notify" {
 			go drainFn()
 		}
 	})
 }
 
-func (m *relayCloudManager) runCloudLoop(ctx context.Context, cfg CloudConfig) {
+func (m *relayCloudManager) runCloudLoop(ctx context.Context) {
 	backoff := time.Second
 	for {
 		if ctx.Err() != nil {
 			m.setCloudStatus(false, "", "", "", "")
 			return
 		}
-		err := m.connectCloudOnce(ctx, cfg)
+		cfg := m.loadCloudConfig(ctx)
+		connectedAt, err := m.connectCloudOnce(ctx, cfg)
 		if ctx.Err() != nil {
 			m.setCloudStatus(false, "", "", "", "")
 			return
+		}
+		if !connectedAt.IsZero() && time.Since(connectedAt) >= 30*time.Second {
+			backoff = time.Second
 		}
 		if err != nil {
 			m.setCloudStatus(false, "", "", "", err.Error())
@@ -475,20 +578,20 @@ func (m *relayCloudManager) runCloudLoop(ctx context.Context, cfg CloudConfig) {
 	}
 }
 
-func (m *relayCloudManager) connectCloudOnce(ctx context.Context, cfg CloudConfig) error {
+func (m *relayCloudManager) connectCloudOnce(ctx context.Context, cfg CloudConfig) (time.Time, error) {
 	cli, err := m.cloudClientFor(ctx, cfg)
 	if err != nil {
-		return err
+		return time.Time{}, err
 	}
 	if _, _, err := m.host.ensureDirectScope(ctx, true); err != nil {
-		return err
+		return time.Time{}, err
 	}
 	// Sync and cryptographically verify account devices before accepting tunnels.
 	_, _ = m.SyncCloudDevices(ctx)
 
 	ticket, err := cli.MintHostTicket(ctx, cfg.PreferredRegion, "")
 	if err != nil {
-		return err
+		return time.Time{}, err
 	}
 	endpoint := strings.TrimRight(ticket.Relay.Endpoint, "/")
 	if cfg.CustomRelayURL != "" {
@@ -506,16 +609,20 @@ func (m *relayCloudManager) connectCloudOnce(ctx context.Context, cfg CloudConfi
 		TLSConfig: tlsCfg,
 	})
 	if err != nil {
-		return err
+		return time.Time{}, err
 	}
 	defer hc.Close()
+	connectedAt := time.Now()
+
+	connCtx, connCancel := context.WithCancel(ctx)
+	defer connCancel()
 
 	m.setCloudStatus(true, hc.Transport, ticket.Relay.ID, endpoint, "")
 	m.host.wakeDirectPush()
 
 	// Publish presence + live LAN hints so same-Wi-Fi devices upgrade directly.
 	pubPresence := func(online bool) {
-		pCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		pCtx, cancel := context.WithTimeout(connCtx, 5*time.Second)
 		defer cancel()
 		m.host.mu.Lock()
 		hints := append([]string(nil), m.host.lanAddrs...)
@@ -530,7 +637,7 @@ func (m *relayCloudManager) connectCloudOnce(ctx context.Context, cfg CloudConfi
 	}()
 
 	drainFn := func() {
-		dCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		dCtx, cancel := context.WithTimeout(connCtx, 15*time.Second)
 		defer cancel()
 		fresh, err := cli.MintHostTicket(dCtx, ticket.Relay.Region, ticket.Relay.ID)
 		if err != nil {
@@ -544,7 +651,7 @@ func (m *relayCloudManager) connectCloudOnce(ctx context.Context, cfg CloudConfi
 
 	// Event-driven pure-count Live Activity reporting (<400ms latency, 90s
 	// completion dwell, 45s keepalive while active) + periodic presence refresh.
-	hbCtx, hbCancel := context.WithCancel(ctx)
+	hbCtx, hbCancel := context.WithCancel(connCtx)
 	defer hbCancel()
 	go func() {
 		presenceTicker := time.NewTicker(2 * time.Minute)
@@ -592,7 +699,7 @@ func (m *relayCloudManager) connectCloudOnce(ctx context.Context, cfg CloudConfi
 		}
 	}()
 
-	return m.serveHostConnOverLAN(ctx, hc, func(f relay.ControlFrame) {
+	return connectedAt, m.serveHostConnOverLAN(connCtx, hc, func(f relay.ControlFrame) {
 		switch f.Type {
 		case "dropbox_notify":
 			go drainFn()
@@ -711,32 +818,46 @@ func (m *relayCloudManager) serveHostConnOverLAN(ctx context.Context, hc *relay.
 		serveErr <- httpSrv.Serve(tlsLn)
 	}()
 
-	// Demultiplex incoming Relay streams by protocol preamble:
+	// Demultiplex incoming Relay streams by protocol preamble asynchronously so
+	// one slow or aborted client stream can never stall Accept or kill the tunnel:
 	//   - "web-e2ee-v1" -> native WebCrypto / CryptoKit E2EE handler (Browser + iOS NSE)
 	//   - "mtls-v1" (or default) -> existing pinned Ed25519 TLS 1.3 ServeLAN server
 	demuxCtx, demuxCancel := context.WithCancel(ctx)
 	defer demuxCancel()
+	preambleSem := make(chan struct{}, 64)
 	webSem := make(chan struct{}, 64)
 	go func() {
 		for {
-			inc, err := hc.AcceptStream()
+			rawConn, err := hc.AcceptRawStream()
 			if err != nil {
 				_ = ln.Close()
 				return
 			}
-			if inc.Preamble.Protocol == relay.ProtocolWebE2EE {
-				select {
-				case webSem <- struct{}{}:
-					go func(stream relay.IncomingStream) {
-						defer func() { <-webSem }()
-						m.host.handleWebE2EEStream(demuxCtx, &stream)
-					}(inc)
-				default:
-					_ = inc.Conn.Close()
-				}
-				continue
+			select {
+			case preambleSem <- struct{}{}:
+				go func(c net.Conn) {
+					inc, err := relay.ReadIncomingStream(c)
+					<-preambleSem
+					if err != nil {
+						return
+					}
+					if inc.Preamble.Protocol == relay.ProtocolWebE2EE {
+						select {
+						case webSem <- struct{}{}:
+							go func(stream relay.IncomingStream) {
+								defer func() { <-webSem }()
+								m.host.handleWebE2EEStream(demuxCtx, &stream)
+							}(inc)
+						default:
+							_ = inc.Conn.Close()
+						}
+						return
+					}
+					ln.enqueue(inc.Conn)
+				}(rawConn)
+			default:
+				_ = rawConn.Close()
 			}
-			ln.enqueue(inc.Conn)
 		}
 	}()
 
@@ -783,10 +904,13 @@ func (h *Host) dialCustomPeer(ctx context.Context, hostID, addr string) (net.Con
 }
 
 func (m *relayCloudManager) dialPeerViaRelay(ctx context.Context, targetHostID string) (net.Conn, error) {
+	var cloudErr error
 	ccfg := m.loadCloudConfig(ctx)
 	if ccfg.Enabled && ccfg.AccessToken != "" && ccfg.Registered {
 		cli, err := m.cloudClientFor(ctx, ccfg)
-		if err == nil {
+		if err != nil {
+			cloudErr = err
+		} else {
 			ct, err := cli.MintConnectTicket(ctx, targetHostID, relay.ProtocolMTLS)
 			if err == nil {
 				endpoint := strings.TrimRight(ct.Relay.Endpoint, "/")
@@ -807,6 +931,7 @@ func (m *relayCloudManager) dialPeerViaRelay(ctx context.Context, targetHostID s
 					TLSConfig:    tlsCfg,
 				})
 			}
+			cloudErr = err
 			// If cloud ticket minting failed because target is not a cloud host, fall through to standalone.
 			var apiErr *cloudclient.APIError
 			if !errors.As(err, &apiErr) || apiErr.Status != http.StatusNotFound {
@@ -836,6 +961,9 @@ func (m *relayCloudManager) dialPeerViaRelay(ctx context.Context, targetHostID s
 			Protocol:     relay.ProtocolMTLS,
 			TLSConfig:    tlsCfg,
 		})
+	}
+	if cloudErr != nil {
+		return nil, cloudErr
 	}
 	return nil, errors.New("no cloud or standalone relay is configured")
 }
@@ -885,30 +1013,42 @@ func (m *relayCloudManager) SyncCloudDevices(ctx context.Context) ([]CloudDevice
 	pinnedRoot := ed25519.PublicKey(cfg.PinnedRootPub)
 	verified := cloudclient.VerifyEndorsementChain(cfg.AccountID, res.Devices, pinnedRoot, time.Now().UTC())
 
-	// Pin root public key on first verified sync so cloud DB compromise cannot swap root.
-	cfgDirty := false
+	// Pin root public key and sync endorsement/policy metadata quietly so routine
+	// sync never tears down the active Cloud Relay tunnel or overwrites rotated tokens.
+	var newRootPub []byte
 	if len(cfg.PinnedRootPub) != ed25519.PublicKeySize {
 		for _, d := range verified {
 			if d.IsRoot && len(d.PublicKey) == ed25519.PublicKeySize {
-				cfg.PinnedRootPub = append([]byte(nil), d.PublicKey...)
-				cfgDirty = true
+				newRootPub = append([]byte(nil), d.PublicKey...)
 				break
 			}
 		}
 	}
-	if me, ok := verified[cli.DeviceID]; ok {
-		if !cfg.Endorsed || cfg.IsRoot != me.IsRoot {
-			cfg.Endorsed = true
-			cfg.IsRoot = me.IsRoot
-			cfgDirty = true
+	me, meVerified := verified[cli.DeviceID]
+	becameEndorsed := false
+	_ = m.updateCloudConfigQuiet(ctx, func(cur *CloudConfig) bool {
+		dirty := false
+		if len(cur.PinnedRootPub) != ed25519.PublicKeySize && len(newRootPub) == ed25519.PublicKeySize {
+			cur.PinnedRootPub = newRootPub
+			dirty = true
 		}
-	}
-	if res.PolicyVersion > cfg.PolicyVersion {
-		cfg.PolicyVersion = res.PolicyVersion
-		cfgDirty = true
-	}
-	if cfgDirty {
-		_ = m.saveCloudConfig(ctx, cfg)
+		if meVerified && (!cur.Endorsed || cur.IsRoot != me.IsRoot) {
+			if !cur.Endorsed {
+				becameEndorsed = true
+			}
+			cur.Endorsed = true
+			cur.IsRoot = me.IsRoot
+			dirty = true
+		}
+		if res.PolicyVersion > cur.PolicyVersion {
+			cur.PolicyVersion = res.PolicyVersion
+			dirty = true
+		}
+		cfg = *cur
+		return dirty
+	})
+	if becameEndorsed {
+		m.host.wakeDirectPush()
 	}
 
 	hostIDs := map[string]bool{}
@@ -1420,6 +1560,9 @@ func (m *relayCloudManager) CloudStatus(ctx context.Context) CloudStatus {
 				st.Endorsed = cfg.Endorsed
 				st.IsRoot = cfg.IsRoot
 				st.PolicyVersion = cfg.PolicyVersion
+			}
+			if ids, err := cli.ListIdentities(ctx); err == nil {
+				st.Identities = ids
 			}
 		}
 	}

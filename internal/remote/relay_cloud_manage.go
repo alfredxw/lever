@@ -84,6 +84,163 @@ func (h *Host) manageRelayCloud(ctx context.Context, in Management) (any, error)
 	case "cloud_status":
 		return m.CloudStatus(ctx), nil
 
+	case "cloud_providers":
+		cfg := m.loadCloudConfig(ctx)
+		if strings.TrimSpace(cin.ControlPlaneURL) != "" {
+			cfg.ControlPlaneURL = strings.TrimRight(strings.TrimSpace(cin.ControlPlaneURL), "/")
+		}
+		cli, err := m.cloudClientFor(ctx, cfg)
+		if err != nil {
+			return nil, err
+		}
+		res, err := cli.AuthProviders(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return res, nil
+
+	case "cloud_oauth_start":
+		provider := strings.ToLower(strings.TrimSpace(cin.Provider))
+		if provider == "" {
+			return nil, errors.New("provider is required")
+		}
+		intent := strings.ToLower(strings.TrimSpace(cin.Intent))
+		if intent == "" {
+			intent = "login"
+		}
+		cfg := m.loadCloudConfig(ctx)
+		if intent == "link" {
+			if cfg.AccessToken == "" || cfg.AccountID == "" {
+				return nil, errors.New("sign in to Lever Cloud first")
+			}
+		} else if strings.TrimSpace(cin.ControlPlaneURL) != "" {
+			cfg.ControlPlaneURL = strings.TrimRight(strings.TrimSpace(cin.ControlPlaneURL), "/")
+			if err := m.saveCloudConfig(ctx, cfg); err != nil {
+				return nil, err
+			}
+		}
+		cli, err := m.cloudClientFor(ctx, cfg)
+		if err != nil {
+			return nil, err
+		}
+		verifier, challenge, err := cloudclient.NewPKCE()
+		if err != nil {
+			return nil, err
+		}
+		clientType := strings.ToLower(strings.TrimSpace(cin.ClientType))
+		if clientType == "" {
+			clientType = "desktop"
+		}
+		started, err := cli.OAuthStart(ctx, provider, cloudclient.OAuthStartInput{
+			ClientType:    clientType,
+			HandoffMode:   "poll",
+			CodeChallenge: challenge,
+			Intent:        intent,
+		})
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"loginId":         started.LoginID,
+			"provider":        started.Provider,
+			"authUrl":         started.AuthURL,
+			"pollSecret":      started.PollSecret,
+			"codeVerifier":    verifier,
+			"intent":          intent,
+			"expiresAt":       started.ExpiresAt,
+			"controlPlaneUrl": cfg.ControlPlaneURL,
+		}, nil
+
+	case "cloud_oauth_poll":
+		loginID := strings.TrimSpace(cin.LoginID)
+		pollSecret := strings.TrimSpace(cin.PollSecret)
+		if loginID == "" || pollSecret == "" {
+			return nil, errors.New("loginId and pollSecret are required")
+		}
+		cfg := m.loadCloudConfig(ctx)
+		if strings.TrimSpace(cin.ControlPlaneURL) != "" {
+			cfg.ControlPlaneURL = strings.TrimRight(strings.TrimSpace(cin.ControlPlaneURL), "/")
+		}
+		cli, err := m.cloudClientFor(ctx, cfg)
+		if err != nil {
+			return nil, err
+		}
+		polled, err := cli.OAuthPoll(ctx, loginID, pollSecret, cin.CodeVerifier)
+		if err != nil {
+			return nil, err
+		}
+		if polled.Status != "completed" {
+			return polled, nil
+		}
+		if polled.Intent == "link" {
+			return map[string]any{
+				"status":   "completed",
+				"intent":   "link",
+				"provider": polled.Provider,
+				"email":    polled.Email,
+				"cloud":    m.CloudStatus(ctx),
+			}, nil
+		}
+		if polled.Account == nil || polled.Session == nil {
+			return nil, errors.New("oauth response missing account or session")
+		}
+		authRes := cloudclient.AuthResult{
+			Account: *polled.Account,
+			Session: *polled.Session,
+		}
+		if polled.Entitlements != nil {
+			authRes.Entitlements = *polled.Entitlements
+		}
+		out, err := m.completeCloudSignIn(ctx, cfg, cli, cin, authRes)
+		if err != nil {
+			return nil, err
+		}
+		resp := map[string]any{
+			"status":       "completed",
+			"intent":       "login",
+			"provider":     polled.Provider,
+			"cloud":        out["status"],
+			"entitlements": out["entitlements"],
+			"devices":      out["devices"],
+		}
+		if rk, ok := out["recoveryKey"]; ok {
+			resp["recoveryKey"] = rk
+		}
+		return resp, nil
+
+	case "cloud_identities":
+		cfg := m.loadCloudConfig(ctx)
+		if cfg.AccessToken == "" {
+			return nil, errors.New("sign in to Lever Cloud first")
+		}
+		cli, err := m.cloudClientFor(ctx, cfg)
+		if err != nil {
+			return nil, err
+		}
+		ids, err := cli.ListIdentities(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"identities": ids}, nil
+
+	case "cloud_unlink_identity":
+		provider := strings.ToLower(strings.TrimSpace(cin.Provider))
+		if provider == "" {
+			return nil, errors.New("provider is required")
+		}
+		cfg := m.loadCloudConfig(ctx)
+		if cfg.AccessToken == "" {
+			return nil, errors.New("sign in to Lever Cloud first")
+		}
+		cli, err := m.cloudClientFor(ctx, cfg)
+		if err != nil {
+			return nil, err
+		}
+		if err := cli.UnlinkIdentity(ctx, provider); err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "status": m.CloudStatus(ctx)}, nil
+
 	case "cloud_email_start":
 		email := strings.TrimSpace(cin.Email)
 		if email == "" {
@@ -124,66 +281,7 @@ func (h *Host) manageRelayCloud(ctx context.Context, in Management) (any, error)
 		if err != nil {
 			return nil, err
 		}
-		cfg.Enabled = true
-		cfg.Email = authRes.Account.Email
-		cfg.AccountID = authRes.Account.ID
-		cfg.AccessToken = authRes.Session.AccessToken
-		cfg.RefreshToken = authRes.Session.RefreshToken
-		cfg.AccessExpiresAt = authRes.Session.AccessExpiresAt
-		cfg.RefreshExpiresAt = authRes.Session.RefreshExpiresAt
-		cfg.PolicyVersion = authRes.Account.PolicyVersion
-		if strings.TrimSpace(cin.PreferredRegion) != "" {
-			cfg.PreferredRegion = strings.TrimSpace(cin.PreferredRegion)
-		}
-		if strings.TrimSpace(cin.CustomRelayURL) != "" {
-			cfg.CustomRelayURL = strings.TrimRight(strings.TrimSpace(cin.CustomRelayURL), "/")
-		}
-		if strings.TrimSpace(cin.RelayTLSPin) != "" {
-			cfg.RelayTLSPin = strings.TrimSpace(cin.RelayTLSPin)
-		}
-
-		// Automatically register this device if not already registered on the account.
-		name := strings.TrimSpace(cin.DeviceName)
-		if name == "" {
-			name, _ = os.Hostname()
-		}
-		if name == "" {
-			name = "Lever"
-		}
-		role := strings.TrimSpace(cin.Role)
-		if role == "" {
-			role = "workstation"
-		}
-		var recoveryKey string
-		reg, regErr := cli.RegisterDevice(ctx, cfg.AccountID, name, runtime.GOOS, role, cfg.CustomRelayURL)
-		if regErr == nil {
-			cfg.Registered = true
-			cfg.IsRoot = reg.Device.IsRoot
-			cfg.Endorsed = reg.Endorsed
-			recoveryKey = reg.RecoveryKey
-			if reg.Device.IsRoot {
-				cfg.PinnedRootPub = append([]byte(nil), reg.Device.PublicKey...)
-			}
-		} else {
-			// If device UUID already registered (409 Conflict), check device list.
-			var apiErr *cloudclient.APIError
-			if errors.As(regErr, &apiErr) && apiErr.Status == http.StatusConflict {
-				cfg.Registered = true
-			}
-		}
-		if err := m.saveCloudConfig(ctx, cfg); err != nil {
-			return nil, err
-		}
-		views, _ := m.SyncCloudDevices(ctx)
-		out := map[string]any{
-			"status":       m.CloudStatus(ctx),
-			"entitlements": authRes.Entitlements,
-			"devices":      views,
-		}
-		if recoveryKey != "" {
-			out["recoveryKey"] = recoveryKey
-		}
-		return out, nil
+		return m.completeCloudSignIn(ctx, cfg, cli, cin, authRes)
 
 	case "cloud_register":
 		cfg := m.loadCloudConfig(ctx)
@@ -414,4 +512,75 @@ func (h *Host) manageRelayCloud(ctx context.Context, in Management) (any, error)
 		return map[string]any{"url": u}, nil
 	}
 	return nil, errors.New("unsupported relay/cloud action")
+}
+
+func (m *relayCloudManager) completeCloudSignIn(
+	ctx context.Context,
+	cfg CloudConfig,
+	cli *cloudclient.Client,
+	cin CloudManageInput,
+	authRes cloudclient.AuthResult,
+) (map[string]any, error) {
+	cfg.Enabled = true
+	cfg.Email = authRes.Account.Email
+	cfg.AccountID = authRes.Account.ID
+	cfg.AccessToken = authRes.Session.AccessToken
+	cfg.RefreshToken = authRes.Session.RefreshToken
+	cfg.AccessExpiresAt = authRes.Session.AccessExpiresAt
+	cfg.RefreshExpiresAt = authRes.Session.RefreshExpiresAt
+	cfg.PolicyVersion = authRes.Account.PolicyVersion
+	if strings.TrimSpace(cin.PreferredRegion) != "" {
+		cfg.PreferredRegion = strings.TrimSpace(cin.PreferredRegion)
+	}
+	if strings.TrimSpace(cin.CustomRelayURL) != "" {
+		cfg.CustomRelayURL = strings.TrimRight(strings.TrimSpace(cin.CustomRelayURL), "/")
+	}
+	if strings.TrimSpace(cin.RelayTLSPin) != "" {
+		cfg.RelayTLSPin = strings.TrimSpace(cin.RelayTLSPin)
+	}
+
+	cli.SetTokens(cfg.AccessToken, cfg.RefreshToken)
+
+	// Automatically register this device if not already registered on the account.
+	name := strings.TrimSpace(cin.DeviceName)
+	if name == "" {
+		name, _ = os.Hostname()
+	}
+	if name == "" {
+		name = "Lever"
+	}
+	role := strings.TrimSpace(cin.Role)
+	if role == "" {
+		role = "workstation"
+	}
+	var recoveryKey string
+	reg, regErr := cli.RegisterDevice(ctx, cfg.AccountID, name, runtime.GOOS, role, cfg.CustomRelayURL)
+	if regErr == nil {
+		cfg.Registered = true
+		cfg.IsRoot = reg.Device.IsRoot
+		cfg.Endorsed = reg.Endorsed
+		recoveryKey = reg.RecoveryKey
+		if reg.Device.IsRoot {
+			cfg.PinnedRootPub = append([]byte(nil), reg.Device.PublicKey...)
+		}
+	} else {
+		// If device UUID already registered (409 Conflict), check device list.
+		var apiErr *cloudclient.APIError
+		if errors.As(regErr, &apiErr) && apiErr.Status == http.StatusConflict {
+			cfg.Registered = true
+		}
+	}
+	if err := m.saveCloudConfig(ctx, cfg); err != nil {
+		return nil, err
+	}
+	views, _ := m.SyncCloudDevices(ctx)
+	out := map[string]any{
+		"status":       m.CloudStatus(ctx),
+		"entitlements": authRes.Entitlements,
+		"devices":      views,
+	}
+	if recoveryKey != "" {
+		out["recoveryKey"] = recoveryKey
+	}
+	return out, nil
 }

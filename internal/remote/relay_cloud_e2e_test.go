@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -819,5 +820,142 @@ func TestCloudControlPlaneEndorsementAndZeroCodeHandshake(t *testing.T) {
 	}
 	if _, err := readPeerOverview(t, hostB, st, appA.Store.DeviceID); err == nil {
 		t.Fatalf("expected revoked device Host B to be rejected by Host A")
+	}
+}
+
+func TestCloudHostTunnelSurvivesTokenRefreshAndPolicyBump(t *testing.T) {
+	ctx := t.Context()
+
+	cp, _ := newMockCloudControlPlane(t, "relay-survive-1", "internal-tok")
+	var requireRotated atomic.Bool
+	var refreshCount atomic.Int32
+	var offlinePresence atomic.Int32
+	cpMux := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/auth/refresh":
+			refreshCount.Add(1)
+			now := time.Now().UTC()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"account": cloudclient.Account{ID: cp.accountID, Email: "alice@example.com", Status: "active"},
+				"session": cloudclient.SessionTokens{
+					SessionID:        "sess-2",
+					AccessToken:      "cloud-access-rotated",
+					RefreshToken:     "cloud-refresh-rotated",
+					AccessExpiresAt:  now.Add(time.Hour),
+					RefreshExpiresAt: now.Add(24 * time.Hour),
+				},
+			})
+			return
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/devices/presence":
+			var in struct {
+				Online bool `json:"online"`
+			}
+			body, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(body, &in)
+			if !in.Online {
+				offlinePresence.Add(1)
+			}
+			r.Body = io.NopCloser(bytes.NewReader(body))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/devices":
+			if requireRotated.Load() && r.Header.Get("Authorization") != "Bearer cloud-access-rotated" {
+				http.Error(w, `{"error":"expired access token"}`, http.StatusUnauthorized)
+				return
+			}
+		}
+		cp.serveHTTP(w, r)
+	})
+	cpSrv := httptest.NewServer(cpMux)
+	defer cpSrv.Close()
+
+	relaySrv, err := relay.New(relay.Config{
+		Mode:               relay.ModeCloud,
+		RelayID:            "relay-survive-1",
+		Region:             "ap-northeast-1",
+		ControlPlaneOrigin: cpSrv.URL,
+		SigningKeys:        map[string]ed25519.PublicKey{cp.kid: cp.signPub},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := relaySrv.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer relaySrv.Shutdown(context.Background())
+
+	var hostTunnelUpgrades atomic.Int32
+	baseHandler := relaySrv.Handler()
+	countingHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/relay/v1/host" {
+			hostTunnelUpgrades.Add(1)
+		}
+		baseHandler.ServeHTTP(w, r)
+	})
+	getCert, relayPin, err := relay.SelfSignedTLS(filepath.Join(t.TempDir(), "relay-tls.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpSrv := &http.Server{Handler: countingHandler}
+	go func() {
+		_ = httpSrv.Serve(tls.NewListener(ln, &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: getCert}))
+	}()
+	defer httpSrv.Close()
+	cp.relayNode.Endpoint = "https://" + ln.Addr().String()
+
+	appA, err := app.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer appA.Close()
+	hostA := Start(appA, nil)
+	defer hostA.Close()
+
+	if _, err := hostA.Manage(ctx, Management{
+		Action: "cloud_email_verify",
+		Cloud: &CloudManageInput{
+			ControlPlaneURL: cpSrv.URL,
+			Email:           "alice@example.com",
+			Code:            cp.otpCode,
+			DeviceName:      "Survive Mac",
+			RelayTLSPin:     relayPin,
+		},
+	}); err != nil {
+		t.Fatalf("cloud_email_verify: %v", err)
+	}
+	waitUntil(t, 5*time.Second, "Host A online on Cloud Relay", func() bool {
+		return hostA.relayCloud.CloudStatus(ctx).Online
+	})
+	if got := hostTunnelUpgrades.Load(); got != 1 {
+		t.Fatalf("expected 1 initial host tunnel upgrade, got %d", got)
+	}
+
+	// Simulate AccessToken expiry (401 -> /v1/auth/refresh) AND PolicyVersion bump.
+	requireRotated.Store(true)
+	cp.mu.Lock()
+	cp.policyVer++
+	cp.mu.Unlock()
+	if _, err := hostA.relayCloud.SyncCloudDevices(ctx); err != nil {
+		t.Fatalf("SyncCloudDevices across token refresh failed: %v", err)
+	}
+	if got := refreshCount.Load(); got != 1 {
+		t.Fatalf("expected 1 token refresh, got %d", got)
+	}
+
+	// Give relayCloudManager.run() time to react if it wrongly woke/restarted.
+	time.Sleep(150 * time.Millisecond)
+
+	if got := hostTunnelUpgrades.Load(); got != 1 {
+		t.Fatalf("token refresh / policyVersion bump must NOT restart Cloud Relay tunnel, got %d upgrades", got)
+	}
+	if got := offlinePresence.Load(); got != 0 {
+		t.Fatalf("token refresh must NOT report Host offline, got %d offline presence reports", got)
+	}
+	saved := hostA.relayCloud.loadCloudConfig(ctx)
+	if saved.AccessToken != "cloud-access-rotated" || saved.RefreshToken != "cloud-refresh-rotated" || saved.PolicyVersion != cp.policyVer {
+		t.Fatalf("expected rotated tokens and policyVersion persisted quietly, got %+v", saved)
 	}
 }

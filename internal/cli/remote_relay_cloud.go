@@ -2,13 +2,18 @@ package cli
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
+	"runtime"
 	"strings"
+	"time"
 
 	"lever/internal/remote"
 )
@@ -108,7 +113,7 @@ func runRemoteRelay(args []string, dir string, in io.Reader, out, errOut io.Writ
 
 func runRemoteCloud(args []string, dir string, out, errOut io.Writer) error {
 	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
-		fmt.Fprintln(out, "lever remote cloud status|login|verify|register|recover-root|devices|endorse|revoke|sync|logout|delete-account|checkout|portal [flags]")
+		fmt.Fprintln(out, "lever remote cloud status|providers|login|verify|identities|link|unlink|register|recover-root|devices|endorse|revoke|sync|logout|delete-account|checkout|portal [flags]")
 		return nil
 	}
 	sub := args[0]
@@ -123,14 +128,44 @@ func runRemoteCloud(args []string, dir string, out, errOut io.Writer) error {
 		}
 		return manageRemote(dir, remote.Management{Action: "cloud_status"}, out)
 
+	case "providers":
+		fs := flag.NewFlagSet("remote cloud providers", flag.ContinueOnError)
+		fs.SetOutput(errOut)
+		fs.StringVar(&dir, "data-dir", dir, "Host data directory")
+		controlPlane := fs.String("control-plane", "", "optional Lever Cloud control plane origin")
+		if err := parseFlags(fs, args); err != nil {
+			return err
+		}
+		return manageRemote(dir, remote.Management{
+			Action: "cloud_providers",
+			Cloud:  &remote.CloudManageInput{ControlPlaneURL: strings.TrimSpace(*controlPlane)},
+		}, out)
+
 	case "login":
 		fs := flag.NewFlagSet("remote cloud login", flag.ContinueOnError)
 		fs.SetOutput(errOut)
 		fs.StringVar(&dir, "data-dir", dir, "Host data directory")
 		email := fs.String("email", "", "email address for OTP sign-in")
+		provider := fs.String("provider", "", "OAuth provider: google, github, or apple")
+		noOpen := fs.Bool("no-open", false, "do not automatically open the browser URL")
 		controlPlane := fs.String("control-plane", "", "optional Lever Cloud control plane origin")
+		name := fs.String("name", "", "device display name")
+		role := fs.String("role", "workstation", "device role: workstation, executor, or controller")
+		region := fs.String("region", "", "preferred relay region")
+		customRelay := fs.String("custom-relay", "", "optional BYO relay HTTPS endpoint")
+		relayTLSPin := fs.String("relay-tls-pin", "", "optional self-signed relay SPKI pin")
 		if err := parseFlags(fs, args); err != nil {
 			return err
+		}
+		if p := strings.ToLower(strings.TrimSpace(*provider)); p != "" {
+			return runRemoteCloudOAuthFlow(dir, p, "login", *noOpen, remote.CloudManageInput{
+				ControlPlaneURL: strings.TrimSpace(*controlPlane),
+				DeviceName:      strings.TrimSpace(*name),
+				Role:            strings.TrimSpace(*role),
+				PreferredRegion: strings.TrimSpace(*region),
+				CustomRelayURL:  strings.TrimSpace(*customRelay),
+				RelayTLSPin:     strings.TrimSpace(*relayTLSPin),
+			}, out, errOut)
 		}
 		return manageRemote(dir, remote.Management{
 			Action: "cloud_email_start",
@@ -138,6 +173,47 @@ func runRemoteCloud(args []string, dir string, out, errOut io.Writer) error {
 				Email:           strings.TrimSpace(*email),
 				ControlPlaneURL: strings.TrimSpace(*controlPlane),
 			},
+		}, out)
+
+	case "identities":
+		fs := flag.NewFlagSet("remote cloud identities", flag.ContinueOnError)
+		fs.SetOutput(errOut)
+		fs.StringVar(&dir, "data-dir", dir, "Host data directory")
+		if err := parseFlags(fs, args); err != nil {
+			return err
+		}
+		return manageRemote(dir, remote.Management{Action: "cloud_identities"}, out)
+
+	case "link":
+		fs := flag.NewFlagSet("remote cloud link", flag.ContinueOnError)
+		fs.SetOutput(errOut)
+		fs.StringVar(&dir, "data-dir", dir, "Host data directory")
+		provider := fs.String("provider", "", "OAuth provider to link: google, github, or apple")
+		noOpen := fs.Bool("no-open", false, "do not automatically open the browser URL")
+		if err := parseFlags(fs, args); err != nil {
+			return err
+		}
+		p := strings.ToLower(strings.TrimSpace(*provider))
+		if p == "" {
+			return errors.New("usage: lever remote cloud link --provider google|github|apple")
+		}
+		return runRemoteCloudOAuthFlow(dir, p, "link", *noOpen, remote.CloudManageInput{}, out, errOut)
+
+	case "unlink":
+		fs := flag.NewFlagSet("remote cloud unlink", flag.ContinueOnError)
+		fs.SetOutput(errOut)
+		fs.StringVar(&dir, "data-dir", dir, "Host data directory")
+		provider := fs.String("provider", "", "sign-in method to unlink: email, google, github, or apple")
+		if err := parseFlags(fs, args); err != nil {
+			return err
+		}
+		p := strings.ToLower(strings.TrimSpace(*provider))
+		if p == "" {
+			return errors.New("usage: lever remote cloud unlink --provider email|google|github|apple")
+		}
+		return manageRemote(dir, remote.Management{
+			Action: "cloud_unlink_identity",
+			Cloud:  &remote.CloudManageInput{Provider: p},
 		}, out)
 
 	case "verify":
@@ -298,4 +374,99 @@ func runRemoteCloud(args []string, dir string, out, errOut io.Writer) error {
 	default:
 		return fmt.Errorf("unknown remote cloud subcommand %q", sub)
 	}
+}
+
+func runRemoteCloudOAuthFlow(dir, provider, intent string, noOpen bool, baseInput remote.CloudManageInput, out, errOut io.Writer) error {
+	startIn := baseInput
+	startIn.Provider = provider
+	startIn.ClientType = "cli"
+	startIn.Intent = intent
+
+	var startBuf bytes.Buffer
+	if err := manageRemote(dir, remote.Management{
+		Action: "cloud_oauth_start",
+		Cloud:  &startIn,
+	}, &startBuf); err != nil {
+		return err
+	}
+	var started struct {
+		LoginID         string    `json:"loginId"`
+		Provider        string    `json:"provider"`
+		AuthURL         string    `json:"authUrl"`
+		PollSecret      string    `json:"pollSecret"`
+		CodeVerifier    string    `json:"codeVerifier"`
+		ExpiresAt       time.Time `json:"expiresAt"`
+		ControlPlaneURL string    `json:"controlPlaneUrl"`
+	}
+	if err := json.Unmarshal(startBuf.Bytes(), &started); err != nil {
+		return fmt.Errorf("decode oauth start response: %w", err)
+	}
+	if started.AuthURL == "" || started.LoginID == "" || started.PollSecret == "" {
+		return errors.New("incomplete oauth start response")
+	}
+
+	fmt.Fprintf(errOut, "Open this URL in your browser to continue with %s:\n  %s\n", provider, started.AuthURL)
+	if !noOpen && os.Getenv("SSH_CONNECTION") == "" && os.Getenv("SSH_TTY") == "" {
+		tryOpenBrowserURL(started.AuthURL)
+	}
+	fmt.Fprintln(errOut, "Waiting for authorization...")
+
+	deadline := started.ExpiresAt
+	if deadline.IsZero() || time.Until(deadline) > 10*time.Minute {
+		deadline = time.Now().Add(5 * time.Minute)
+	}
+	pollIn := baseInput
+	pollIn.ControlPlaneURL = started.ControlPlaneURL
+	pollIn.LoginID = started.LoginID
+	pollIn.PollSecret = started.PollSecret
+	pollIn.CodeVerifier = started.CodeVerifier
+
+	ticker := time.NewTicker(1500 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		if time.Now().After(deadline) {
+			return errors.New("sign-in timed out")
+		}
+		var pollBuf bytes.Buffer
+		if err := manageRemote(dir, remote.Management{
+			Action: "cloud_oauth_poll",
+			Cloud:  &pollIn,
+		}, &pollBuf); err != nil {
+			return err
+		}
+		var statusCheck struct {
+			Status string `json:"status"`
+			Error  string `json:"error"`
+		}
+		if err := json.Unmarshal(pollBuf.Bytes(), &statusCheck); err != nil {
+			return fmt.Errorf("decode oauth poll response: %w", err)
+		}
+		switch statusCheck.Status {
+		case "completed":
+			_, err := out.Write(pollBuf.Bytes())
+			return err
+		case "failed":
+			if statusCheck.Error != "" {
+				return errors.New(statusCheck.Error)
+			}
+			return errors.New("authorization failed")
+		case "expired":
+			return errors.New("authorization session expired")
+		}
+		<-ticker.C
+	}
+}
+
+func tryOpenBrowserURL(rawURL string) {
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "darwin":
+		cmd = exec.Command("open", rawURL)
+	case "windows":
+		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", rawURL)
+	default:
+		cmd = exec.Command("xdg-open", rawURL)
+	}
+	_ = cmd.Start()
 }

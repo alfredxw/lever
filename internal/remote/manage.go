@@ -55,6 +55,12 @@ type CloudManageInput struct {
 	ControlPlaneURL string `json:"controlPlaneUrl,omitempty"`
 	Email           string `json:"email,omitempty"`
 	Code            string `json:"code,omitempty"`
+	Provider        string `json:"provider,omitempty"`
+	ClientType      string `json:"clientType,omitempty"`
+	Intent          string `json:"intent,omitempty"`
+	LoginID         string `json:"loginId,omitempty"`
+	PollSecret      string `json:"pollSecret,omitempty"`
+	CodeVerifier    string `json:"codeVerifier,omitempty"`
 	DeviceName      string `json:"deviceName,omitempty"`
 	Role            string `json:"role,omitempty"`
 	RecoveryKey     string `json:"recoveryKey,omitempty"`
@@ -189,8 +195,9 @@ func (h *Host) Manage(ctx context.Context, in Management) (any, error) {
 		h.reload()
 		return true, nil
 	case "relay_status", "relay_save", "relay_disconnect", "relay_pair",
-		"cloud_status", "cloud_email_start", "cloud_email_verify", "cloud_register",
-		"cloud_recover_root", "cloud_devices", "cloud_endorse", "cloud_approve_web_qr", "cloud_revoke_device",
+		"cloud_status", "cloud_providers", "cloud_email_start", "cloud_email_verify",
+		"cloud_oauth_start", "cloud_oauth_poll", "cloud_identities", "cloud_unlink_identity",
+		"cloud_register", "cloud_recover_root", "cloud_devices", "cloud_endorse", "cloud_approve_web_qr", "cloud_revoke_device",
 		"cloud_sync", "cloud_logout", "cloud_delete_account", "cloud_checkout", "cloud_portal":
 		return h.manageRelayCloud(ctx, in)
 	case "bootstrap":
