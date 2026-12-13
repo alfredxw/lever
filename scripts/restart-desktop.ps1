@@ -178,27 +178,37 @@ try {
         }
     }
 
-    Write-Host "==> Closing desktop windows for $dataDir"
-    $checkoutWindows = @(Get-FileProcesses (Join-Path $dataDir 'desktop.log') |
+    Write-Host "==> Quitting desktop for $dataDir"
+    $checkoutDesktops = @(Get-FileProcesses (Join-Path $dataDir 'desktop.log') |
         Where-Object { Test-CheckoutDesktop $_.Path })
     $quitTimeoutMs = if ($forceRestart) { 10000 } else { 120000 }
-    foreach ($window in $checkoutWindows) {
-        if (-not $window.HasExited -and -not $window.CloseMainWindow() -and -not $window.HasExited) {
+    $quitHint = 'Choose Quit Lever from the system tray and rerun this script, or use -Force to interrupt active runs.'
+    foreach ($desktop in $checkoutDesktops) {
+        if ($desktop.HasExited) { continue }
+        $request = Join-Path $dataDir "desktop-quit-$($desktop.Id)"
+        if (Test-Path -LiteralPath $request -PathType Leaf) {
+            try {
+                $signal = [IO.File]::Open($request, 'Open', 'Write', 'ReadWrite')
+                try { $signal.WriteByte(1) } finally { $signal.Dispose() }
+            } catch {
+                if (-not $desktop.HasExited -and -not $forceRestart) { throw }
+            }
+        } elseif (-not $desktop.CloseMainWindow() -and -not $desktop.HasExited) {
             if ($forceRestart) {
-                Stop-Process -Id $window.Id -Force -ErrorAction SilentlyContinue
+                Stop-Process -Id $desktop.Id -Force -ErrorAction SilentlyContinue
             } else {
-                throw "Could not close the development window (PID $($window.Id))."
+                throw "Could not quit the development desktop (PID $($desktop.Id)). $quitHint"
             }
         }
     }
     $closing = [Diagnostics.Stopwatch]::StartNew()
-    foreach ($window in $checkoutWindows) {
-        if (-not $window.WaitForExit([Math]::Max(0, $quitTimeoutMs - $closing.ElapsedMilliseconds))) {
+    foreach ($desktop in $checkoutDesktops) {
+        if (-not $desktop.WaitForExit([Math]::Max(0, $quitTimeoutMs - $closing.ElapsedMilliseconds))) {
             if ($forceRestart) {
-                Stop-Process -Id $window.Id -Force -ErrorAction SilentlyContinue
-                $null = $window.WaitForExit(5000)
+                Stop-Process -Id $desktop.Id -Force -ErrorAction SilentlyContinue
+                $null = $desktop.WaitForExit(5000)
             } else {
-                throw "Timed out closing the development window (PID $($window.Id))."
+                throw "Timed out quitting the development desktop (PID $($desktop.Id)). $quitHint"
             }
         }
     }

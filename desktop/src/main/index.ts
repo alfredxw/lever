@@ -9,6 +9,10 @@ import {
   createWriteStream,
   existsSync,
   mkdirSync,
+  rmSync,
+  statSync,
+  watch,
+  writeFileSync,
   type WriteStream,
 } from "node:fs";
 import { join, resolve } from "node:path";
@@ -178,6 +182,36 @@ function openDesktopLog(dataDir: string): void {
     logStream.on("error", () => {});
   } catch {
     logStream = null;
+  }
+}
+
+function listenForWindowsDevQuit(dataDir: string): void {
+  // The restart script writes to this file after checking for active runs.
+  const request = join(dataDir, `desktop-quit-${process.pid}`);
+  const checkRequest = () => {
+    try {
+      if (statSync(request, { throwIfNoEntry: false })?.size && !appQuitting) {
+        app.quit();
+      }
+    } catch (err) {
+      writeLog(`could not read dev quit request: ${err}`);
+    }
+  };
+  try {
+    writeFileSync(request, "");
+    const watcher = watch(request, { persistent: false }, checkRequest);
+    watcher.on("error", (err) => writeLog(`dev quit watcher failed: ${err}`));
+    app.once("will-quit", () => {
+      watcher.close();
+      try {
+        rmSync(request, { force: true });
+      } catch (err) {
+        writeLog(`could not remove dev quit request: ${err}`);
+      }
+    });
+    checkRequest();
+  } catch (err) {
+    writeLog(`could not listen for dev quit requests: ${err}`);
   }
 }
 
@@ -592,6 +626,11 @@ async function boot(): Promise<void> {
 
   tray.start();
   updates.start();
+
+  if (process.platform === "win32" && !app.isPackaged && flags.devOrigin) {
+    listenForWindowsDevQuit(dataDir);
+  }
+  if (appQuitting) return;
 
   if (pendingSecondInstance || !tray.startInBackground(flags.background)) {
     pendingSecondInstance = false;
