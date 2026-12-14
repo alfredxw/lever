@@ -5,17 +5,42 @@ import {
   type ComponentProps,
   type Ref,
 } from "react";
+import { fetchApiBlob, hasNodeBlobFetcher } from "@/api/client";
 import { useEventCallback } from "@/hooks/useEventCallback";
 import {
-  mapStaticPreviewNavigation,
-  parseStaticPreviewURL,
+  mapIsolatedPreviewNavigation,
+  parseIsolatedPreviewLocation,
   type HtmlPreviewNavigation,
   type StaticPreviewAnchor,
 } from "./htmlPreviewNavigation";
 
+const HTML_PREVIEW_SANDBOX =
+  "allow-scripts allow-same-origin allow-forms allow-popups allow-downloads allow-modals allow-popups-to-escape-sandbox";
+// In Cloud Web E2EE mode, HTML is rendered via srcDoc without allow-same-origin
+// so untrusted documents execute in an isolated opaque origin and cannot access
+// Cloud Web's sessionStorage/localStorage E2EE credentials.
+const E2EE_HTML_PREVIEW_SANDBOX =
+  "allow-scripts allow-forms allow-popups allow-downloads allow-modals allow-popups-to-escape-sandbox";
+
 function assignRef<T>(ref: Ref<T> | undefined, value: T | null) {
   if (typeof ref === "function") ref(value);
   else if (ref) ref.current = value;
+}
+
+function sameLogicalPreviewTarget(a: string, b: string, origin: string): boolean {
+  if (a === b) return true;
+  try {
+    const ua = new URL(a, origin);
+    const ub = new URL(b, origin);
+    return (
+      ua.origin === ub.origin &&
+      ua.pathname === ub.pathname &&
+      (ua.searchParams.get("path") ?? "") === (ub.searchParams.get("path") ?? "") &&
+      ua.hash === ub.hash
+    );
+  } catch {
+    return false;
+  }
 }
 
 export function HtmlFrame({
@@ -35,18 +60,42 @@ export function HtmlFrame({
 }) {
   const frame = useRef<HTMLIFrameElement | null>(null);
   const [rendered, setRendered] = useState({ src, gen: 0 });
+  const [e2eeDoc, setE2eeDoc] = useState<{ src: string; html: string }>();
   const syncedSrcRef = useRef<string | null>(null);
   const lastPropSrcRef = useRef(src);
   const anchorRef = useRef<StaticPreviewAnchor | null>(null);
-  const cleanupsRef = useRef<Array<() => void>>([]);
+  const useE2EESrcDoc =
+    hasNodeBlobFetcher() && rendered.src.startsWith("/api/nodes/");
+
+  useEffect(() => {
+    if (!useE2EESrcDoc) return;
+    const controller = new AbortController();
+    let active = true;
+    const fetchUrl = rendered.src.split("#", 1)[0];
+    void fetchApiBlob(fetchUrl, controller.signal)
+      .then(({ blob }) => blob.text())
+      .then((html) => {
+        if (active) setE2eeDoc({ src: rendered.src, html });
+      })
+      .catch(() => {
+        /* Leave empty if aborted or host disconnected. */
+      });
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [useE2EESrcDoc, rendered.src, rendered.gen]);
 
   // Sync the underlying iframe when the parent selects a different document
   // (e.g. prev/next preview or link click), while skipping redundant reloads when
-  // the src change was reported from inside the iframe itself (e.g. location.href).
+  // the src change was reported from inside the iframe itself.
   useEffect(() => {
     if (src === lastPropSrcRef.current) return;
     lastPropSrcRef.current = src;
-    if (syncedSrcRef.current === src) {
+    if (
+      syncedSrcRef.current !== null &&
+      sameLogicalPreviewTarget(syncedSrcRef.current, src, location.origin)
+    ) {
       syncedSrcRef.current = null;
       return;
     }
@@ -58,239 +107,88 @@ export function HtmlFrame({
     }));
   }, [src]);
 
-  const cleanupDocListeners = useEventCallback(() => {
-    for (const fn of cleanupsRef.current) {
-      try {
-        fn();
-      } catch {
-        // Ignore cross-origin or already-unloaded iframe errors.
-      }
-    }
-    cleanupsRef.current = [];
-  });
-
-  useEffect(() => () => cleanupDocListeners(), [cleanupDocListeners]);
-
-  const attachDocumentHandlers = useEventCallback(
-    (doc: Document, isRootFrame: boolean, visited: WeakSet<Document>) => {
-      if (visited.has(doc)) return;
-      visited.add(doc);
-
-      const onClick = (event: MouseEvent) => {
-        if (
-          event.defaultPrevented ||
-          event.button !== 0 ||
-          event.metaKey ||
-          event.ctrlKey ||
-          event.shiftKey ||
-          event.altKey
-        ) {
-          return;
-        }
-        const targetEl = event.target as Element | null;
-        const link = targetEl?.closest?.("a[href]") as HTMLAnchorElement | null;
-        if (!link || link.hasAttribute("download")) return;
-
-        const rawHref = link.getAttribute("href")?.trim() ?? "";
-        if (!rawHref || rawHref.startsWith("#")) return;
-
-        const anchor = anchorRef.current;
-        if (!anchor) return;
-
-        const targetAttr = (link.getAttribute("target") ?? "")
-          .trim()
-          .toLowerCase();
-
-        // In nested child iframes, only intercept _blank, _top, and _parent (when
-        // directly under the root preview frame) so normal child navigation runs
-        // natively while never escaping to the Lever app shell.
-        if (!isRootFrame) {
-          const parentIsRoot =
-            doc.defaultView?.parent === frame.current?.contentWindow;
-          const wantsOuter =
-            targetAttr === "_top" || (targetAttr === "_parent" && parentIsRoot);
-          const wantsBlank = targetAttr === "_blank";
-          if (!wantsOuter && !wantsBlank) return;
-
-          const mapped = mapStaticPreviewNavigation(
-            anchor,
-            link.href,
-            location.origin,
-          );
-          if (!mapped) {
-            if (wantsOuter) {
-              // Prevent a nested iframe's _top link from navigating the Lever shell.
-              event.preventDefault();
-              if (frame.current?.contentWindow) {
-                frame.current.contentWindow.location.href = link.href;
-              }
-            }
-            return;
-          }
-          event.preventDefault();
-          if (onNavigate) {
-            onNavigate(wantsBlank ? { ...mapped, newTab: true } : mapped);
-          } else if (wantsOuter && frame.current?.contentWindow) {
-            frame.current.contentWindow.location.href = link.href;
-          }
-          return;
-        }
-
-        // In the root preview frame:
-        // - Named targets (e.g. target="previewFrame") navigate child iframes natively.
-        if (
-          targetAttr &&
-          targetAttr !== "_self" &&
-          targetAttr !== "_parent" &&
-          targetAttr !== "_top" &&
-          targetAttr !== "_blank"
-        ) {
-          return;
-        }
-
-        const mapped = mapStaticPreviewNavigation(
-          anchor,
-          link.href,
-          location.origin,
-        );
-        if (!mapped) {
-          // Keep _top / _parent links from replacing Lever's outer application frame.
-          if (targetAttr === "_top" || targetAttr === "_parent") {
-            event.preventDefault();
-            if (frame.current?.contentWindow) {
-              frame.current.contentWindow.location.href = link.href;
-            }
-          }
-          return;
-        }
-
-        if (!onNavigate) {
-          if (targetAttr === "_top" || targetAttr === "_parent") {
-            event.preventDefault();
-            if (frame.current?.contentWindow) {
-              frame.current.contentWindow.location.href = link.href;
-            }
-          }
-          return;
-        }
-
-        event.preventDefault();
-        onNavigate(
-          targetAttr === "_blank" ? { ...mapped, newTab: true } : mapped,
-        );
-      };
-
-      doc.addEventListener("click", onClick);
-      cleanupsRef.current.push(() => doc.removeEventListener("click", onClick));
-
-      const attachChildFrame = (child: HTMLIFrameElement) => {
-        const onChildLoad = () => {
-          try {
-            const childDoc = child.contentDocument;
-            if (childDoc) {
-              attachDocumentHandlers(childDoc, false, visited);
-            }
-          } catch {
-            // Cross-origin child iframe — leave completely untouched.
-          }
-        };
-        child.addEventListener("load", onChildLoad);
-        cleanupsRef.current.push(() =>
-          child.removeEventListener("load", onChildLoad),
-        );
-        try {
-          if (child.contentDocument?.readyState === "complete") {
-            attachDocumentHandlers(child.contentDocument, false, visited);
-          }
-        } catch {
-          // Cross-origin child iframe.
-        }
-      };
-
-      for (const child of Array.from(doc.getElementsByTagName("iframe"))) {
-        attachChildFrame(child);
-      }
-
-      if (typeof MutationObserver === "function" && doc.documentElement) {
-        const observer = new MutationObserver((mutations) => {
-          for (const mut of mutations) {
-            for (const node of Array.from(mut.addedNodes)) {
-              if (node.nodeType !== 1) continue;
-              const el = node as Element;
-              if (el.tagName === "IFRAME") {
-                attachChildFrame(el as HTMLIFrameElement);
-              } else {
-                for (const nested of Array.from(
-                  el.getElementsByTagName("iframe"),
-                )) {
-                  attachChildFrame(nested);
-                }
-              }
-            }
-          }
-        });
-        observer.observe(doc.documentElement, {
-          childList: true,
-          subtree: true,
-        });
-        cleanupsRef.current.push(() => observer.disconnect());
-      }
-    },
-  );
-
-  const syncFrameLocation = useEventCallback(() => {
-    const win = frame.current?.contentWindow;
-    if (!win) return;
-    let currentHref: string;
-    try {
-      currentHref = win.location.href;
-    } catch {
+  const handleMessage = useEventCallback((event: MessageEvent) => {
+    if (event.source !== frame.current?.contentWindow) return;
+    const data = event.data;
+    if (!data || typeof data !== "object") return;
+    const { type, prefix, path, hash, newTab } = data as {
+      type?: unknown;
+      prefix?: unknown;
+      path?: unknown;
+      hash?: unknown;
+      newTab?: unknown;
+    };
+    if (
+      (type !== "lever:preview-location" && type !== "lever:preview-navigate") ||
+      typeof prefix !== "string" ||
+      typeof path !== "string" ||
+      typeof hash !== "string"
+    ) {
       return;
     }
-    const parsed = parseStaticPreviewURL(currentHref, location.origin);
+    const parsed = parseIsolatedPreviewLocation(prefix, path, hash);
     if (!parsed) return;
 
-    if (
-      !anchorRef.current ||
-      anchorRef.current.staticPrefix !== parsed.prefix
-    ) {
-      anchorRef.current = {
-        logicalSrc: src,
-        staticPrefix: parsed.prefix,
-        initialRel: parsed.relativePath,
-      };
+    if (type === "lever:preview-location") {
+      if (
+        !anchorRef.current ||
+        anchorRef.current.staticPrefix !== parsed.prefix
+      ) {
+        anchorRef.current = {
+          logicalSrc: lastPropSrcRef.current,
+          staticPrefix: parsed.prefix,
+          initialRel: parsed.relativePath,
+        };
+        return;
+      }
+      if (!onNavigate) return;
+      const mapped = mapIsolatedPreviewNavigation(
+        anchorRef.current,
+        parsed,
+        location.origin,
+      );
+      if (
+        !mapped ||
+        sameLogicalPreviewTarget(mapped.src, lastPropSrcRef.current, location.origin)
+      ) {
+        return;
+      }
+      syncedSrcRef.current = mapped.src;
+      onNavigate(mapped);
       return;
     }
 
-    if (!onNavigate) return;
-    const mapped = mapStaticPreviewNavigation(
+    if (!anchorRef.current || !onNavigate) return;
+    const mapped = mapIsolatedPreviewNavigation(
       anchorRef.current,
-      currentHref,
+      parsed,
       location.origin,
     );
-    if (!mapped || mapped.src === src) return;
-
-    syncedSrcRef.current = mapped.src;
-    onNavigate(mapped);
+    if (!mapped) return;
+    onNavigate(newTab === true ? { ...mapped, newTab: true } : mapped);
   });
 
-  const handleLoad = useEventCallback(() => {
-    cleanupDocListeners();
-    syncFrameLocation();
+  useEffect(() => {
+    window.addEventListener("message", handleMessage);
+    return () => window.removeEventListener("message", handleMessage);
+  }, [handleMessage]);
 
-    const win = frame.current?.contentWindow;
-    const doc = frame.current?.contentDocument;
-    if (win) {
-      const onHashChange = () => syncFrameLocation();
-      win.addEventListener("hashchange", onHashChange);
-      cleanupsRef.current.push(() =>
-        win.removeEventListener("hashchange", onHashChange),
-      );
-    }
-    if (doc) {
-      attachDocumentHandlers(doc, true, new WeakSet());
-    }
-  });
+  if (useE2EESrcDoc) {
+    const html = e2eeDoc?.src === rendered.src ? e2eeDoc.html : undefined;
+    return (
+      <iframe
+        {...props}
+        key={`${rendered.gen}:${rendered.src}`}
+        ref={(node) => {
+          frame.current = node;
+          assignRef(ref, node);
+        }}
+        srcDoc={html ?? ""}
+        sandbox={E2EE_HTML_PREVIEW_SANDBOX}
+        referrerPolicy="no-referrer"
+      />
+    );
+  }
 
   return (
     <iframe
@@ -301,7 +199,7 @@ export function HtmlFrame({
         assignRef(ref, node);
       }}
       src={rendered.src}
-      onLoad={handleLoad}
+      sandbox={HTML_PREVIEW_SANDBOX}
       referrerPolicy="no-referrer"
     />
   );

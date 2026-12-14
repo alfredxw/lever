@@ -31,7 +31,8 @@ import {
 import { isDesktopApp, desktopRuntime } from "@/api/desktop";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import { APIError, clientApi, localQueryClient } from "@/api/client";
+import { APIError, clientApi, hasNodeBlobFetcher, localQueryClient } from "@/api/client";
+import { downloadApiFile } from "@/api/mediaUrl";
 import { useHost } from "@/api/hostContext";
 import { Dialogs } from "@/api/desktop";
 import { ErrorNotice, Loading } from "@/components/common";
@@ -88,10 +89,17 @@ export async function openOriginalHtml(
   await Dialogs.openPreviewInBrowser(path, new URL(src, location.origin).hash);
 }
 
-function downloadOriginalHtml(src: string) {
+function downloadOriginalHtml(src: string, fallbackName = "preview.html") {
   const url = new URL(src, location.origin);
   url.hash = "";
   url.searchParams.set("download", "true");
+  const apiPath = `${url.pathname}${url.search}`;
+  if (hasNodeBlobFetcher() && apiPath.startsWith("/api/nodes/")) {
+    const rawPath = url.searchParams.get("path") ?? "";
+    const fileName = rawPath.split(/[\\/]/).filter(Boolean).at(-1) || fallbackName;
+    void downloadApiFile(apiPath, fileName);
+    return;
+  }
   const link = document.createElement("a");
   link.href = url.href;
   link.download = "";
@@ -245,21 +253,23 @@ export function HtmlPreviewActions({
       run: () => openOriginalHtml(src, hostRuntime.client),
     });
   } else {
-    items.push({
-      id: "open-browser-tab",
-      label: t("chat.htmlPreviewOpenTab"),
-      icon: ExternalLink,
-      disabled: !file.isSuccess,
-      run: () => {
-        window.open(htmlViewerURL(src), "_blank", "noopener,noreferrer");
-      },
-    });
+    if (!hasNodeBlobFetcher()) {
+      items.push({
+        id: "open-browser-tab",
+        label: t("chat.htmlPreviewOpenTab"),
+        icon: ExternalLink,
+        disabled: !file.isSuccess,
+        run: () => {
+          window.open(htmlViewerURL(src), "_blank", "noopener,noreferrer");
+        },
+      });
+    }
     items.push({
       id: "download",
       label: t("chat.htmlPreviewDownload"),
       icon: Download,
       disabled: !file.isSuccess,
-      run: () => downloadOriginalHtml(src),
+      run: () => downloadOriginalHtml(src, preview.title || "preview.html"),
     });
   }
   items.push({

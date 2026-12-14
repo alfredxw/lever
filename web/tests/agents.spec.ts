@@ -1610,7 +1610,7 @@ test("chat HTML links preview in Lever and hand off the original file", async ({
   await expect(panel.locator("iframe")).toHaveAttribute("src", /#notes$/);
   await expect(panel.locator("iframe")).toHaveAttribute(
     "sandbox",
-    "allow-scripts",
+    "allow-scripts allow-same-origin allow-forms allow-popups allow-downloads allow-modals allow-popups-to-escape-sandbox",
   );
   await panel
     .frameLocator("iframe")

@@ -873,3 +873,123 @@ test("multi-file HTML prototypes load external relative CSS/JS, support localSto
   expect(pageErrors).toEqual([]);
   expect(consoleErrors).toEqual([]);
 });
+
+test("HTML preview runs on an isolated origin and cannot reach Lever DOM, APIs, or terminal", async ({
+  page,
+}) => {
+  const { scope } = context();
+  const realScope = realpathSync(scope);
+  const probeDir = join(realScope, "prototypes", "isolation-probe");
+  mkdirSync(probeDir, { recursive: true });
+  writeFileSync(
+    join(probeDir, "probe.html"),
+    `<!doctype html><html><body><h1>Isolation Probe</h1></body></html>`,
+  );
+
+  await createAgent(page, "隔离探测 Agent", scope);
+  await page.getByRole("button", { name: "隔离探测 Agent", exact: true }).click();
+  const replyMarkdown = "[probe.html](prototypes/isolation-probe/probe.html)";
+  await page.route(
+    "**/api/messages",
+    async (route) => {
+      const response = await route.fetch({
+        postData: {
+          ...route.request().postDataJSON(),
+          text: replyMarkdown,
+        },
+      });
+      await route.fulfill({ response });
+    },
+    { times: 1 },
+  );
+
+  await send(page, "打开隔离探测页");
+  const response = page.locator(".run-content").last().locator(".chat-response");
+  await response.getByRole("link", { name: "probe.html", exact: true }).click();
+
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toBeVisible();
+  const iframeLocator = dialog.locator("iframe");
+  await expect(
+    dialog.frameLocator("iframe").getByRole("heading", { name: "Isolation Probe" }),
+  ).toBeVisible();
+
+  const mainURL = new URL(page.url());
+  const overview = await page.request.get("/api/overview").then((r) => r.json());
+  const targetAgentId: string = overview.agents[0]?.id ?? "missing";
+
+  const frameHandle = await iframeLocator.elementHandle();
+  const contentFrame = await frameHandle!.contentFrame();
+  expect(contentFrame).toBeTruthy();
+
+  const probe = await contentFrame!.evaluate(
+    async ({ mainOrigin, mainHost, agentId }) => {
+      const previewOrigin = location.origin;
+      const previewPath = location.pathname;
+
+      localStorage.setItem("lever-isolation-test", "ok");
+      const storageWorks = localStorage.getItem("lever-isolation-test") === "ok";
+
+      let parentBlocked = false;
+      try {
+        void window.parent.document.title;
+      } catch {
+        parentBlocked = true;
+      }
+
+      let apiBlocked = false;
+      try {
+        const res = await fetch(`${mainOrigin}/api/overview`, {
+          credentials: "include",
+        });
+        apiBlocked = !res.ok;
+      } catch {
+        apiBlocked = true;
+      }
+
+      const terminalBlocked = await new Promise<boolean>((resolve) => {
+        const ws = new WebSocket(
+          `ws://${mainHost}/api/agents/${encodeURIComponent(agentId)}/terminal`,
+        );
+        const timer = setTimeout(() => {
+          ws.close();
+          resolve(true);
+        }, 2500);
+        ws.onopen = () => {
+          clearTimeout(timer);
+          ws.close();
+          resolve(false);
+        };
+        ws.onerror = () => {
+          clearTimeout(timer);
+          resolve(true);
+        };
+        ws.onclose = () => {
+          clearTimeout(timer);
+          resolve(true);
+        };
+      });
+
+      return {
+        previewOrigin,
+        previewPath,
+        storageWorks,
+        parentBlocked,
+        apiBlocked,
+        terminalBlocked,
+      };
+    },
+    {
+      mainOrigin: mainURL.origin,
+      mainHost: mainURL.host,
+      agentId: targetAgentId,
+    },
+  );
+
+  expect(probe.previewOrigin).not.toBe(mainURL.origin);
+  expect(probe.previewPath.startsWith("/p/")).toBe(true);
+  expect(probe.storageWorks).toBe(true);
+  expect(probe.parentBlocked).toBe(true);
+  expect(probe.apiBlocked).toBe(true);
+  expect(probe.terminalBlocked).toBe(true);
+});

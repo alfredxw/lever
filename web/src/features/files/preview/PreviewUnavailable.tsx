@@ -8,6 +8,8 @@ import {
   EmptyMedia,
   EmptyTitle,
 } from "@/components/ui/empty";
+import { hasNodeBlobFetcher } from "@/api/client";
+import { downloadApiFile } from "@/api/mediaUrl";
 import { Button } from "@/components/ui/button";
 import { ErrorNotice } from "@/components/common";
 import { PreviewLoadError } from "./fileKind";
@@ -28,7 +30,20 @@ export function PreviewUnavailable() {
       </EmptyHeader>
       {download && (
         <Button asChild variant="outline" size="sm">
-          <a href={download} download>
+          <a
+            href={download}
+            download
+            onClick={(event) => {
+              if (!hasNodeBlobFetcher() || !download.startsWith("/api/nodes/"))
+                return;
+              event.preventDefault();
+              const parsed = new URL(download, location.origin);
+              const rawPath = parsed.searchParams.get("path") ?? "";
+              const fileName =
+                rawPath.split(/[\\/]/).filter(Boolean).at(-1) || "download";
+              void downloadApiFile(download, fileName);
+            }}
+          >
             <Download />
             {t("files.download")}
           </a>

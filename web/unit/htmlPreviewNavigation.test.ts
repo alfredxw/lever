@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   htmlPreviewTitle,
+  mapIsolatedPreviewNavigation,
   mapStaticPreviewNavigation,
+  parseIsolatedPreviewLocation,
   parseStaticPreviewURL,
 } from "../src/features/files/preview/htmlPreviewNavigation.ts";
 
@@ -192,4 +194,34 @@ test("mapStaticPreviewNavigation preserves absolute, home-relative, and scoped f
 
   assert.equal(htmlPreviewTitle("prototypes/larkx/index.html"), "larkx/index.html");
   assert.equal(htmlPreviewTitle("prototypes/larkx/option-a-tabs.html"), "option-a-tabs.html");
+});
+
+test("parseIsolatedPreviewLocation and mapIsolatedPreviewNavigation map /p/{token}/ bridge messages", () => {
+  const loc = parseIsolatedPreviewLocation(
+    "/p/tok-abc123/",
+    "prototypes/larkx/option%20%232.html",
+    "#tab=2",
+  );
+  assert.deepEqual(loc, {
+    prefix: "/p/tok-abc123/",
+    relativePath: "prototypes/larkx/option #2.html",
+    hash: "#tab=2",
+  });
+  assert.equal(parseIsolatedPreviewLocation("/api/runs/r1/", "a.html"), null);
+  assert.equal(parseIsolatedPreviewLocation("/p/tok-abc123/", "../secret.html"), null);
+
+  const anchor = {
+    logicalSrc: "/api/runs/run-1/preview?kind=html&path=prototypes%2Flarkx%2Findex.html",
+    staticPrefix: "/p/tok-abc123/",
+    initialRel: "prototypes/larkx/index.html",
+  };
+  assert.deepEqual(
+    mapIsolatedPreviewNavigation(anchor, loc!, origin),
+    {
+      src: "/api/runs/run-1/preview?kind=html&path=prototypes%2Flarkx%2Foption+%232.html#tab=2",
+      path: "prototypes/larkx/option #2.html",
+      hash: "#tab=2",
+      title: "option #2.html",
+    },
+  );
 });

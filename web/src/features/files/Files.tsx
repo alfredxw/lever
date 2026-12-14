@@ -587,7 +587,7 @@ function FilePreview({
                   </DropdownMenuItem>
                 </>
               )}
-              {!isDirectory && !native && kind === "html" && (
+              {!isDirectory && !native && kind === "html" && !hasNodeBlobFetcher() && (
                 <DropdownMenuItem asChild>
                   <a
                     href={`${resource}&preview=html${activePreviewHash}`}

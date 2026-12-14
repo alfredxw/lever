@@ -77,11 +77,7 @@ function VisualizationPreview({
   const [height, setHeight] = useState(260);
   useLayoutEffect(() => {
     const onMessage = (event: MessageEvent) => {
-      if (
-        (event.origin !== location.origin && event.origin !== "null") ||
-        event.source !== frame.current?.contentWindow
-      )
-        return;
+      if (event.source !== frame.current?.contentWindow) return;
       const { type, height } = event.data ?? {};
       if (
         type === "lever:visualization-height" &&

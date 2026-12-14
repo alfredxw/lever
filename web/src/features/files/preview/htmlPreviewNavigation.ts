@@ -20,9 +20,12 @@ export type StaticPreviewAnchor = {
 
 const windowsDrivePattern = /^[a-z]:/i;
 
-// Matches path-based static HTML preview URLs across local, remote-node, and Hub prefixes.
+// Matches path-based static HTML preview URLs across isolated /p/{token}/
+// routes as well as legacy local, remote-node, and Hub prefixes.
 const staticPreviewPathPattern =
-  /^(\/api\/(?:spaces\/[^/]+\/)?(?:nodes\/[^/]+\/)?(?:(?:runs\/[^/]+|shared-conversations\/[^/]+\/[^/]+)\/preview\/(?:fs|viz)\/[^/]+|visualizations\/fs\/[^/]+|(?:agents|skills)\/[^/]+\/file-preview\/[^/]+|host-file-preview\/[^/]+|attachments\/[^/]+\/preview\/fs)\/)(.+)$/;
+  /^(\/p\/[^/]+\/|\/api\/(?:spaces\/[^/]+\/)?(?:nodes\/[^/]+\/)?(?:(?:runs\/[^/]+|shared-conversations\/[^/]+\/[^/]+)\/preview\/(?:fs|viz)\/[^/]+|visualizations\/fs\/[^/]+|(?:agents|skills)\/[^/]+\/file-preview\/[^/]+|host-file-preview\/[^/]+|attachments\/[^/]+\/preview\/fs)\/)(.+)$/;
+
+const isolatedPreviewPrefixPattern = /^\/p\/[^/]+\/$/;
 
 export function htmlPreviewTitle(path: string): string {
   const segments = path.split(/[\\/]/).filter(Boolean);
@@ -137,17 +140,28 @@ function rebaseLogicalPreviewPath(
   return prefix + combined.join("/");
 }
 
-/**
- * Maps a static preview URL (e.g. /api/runs/{run}/preview/fs/w0/a/b.html#sec)
- * back to the parent's logical preview endpoint URL (e.g. /api/runs/{run}/preview?kind=html&path=a/b.html#sec).
- */
-export function mapStaticPreviewNavigation(
+export function parseIsolatedPreviewLocation(
+  prefix: string,
+  rawPath: string,
+  hash = "",
+): StaticPreviewLocation | null {
+  if (!isolatedPreviewPrefixPattern.test(prefix)) return null;
+  if (hash && !hash.startsWith("#")) return null;
+  const relativePath = decodeRelativeSegments(rawPath || "/");
+  if (!relativePath) return null;
+  return {
+    prefix,
+    relativePath,
+    hash,
+  };
+}
+
+export function mapIsolatedPreviewNavigation(
   anchor: StaticPreviewAnchor,
-  targetHref: string,
+  parsed: StaticPreviewLocation,
   origin: string,
 ): HtmlPreviewNavigation | null {
-  const parsed = parseStaticPreviewURL(targetHref, origin);
-  if (!parsed || parsed.prefix !== anchor.staticPrefix) {
+  if (parsed.prefix !== anchor.staticPrefix) {
     return null;
   }
   if (!/\.html?$/i.test(parsed.relativePath)) {
@@ -194,4 +208,20 @@ export function mapStaticPreviewNavigation(
     hash: next.hash,
     title,
   };
+}
+
+/**
+ * Maps a static preview URL (e.g. /api/runs/{run}/preview/fs/w0/a/b.html#sec)
+ * back to the parent's logical preview endpoint URL (e.g. /api/runs/{run}/preview?kind=html&path=a/b.html#sec).
+ */
+export function mapStaticPreviewNavigation(
+  anchor: StaticPreviewAnchor,
+  targetHref: string,
+  origin: string,
+): HtmlPreviewNavigation | null {
+  const parsed = parseStaticPreviewURL(targetHref, origin);
+  if (!parsed) {
+    return null;
+  }
+  return mapIsolatedPreviewNavigation(anchor, parsed, origin);
 }
