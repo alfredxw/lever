@@ -49,7 +49,7 @@ PRAGMA user_version=6;`); err != nil {
 	if err != nil {
 		t.Fatalf("upgrade from v6: %v", err)
 	}
-	if len(steps) != 2 || steps[len(steps)-1].Version != CurrentSchemaVersion {
+	if len(steps) != 3 || steps[len(steps)-1].Version != CurrentSchemaVersion {
 		t.Fatalf("unexpected migration progress: %+v", steps)
 	}
 	if _, err := os.Stat(filepath.Join(dir, fmt.Sprintf("lever.db.pre-v%d.bak", CurrentSchemaVersion))); err != nil {
@@ -66,6 +66,32 @@ PRAGMA user_version=6;`); err != nil {
 	var hasUpdatedAt bool
 	if err := upgraded.DB.QueryRow("SELECT EXISTS(SELECT 1 FROM pragma_table_info('provider_catalogs') WHERE name='updated_at')").Scan(&hasUpdatedAt); err != nil || !hasUpdatedAt {
 		t.Fatalf("expected provider_catalogs.updated_at column: exists=%v err=%v", hasUpdatedAt, err)
+	}
+	var hasNotifyAlerts bool
+	if err := upgraded.DB.QueryRow("SELECT EXISTS(SELECT 1 FROM pragma_table_info('remote_push_devices') WHERE name='notify_alerts')").Scan(&hasNotifyAlerts); err != nil || !hasNotifyAlerts {
+		t.Fatalf("expected remote_push_devices.notify_alerts column: exists=%v err=%v", hasNotifyAlerts, err)
+	}
+
+	// Simulate an existing v8 database whose remote_push_devices predates notify_alerts.
+	if _, err := upgraded.DB.Exec(`
+DROP TABLE remote_push_outbox;
+DROP TABLE remote_push_devices;
+CREATE TABLE remote_push_devices(hub TEXT NOT NULL,space TEXT NOT NULL,controller TEXT NOT NULL,platform TEXT NOT NULL DEFAULT 'ios',token TEXT NOT NULL,apns_env TEXT NOT NULL DEFAULT '',locale TEXT NOT NULL DEFAULT '',seal_key BLOB NOT NULL,silence_when_desktop_active INTEGER NOT NULL DEFAULT 1,notify_requests INTEGER NOT NULL DEFAULT 1,notify_results INTEGER NOT NULL DEFAULT 1,notify_failures INTEGER NOT NULL DEFAULT 1,PRIMARY KEY(hub,space,controller),FOREIGN KEY(hub,space,controller) REFERENCES remote_trusted_controllers(hub,space,controller) ON DELETE CASCADE);
+CREATE TABLE remote_push_outbox(id INTEGER PRIMARY KEY AUTOINCREMENT,hub TEXT NOT NULL,space TEXT NOT NULL,controller TEXT NOT NULL,kind TEXT NOT NULL,object TEXT NOT NULL,status TEXT NOT NULL,due INTEGER NOT NULL,expires INTEGER NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,UNIQUE(hub,space,controller,kind,object),FOREIGN KEY(hub,space,controller) REFERENCES remote_push_devices(hub,space,controller) ON DELETE CASCADE);
+DELETE FROM schema_migrations WHERE version >= 9;
+PRAGMA user_version=8;`); err != nil {
+		t.Fatal(err)
+	}
+	if err := upgraded.Close(); err != nil {
+		t.Fatal(err)
+	}
+	upgraded, err = Open(dir)
+	if err != nil {
+		t.Fatalf("upgrade from v8: %v", err)
+	}
+	hasNotifyAlerts = false
+	if err := upgraded.DB.QueryRow("SELECT EXISTS(SELECT 1 FROM pragma_table_info('remote_push_devices') WHERE name='notify_alerts')").Scan(&hasNotifyAlerts); err != nil || !hasNotifyAlerts {
+		t.Fatalf("expected v8->v9 migration to add remote_push_devices.notify_alerts: exists=%v err=%v", hasNotifyAlerts, err)
 	}
 
 	// Simulate downgrade: bump schema version above binary support and verify fail-closed.

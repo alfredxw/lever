@@ -11,8 +11,9 @@ import (
 // Version 6 was previously stamped by legacy message-title backfill; version 7
 // is the first unified numbered migration managed by internal/sqlitedb; version 8
 // adds materialized per-root turn diff storage so turn snapshots never write to
-// user Git repositories.
-const CurrentSchemaVersion = 8
+// user Git repositories; version 9 ensures remote_push_devices.notify_alerts
+// exists on databases upgraded before that column was added to v7.
+const CurrentSchemaVersion = 9
 
 // OpenOptions customizes Store.OpenWithOptions behavior.
 type OpenOptions struct {
@@ -24,7 +25,7 @@ func storeMigrateOptions(dbPath string, onProgress func(sqlitedb.MigrationProgre
 		Label:        "Lever",
 		DBPath:       dbPath,
 		FreshVersion: CurrentSchemaVersion,
-		FreshName:    "init_v8",
+		FreshName:    "init_v9",
 		InitFresh:    initFreshStore,
 		Migrations: []sqlitedb.Migration{
 			{
@@ -42,6 +43,11 @@ func storeMigrateOptions(dbPath string, onProgress func(sqlitedb.MigrationProgre
 				Version: 8,
 				Name:    "v0_6_materialized_turn_diffs",
 				Up:      migrateV06MaterializedTurnDiffs,
+			},
+			{
+				Version: 9,
+				Name:    "v0_6_push_notify_alerts",
+				Up:      migrateV06PushNotifyAlerts,
 			},
 		},
 		OnProgress: onProgress,
@@ -136,6 +142,19 @@ func migrateV06UnifiedStorage(ctx context.Context, tx *sql.Tx) error {
 func migrateV06MaterializedTurnDiffs(ctx context.Context, tx *sql.Tx) error {
 	_, err := tx.ExecContext(ctx, runChangeDiffsDDL)
 	return err
+}
+
+func migrateV06PushNotifyAlerts(ctx context.Context, tx *sql.Tx) error {
+	var hasNotifyAlerts bool
+	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('remote_push_devices') WHERE name='notify_alerts')").Scan(&hasNotifyAlerts); err != nil {
+		return err
+	}
+	if !hasNotifyAlerts {
+		if _, err := tx.ExecContext(ctx, "ALTER TABLE remote_push_devices ADD COLUMN notify_alerts INTEGER NOT NULL DEFAULT 1"); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func applyLegacyCoreSchema(ctx context.Context, tx *sql.Tx) error {

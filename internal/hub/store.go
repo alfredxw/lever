@@ -30,8 +30,9 @@ import (
 
 // CurrentSchemaVersion is the current hub.db schema version.
 // Version 1 was used by v0.5.0 (legacy node_hot_pages and source_page push_outbox);
-// version 2 removes hot-cache tables and adopts self-contained push_outbox payloads.
-const CurrentSchemaVersion = 2
+// version 2 removes hot-cache tables and adopts self-contained push_outbox payloads;
+// version 3 ensures notify_alerts exists on push_devices and webpush_subscriptions.
+const CurrentSchemaVersion = 3
 
 type Hub struct {
 	db               *sql.DB
@@ -137,7 +138,7 @@ func (h *Hub) init() error {
 		Label:        "Hub",
 		DBPath:       dbPath,
 		FreshVersion: CurrentSchemaVersion,
-		FreshName:    "init_v2",
+		FreshName:    "init_v3",
 		InitFresh: func(ctx context.Context, tx *sql.Tx) error {
 			_, err := tx.ExecContext(ctx, freshSchema)
 			return err
@@ -147,6 +148,11 @@ func (h *Hub) init() error {
 				Version: 2,
 				Name:    "push_outbox_payload_v2",
 				Up:      migrateHubV2,
+			},
+			{
+				Version: 3,
+				Name:    "push_notify_alerts_v3",
+				Up:      migrateHubV3,
 			},
 		},
 	}); err != nil {
@@ -587,6 +593,18 @@ CREATE INDEX IF NOT EXISTS live_activity_run ON live_activities(space,host,sessi
 	// Purge legacy archive and hot-cache tables now that Hub acts as a pure relay + direct push router.
 	_, err := tx.ExecContext(ctx, `DROP TABLE IF EXISTS archive_updates; DROP TABLE IF EXISTS archive_streams; DROP TABLE IF EXISTS archive; DROP TABLE IF EXISTS node_hot_pages;`)
 	return err
+}
+
+func migrateHubV3(_ context.Context, tx *sql.Tx) error {
+	for _, col := range []struct{ table, name, def string }{
+		{"push_devices", "notify_alerts", "INTEGER NOT NULL DEFAULT 1"},
+		{"webpush_subscriptions", "notify_alerts", "INTEGER NOT NULL DEFAULT 1"},
+	} {
+		if err := ensureColumn(tx, col.table, col.name, col.def); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 const freshSchema = `
