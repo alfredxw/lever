@@ -213,7 +213,7 @@ struct TopicDetailView: View {
     }
 
     private var canLaunchNewTopic: Bool {
-        editingQueuedRun == nil && agentRecord?.archived != true
+        editingQueuedRun == nil && editingSentRun == nil && agentRecord?.archived != true
     }
 
     private var replyDraftKey: String {
@@ -2362,21 +2362,16 @@ struct TopicDetailView: View {
                             suggestionDismissed = false
                             inputFocused = true
                         },
+                        isLaunchingNewTopic: isLaunchingNewTopic,
+                        hasOtherNewTopicDraft: otherModeHasDraft,
+                        isNewTopicToggleDisabled: isSending,
+                        onToggleNewTopic: canLaunchNewTopic ? {
+                            toggleNewTopicMode(focusInline: true)
+                        } : nil,
                         onStartAfter: editingQueuedRun == nil ? {
                             startAfterMode()
                         } : nil
                     )
-
-                    if canLaunchNewTopic {
-                        ComposerNewTopicToggleButton(
-                            isActive: isLaunchingNewTopic,
-                            hasOtherDraft: otherModeHasDraft,
-                            isDisabled: isSending,
-                            action: {
-                                toggleNewTopicMode(focusInline: true)
-                            }
-                        )
-                    }
 
                     Spacer(minLength: 4)
 

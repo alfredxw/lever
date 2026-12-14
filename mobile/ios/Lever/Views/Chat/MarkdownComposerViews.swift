@@ -1531,17 +1531,23 @@ struct ExpandedComposerSheetView: View {
                             text.append(" /")
                         }
                         editorFocused = true
+                    },
+                    isLaunchingNewTopic: isLaunchingNewTopic,
+                    hasOtherNewTopicDraft: hasOtherNewTopicDraft,
+                    isNewTopicToggleDisabled: isSending,
+                    onToggleNewTopic: onToggleNewTopic.map { toggle in
+                        {
+                            let enteringNewTopic = !isLaunchingNewTopic
+                            toggle()
+                            if enteringNewTopic {
+                                editorMode = .edit
+                                editorFocused = true
+                            }
+                        }
                     }
                 )
 
-                if let onToggleNewTopic {
-                    ComposerNewTopicToggleButton(
-                        isActive: isLaunchingNewTopic,
-                        hasOtherDraft: hasOtherNewTopicDraft,
-                        isDisabled: isSending,
-                        action: onToggleNewTopic
-                    )
-                } else if let modeBinding = composeNewTopic {
+                if let modeBinding = composeNewTopic {
                     ComposerModeToggleButton(composeNewTopic: modeBinding)
                 }
 
