@@ -250,9 +250,20 @@ type Sink interface {
 	Steered(string, error) error
 }
 
+type pendingRequestSink interface {
+	HasPendingRequest() bool
+}
+
 type continuationSink struct {
 	Sink
 	prefix string
+}
+
+func (s continuationSink) HasPendingRequest() bool {
+	if p, ok := s.Sink.(pendingRequestSink); ok {
+		return p.HasPendingRequest()
+	}
+	return false
 }
 
 func (s continuationSink) Item(item model.Item) error {

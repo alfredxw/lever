@@ -136,16 +136,22 @@ func (peer *antigravityPromptPeer) checkRunning() {
 	}
 }
 
-func (peer *antigravityPromptPeer) checkResult(want error) {
+func (peer *antigravityPromptPeer) waitResult() error {
 	peer.testing.Helper()
 	synctest.Wait()
 	select {
 	case err := <-peer.result:
-		if !errors.Is(err, want) {
-			peer.testing.Fatalf("got %v, want %v", err, want)
-		}
+		return err
 	default:
 		peer.testing.Fatal("run did not finish")
+		return nil
+	}
+}
+
+func (peer *antigravityPromptPeer) checkResult(want error) {
+	peer.testing.Helper()
+	if err := peer.waitResult(); !errors.Is(err, want) {
+		peer.testing.Fatalf("got %v, want %v", err, want)
 	}
 }
 
@@ -564,9 +570,11 @@ func TestAntigravityBackgroundWaitsForQueuedSystemMessageAfterWaitingReply(t *te
 
 func TestAntigravityBackgroundWaitsForApprovalAfterCommentaryUsage(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		peer := startAntigravityPrompt(t)
 		approvalRelease := make(chan struct{})
-		peer.runtime.sink = &blockingAskSink{recordingSink: peer.sink, release: approvalRelease}
+		peer := startConfiguredAntigravityPrompt(t, nil, func(rt *acpRuntime, sink *recordingSink) <-chan struct{} {
+			rt.sink = &blockingAskSink{recordingSink: sink, release: approvalRelease}
+			return nil
+		})
 
 		peer.command("e2e-1", "in_progress", false)
 		peer.usage()
@@ -1033,4 +1041,363 @@ func TestAntigravitySessionDBCommandProbe(t *testing.T) {
 	if _, exists := got["call_missing"]; exists {
 		t.Fatalf("expected missing call omitted (fail-open), got %+v", got["call_missing"])
 	}
+}
+
+type pendingRequestTestSink struct {
+	*recordingSink
+	pending atomic.Bool
+}
+
+func (s *pendingRequestTestSink) HasPendingRequest() bool {
+	return s.pending.Load()
+}
+
+func TestAntigravityInFlightBackgroundCommandHangProtection(t *testing.T) {
+	t.Run("silent zero-byte log expires while session/prompt is held open", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			wake := make(chan struct{}, 1)
+			var logTime time.Time
+			peer := startConfiguredAntigravityPrompt(t, func(context.Context) antigravityProbeState {
+				return antigravityProbeIdle
+			}, func(rt *acpRuntime, _ *recordingSink) <-chan struct{} {
+				rt.agyCLI = true
+				rt.initial.AgentInfo = &acp.Implementation{Name: "agy", Version: "1.5.30"}
+				rt.background.commandProbe = func(_ context.Context, ids []string) map[string]antigravityCommandStatus {
+					out := map[string]antigravityCommandStatus{}
+					for _, id := range ids {
+						out[id] = antigravityCommandStatus{hasLog: true, logSize: 0, logModTime: logTime}
+					}
+					return out
+				}
+				return wake
+			})
+
+			// agy 1.5.30 keeps session/prompt open while background command runs.
+			peer.command("verify-webkit", "in_progress", false)
+			logTime = time.Now()
+			peer.update(object{"sessionUpdate": "agent_message_chunk", "content": object{"type": "text", "text": "Testing rendered layout in WebKit."}})
+			peer.usage()
+
+			// FinishWaiting is immediately available once the post-tool reply closes.
+			peer.checkRunning()
+			if peer.sink.getFinishWaiting() == nil {
+				t.Fatal("expected finishWaiting enabled while session/prompt is held open on background command")
+			}
+
+			// Still alive just before the 5m silence threshold.
+			time.Sleep(antigravityCommandSilentTimeout - 10*time.Second)
+			peer.checkRunning()
+
+			// Crossing the silence threshold releases the hung command and completes cleanly.
+			time.Sleep(20 * time.Second)
+			peer.checkResult(nil)
+
+			if !peer.runtime.orphanedBackground {
+				t.Fatal("expected orphanedBackground set so hung agy process is canceled and closed")
+			}
+			if got := peer.sink.byID["tool-verify-webkit"].Status; got != "unknown" {
+				t.Fatalf("expected hung command marked unknown, got %q", got)
+			}
+			last := peer.sink.items[len(peer.sink.items)-1]
+			if last.Text != "Testing rendered layout in WebKit." || last.Status != "completed" || last.Phase != model.ItemPhaseFinal {
+				t.Fatalf("expected post-tool reply preserved as final: %+v", last)
+			}
+			if peer.sink.getFinishWaiting() != nil {
+				t.Fatal("expected finishWaiting cleared after exit")
+			}
+		})
+	})
+
+	t.Run("missing log with no post-tool reply fails clearly without unknown lock", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			peer := startConfiguredAntigravityPrompt(t, func(context.Context) antigravityProbeState {
+				return antigravityProbeIdle
+			}, func(rt *acpRuntime, _ *recordingSink) <-chan struct{} {
+				rt.background.commandProbe = func(_ context.Context, ids []string) map[string]antigravityCommandStatus {
+					out := map[string]antigravityCommandStatus{}
+					for _, id := range ids {
+						out[id] = antigravityCommandStatus{hasLog: false}
+					}
+					return out
+				}
+				return nil
+			})
+
+			peer.update(object{
+				"sessionUpdate": "tool_call", "toolCallId": "silent-no-log", "kind": "execute", "title": "Running run_command", "status": "in_progress",
+				"rawInput": object{"CommandLine": "node verify_webkit.mjs\nsecond line", "WaitMsBeforeAsync": 10000, "IsDaemon": false},
+			})
+			peer.usage()
+			peer.checkRunning()
+
+			// Non-steering / unattended path also detects silent commands without a log file.
+			time.Sleep(antigravityCommandSilentTimeout + antigravityCommandGraceTimeout + antigravityCommandPollInterval)
+			err := peer.waitResult()
+			if err == nil {
+				t.Fatal("expected mid-turn silent timeout to fail")
+			}
+			if errors.Is(err, ErrUnconfirmed) {
+				t.Fatalf("mid-turn silent command timeout should fail cleanly instead of ErrUnconfirmed: %v", err)
+			}
+			want := `Antigravity background command "node verify_webkit.mjs" produced no output for 5 minutes and was stopped.`
+			if err.Error() != want {
+				t.Fatalf("got error %q, want %q", err.Error(), want)
+			}
+			if !peer.runtime.orphanedBackground {
+				t.Fatal("expected orphanedBackground marked on silent timeout")
+			}
+			if got := peer.sink.byID["tool-silent-no-log"].Status; got != "unknown" {
+				t.Fatalf("expected silent command marked unknown, got %q", got)
+			}
+		})
+	})
+
+	t.Run("30m hold timeout without post-tool reply fails clearly naming held commands", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			peer := startConfiguredAntigravityPrompt(t, func(context.Context) antigravityProbeState {
+				return antigravityProbeIdle
+			}, func(rt *acpRuntime, _ *recordingSink) <-chan struct{} {
+				rt.agyCLI = true
+				rt.initial.AgentInfo = &acp.Implementation{Name: "agy", Version: "1.5.30"}
+				return nil
+			})
+
+			peer.update(object{
+				"sessionUpdate": "tool_call", "toolCallId": "cmd-b", "kind": "execute", "title": "Running run_command", "status": "in_progress",
+				"rawInput": object{"CommandLine": "npm run e2e", "WaitMsBeforeAsync": 10000, "IsDaemon": false},
+			})
+			peer.update(object{
+				"sessionUpdate": "tool_call", "toolCallId": "cmd-a", "kind": "execute", "title": "Running run_command", "status": "in_progress",
+				"rawInput": object{"CommandLine": "go test ./...", "WaitMsBeforeAsync": 10000, "IsDaemon": false},
+			})
+			peer.usage()
+			peer.checkRunning()
+
+			time.Sleep(antigravityCommandHoldTimeout + time.Minute)
+			err := peer.waitResult()
+			if err == nil {
+				t.Fatal("expected 30m hold timeout without reply to fail")
+			}
+			if errors.Is(err, ErrUnconfirmed) {
+				t.Fatalf("expected explicit failure instead of ErrUnconfirmed: %v", err)
+			}
+			want := `Antigravity background commands ("go test ./...", "npm run e2e") did not finish within 30 minutes and was stopped.`
+			if err.Error() != want {
+				t.Fatalf("got error %q, want %q", err.Error(), want)
+			}
+			if !peer.runtime.orphanedBackground {
+				t.Fatal("expected orphanedBackground marked on 30m timeout")
+			}
+		})
+	})
+
+	t.Run("active log growth stays alive past 30m hold timeout while session/prompt stays open", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var size atomic.Int64
+			var modNano atomic.Int64
+			peer := startConfiguredAntigravityPrompt(t, func(context.Context) antigravityProbeState {
+				return antigravityProbeIdle
+			}, func(rt *acpRuntime, _ *recordingSink) <-chan struct{} {
+				rt.background.commandProbe = func(_ context.Context, ids []string) map[string]antigravityCommandStatus {
+					out := map[string]antigravityCommandStatus{}
+					for _, id := range ids {
+						out[id] = antigravityCommandStatus{
+							hasLog:     true,
+							logSize:    size.Load(),
+							logModTime: time.Unix(0, modNano.Load()),
+						}
+					}
+					return out
+				}
+				return nil
+			})
+
+			peer.command("long-build", "in_progress", false)
+			size.Store(100)
+			modNano.Store(time.Now().UnixNano())
+			peer.update(object{"sessionUpdate": "agent_message_chunk", "content": object{"type": "text", "text": "Running full build..."}})
+			peer.usage()
+
+			for range 10 {
+				time.Sleep(antigravityCommandSilentTimeout - time.Minute)
+				size.Add(256)
+				modNano.Store(time.Now().UnixNano())
+				peer.checkRunning()
+			}
+
+			peer.exitCommand("long-build")
+			peer.update(object{"sessionUpdate": "agent_message_chunk", "content": object{"type": "text", "text": "Build succeeded."}})
+			peer.usage()
+			peer.endPrompt()
+			peer.settle()
+			peer.checkResult(nil)
+			if peer.runtime.orphanedBackground {
+				t.Fatal("active build must not be marked orphaned")
+			}
+		})
+	})
+
+	t.Run("manual finish waiting works while session/prompt is still held open", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			wake := make(chan struct{}, 1)
+			peer := startConfiguredAntigravityPrompt(t, nil, func(rt *acpRuntime, _ *recordingSink) <-chan struct{} {
+				rt.agyCLI = true
+				rt.initial.AgentInfo = &acp.Implementation{Name: "agy", Version: "1.5.30"}
+				return wake
+			})
+
+			peer.command("hung-cmd", "in_progress", false)
+			peer.update(object{"sessionUpdate": "agent_message_chunk", "content": object{"type": "text", "text": "Changes ready; waiting on slow check."}})
+			peer.usage()
+			peer.checkRunning()
+
+			fn := peer.sink.getFinishWaiting()
+			if fn == nil {
+				t.Fatal("expected finishWaiting enabled during in-flight background command hold")
+			}
+			if err := fn(); err != nil {
+				t.Fatalf("finishWaiting returned error: %v", err)
+			}
+			peer.checkResult(nil)
+
+			if !peer.runtime.orphanedBackground {
+				t.Fatal("expected orphanedBackground set after manual finish waiting")
+			}
+			if got := peer.sink.byID["tool-hung-cmd"].Status; got != "interrupted" {
+				t.Fatalf("expected manually released command marked interrupted, got %q", got)
+			}
+			last := peer.sink.items[len(peer.sink.items)-1]
+			if last.Text != "Changes ready; waiting on slow check." || last.Phase != model.ItemPhaseFinal {
+				t.Fatalf("expected final reply preserved: %+v", last)
+			}
+		})
+	})
+
+	t.Run("pending external lever ask pauses silence timeout and resumes after answer", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var reqSink *pendingRequestTestSink
+			var logTime time.Time
+			peer := startConfiguredAntigravityPrompt(t, func(context.Context) antigravityProbeState {
+				return antigravityProbeIdle
+			}, func(rt *acpRuntime, sink *recordingSink) <-chan struct{} {
+				reqSink = &pendingRequestTestSink{recordingSink: sink}
+				reqSink.pending.Store(true)
+				rt.sink = reqSink
+				rt.background.commandProbe = func(_ context.Context, ids []string) map[string]antigravityCommandStatus {
+					out := map[string]antigravityCommandStatus{}
+					for _, id := range ids {
+						out[id] = antigravityCommandStatus{hasLog: true, logSize: 0, logModTime: logTime}
+					}
+					return out
+				}
+				return nil
+			})
+
+			peer.command("lever-ask", "in_progress", false)
+			logTime = time.Now()
+			peer.update(object{"sessionUpdate": "agent_message_chunk", "content": object{"type": "text", "text": "Please complete sign-in in the prompt."}})
+			peer.usage()
+
+			// User takes 15 minutes to answer `lever ask`: must stay running and keep FinishWaiting disabled.
+			time.Sleep(15 * time.Minute)
+			peer.checkRunning()
+			if reqSink.getFinishWaiting() != nil {
+				t.Fatal("finishWaiting must stay disabled while an external user request is pending")
+			}
+
+			// After user answers (pending becomes false), a still-wedged command expires after the fresh silence window.
+			reqSink.pending.Store(false)
+			time.Sleep(antigravityCommandSilentTimeout + antigravityCommandGraceTimeout + 2*antigravityCommandPollInterval)
+			peer.checkResult(nil)
+			if got := reqSink.byID["tool-lever-ask"].Status; got != "unknown" {
+				t.Fatalf("expected wedged command released after pending request cleared, got %q", got)
+			}
+		})
+	})
+
+	t.Run("fallback 30m hold timeout releases silent in-flight command without commandProbe", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			peer := startConfiguredAntigravityPrompt(t, func(context.Context) antigravityProbeState {
+				return antigravityProbeIdle
+			}, func(rt *acpRuntime, _ *recordingSink) <-chan struct{} {
+				rt.agyCLI = true
+				rt.initial.AgentInfo = &acp.Implementation{Name: "agy", Version: "1.5.30"}
+				return nil
+			})
+
+			peer.command("hung-no-probe", "in_progress", false)
+			peer.update(object{"sessionUpdate": "agent_message_chunk", "content": object{"type": "text", "text": "Waiting for background task."}})
+			peer.usage()
+
+			time.Sleep(antigravityCommandHoldTimeout - time.Minute)
+			peer.checkRunning()
+
+			time.Sleep(2 * time.Minute)
+			peer.checkResult(nil)
+			if !peer.runtime.orphanedBackground {
+				t.Fatal("expected orphanedBackground set on 30m in-flight hold expiry")
+			}
+			if got := peer.sink.byID["tool-hung-no-probe"].Status; got != "unknown" {
+				t.Fatalf("expected hung command marked unknown, got %q", got)
+			}
+		})
+	})
+
+	t.Run("releasing one silent in-flight command keeps sibling active command running", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var hungLogTime time.Time
+			var buildSize atomic.Int64
+			var buildLogTime atomic.Int64
+			peer := startConfiguredAntigravityPrompt(t, func(context.Context) antigravityProbeState {
+				return antigravityProbeIdle
+			}, func(rt *acpRuntime, _ *recordingSink) <-chan struct{} {
+				rt.background.commandProbe = func(_ context.Context, ids []string) map[string]antigravityCommandStatus {
+					out := map[string]antigravityCommandStatus{}
+					for _, id := range ids {
+						switch id {
+						case "hung-cmd":
+							out[id] = antigravityCommandStatus{hasLog: true, logSize: 0, logModTime: hungLogTime}
+						case "active-build":
+							out[id] = antigravityCommandStatus{
+								hasLog:     true,
+								logSize:    buildSize.Load(),
+								logModTime: time.Unix(0, buildLogTime.Load()),
+							}
+						}
+					}
+					return out
+				}
+				return nil
+			})
+
+			peer.command("hung-cmd", "in_progress", false)
+			hungLogTime = time.Now()
+			peer.command("active-build", "in_progress", false)
+			buildSize.Store(10)
+			buildLogTime.Store(time.Now().UnixNano())
+			peer.update(object{"sessionUpdate": "agent_message_chunk", "content": object{"type": "text", "text": "Build running."}})
+			peer.usage()
+
+			// Advance past 5m while keeping active-build's log growing.
+			for range 65 {
+				time.Sleep(antigravityCommandPollInterval)
+				buildSize.Add(16)
+				buildLogTime.Store(time.Now().UnixNano())
+			}
+			peer.checkRunning()
+			if got := peer.sink.byID["tool-hung-cmd"].Status; got != "unknown" {
+				t.Fatalf("expected silent sibling marked unknown, got %q", got)
+			}
+			if got := peer.sink.byID["tool-active-build"].Status; got != "running" {
+				t.Fatalf("expected active sibling still running, got %q", got)
+			}
+
+			peer.exitCommand("active-build")
+			peer.update(object{"sessionUpdate": "agent_message_chunk", "content": object{"type": "text", "text": "Build complete."}})
+			peer.usage()
+			peer.endPrompt()
+			peer.settle()
+			peer.checkResult(nil)
+		})
+	})
 }

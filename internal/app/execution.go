@@ -319,6 +319,12 @@ func (e *execution) SetFinishWaiting(fn func() error) {
 	}
 }
 
+func (e *execution) HasPendingRequest() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return len(e.requests) > 0
+}
+
 func (e *execution) guardrailPausedLocked() bool {
 	if (e.run.Status != "running" && e.run.Status != "starting") || len(e.requests) > 0 {
 		return true

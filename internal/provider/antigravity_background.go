@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -34,22 +35,23 @@ const (
 )
 
 type antigravityBackground struct {
-	changed          chan struct{}
-	finishWait       chan struct{}
-	runningPastUsage map[string]bool
-	commandStarted   map[string]time.Time
-	requests         int
-	waiting          bool
-	replyPending     bool
-	replyText        bool
-	settling         bool
-	generation       uint64
-	probe            func(context.Context) antigravityProbeState
-	childProbe       antigravityChildProbe
-	commandProbe     antigravityCommandProbe
-	childCalls       map[string]int
-	childStates      map[string]string
-	lastChildCheck   time.Time
+	changed           chan struct{}
+	finishWait        chan struct{}
+	runningPastUsage  map[string]bool
+	commandStarted    map[string]time.Time
+	requests          int
+	waiting           bool
+	finishWaitAllowed bool
+	replyPending      bool
+	replyText         bool
+	settling          bool
+	generation        uint64
+	probe             func(context.Context) antigravityProbeState
+	childProbe        antigravityChildProbe
+	commandProbe      antigravityCommandProbe
+	childCalls        map[string]int
+	childStates       map[string]string
+	lastChildCheck    time.Time
 }
 
 func newAntigravityBackground() *antigravityBackground {
@@ -119,6 +121,18 @@ func (background *antigravityBackground) heldOnlyByCommands(tools map[string]*ac
 	return true
 }
 
+func (background *antigravityBackground) heldOnlyByPostUsageCommands(tools map[string]*acpToolState) bool {
+	if !background.heldOnlyByCommands(tools) {
+		return false
+	}
+	for _, pastUsage := range background.runningPastUsage {
+		if !pastUsage {
+			return false
+		}
+	}
+	return true
+}
+
 func (background *antigravityBackground) observe(update acp.SessionUpdate, tools map[string]*acpToolState) bool {
 	switch {
 	case update.ToolCall != nil:
@@ -135,6 +149,8 @@ func (background *antigravityBackground) observe(update acp.SessionUpdate, tools
 			} else if background.replyPending {
 				background.replyText = true
 				background.signal()
+			} else if len(background.runningPastUsage) > 0 {
+				background.signal()
 			}
 		}
 	case update.AgentThoughtChunk != nil:
@@ -145,7 +161,7 @@ func (background *antigravityBackground) observe(update acp.SessionUpdate, tools
 				background.replyText = false
 			}
 			background.signal()
-		} else if background.replyPending {
+		} else if background.replyPending || len(background.runningPastUsage) > 0 {
 			background.signal()
 		}
 	case update.UsageUpdate != nil:
@@ -165,6 +181,8 @@ func (background *antigravityBackground) observe(update acp.SessionUpdate, tools
 			background.signal()
 		} else if replyText {
 			background.replyPending = false
+			background.signal()
+		} else if len(background.runningPastUsage) > 0 {
 			background.signal()
 		}
 	}
@@ -211,6 +229,8 @@ func (background *antigravityBackground) observeTool(tool *acpToolState, created
 		background.replyPending = true
 		background.replyText = false
 		background.signal()
+	} else if !background.waiting && len(background.runningPastUsage) > 0 && (created || !daemon) {
+		background.signal()
 	}
 	return false
 }
@@ -230,11 +250,40 @@ func (c *acpRuntime) hasPostToolReplyLocked() bool {
 	return ok && item.Kind == "text" && item.Phase == model.ItemPhaseFinal && strings.TrimSpace(item.Text) != ""
 }
 
+func (c *acpRuntime) hasExternalPendingRequestLocked() bool {
+	if p, ok := c.sink.(pendingRequestSink); ok {
+		return p.HasPendingRequest()
+	}
+	return false
+}
+
+func (c *acpRuntime) hasPendingUserRequestLocked() bool {
+	if c.background != nil && c.background.requests > 0 {
+		return true
+	}
+	return c.hasExternalPendingRequestLocked()
+}
+
+func (c *acpRuntime) inFlightCommandCandidatesLocked() bool {
+	bg := c.background
+	if !c.active || c.err != nil || bg == nil || bg.waiting || c.promptReplyOpen || c.pendingSteerID != "" {
+		return false
+	}
+	return bg.heldOnlyByPostUsageCommands(c.tools)
+}
+
+func (c *acpRuntime) inFlightCommandHoldLocked() bool {
+	if !c.inFlightCommandCandidatesLocked() {
+		return false
+	}
+	return !c.hasPendingUserRequestLocked()
+}
+
 func (c *acpRuntime) requestFinishBackgroundWaiting() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	bg := c.background
-	if !c.active || bg == nil || !bg.waiting || !bg.heldOnlyByCommands(c.tools) || !c.hasPostToolReplyLocked() {
+	if !c.active || bg == nil || !bg.finishWaitAllowed || !c.hasPostToolReplyLocked() || c.hasPendingUserRequestLocked() {
 		return ErrNotWaitingBackground
 	}
 	select {
@@ -274,6 +323,455 @@ type antigravityCommandLogWatch struct {
 	silentSince time.Time
 }
 
+type antigravityCommandMonitor struct {
+	holdTimer         *time.Timer
+	pollTimer         *time.Timer
+	logWatches        map[string]*antigravityCommandLogWatch
+	holdDeadline      time.Time
+	holdEnteredAt     time.Time
+	nextPoll          time.Time
+	lastPoll          time.Time
+	finishWaitEnabled bool
+}
+
+func newAntigravityCommandMonitor() *antigravityCommandMonitor {
+	holdTimer := time.NewTimer(antigravityCommandHoldTimeout)
+	holdTimer.Stop()
+	pollTimer := time.NewTimer(antigravityCommandPollInterval)
+	pollTimer.Stop()
+	return &antigravityCommandMonitor{
+		holdTimer:  holdTimer,
+		pollTimer:  pollTimer,
+		logWatches: map[string]*antigravityCommandLogWatch{},
+	}
+}
+
+func (m *antigravityCommandMonitor) stopTimers() {
+	if m == nil {
+		return
+	}
+	m.holdTimer.Stop()
+	m.pollTimer.Stop()
+}
+
+func (m *antigravityCommandMonitor) resetHoldWindow() {
+	m.holdDeadline = time.Time{}
+	m.holdEnteredAt = time.Time{}
+	m.nextPoll = time.Time{}
+	m.lastPoll = time.Time{}
+}
+
+func (m *antigravityCommandMonitor) pauseForPendingRequestLocked(c *acpRuntime, now time.Time) {
+	m.holdDeadline = time.Time{}
+	m.holdEnteredAt = now
+	for _, w := range m.logWatches {
+		w.silentSince = now
+	}
+	m.syncFinishWaitingLocked(c, false)
+}
+
+func (m *antigravityCommandMonitor) syncFinishWaitingLocked(c *acpRuntime, enabled bool) {
+	if c.background != nil {
+		c.background.finishWaitAllowed = enabled
+	}
+	if m.finishWaitEnabled == enabled || c.sink == nil {
+		return
+	}
+	m.finishWaitEnabled = enabled
+	var fn func() error
+	if enabled {
+		fn = c.requestFinishBackgroundWaiting
+	}
+	c.mu.Unlock()
+	c.sink.SetFinishWaiting(fn)
+	c.mu.Lock()
+}
+
+func (m *antigravityCommandMonitor) close(c *acpRuntime) {
+	if m == nil {
+		return
+	}
+	m.stopTimers()
+	c.mu.Lock()
+	m.syncFinishWaitingLocked(c, false)
+	c.mu.Unlock()
+}
+
+func (m *antigravityCommandMonitor) armLocked(c *acpRuntime, activeHold, watchExternalRequest bool) (<-chan time.Time, <-chan time.Time) {
+	if !activeHold {
+		if watchExternalRequest {
+			now := time.Now()
+			m.holdDeadline = time.Time{}
+			m.holdEnteredAt = now
+			for _, w := range m.logWatches {
+				w.silentSince = now
+			}
+			if m.nextPoll.IsZero() {
+				m.nextPoll = now.Add(antigravityCommandPollInterval)
+			}
+			m.pollTimer.Reset(max(time.Duration(0), time.Until(m.nextPoll)))
+			return nil, m.pollTimer.C
+		}
+		m.resetHoldWindow()
+		return nil, nil
+	}
+	now := time.Now()
+	if m.holdDeadline.IsZero() {
+		m.holdDeadline = now.Add(antigravityCommandHoldTimeout)
+	}
+	m.holdTimer.Reset(max(time.Duration(0), time.Until(m.holdDeadline)))
+	holdTimeout := m.holdTimer.C
+	var pollTimeout <-chan time.Time
+	if c.background.commandProbe != nil {
+		if m.holdEnteredAt.IsZero() {
+			m.holdEnteredAt = now
+		}
+		if m.nextPoll.IsZero() {
+			m.nextPoll = now.Add(antigravityCommandPollInterval)
+		}
+		m.pollTimer.Reset(max(time.Duration(0), time.Until(m.nextPoll)))
+		pollTimeout = m.pollTimer.C
+	}
+	return holdTimeout, pollTimeout
+}
+
+func (c *acpRuntime) armInFlightCommandMonitor(mon *antigravityCommandMonitor) (uint64, <-chan time.Time, <-chan time.Time, bool) {
+	if mon == nil || c.background == nil {
+		return 0, nil, nil, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for {
+		preGen := c.background.generation
+		candidates := c.inFlightCommandCandidatesLocked()
+		externalPending := candidates && c.hasExternalPendingRequestLocked()
+		activeHold := candidates && !externalPending
+		mon.syncFinishWaitingLocked(c, activeHold && c.hasPostToolReplyLocked())
+		if c.err != nil {
+			mon.resetHoldWindow()
+			return 0, nil, nil, false
+		}
+		if c.background.generation != preGen {
+			continue
+		}
+		holdTimeout, pollTimeout := mon.armLocked(c, activeHold, externalPending)
+		return preGen, holdTimeout, pollTimeout, true
+	}
+}
+
+type antigravityBackgroundCommandError struct {
+	message string
+}
+
+func (e antigravityBackgroundCommandError) Error() string {
+	return e.message
+}
+
+const antigravityCommandErrorLabelMaxRunes = 80
+
+func (c *acpRuntime) backgroundCommandLabelLocked(id string) string {
+	var raw string
+	if item, ok := c.items["tool-"+id]; ok {
+		if title := strings.TrimSpace(item.Title); title != "" && !isGenericACPToolTitle(title, model.ToolActionCommand) {
+			raw = title
+		}
+	}
+	if raw == "" {
+		if tool := c.tools[id]; tool != nil {
+			input := obj(tool.RawInput)
+			raw = strings.TrimSpace(cmp.Or(
+				str(input["CommandLine"]),
+				str(input["command_line"]),
+				str(input["commandLine"]),
+				str(input["command"]),
+			))
+			if raw == "" && !isGenericACPToolTitle(tool.Title, model.ToolActionCommand) {
+				raw = strings.TrimSpace(tool.Title)
+			}
+		}
+	}
+	if raw == "" {
+		return ""
+	}
+	for line := range strings.SplitSeq(raw, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		compact := strings.Join(fields, " ")
+		runes := []rune(compact)
+		if len(runes) > antigravityCommandErrorLabelMaxRunes {
+			return string(runes[:antigravityCommandErrorLabelMaxRunes-1]) + "…"
+		}
+		return compact
+	}
+	return ""
+}
+
+func (c *acpRuntime) backgroundCommandTimeoutErrorLocked(ids []string, silent bool) error {
+	sorted := slices.Clone(ids)
+	slices.Sort(sorted)
+	labels := make([]string, 0, len(sorted))
+	for _, id := range sorted {
+		if label := c.backgroundCommandLabelLocked(id); label != "" {
+			labels = append(labels, fmt.Sprintf("%q", label))
+		}
+	}
+	var subject string
+	switch len(labels) {
+	case 0:
+		subject = "Antigravity background command"
+	case 1:
+		subject = fmt.Sprintf("Antigravity background command %s", labels[0])
+	default:
+		subject = fmt.Sprintf("Antigravity background commands (%s)", strings.Join(labels, ", "))
+	}
+	if silent {
+		minutes := max(1, int(antigravityCommandSilentTimeout/time.Minute))
+		return antigravityBackgroundCommandError{
+			message: fmt.Sprintf("%s produced no output for %d minutes and was stopped.", subject, minutes),
+		}
+	}
+	minutes := max(1, int(antigravityCommandHoldTimeout/time.Minute))
+	return antigravityBackgroundCommandError{
+		message: fmt.Sprintf("%s did not finish within %d minutes and was stopped.", subject, minutes),
+	}
+}
+
+func (c *acpRuntime) finishHeldCommandsResultLocked(mon *antigravityCommandMonitor, inFlight bool, timeoutErr error) (bool, acp.PromptResponse, error) {
+	bg := c.background
+	mon.resetHoldWindow()
+	bg.settling = false
+	bg.replyPending = false
+	bg.replyText = false
+	if !inFlight {
+		if c.turnReplyTextID != "" && c.turnReplyClosedByUsage {
+			if err := c.markTurnReplyFinal(); err != nil {
+				return false, acp.PromptResponse{}, err
+			}
+		}
+		return false, acp.PromptResponse{}, nil
+	}
+	mon.syncFinishWaitingLocked(c, false)
+	if c.hasPostToolReplyLocked() {
+		if err := c.finishMessage(); err != nil {
+			return false, acp.PromptResponse{}, err
+		}
+		if err := c.markTurnReplyFinal(); err != nil {
+			return false, acp.PromptResponse{}, err
+		}
+		return true, acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, nil
+	}
+	if timeoutErr == nil {
+		timeoutErr = antigravityBackgroundCommandError{message: "Antigravity background command was stopped."}
+	}
+	return true, acp.PromptResponse{}, timeoutErr
+}
+
+func (c *acpRuntime) handleFinishWaitingLocked(mon *antigravityCommandMonitor, inFlight bool) (bool, acp.PromptResponse, error) {
+	bg := c.background
+	activeHold := bg.heldOnlyByCommands(c.tools) && !c.hasPendingUserRequestLocked()
+	if inFlight {
+		activeHold = c.inFlightCommandHoldLocked()
+	}
+	if c.err != nil || !activeHold || !c.hasPostToolReplyLocked() {
+		return false, acp.PromptResponse{}, nil
+	}
+	ids := slices.Collect(maps.Keys(bg.runningPastUsage))
+	if err := c.releaseOrphanedCommandsLocked(ids, "interrupted"); err != nil {
+		return false, acp.PromptResponse{}, err
+	}
+	for _, id := range ids {
+		delete(mon.logWatches, id)
+	}
+	return c.finishHeldCommandsResultLocked(mon, inFlight, nil)
+}
+
+func (c *acpRuntime) handleCommandPollLocked(mon *antigravityCommandMonitor, gen uint64, inFlight bool) (bool, acp.PromptResponse, error) {
+	bg := c.background
+	stillHeld := func() bool {
+		if inFlight {
+			return c.inFlightCommandHoldLocked()
+		}
+		return bg.heldOnlyByCommands(c.tools) && !c.hasPendingUserRequestLocked()
+	}
+	if c.err != nil || bg.generation != gen {
+		return false, acp.PromptResponse{}, nil
+	}
+	now := time.Now()
+	if c.hasPendingUserRequestLocked() {
+		mon.pauseForPendingRequestLocked(c, now)
+		mon.lastPoll = now
+		mon.nextPoll = now.Add(antigravityCommandPollInterval)
+		return false, acp.PromptResponse{}, nil
+	}
+	if bg.commandProbe == nil || !stillHeld() {
+		mon.nextPoll = time.Time{}
+		return false, acp.PromptResponse{}, nil
+	}
+	if !mon.lastPoll.IsZero() {
+		elapsed := now.Sub(mon.lastPoll)
+		wallElapsed := now.Round(0).Sub(mon.lastPoll.Round(0))
+		if elapsed > antigravityCommandPollInterval+30*time.Second || wallElapsed > antigravityCommandPollInterval+30*time.Second {
+			// Host sleep or timer stall: do not treat sleep time as command silence.
+			mon.holdEnteredAt = now
+			for _, w := range mon.logWatches {
+				w.silentSince = now
+			}
+		}
+	}
+	mon.lastPoll = now
+	mon.nextPoll = now.Add(antigravityCommandPollInterval)
+	ids := slices.Collect(maps.Keys(bg.runningPastUsage))
+	probe := bg.commandProbe
+	c.mu.Unlock()
+	statuses := probe(c.ctx, ids)
+	c.mu.Lock()
+	if c.err != nil {
+		return false, acp.PromptResponse{}, nil
+	}
+	if err := c.ctx.Err(); err != nil {
+		return false, acp.PromptResponse{}, err
+	}
+	if c.hasPendingUserRequestLocked() {
+		mon.pauseForPendingRequestLocked(c, time.Now())
+		return false, acp.PromptResponse{}, nil
+	}
+	if bg.generation != gen || !stillHeld() {
+		return false, acp.PromptResponse{}, nil
+	}
+	for id := range mon.logWatches {
+		if _, ok := bg.runningPastUsage[id]; !ok {
+			delete(mon.logWatches, id)
+		}
+	}
+	type doneCommand struct {
+		id     string
+		status string
+	}
+	var doneCmds []doneCommand
+	var silentExpired []string
+	for _, id := range ids {
+		st, ok := statuses[id]
+		if !ok {
+			continue
+		}
+		if st.done {
+			doneCmds = append(doneCmds, doneCommand{id: id, status: st.terminalStatus})
+			continue
+		}
+		w := mon.logWatches[id]
+		if st.hasLog {
+			if w == nil {
+				silentSince := now
+				startedAt := bg.commandStarted[id]
+				if !st.logModTime.IsZero() && !st.logModTime.After(now) &&
+					(startedAt.IsZero() || !st.logModTime.Before(startedAt.Add(-time.Minute))) {
+					silentSince = st.logModTime
+				}
+				w = &antigravityCommandLogWatch{
+					size:        st.logSize,
+					modTime:     st.logModTime,
+					silentSince: silentSince,
+				}
+				mon.logWatches[id] = w
+			} else if st.logSize != w.size || !st.logModTime.Equal(w.modTime) {
+				w.size = st.logSize
+				w.modTime = st.logModTime
+				w.silentSince = now
+				mon.holdDeadline = time.Time{}
+			}
+		} else if w == nil {
+			silentSince := now
+			if startedAt := bg.commandStarted[id]; !startedAt.IsZero() && !startedAt.After(now) {
+				silentSince = startedAt
+			}
+			w = &antigravityCommandLogWatch{
+				size:        -1,
+				silentSince: silentSince,
+			}
+			mon.logWatches[id] = w
+		}
+		if w != nil && now.Sub(w.silentSince) >= antigravityCommandSilentTimeout && now.Sub(mon.holdEnteredAt) >= antigravityCommandGraceTimeout {
+			silentExpired = append(silentExpired, id)
+		}
+	}
+	for _, dc := range doneCmds {
+		delete(bg.runningPastUsage, dc.id)
+		delete(bg.commandStarted, dc.id)
+		delete(mon.logWatches, dc.id)
+		if err := c.finishBackgroundCommandItemLocked(dc.id, dc.status); err != nil {
+			return false, acp.PromptResponse{}, err
+		}
+	}
+	if len(doneCmds) > 0 && len(bg.runningPastUsage) == 0 {
+		if inFlight {
+			mon.resetHoldWindow()
+			mon.syncFinishWaitingLocked(c, false)
+		} else {
+			bg.settling = true
+		}
+		return false, acp.PromptResponse{}, nil
+	}
+	if len(silentExpired) > 0 {
+		state, ok, err := c.probeAntigravityBackgroundLocked()
+		if err != nil {
+			return false, acp.PromptResponse{}, err
+		}
+		if !ok || state != antigravityProbeIdle || !stillHeld() {
+			return false, acp.PromptResponse{}, nil
+		}
+		if err := c.releaseOrphanedCommandsLocked(silentExpired, "unknown"); err != nil {
+			return false, acp.PromptResponse{}, err
+		}
+		for _, id := range silentExpired {
+			delete(mon.logWatches, id)
+		}
+		if len(bg.runningPastUsage) == 0 {
+			return c.finishHeldCommandsResultLocked(mon, inFlight, c.backgroundCommandTimeoutErrorLocked(silentExpired, true))
+		}
+	}
+	return false, acp.PromptResponse{}, nil
+}
+
+func (c *acpRuntime) handleCommandHoldExpiredLocked(mon *antigravityCommandMonitor, gen uint64, inFlight bool) (bool, acp.PromptResponse, error) {
+	bg := c.background
+	stillHeld := func() bool {
+		if inFlight {
+			return c.inFlightCommandHoldLocked()
+		}
+		return bg.heldOnlyByCommands(c.tools) && !c.hasPendingUserRequestLocked()
+	}
+	if c.err != nil || bg.generation != gen {
+		return false, acp.PromptResponse{}, nil
+	}
+	if c.hasPendingUserRequestLocked() {
+		mon.pauseForPendingRequestLocked(c, time.Now())
+		return false, acp.PromptResponse{}, nil
+	}
+	if !stillHeld() {
+		return false, acp.PromptResponse{}, nil
+	}
+	if inFlight && bg.probe != nil {
+		state, ok, err := c.probeAntigravityBackgroundLocked()
+		if err != nil {
+			return false, acp.PromptResponse{}, err
+		}
+		if !ok || state != antigravityProbeIdle || !stillHeld() {
+			mon.holdDeadline = time.Time{}
+			return false, acp.PromptResponse{}, nil
+		}
+	}
+	ids := slices.Collect(maps.Keys(bg.runningPastUsage))
+	if err := c.releaseOrphanedCommandsLocked(ids, "unknown"); err != nil {
+		return false, acp.PromptResponse{}, err
+	}
+	for _, id := range ids {
+		delete(mon.logWatches, id)
+	}
+	return c.finishHeldCommandsResultLocked(mon, inFlight, c.backgroundCommandTimeoutErrorLocked(ids, false))
+}
+
 func (background *antigravityBackground) startRequest() {
 	background.requests++
 	if background.waiting {
@@ -296,7 +794,7 @@ func (c *acpRuntime) finishAntigravityRequest() {
 	c.background.signal()
 }
 
-func (c *acpRuntime) awaitPromptBoundary(result acp.PromptResponse, wake <-chan struct{}, queued bool) (bool, error) {
+func (c *acpRuntime) awaitPromptBoundary(result acp.PromptResponse, wake <-chan struct{}, queued bool, mon *antigravityCommandMonitor) (bool, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	background := c.background
@@ -309,42 +807,30 @@ func (c *acpRuntime) awaitPromptBoundary(result acp.PromptResponse, wake <-chan 
 	settleTimer := time.NewTimer(antigravitySettleTimeout)
 	settleTimer.Stop()
 	defer settleTimer.Stop()
-	commandHoldTimer := time.NewTimer(antigravityCommandHoldTimeout)
-	commandHoldTimer.Stop()
-	defer commandHoldTimer.Stop()
-	commandPollTimer := time.NewTimer(antigravityCommandPollInterval)
-	commandPollTimer.Stop()
-	defer commandPollTimer.Stop()
 	replySettleTimer := time.NewTimer(antigravitySettleTimeout)
 	replySettleTimer.Stop()
 	defer replySettleTimer.Stop()
 
-	finishWaitingEnabled := false
-	setFinishWaiting := func(enabled bool) {
-		if finishWaitingEnabled == enabled || c.sink == nil {
-			return
-		}
-		finishWaitingEnabled = enabled
-		var fn func() error
-		if enabled {
-			fn = c.requestFinishBackgroundWaiting
-		}
-		c.mu.Unlock()
-		c.sink.SetFinishWaiting(fn)
-		c.mu.Lock()
+	ownsMonitor := mon == nil
+	if ownsMonitor {
+		mon = newAntigravityCommandMonitor()
 	}
-	defer setFinishWaiting(false)
+	defer func() {
+		mon.stopTimers()
+		mon.syncFinishWaitingLocked(c, false)
+	}()
 
-	logWatches := map[string]*antigravityCommandLogWatch{}
-	var generatingSince, childIdleSince, childReplySince, commandHoldDeadline, holdEnteredAt, nextCommandPoll, lastCommandPoll time.Time
+	var generatingSince, childIdleSince, childReplySince time.Time
 	for c.err == nil && (len(background.runningPastUsage) > 0 || background.requests > 0 || background.replyPending || background.settling || len(background.childCalls) > 0) {
 		background.waiting = true
 		if queued && c.ctx.Err() == nil {
 			return true, nil
 		}
 		preGen := background.generation
-		canFinishWaiting := background.heldOnlyByCommands(c.tools) && c.hasPostToolReplyLocked()
-		setFinishWaiting(canFinishWaiting)
+		commandCandidates := background.heldOnlyByCommands(c.tools)
+		externalPending := commandCandidates && c.hasExternalPendingRequestLocked()
+		activeCommandHold := commandCandidates && !externalPending
+		mon.syncFinishWaitingLocked(c, activeCommandHold && c.hasPostToolReplyLocked())
 		if c.err != nil {
 			return false, nil
 		}
@@ -353,10 +839,7 @@ func (c *acpRuntime) awaitPromptBoundary(result acp.PromptResponse, wake <-chan 
 		}
 		var replyTimeout, settleTimeout, commandHoldTimeout, commandPollTimeout, replySettleTimeout <-chan time.Time
 		if len(background.runningPastUsage) == 0 && background.requests == 0 {
-			commandHoldDeadline = time.Time{}
-			holdEnteredAt = time.Time{}
-			nextCommandPoll = time.Time{}
-			lastCommandPoll = time.Time{}
+			mon.resetHoldWindow()
 			if background.settling || len(background.childCalls) > 0 {
 				settleTimer.Reset(antigravitySettleTimeout)
 				settleTimeout = settleTimer.C
@@ -371,29 +854,7 @@ func (c *acpRuntime) awaitPromptBoundary(result acp.PromptResponse, wake <-chan 
 			generatingSince = time.Time{}
 			childIdleSince = time.Time{}
 			childReplySince = time.Time{}
-			if background.heldOnlyByCommands(c.tools) {
-				now := time.Now()
-				if commandHoldDeadline.IsZero() {
-					commandHoldDeadline = now.Add(antigravityCommandHoldTimeout)
-				}
-				commandHoldTimer.Reset(max(time.Duration(0), time.Until(commandHoldDeadline)))
-				commandHoldTimeout = commandHoldTimer.C
-				if background.commandProbe != nil {
-					if holdEnteredAt.IsZero() {
-						holdEnteredAt = now
-					}
-					if nextCommandPoll.IsZero() {
-						nextCommandPoll = now.Add(antigravityCommandPollInterval)
-					}
-					commandPollTimer.Reset(max(time.Duration(0), time.Until(nextCommandPoll)))
-					commandPollTimeout = commandPollTimer.C
-				}
-			} else {
-				commandHoldDeadline = time.Time{}
-				holdEnteredAt = time.Time{}
-				nextCommandPoll = time.Time{}
-				lastCommandPoll = time.Time{}
-			}
+			commandHoldTimeout, commandPollTimeout = mon.armLocked(c, activeCommandHold, externalPending)
 			if background.requests == 0 && c.turnReplyTextID != "" && c.turnReplyClosedByUsage {
 				replySettleTimer.Reset(antigravitySettleTimeout)
 				replySettleTimeout = replySettleTimer.C
@@ -433,44 +894,21 @@ func (c *acpRuntime) awaitPromptBoundary(result acp.PromptResponse, wake <-chan 
 		c.mu.Lock()
 		replyTimer.Stop()
 		settleTimer.Stop()
-		commandHoldTimer.Stop()
-		commandPollTimer.Stop()
+		mon.stopTimers()
 		replySettleTimer.Stop()
 		if changed {
 			generatingSince = time.Time{}
 			childIdleSince = time.Time{}
 			childReplySince = time.Time{}
-			commandHoldDeadline = time.Time{}
-			holdEnteredAt = time.Time{}
-			nextCommandPoll = time.Time{}
-			lastCommandPoll = time.Time{}
+			mon.resetHoldWindow()
 		}
 		if err != nil {
 			return false, err
 		}
 		if finishRequested {
-			if c.err != nil || !background.heldOnlyByCommands(c.tools) || !c.hasPostToolReplyLocked() {
-				continue
-			}
-			ids := slices.Collect(maps.Keys(background.runningPastUsage))
-			if err := c.releaseOrphanedCommandsLocked(ids, "interrupted"); err != nil {
+			if _, _, err := c.handleFinishWaitingLocked(mon, false); err != nil {
 				return false, err
 			}
-			for _, id := range ids {
-				delete(logWatches, id)
-			}
-			if c.turnReplyTextID != "" && c.turnReplyClosedByUsage {
-				if err := c.markTurnReplyFinal(); err != nil {
-					return false, err
-				}
-			}
-			commandHoldDeadline = time.Time{}
-			holdEnteredAt = time.Time{}
-			nextCommandPoll = time.Time{}
-			lastCommandPoll = time.Time{}
-			background.settling = false
-			background.replyPending = false
-			background.replyText = false
 			continue
 		}
 		if replySettled {
@@ -482,145 +920,15 @@ func (c *acpRuntime) awaitPromptBoundary(result acp.PromptResponse, wake <-chan 
 			continue
 		}
 		if commandPollFired {
-			if c.err != nil || background.generation != gen || !background.heldOnlyByCommands(c.tools) || background.commandProbe == nil {
-				continue
-			}
-			now := time.Now()
-			if !lastCommandPoll.IsZero() && now.Sub(lastCommandPoll) > antigravityCommandPollInterval+30*time.Second {
-				// Host sleep or timer stall: do not treat sleep time as command silence.
-				holdEnteredAt = now
-				for _, w := range logWatches {
-					w.silentSince = now
-				}
-			}
-			lastCommandPoll = now
-			nextCommandPoll = now.Add(antigravityCommandPollInterval)
-			ids := slices.Collect(maps.Keys(background.runningPastUsage))
-			probe := background.commandProbe
-			c.mu.Unlock()
-			statuses := probe(c.ctx, ids)
-			c.mu.Lock()
-			if c.err != nil {
-				return false, nil
-			}
-			if err := c.ctx.Err(); err != nil {
+			if _, _, err := c.handleCommandPollLocked(mon, gen, false); err != nil {
 				return false, err
-			}
-			if background.generation != gen || !background.heldOnlyByCommands(c.tools) {
-				continue
-			}
-			for id := range logWatches {
-				if _, ok := background.runningPastUsage[id]; !ok {
-					delete(logWatches, id)
-				}
-			}
-			type doneCommand struct {
-				id     string
-				status string
-			}
-			var doneCmds []doneCommand
-			var silentExpired []string
-			for _, id := range ids {
-				st, ok := statuses[id]
-				if !ok {
-					continue
-				}
-				if st.done {
-					doneCmds = append(doneCmds, doneCommand{id: id, status: st.terminalStatus})
-					continue
-				}
-				if st.hasLog {
-					w := logWatches[id]
-					if w == nil {
-						silentSince := now
-						startedAt := background.commandStarted[id]
-						if !st.logModTime.IsZero() && !st.logModTime.After(now) &&
-							(startedAt.IsZero() || !st.logModTime.Before(startedAt.Add(-time.Minute))) {
-							silentSince = st.logModTime
-						}
-						w = &antigravityCommandLogWatch{
-							size:        st.logSize,
-							modTime:     st.logModTime,
-							silentSince: silentSince,
-						}
-						logWatches[id] = w
-					} else if st.logSize != w.size || !st.logModTime.Equal(w.modTime) {
-						w.size = st.logSize
-						w.modTime = st.logModTime
-						w.silentSince = now
-						commandHoldDeadline = time.Time{}
-					}
-					if now.Sub(w.silentSince) >= antigravityCommandSilentTimeout && now.Sub(holdEnteredAt) >= antigravityCommandGraceTimeout {
-						silentExpired = append(silentExpired, id)
-					}
-				}
-			}
-			for _, dc := range doneCmds {
-				delete(background.runningPastUsage, dc.id)
-				delete(background.commandStarted, dc.id)
-				delete(logWatches, dc.id)
-				if err := c.finishBackgroundCommandItemLocked(dc.id, dc.status); err != nil {
-					return false, err
-				}
-			}
-			if len(doneCmds) > 0 && len(background.runningPastUsage) == 0 {
-				background.settling = true
-				continue
-			}
-			if len(silentExpired) > 0 {
-				state, ok, err := c.probeAntigravityBackgroundLocked()
-				if err != nil {
-					return false, err
-				}
-				if !ok || state != antigravityProbeIdle || !background.heldOnlyByCommands(c.tools) {
-					continue
-				}
-				if err := c.releaseOrphanedCommandsLocked(silentExpired, "unknown"); err != nil {
-					return false, err
-				}
-				for _, id := range silentExpired {
-					delete(logWatches, id)
-				}
-				if len(background.runningPastUsage) == 0 {
-					if c.turnReplyTextID != "" && c.turnReplyClosedByUsage {
-						if err := c.markTurnReplyFinal(); err != nil {
-							return false, err
-						}
-					}
-					commandHoldDeadline = time.Time{}
-					holdEnteredAt = time.Time{}
-					nextCommandPoll = time.Time{}
-					lastCommandPoll = time.Time{}
-					background.settling = false
-					background.replyPending = false
-					background.replyText = false
-				}
 			}
 			continue
 		}
 		if commandHoldExpired {
-			if c.err != nil || background.generation != gen || !background.heldOnlyByCommands(c.tools) {
-				continue
-			}
-			ids := slices.Collect(maps.Keys(background.runningPastUsage))
-			if err := c.releaseOrphanedCommandsLocked(ids, "unknown"); err != nil {
+			if _, _, err := c.handleCommandHoldExpiredLocked(mon, gen, false); err != nil {
 				return false, err
 			}
-			for _, id := range ids {
-				delete(logWatches, id)
-			}
-			if c.turnReplyTextID != "" && c.turnReplyClosedByUsage {
-				if err := c.markTurnReplyFinal(); err != nil {
-					return false, err
-				}
-			}
-			commandHoldDeadline = time.Time{}
-			holdEnteredAt = time.Time{}
-			nextCommandPoll = time.Time{}
-			lastCommandPoll = time.Time{}
-			background.settling = false
-			background.replyPending = false
-			background.replyText = false
 			continue
 		}
 		if !settled {

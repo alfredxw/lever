@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	acp "github.com/coder/acp-go-sdk"
 )
@@ -139,7 +140,8 @@ func (c *acpRuntime) runPrompts(blocks []acp.ContentBlock, steers <-chan struct{
 		defer stop()
 	}
 	method := c.steerMethod()
-	if method == "" || steers == nil {
+	steeringEnabled := method != "" && steers != nil
+	if !steeringEnabled && c.background == nil {
 		result, err = c.sendPrompt(blocks)
 		if err == nil {
 			c.mu.Lock()
@@ -150,23 +152,20 @@ func (c *acpRuntime) runPrompts(blocks []acp.ContentBlock, steers <-chan struct{
 			}
 			c.mu.Unlock()
 		}
-		if err == nil {
-			_, err = c.awaitPromptBoundary(result, nil, false)
-		}
-		if err == nil && result.StopReason == acp.StopReasonEndTurn {
-			c.mu.Lock()
-			err = c.finishMessage()
-			if err == nil {
-				err = c.markTurnReplyFinal()
-			}
-			c.mu.Unlock()
-		}
 		return result, err
 	}
-	started := make(chan struct{})
+	var started chan struct{}
+	if steeringEnabled {
+		started = make(chan struct{})
+	}
 	var steerAck chan string
-	if method == "session/prompt" && c.background != nil {
+	if steeringEnabled && method == "session/prompt" && c.background != nil {
 		steerAck = make(chan string, 4)
+	}
+	var mon *antigravityCommandMonitor
+	if c.background != nil {
+		mon = newAntigravityCommandMonitor()
+		defer mon.close(c)
 	}
 	c.mu.Lock()
 	c.promptStarted = started
@@ -206,7 +205,10 @@ func (c *acpRuntime) runPrompts(blocks []acp.ContentBlock, steers <-chan struct{
 			} else {
 				reply.response, reply.err = c.sendPrompt(prompt)
 			}
-			replies <- reply
+			select {
+			case replies <- reply:
+			case <-c.ctx.Done():
+			}
 		}()
 	}
 	launch("session/prompt", "", 0, blocks)
@@ -235,18 +237,20 @@ func (c *acpRuntime) runPrompts(blocks []acp.ContentBlock, steers <-chan struct{
 			if finishErr != nil {
 				return result, finishErr
 			}
-			select {
-			case <-started:
-				if err := arm(); err != nil {
-					return result, err
+			if started != nil {
+				select {
+				case <-started:
+					if err := arm(); err != nil {
+						return result, err
+					}
+				default:
 				}
-			default:
 			}
 			var backgroundWake <-chan struct{}
-			if method == "session/prompt" {
+			if steeringEnabled && method == "session/prompt" {
 				backgroundWake = wake
 			}
-			queued, err = c.awaitPromptBoundary(result, backgroundWake, queued && backgroundWake != nil)
+			queued, err = c.awaitPromptBoundary(result, backgroundWake, queued && backgroundWake != nil, mon)
 			if err != nil || !queued {
 				if err == nil && result.StopReason == acp.StopReasonEndTurn {
 					c.mu.Lock()
@@ -268,7 +272,7 @@ func (c *acpRuntime) runPrompts(blocks []acp.ContentBlock, steers <-chan struct{
 			continue
 		case reply = <-replies:
 		default:
-			if queued && open == prompts && open <= 1 && c.ctx.Err() == nil {
+			if steeringEnabled && queued && open == prompts && open <= 1 && c.ctx.Err() == nil {
 				message, err := c.sink.NextSteer()
 				if err != nil {
 					return result, err
@@ -305,23 +309,77 @@ func (c *acpRuntime) runPrompts(blocks []acp.ContentBlock, steers <-chan struct{
 					continue
 				}
 			}
+			var bgChanged, bgFinishWait <-chan struct{}
+			var cmdHoldTimeout, cmdPollTimeout <-chan time.Time
+			var cmdGen uint64
+			if mon != nil && c.background != nil {
+				var ok bool
+				cmdGen, cmdHoldTimeout, cmdPollTimeout, ok = c.armInFlightCommandMonitor(mon)
+				if ok {
+					bgChanged = c.background.changed
+					bgFinishWait = c.background.finishWait
+				}
+			}
+			var bgEvent int
+			const (
+				bgNone = iota
+				bgChangedEvt
+				bgFinishEvt
+				bgPollEvt
+				bgHoldEvt
+			)
 			select {
 			case ackID := <-steerAck:
+				mon.stopTimers()
 				if err := confirmSteer(ackID, nil); err != nil {
 					return result, err
 				}
 				continue
 			case <-started:
+				mon.stopTimers()
 				if err := arm(); err != nil {
 					return result, err
 				}
 				continue
 			case <-wake:
+				mon.stopTimers()
 				queued = true
 				continue
+			case <-bgChanged:
+				bgEvent = bgChangedEvt
+			case <-bgFinishWait:
+				bgEvent = bgFinishEvt
+			case <-cmdPollTimeout:
+				bgEvent = bgPollEvt
+			case <-cmdHoldTimeout:
+				bgEvent = bgHoldEvt
 			case <-c.ctx.Done():
+				mon.stopTimers()
 				return result, c.ctx.Err()
 			case reply = <-replies:
+				mon.stopTimers()
+			}
+			if bgEvent != bgNone {
+				mon.stopTimers()
+				c.mu.Lock()
+				var done bool
+				var res acp.PromptResponse
+				var bgErr error
+				switch bgEvent {
+				case bgChangedEvt:
+					mon.resetHoldWindow()
+				case bgFinishEvt:
+					done, res, bgErr = c.handleFinishWaitingLocked(mon, true)
+				case bgPollEvt:
+					done, res, bgErr = c.handleCommandPollLocked(mon, cmdGen, true)
+				case bgHoldEvt:
+					done, res, bgErr = c.handleCommandHoldExpiredLocked(mon, cmdGen, true)
+				}
+				c.mu.Unlock()
+				if bgErr != nil || done {
+					return res, bgErr
+				}
+				continue
 			}
 		}
 		open--

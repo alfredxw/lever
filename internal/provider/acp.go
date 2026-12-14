@@ -1078,7 +1078,8 @@ func (c *acpRuntime) prompt(ctx context.Context, prompt []acp.ContentBlock, outc
 		return ctx.Err()
 	}
 	if err != nil {
-		if errors.Is(err, ErrUnconfirmed) {
+		var bgTimeout antigravityBackgroundCommandError
+		if errors.Is(err, ErrUnconfirmed) || errors.As(err, &bgTimeout) {
 			return err
 		}
 		select {

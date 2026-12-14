@@ -174,6 +174,7 @@ var (
 		"insufficient_quota", "credit balance", "account suspended",
 		"request was aborted", "executable file not found",
 		"no such file or directory", "permission denied",
+		"antigravity background command",
 	}
 	usageLimitMarkers = []string{
 		"usage_limit_exceeded", "usage_limit", "usage limit",

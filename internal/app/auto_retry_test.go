@@ -30,6 +30,8 @@ func TestAutoRetryClassifyRunError(t *testing.T) {
 		{"HTTP 503 (req-400-abc)", autoRetryReasonTrans, 0},
 		{"status=504 gateway timeout", autoRetryReasonTrans, 0},
 		{"Claude returned an empty response", autoRetryReasonTrans, 0},
+		{`Antigravity background command "timeout 60 curl https://example.com" produced no output for 5 minutes and was stopped.`, "", 0},
+		{`Antigravity background commands ("npm test -- 429", "go test ./...") did not finish within 30 minutes and were stopped.`, "", 0},
 	}
 	for _, tc := range cases {
 		got, hint := ClassifyRunError(tc.err)
