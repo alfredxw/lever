@@ -86,6 +86,7 @@ type execution struct {
 	silenceRequested   bool
 	guardrail          runGuardrail
 	analyticsRun       analytics.Run
+	turnCaptures       []*workspace.TurnCapture
 }
 
 func isTransientStoreError(err error) bool {
@@ -752,6 +753,7 @@ func (e *execution) isChannelChat() bool {
 }
 
 func (e *execution) execute() error {
+	defer e.closeTurnCaptures()
 	if err := e.resolvePendingPermission(); err != nil {
 		return err
 	}
@@ -1112,61 +1114,143 @@ SELECT NOT EXISTS(
 }
 
 const (
-	captureRootTimeout = 30 * time.Second
-	captureConcurrency = 4
+	captureBaselineTimeout = 5 * time.Second
+	captureFinishTimeout   = 15 * time.Second
+	captureConcurrency     = 4
 )
+
+func (e *execution) closeTurnCaptures() {
+	e.mu.Lock()
+	captures := e.turnCaptures
+	e.turnCaptures = nil
+	e.mu.Unlock()
+	for _, cap := range captures {
+		cap.Close()
+	}
+}
+
+func (e *execution) takeTurnCaptures() []*workspace.TurnCapture {
+	e.mu.Lock()
+	captures := e.turnCaptures
+	e.turnCaptures = nil
+	e.mu.Unlock()
+	return captures
+}
+
+func (e *execution) turnCaptureTempRoot() string {
+	if e.app != nil && e.app.Store != nil && e.app.Store.Dir != "" {
+		return filepath.Join(e.app.Store.Dir, "tmp", "turn-capture")
+	}
+	return ""
+}
 
 // Capture only at execution boundaries, never when a message is queued. A
 // failed preview does not prevent the runtime from answering the user.
 func (e *execution) captureChanges(after bool) {
-	parent := context.Background()
-	if !after && e.ctx != nil {
-		parent = e.ctx
-		if parent.Err() != nil {
-			return
-		}
-	}
-	e.mu.Lock()
-	changes := append([]model.RunChanges(nil), e.run.Changes...)
-	e.mu.Unlock()
 	if !after {
+		parent := context.Background()
+		if e.ctx != nil {
+			parent = e.ctx
+			if parent.Err() != nil {
+				return
+			}
+		}
 		roots := e.session.Roots
+		tempRoot := e.turnCaptureTempRoot()
 		type captureResult struct {
+			cap    *workspace.TurnCapture
 			change model.RunChanges
 			keep   bool
 		}
 		results := make([]captureResult, len(roots))
 		runBounded(len(roots), captureConcurrency, func(idx int) {
 			root := roots[idx]
-			ctx, cancel := context.WithTimeout(parent, captureRootTimeout)
+			ctx, cancel := context.WithTimeout(parent, captureBaselineTimeout)
 			defer cancel()
-			before, err := workspace.CaptureTree(ctx, root.Path, workspace.CheckpointRef(e.run.ID, root.ID, "before"))
+			cap, err := workspace.BeginTurnCapture(ctx, root, tempRoot)
 			if errors.Is(err, workspace.ErrNotRepository) || parent.Err() != nil {
+				cap.Close()
 				return
 			}
-			change := model.RunChanges{Root: root, Before: before, Files: []model.DiffFile{}}
-			if err == nil && e.session.WorkingCopyID != "" {
-				change.GitDir, change.Relative = workspace.SnapshotLocation(ctx, root.Path)
-			}
+			change := model.RunChanges{Root: root, Files: []model.DiffFile{}}
 			if err != nil {
 				change.Error = err.Error()
 			}
-			results[idx] = captureResult{change: change, keep: true}
+			results[idx] = captureResult{cap: cap, change: change, keep: true}
 		})
 		if parent.Err() != nil {
+			for _, res := range results {
+				res.cap.Close()
+			}
 			return
 		}
+		var captures []*workspace.TurnCapture
+		var changes []model.RunChanges
 		for _, res := range results {
 			if res.keep {
+				captures = append(captures, res.cap)
 				changes = append(changes, res.change)
 			}
 		}
-	} else {
-		runBounded(len(changes), captureConcurrency, func(idx int) {
-			ctx, cancel := context.WithTimeout(parent, captureRootTimeout)
-			defer cancel()
-			workspace.FinishRunChange(ctx, e.run.ID, &changes[idx])
-		})
+		e.mu.Lock()
+		prev := e.turnCaptures
+		e.turnCaptures = captures
+		e.run.Changes = changes
+		e.dirty = true
+		e.mu.Unlock()
+		for _, cap := range prev {
+			cap.Close()
+		}
+		return
+	}
+
+	captures := e.takeTurnCaptures()
+	if len(captures) == 0 {
+		return
+	}
+	type finishedResult struct {
+		change model.RunChanges
+		patch  []byte
+	}
+	results := make([]finishedResult, len(captures))
+	runBounded(len(captures), captureConcurrency, func(idx int) {
+		ctx, cancel := context.WithTimeout(context.Background(), captureFinishTimeout)
+		defer cancel()
+		change, patch, _ := workspace.FinishTurnCapture(ctx, captures[idx])
+		results[idx] = finishedResult{change: change, patch: patch}
+	})
+	changes := make([]model.RunChanges, len(results))
+	var patches []struct {
+		rootID string
+		data   []byte
+	}
+	for i, res := range results {
+		changes[i] = res.change
+		if len(res.patch) > 0 && res.change.Error == "" {
+			patches = append(patches, struct {
+				rootID string
+				data   []byte
+			}{rootID: res.change.Root.ID, data: res.patch})
+		}
+	}
+	if len(patches) > 0 && e.app != nil && e.app.Store != nil {
+		runID := e.run.ID
+		if err := e.durableWrite(func(tx *sql.Tx) error {
+			for _, p := range patches {
+				if err := store.SaveRunChangeDiff(tx, runID, p.rootID, "gzip", p.data); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			slog.Warn("save materialized turn diffs", "run", runID, "error", err)
+			for i := range changes {
+				if len(changes[i].Files) > 0 && changes[i].Error == "" {
+					changes[i].Available = false
+					changes[i].Error = "failed to store turn diff snapshot"
+				}
+			}
+		}
 	}
 	e.mu.Lock()
 	e.run.Changes = changes

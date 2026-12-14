@@ -214,3 +214,98 @@ func TestPeerHistoryWindowRunIDsPrunesSupersededRuns(t *testing.T) {
 		}
 	}
 }
+
+func TestPeerRunDiffSummary(t *testing.T) {
+	host, actor, _ := setupPeerTestHost(t, p.AccessChat)
+	chat := model.Chat{ID: "diff-chat", AgentID: "agent-a"}
+	session := model.Session{ID: "diff-main", ChatID: chat.ID, AgentID: chat.AgentID, Kind: "main"}
+	runs := []model.Run{
+		{
+			ID: "run-no-diff", AgentID: chat.AgentID, ChatID: chat.ID, SessionID: session.ID,
+			Status: "completed", FinishedAt: "2026-12-14T00:00:01Z",
+			Changes: []model.RunChanges{{Root: model.Root{ID: "r1", Path: "/repo"}, Available: true, Files: []model.DiffFile{}}},
+		},
+		{
+			ID: "run-changes-diff", AgentID: chat.AgentID, ChatID: chat.ID, SessionID: session.ID,
+			Status: "completed", FinishedAt: "2026-12-14T00:00:02Z",
+			Changes: []model.RunChanges{
+				{Root: model.Root{ID: "r1", Path: "/repo1"}, Available: true, Files: []model.DiffFile{{Path: "a.go", Additions: 10, Deletions: 3}}},
+				{Root: model.Root{ID: "r2", Path: "/repo2"}, Available: true, Files: []model.DiffFile{{Path: "b.go", Additions: 5, Deletions: 2}}},
+				{Root: model.Root{ID: "r3", Path: "/repo3"}, Error: "snapshot failed", Files: []model.DiffFile{{Path: "ignored.go", Additions: 99}}},
+			},
+		},
+		{
+			ID: "run-native-reported", AgentID: chat.AgentID, ChatID: chat.ID, SessionID: session.ID,
+			Status: "completed", FinishedAt: "2026-12-14T00:00:03Z",
+			TurnDiff: &model.TurnPatch{
+				Root: model.Root{ID: "r1", Path: "/repo1"}, Reported: true,
+				Files: []model.DiffFile{{Path: "codex.go", Additions: 7, Deletions: 1}},
+			},
+			Changes: []model.RunChanges{
+				{Root: model.Root{ID: "r1", Path: "/repo1"}, Available: true, Files: []model.DiffFile{{Path: "external.go", Additions: 99, Deletions: 88}}},
+			},
+		},
+		{
+			ID: "run-native-unreported", AgentID: chat.AgentID, ChatID: chat.ID, SessionID: session.ID,
+			Status: "completed", FinishedAt: "2026-12-14T00:00:04Z",
+			TurnDiff: &model.TurnPatch{Root: model.Root{ID: "r1", Path: "/repo1"}, Reported: false},
+			Changes: []model.RunChanges{
+				{Root: model.Root{ID: "r1", Path: "/repo1"}, Available: true, Files: []model.DiffFile{{Path: "external.go", Additions: 12}}},
+			},
+		},
+		{
+			ID: "run-active-native", AgentID: chat.AgentID, ChatID: chat.ID, SessionID: session.ID,
+			Status: "running",
+			TurnDiff: &model.TurnPatch{
+				Root: model.Root{ID: "r1", Path: "/repo1"}, Reported: true,
+				Files: []model.DiffFile{{Path: "wip.go", Additions: 4}},
+			},
+		},
+	}
+	if err := host.App.Store.Write(t.Context(), func(tx *sql.Tx) error {
+		if _, err := tx.Exec("INSERT INTO chats(id,agent_id,data) VALUES(?,?,?)", chat.ID, chat.AgentID, store.JSON(chat)); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("INSERT INTO sessions(id,chat_id,kind,data) VALUES(?,?,?,?)", session.ID, chat.ID, session.Kind, store.JSON(session)); err != nil {
+			return err
+		}
+		for i := range runs {
+			if err := store.InsertRun(tx, &runs[i], runs[i].ID, runs[i].ID); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	body := callPeer(t, host, actor, http.MethodGet, "/peer/v1/sessions/"+session.ID+"/runs?limit=12", nil, 200)
+	var page model.SessionRuns
+	if err := json.Unmarshal(body, &page); err != nil {
+		t.Fatal(err)
+	}
+	byID := map[string]model.Run{}
+	for _, r := range page.Runs {
+		if r.TurnDiff != nil || len(r.Changes) != 0 {
+			t.Fatalf("expected raw turnDiff/changes to stay stripped on peer run %s: %+v", r.ID, r)
+		}
+		byID[r.ID] = r
+	}
+	if got := byID["run-no-diff"].Diff; got != nil {
+		t.Fatalf("expected nil diff for zero-file run, got %+v", got)
+	}
+	wantChanges := model.RunDiffSummary{Files: 2, Additions: 15, Deletions: 5}
+	if got := byID["run-changes-diff"].Diff; got == nil || *got != wantChanges {
+		t.Fatalf("expected %+v for snapshot run, got %+v", wantChanges, got)
+	}
+	wantNative := model.RunDiffSummary{Files: 1, Additions: 7, Deletions: 1}
+	if got := byID["run-native-reported"].Diff; got == nil || *got != wantNative {
+		t.Fatalf("expected %+v for native turnDiff run, got %+v", wantNative, got)
+	}
+	if got := byID["run-native-unreported"].Diff; got != nil {
+		t.Fatalf("expected nil diff for unreported native turnDiff run, got %+v", got)
+	}
+	if got := byID["run-active-native"].Diff; got != nil {
+		t.Fatalf("expected nil diff while run is still active, got %+v", got)
+	}
+}

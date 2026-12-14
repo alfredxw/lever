@@ -2,6 +2,7 @@ package store
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -48,16 +49,16 @@ PRAGMA user_version=6;`); err != nil {
 	if err != nil {
 		t.Fatalf("upgrade from v6: %v", err)
 	}
-	if len(steps) != 1 || steps[0].Version != CurrentSchemaVersion {
+	if len(steps) != 2 || steps[len(steps)-1].Version != CurrentSchemaVersion {
 		t.Fatalf("unexpected migration progress: %+v", steps)
 	}
-	if _, err := os.Stat(filepath.Join(dir, "lever.db.pre-v7.bak")); err != nil {
+	if _, err := os.Stat(filepath.Join(dir, fmt.Sprintf("lever.db.pre-v%d.bak", CurrentSchemaVersion))); err != nil {
 		t.Fatalf("expected pre-migration backup snapshot: %v", err)
 	}
 	if hasPeerClock, err := TableExists(upgraded.DB, "peer_clock"); err != nil || hasPeerClock {
 		t.Fatalf("expected peer_clock dropped: exists=%v err=%v", hasPeerClock, err)
 	}
-	for _, table := range []string{"run_tool_outputs", "provider_usage"} {
+	for _, table := range []string{"run_tool_outputs", "provider_usage", "run_change_diffs"} {
 		if exists, err := TableExists(upgraded.DB, table); err != nil || !exists {
 			t.Fatalf("expected %s created: exists=%v err=%v", table, exists, err)
 		}

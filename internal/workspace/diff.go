@@ -1,10 +1,11 @@
 package workspace
 
 import (
+	"bytes"
 	"context"
-	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -18,6 +19,12 @@ import (
 var (
 	ErrNotRepository  = errors.New("scope is not a Git repository")
 	ErrCloudOnlyIndex = errors.New("Git index is stored only in the cloud")
+)
+
+const (
+	maxWorkingUntrackedFiles      = 2000
+	maxWorkingUntrackedFileBytes  = 2 << 20
+	maxWorkingUntrackedTotalBytes = 32 << 20
 )
 
 type DiffOptions struct {
@@ -54,12 +61,44 @@ func gitReadOnly(ctx context.Context, dir string, args ...string) ([]byte, error
 	return gitEnv(ctx, dir, []string{"GIT_OPTIONAL_LOCKS=0"}, args...)
 }
 
+func gitCommonArgs(dir string, args ...string) []string {
+	return append([]string{
+		"--literal-pathspecs",
+		"-C", dir,
+		"-c", "core.quotePath=false",
+		"-c", "core.fsmonitor=false",
+		"-c", "core.splitIndex=false",
+		"-c", "splitIndex.sharedIndexExpire=never",
+	}, args...)
+}
+
 func gitEnv(ctx context.Context, dir string, env []string, args ...string) ([]byte, error) {
-	return device.OutputEnv(ctx, "git", env, append([]string{"--literal-pathspecs", "-C", dir, "-c", "core.quotePath=false", "-c", "core.fsmonitor=false", "-c", "core.splitIndex=false", "-c", "splitIndex.sharedIndexExpire=never"}, args...)...)
+	return device.OutputEnv(ctx, "git", env, gitCommonArgs(dir, args...)...)
+}
+
+func gitEnvInput(ctx context.Context, dir string, env []string, input io.Reader, args ...string) ([]byte, error) {
+	return device.OutputEnvWithInput(ctx, "git", env, input, gitCommonArgs(dir, args...)...)
+}
+
+func quoteGitAlternatePath(path string) string {
+	if !strings.ContainsAny(path, string(os.PathListSeparator)+"\"\\") {
+		return path
+	}
+	var b strings.Builder
+	b.Grow(len(path) + 2)
+	b.WriteByte('"')
+	for i := 0; i < len(path); i++ {
+		if path[i] == '"' || path[i] == '\\' {
+			b.WriteByte('\\')
+		}
+		b.WriteByte(path[i])
+	}
+	b.WriteByte('"')
+	return b.String()
 }
 
 func repository(ctx context.Context, root string) (string, string, error) {
-	b, err := git(ctx, root, "rev-parse", "--show-toplevel")
+	b, err := gitReadOnly(ctx, root, "rev-parse", "--show-toplevel")
 	if err != nil {
 		return "", "", ErrNotRepository
 	}
@@ -71,81 +110,32 @@ func repository(ctx context.Context, root string) (string, string, error) {
 	return repo, filepath.ToSlash(rel), nil
 }
 
-// CaptureTree uses a private copy of the index: staging, HEAD, merge state and
-// worktree files are never changed. Untracked (but not ignored) files participate.
-// A private ref keeps turn snapshots alive across Git garbage collection.
-func CaptureTree(ctx context.Context, root, ref string) (string, error) {
-	repo, rel, err := repository(ctx, root)
+func copyUserIndex(ctx context.Context, repo, dst string) error {
+	b, err := gitReadOnly(ctx, repo, "rev-parse", "--path-format=absolute", "--git-path", "index")
 	if err != nil {
-		return "", err
-	}
-	directory, err := os.MkdirTemp("", "lever-index-")
-	if err != nil {
-		return "", err
-	}
-	defer os.RemoveAll(directory)
-	index := filepath.Join(directory, "index")
-	b, err := git(ctx, repo, "rev-parse", "--path-format=absolute", "--git-path", "index")
-	if err != nil {
-		return "", err
+		return err
 	}
 	indexPath := strings.TrimSpace(string(b))
 	info, err := os.Stat(indexPath)
-	if err == nil {
-		if isCloudOnlyInfo(info) {
-			return "", fmt.Errorf("capture workspace: %w", ErrCloudOnlyIndex)
-		}
-		content, err := os.ReadFile(indexPath)
-		if err != nil {
-			return "", err
-		}
-		if err = os.WriteFile(index, content, 0600); err != nil {
-			return "", err
-		}
-		// Git uses the index timestamp to detect same-size edits made within
-		// one filesystem clock tick. A fresh copy's mtime would hide those edits.
-		if err = os.Chtimes(index, info.ModTime(), info.ModTime()); err != nil {
-			return "", err
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return "", err
-	}
-	env := []string{"GIT_INDEX_FILE=" + index}
-	excluded, err := cloudOnlyPaths(ctx, repo, rel, env)
-	if err != nil {
-		return "", fmt.Errorf("capture workspace: %w", err)
-	}
-	if len(excluded) == 0 {
-		_, err = gitEnv(ctx, repo, env, "add", "-A", "--", rel)
-	} else {
-		pathspec := filepath.Join(directory, "pathspec")
-		var spec strings.Builder
-		spec.WriteString(":(literal)")
-		spec.WriteString(rel)
-		spec.WriteByte(0)
-		for _, p := range excluded {
-			spec.WriteString(":(exclude,literal)")
-			spec.WriteString(p)
-			spec.WriteByte(0)
-		}
-		if err = os.WriteFile(pathspec, []byte(spec.String()), 0600); err == nil {
-			_, err = gitEnv(ctx, repo, env, "--no-literal-pathspecs", "add", "-A", "--pathspec-from-file="+pathspec, "--pathspec-file-nul")
-		}
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
 	}
 	if err != nil {
-		return "", fmt.Errorf("capture workspace: %w", err)
+		return err
 	}
-	b, err = gitEnv(ctx, repo, env, "write-tree")
+	if isCloudOnlyInfo(info) {
+		return ErrCloudOnlyIndex
+	}
+	content, err := os.ReadFile(indexPath)
 	if err != nil {
-		return "", fmt.Errorf("capture tree: %w", err)
+		return err
 	}
-	tree := strings.TrimSpace(string(b))
-	if ref != "" {
-		if _, err = git(ctx, repo, "update-ref", ref, tree); err != nil {
-			return "", err
-		}
+	if err = os.WriteFile(dst, content, 0600); err != nil {
+		return err
 	}
-	return tree, nil
+	// Git uses the index timestamp to detect same-size edits made within
+	// one filesystem clock tick. A fresh copy's mtime would hide those edits.
+	return os.Chtimes(dst, info.ModTime(), info.ModTime())
 }
 
 func cloudOnlyPaths(ctx context.Context, repo, rel string, env []string) ([]string, error) {
@@ -183,28 +173,183 @@ func cloudOnlyPaths(ctx context.Context, repo, rel string, env []string) ([]stri
 	return excluded, nil
 }
 
-func CheckpointRef(runID, rootID, phase string) string {
-	return fmt.Sprintf("refs/lever/turns/%s/%x/%s", runID, sha256.Sum256([]byte(rootID)), phase)
-}
-
 func revision(ctx context.Context, root, ref string) (string, error) {
 	if strings.TrimSpace(ref) == "" {
 		return "", errors.New("revision is required")
 	}
-	b, err := git(ctx, root, "rev-parse", "--verify", "--end-of-options", ref+"^{commit}")
+	b, err := gitReadOnly(ctx, root, "rev-parse", "--verify", "--end-of-options", ref+"^{commit}")
 	if err != nil {
 		return "", fmt.Errorf("invalid revision: %s", ref)
 	}
 	return strings.TrimSpace(string(b)), nil
 }
 
-func emptyTree(ctx context.Context, root string) (string, error) {
-	b, err := git(ctx, root, "hash-object", "-w", "-t", "tree", "--stdin")
-	return strings.TrimSpace(string(b)), err
+type sizedPath struct {
+	path string
+	size int64
+}
+
+func selectUntrackedPaths(repo string, rawPaths []string, stagedDeletions map[string]struct{}, maxFiles int, maxFileBytes, maxTotalBytes int64, singleTarget string) (included []string, excluded []string, truncated bool) {
+	checkCloud := repoMayHaveCloudOnlyFiles(repo)
+	var candidates []sizedPath
+	for _, p := range rawPaths {
+		if p == "" {
+			continue
+		}
+		if singleTarget != "" && p != singleTarget {
+			continue
+		}
+		if strings.HasSuffix(p, "/") {
+			// Untracked directories with trailing "/" are nested Git repositories.
+			continue
+		}
+		if _, deleted := stagedDeletions[p]; deleted {
+			continue
+		}
+		fullPath := filepath.Join(repo, filepath.FromSlash(p))
+		if !Contains(repo, fullPath) {
+			continue
+		}
+		info, err := os.Lstat(fullPath)
+		if err != nil {
+			excluded = append(excluded, p)
+			continue
+		}
+		if checkCloud && isCloudOnlyInfo(info) {
+			excluded = append(excluded, p)
+			continue
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			candidates = append(candidates, sizedPath{path: p, size: 0})
+			continue
+		}
+		if !info.Mode().IsRegular() {
+			excluded = append(excluded, p)
+			continue
+		}
+		candidates = append(candidates, sizedPath{path: p, size: info.Size()})
+	}
+	if singleTarget != "" {
+		for _, c := range candidates {
+			included = append(included, c.path)
+		}
+		return included, excluded, false
+	}
+	// Pick smallest untracked files first so a single large artifact never hides source files.
+	slices.SortFunc(candidates, func(a, b sizedPath) int {
+		if a.size != b.size {
+			if a.size < b.size {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.path, b.path)
+	})
+	var totalBytes int64
+	for _, c := range candidates {
+		if len(included) >= maxFiles || c.size > maxFileBytes || totalBytes+c.size > maxTotalBytes {
+			excluded = append(excluded, c.path)
+			truncated = true
+			continue
+		}
+		included = append(included, c.path)
+		totalBytes += c.size
+	}
+	return included, excluded, truncated
+}
+
+func stagedDeletionSet(ctx context.Context, repo, target string) map[string]struct{} {
+	b, err := gitReadOnly(ctx, repo, "diff", "--cached", "--no-renames", "--name-only", "--diff-filter=D", "-z", "HEAD", "--", target)
+	if err != nil || len(b) == 0 {
+		return nil
+	}
+	out := make(map[string]struct{})
+	for _, p := range strings.Split(string(b), "\x00") {
+		if p != "" {
+			out[p] = struct{}{}
+		}
+	}
+	return out
+}
+
+// workingDiffEnv constructs a disposable index with intent-to-add (-N) entries
+// backed by a temporary object directory so reading working-tree diffs never
+// writes objects or locks into the user's .git directory.
+func workingDiffEnv(ctx context.Context, repo, rel, onlyPath string, hasHead bool) ([]string, func(), error) {
+	noop := func() {}
+	target := rel
+	singleTarget := ""
+	if onlyPath != "" {
+		singleTarget = filepath.ToSlash(filepath.Join(rel, onlyPath))
+		target = singleTarget
+	}
+	b, err := gitReadOnly(ctx, repo, "ls-files", "--others", "--exclude-standard", "-z", "--", target)
+	if err != nil {
+		return nil, noop, err
+	}
+	rawPaths := strings.Split(string(b), "\x00")
+	var stagedDeletions map[string]struct{}
+	if hasHead && len(b) > 0 {
+		stagedDeletions = stagedDeletionSet(ctx, repo, target)
+	}
+	included, _, _ := selectUntrackedPaths(
+		repo,
+		rawPaths,
+		stagedDeletions,
+		maxWorkingUntrackedFiles,
+		maxWorkingUntrackedFileBytes,
+		maxWorkingUntrackedTotalBytes,
+		singleTarget,
+	)
+	if len(included) == 0 {
+		return nil, noop, nil
+	}
+	commonDir, err := GitDir(ctx, repo)
+	if err != nil {
+		return nil, noop, err
+	}
+	dir, err := os.MkdirTemp("", "lever-diff-")
+	if err != nil {
+		return nil, noop, err
+	}
+	cleanup := func() { _ = os.RemoveAll(dir) }
+	objDir := filepath.Join(dir, "objects")
+	if err := os.Mkdir(objDir, 0700); err != nil {
+		cleanup()
+		return nil, noop, err
+	}
+	indexFile := filepath.Join(dir, "index")
+	if err := copyUserIndex(ctx, repo, indexFile); err != nil {
+		cleanup()
+		return nil, noop, err
+	}
+	env := []string{
+		"GIT_INDEX_FILE=" + indexFile,
+		"GIT_OBJECT_DIRECTORY=" + objDir,
+		"GIT_QUARANTINE_PATH=" + objDir,
+		"GIT_ALTERNATE_OBJECT_DIRECTORIES=" + quoteGitAlternatePath(filepath.Join(commonDir, "objects")),
+		"GIT_OPTIONAL_LOCKS=0",
+	}
+	var spec bytes.Buffer
+	for _, p := range included {
+		spec.WriteString(":(literal)")
+		spec.WriteString(p)
+		spec.WriteByte(0)
+	}
+	if _, err := gitEnvInput(ctx, repo, env, &spec,
+		"--no-literal-pathspecs",
+		"-c", "core.preloadIndex=false",
+		"add", "--intent-to-add", "--pathspec-from-file=-", "--pathspec-file-nul",
+	); err != nil {
+		cleanup()
+		return nil, noop, err
+	}
+	return env, cleanup, nil
 }
 
 func Diff(ctx context.Context, root, mode, base, head string, options ...DiffOptions) (model.DiffResult, error) {
-	if _, _, err := repository(ctx, root); err != nil {
+	repo, rel, err := repository(ctx, root)
+	if err != nil {
 		return model.DiffResult{}, err
 	}
 	opts := DiffOptions{}
@@ -212,23 +357,26 @@ func Diff(ctx context.Context, root, mode, base, head string, options ...DiffOpt
 		opts = options[0]
 	}
 	var refs []string
+	var env []string
 	switch mode {
 	case "staged":
 		refs = []string{"--cached"}
 	case "unstaged":
 	case "", "working":
-		before, err := revision(ctx, root, "HEAD")
-		if err != nil {
-			before, err = emptyTree(ctx, root)
+		before, headErr := revision(ctx, root, "HEAD")
+		if headErr != nil {
+			before, err = readOnlyEmptyTree(ctx, repo)
+			if err != nil {
+				return model.DiffResult{}, err
+			}
 		}
+		var cleanup func()
+		env, cleanup, err = workingDiffEnv(ctx, repo, rel, opts.Path, headErr == nil)
 		if err != nil {
 			return model.DiffResult{}, err
 		}
-		after, err := CaptureTree(ctx, root, "")
-		if err != nil {
-			return model.DiffResult{}, err
-		}
-		refs = []string{before, after}
+		defer cleanup()
+		refs = []string{before}
 	case "committed":
 		commit, err := revision(ctx, root, head)
 		if err != nil {
@@ -236,7 +384,7 @@ func Diff(ctx context.Context, root, mode, base, head string, options ...DiffOpt
 		}
 		parent, err := revision(ctx, root, commit+"^")
 		if err != nil {
-			parent, err = emptyTree(ctx, root)
+			parent, err = readOnlyEmptyTree(ctx, repo)
 		}
 		if err != nil {
 			return model.DiffResult{}, err
@@ -252,7 +400,7 @@ func Diff(ctx context.Context, root, mode, base, head string, options ...DiffOpt
 			return model.DiffResult{}, err
 		}
 		if mode == "branch" {
-			b, err := git(ctx, root, "merge-base", before, after)
+			b, err := gitReadOnly(ctx, root, "merge-base", before, after)
 			if err != nil {
 				return model.DiffResult{}, errors.New("branches have no common ancestor")
 			}
@@ -262,9 +410,10 @@ func Diff(ctx context.Context, root, mode, base, head string, options ...DiffOpt
 	default:
 		return model.DiffResult{}, errors.New("invalid diff mode")
 	}
-	return diffTrees(ctx, root, refs, opts)
+	return diffAtEnv(ctx, repo, rel, refs, opts, env)
 }
 
+// TurnDiff reads a legacy Git tree snapshot recorded by pre-materialized builds.
 func TurnDiff(ctx context.Context, change model.RunChanges, opts DiffOptions) (model.DiffResult, error) {
 	if change.Error != "" {
 		return model.DiffResult{}, errors.New(change.Error)
@@ -274,13 +423,17 @@ func TurnDiff(ctx context.Context, change model.RunChanges, opts DiffOptions) (m
 	}
 	refs := []string{change.Before, change.After}
 	if change.GitDir != "" && change.Relative != "" {
-		return diffAt(ctx, change.GitDir, change.Relative, refs, opts)
+		return diffAtEnv(ctx, change.GitDir, change.Relative, refs, opts, nil)
 	}
-	return diffTrees(ctx, change.Root.Path, refs, opts)
+	repo, rel, err := repository(ctx, change.Root.Path)
+	if err != nil {
+		return model.DiffResult{}, err
+	}
+	return diffAtEnv(ctx, repo, rel, refs, opts, nil)
 }
 
 func diffArgs(rel string, refs []string, opts DiffOptions) []string {
-	args := []string{"diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames"}
+	args := []string{"diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--src-prefix=a/", "--dst-prefix=b/"}
 	if rel != "." {
 		args = append(args, "--relative="+rel)
 	}
@@ -290,20 +443,25 @@ func diffArgs(rel string, refs []string, opts DiffOptions) []string {
 	return append(args, refs...)
 }
 
-func diffFiles(ctx context.Context, root string, refs []string, opts DiffOptions) ([]model.DiffFile, error) {
-	repo, rel, err := repository(ctx, root)
-	if err != nil {
-		return nil, err
+func readOnlyEnv(env []string) []string {
+	if len(env) == 0 {
+		return []string{"GIT_OPTIONAL_LOCKS=0"}
 	}
-	return diffFilesAt(ctx, repo, rel, refs, opts)
+	return append(slices.Clone(env), "GIT_OPTIONAL_LOCKS=0")
 }
 
-func diffFilesAt(ctx context.Context, repo, rel string, refs []string, opts DiffOptions) ([]model.DiffFile, error) {
+func diffFilesAtEnv(ctx context.Context, repo, rel string, refs []string, opts DiffOptions, env []string, pathspecs ...string) ([]model.DiffFile, error) {
 	if len(refs) == 2 && refs[0] == refs[1] {
 		return []model.DiffFile{}, nil
 	}
-	args := diffArgs(rel, refs, opts)
-	b, err := git(ctx, repo, append(args, "--numstat", "-z", "--", rel)...)
+	baseArgs := diffArgs(rel, refs, opts)
+	targets := []string{rel}
+	if len(pathspecs) > 0 {
+		baseArgs = append([]string{"--no-literal-pathspecs"}, baseArgs...)
+		targets = pathspecs
+	}
+	runEnv := readOnlyEnv(env)
+	b, err := gitEnv(ctx, repo, runEnv, append(append(slices.Clone(baseArgs), "--numstat", "-z", "--"), targets...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -320,7 +478,10 @@ func diffFilesAt(ctx context.Context, repo, rel string, refs []string, opts Diff
 		removed, _ := strconv.Atoi(parts[1])
 		files = append(files, model.DiffFile{Path: parts[2], Status: "M", Additions: added, Deletions: removed, Binary: parts[0] == "-"})
 	}
-	b, err = git(ctx, repo, append(args, "--name-status", "-z", "--", rel)...)
+	if len(files) == 0 {
+		return files, nil
+	}
+	b, err = gitEnv(ctx, repo, runEnv, append(append(slices.Clone(baseArgs), "--name-status", "-z", "--"), targets...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -330,60 +491,35 @@ func diffFilesAt(ctx context.Context, repo, rel string, refs []string, opts Diff
 		statuses[names[i+1]] = names[i]
 	}
 	for i := range files {
-		files[i].Status = statuses[files[i].Path]
+		if st := statuses[files[i].Path]; st != "" {
+			files[i].Status = st
+		}
 	}
 	return files, nil
 }
 
-// FinishRunChanges records the workspace at native turn completion.
-func FinishRunChanges(ctx context.Context, runID string, changes []model.RunChanges) {
-	for i := range changes {
-		FinishRunChange(ctx, runID, &changes[i])
-	}
-}
-
-// FinishRunChange records one root's workspace snapshot at turn completion.
-// When before and after trees match, it skips diffing and removes the before
-// checkpoint ref so unchanged turns do not accumulate refs or churn synced repos.
-func FinishRunChange(ctx context.Context, runID string, change *model.RunChanges) {
-	if change.Error != "" {
-		return
-	}
-	after, err := CaptureTree(ctx, change.Root.Path, "")
-	if err != nil {
-		change.Error = err.Error()
-		return
-	}
-	change.After = after
-	if change.Before == change.After {
-		change.Files = []model.DiffFile{}
-		_, _ = git(ctx, change.Root.Path, "update-ref", "-d", CheckpointRef(runID, change.Root.ID, "before"))
-		return
-	}
-	if _, err = git(ctx, change.Root.Path, "update-ref", CheckpointRef(runID, change.Root.ID, "after"), after); err == nil {
-		change.Files, err = TurnFiles(ctx, *change)
-	}
-	if err != nil {
-		change.Error = err.Error()
-	}
-}
-
-func TurnFiles(ctx context.Context, change model.RunChanges) ([]model.DiffFile, error) {
-	return diffFiles(ctx, change.Root.Path, []string{change.Before, change.After}, DiffOptions{})
-}
-
-func diffTrees(ctx context.Context, root string, refs []string, opts DiffOptions) (model.DiffResult, error) {
-	repo, rel, err := repository(ctx, root)
-	if err != nil {
-		return model.DiffResult{}, err
-	}
-	return diffAt(ctx, repo, rel, refs, opts)
-}
-
 func diffAt(ctx context.Context, repo, rel string, refs []string, opts DiffOptions) (model.DiffResult, error) {
+	return diffAtEnv(ctx, repo, rel, refs, opts, nil)
+}
+
+func diffAtEnv(ctx context.Context, repo, rel string, refs []string, opts DiffOptions, env []string) (model.DiffResult, error) {
 	result := model.DiffResult{Repository: repo, Untracked: []string{}}
+	var paths []string
+	if opts.Path != "" {
+		if opts.allowed != nil && !opts.allowed(opts.Path) {
+			return result, os.ErrPermission
+		}
+		path := filepath.ToSlash(filepath.Join(rel, opts.Path))
+		// A literal file path also matches descendants if the file became a
+		// directory. Exclude them so a file request always returns one patch.
+		paths = []string{":(literal)" + path, ":(exclude,literal)" + path + "/"}
+	}
 	var err error
-	result.Files, err = diffFilesAt(ctx, repo, rel, refs, opts)
+	if len(paths) > 0 {
+		result.Files, err = diffFilesAtEnv(ctx, repo, rel, refs, opts, env, paths...)
+	} else {
+		result.Files, err = diffFilesAtEnv(ctx, repo, rel, refs, opts, env)
+	}
 	if err != nil {
 		return result, err
 	}
@@ -393,11 +529,7 @@ func diffAt(ctx context.Context, repo, rel string, refs []string, opts DiffOptio
 			result.SingleFile = true
 			return result, nil
 		}
-		if !opts.allowed(opts.Path) {
-			return result, os.ErrPermission
-		}
 	}
-	paths := []string{rel}
 	if opts.Path != "" {
 		found := false
 		for _, file := range result.Files {
@@ -409,11 +541,8 @@ func diffAt(ctx context.Context, repo, rel string, refs []string, opts DiffOptio
 		if !found {
 			return result, errors.New("file is no longer in this diff; refresh the file list")
 		}
-		path := filepath.ToSlash(filepath.Join(rel, opts.Path))
-		// A literal file path also matches descendants if the file became a
-		// directory. Exclude them so a file request always returns one patch.
-		paths = []string{":(literal)" + path, ":(exclude,literal)" + path + "/"}
 	} else {
+		paths = []string{rel}
 		// Large reviews start with statistics only. Fetch patches one file at a
 		// time instead of transferring and parsing the entire repository diff.
 		if largeDiff(result.Files) {
@@ -431,7 +560,7 @@ func diffAt(ctx context.Context, repo, rel string, refs []string, opts DiffOptio
 	if opts.Full {
 		args = append(args, "--unified=2147483647")
 	}
-	b, err := git(ctx, repo, append(append(args, "--patch", "--"), paths...)...)
+	b, err := gitEnv(ctx, repo, readOnlyEnv(env), append(append(args, "--patch", "--"), paths...)...)
 	if err != nil {
 		return result, err
 	}

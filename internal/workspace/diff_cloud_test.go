@@ -121,9 +121,9 @@ func TestCaptureTreeSkipsCloudOnlyFiles(t *testing.T) {
 
 	ctx := context.Background()
 	root := model.Root{ID: "r1", Path: repo}
-	before, err := CaptureTree(ctx, repo, CheckpointRef("run-1", root.ID, "before"))
+	cap1, err := BeginTurnCapture(ctx, root, t.TempDir())
 	if err != nil {
-		t.Fatalf("CaptureTree before failed: %v", err)
+		t.Fatalf("BeginTurnCapture failed: %v", err)
 	}
 
 	write("local.txt", "after\n")
@@ -135,10 +135,12 @@ func TestCaptureTreeSkipsCloudOnlyFiles(t *testing.T) {
 	}
 	write("new 中文.txt", "created\n")
 
-	change := model.RunChanges{Root: root, Before: before, Files: []model.DiffFile{}}
-	FinishRunChange(ctx, "run-1", &change)
-	if change.Error != "" {
-		t.Fatalf("FinishRunChange failed: %s", change.Error)
+	change, compressed, err := FinishTurnCapture(ctx, cap1)
+	if err != nil || change.Error != "" {
+		t.Fatalf("FinishTurnCapture failed: err=%v change=%+v", err, change)
+	}
+	if !change.Available || len(compressed) == 0 {
+		t.Fatalf("expected materialized patch, got available=%v len=%d", change.Available, len(compressed))
 	}
 	got := map[string]string{}
 	for _, f := range change.Files {
@@ -161,18 +163,17 @@ func TestCaptureTreeSkipsCloudOnlyFiles(t *testing.T) {
 
 	// Subdirectory root also excludes its cloud-only entries without opening them.
 	nestedRoot := model.Root{ID: "r2", Path: filepath.Join(repo, "nested")}
-	nestedBefore, err := CaptureTree(ctx, nestedRoot.Path, CheckpointRef("run-2", nestedRoot.ID, "before"))
+	nestedCap, err := BeginTurnCapture(ctx, nestedRoot, t.TempDir())
 	if err != nil {
-		t.Fatalf("CaptureTree nested before failed: %v", err)
+		t.Fatalf("BeginTurnCapture nested failed: %v", err)
 	}
 	write("nested/note.md", "nested after\n")
-	nestedChange := model.RunChanges{Root: nestedRoot, Before: nestedBefore, Files: []model.DiffFile{}}
-	FinishRunChange(ctx, "run-2", &nestedChange)
-	if nestedChange.Error != "" {
-		t.Fatalf("FinishRunChange nested failed: %s", nestedChange.Error)
+	nestedChange, nestedCompressed, err := FinishTurnCapture(ctx, nestedCap)
+	if err != nil || nestedChange.Error != "" {
+		t.Fatalf("FinishTurnCapture nested failed: err=%v change=%+v", err, nestedChange)
 	}
-	if len(nestedChange.Files) != 1 || nestedChange.Files[0].Path != "note.md" {
-		t.Fatalf("unexpected nested diff files: %+v", nestedChange.Files)
+	if !nestedChange.Available || len(nestedCompressed) == 0 || len(nestedChange.Files) != 1 || nestedChange.Files[0].Path != "note.md" {
+		t.Fatalf("unexpected nested diff files: %+v", nestedChange)
 	}
 }
 
@@ -185,16 +186,17 @@ func TestCaptureTreeUnbornAllCloudOnly(t *testing.T) {
 	stubCloudOnly(t, cloudFile)
 	makeUnreadable(t, cloudFile)
 
-	tree, err := CaptureTree(context.Background(), repo, "")
+	cap, err := BeginTurnCapture(context.Background(), model.Root{ID: "r", Path: repo}, t.TempDir())
 	if err != nil {
-		t.Fatalf("CaptureTree on unborn repo failed: %v", err)
+		t.Fatalf("BeginTurnCapture on unborn repo failed: %v", err)
 	}
-	empty, err := emptyTree(context.Background(), repo)
+	defer cap.Close()
+	empty, err := readOnlyEmptyTree(context.Background(), repo)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if tree != empty {
-		t.Fatalf("tree = %s, want empty tree %s", tree, empty)
+	if cap.BeforeTree != empty {
+		t.Fatalf("tree = %s, want empty tree %s", cap.BeforeTree, empty)
 	}
 }
 
@@ -209,57 +211,123 @@ func TestCaptureTreeRejectsCloudOnlyIndex(t *testing.T) {
 	stubCloudOnly(t, indexPath)
 	makeUnreadable(t, indexPath)
 
-	_, err := CaptureTree(context.Background(), repo, "")
+	cap, err := BeginTurnCapture(context.Background(), model.Root{ID: "r", Path: repo}, t.TempDir())
+	cap.Close()
 	if !errors.Is(err, ErrCloudOnlyIndex) {
 		t.Fatalf("expected ErrCloudOnlyIndex, got %v", err)
 	}
 }
 
-func TestFinishRunChangeCleansUpUnchangedTurnRef(t *testing.T) {
+func TestTurnCaptureAndWorkingDiffZeroGitPollution(t *testing.T) {
 	repo := newTempRepo(t)
 	if err := os.WriteFile(filepath.Join(repo, "a.txt"), []byte("hello\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	runGit(t, repo, "add", ".")
 	runGit(t, repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "init")
-	// Add a dirty edit so the captured tree differs from HEAD and would be GC'd once unreferenced.
+
+	listGitObjects := func() map[string]struct{} {
+		t.Helper()
+		out := map[string]struct{}{}
+		objRoot := filepath.Join(repo, ".git", "objects")
+		_ = filepath.WalkDir(objRoot, func(p string, d os.DirEntry, err error) error {
+			if err == nil && !d.IsDir() {
+				rel, _ := filepath.Rel(objRoot, p)
+				out[rel] = struct{}{}
+			}
+			return nil
+		})
+		return out
+	}
+	beforeObjs := listGitObjects()
+
+	// Add a dirty tracked edit, a small untracked file, an oversized untracked binary,
+	// and an unborn nested git repository.
 	if err := os.WriteFile(filepath.Join(repo, "a.txt"), []byte("dirty\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-
-	ctx := context.Background()
-	root := model.Root{ID: "root", Path: repo}
-	beforeRef := CheckpointRef("unchanged-run", root.ID, "before")
-	afterRef := CheckpointRef("unchanged-run", root.ID, "after")
-	before, err := CaptureTree(ctx, repo, beforeRef)
-	if err != nil {
+	if err := os.WriteFile(filepath.Join(repo, "small.txt"), []byte("small\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	change := model.RunChanges{Root: root, Before: before, Files: []model.DiffFile{}}
-	FinishRunChange(ctx, "unchanged-run", &change)
-	if change.Error != "" {
-		t.Fatalf("unexpected error: %s", change.Error)
+	if err := os.WriteFile(filepath.Join(repo, "huge.bin"), make([]byte, maxCaptureUntrackedFileBytes+64), 0600); err != nil {
+		t.Fatal(err)
 	}
-	if change.After != before || len(change.Files) != 0 {
-		t.Fatalf("unexpected unchanged result: %+v", change)
+	nestedRepo := filepath.Join(repo, "unborn-nested")
+	if err := os.MkdirAll(nestedRepo, 0700); err != nil {
+		t.Fatal(err)
 	}
-	for _, ref := range []string{beforeRef, afterRef} {
-		if err := exec.Command("git", "-C", repo, "show-ref", "--verify", "--quiet", ref).Run(); err == nil {
-			t.Fatalf("expected checkpoint ref %s to be absent", ref)
-		}
+	runGit(t, nestedRepo, "init", "-q")
+
+	// Read-only working diff must write zero objects to .git/objects.
+	ctx := context.Background()
+	working, err := Diff(ctx, repo, "working", "", "", DiffOptions{})
+	if err != nil {
+		t.Fatalf("working diff failed: %v", err)
+	}
+	if len(working.Files) != 2 {
+		t.Fatalf("expected 2 working files (a.txt + small.txt, skipping huge.bin), got %+v", working.Files)
+	}
+	single, err := Diff(ctx, repo, "working", "", "", DiffOptions{Path: "small.txt"})
+	if err != nil || !strings.Contains(single.Patch, "+small") {
+		t.Fatalf("single-file working diff failed: err=%v res=%+v", err, single)
 	}
 
-	// Reviewing the unchanged turn continues to work even after Git prunes the unreferenced tree.
-	runGit(t, repo, "gc", "--prune=now")
-	res, err := TurnDiff(ctx, change, DiffOptions{})
+	// Turn capture must write zero refs and zero objects into user .git.
+	tempParent := t.TempDir()
+	cap, err := BeginTurnCapture(ctx, model.Root{ID: "root", Path: repo}, tempParent)
 	if err != nil {
-		t.Fatalf("TurnDiff after gc failed: %v", err)
+		t.Fatalf("BeginTurnCapture failed: %v", err)
 	}
-	if len(res.Files) != 0 || res.Patch != "" {
-		t.Fatalf("expected empty diff, got %+v", res)
+	if err := os.WriteFile(filepath.Join(repo, "a.txt"), []byte("after turn\n"), 0600); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := TurnDiff(ctx, change, DiffOptions{Path: "a.txt"}); err == nil {
-		t.Fatal("expected error when requesting a missing file from an empty diff")
+	change, compressed, err := FinishTurnCapture(ctx, cap)
+	if err != nil || change.Error != "" {
+		t.Fatalf("FinishTurnCapture failed: err=%v change=%+v", err, change)
+	}
+	if !change.Available || !change.Truncated || len(change.Files) != 1 || change.Files[0].Path != "a.txt" {
+		t.Fatalf("unexpected turn capture change: %+v", change)
+	}
+	patch, err := DecompressPatch(compressed, turnDiffEncodingGzip)
+	if err != nil || !strings.Contains(patch, "-dirty") || !strings.Contains(patch, "+after turn") {
+		t.Fatalf("unexpected decompressed patch: err=%v patch=%s", err, patch)
+	}
+	stored, err := StoredTurnDiff(patch, change.Files, change.Truncated, "")
+	if err != nil || len(stored.Files) != 1 || stored.Patch != patch {
+		t.Fatalf("StoredTurnDiff failed: err=%v res=%+v", err, stored)
+	}
+	if _, err := StoredTurnDiff(patch, change.Files, change.Truncated, "missing.txt"); err == nil {
+		t.Fatal("expected error for missing file")
+	}
+
+	// Verify zero refs/lever/* and zero new objects in .git/objects, and quarantine cleaned up.
+	if refs := runGit(t, repo, "for-each-ref", "refs/lever/"); refs != "" {
+		t.Fatalf("expected zero refs/lever/*, got %q", refs)
+	}
+	afterObjs := listGitObjects()
+	for obj := range afterObjs {
+		if _, existed := beforeObjs[obj]; !existed {
+			t.Fatalf("leaked object into user .git/objects: %s", obj)
+		}
+	}
+	if entries, err := os.ReadDir(tempParent); err != nil || len(entries) != 0 {
+		t.Fatalf("expected quarantine temp dir empty after finish, got %v (%v)", entries, err)
+	}
+
+	// Verify PruneLegacyTurnRefs removes ONLY refs/lever/turns/* and leaves user refs intact.
+	headTree := runGit(t, repo, "rev-parse", "HEAD^{tree}")
+	runGit(t, repo, "update-ref", "refs/lever/turns/run-1/abc/before", headTree)
+	runGit(t, repo, "update-ref", "refs/lever/turns/run-1/abc/after", headTree)
+	runGit(t, repo, "update-ref", "refs/tags/keep-me", runGit(t, repo, "rev-parse", "HEAD"))
+	removed, err := PruneLegacyTurnRefs(ctx, repo)
+	if err != nil || removed != 2 {
+		t.Fatalf("PruneLegacyTurnRefs = (%d, %v), want (2, nil)", removed, err)
+	}
+	if refs := runGit(t, repo, "for-each-ref", "refs/lever/turns/"); refs != "" {
+		t.Fatalf("expected legacy refs removed, got %q", refs)
+	}
+	if tag := runGit(t, repo, "for-each-ref", "refs/tags/keep-me"); tag == "" {
+		t.Fatal("user tag ref was unexpectedly removed")
 	}
 }
 

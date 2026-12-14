@@ -2,6 +2,7 @@ package httpapi_test
 
 import (
 	"bytes"
+	"context"
 	"net/url"
 	"os"
 	"os/exec"
@@ -71,6 +72,9 @@ func TestTurnDiffPreservesIndexAndHistory(t *testing.T) {
 	if !bytes.Equal(indexBefore, indexAfter) {
 		t.Fatal("snapshot changed the user's index")
 	}
+	if refs := strings.TrimSpace(string(git("for-each-ref", "refs/lever/"))); refs != "" {
+		t.Fatalf("turn capture leaked refs into user repository: %s", refs)
+	}
 	// Later disk edits and GC cannot alter a recorded turn.
 	write("tracked.txt", "edited later\n")
 	git("gc", "--prune=now")
@@ -81,7 +85,7 @@ func TestTurnDiffPreservesIndexAndHistory(t *testing.T) {
 	}
 	var review model.TurnReview
 	f.request("GET", "/agents/"+agent.ID+"/changes", nil, 200, &review)
-	if len(review.Changes) != 1 || review.Changes[0].After != run.Changes[0].After || review.RunID != run.ID {
+	if len(review.Changes) != 1 || !review.Changes[0].Available || review.RunID != run.ID {
 		t.Fatal("last turn does not resolve the finished execution")
 	}
 	f.request("GET", strings.Replace(endpoint, "mode=snapshot", "mode=turn", 1), nil, 404, nil)
@@ -229,5 +233,84 @@ func TestDiffScopesAndSubdirectoryPaths(t *testing.T) {
 	f.request("GET", "/agents/"+agent.ID+"/diff?"+url.Values{"root": {"root"}, "mode": {"working"}, "ignoreWhitespace": {"true"}}.Encode(), nil, 200, &whitespace)
 	if len(whitespace.Files) != 0 || whitespace.Patch != "" {
 		t.Fatal("whitespace was not hidden")
+	}
+}
+
+func TestTurnDiffPruningAndLegacyRefCleanup(t *testing.T) {
+	f := newFixture(t)
+	git := func(args ...string) string {
+		t.Helper()
+		output, err := exec.Command("git", append([]string{"-C", f.root}, args...)...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %s: %v", args, output, err)
+		}
+		return strings.TrimSpace(string(output))
+	}
+	write := func(name, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(f.root, name), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	git("init", "-q")
+	write("a.txt", "v0\n")
+	git("add", ".")
+	git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "init")
+
+	agent := f.agent("codex")
+	chat := f.chat(agent)
+
+	runEdit := func(content string) model.Run {
+		r := f.send(chat.ID, "main", "", "[approval]")
+		f.wait(r.ID, "waiting_user")
+		write("a.txt", content)
+		var overview model.Overview
+		f.request("GET", "/overview", nil, 200, &overview)
+		f.request("POST", "/requests/"+overview.Requests[0].ID+"/answer", model.Answer{Allow: true}, 200, nil)
+		return f.wait(r.ID, "completed")
+	}
+
+	first := runEdit("v1\n")
+	second := runEdit("v2\n")
+	if len(first.Changes) != 1 || !first.Changes[0].Available || len(second.Changes) != 1 || !second.Changes[0].Available {
+		t.Fatalf("expected materialized changes on both runs: first=%+v second=%+v", first.Changes, second.Changes)
+	}
+	if refs := git("for-each-ref", "refs/lever/"); refs != "" {
+		t.Fatalf("expected zero refs/lever/* after runs, got %q", refs)
+	}
+
+	// Keep enough budget for only the newest stored patch blob.
+	var secondSize int64
+	if err := f.a.Store.ReadDB().QueryRow("SELECT size_bytes FROM run_change_diffs WHERE run_id=? AND root_id='root'", second.ID).Scan(&secondSize); err != nil {
+		t.Fatalf("load second diff size: %v", err)
+	}
+	pruned, err := f.a.Store.PruneRunChangeDiffs(context.Background(), secondSize)
+	if err != nil || pruned != 1 {
+		t.Fatalf("PruneRunChangeDiffs = (%d, %v), want (1, nil)", pruned, err)
+	}
+	// Newest run diff remains readable; oldest reports pruned cleanly while summary survives.
+	var newestDiff model.DiffResult
+	f.request("GET", "/agents/"+agent.ID+"/diff?mode=snapshot&root=root&run="+second.ID, nil, 200, &newestDiff)
+	if !strings.Contains(newestDiff.Patch, "+v2") {
+		t.Fatalf("expected newest patch intact, got %s", newestDiff.Patch)
+	}
+	f.request("GET", "/agents/"+agent.ID+"/diff?mode=snapshot&root=root&run="+first.ID, nil, 404, nil)
+
+	// Legacy refs/lever/turns/* cleanup removes only Lever turn refs and leaves user refs intact.
+	headTree := git("rev-parse", "HEAD^{tree}")
+	git("update-ref", "refs/lever/turns/legacy-run/hash/before", headTree)
+	git("update-ref", "refs/lever/turns/legacy-run/hash/after", headTree)
+	git("update-ref", "refs/tags/user-tag", git("rev-parse", "HEAD"))
+	if _, err := f.a.Store.DB.Exec("DELETE FROM settings WHERE key='legacy_turn_refs_pruned_v1'"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.a.PruneLegacyTurnRefsOnce(context.Background()); err != nil {
+		t.Fatalf("PruneLegacyTurnRefsOnce: %v", err)
+	}
+	if refs := git("for-each-ref", "refs/lever/turns/"); refs != "" {
+		t.Fatalf("expected legacy turn refs pruned, got %q", refs)
+	}
+	if tag := git("for-each-ref", "refs/tags/user-tag"); tag == "" {
+		t.Fatal("user tag was unexpectedly removed")
 	}
 }

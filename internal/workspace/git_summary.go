@@ -178,7 +178,7 @@ func hasCloudOnlyTracked(ctx context.Context, repo string, entries []trackedChan
 }
 
 func readOnlyEmptyTree(ctx context.Context, repo string) (string, error) {
-	b, err := gitReadOnly(ctx, repo, "hash-object", "-t", "tree", "--stdin")
+	b, err := gitEnvInput(ctx, repo, []string{"GIT_OPTIONAL_LOCKS=0"}, bytes.NewReader(nil), "hash-object", "-t", "tree", "--stdin")
 	if err != nil {
 		return "", err
 	}

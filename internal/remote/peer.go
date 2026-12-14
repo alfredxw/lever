@@ -492,7 +492,56 @@ func peerPage(r *http.Request) (int64, int, error) {
 	}
 	return before, limit, nil
 }
+func peerRunFinishedOrPaused(r *model.Run) bool {
+	if r.FinishedAt != "" || r.Status == "paused" {
+		return true
+	}
+	switch r.Status {
+	case "completed", "failed", "interrupted", "cancelled":
+		return true
+	default:
+		return false
+	}
+}
+
+func peerRunDiffSummary(r *model.Run) *model.RunDiffSummary {
+	if !peerRunFinishedOrPaused(r) {
+		return nil
+	}
+	var summary model.RunDiffSummary
+	addFiles := func(files []model.DiffFile) {
+		for _, f := range files {
+			if f.Path == "" {
+				continue
+			}
+			summary.Files++
+			summary.Additions += f.Additions
+			summary.Deletions += f.Deletions
+		}
+	}
+	if native := r.TurnDiff; native != nil {
+		if native.Reported && native.Error == "" {
+			addFiles(native.Files)
+		}
+	} else {
+		for _, change := range r.Changes {
+			if change.Error == "" {
+				addFiles(change.Files)
+			}
+		}
+	}
+	if summary.Files == 0 {
+		return nil
+	}
+	return &summary
+}
+
 func peerRun(r *model.Run, includeWorkspace bool) {
+	if summary := peerRunDiffSummary(r); summary != nil {
+		r.Diff = summary
+	} else if !peerRunFinishedOrPaused(r) {
+		r.Diff = nil
+	}
 	r.ChannelPrompt = ""
 	r.ChannelContext = ""
 	r.Channel = nil

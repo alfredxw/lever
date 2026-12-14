@@ -133,6 +133,7 @@ func (q *peerRequest) git(_ http.ResponseWriter, r *http.Request) (any, error) {
 		})
 		if opts.Path == "" {
 			result.Patch = ""
+			result.SingleFile = true
 		}
 		return result, nil
 	}
@@ -167,14 +168,33 @@ func (q *peerRequest) changes(_ http.ResponseWriter, r *http.Request) (any, erro
 		return nil, err
 	}
 	out := model.TurnReview{RunID: runID, Changes: []model.RunChanges{}}
+	if native := review.TurnDiff; native != nil {
+		if slices.ContainsFunc(a.Profile.Roots, func(root model.Root) bool { return root.ID == native.Root.ID && root.Path == native.Root.Path }) && workspace.PeerAllowsRoot(native.Root.Path, data) {
+			files := slices.DeleteFunc(slices.Clone(native.Files), func(f model.DiffFile) bool {
+				return !filepath.IsLocal(f.Path) || !workspace.PeerAllowsPath(native.Root.Path, f.Path, data)
+			})
+			out.TurnDiff = &model.TurnPatch{
+				Root:     model.Root{ID: native.Root.ID},
+				Reported: native.Reported,
+				Files:    files,
+				Error:    native.Error,
+			}
+		}
+	}
 	for _, change := range review.Changes {
 		if !slices.ContainsFunc(a.Profile.Roots, func(root model.Root) bool { return root.ID == change.Root.ID && root.Path == change.Root.Path }) || !workspace.PeerAllowsRoot(change.Root.Path, data) {
 			continue
 		}
-		files := slices.DeleteFunc(change.Files, func(f model.DiffFile) bool {
+		files := slices.DeleteFunc(slices.Clone(change.Files), func(f model.DiffFile) bool {
 			return !filepath.IsLocal(f.Path) || !workspace.PeerAllowsPath(change.Root.Path, f.Path, data)
 		})
-		out.Changes = append(out.Changes, model.RunChanges{Root: model.Root{ID: change.Root.ID}, Files: files})
+		out.Changes = append(out.Changes, model.RunChanges{
+			Root:      model.Root{ID: change.Root.ID},
+			Available: change.Available || (change.After != "" && change.Error == ""),
+			Truncated: change.Truncated,
+			Files:     files,
+			Error:     change.Error,
+		})
 	}
 	return out, nil
 }

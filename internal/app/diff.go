@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
+	"io/fs"
 
 	"lever/internal/model"
 	"lever/internal/store"
@@ -53,9 +55,39 @@ func (a *App) ReviewDiff(ctx context.Context, review model.TurnReview, rootID st
 		return result, err
 	}
 	for _, change := range review.Changes {
-		if change.Root.ID == rootID {
-			return workspace.TurnDiff(ctx, change, opts)
+		if change.Root.ID != rootID {
+			continue
 		}
+		if change.Error != "" {
+			return model.DiffResult{}, errors.New(change.Error)
+		}
+		if change.Available {
+			if len(change.Files) == 0 {
+				if opts.Path != "" {
+					return model.DiffResult{}, fmt.Errorf("file is not in this turn diff: %w", fs.ErrNotExist)
+				}
+				return model.DiffResult{
+					Repository: change.Root.Path,
+					Files:      []model.DiffFile{},
+					Untracked:  []string{},
+				}, nil
+			}
+			rawBlob, encoding, err := store.LoadRunChangeDiff(ctx, a.Store.ReadDB(), review.RunID, rootID)
+			if errors.Is(err, sql.ErrNoRows) {
+				return model.DiffResult{}, notFound("Turn diff snapshot is no longer stored; inspect Git history instead")
+			}
+			if err != nil {
+				return model.DiffResult{}, err
+			}
+			patch, err := workspace.DecompressPatch(rawBlob, encoding)
+			if err != nil {
+				return model.DiffResult{}, err
+			}
+			result, err := workspace.StoredTurnDiff(patch, change.Files, change.Truncated, opts.Path)
+			result.Repository = change.Root.Path
+			return result, err
+		}
+		return workspace.TurnDiff(ctx, change, opts)
 	}
 	return model.DiffResult{}, sql.ErrNoRows
 }

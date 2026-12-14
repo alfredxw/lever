@@ -434,7 +434,7 @@ func PeerDiff(ctx context.Context, root, dataDir, mode, base, head string, opts 
 	}
 	before, err := revision(ctx, root, "HEAD")
 	if err != nil {
-		before, err = emptyTree(ctx, root)
+		before, err = readOnlyEmptyTree(ctx, repo)
 	}
 	if err != nil {
 		return model.DiffResult{}, err

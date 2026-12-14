@@ -9,8 +9,10 @@ import (
 
 // CurrentSchemaVersion is the current lever.db schema version.
 // Version 6 was previously stamped by legacy message-title backfill; version 7
-// is the first unified numbered migration managed by internal/sqlitedb.
-const CurrentSchemaVersion = 7
+// is the first unified numbered migration managed by internal/sqlitedb; version 8
+// adds materialized per-root turn diff storage so turn snapshots never write to
+// user Git repositories.
+const CurrentSchemaVersion = 8
 
 // OpenOptions customizes Store.OpenWithOptions behavior.
 type OpenOptions struct {
@@ -22,7 +24,7 @@ func storeMigrateOptions(dbPath string, onProgress func(sqlitedb.MigrationProgre
 		Label:        "Lever",
 		DBPath:       dbPath,
 		FreshVersion: CurrentSchemaVersion,
-		FreshName:    "init_v7",
+		FreshName:    "init_v8",
 		InitFresh:    initFreshStore,
 		Migrations: []sqlitedb.Migration{
 			{
@@ -36,16 +38,35 @@ func storeMigrateOptions(dbPath string, onProgress func(sqlitedb.MigrationProgre
 				Name:    "v0_6_unified_storage",
 				Up:      migrateV06UnifiedStorage,
 			},
+			{
+				Version: 8,
+				Name:    "v0_6_materialized_turn_diffs",
+				Up:      migrateV06MaterializedTurnDiffs,
+			},
 		},
 		OnProgress: onProgress,
 	}
 }
+
+const runChangeDiffsDDL = `CREATE TABLE IF NOT EXISTS run_change_diffs(
+  run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  root_id TEXT NOT NULL,
+  encoding TEXT NOT NULL DEFAULT 'gzip',
+  patch BLOB NOT NULL,
+  size_bytes INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY(run_id, root_id)
+);
+CREATE INDEX IF NOT EXISTS run_change_diffs_created ON run_change_diffs(created_at);`
 
 const perfIndexesDDL = `CREATE INDEX IF NOT EXISTS chats_agent ON chats(agent_id);
 CREATE INDEX IF NOT EXISTS sessions_activity ON sessions(chat_id) WHERE activity IS NOT NULL;`
 
 func initFreshStore(ctx context.Context, tx *sql.Tx) error {
 	if _, err := tx.ExecContext(ctx, freshStoreDDL+lateCoreTablesDDL); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, runChangeDiffsDDL); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, perfIndexesDDL); err != nil {
@@ -110,6 +131,11 @@ func migrateV06UnifiedStorage(ctx context.Context, tx *sql.Tx) error {
 		return err
 	}
 	return initMessageSearchTx(ctx, tx)
+}
+
+func migrateV06MaterializedTurnDiffs(ctx context.Context, tx *sql.Tx) error {
+	_, err := tx.ExecContext(ctx, runChangeDiffsDDL)
+	return err
 }
 
 func applyLegacyCoreSchema(ctx context.Context, tx *sql.Tx) error {

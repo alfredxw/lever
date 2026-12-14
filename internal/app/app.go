@@ -233,6 +233,9 @@ func OpenWithOptions(dir string, storeOpts store.OpenOptions) (*App, error) {
 	go func() {
 		defer a.wg.Done()
 		_ = a.PruneUnusedAvatars(a.ctx, 24*time.Hour)
+		a.cleanupTurnCaptureTemp()
+		_, _ = a.Store.PruneRunChangeDiffs(a.ctx, store.DefaultTurnChangeDiffBudgetBytes)
+		_ = a.PruneLegacyTurnRefsOnce(a.ctx)
 	}()
 	return a, nil
 }

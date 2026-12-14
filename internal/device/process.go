@@ -318,6 +318,10 @@ func OutputEnv(ctx context.Context, name string, env []string, args ...string) (
 	return output(ctx, name, env, nil, args...)
 }
 
+func OutputEnvWithInput(ctx context.Context, name string, env []string, input io.Reader, args ...string) ([]byte, error) {
+	return output(ctx, name, env, input, args...)
+}
+
 func OutputWithInput(ctx context.Context, name string, input io.Reader, args ...string) ([]byte, error) {
 	return output(ctx, name, nil, input, args...)
 }
