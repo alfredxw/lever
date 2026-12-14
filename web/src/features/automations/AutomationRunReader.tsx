@@ -287,15 +287,15 @@ function AutomationRunReaderContent({
   const edit = composer?.edit;
   const quoteMessage = useCallback(
     (message: MessageQuote) => {
-      if (composerKey) quote?.(composerKey, message);
+      if (composerKey) quote?.(composerKey, message, host.id);
     },
-    [composerKey, quote],
+    [composerKey, host.id, quote],
   );
   const editMessage = useCallback(
     (turn: Run) => {
-      if (composerKey) edit?.(composerKey, turn);
+      if (composerKey) edit?.(composerKey, turn, host.id);
     },
-    [composerKey, edit],
+    [composerKey, edit, host.id],
   );
 
   const scrollToBottom = useCallback(() => {
@@ -348,6 +348,7 @@ function AutomationRunReaderContent({
         memoryReview: plan.memoryReview,
         preRunHook: plan.preRunHook,
         sessionBound: plan.sessionBound,
+        deliverToChannel: plan.deliverToChannel,
         workItem: plan.workItem,
         quiet: plan.quiet,
       };
@@ -505,6 +506,12 @@ function AutomationRunReaderContent({
         <div
           ref={scrollRef}
           className="automation-reader-scroll"
+          data-clip-host={host.id}
+          data-clip-composer={
+            canReply && !agent?.archived && composerKey
+              ? composerKey
+              : undefined
+          }
           inert={!!preview.file || undefined}
         >
           <div className="flex flex-wrap items-center gap-2">

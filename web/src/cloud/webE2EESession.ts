@@ -1406,8 +1406,15 @@ export class WebE2EEHostSession {
     signal?: AbortSignal,
   ): Promise<{ blob: Blob; contentType: string }> {
     await this.connect();
-    const peerPath = normalizePeerPath(fullPath, this.hostId);
-    const res = await this.sendEncryptedRequest("GET", peerPath, undefined, signal);
+    let peerPath = normalizePeerPath(fullPath, this.hostId);
+    let res = await this.sendEncryptedRequest("GET", peerPath, undefined, signal);
+    for (let hops = 0; hops < 3 && res.status >= 300 && res.status < 400; hops += 1) {
+      const loc = firstHeader(res.headers, "location");
+      if (!loc) break;
+      const resolved = new URL(loc, `http://peer.invalid${peerPath}`);
+      peerPath = `${resolved.pathname}${resolved.search}`;
+      res = await this.sendEncryptedRequest("GET", peerPath, undefined, signal);
+    }
     if (res.status < 200 || res.status >= 300) {
       const text = textDecoder.decode(res.body);
       throw new APIError(text || `HTTP ${res.status}`, res.status);

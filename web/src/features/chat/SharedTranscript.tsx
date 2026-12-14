@@ -13,6 +13,7 @@ import { CollapsibleUserMessageBody } from "./UserMessage";
 import { RunActivityItem } from "./RunActivity";
 import { formatDuration, RunWorkDetails } from "./RunWork";
 import { ChatMarkdown, type ChatFiles } from "./ChatResponse";
+import { isRetainedSharedAssistantText } from "./runActivityLogic";
 
 type SharedExchange = {
   id: string;
@@ -116,9 +117,7 @@ export const SharedTurn = memo(function SharedTurn({
   const visible = new Set(
     output.filter(
       (message) =>
-        message.kind === "final" ||
-        message.kind === "image" ||
-        message === terminal,
+        message === terminal || isRetainedSharedAssistantText(message),
     ),
   );
   const answer = reply.filter((message) => visible.has(message));

@@ -845,6 +845,19 @@ export function connectEvents(
       return;
     }
     if (event.type === "script-notification") {
+      if (event.sessionId) {
+        void queryClient.invalidateQueries({
+          queryKey: ["attention-decision-context", event.sessionId],
+        });
+        void queryClient.invalidateQueries({
+          queryKey: ["session", event.sessionId],
+        });
+      }
+      if (event.chatId) {
+        void queryClient.invalidateQueries({
+          queryKey: ["chat", event.chatId],
+        });
+      }
       return;
     }
     if (event.type === "task-reminder-settings") {
@@ -869,6 +882,9 @@ export function connectEvents(
       if (event.type === "automation-runs") {
         void queryClient.invalidateQueries({ queryKey: ["automation-runs"] });
         void queryClient.invalidateQueries({ queryKey: ["issues"] });
+        void queryClient.invalidateQueries({
+          queryKey: ["attention-decision-context"],
+        });
       }
       return;
     }
@@ -960,6 +976,31 @@ export function connectEvents(
         if (summary && summary.status !== run.status) {
           void queryClient.invalidateQueries({ queryKey: ["automations"] });
         }
+      } else if (
+        run.sessionId &&
+        !["steering", "steered"].includes(run.status)
+      ) {
+        const feedKey = ["automation-runs"];
+        const matchedRuns = queryClient
+          .getQueryData<AutomationRun[]>(feedKey)
+          ?.filter((entry) => entry.execution?.sessionId === run.sessionId);
+        if (
+          matchedRuns?.some(
+            (entry) =>
+              entry.latestRunId !== run.id ||
+              entry.latestStatus !== run.status ||
+              !active(run.status),
+          )
+        ) {
+          void queryClient.invalidateQueries({ queryKey: feedKey });
+          for (const autoId of new Set(
+            matchedRuns.map((entry) => entry.automationId),
+          )) {
+            void queryClient.invalidateQueries({
+              queryKey: ["automation-runs", autoId],
+            });
+          }
+        }
       }
       if (run.comparisonId) {
         const queryKey = ["comparison", run.comparisonId];
@@ -985,6 +1026,7 @@ export function connectEvents(
         for (const queryKey of [
           ["chat", run.chatId],
           ["session", run.sessionId],
+          ["attention-decision-context", run.sessionId],
         ]) {
           void queryClient.cancelQueries({ queryKey });
           void queryClient.invalidateQueries({ queryKey });
@@ -1017,6 +1059,9 @@ export function connectEvents(
         void queryClient.invalidateQueries({ queryKey: ["run-steps", run.id] });
         void queryClient.invalidateQueries({
           queryKey: ["activity-detail", `/runs/${encodeURIComponent(run.id)}`],
+        });
+        void queryClient.invalidateQueries({
+          queryKey: ["attention-decision-context", run.sessionId],
         });
         for (const queryKey of [
           ["overview"],
@@ -1132,6 +1177,7 @@ export function connectEvents(
       );
     } else if (event.type === "provider-usage") {
       void queryClient.invalidateQueries({ queryKey: ["provider-usage"] });
+      void queryClient.invalidateQueries({ queryKey: ["peer-usage-overview"] });
     } else {
       if (
         event.type === "agents" ||

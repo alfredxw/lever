@@ -277,11 +277,15 @@ export default function Diff({
     reviewingTurn && !initialTurn
       ? (latestReview ?? changes.data)
       : changes.data;
+  const resolveReviewRoot = (candidate: Root) =>
+    candidate.path
+      ? candidate
+      : (agent.profile.roots.find((r) => r.id === candidate.id) ?? candidate);
   const native = reviewingTurn ? review?.turnDiff : undefined;
   const roots = native
-    ? [native.root]
+    ? [resolveReviewRoot(native.root)]
     : reviewingTurn
-      ? (review?.changes.map((change) => change.root) ?? [])
+      ? (review?.changes.map((change) => resolveReviewRoot(change.root)) ?? [])
       : (gitRoots.data ?? []);
   const root =
     roots.find((r) => r.id === rootID) ??
@@ -328,7 +332,7 @@ export default function Diff({
       : undefined;
   const turnAvailable = native
     ? native.reported && !native.error
-    : !!change?.after && !change.error;
+    : Boolean((change?.available || change?.after) && !change?.error);
   const canFetchDiff =
     !!root &&
     branchReady &&
@@ -339,15 +343,15 @@ export default function Diff({
     base: mode === "branch" ? branchRefs.base : "",
     head: mode === "branch" ? branchRefs.head : commit,
     run: reviewingTurn ? (review?.runId ?? "") : "",
-    full: String(!native && prefs.full),
-    ignoreWhitespace: String(!native && prefs.whitespace),
+    full: String(!reviewingTurn && prefs.full),
+    ignoreWhitespace: String(!reviewingTurn && prefs.whitespace),
   };
   const diffKey = [
     "diff",
     resource,
     root?.path,
     diffParams,
-    change?.after,
+    change?.available ?? change?.after,
     sessionId,
   ];
   function fetchDiff(signal: AbortSignal, path = "") {
@@ -1261,8 +1265,8 @@ export default function Diff({
                 <DropdownMenuContent align="end" className="diff-menu">
                   <DropdownMenuGroup>
                     <DropdownMenuCheckboxItem
-                      disabled={!!native}
-                      checked={!native && prefs.full}
+                      disabled={reviewingTurn}
+                      checked={!reviewingTurn && prefs.full}
                       onCheckedChange={(full) =>
                         setPrefs((p) => ({ ...p, full }))
                       }
@@ -1280,8 +1284,8 @@ export default function Diff({
                       {t("diff.words")}
                     </DropdownMenuCheckboxItem>
                     <DropdownMenuCheckboxItem
-                      disabled={!!native}
-                      checked={!native && prefs.whitespace}
+                      disabled={reviewingTurn}
+                      checked={!reviewingTurn && prefs.whitespace}
                       onCheckedChange={(whitespace) =>
                         setPrefs((p) => ({ ...p, whitespace }))
                       }

@@ -804,7 +804,7 @@ export function NodeWorkspace({
               nodeId={id}
               agent={agent}
               dark={dark}
-              canReview={false}
+              canReview={true}
               openFile={() => setTab("files")}
               onFeedback={async () => {
                 throw new Error("请在对话中发送反馈");

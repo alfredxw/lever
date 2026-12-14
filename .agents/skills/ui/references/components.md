@@ -20,7 +20,7 @@
 | --- | --- | --- |
 | `Switch` | 开关一个独立功能，通常立即生效。 | 桌面通知、自动化启用 |
 | `Toggle` | 用按钮的按下状态表示一个可切换的模式或筛选条件。 | 编辑器加粗、仅看未完成 |
-| `ToggleGroup` + `ToggleGroupItem` | 把少量可切换选项并排显示。2–5 项单行互斥单选统一用 `type="single" variant="segmented"`（带内凹轨道、同心圆角与滑动选中块，设置行优先复用 `SettingsChoiceRow`）；需多行折行或叠加多选（`type="multiple"`）时再用 `variant="outline"`。 | 回复模式、主题切换、权限模式、视图切换 |
+| `ToggleGroup` + `ToggleGroupItem` | 把少量可切换选项并排显示。2–5 项单行互斥单选统一用 `type="single" variant="segmented"`（纯 CSS 扁平边框轨道、同心圆角与 `--control-selected` 选中态，设置行优先复用 `SettingsChoiceRow`）；需多行折行或叠加多选（`type="multiple"`）时再用 `variant="outline"`。 | 回复模式、主题切换、权限模式、视图切换 |
 | `RadioGroup` + `RadioGroupItem` | 表单单选，需要同时展示各选项的标签或说明。 | 权限级别、执行方式 |
 | `Checkbox` | 勾选一个项目，或从一组可见选项中勾选零到多项。表单分组可配 `FieldSet` 和 `FieldLegend`。 | 批量选择文件、订阅事件类型 |
 | `Select` | 选项较多或空间有限，用户可直接浏览下拉列表选一个值。 | 界面语言、日志级别 |
@@ -30,7 +30,7 @@
 
 可搜索单选优先复用 `SearchableSelect`。需要定制时，参考分支选择器中的 `Popover` + `Command`。 [SearchableSelect](../../../../web/src/components/ui/searchable-select.tsx) · [分支选择器](../../../../web/src/features/diff/BranchPicker.tsx) · [Combobox](https://ui.shadcn.com/docs/components/radix/combobox)
 
-必须保留一个值的 `ToggleGroup` 单选，传 `required` 或在受控回调中忽略取消当前项产生的空值。单行分段单选优先使用 `variant="segmented"`（默认总高 32 px、`2 px` 内边距、`9 px / 6 px` 同心圆角；`size="sm"` 总高 30 px、`8 px / 5 px` 同心圆角；禁止用多个并排 `Button` 或业务私有分段 CSS 替代）。 [ToggleGroup](../../../../web/src/components/ui/toggle-group.tsx) · [SettingsChoiceRow](../../../../web/src/features/settings/SettingsControls.tsx)
+必须保留一个值的 `ToggleGroup` 单选，传 `required` 或在受控回调中忽略取消当前项产生的空值。单行分段单选优先使用 `variant="segmented"`（纯 CSS 扁平分段轨道：默认总高 32 px、`2 px` 内边距、`9 px / 6 px` 同心圆角；`size="sm"` 总高 30 px、`8 px / 5 px` 同心圆角；禁止用多个并排 `Button` 或业务私有分段 CSS 替代）。 [ToggleGroup](../../../../web/src/components/ui/toggle-group.tsx) · [SettingsChoiceRow](../../../../web/src/features/settings/SettingsControls.tsx)
 
 ## 表单与输入
 

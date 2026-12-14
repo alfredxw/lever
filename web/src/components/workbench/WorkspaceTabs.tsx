@@ -46,6 +46,7 @@ import {
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { useQueryClient } from "@tanstack/react-query";
+import { canWriteHostNotes, useHost } from "@/api/hostContext";
 import type { Agent, Overview } from "@/api/types.gen";
 import { AgentAvatar } from "@/features/agents/AgentAvatar";
 import { PluginViewIcon } from "@/features/plugins/views/PluginViewIcon";
@@ -411,14 +412,17 @@ const SortableTab = memo(function SortableTab({
   onKeyDown: (event: KeyboardEvent<HTMLButtonElement>, index: number) => void;
 }) {
   const { t } = useTranslation();
+  const host = useHost();
   const queryClient = useQueryClient();
   const [menu, setMenu] = useState<MenuAnchor>();
   const [renaming, setRenaming] = useState<RenameTarget>();
   const [addingToNote, setAddingToNote] = useState<AddToNoteTarget>();
   const hubSingleChatId =
     tab.kind === "chats" && tab.chatMode === "chat" ? tab.chatId : undefined;
-  const canRename =
+  const isConversationTab =
     tab.kind === "chat" || tab.kind === "topic" || Boolean(hubSingleChatId);
+  const canRename =
+    isConversationTab && host.capabilities.canControl && host.capabilities.online;
   const menuActions: (MenuAction | null)[] = [];
   if (menu) {
     if (preview)
@@ -427,7 +431,7 @@ const SortableTab = memo(function SortableTab({
         label: t("workspace.keepTabOpen"),
         run: () => onKeep(tab.id),
       });
-    if (canRename) {
+    if (isConversationTab) {
       const overview = queryClient.getQueryData<Overview>(["overview"]);
       const targetChatId =
         tab.kind === "topic" ? tab.topic.chatId : (hubSingleChatId ?? tab.id);
@@ -435,17 +439,19 @@ const SortableTab = memo(function SortableTab({
         ? (overview?.chats.find((item) => item.id === hubSingleChatId)?.title ||
           tab.title)
         : tab.title;
-      menuActions.push({
-        id: "rename",
-        label: t("agents.renameConversation") + "…",
-        run: () =>
-          setRenaming({
-            chatId: targetChatId,
-            topicId: tab.kind === "topic" ? tab.topic.sessionId : undefined,
-            title: targetTitle,
-            trigger: menu.trigger,
-          }),
-      });
+      if (canRename) {
+        menuActions.push({
+          id: "rename",
+          label: t("agents.renameConversation") + "…",
+          run: () =>
+            setRenaming({
+              chatId: targetChatId,
+              topicId: tab.kind === "topic" ? tab.topic.sessionId : undefined,
+              title: targetTitle,
+              trigger: menu.trigger,
+            }),
+        });
+      }
       const session =
         tab.kind === "topic"
           ? overview?.conversations.find(
@@ -454,7 +460,7 @@ const SortableTab = memo(function SortableTab({
           : overview?.conversations.find(
               (item) => item.chatId === targetChatId && item.kind === "main",
             );
-      if (session) {
+      if (session && canWriteHostNotes(host)) {
         menuActions.push({
           id: "add-to-note",
           label: t("tasks.addToNote") + "…",

@@ -39,6 +39,8 @@ export interface CloudEntitlements {
   usedBytesIn: number;
   usedBytesOut: number;
   monthKey?: string;
+  checkoutEnabled?: boolean;
+  portalEnabled?: boolean;
 }
 
 export interface CloudDevice extends EndorsableCloudDevice {
@@ -50,8 +52,27 @@ export interface CloudDevice extends EndorsableCloudDevice {
   lanHints?: string[];
   customRelayUrl?: string;
   online: boolean;
+  draining?: boolean;
   lastSeenAt?: string;
   createdAt: string;
+}
+
+export interface CloudSessionInfo {
+  id: string;
+  userAgent: string;
+  accessExpiresAt: string;
+  refreshExpiresAt: string;
+  createdAt: string;
+  current: boolean;
+}
+
+export interface CloudWebPushState {
+  enabled: boolean;
+  endpoint?: string;
+  notifyRequests: boolean;
+  notifyAlerts?: boolean;
+  notifyResults: boolean;
+  notifyFailures: boolean;
 }
 
 export interface WebQRStartResponse {
@@ -401,6 +422,18 @@ export async function getCloudMe(
   return cloudFetch(baseUrl, "GET", "/v1/me", { accessToken });
 }
 
+export async function updateCloudDevice(
+  baseUrl: string,
+  accessToken: string,
+  deviceId: string,
+  patch: { name?: string; draining?: boolean },
+): Promise<{ device: CloudDevice }> {
+  return cloudFetch(baseUrl, "PATCH", `/v1/devices/${encodeURIComponent(deviceId)}`, {
+    accessToken,
+    body: patch,
+  });
+}
+
 export async function revokeCloudDevice(
   baseUrl: string,
   accessToken: string,
@@ -408,6 +441,90 @@ export async function revokeCloudDevice(
 ): Promise<void> {
   await cloudFetch(baseUrl, "DELETE", `/v1/devices/${encodeURIComponent(deviceId)}`, {
     accessToken,
+  });
+}
+
+export async function listCloudSessions(
+  baseUrl: string,
+  accessToken: string,
+): Promise<CloudSessionInfo[]> {
+  const res = await cloudFetch<{ sessions: CloudSessionInfo[] }>(
+    baseUrl,
+    "GET",
+    "/v1/auth/sessions",
+    { accessToken },
+  );
+  return res.sessions ?? [];
+}
+
+export async function revokeCloudSession(
+  baseUrl: string,
+  accessToken: string,
+  sessionId: string,
+): Promise<void> {
+  await cloudFetch(
+    baseUrl,
+    "DELETE",
+    `/v1/auth/sessions/${encodeURIComponent(sessionId)}`,
+    { accessToken },
+  );
+}
+
+export async function getCloudWebPushVAPIDKey(
+  baseUrl: string,
+  accessToken: string,
+): Promise<{ available: boolean; publicKey: string }> {
+  return cloudFetch(baseUrl, "GET", "/v1/push/web/vapid-key", { accessToken });
+}
+
+export async function getCloudWebPushState(
+  baseUrl: string,
+  accessToken: string,
+  identity: BrowserEd25519Identity,
+): Promise<CloudWebPushState> {
+  return cloudFetch(baseUrl, "GET", "/v1/push/web", { accessToken, identity });
+}
+
+export async function putCloudWebPushSubscription(
+  baseUrl: string,
+  accessToken: string,
+  identity: BrowserEd25519Identity,
+  body: {
+    endpoint: string;
+    keys: { p256dh: string; auth: string };
+    locale?: string;
+    notifyRequests?: boolean;
+    notifyAlerts?: boolean;
+    notifyResults?: boolean;
+    notifyFailures?: boolean;
+  },
+): Promise<CloudWebPushState> {
+  return cloudFetch(baseUrl, "PUT", "/v1/push/web", {
+    accessToken,
+    identity,
+    body,
+  });
+}
+
+export async function deleteCloudWebPushSubscription(
+  baseUrl: string,
+  accessToken: string,
+  identity: BrowserEd25519Identity,
+): Promise<{ enabled: boolean }> {
+  return cloudFetch(baseUrl, "DELETE", "/v1/push/web", {
+    accessToken,
+    identity,
+  });
+}
+
+export async function testCloudWebPush(
+  baseUrl: string,
+  accessToken: string,
+  identity: BrowserEd25519Identity,
+): Promise<{ ok: boolean }> {
+  return cloudFetch(baseUrl, "POST", "/v1/push/web/test", {
+    accessToken,
+    identity,
   });
 }
 

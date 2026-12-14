@@ -237,6 +237,7 @@ export function UserMessage({
       className="user-message"
       role="group"
       aria-label={t("chat.you")}
+      data-clip-host={host.id}
       data-clip-session={clipSessionId || undefined}
       data-clip-run={run.id || undefined}
       data-clip-role="user"

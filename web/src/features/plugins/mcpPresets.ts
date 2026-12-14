@@ -108,13 +108,58 @@ export function playwrightConnectionModeOf(
   return "standalone";
 }
 
+const PLAYWRIGHT_TOKEN_ASSIGN_RE =
+  /^(?:(?:export|set)\s+|\$env:)?PLAYWRIGHT_MCP_EXTENSION_TOKEN\s*=\s*(.*)$/i;
+const PLAYWRIGHT_TOKEN_JSON_RE =
+  /^["']?PLAYWRIGHT_MCP_EXTENSION_TOKEN["']?\s*:\s*(.*)$/i;
+
+function unwrapMatchingQuotes(value: string): string {
+  if (
+    value.length >= 2 &&
+    ((value.startsWith('"') && value.endsWith('"')) ||
+      (value.startsWith("'") && value.endsWith("'")))
+  ) {
+    return value.slice(1, -1).trim();
+  }
+  return value;
+}
+
+export function normalizePlaywrightExtensionToken(raw?: string): string {
+  const trimmed = raw?.trim() ?? "";
+  if (!trimmed) return "";
+
+  const assignMatch = PLAYWRIGHT_TOKEN_ASSIGN_RE.exec(trimmed);
+  if (assignMatch) {
+    let val = assignMatch[1].trim();
+    if (val.endsWith(";")) {
+      val = val.slice(0, -1).trim();
+    }
+    return unwrapMatchingQuotes(val);
+  }
+
+  const jsonMatch = PLAYWRIGHT_TOKEN_JSON_RE.exec(trimmed);
+  if (jsonMatch) {
+    let val = jsonMatch[1].trim();
+    if (val.endsWith(",")) {
+      val = val.slice(0, -1).trim();
+    }
+    return unwrapMatchingQuotes(val);
+  }
+
+  return unwrapMatchingQuotes(trimmed);
+}
+
 export function hasPlaywrightExtensionToken(
   server?: Pick<MCPServer, "env" | "secretEnvKeys">,
 ): boolean {
   if ((server?.secretEnvKeys ?? []).includes(PLAYWRIGHT_EXTENSION_TOKEN_ENV)) {
     return true;
   }
-  return Boolean(server?.env?.[PLAYWRIGHT_EXTENSION_TOKEN_ENV]?.trim());
+  return Boolean(
+    normalizePlaywrightExtensionToken(
+      server?.env?.[PLAYWRIGHT_EXTENSION_TOKEN_ENV],
+    ),
+  );
 }
 
 export function buildPlaywrightServerInput(
@@ -135,25 +180,27 @@ export function buildPlaywrightServerInput(
       ? [...filteredArgs, "--extension"]
       : filteredArgs;
 
+  const normalizedToken = normalizePlaywrightExtensionToken(
+    options?.extensionToken,
+  );
   const nextEnv = existing?.env ? { ...existing.env } : undefined;
   if (nextEnv) {
     if (connectionMode === "standalone") {
       delete nextEnv.PLAYWRIGHT_MCP_EXTENSION;
     }
-    if (options?.extensionToken?.trim() || options?.clearExtensionToken) {
+    if (normalizedToken || options?.clearExtensionToken) {
       delete nextEnv[PLAYWRIGHT_EXTENSION_TOKEN_ENV];
     }
   }
   const cleanedEnv =
     nextEnv && Object.keys(nextEnv).length > 0 ? nextEnv : undefined;
 
-  const trimmedToken = options?.extensionToken?.trim();
   const clearSecrets = options?.clearExtensionToken
     ? [PLAYWRIGHT_EXTENSION_TOKEN_ENV]
     : undefined;
   const secretEnv =
-    !options?.clearExtensionToken && trimmedToken
-      ? { [PLAYWRIGHT_EXTENSION_TOKEN_ENV]: trimmedToken }
+    !options?.clearExtensionToken && normalizedToken
+      ? { [PLAYWRIGHT_EXTENSION_TOKEN_ENV]: normalizedToken }
       : undefined;
 
   return {
@@ -190,6 +237,69 @@ export const CUA_DRIVER_MCP_INPUT: MCPServerInput = {
   command: "cua-driver",
   args: ["mcp"],
 };
+
+export function cuaExistingProfileEnabled(
+  server?: Pick<MCPServer, "args">,
+): boolean {
+  const args = server?.args ?? [];
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i].trim().toLowerCase();
+    if (arg === "--grant=existing-profile") {
+      return true;
+    }
+    if (
+      arg === "--grant" &&
+      i + 1 < args.length &&
+      args[i + 1].trim().toLowerCase() === "existing-profile"
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function buildCuaDriverServerInput(
+  existing: MCPServer | undefined,
+  options: {
+    existingProfile: boolean;
+    description?: string;
+  },
+): MCPServerInput {
+  const baseArgs = existing?.args?.length
+    ? [...existing.args]
+    : [...(CUA_DRIVER_MCP_INPUT.args ?? [])];
+  const filteredArgs: string[] = [];
+  for (let i = 0; i < baseArgs.length; i++) {
+    const lower = baseArgs[i].trim().toLowerCase();
+    if (lower === "--grant=existing-profile") {
+      continue;
+    }
+    if (
+      lower === "--grant" &&
+      i + 1 < baseArgs.length &&
+      baseArgs[i + 1].trim().toLowerCase() === "existing-profile"
+    ) {
+      i++;
+      continue;
+    }
+    filteredArgs.push(baseArgs[i]);
+  }
+  const nextArgs = options.existingProfile
+    ? [...filteredArgs, "--grant", "existing-profile"]
+    : filteredArgs;
+
+  return {
+    id: CUA_DRIVER_MCP_ID,
+    name: existing?.name || CUA_DRIVER_MCP_INPUT.name,
+    description: existing?.description ?? options.description,
+    transport: existing?.transport ?? CUA_DRIVER_MCP_INPUT.transport,
+    enabled: existing ? existing.enabled : true,
+    agentScope: existing?.agentScope ?? CUA_DRIVER_MCP_INPUT.agentScope,
+    command: existing?.command || CUA_DRIVER_MCP_INPUT.command,
+    args: nextArgs,
+    env: existing?.env ? { ...existing.env } : undefined,
+  };
+}
 
 export const BROWSER_MCP_PRESET_INPUTS: Readonly<
   Record<BrowserCapabilityMcpId, MCPServerInput>

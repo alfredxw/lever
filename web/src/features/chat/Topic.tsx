@@ -1690,11 +1690,25 @@ function TopicConversationContent({
   const hasFloatingEvidences = !hasToolbar && evidences.length > 0;
   const showFloatingQuietPin =
     !hasToolbar && !agent.archived && evidences.length === 0;
+  const activeComposerKey = props.composerOverride
+    ? props.composerOverride.reply
+      ? props.composerOverride.session?.id
+      : props.composerOverride.chatId
+    : session.id;
+  const activeComposerArchived = props.composerOverride
+    ? Boolean(props.composerOverride.archived)
+    : Boolean(agent.archived);
   return (
     <section
       ref={panel}
       className="topic-conversation"
       aria-label={t("chat.topic")}
+      data-clip-host={host.id}
+      data-clip-composer={
+        !activeComposerArchived && activeComposerKey
+          ? activeComposerKey
+          : undefined
+      }
     >
       {delegationSource && (
         <div className="flex shrink-0 items-center border-b px-3 py-1">

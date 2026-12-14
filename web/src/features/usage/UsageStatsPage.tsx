@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { RefreshCw } from "lucide-react";
+import type { HostId } from "@/api/hostContext";
 import type { ProviderInfo, TokenTotals } from "@/api/types.gen";
 import { ErrorNotice } from "@/components/common";
 import { Button } from "@/components/ui/button";
@@ -30,7 +31,7 @@ import { HourlyHeatmap } from "./HourlyHeatmap";
 import { LimitsOverview } from "./LimitsOverview";
 import {
   useLocalStats,
-  useSubscriptionUsage,
+  useMultiHostSubscriptionUsage,
   type LocalStatsPeriod,
   type LocalStatsScope,
 } from "./queries";
@@ -123,10 +124,12 @@ function ShareBarBlock({
 export function UsageStatsPage({
   visible,
   providers,
+  activeHostId,
   onOpenChat,
 }: {
   visible: boolean;
   providers: ProviderInfo[];
+  activeHostId?: HostId;
   onOpenChat?: (chatId: string, agentId: string, title: string) => void;
 }) {
   const { t, i18n } = useTranslation();
@@ -138,10 +141,13 @@ export function UsageStatsPage({
   const [focusId, setFocusId] = useState<string | null>(null);
 
   const statsQuery = useLocalStats(period, scope, timeZone, visible);
-  const { subscriptions, refreshAll: refreshLimits } = useSubscriptionUsage(
+  const multiHostUsage = useMultiHostSubscriptionUsage({
     providers,
-    visible,
-  );
+    activeHostId,
+    timeZone,
+    enabled: visible,
+    scope: "all",
+  });
   const [refreshingLimits, setRefreshingLimits] = useState(false);
 
   const stats = statsQuery.data;
@@ -155,7 +161,7 @@ export function UsageStatsPage({
     if (isLimits) {
       setRefreshingLimits(true);
       try {
-        await refreshLimits();
+        await multiHostUsage.refreshAll();
       } finally {
         setRefreshingLimits(false);
       }
@@ -336,7 +342,8 @@ export function UsageStatsPage({
     stats?.sources.filter((s) => s.status === "ok" || s.status === "partial")
       .length ?? 0;
 
-  const isSpinning = statsQuery.refreshing || refreshingLimits;
+  const isSpinning =
+    statsQuery.refreshing || refreshingLimits || multiHostUsage.isRefreshing;
 
   return (
     <div className="usage-page">
@@ -348,9 +355,13 @@ export function UsageStatsPage({
             {rangeLabel && <span>{rangeLabel}</span>}
             {rangeLabel && <span aria-hidden="true">·</span>}
             <span>
-              {scope === "lever"
-                ? t("usage.statsScopeLeverDesc")
-                : t("usage.statsScopeAllDesc")}
+              {isLimits && multiHostUsage.multiHost
+                ? t("usage.limitsMultiHostDesc", {
+                    count: multiHostUsage.hosts.length,
+                  })
+                : scope === "lever"
+                  ? t("usage.statsScopeLeverDesc")
+                  : t("usage.statsScopeAllDesc")}
             </span>
           </div>
         </div>
@@ -445,7 +456,16 @@ export function UsageStatsPage({
 
       {/* Main Content */}
       {isLimits ? (
-        <LimitsOverview subscriptions={subscriptions} />
+        <LimitsOverview
+          aggregated={multiHostUsage.aggregated}
+          multiHost={multiHostUsage.multiHost}
+          activeHostId={
+            multiHostUsage.aggregated.activeHostSnapshot?.host.id ?? activeHostId
+          }
+          refreshingHostIds={multiHostUsage.refreshingHostIds}
+          onRefreshHosts={multiHostUsage.refreshHosts}
+          onReconnectSSH={multiHostUsage.reconnectSSH}
+        />
       ) : statsQuery.error ? (
         <ErrorNotice
           error={statsQuery.error}

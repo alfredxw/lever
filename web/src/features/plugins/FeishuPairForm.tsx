@@ -86,7 +86,7 @@ export function FeishuPairForm({
       </code>
       <ToggleGroup
         type="single"
-        variant="outline"
+        variant="segmented"
         aria-label={t("channels.targetAgent")}
         value={create ? "new" : "existing"}
         disabled={disabled}

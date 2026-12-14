@@ -307,9 +307,8 @@ export function ShortcutSettings({
         </InputGroup>
         <ToggleGroup
           type="single"
-          variant="outline"
+          variant="segmented"
           size="sm"
-          spacing={1}
           value={filter}
           aria-label={t("settings.shortcutsFilter")}
           onValueChange={(value) => {

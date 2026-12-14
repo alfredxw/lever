@@ -5,6 +5,7 @@ export type WebPushState = {
   permission: NotificationPermission | "unsupported";
   enabled: boolean;
   notifyRequests: boolean;
+  notifyAlerts?: boolean;
   notifyResults: boolean;
   notifyFailures: boolean;
 };
@@ -49,6 +50,7 @@ export async function enableBrowserWebPush(
   request: <T>(path: string, method?: string, body?: unknown) => Promise<T>,
   prefs?: {
     notifyRequests?: boolean;
+    notifyAlerts?: boolean;
     notifyResults?: boolean;
     notifyFailures?: boolean;
   },

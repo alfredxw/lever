@@ -1788,6 +1788,12 @@ function ChatContent(props: ChatProps) {
     <div
       className={inlineTopic ? "chat-panel chat-topic-view" : "chat-panel"}
       ref={panel}
+      data-clip-host={host.id}
+      data-clip-composer={
+        !inlineTopic && !composerReadOnlyBot && !agent.archived
+          ? sendChatId
+          : undefined
+      }
       onKeyDown={(event) => {
         if (
           !inlineTopic ||

@@ -575,9 +575,8 @@ export default function PluginsPage({
               </div>
               <ToggleGroup
                 type="single"
+                variant="segmented"
                 size="sm"
-                variant="outline"
-                spacing={0}
                 aria-label={t("plugins.itemPolicyTitle")}
                 value={plugin.updatePolicy ?? "inherit"}
                 disabled={update.isPending}
@@ -593,11 +592,7 @@ export default function PluginsPage({
                 }}
               >
                 {policyValues.map((value) => (
-                  <ToggleGroupItem
-                    key={value}
-                    value={value}
-                    className="text-xs"
-                  >
+                  <ToggleGroupItem key={value} value={value}>
                     {t(`updates.policy.${value}`)}
                   </ToggleGroupItem>
                 ))}

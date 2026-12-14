@@ -55,6 +55,7 @@ import {
 } from "./DelegatedTasks";
 import { WaitingDependencies } from "./WaitingDependencies";
 import { TurnChanges } from "@/features/diff/TurnChanges";
+import { RunNotifications } from "./RunNotifications";
 import { UserMessage } from "./UserMessage";
 import type { OpenChatFile } from "./ChatResponse";
 import { stripCitationMarkers } from "./chatCitations";
@@ -290,6 +291,7 @@ export function RunMessages({
       <Message
         className="agent-message"
         aria-label={agent.name}
+        data-clip-host={host.id}
         data-clip-session={session.id}
         data-clip-run={run.id}
         data-clip-role="assistant"
@@ -323,6 +325,7 @@ export function RunMessages({
             );
           })}
           {wrapBody ? wrapBody(body) : body}
+          <RunNotifications notifications={run.notifications} />
           {run.createdAgents?.map(({ agentId, name }) => {
             const created = agents.find((agent) => agent.id === agentId);
             return (

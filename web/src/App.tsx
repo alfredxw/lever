@@ -156,6 +156,7 @@ import {
   useAllComposerDraftKeys,
 } from "@/features/chat/composerDraft";
 import { textPrompt } from "@/features/chat/prompt";
+import type { TerminalChatContext } from "@/features/terminal/terminalReference";
 import { pluginsQuery } from "@/features/plugins/pluginsQuery";
 import {
   PluginViewHost,
@@ -251,11 +252,22 @@ import { useEventCallback } from "@/hooks/useEventCallback";
 import { Browser as NativeBrowser } from "@/api/desktop";
 import type { BrowserContext } from "@/features/browser/BrowserPanel";
 import { ScriptDecisionsBanner } from "@/features/chat/ScriptDecisionsBanner";
-import { AttentionInbox } from "@/features/inbox/AttentionInbox";
 import {
-  selectAttentionItems,
+  AttentionInbox,
+  type InboxOriginTarget,
+} from "@/features/inbox/AttentionInbox";
+import {
+  buildCardQuoteForSecretary,
+  findSecretaryAgent,
+  selectUnifiedAttentionItems,
+  type AttentionDomain,
+  type AttentionItem,
   type ResolvedAttentionEntry,
 } from "@/features/inbox/attentionModel";
+import {
+  UnifiedPendingBridges,
+  useUnifiedPendingStore,
+} from "@/features/inbox/useUnifiedPendingStore";
 import { useAllPendingScriptDecisions } from "@/features/inbox/usePendingScriptDecisions";
 import { HtmlPreviewHost, HtmlPreviewPanel } from "@/features/chat/HtmlPreview";
 import type { HtmlPreview } from "@/features/chat/chatFileLinks";
@@ -729,6 +741,7 @@ const TerminalTabSlot = memo(function TerminalTabSlot({
   onFocusPane,
   onUpdateLayout,
   onOpenPreview,
+  onSendTerminalContext,
   onCreateTerminal,
   onCloseTab,
 }: {
@@ -749,6 +762,10 @@ const TerminalTabSlot = memo(function TerminalTabSlot({
     change: (layout: TerminalLayout) => TerminalLayout,
   ) => void;
   onOpenPreview: (url: string, agentKey: string, item: WorkspaceTab) => void;
+  onSendTerminalContext: (
+    context: TerminalChatContext,
+    source?: string,
+  ) => void;
   onCreateTerminal: (
     sessionId: string | undefined,
     agentKey: string,
@@ -770,6 +787,12 @@ const TerminalTabSlot = memo(function TerminalTabSlot({
       if (active) onOpenPreview(url, workspaceKey, item);
     },
     [active, onOpenPreview, workspaceKey, item],
+  );
+  const handleSendToChat = useCallback(
+    (context: TerminalChatContext, source?: string) => {
+      if (active) onSendTerminalContext(context, source ?? item.sessionId);
+    },
+    [active, onSendTerminalContext, item.sessionId],
   );
   const handleNew = useCallback(
     () => onCreateTerminal(item.sessionId, workspaceKey, pane),
@@ -804,6 +827,7 @@ const TerminalTabSlot = memo(function TerminalTabSlot({
           focused={focused}
           dark={dark}
           onOpenLocalPreview={isDesktop ? handleOpenLocalPreview : undefined}
+          onSendToChat={handleSendToChat}
           onNew={handleNew}
           onClose={handleClose}
         />
@@ -838,6 +862,7 @@ const HostComposerProvider = memo(function HostComposerProvider({
   base,
   allInsertions,
   onQuote,
+  onReply,
   onEdit,
   onFillText,
   onInserted,
@@ -849,6 +874,7 @@ const HostComposerProvider = memo(function HostComposerProvider({
   base: NonNullable<ContextType<typeof ComposerContext>>;
   allInsertions: ReadonlyMap<string, ComposerInsertion>;
   onQuote: (hostId: HostId, composer: string, quote: MessageQuote) => void;
+  onReply: (hostId: HostId, composer: string, content: JSONContent[]) => void;
   onEdit: (hostId: HostId, composer: string, run: Run) => void;
   onFillText: (hostId: HostId, composer: string, text: string) => void;
   onInserted: (hostId: HostId, composer: string, id: string) => void;
@@ -878,23 +904,34 @@ const HostComposerProvider = memo(function HostComposerProvider({
   const value = useMemo<NonNullable<ContextType<typeof ComposerContext>>>(
     () => ({
       ...base,
-      openReference: (ref, scope) => onOpenReference(hostId, ref, scope),
+      openReference: (ref, scope, targetHostId = hostId) =>
+        onOpenReference(targetHostId, ref, scope),
       openFileReference: onOpenFileReference
-        ? (ref, scope) => onOpenFileReference(hostId, ref, scope)
+        ? (ref, scope, targetHostId = hostId) =>
+            onOpenFileReference(targetHostId, ref, scope)
         : undefined,
-      quote: (composer, quote) => onQuote(hostId, composer, quote),
-      edit: (composer, run) => onEdit(hostId, composer, run),
+      quote: (composer, quote, targetHostId = hostId) =>
+        onQuote(targetHostId, composer, quote),
+      reply: (composer, content, targetHostId = hostId) =>
+        onReply(targetHostId, composer, content),
+      edit: (composer, run, targetHostId = hostId) =>
+        onEdit(targetHostId, composer, run),
       fillText: (composer, text) => onFillText(hostId, composer, text),
       insertions,
-      inserted: (composer, id) => onInserted(hostId, composer, id),
+      getInsertion: (targetHostId, composer) =>
+        allInsertions.get(`${targetHostId}:${composer}`),
+      inserted: (composer, id, targetHostId = hostId) =>
+        onInserted(targetHostId, composer, id),
     }),
     [
+      allInsertions,
       base,
       hostId,
       insertions,
       onOpenReference,
       onOpenFileReference,
       onQuote,
+      onReply,
       onEdit,
       onFillText,
       onInserted,
@@ -1169,30 +1206,63 @@ export default function App({
     hostId?: HostId;
     requestId?: string;
     agentId?: string;
+    domain?: AttentionDomain;
     nonce: number;
   }>({ nonce: 0 });
   const [resolvedAttention, setResolvedAttention] = useState<
     ResolvedAttentionEntry[]
   >([]);
+  const [locallySnoozedRuns, setLocallySnoozedRuns] = useState<
+    Record<string, number>
+  >(() => {
+    try {
+      const raw = localStorage.getItem("lever:inbox:snoozedRuns");
+      if (!raw) return {};
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      const now = Date.now();
+      const clean: Record<string, number> = {};
+      for (const [key, val] of Object.entries(parsed)) {
+        if (typeof val === "number" && Number.isFinite(val) && val > now) {
+          clean[key] = val;
+        }
+      }
+      return clean;
+    } catch {
+      return {};
+    }
+  });
+  const snoozeLocalPendingItem = useCallback(
+    (itemId: string, untilMs: number) => {
+      setLocallySnoozedRuns((prev) => {
+        const next = { ...prev, [itemId]: untilMs };
+        try {
+          localStorage.setItem("lever:inbox:snoozedRuns", JSON.stringify(next));
+        } catch {
+          // ignore storage quota errors
+        }
+        return next;
+      });
+    },
+    [],
+  );
+  const unsnoozeLocalPendingItem = useCallback((itemId: string) => {
+    setLocallySnoozedRuns((prev) => {
+      if (!(itemId in prev)) return prev;
+      const next = { ...prev };
+      delete next[itemId];
+      try {
+        localStorage.setItem("lever:inbox:snoozedRuns", JSON.stringify(next));
+      } catch {
+        // ignore storage quota errors
+      }
+      return next;
+    });
+  }, []);
   const pendingScriptDecisionsByHost = useAllPendingScriptDecisions(
     registry,
     anyOverviewReady,
   );
-  const attentionItems = useMemo(
-    () =>
-      selectAttentionItems({
-        hosts: registry.hosts.map((host) => ({
-          hostId: host.id,
-          overview: overviewsByHost.get(host.id),
-          node: host.isRemote ? host.node : undefined,
-          isRemote: host.isRemote,
-          scriptDecisions: pendingScriptDecisionsByHost.get(host.id),
-        })),
-        fallbackTopicTitle: t("chat.topic"),
-        cliSourceFallback: t("script.cliRequest"),
-      }),
-    [registry.hosts, overviewsByHost, pendingScriptDecisionsByHost, t],
-  );
+  const unifiedPendingStore = useUnifiedPendingStore(registry.hosts);
   const recordResolvedAttention = useCallback(
     (entry: ResolvedAttentionEntry) => {
       setResolvedAttention((prev) => [entry, ...prev].slice(0, 50));
@@ -1264,14 +1334,20 @@ export default function App({
     [hub],
   );
   const openAttentionInbox = useCallback(
-    (target?: { hostId?: HostId; requestId?: string; agentId?: string }) => {
+    (target?: {
+      hostId?: HostId;
+      requestId?: string;
+      agentId?: string;
+      domain?: AttentionDomain;
+    }) => {
       setPage("agents");
       setAttentionOpen(true);
-      if (target?.requestId || target?.agentId) {
+      if (target?.requestId || target?.agentId || target?.domain) {
         setAttentionFocus((prev) => ({
           hostId: target.hostId,
           requestId: target.requestId,
           agentId: target.agentId,
+          domain: target.domain,
           nonce: prev.nonce + 1,
         }));
       }
@@ -1312,6 +1388,7 @@ export default function App({
   }>({ open: false });
   const [updatesTarget, setUpdatesTarget] = useState(0);
   const [usageStatsTarget, setUsageStatsTarget] = useState(0);
+  const [remoteDevicesTarget, setRemoteDevicesTarget] = useState(0);
   const [shortcutsTarget, setShortcutsTarget] = useState(0);
   const openGeneralSettings = useCallback(() => {
     setProviderTarget(undefined);
@@ -1331,6 +1408,11 @@ export default function App({
   const openUsageStats = useCallback(() => {
     setProviderTarget(undefined);
     setUsageStatsTarget((count) => count + 1);
+    setPage("settings");
+  }, [setPage]);
+  const openRemoteDevicesSettings = useCallback(() => {
+    setProviderTarget(undefined);
+    setRemoteDevicesTarget((count) => count + 1);
     setPage("settings");
   }, [setPage]);
   const openShortcutSettings = useCallback(() => {
@@ -1475,6 +1557,98 @@ export default function App({
   );
   const { focused, markRead, markConversationsRead } = readState;
   const readCursors = readState.getCursors(selectedHostId);
+  const unifiedPending = useMemo(
+    () =>
+      selectUnifiedAttentionItems({
+        hosts: registry.hosts.map((host) => {
+          const domainData = unifiedPendingStore.dataByHost.get(host.id);
+          const hostRecent = recentState.forHost(host.id);
+          return {
+            hostId: host.id,
+            overview: overviewsByHost.get(host.id),
+            node: host.isRemote ? host.node : undefined,
+            isRemote: host.isRemote,
+            scriptDecisions: pendingScriptDecisionsByHost.get(host.id),
+            automations: domainData?.automations,
+            automationRuns: domainData?.automationRuns,
+            issues: domainData?.issues,
+            readCursors: readState.cursorsByHost.get(host.id),
+            clearedCursors: hostRecent.cleared,
+            pinnedSessionIds: hostRecent.pinnedIds,
+          };
+        }),
+        locallySnoozedUntil: locallySnoozedRuns,
+        fallbackTopicTitle: t("chat.topic"),
+        cliSourceFallback: t("script.cliRequest"),
+      }),
+    [
+      registry.hosts,
+      overviewsByHost,
+      pendingScriptDecisionsByHost,
+      unifiedPendingStore.dataByHost,
+      readState.cursorsByHost,
+      recentState,
+      locallySnoozedRuns,
+      t,
+    ],
+  );
+  const attentionItems = unifiedPending.pending;
+  const secretaryMatch = useMemo(
+    () =>
+      findSecretaryAgent(
+        registry.hosts.map((host) => ({
+          hostId: host.id,
+          overview: overviewsByHost.get(host.id),
+          node: host.isRemote ? host.node : undefined,
+          isRemote: host.isRemote,
+        })),
+      ),
+    [registry.hosts, overviewsByHost],
+  );
+  const secretaryEntry = useMemo(
+    () =>
+      secretaryMatch
+        ? {
+            hostId: secretaryMatch.hostId,
+            agent: secretaryMatch.agent,
+            key: agentAddressKey(
+              secretaryMatch.hostId,
+              secretaryMatch.agent.id,
+            ),
+            domainCounts: unifiedPending.domainCounts,
+          }
+        : undefined,
+    [secretaryMatch, unifiedPending.domainCounts],
+  );
+  const [secretaryChatState, setSecretaryChatState] = useState<{
+    chatMode: ChatHubMode;
+    chatId?: string;
+    expandedTopicId?: string;
+  }>({ chatMode: "chat" });
+  const [secretaryFocusKey, setSecretaryFocusKey] = useState(0);
+  const secretaryPositionsRef = useRef<MessagePositions>(new Map());
+  const resolvedSecretaryChatId = useMemo(() => {
+    if (!secretaryMatch) return "";
+    if (secretaryChatState.chatMode === "draft") return "";
+    const secOverview = overviewsByHost.get(secretaryMatch.hostId);
+    const secActivity = activitiesByHost.get(secretaryMatch.hostId);
+    const secChats = (secActivity?.chats ?? secOverview?.chats ?? noChats).filter(
+      (item) => item.agentId === secretaryMatch.agent.id,
+    );
+    if (
+      secretaryChatState.chatId &&
+      secChats.some((item) => item.id === secretaryChatState.chatId)
+    ) {
+      return secretaryChatState.chatId;
+    }
+    return preferredAgentChat(secChats, secretaryMatch.agent.id)?.id ?? "";
+  }, [
+    secretaryMatch,
+    secretaryChatState.chatMode,
+    secretaryChatState.chatId,
+    overviewsByHost,
+    activitiesByHost,
+  ]);
   const seenTaskReminders = useRef(new Set<string>());
   const seenScriptNotifications = useRef(new Set<string>());
   const notifyTaskReminder = useEffectEvent((notice: TaskReminderNotice) => {
@@ -3155,6 +3329,27 @@ export default function App({
         path: "",
         element,
       },
+    });
+  }
+  function addTerminalContext(context: TerminalChatContext, source?: string) {
+    const composer = composerTarget(source);
+    const id = crypto.randomUUID();
+    if (context.kind === "file") {
+      insertIntoComposer(selectedHostId, {
+        kind: "files",
+        composer,
+        id,
+        files: [context.file],
+        prefillText: context.prefillText,
+      });
+      return;
+    }
+    insertIntoComposer(selectedHostId, {
+      kind: "reference",
+      composer,
+      id,
+      reference: context.reference,
+      prefillText: context.prefillText,
     });
   }
   const insertIntoComposer = useCallback(
@@ -4912,6 +5107,7 @@ export default function App({
   const stableFocusPane = useEventCallback(focusPane);
   const stableUpdateTerminalLayout = useEventCallback(updateTerminalLayout);
   const stableOpenTerminalPreview = useEventCallback(openTerminalPreview);
+  const stableSendTerminalContext = useEventCallback(addTerminalContext);
   const stableCreateTerminal = useEventCallback(
     (sessionId: string | undefined, agentKey: string, pane: Pane) =>
       openTab(toolTab("terminal", sessionId), agentKey, pane),
@@ -5063,6 +5259,16 @@ export default function App({
   );
   const addReference =
     agent && !agent.archived ? addReferenceToChat : undefined;
+  const handleHostReply = useCallback(
+    (hostId: HostId, composer: string, content: JSONContent[]) =>
+      insertIntoComposer(hostId, {
+        id: crypto.randomUUID(),
+        composer,
+        kind: "reply",
+        content,
+      }),
+    [insertIntoComposer],
+  );
   const handleHostEdit = useCallback(
     (hostId: HostId, composer: string, run: Run) =>
       insertIntoComposer(hostId, {
@@ -5106,23 +5312,34 @@ export default function App({
   const composer = useMemo<NonNullable<ContextType<typeof ComposerContext>>>(
     () => ({
       addToChat: addReference,
-      openReference: (ref, scope) => openReference(shellHost.id, ref, scope),
+      openReference: (ref, scope, hostId = shellHost.id) =>
+        openReference(hostId, ref, scope),
       openFileReference: openFileReference
-        ? (ref, scope) => openFileReference(shellHost.id, ref, scope)
+        ? (ref, scope, hostId = shellHost.id) =>
+            openFileReference(hostId, ref, scope)
         : undefined,
       openRuntimeSettings: showProviderSettings,
-      quote: (target, quote) => insertQuote(shellHost.id, target, quote),
-      edit: (target, run) => handleHostEdit(shellHost.id, target, run),
+      quote: (target, quote, hostId = shellHost.id) =>
+        insertQuote(hostId, target, quote),
+      reply: (target, content, hostId = shellHost.id) =>
+        handleHostReply(hostId, target, content),
+      edit: (target, run, hostId = shellHost.id) =>
+        handleHostEdit(hostId, target, run),
       fillText: (target, text) => handleHostFillText(shellHost.id, target, text),
       insertions: shellInsertions,
-      inserted: (target, id) => handleHostInserted(shellHost.id, target, id),
+      getInsertion: (hostId, target) =>
+        composerInsertions.get(`${hostId}:${target}`),
+      inserted: (target, id, hostId = shellHost.id) =>
+        handleHostInserted(hostId, target, id),
     }),
     [
       addReference,
+      composerInsertions,
       openReference,
       openFileReference,
       showProviderSettings,
       insertQuote,
+      handleHostReply,
       handleHostEdit,
       handleHostFillText,
       shellInsertions,
@@ -5442,6 +5659,7 @@ export default function App({
           secondarySidebarWidth={preferences.secondarySidebarWidth}
           page={page}
           providers={providers.data ?? noProviders}
+          activeHostId={selectedHostId}
           pluginViews={pinnedPrimaryPluginViews}
           taskAlert={taskAlert && page !== "tasks"}
           settingsAlert={desktopUpdates.hasActionableUpdate && page !== "settings"}
@@ -5459,6 +5677,7 @@ export default function App({
           }}
           onUsageStats={openUsageStats}
           onSettings={openSettings}
+          onOpenCloudSettings={openRemoteDevicesSettings}
           onSelectPluginView={(item) =>
             setPage(pluginPrimaryPage(item.pluginId, item.view.id))
           }
@@ -5501,6 +5720,7 @@ export default function App({
                   hostScope={agentHostScope}
                   attentionCount={attentionItems.length}
                   attentionOpen={attentionOpen}
+                  secretaryEntry={secretaryEntry}
                   onOpenAttention={(target) => openAttentionInbox(target)}
                   overviewsByHost={overviewsByHost}
                   activitiesByHost={activitiesByHost}
@@ -5583,12 +5803,551 @@ export default function App({
                 {attentionOpen && (
                   <AttentionInbox
                     items={attentionItems}
+                    snoozedItems={unifiedPending.snoozed}
+                    activeSessionKeys={unifiedPending.activeSessionKeys}
+                    domainCounts={unifiedPending.domainCounts}
+                    secretary={secretaryMatch}
                     resolved={resolvedAttention}
                     focusHostId={attentionFocus.hostId}
                     focusRequestId={attentionFocus.requestId}
                     focusAgentId={attentionFocus.agentId}
+                    focusDomain={attentionFocus.domain}
                     focusNonce={attentionFocus.nonce}
                     onRecordResolved={recordResolvedAttention}
+                    onSnoozeLocal={snoozeLocalPendingItem}
+                    onUnsnoozeLocal={unsnoozeLocalPendingItem}
+                    onMarkTopicRead={markRead}
+                    onAskSecretary={(item: AttentionItem, liveText?: string) => {
+                      if (!secretaryMatch) return;
+                      const composerKey =
+                        secretaryChatState.expandedTopicId ||
+                        resolvedSecretaryChatId ||
+                        draftChatId(secretaryMatch.agent.id);
+                      const quote = buildCardQuoteForSecretary(
+                        item,
+                        i18n.language.toLowerCase().startsWith("zh"),
+                        liveText,
+                      );
+                      insertQuote(secretaryMatch.hostId, composerKey, quote);
+                      setSecretaryFocusKey((k) => k + 1);
+                    }}
+                    renderRightSession={({
+                      mode,
+                      originTarget,
+                    }: {
+                      mode: "lever" | "originTopic";
+                      layoutMode: "split" | "chatOnly";
+                      originTarget?: InboxOriginTarget;
+                    }) => {
+                      const canRead =
+                        page === "agents" &&
+                        attentionOpen &&
+                        !shellOverviewData?.permissionSettings?.needsSetup;
+
+                      if (mode === "originTopic" && originTarget) {
+                        const targetHost =
+                          registry.getHost(originTarget.hostId) ??
+                          registry.defaultHost;
+                        const targetOverview = overviewsByHost.get(
+                          targetHost.id,
+                        );
+                        const targetAgents =
+                          targetOverview?.agents ?? noAgents;
+                        const targetChats = targetOverview?.chats ?? noChats;
+                        const targetAgent =
+                          originTarget.agent ??
+                          (originTarget.agentId
+                            ? targetAgents.find(
+                                (a) => a.id === originTarget.agentId,
+                              )
+                            : undefined);
+                        const targetReadCursors =
+                          readState.cursorsByHost.get(targetHost.id) ??
+                          emptyReadCursors;
+                        const targetRecent = recentState.forHost(targetHost.id);
+
+                        if (!targetAgent) return null;
+
+                        if (
+                          originTarget.chatId &&
+                          originTarget.sessionId &&
+                          originTarget.topicId
+                        ) {
+                          const topicConv = targetOverview?.conversations.find(
+                            (c) => c.id === originTarget.sessionId,
+                          );
+                          return (
+                            <HostProvider
+                              key={`inbox-origin-topic:${targetHost.id}:${originTarget.sessionId}`}
+                              host={targetHost}
+                            >
+                              <HostComposerProvider
+                                hostId={targetHost.id}
+                                base={composer}
+                                allInsertions={composerInsertions}
+                                onQuote={insertQuote}
+                                onReply={handleHostReply}
+                                onEdit={handleHostEdit}
+                                onFillText={handleHostFillText}
+                                onInserted={handleHostInserted}
+                                onOpenReference={openReference}
+                                onOpenFileReference={openFileReference}
+                              >
+                                <div
+                                  className="tab-panel"
+                                  data-clip-host={targetHost.id}
+                                  data-visible="true"
+                                  data-conversation="true"
+                                >
+                                  <HostTopicPanel
+                                    hostId={targetHost.id}
+                                    positions={secretaryPositionsRef.current}
+                                    onOpenFileHost={(hid, file, src, p) => {
+                                      setAttentionOpen(false);
+                                      stableOpenChatFile(hid, file, src, p);
+                                    }}
+                                    onOpenToolHost={(hid, kind, sid, aid) => {
+                                      setAttentionOpen(false);
+                                      openTopicPanelTool(hid, kind, sid, aid);
+                                    }}
+                                    chatId={originTarget.chatId}
+                                    sessionId={originTarget.sessionId}
+                                    onOpenRunHost={(hid, run, title, opts) => {
+                                      setAttentionOpen(false);
+                                      stableOpenRun(hid, run, title, opts);
+                                    }}
+                                    onOpenAgentHost={(hid, id) => {
+                                      setAttentionOpen(false);
+                                      stableOpenAgentProfile(hid, id);
+                                    }}
+                                    onOpenAutomation={
+                                      targetHost.capabilities.automations
+                                        ? (id) => {
+                                            setAttentionOpen(false);
+                                            openAutomation(id, targetHost.id);
+                                          }
+                                        : undefined
+                                    }
+                                    onOpenTopicHost={(hid, view, quote) => {
+                                      setAttentionOpen(false);
+                                      stableOpenTopic(hid, view, quote);
+                                    }}
+                                    agent={targetAgent}
+                                    visible={canRead}
+                                    enabled
+                                    focusedPane={canRead}
+                                    findRequestKey={0}
+                                    onFindHandled={onFindHandled}
+                                    lastReadCursor={
+                                      targetReadCursors[
+                                        originTarget.sessionId
+                                      ] ?? 0
+                                    }
+                                    unreadSequence={
+                                      topicConv?.unreadSequence ?? 0
+                                    }
+                                    onReadHost={markRead}
+                                    onForwardHost={startForward}
+                                    onLocateHost={(hid, sess) => {
+                                      setAttentionOpen(false);
+                                      locateTopicSession(hid, sess);
+                                    }}
+                                    onLocateChannel={(ch) => {
+                                      setAttentionOpen(false);
+                                      showChannel(ch);
+                                    }}
+                                    focus={0}
+                                    onFocused={onComposerFocused}
+                                  />
+                                </div>
+                              </HostComposerProvider>
+                            </HostProvider>
+                          );
+                        }
+
+                        const originChatId =
+                          originTarget.chatId ||
+                          preferredAgentChat(
+                            targetChats.filter(
+                              (c) => c.agentId === targetAgent.id,
+                            ),
+                            targetAgent.id,
+                          )?.id ||
+                          "";
+                        const mainConv = originChatId
+                          ? targetOverview?.conversations.find(
+                              (c) =>
+                                c.chatId === originChatId && c.kind === "main",
+                            )
+                          : undefined;
+
+                        return (
+                          <HostProvider
+                            key={`inbox-origin-chat:${targetHost.id}:${originChatId || targetAgent.id}`}
+                            host={targetHost}
+                          >
+                            <HostComposerProvider
+                              hostId={targetHost.id}
+                              base={composer}
+                              allInsertions={composerInsertions}
+                              onQuote={insertQuote}
+                              onReply={handleHostReply}
+                              onEdit={handleHostEdit}
+                              onFillText={handleHostFillText}
+                              onInserted={handleHostInserted}
+                              onOpenReference={openReference}
+                              onOpenFileReference={openFileReference}
+                            >
+                              <div
+                                className="tab-panel"
+                                data-clip-host={targetHost.id}
+                                data-visible="true"
+                                data-conversation="true"
+                              >
+                                {originChatId ? (
+                                  <HubChatPanel
+                                    hostId={targetHost.id}
+                                    isHub={false}
+                                    ownerAgentId={agentAddressKey(
+                                      targetHost.id,
+                                      targetAgent.id,
+                                    )}
+                                    pane="main"
+                                    canSplit={false}
+                                    onUpdateHub={stableUpdateChatHub}
+                                    onDetach={stableDetachChat}
+                                    onCreateChat={stableNewChatByKey}
+                                    onDraftCreated={stableFinishDraft}
+                                    onSearchHistoryMessages={
+                                      stableSearchHistoryMessages
+                                    }
+                                    onPrefetchHistoryChat={
+                                      stablePrefetchHistoryChat
+                                    }
+                                    onForwardHost={startForward}
+                                    onOpenFileHost={(hid, file, src, p) => {
+                                      setAttentionOpen(false);
+                                      stableOpenChatFile(hid, file, src, p);
+                                    }}
+                                    onOpenComparisonTopicHost={(hid, sess) => {
+                                      setAttentionOpen(false);
+                                      stableOpenComparisonTopic(hid, sess);
+                                    }}
+                                    onOpenRunHost={(hid, run, title, opts) => {
+                                      setAttentionOpen(false);
+                                      stableOpenRun(hid, run, title, opts);
+                                    }}
+                                    onOpenAgentHost={(hid, id) => {
+                                      setAttentionOpen(false);
+                                      stableOpenAgentProfile(hid, id);
+                                    }}
+                                    onOpenAutomation={
+                                      targetHost.capabilities.automations
+                                        ? (id) => {
+                                            setAttentionOpen(false);
+                                            openAutomation(id, targetHost.id);
+                                          }
+                                        : undefined
+                                    }
+                                    onReadHost={markRead}
+                                    onSelectTopicHost={stableSelectChatTopic}
+                                    onOpenTopicToolHost={stableOpenTopicTool}
+                                    onOpenTopicHost={(hid, view, quote) => {
+                                      setAttentionOpen(false);
+                                      stableOpenTopic(hid, view, quote);
+                                    }}
+                                    onPinTopicHost={recentState.setPinned}
+                                    onOpenChatHost={(hid, cid, aid, title) => {
+                                      setAttentionOpen(false);
+                                      stableOpenChat(hid, cid, aid, title);
+                                    }}
+                                    onClearTopicHost={stableClearTopic}
+                                    onRestoreTopicHost={stableRestoreTopic}
+                                    positions={secretaryPositionsRef.current}
+                                    tabId={`inbox-origin:${originChatId}`}
+                                    standalone
+                                    chatMode="chat"
+                                    chatId={originChatId}
+                                    agent={targetAgent}
+                                    onLocateTask={(id) => {
+                                      setAttentionOpen(false);
+                                      showTasks(id, "task", targetHost.id);
+                                    }}
+                                    onLocateChannel={(ch) => {
+                                      setAttentionOpen(false);
+                                      showChannel(ch);
+                                    }}
+                                    visible={canRead}
+                                    enabled
+                                    focusedPane={canRead}
+                                    onFindHandled={onFindHandled}
+                                    focus={0}
+                                    onFocused={onComposerFocused}
+                                    lastReadCursor={
+                                      mainConv
+                                        ? (targetReadCursors[mainConv.id] ?? 0)
+                                        : 0
+                                    }
+                                    unreadSequence={
+                                      mainConv?.unreadSequence ?? 0
+                                    }
+                                    expandedTopicReadCursor={0}
+                                    expandedTopicUnreadSequence={0}
+                                    openTopics={noTopicIds}
+                                    pinnedTopicIds={targetRecent.pinnedIds}
+                                    readCursors={targetReadCursors}
+                                    clearedCursors={targetRecent.cleared}
+                                    openChatTabIds={noChatTabIds}
+                                  />
+                                ) : (
+                                  <NewChat
+                                    visible={canRead}
+                                    agent={targetAgent}
+                                    agents={targetAgents}
+                                    onSent={(chatId) => {
+                                      setAttentionOpen(false);
+                                      void openConversation(
+                                        targetHost.id,
+                                        chatId,
+                                      );
+                                    }}
+                                  />
+                                )}
+                              </div>
+                            </HostComposerProvider>
+                          </HostProvider>
+                        );
+                      }
+
+                      if (!secretaryMatch) return null;
+                      const secHost =
+                        registry.getHost(secretaryMatch.hostId) ??
+                        registry.defaultHost;
+                      const secOverview = overviewsByHost.get(secHost.id);
+                      const secAgents = secOverview?.agents ?? noAgents;
+                      const secReadCursors =
+                        readState.cursorsByHost.get(secHost.id) ??
+                        emptyReadCursors;
+                      const secRecent = recentState.forHost(secHost.id);
+                      const secOwnerKey = agentAddressKey(
+                        secHost.id,
+                        secretaryMatch.agent.id,
+                      );
+                      const secMainConv = resolvedSecretaryChatId
+                        ? secOverview?.conversations.find(
+                            (c) =>
+                              c.chatId === resolvedSecretaryChatId &&
+                              c.kind === "main",
+                          )
+                        : undefined;
+                      const secExpandedConv = secretaryChatState.expandedTopicId
+                        ? secOverview?.conversations.find(
+                            (c) => c.id === secretaryChatState.expandedTopicId,
+                          )
+                        : undefined;
+
+                      return (
+                        <HostProvider
+                          key={`inbox-secretary:${secHost.id}:${secretaryMatch.agent.id}`}
+                          host={secHost}
+                        >
+                          <HostComposerProvider
+                            hostId={secHost.id}
+                            base={composer}
+                            allInsertions={composerInsertions}
+                            onQuote={insertQuote}
+                            onReply={handleHostReply}
+                            onEdit={handleHostEdit}
+                            onFillText={handleHostFillText}
+                            onInserted={handleHostInserted}
+                            onOpenReference={openReference}
+                            onOpenFileReference={openFileReference}
+                          >
+                            <div
+                              className="tab-panel"
+                              data-clip-host={secHost.id}
+                              data-visible="true"
+                              data-conversation="true"
+                            >
+                              {!resolvedSecretaryChatId ? (
+                                <NewChat
+                                  visible={canRead}
+                                  agent={secretaryMatch.agent}
+                                  agents={secAgents}
+                                  onSent={(chatId) =>
+                                    setSecretaryChatState({
+                                      chatMode: "chat",
+                                      chatId,
+                                    })
+                                  }
+                                />
+                              ) : (
+                                <HubChatPanel
+                                  hostId={secHost.id}
+                                  isHub
+                                  ownerAgentId={secOwnerKey}
+                                  pane="main"
+                                  canSplit={false}
+                                  onUpdateHub={(_ownerKey, patch) => {
+                                    setSecretaryChatState((prev) => ({
+                                      chatMode:
+                                        patch.chatMode ?? prev.chatMode,
+                                      chatId:
+                                        "chatId" in patch
+                                          ? patch.chatId
+                                          : prev.chatId,
+                                      expandedTopicId:
+                                        "expandedTopicId" in patch
+                                          ? patch.expandedTopicId
+                                          : prev.expandedTopicId,
+                                    }));
+                                  }}
+                                  onDetach={(_ownerKey, _tabId, cid, title) => {
+                                    setAttentionOpen(false);
+                                    openChat(
+                                      secHost.id,
+                                      cid,
+                                      secretaryMatch.agent.id,
+                                      title,
+                                    );
+                                  }}
+                                  onCreateChat={() => {
+                                    setSecretaryChatState({
+                                      chatMode: "draft",
+                                      chatId: undefined,
+                                      expandedTopicId: undefined,
+                                    });
+                                  }}
+                                  onDraftCreated={(_ownerKey, createdId) => {
+                                    setSecretaryChatState({
+                                      chatMode: "chat",
+                                      chatId: createdId,
+                                      expandedTopicId: undefined,
+                                    });
+                                  }}
+                                  onSearchHistoryMessages={
+                                    stableSearchHistoryMessages
+                                  }
+                                  onPrefetchHistoryChat={
+                                    stablePrefetchHistoryChat
+                                  }
+                                  onForwardHost={startForward}
+                                  onOpenFileHost={(hid, file, src, p) => {
+                                    setAttentionOpen(false);
+                                    stableOpenChatFile(hid, file, src, p);
+                                  }}
+                                  onOpenComparisonTopicHost={(hid, sess) => {
+                                    setAttentionOpen(false);
+                                    stableOpenComparisonTopic(hid, sess);
+                                  }}
+                                  onOpenRunHost={(hid, run, title, opts) => {
+                                    setAttentionOpen(false);
+                                    stableOpenRun(hid, run, title, opts);
+                                  }}
+                                  onOpenAgentHost={(hid, id) => {
+                                    setAttentionOpen(false);
+                                    stableOpenAgentProfile(hid, id);
+                                  }}
+                                  onOpenAutomation={
+                                    secHost.capabilities.automations
+                                      ? (id) => {
+                                          setAttentionOpen(false);
+                                          openAutomation(id, secHost.id);
+                                        }
+                                      : undefined
+                                  }
+                                  onReadHost={markRead}
+                                  onSelectTopicHost={(
+                                    _ownerKey,
+                                    _tabId,
+                                    sessionId,
+                                  ) => {
+                                    setSecretaryChatState((prev) => ({
+                                      ...prev,
+                                      expandedTopicId: sessionId,
+                                    }));
+                                  }}
+                                  onOpenTopicToolHost={(
+                                    ownerKey,
+                                    tabId,
+                                    sid,
+                                    kind,
+                                  ) => {
+                                    setAttentionOpen(false);
+                                    stableOpenTopicTool(
+                                      ownerKey,
+                                      tabId,
+                                      sid,
+                                      kind,
+                                    );
+                                  }}
+                                  onOpenTopicHost={(hid, view, quote) => {
+                                    setAttentionOpen(false);
+                                    stableOpenTopic(hid, view, quote);
+                                  }}
+                                  onPinTopicHost={recentState.setPinned}
+                                  onOpenChatHost={(_hid, cid) => {
+                                    setSecretaryChatState({
+                                      chatMode: "chat",
+                                      chatId: cid,
+                                      expandedTopicId: undefined,
+                                    });
+                                  }}
+                                  onClearTopicHost={stableClearTopic}
+                                  onRestoreTopicHost={stableRestoreTopic}
+                                  positions={secretaryPositionsRef.current}
+                                  tabId={`inbox-secretary:${secOwnerKey}`}
+                                  standalone={false}
+                                  chatMode={secretaryChatState.chatMode}
+                                  chatId={resolvedSecretaryChatId}
+                                  agent={secretaryMatch.agent}
+                                  onLocateTask={(id) => {
+                                    setAttentionOpen(false);
+                                    showTasks(id, "task", secHost.id);
+                                  }}
+                                  onLocateChannel={(ch) => {
+                                    setAttentionOpen(false);
+                                    showChannel(ch);
+                                  }}
+                                  visible={canRead}
+                                  enabled
+                                  focusedPane={canRead}
+                                  onFindHandled={onFindHandled}
+                                  focus={secretaryFocusKey}
+                                  onFocused={onComposerFocused}
+                                  lastReadCursor={
+                                    secMainConv
+                                      ? (secReadCursors[secMainConv.id] ?? 0)
+                                      : 0
+                                  }
+                                  unreadSequence={
+                                    secMainConv?.unreadSequence ?? 0
+                                  }
+                                  expandedTopicReadCursor={
+                                    secretaryChatState.expandedTopicId
+                                      ? (secReadCursors[
+                                          secretaryChatState.expandedTopicId
+                                        ] ?? 0)
+                                      : 0
+                                  }
+                                  expandedTopicUnreadSequence={
+                                    secExpandedConv?.unreadSequence ?? 0
+                                  }
+                                  expandedTopicId={
+                                    secretaryChatState.expandedTopicId
+                                  }
+                                  openTopics={noTopicIds}
+                                  pinnedTopicIds={secRecent.pinnedIds}
+                                  readCursors={secReadCursors}
+                                  clearedCursors={secRecent.cleared}
+                                  openChatTabIds={noChatTabIds}
+                                />
+                              )}
+                            </div>
+                          </HostComposerProvider>
+                        </HostProvider>
+                      );
+                    }}
                     onClose={() => setAttentionOpen(false)}
                     onOpenConversation={({
                       hostId,
@@ -5604,6 +6363,14 @@ export default function App({
                       } else if (agentId) {
                         switchAgent(agentAddressKey(targetHostId, agentId));
                       }
+                    }}
+                    onOpenWorks={(issueId, hostId) => {
+                      setAttentionOpen(false);
+                      showTasks(issueId, "task", hostId);
+                    }}
+                    onOpenAutomation={(automationId, hostId) => {
+                      setAttentionOpen(false);
+                      showAutomations(automationId, hostId);
                     }}
                   />
                 )}
@@ -5650,62 +6417,66 @@ export default function App({
                       (pane) => {
                         const currentTab = pane === "main" ? mainTab : sideTab;
                         return (
-                          <WorkspaceTabs
+                          <HostProvider
                             key={`${selected}:${pane}`}
-                            pane={pane}
-                            tabs={tabStrips[pane]}
-                            tabAgents={tabAgents}
-                            selected={currentTab?.id}
-                            previewId={workspace.previews?.[pane]}
-                            visible={pane === "main" ? !maximized : split}
-                            onFocus={() => agent && focusPane(pane)}
-                            onSelect={selectStripTab}
-                            onClose={closeStripTab}
-                            onClosePaneTabs={closeStripTabs}
-                            onMove={moveStripTab}
-                            onKeep={keepStripTab}
-                            onPrefetch={prefetchStripTab}
-                            leading={
-                              (pane === "main" || maximized) && (
-                                <div
-                                  className="tab-leading"
-                                  aria-hidden="true"
-                                />
-                              )
-                            }
-                            actions={
-                              agent && (
-                                <WorkspaceActions
-                                  compact={split}
-                                  configurableTools={split && !compactTopic}
-                                  selected={currentTab}
-                                  gitStatus={
-                                    !split && pane === "main"
-                                      ? gitStatus
-                                      : undefined
-                                  }
-                                  archived={agent.archived}
-                                  canOpenDiff={canOpenDiff}
-                                  allowedTools={selectedAllowedTools}
-                                  pluginViews={
-                                    selectedHost.isRemote || isHub
-                                      ? []
-                                      : pluginViews.workspaceTabs
-                                  }
-                                  onNewChat={() =>
-                                    newChat(selectedHostId, agent.id, pane)
-                                  }
-                                  onOpen={(item) =>
-                                    openTab(
-                                      contextualTool(item, currentTab),
-                                      selected,
-                                      pane,
-                                    )
-                                  }
-                                />
-                              )
-                            }
-                          />
+                            host={selectedHost}
+                          >
+                            <WorkspaceTabs
+                              pane={pane}
+                              tabs={tabStrips[pane]}
+                              tabAgents={tabAgents}
+                              selected={currentTab?.id}
+                              previewId={workspace.previews?.[pane]}
+                              visible={pane === "main" ? !maximized : split}
+                              onFocus={() => agent && focusPane(pane)}
+                              onSelect={selectStripTab}
+                              onClose={closeStripTab}
+                              onClosePaneTabs={closeStripTabs}
+                              onMove={moveStripTab}
+                              onKeep={keepStripTab}
+                              onPrefetch={prefetchStripTab}
+                              leading={
+                                (pane === "main" || maximized) && (
+                                  <div
+                                    className="tab-leading"
+                                    aria-hidden="true"
+                                  />
+                                )
+                              }
+                              actions={
+                                agent && (
+                                  <WorkspaceActions
+                                    compact={split}
+                                    configurableTools={split && !compactTopic}
+                                    selected={currentTab}
+                                    gitStatus={
+                                      !split && pane === "main"
+                                        ? gitStatus
+                                        : undefined
+                                    }
+                                    archived={agent.archived}
+                                    canOpenDiff={canOpenDiff}
+                                    allowedTools={selectedAllowedTools}
+                                    pluginViews={
+                                      selectedHost.isRemote || isHub
+                                        ? []
+                                        : pluginViews.workspaceTabs
+                                    }
+                                    onNewChat={() =>
+                                      newChat(selectedHostId, agent.id, pane)
+                                    }
+                                    onOpen={(item) =>
+                                      openTab(
+                                        contextualTool(item, currentTab),
+                                        selected,
+                                        pane,
+                                      )
+                                    }
+                                  />
+                                )
+                              }
+                            />
+                          </HostProvider>
                         );
                       },
                     )}
@@ -5822,6 +6593,7 @@ export default function App({
                             base={composer}
                             allInsertions={composerInsertions}
                             onQuote={insertQuote}
+                            onReply={handleHostReply}
                             onEdit={handleHostEdit}
                             onFillText={handleHostFillText}
                             onInserted={handleHostInserted}
@@ -5930,6 +6702,7 @@ export default function App({
                             <div
                               key={`${owner}:${panelKey}`}
                               className="tab-panel"
+                              data-clip-host={panelHostId}
                               data-visible={active}
                               data-conversation={conversation || undefined}
                               data-pane={paneOf(t)}
@@ -5962,6 +6735,7 @@ export default function App({
                                   base={composer}
                                   allInsertions={composerInsertions}
                                   onQuote={insertQuote}
+                                  onReply={handleHostReply}
                                   onEdit={handleHostEdit}
                                   onFillText={handleHostFillText}
                                   onInserted={handleHostInserted}
@@ -6711,6 +7485,7 @@ export default function App({
                                     onFocusPane={stableFocusPane}
                                     onUpdateLayout={stableUpdateTerminalLayout}
                                     onOpenPreview={stableOpenTerminalPreview}
+                                    onSendTerminalContext={stableSendTerminalContext}
                                     onCreateTerminal={stableCreateTerminal}
                                     onCloseTab={stableCloseWorkspaceTab}
                                   />
@@ -7063,6 +7838,10 @@ export default function App({
               defaultAgentId={agent?.id}
               selectedTarget={selectedAutomation}
               onSelect={setSelectedAutomation}
+              pendingAutomationCount={unifiedPending.domainCounts.automation}
+              onOpenUnifiedInbox={() =>
+                openAttentionInbox({ domain: "automation" })
+              }
               onOpenChat={(hostId, exec, title) =>
                 openTaskChat(hostId, exec, title)
               }
@@ -7098,8 +7877,17 @@ export default function App({
               onOpenRun={openRun}
               onComposeDraft={composeAgentDraft}
               onOpenAutomation={showAutomations}
+              pendingWorksCount={unifiedPending.domainCounts.works}
+              onOpenUnifiedInbox={() =>
+                openAttentionInbox({ domain: "works" })
+              }
             />
           )}
+          <UnifiedPendingBridges
+            hosts={registry.hosts}
+            store={unifiedPendingStore.store}
+            enabled={anyOverviewReady}
+          />
           {hub ? (
             <>
               {hub.page !== "agents" &&
@@ -7208,6 +7996,8 @@ export default function App({
                     shortcutsTarget={shortcutsTarget}
                     updatesTarget={updatesTarget}
                     usageStatsTarget={usageStatsTarget}
+                    activeHostId={selectedHostId}
+                    remoteDevicesTarget={remoteDevicesTarget}
                     desktopUpdates={desktopUpdates}
                     onOpenPlugin={showPlugin}
                     onOpenChat={(chatId, agentId, title) => {

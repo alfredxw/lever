@@ -75,9 +75,8 @@ export function ToggleChoices<T extends string>({
   return (
     <ToggleGroup
       type="single"
-      variant="outline"
-      spacing={1}
-      className="automation-toggle-options"
+      variant="segmented"
+      size="sm"
       aria-label={label}
       aria-labelledby={labelId}
       value={value}

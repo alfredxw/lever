@@ -776,32 +776,30 @@ test("builtin Larkx organizes slash commands first, live message listening secon
   await expect(larkxOverridesBtn).toHaveAttribute("aria-expanded", "false");
   await expect(larkxOverridesBtn).toContainText("全部跟随全局");
   await expect(page.getByText("回复方式与生效范围")).toBeVisible();
-  // Verify segmented ToggleGroup uses concentric radii, symmetric inset, and gliding indicator.
+  // Verify segmented ToggleGroup uses concentric radii, symmetric inset, and pure-CSS active state.
   const replyModeGroup = page
     .getByRole("region", { name: "回复方式与生效范围" })
     .locator('[data-slot="toggle-group"][data-variant="segmented"]')
     .nth(1);
-  const replyIndicator = replyModeGroup.locator(
-    '[data-slot="toggle-group-indicator"]',
-  );
-  await expect(replyIndicator).toBeVisible();
+  await expect(
+    replyModeGroup.locator('[data-slot="toggle-group-indicator"]'),
+  ).toHaveCount(0);
   const initialGeometry = await replyModeGroup.evaluate((group) => {
-    const ind = group.querySelector<HTMLElement>(
-      '[data-slot="toggle-group-indicator"]',
+    const active = group.querySelector<HTMLElement>(
+      '[data-slot="toggle-group-item"][data-state="on"]',
     )!;
     const gs = getComputedStyle(group);
-    const is = getComputedStyle(ind);
+    const as = getComputedStyle(active);
     const gr = group.getBoundingClientRect();
-    const ir = ind.getBoundingClientRect();
+    const ar = active.getBoundingClientRect();
     const border = parseFloat(gs.borderLeftWidth);
     return {
       outerRadius: parseFloat(gs.borderTopLeftRadius),
-      innerRadius: parseFloat(is.borderTopLeftRadius),
+      innerRadius: parseFloat(as.borderTopLeftRadius),
       border,
-      topGap: Math.round((ir.top - (gr.top + border)) * 10) / 10,
-      bottomGap: Math.round((gr.bottom - border - ir.bottom) * 10) / 10,
-      leftGap: Math.round((ir.left - (gr.left + border)) * 10) / 10,
-      animate: ind.dataset.animate,
+      topGap: Math.round((ar.top - (gr.top + border)) * 10) / 10,
+      bottomGap: Math.round((gr.bottom - border - ar.bottom) * 10) / 10,
+      leftGap: Math.round((ar.left - (gr.left + border)) * 10) / 10,
     };
   });
   expect(initialGeometry.topGap).toBe(2);
@@ -812,23 +810,22 @@ test("builtin Larkx organizes slash commands first, live message listening secon
       initialGeometry.border -
       initialGeometry.topGap,
   ).toBe(initialGeometry.innerRadius);
-  expect(initialGeometry.animate).toBe("false");
-  await replyModeGroup.getByRole("radio", { name: "仅在 Lever" }).click();
-  await expect(replyIndicator).toHaveAttribute("data-animate", "true");
-  await expect
-    .poll(() =>
-      replyModeGroup.evaluate((group) => {
-        const ind = group.querySelector<HTMLElement>(
-          '[data-slot="toggle-group-indicator"]',
-        )!;
-        const gs = getComputedStyle(group);
-        const gr = group.getBoundingClientRect();
-        const ir = ind.getBoundingClientRect();
-        const border = parseFloat(gs.borderRightWidth);
-        return Math.round((gr.right - border - ir.right) * 10) / 10;
-      }),
-    )
-    .toBe(2);
+  const leverOnlyRadio = replyModeGroup.getByRole("radio", {
+    name: "仅在 Lever",
+  });
+  await leverOnlyRadio.click();
+  await expect(leverOnlyRadio).toHaveAttribute("data-state", "on");
+  const rightGap = await replyModeGroup.evaluate((group) => {
+    const active = group.querySelector<HTMLElement>(
+      '[data-slot="toggle-group-item"][data-state="on"]',
+    )!;
+    const gs = getComputedStyle(group);
+    const gr = group.getBoundingClientRect();
+    const ar = active.getBoundingClientRect();
+    const border = parseFloat(gs.borderRightWidth);
+    return Math.round((gr.right - border - ar.right) * 10) / 10;
+  });
+  expect(rightGap).toBe(2);
   await replyModeGroup.getByRole("radio", { name: "话题回复" }).click();
   const advancedTrigger = page.getByRole("button", { name: /高级回复调优/ });
   await expect(advancedTrigger).toHaveAttribute("aria-expanded", "false");

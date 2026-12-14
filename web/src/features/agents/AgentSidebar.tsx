@@ -57,7 +57,8 @@ import {
 } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import { MouseSensor } from "@/lib/dndSensors";
-import type { Conversation } from "@/api/types.gen";
+import type { Agent, Conversation } from "@/api/types.gen";
+import type { AttentionDomainCounts } from "@/features/inbox/attentionModel";
 import {
   HostProvider,
   LOCAL_HOST_ID,
@@ -273,6 +274,7 @@ export function AgentSidebar({
   onPreview,
   attentionCount = 0,
   attentionOpen = false,
+  secretaryEntry,
   onOpenAttention,
   ...navigation
 }: SidebarNavigation & {
@@ -304,6 +306,12 @@ export function AgentSidebar({
   onPreview: (agentKey: string) => void;
   attentionCount?: number;
   attentionOpen?: boolean;
+  secretaryEntry?: {
+    hostId: HostId;
+    agent: Agent;
+    key: string;
+    domainCounts: AttentionDomainCounts;
+  };
   onOpenAttention?: (target?: { hostId?: HostId; agentId?: string }) => void;
 }) {
   const { t, i18n } = useTranslation();
@@ -346,15 +354,23 @@ export function AgentSidebar({
   const showLocalShared =
     registry.localHost !== null && hostScope.isIncluded(LOCAL_HOST_ID);
 
+  const directoryRows = useMemo(
+    () =>
+      secretaryEntry
+        ? rows.filter((row) => row.key !== secretaryEntry.key)
+        : rows,
+    [rows, secretaryEntry],
+  );
+
   const { visibleRows, hiddenRows, pinnedCount } = useMemo(
     () =>
-      partitionSidebarAgents(rows, {
+      partitionSidebarAgents(directoryRows, {
         includedHostIds: hostScope.activeHostIds,
         hiddenKeys: hiddenSet,
         pinnedKeys: pinnedSet,
         pinnedOnly,
       }),
-    [rows, hostScope.activeHostIds, hiddenSet, pinnedSet, pinnedOnly],
+    [directoryRows, hostScope.activeHostIds, hiddenSet, pinnedSet, pinnedOnly],
   );
 
   const handleHideAgent = useEventCallback((agentKey: string, name: string) => {
@@ -998,20 +1014,35 @@ export function AgentSidebar({
         )}
       </Button>
       {connectionControl}
-      {onOpenAttention && (attentionCount > 0 || attentionOpen) && (
+      {onOpenAttention && secretaryEntry ? (
         <div className="sidebar-attention-wrap">
           <button
             type="button"
-            className="sidebar-attention-row"
+            className="sidebar-secretary-row"
             aria-current={attentionOpen ? "page" : undefined}
             title={t("attentionInbox.sidebarHint")}
             onClick={() => onOpenAttention()}
           >
-            <Inbox
-              className="size-4 shrink-0 text-muted-foreground"
-              aria-hidden="true"
-            />
-            <span className="truncate">{t("attentionInbox.sidebarLabel")}</span>
+            <AgentAvatar agent={secretaryEntry.agent} size="sm" />
+            <span className="sidebar-secretary-body">
+              <span className="sidebar-secretary-title-row">
+                <span className="sidebar-secretary-name">
+                  {secretaryEntry.agent.name}
+                </span>
+                <span className="sidebar-secretary-tag">
+                  {t("attentionInbox.sidebarLabel")}
+                </span>
+              </span>
+              <span className="sidebar-secretary-sub">
+                {secretaryEntry.domainCounts.total > 0
+                  ? t("attentionInbox.sidebarBreakdown", {
+                      agent: secretaryEntry.domainCounts.agent,
+                      automation: secretaryEntry.domainCounts.automation,
+                      works: secretaryEntry.domainCounts.works,
+                    })
+                  : t("attentionInbox.sidebarClearSub")}
+              </span>
+            </span>
             <span
               className="sidebar-attention-count"
               data-zero={attentionCount === 0 ? "true" : undefined}
@@ -1020,6 +1051,33 @@ export function AgentSidebar({
             </span>
           </button>
         </div>
+      ) : (
+        onOpenAttention &&
+        (attentionCount > 0 || attentionOpen) && (
+          <div className="sidebar-attention-wrap">
+            <button
+              type="button"
+              className="sidebar-attention-row"
+              aria-current={attentionOpen ? "page" : undefined}
+              title={t("attentionInbox.sidebarHint")}
+              onClick={() => onOpenAttention()}
+            >
+              <Inbox
+                className="size-4 shrink-0 text-muted-foreground"
+                aria-hidden="true"
+              />
+              <span className="truncate">
+                {t("attentionInbox.sidebarLabel")}
+              </span>
+              <span
+                className="sidebar-attention-count"
+                data-zero={attentionCount === 0 ? "true" : undefined}
+              >
+                {attentionCount}
+              </span>
+            </button>
+          </div>
+        )
       )}
       <div className="sidebar-filters">
         <TabsList variant="line" aria-label={t("agents.views")}>

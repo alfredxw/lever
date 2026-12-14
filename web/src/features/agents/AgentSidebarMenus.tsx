@@ -8,6 +8,7 @@ import {
 import { active } from "@/api/client";
 import {
   agentAddressKey,
+  canWriteHostNotes,
   HostProvider,
   LOCAL_HOST_ID,
   useHostRegistry,
@@ -414,7 +415,7 @@ export function AgentSidebarMenus({
             }),
         },
       pin(conversation.id, topic ? t("chat.pinTopic") : undefined),
-      caps.works && {
+      canWriteHostNotes(host) && {
         id: "add-to-note",
         label: t("tasks.addToNote") + "…",
         run: () =>

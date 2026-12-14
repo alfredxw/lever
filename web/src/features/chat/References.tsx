@@ -1,5 +1,6 @@
 import { useContext, useMemo } from "react";
 import {
+  AlertTriangle,
   Box,
   FileText,
   MousePointer2,
@@ -8,18 +9,27 @@ import {
   MessageSquareText,
   MessagesCircle,
   NotebookPen,
+  Terminal,
   UsersRound,
 } from "lucide-react";
+import { useTranslation } from "react-i18next";
+import { toast } from "sonner";
 import {
   defaultRehypePlugins,
   type AllowElement,
   type Components,
   type StreamdownProps,
 } from "streamdown";
-import type { Reference } from "@/api/types.gen";
+import type { Reference, TerminalSnippet } from "@/api/types.gen";
 import { defaultMarkdownRemarkPlugins } from "@/components/ai-elements/markdown-plugins";
 import { MessageResponse } from "@/components/ai-elements/message-response";
 import { Button } from "@/components/ui/button";
+import { CodeBlockCopyButton } from "@/components/ui/code-block";
+import {
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+} from "@/components/ui/popover";
 import type { ReferenceScope } from "@/features/files/fileSource";
 import { ComposerContext, ReferenceScopeContext } from "./ComposerContext";
 import { chatHtmlBlockComponents, ChatHtmlLink } from "./ChatMedia";
@@ -59,8 +69,107 @@ export function ReferenceIcon({
       note: NotebookPen,
       agent: UsersRound,
       browserElement: MousePointer2,
+      terminalOutput: Terminal,
     }[kind] ?? ListTodo;
   return <Icon size={size} />;
+}
+
+function TerminalReferencePill({
+  reference,
+  snippet,
+}: {
+  reference: Reference;
+  snippet: TerminalSnippet;
+}) {
+  const { t } = useTranslation();
+  const hasFailedExit =
+    typeof snippet.exitCode === "number" && snippet.exitCode !== 0;
+  const lineCount = snippet.lines || snippet.text.split("\n").length;
+  return (
+    <Popover>
+      <PopoverTrigger asChild>
+        <Button
+          type="button"
+          variant="ghost"
+          size="xs"
+          className="inline-reference"
+          title={
+            snippet.sensitiveHint
+              ? `${reference.name} · ${t("terminal.sensitiveShortHint")}`
+              : snippet.cwd
+                ? `${reference.name}\n${snippet.cwd}`
+                : reference.name
+          }
+          onClick={(event) => event.stopPropagation()}
+        >
+          <Terminal size={15} />
+          <span>{referenceLabel(reference)}</span>
+          {snippet.sensitiveHint && (
+            <AlertTriangle
+              size={12}
+              className="shrink-0 text-(--status-attention)"
+              aria-label={t("terminal.sensitiveShortHint")}
+            />
+          )}
+        </Button>
+      </PopoverTrigger>
+      <PopoverContent
+        side="top"
+        align="start"
+        className="terminal-reference-popover"
+        onClick={(event) => event.stopPropagation()}
+      >
+        <div className="terminal-reference-head">
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-1.5">
+              <Terminal size={13} className="shrink-0 text-muted-foreground" />
+              <span className="truncate font-mono text-xs font-medium text-foreground">
+                {snippet.command || t("workspace.terminal")}
+              </span>
+              {typeof snippet.exitCode === "number" && (
+                <span
+                  className={
+                    hasFailedExit
+                      ? "terminal-reference-exit terminal-reference-exit-error"
+                      : "terminal-reference-exit"
+                  }
+                >
+                  exit {snippet.exitCode}
+                </span>
+              )}
+            </div>
+            <div className="mt-0.5 flex items-center gap-2 text-[11px] text-muted-foreground">
+              {snippet.cwd && (
+                <span className="truncate font-mono" title={snippet.cwd}>
+                  {snippet.cwd}
+                </span>
+              )}
+              <span className="shrink-0 tabular-nums">
+                {t("terminal.linesCount", { count: lineCount })}
+                {snippet.truncated ? ` · ${t("terminal.tailTruncated")}` : ""}
+              </span>
+            </div>
+          </div>
+          <CodeBlockCopyButton
+            value={snippet.text}
+            size="icon-xs"
+            copyLabel={t("chat.copy")}
+            copiedLabel={t("chat.copied")}
+            onCopyError={() => toast.error(t("chat.copyFailed"))}
+          />
+        </div>
+        {snippet.sensitiveHint && (
+          <div className="terminal-reference-warning" role="status">
+            <AlertTriangle size={13} className="mt-0.5 shrink-0" />
+            <span>{t("terminal.sensitiveHint")}</span>
+          </div>
+        )}
+        <pre className="terminal-reference-body">
+          <code>{snippet.text}</code>
+        </pre>
+      </PopoverContent>
+    </Popover>
+  );
 }
 
 export function InlineReference({
@@ -72,6 +181,14 @@ export function InlineReference({
 }) {
   const composer = useContext(ComposerContext);
   const editorScope = useContext(ReferenceScopeContext);
+  if (reference.kind === "terminalOutput" && reference.terminal) {
+    return (
+      <TerminalReferencePill
+        reference={reference}
+        snippet={reference.terminal}
+      />
+    );
+  }
   const isRemoteAgent = reference.kind === "agent" && !!reference.deviceId;
   const openReference =
     reference.kind === "file" && reference.path

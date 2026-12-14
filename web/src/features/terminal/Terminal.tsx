@@ -10,6 +10,8 @@ import {
 import { useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import {
+  LoaderCircle,
+  MessageSquarePlus,
   Play,
   Plus,
   RefreshCw,
@@ -32,10 +34,18 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import TerminalPane from "./TerminalPane";
-
+import { isMac } from "@/features/settings/shortcuts";
+import TerminalPane, {
+  type TerminalCommandBlock,
+  type TerminalPaneHandle,
+} from "./TerminalPane";
+import {
+  buildTerminalChatContext,
+  type TerminalChatContext,
+} from "./terminalReference";
 import {
   closeTerminals,
+  fetchTerminalSnapshot,
   listTerminals,
   terminalPath,
   type SplitDirection,
@@ -103,6 +113,7 @@ const Terminal = memo(function Terminal({
   onNew,
   onClose,
   onOpenLocalPreview,
+  onSendToChat,
   ...session
 }: Pick<ComponentProps<typeof TerminalPane>, "dark" | "onOpenLocalPreview"> & {
   agentId: string;
@@ -113,13 +124,15 @@ const Terminal = memo(function Terminal({
   onLayoutChange: (change: (layout: TerminalLayout) => TerminalLayout) => void;
   onNew: () => void;
   onClose: () => void;
+  onSendToChat?: (context: TerminalChatContext, sessionId?: string) => void;
 }) {
   const { t } = useTranslation();
   const host = useHost();
   const panel = useRef<HTMLElement>(null);
-  const focusInput = useRef<() => void>(null);
+  const paneHandles = useRef(new Map<string, TerminalPaneHandle>());
   const [selection, setSelected] = useState<string>();
   const [closing, setClosing] = useState(false);
+  const [capturing, setCapturing] = useState(false);
   const pendingCommands = useRef(new Map<string, string>());
   const peerMode = host.isRemote;
   const launchQuery = useQuery({
@@ -156,14 +169,18 @@ const Terminal = memo(function Terminal({
     panes.find((pane) => pane.id === selection)?.id ?? panes[0].id;
   const atSplitLimit = panes.length >= MAX_PANES;
 
+  const focusSelectedPane = () => {
+    paneHandles.current.get(selected)?.focus();
+  };
+
   useEffect(() => {
     if (!focused) return;
     const frame = requestAnimationFrame(() => {
       if (!panel.current?.contains(document.activeElement))
-        focusInput.current?.();
+        paneHandles.current.get(selected)?.focus();
     });
     return () => cancelAnimationFrame(frame);
-  }, [focused]);
+  }, [focused, selected]);
 
   const focusRequested = useRef<string>(undefined);
   useLayoutEffect(() => {
@@ -171,10 +188,103 @@ const Terminal = memo(function Terminal({
     const frame = requestAnimationFrame(() => {
       if (focusRequested.current !== selected) return;
       focusRequested.current = undefined;
-      focusInput.current?.();
+      paneHandles.current.get(selected)?.focus();
     });
     return () => cancelAnimationFrame(frame);
   }, [selected, layout]);
+
+  function summaryForPane(paneId: string) {
+    return (activeTerminalsQuery.data ?? []).find((item) => item.id === paneId);
+  }
+
+  function deliverTerminalContext(context: TerminalChatContext | null) {
+    if (!context || !onSendToChat) return;
+    onSendToChat(context, session.sessionId);
+  }
+
+  function sendPaneSelection(paneId: string, text: string, fix: boolean) {
+    if (!onSendToChat) return;
+    const summary = summaryForPane(paneId);
+    const context = buildTerminalChatContext({
+      terminalId: paneId,
+      cwd: summary?.cwd,
+      text,
+      fallbackLabel: t("workspace.terminal"),
+      formatLines: (count) => t("terminal.linesCount", { count }),
+      prefillText: fix ? t("terminal.fixPrefill") : undefined,
+    });
+    deliverTerminalContext(context);
+  }
+
+  function sendPaneBlock(
+    paneId: string,
+    block: TerminalCommandBlock,
+    fix: boolean,
+  ) {
+    if (!onSendToChat) return;
+    const summary = summaryForPane(paneId);
+    const context = buildTerminalChatContext({
+      terminalId: paneId,
+      cwd: summary?.cwd,
+      command: block.command,
+      exitCode: block.exitCode,
+      text: block.text,
+      lines: block.lines,
+      fallbackLabel: t("workspace.terminal"),
+      formatLines: (count) => t("terminal.linesCount", { count }),
+      prefillText: fix ? t("terminal.fixPrefill") : undefined,
+    });
+    deliverTerminalContext(context);
+  }
+
+  async function sendPaneRecent(paneId: string, fix = false) {
+    if (!onSendToChat || capturing) return;
+    const handle = paneHandles.current.get(paneId);
+    const selectedText = handle?.getSelectionText();
+    if (selectedText) {
+      sendPaneSelection(paneId, selectedText, fix);
+      return;
+    }
+    const oscBlock = handle?.getLastCommandBlock();
+    if (oscBlock && oscBlock.text) {
+      sendPaneBlock(paneId, oscBlock, fix);
+      return;
+    }
+    setCapturing(true);
+    try {
+      const snap = await fetchTerminalSnapshot(
+        session.agentId,
+        paneId,
+        session.sessionId,
+        80,
+        host.client,
+      );
+      if (!snap.text.trim()) {
+        toast.info(
+          t(snap.altScreen ? "terminal.altScreenHint" : "terminal.noOutput"),
+        );
+        return;
+      }
+      const context = buildTerminalChatContext({
+        terminalId: snap.terminalId || paneId,
+        cwd: snap.cwd,
+        command: snap.command,
+        exitCode: snap.exitCode,
+        text: snap.text,
+        lines: snap.lines,
+        truncated: snap.truncated,
+        sensitiveHint: snap.sensitiveHint,
+        fallbackLabel: t("workspace.terminal"),
+        formatLines: (count) => t("terminal.linesCount", { count }),
+        prefillText: fix ? t("terminal.fixPrefill") : undefined,
+      });
+      deliverTerminalContext(context);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : String(error));
+    } finally {
+      setCapturing(false);
+    }
+  }
 
   function selectPane(id: string) {
     focusRequested.current = id;
@@ -233,7 +343,7 @@ const Terminal = memo(function Terminal({
     closePane: () => {
       void closePane();
     },
-    focus: () => focusInput.current?.(),
+    focus: () => focusSelectedPane(),
   });
   handleRef.current = {
     canSplit: () => !atSplitLimit && !closing && !closingTab,
@@ -244,7 +354,7 @@ const Terminal = memo(function Terminal({
     closePane: () => {
       void closePane();
     },
-    focus: () => focusInput.current?.(),
+    focus: () => focusSelectedPane(),
   };
   useEffect(
     () =>
@@ -293,7 +403,10 @@ const Terminal = memo(function Terminal({
         {panes.map(({ id, style, started }) => (
           <TerminalPane
             key={id}
-            ref={selected === id ? focusInput : undefined}
+            ref={(handle) => {
+              if (handle) paneHandles.current.set(id, handle);
+              else paneHandles.current.delete(id);
+            }}
             style={style}
             terminalId={id}
             started={started === true}
@@ -317,6 +430,23 @@ const Terminal = memo(function Terminal({
             selected={panes.length > 1 && selected === id}
             onSelect={() => setSelected(id)}
             onOpenLocalPreview={onOpenLocalPreview}
+            onSendSelectionToChat={
+              onSendToChat
+                ? (text, fix) => sendPaneSelection(id, text, fix)
+                : undefined
+            }
+            onSendCommandBlockToChat={
+              onSendToChat
+                ? (block, fix) => sendPaneBlock(id, block, fix)
+                : undefined
+            }
+            onSendRecentToChat={
+              onSendToChat
+                ? (fix) => {
+                    void sendPaneRecent(id, fix);
+                  }
+                : undefined
+            }
             initialCommand={pendingCommands.current.get(id)}
             onInitialCommandConsumed={() => {
               pendingCommands.current.delete(id);
@@ -331,6 +461,26 @@ const Terminal = memo(function Terminal({
         role="group"
         aria-label={t("terminal.actions")}
       >
+        {onSendToChat && (
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-sm"
+            aria-label={t("terminal.sendRecentOutput")}
+            title={`${t("terminal.sendRecentOutput")} (${isMac ? "⌘⇧L" : "Ctrl+Shift+L"})`}
+            disabled={closing || closingTab || capturing}
+            onClick={() => void sendPaneRecent(selected, false)}
+          >
+            {capturing ? (
+              <LoaderCircle
+                aria-hidden="true"
+                className="motion-safe:animate-spin"
+              />
+            ) : (
+              <MessageSquarePlus aria-hidden="true" />
+            )}
+          </Button>
+        )}
         {backgroundTerminals.length > 0 && (
           <DropdownMenu
             onOpenChange={(open) => {

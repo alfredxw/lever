@@ -11,11 +11,18 @@ export type ComposerCommand =
   | "after";
 export type ComposerPage = "actions" | "command" | "mention" | "goal";
 export type ComposerBrowser = { page: ComposerPage; query: string };
+export type ComposerTerminalTarget = {
+  agentId: string;
+  terminalId: string;
+  sessionId?: string;
+  cwd?: string;
+};
 export type ComposerOption = {
   id: string;
   name: string;
   description: string;
   reference?: Reference;
+  terminalTarget?: ComposerTerminalTarget;
   command?: ComposerCommand;
   native?: boolean;
   action?: "attach" | "runApprovals" | "command" | "mention" | "goal";

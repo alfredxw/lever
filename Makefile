@@ -1,4 +1,4 @@
-.PHONY: web hub-web hub hub-image hub-deploy relay relay-image relay-deploy mobile-ios-core mobile-ios mobile-ios-install mobile-ios-simulator mobile-ios-testflight mobile-android-core mobile-android mobile-android-debug mobile-android-test build desktop package dev privacy install-hooks test perf generate
+.PHONY: web hub-web cloud-web hub hub-image hub-deploy relay relay-image relay-deploy mobile-ios-core mobile-ios mobile-ios-install mobile-ios-simulator mobile-ios-testflight mobile-android-core mobile-android mobile-android-debug mobile-android-test build desktop package dev privacy install-hooks test perf generate
 VERSION ?= 0.5.0
 ELECTRON_PACK_SCRIPT ?= pack:mac
 web:
@@ -34,6 +34,10 @@ hub-web:
 	pnpm --dir web install --frozen-lockfile
 	pnpm --dir web exec tsc -b
 	pnpm --dir web exec vite build --mode hub
+cloud-web:
+	pnpm --dir web install --frozen-lockfile
+	pnpm --dir web exec tsc -b
+	pnpm --dir web exec vite build --mode cloud
 hub: hub-web
 	go build -trimpath -o bin/lever-hub ./cmd/lever-hub
 hub-image: hub-web

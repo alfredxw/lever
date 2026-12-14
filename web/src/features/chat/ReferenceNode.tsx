@@ -43,6 +43,8 @@ export const ReferenceNode = Node.create({
                 (ref.kind === "browserElement" &&
                   typeof ref.element?.url === "string" &&
                   typeof ref.element?.selector === "string") ||
+                (ref.kind === "terminalOutput" &&
+                  typeof ref.terminal?.text === "string") ||
                 (ref.kind === "skill" && typeof ref.provider === "string") ||
                 isLeverReference(ref)
               )

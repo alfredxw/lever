@@ -11,6 +11,7 @@ import {
 import { Globe, Maximize2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { isDesktopApp } from "@/api/desktop";
+import { useResolvedApiUrl } from "@/api/mediaUrl";
 import { toast } from "sonner";
 import {
   defaultComponents,
@@ -58,9 +59,10 @@ export function ChatImageLink({
   displayedImage?: boolean;
 }) {
   const preview = useImagePreview();
+  const resolvedSrc = useResolvedApiUrl(src) ?? src;
   return (
     <a
-      href={src}
+      href={resolvedSrc}
       aria-label={displayedImage ? name : undefined}
       className={displayedImage ? "chat-image-link" : undefined}
       onClick={(event) => {
@@ -68,7 +70,7 @@ export function ChatImageLink({
         const url =
           (displayedImage &&
             event.currentTarget.querySelector("img")?.currentSrc) ||
-          src;
+          resolvedSrc;
         preview.open({ id: url, name, src: url });
       }}
     >
@@ -103,6 +105,7 @@ export function ChatImage({
 }: ComponentProps<"img">) {
   const { t } = useTranslation();
   const linked = useContext(InsideChatLink);
+  const resolvedSrc = useResolvedApiUrl(src);
   const [failed, setFailed] = useState<string>();
   if (!src || failed === src) {
     return (
@@ -112,9 +115,9 @@ export function ChatImage({
     );
   }
   const name = imagePreviewName(src, alt, title) || t("attachments.preview");
-  const image = (
+  const image = resolvedSrc ? (
     <img
-      src={src}
+      src={resolvedSrc}
       alt={alt ?? ""}
       title={title}
       width={width}
@@ -125,6 +128,8 @@ export function ChatImage({
       referrerPolicy="no-referrer"
       onError={() => setFailed(src)}
     />
+  ) : (
+    <span className="inline-block h-24 w-32 animate-pulse rounded-md bg-muted/60" />
   );
   if (linked) return image;
   return (

@@ -5,7 +5,10 @@ import type {
   TopicSource,
 } from "../../api/types.gen.ts";
 import { findTextOffsets } from "./conversationFindDom.ts";
-import { isRetainedCompletedText } from "./runActivityLogic.ts";
+import {
+  isRetainedCompletedText,
+  isRetainedSharedAssistantText,
+} from "./runActivityLogic.ts";
 import { buildTopicPreview, formatTopicPreviewText } from "./topicPreview.ts";
 
 export type FindEntryHit = {
@@ -152,11 +155,7 @@ export function countLocalSharedTurnMatches(
     ? undefined
     : output.filter((message) => message.kind !== "image").at(-1);
   for (const message of output) {
-    if (
-      message.kind === "final" ||
-      message.kind === "image" ||
-      message === terminal
-    ) {
+    if (message === terminal || isRetainedSharedAssistantText(message)) {
       if (message.text) total += countTextOccurrences(message.text, trimmed);
     }
   }

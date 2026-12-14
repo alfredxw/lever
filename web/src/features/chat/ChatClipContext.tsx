@@ -5,36 +5,58 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
   type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
-import { Bookmark, NotebookPen } from "lucide-react";
+import type { JSONContent } from "@tiptap/core";
+import { Bookmark, NotebookPen, Quote } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import { useQueryClient } from "@tanstack/react-query";
 import { APIError } from "@/api/client";
+import {
+  canWriteHostNotes,
+  HostProvider,
+  useHost,
+  useHostRegistry,
+  type HostId,
+  type HostRuntime,
+} from "@/api/hostContext";
 import type { MessageQuote, Overview } from "@/api/types.gen";
 import { Button } from "@/components/ui/button";
 import type { AddToNoteTarget } from "@/features/tasks/AddToNoteDialog";
 import type { ConversationLinkAttrs } from "@/features/tasks/ConversationLinkView";
 import type { NoteClipPayload } from "@/features/tasks/noteConversationLink";
-import { buildMessageClip, buildSelectionClip } from "./chatClip";
+import {
+  buildMessageClip,
+  buildSelectionClip,
+  buildSelectionQuoteContent,
+} from "./chatClip";
 import { ComposerContext } from "./ComposerContext";
 import { displayChatTitle } from "./conversationTitle";
+import {
+  clampToolbarX,
+  resolveSelectionToolbarActions,
+} from "./selectionQuote";
 
 const AddToNoteDialog = lazy(
   () => import("@/features/tasks/AddToNoteDialog"),
 );
 
 export type ChatClipContextValue = {
-  bookmarkMessage: (sessionId: string, message: MessageQuote) => void;
+  bookmarkMessage: (
+    sessionId: string,
+    message: MessageQuote,
+    hostId?: HostId,
+  ) => void;
   addMessageToNote: (
     sessionId: string,
     message: MessageQuote,
     trigger?: HTMLElement | null,
+    hostId?: HostId,
   ) => void;
 };
 
@@ -61,6 +83,8 @@ const EXCLUDED_SELECTION_CONTAINER = [
 ].join(", ");
 
 const TEXT_ROOT_SELECTOR = ".user-message-text, .chat-response";
+const MESSAGE_SCOPE_SELECTOR =
+  "[data-clip-run][data-clip-session], .user-message, .agent-message, .comparison-response";
 
 function elementOf(node: Node | null): Element | null {
   if (!node) return null;
@@ -69,13 +93,19 @@ function elementOf(node: Node | null): Element | null {
     : node.parentElement;
 }
 
-function getValidClipSelection(): {
-  range: Range;
+type ClipTarget = {
   messageEl: HTMLElement;
   sessionId: string;
   runId: string;
   role: "user" | "assistant";
+};
+
+function getValidClipSelection(): {
+  range: Range;
   rect: DOMRect;
+  hostId?: HostId;
+  clipTarget: ClipTarget | null;
+  composerKey: string;
 } | null {
   const selection = window.getSelection();
   if (!selection || selection.isCollapsed || selection.rangeCount === 0) {
@@ -94,28 +124,56 @@ function getValidClipSelection(): {
     return null;
   }
 
+  const startRoot = startEl.closest(TEXT_ROOT_SELECTOR);
+  const endRoot = endEl.closest(TEXT_ROOT_SELECTOR);
+  if (!startRoot || !endRoot) return null;
+
+  const startScope = startEl.closest<HTMLElement>(MESSAGE_SCOPE_SELECTOR);
+  const endScope = endEl.closest<HTMLElement>(MESSAGE_SCOPE_SELECTOR);
+  if (!startScope || startScope !== endScope) return null;
+
+  const startHostEl = startEl.closest<HTMLElement>("[data-clip-host]");
+  const endHostEl = endEl.closest<HTMLElement>("[data-clip-host]");
+  if (startHostEl !== endHostEl) return null;
+  const hostId = (startHostEl?.dataset.clipHost || undefined) as
+    | HostId
+    | undefined;
+
+  let clipTarget: ClipTarget | null = null;
   const startMessage = startEl.closest<HTMLElement>(
     "[data-clip-run][data-clip-session]",
   );
   const endMessage = endEl.closest<HTMLElement>(
     "[data-clip-run][data-clip-session]",
   );
-  if (!startMessage || startMessage !== endMessage) return null;
+  if (startMessage && startMessage === endMessage) {
+    const sessionId = startMessage.dataset.clipSession ?? "";
+    const runId = startMessage.dataset.clipRun ?? "";
+    const rawRole = startMessage.dataset.clipRole;
+    const role =
+      rawRole === "user"
+        ? "user"
+        : rawRole === "assistant"
+          ? "assistant"
+          : null;
+    if (sessionId && runId && role) {
+      clipTarget = { messageEl: startMessage, sessionId, runId, role };
+    }
+  }
 
-  const startRoot = startEl.closest(TEXT_ROOT_SELECTOR);
-  const endRoot = endEl.closest(TEXT_ROOT_SELECTOR);
-  if (!startRoot || !endRoot) return null;
+  const startComposerEl = startEl.closest<HTMLElement>("[data-clip-composer]");
+  const endComposerEl = endEl.closest<HTMLElement>("[data-clip-composer]");
+  const composerKey =
+    startComposerEl && startComposerEl === endComposerEl
+      ? (startComposerEl.dataset.clipComposer ?? "")
+      : "";
 
-  const sessionId = startMessage.dataset.clipSession ?? "";
-  const runId = startMessage.dataset.clipRun ?? "";
-  const rawRole = startMessage.dataset.clipRole;
-  const role = rawRole === "user" ? "user" : rawRole === "assistant" ? "assistant" : null;
-  if (!sessionId || !runId || !role) return null;
+  if (!clipTarget && !composerKey) return null;
 
   const rect = range.getBoundingClientRect();
   if (rect.width === 0 && rect.height === 0) return null;
 
-  return { range, messageEl: startMessage, sessionId, runId, role, rect };
+  return { range, rect, hostId, clipTarget, composerKey };
 }
 
 function formatClipError(
@@ -136,14 +194,32 @@ export function ChatClipProvider({
   children: ReactNode;
 }) {
   const { t } = useTranslation();
-  const queryClient = useQueryClient();
+  const registry = useHostRegistry();
+  const defaultHost = useHost();
   const composer = useContext(ComposerContext);
-  const [dialogTarget, setDialogTarget] = useState<AddToNoteTarget>();
+  const [dialogTarget, setDialogTarget] = useState<{
+    hostId: HostId;
+    target: AddToNoteTarget;
+  }>();
+
+  const resolveHost = useCallback(
+    (hostId?: HostId): HostRuntime =>
+      (hostId ? registry.getHost(hostId) : undefined) ?? defaultHost,
+    [defaultHost, registry],
+  );
+
+  const canClipForHost = useCallback(
+    (hostId?: HostId): boolean => canWriteHostNotes(resolveHost(hostId)),
+    [resolveHost],
+  );
 
   const resolveConversation = useCallback(
-    (sessionId: string): ConversationLinkAttrs | null => {
+    (sessionId: string, hostId?: HostId): ConversationLinkAttrs | null => {
       if (!sessionId) return null;
-      const overview = queryClient.getQueryData<Overview>(["overview"]);
+      const targetHost = resolveHost(hostId);
+      const overview =
+        targetHost.client.getQueryData<Overview>(["overview"]) ??
+        registry.overviews.get(targetHost.id)?.data;
       const session = overview?.conversations.find(
         (item) => item.id === sessionId,
       );
@@ -162,14 +238,19 @@ export function ChatClipProvider({
         agentId: session.agentId || chat?.agentId || "",
       };
     },
-    [queryClient, t],
+    [registry.overviews, resolveHost, t],
   );
 
   const quickBookmark = useCallback(
-    (clip: NoteClipPayload) => {
+    (clip: NoteClipPayload, hostId?: HostId) => {
+      const targetHost = resolveHost(hostId);
       void import("@/features/tasks/useTaskNote")
         .then(({ saveClipToDefaultNote }) =>
-          saveClipToDefaultNote(clip, t("tasks.bookmarksNoteTitle"), queryClient),
+          saveClipToDefaultNote(
+            clip,
+            t("tasks.bookmarksNoteTitle"),
+            targetHost.client,
+          ),
         )
         .then(({ note, insertedBlocks }) => {
           const title = note.title.trim() || t("tasks.note");
@@ -181,6 +262,7 @@ export function ChatClipProvider({
                     void composer.openReference?.(
                       { kind: "note", id: note.id, name: title, path: "" },
                       {},
+                      targetHost.id,
                     ),
                 }
               : undefined,
@@ -188,9 +270,12 @@ export function ChatClipProvider({
               label: t("tasks.changeNote"),
               onClick: () =>
                 setDialogTarget({
-                  conversation: clip.conversation,
-                  clip,
-                  moveFrom: { noteId: note.id, blocks: insertedBlocks },
+                  hostId: targetHost.id,
+                  target: {
+                    conversation: clip.conversation,
+                    clip,
+                    moveFrom: { noteId: note.id, blocks: insertedBlocks },
+                  },
                 }),
             },
           });
@@ -201,32 +286,50 @@ export function ChatClipProvider({
           );
         });
     },
-    [composer, t],
+    [composer, resolveHost, t],
   );
 
   const openAddToNote = useCallback(
-    (clip: NoteClipPayload, trigger?: HTMLElement | null) => {
+    (
+      clip: NoteClipPayload,
+      hostId?: HostId,
+      trigger?: HTMLElement | null,
+    ) => {
+      const targetHost = resolveHost(hostId);
       setDialogTarget({
-        conversation: clip.conversation,
-        clip,
-        trigger,
+        hostId: targetHost.id,
+        target: {
+          conversation: clip.conversation,
+          clip,
+          trigger,
+        },
       });
     },
-    [],
+    [resolveHost],
+  );
+
+  const quoteSelection = useCallback(
+    (composerKey: string, content: JSONContent[], hostId?: HostId) => {
+      if (!composerKey || !content.length) return;
+      const targetHost = resolveHost(hostId);
+      composer?.reply?.(composerKey, content, targetHost.id);
+    },
+    [composer, resolveHost],
   );
 
   const bookmarkMessage = useCallback(
-    (sessionId: string, message: MessageQuote) => {
-      const conversation = resolveConversation(sessionId);
+    (sessionId: string, message: MessageQuote, hostId?: HostId) => {
+      const targetHost = resolveHost(hostId);
+      const conversation = resolveConversation(sessionId, targetHost.id);
       if (!conversation) {
         toast.info(t("composer.sourceUnavailable"));
         return;
       }
       const clip = buildMessageClip(conversation, message);
       if (!clip) return;
-      quickBookmark(clip);
+      quickBookmark(clip, targetHost.id);
     },
-    [quickBookmark, resolveConversation, t],
+    [quickBookmark, resolveConversation, resolveHost, t],
   );
 
   const addMessageToNote = useCallback(
@@ -234,17 +337,19 @@ export function ChatClipProvider({
       sessionId: string,
       message: MessageQuote,
       trigger?: HTMLElement | null,
+      hostId?: HostId,
     ) => {
-      const conversation = resolveConversation(sessionId);
+      const targetHost = resolveHost(hostId);
+      const conversation = resolveConversation(sessionId, targetHost.id);
       if (!conversation) {
         toast.info(t("composer.sourceUnavailable"));
         return;
       }
       const clip = buildMessageClip(conversation, message);
       if (!clip) return;
-      openAddToNote(clip, trigger);
+      openAddToNote(clip, targetHost.id, trigger);
     },
-    [openAddToNote, resolveConversation, t],
+    [openAddToNote, resolveConversation, resolveHost, t],
   );
 
   const value = useMemo<ChatClipContextValue | null>(
@@ -258,39 +363,57 @@ export function ChatClipProvider({
       {enabled && (
         <ChatSelectionToolbar
           suspended={Boolean(dialogTarget)}
+          canClipForHost={canClipForHost}
           resolveConversation={resolveConversation}
+          onQuoteSelection={composer?.reply ? quoteSelection : undefined}
           onBookmark={quickBookmark}
           onAddToNote={openAddToNote}
         />
       )}
       {dialogTarget && (
-        <Suspense fallback={null}>
-          <AddToNoteDialog
-            target={dialogTarget}
-            onClose={() => setDialogTarget(undefined)}
-          />
-        </Suspense>
+        <HostProvider host={resolveHost(dialogTarget.hostId)}>
+          <Suspense fallback={null}>
+            <AddToNoteDialog
+              target={dialogTarget.target}
+              onClose={() => setDialogTarget(undefined)}
+            />
+          </Suspense>
+        </HostProvider>
       )}
     </ChatClipContext.Provider>
   );
 }
 
 type FloatingState = {
+  centerX: number;
   x: number;
   y: number;
   below: boolean;
+  canQuote: boolean;
+  canClip: boolean;
 };
 
 function ChatSelectionToolbar({
   suspended,
+  canClipForHost,
   resolveConversation,
+  onQuoteSelection,
   onBookmark,
   onAddToNote,
 }: {
   suspended: boolean;
-  resolveConversation: (sessionId: string) => ConversationLinkAttrs | null;
-  onBookmark: (clip: NoteClipPayload) => void;
-  onAddToNote: (clip: NoteClipPayload) => void;
+  canClipForHost: (hostId?: HostId) => boolean;
+  resolveConversation: (
+    sessionId: string,
+    hostId?: HostId,
+  ) => ConversationLinkAttrs | null;
+  onQuoteSelection?: (
+    composerKey: string,
+    content: JSONContent[],
+    hostId?: HostId,
+  ) => void;
+  onBookmark: (clip: NoteClipPayload, hostId?: HostId) => void;
+  onAddToNote: (clip: NoteClipPayload, hostId?: HostId) => void;
 }) {
   const { t } = useTranslation();
   const [position, setPosition] = useState<FloatingState | null>(null);
@@ -307,26 +430,56 @@ function ChatSelectionToolbar({
       setPosition(null);
       return;
     }
+    const { canQuote, canClip } = resolveSelectionToolbarActions({
+      hasClipTarget: Boolean(found.clipTarget),
+      canWriteNotes: canClipForHost(found.hostId),
+      hasComposerTarget: Boolean(found.composerKey),
+      canReply: Boolean(onQuoteSelection),
+    });
+    if (!canQuote && !canClip) {
+      setPosition(null);
+      return;
+    }
     const { rect } = found;
     const viewportW = window.innerWidth;
     const viewportH = window.innerHeight;
-    if (rect.bottom < 0 || rect.top > viewportH || rect.right < 0 || rect.left > viewportW) {
+    if (
+      rect.bottom < 0 ||
+      rect.top > viewportH ||
+      rect.right < 0 ||
+      rect.left > viewportW
+    ) {
       setPosition(null);
       return;
     }
     const margin = 12;
-    const estimatedHalfWidth = 104;
+    const estimatedHalfWidth =
+      ((canQuote ? 76 : 0) + (canClip ? 204 : 0)) / 2 || 76;
     const centerX = rect.left + rect.width / 2;
-    const x = Math.max(
-      margin + estimatedHalfWidth,
-      Math.min(viewportW - margin - estimatedHalfWidth, centerX),
-    );
+    const x = clampToolbarX(centerX, estimatedHalfWidth, viewportW, margin);
     const below = rect.top < 56;
     const y = below
       ? Math.min(viewportH - margin, rect.bottom + 8)
       : Math.max(margin, rect.top - 8);
-    setPosition({ x, y, below });
-  }, [suspended]);
+    setPosition({ centerX, x, y, below, canQuote, canClip });
+  }, [canClipForHost, onQuoteSelection, suspended]);
+
+  useLayoutEffect(() => {
+    if (!position || !toolbarRef.current) return;
+    const width = toolbarRef.current.getBoundingClientRect().width;
+    if (width <= 0) return;
+    const clampedX = clampToolbarX(
+      position.centerX,
+      width / 2,
+      window.innerWidth,
+      12,
+    );
+    if (Math.abs(clampedX - position.x) > 1) {
+      setPosition((current) =>
+        current ? { ...current, x: clampedX } : current,
+      );
+    }
+  }, [position]);
 
   useEffect(() => {
     if (suspended) {
@@ -409,13 +562,19 @@ function ChatSelectionToolbar({
     };
   }, [refresh, suspended]);
 
-  const captureCurrentSelection = (): NoteClipPayload | null => {
+  const captureCurrentSelection = (): {
+    clip: NoteClipPayload;
+    hostId?: HostId;
+  } | null => {
     const found = getValidClipSelection();
-    if (!found) {
+    if (!found || !found.clipTarget) {
       setPosition(null);
       return null;
     }
-    const conversation = resolveConversation(found.sessionId);
+    const conversation = resolveConversation(
+      found.clipTarget.sessionId,
+      found.hostId,
+    );
     if (!conversation) {
       toast.info(t("composer.sourceUnavailable"));
       setPosition(null);
@@ -423,14 +582,28 @@ function ChatSelectionToolbar({
     }
     const clip = buildSelectionClip(
       conversation,
-      found.messageEl,
+      found.clipTarget.messageEl,
       found.range,
-      found.runId,
-      found.role,
+      found.clipTarget.runId,
+      found.clipTarget.role,
     );
     window.getSelection()?.removeAllRanges();
     setPosition(null);
-    return clip;
+    return clip ? { clip, hostId: found.hostId } : null;
+  };
+
+  const handleQuoteSelection = () => {
+    const found = getValidClipSelection();
+    if (!found || !found.composerKey || !onQuoteSelection) {
+      setPosition(null);
+      return;
+    }
+    const content = buildSelectionQuoteContent(found.range);
+    window.getSelection()?.removeAllRanges();
+    setPosition(null);
+    if (content.length) {
+      onQuoteSelection(found.composerKey, content, found.hostId);
+    }
   };
 
   if (!position) return null;
@@ -450,36 +623,52 @@ function ChatSelectionToolbar({
       }}
       onMouseDown={(event) => event.preventDefault()}
     >
-      <Button
-        type="button"
-        variant="ghost"
-        size="xs"
-        className="h-7 gap-1.5 rounded-full px-2.5 text-[12px] font-medium"
-        onClick={() => {
-          const clip = captureCurrentSelection();
-          if (clip) onBookmark(clip);
-        }}
-      >
-        <Bookmark className="size-3.5" aria-hidden="true" />
-        <span>{t("tasks.bookmark")}</span>
-      </Button>
-      <span
-        className="h-3.5 w-px bg-border"
-        aria-hidden="true"
-      />
-      <Button
-        type="button"
-        variant="ghost"
-        size="xs"
-        className="h-7 gap-1.5 rounded-full px-2.5 text-[12px] font-medium"
-        onClick={() => {
-          const clip = captureCurrentSelection();
-          if (clip) onAddToNote(clip);
-        }}
-      >
-        <NotebookPen className="size-3.5" aria-hidden="true" />
-        <span>{t("tasks.addToNote")}…</span>
-      </Button>
+      {position.canQuote && (
+        <Button
+          type="button"
+          variant="ghost"
+          size="xs"
+          className="h-7 gap-1.5 rounded-full px-2.5 text-[12px] font-medium"
+          onClick={handleQuoteSelection}
+        >
+          <Quote className="size-3.5" aria-hidden="true" />
+          <span>{t("chat.quoteSelection")}</span>
+        </Button>
+      )}
+      {position.canQuote && position.canClip && (
+        <span className="h-3.5 w-px bg-border" aria-hidden="true" />
+      )}
+      {position.canClip && (
+        <>
+          <Button
+            type="button"
+            variant="ghost"
+            size="xs"
+            className="h-7 gap-1.5 rounded-full px-2.5 text-[12px] font-medium"
+            onClick={() => {
+              const captured = captureCurrentSelection();
+              if (captured) onBookmark(captured.clip, captured.hostId);
+            }}
+          >
+            <Bookmark className="size-3.5" aria-hidden="true" />
+            <span>{t("tasks.bookmark")}</span>
+          </Button>
+          <span className="h-3.5 w-px bg-border" aria-hidden="true" />
+          <Button
+            type="button"
+            variant="ghost"
+            size="xs"
+            className="h-7 gap-1.5 rounded-full px-2.5 text-[12px] font-medium"
+            onClick={() => {
+              const captured = captureCurrentSelection();
+              if (captured) onAddToNote(captured.clip, captured.hostId);
+            }}
+          >
+            <NotebookPen className="size-3.5" aria-hidden="true" />
+            <span>{t("tasks.addToNote")}…</span>
+          </Button>
+        </>
+      )}
     </div>,
     document.body,
   );

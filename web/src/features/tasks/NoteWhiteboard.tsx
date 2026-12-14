@@ -7,6 +7,7 @@ import {
 } from "@tiptap/react";
 import { Pencil, Presentation } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { useResolvedApiUrl } from "@/api/mediaUrl";
 import { Button } from "@/components/ui/button";
 import { ErrorNotice, Loading } from "@/components/common";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
@@ -99,7 +100,8 @@ function BoardCard({ node, editor, getPos, extension }: NodeViewProps) {
   const [editing, edit] = useState<BoardAssets>();
   const attrs = node.attrs as BoardAssets;
   const title = attrs.title || t("tasks.block.whiteboard");
-  const src = noteAssetURL(attrs.previewPath, title + ".png");
+  const rawSrc = noteAssetURL(attrs.previewPath, title + ".png");
+  const src = useResolvedApiUrl(rawSrc);
   return (
     <NodeViewWrapper
       className="note-board-card"

@@ -1408,9 +1408,8 @@ export function FeishuGroupRuleDialog({
                   </span>
                   <ToggleGroup
                     type="single"
-                    variant="outline"
+                    variant="segmented"
                     size="sm"
-                    spacing={1}
                     value={draft.replyStyle || "inherit"}
                     onValueChange={(v) => {
                       if (!v) return;
@@ -1440,9 +1439,8 @@ export function FeishuGroupRuleDialog({
                   </span>
                   <ToggleGroup
                     type="single"
-                    variant="outline"
+                    variant="segmented"
                     size="sm"
-                    spacing={1}
                     value={
                       draft.showThinking === undefined
                         ? "inherit"
@@ -1667,8 +1665,7 @@ export function FeishuCredsDialog({
             <FieldLabel>{t("channels.platform")}</FieldLabel>
             <ToggleGroup
               type="single"
-              variant="outline"
-              spacing={1}
+              variant="segmented"
               value={brand}
               disabled={save.isPending}
               onValueChange={(v) => {

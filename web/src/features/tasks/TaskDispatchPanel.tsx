@@ -4,6 +4,7 @@ import { ArrowUpRight, ChevronRight, GitBranch } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { useHost } from "@/api/hostContext";
+import { useResolvedApiUrl } from "@/api/mediaUrl";
 import type {
   Agent,
   Selection,
@@ -234,7 +235,7 @@ export function TaskDispatchPanel({
     >
       {task.images.map(({ path, name }, index) => (
         <li key={index} title={name}>
-          <img src={noteAssetURL(path, name)} alt={name} loading="lazy" />
+          <ResolvedDispatchImage path={path} name={name} />
         </li>
       ))}
     </ul>
@@ -776,4 +777,10 @@ export function TaskDispatchPanel({
       {fallbackGlobalDialog}
     </>
   );
+}
+
+function ResolvedDispatchImage({ path, name }: { path: string; name: string }) {
+  const src = useResolvedApiUrl(noteAssetURL(path, name));
+  if (!src) return null;
+  return <img src={src} alt={name} loading="lazy" />;
 }

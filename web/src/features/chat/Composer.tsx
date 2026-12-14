@@ -1088,24 +1088,29 @@ export const Composer = memo(function Composer({
   });
   useEffect(() => {
     if (visible === false) return;
-    const insertion = composer?.insertions.get(key);
+    const insertion = composer?.getInsertion
+      ? composer.getInsertion(host.id, key)
+      : composer?.insertions.get(key);
     if (!composer || !insertion) return;
     if (insertion.kind === "files") {
       if (uploading || sending) return;
-      composer.inserted(key, insertion.id);
+      composer.inserted(key, insertion.id, host.id);
       void intake(insertion.files);
+      if (insertion.prefillText && composer.fillText) {
+        composer.fillText(key, insertion.prefillText);
+      }
       return;
     }
     if (insertion.kind === "edit") {
-      composer.inserted(key, insertion.id);
+      composer.inserted(key, insertion.id, host.id);
       beginSentEdit(insertion.run);
       return;
     }
     if (sending || insertion.kind !== "quote") return;
     setDraft((d) => ({ ...d, quote: insertion.quote }));
-    composer.inserted(key, insertion.id);
+    composer.inserted(key, insertion.id, host.id);
     requestAnimationFrame(() => textbox.current?.focus());
-  }, [composer, key, sending, uploading, visible]);
+  }, [composer, host.id, key, sending, uploading, visible]);
   const running = Boolean(activeRun && !topicMode);
   const canSendWithPausedQueue = Boolean(
     resumableRun?.status === "paused" && session?.queuePaused,
@@ -1506,7 +1511,9 @@ export const Composer = memo(function Composer({
   });
   useEffect(() => {
     if (visible === false) return;
-    const insertion = composer?.insertions.get(key);
+    const insertion = composer?.getInsertion
+      ? composer.getInsertion(host.id, key)
+      : composer?.insertions.get(key);
     if (
       !composer ||
       !insertion ||
@@ -1515,9 +1522,9 @@ export const Composer = memo(function Composer({
     )
       return;
     if (sending || uploading) return;
-    composer.inserted(key, insertion.id);
+    composer.inserted(key, insertion.id, host.id);
     dispatchQuickActionSend(insertion.text);
-  }, [composer, key, sending, uploading, visible]);
+  }, [composer, host.id, key, sending, uploading, visible]);
   function uploadErrorMessage(error: unknown): string {
     if (error instanceof APIError) {
       if (error.code === "upload_upgrade_required") {
@@ -2312,6 +2319,7 @@ export const Composer = memo(function Composer({
           }
           empty={editorEmpty}
           textbox={textbox}
+          agentId={agentId}
           chatId={chatId}
           draftAgentId={draftAgentId}
           sessionId={scopeSession?.id}

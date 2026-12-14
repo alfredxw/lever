@@ -1,4 +1,4 @@
-import { Laptop, Monitor, Server, X } from "lucide-react";
+import { Laptop, Monitor, Server } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { LOCAL_HOST_ID, type HostRuntime } from "@/api/hostContext";
 import { Button } from "@/components/ui/button";
@@ -136,20 +136,22 @@ export function HostScopeMenuItems({
 }
 
 /**
- * Compact standalone multi-select device filter button + active clear pill,
- * reused in Works and Automations sidebars.
+ * Compact standalone icon-only multi-select device filter trigger,
+ * reused in Works and Automations sidebar headers.
  */
 export function HostScopeFilterControl({
   scope,
   className,
+  align = "end",
 }: {
   scope: HostScopeController;
   className?: string;
+  align?: "start" | "center" | "end";
 }) {
   const { t } = useTranslation();
   if (!scope.hasMultipleHosts) return null;
 
-  const label = !scope.isFiltered
+  const statusLabel = !scope.isFiltered
     ? t("hub.devices.filterAll")
     : scope.singleActiveHost
       ? hostDisplayName(scope.singleActiveHost, t)
@@ -159,40 +161,36 @@ export function HostScopeFilterControl({
             selected: scope.activeHosts.length,
             total: scope.hosts.length,
           });
+  const filterLabel = t("hub.devices.filterAria");
 
   return (
-    <div className={cn("flex min-w-0 items-center gap-1", className)}>
-      <DropdownMenu modal={false}>
-        <DropdownMenuTrigger asChild>
-          <Button
-            type="button"
-            variant={scope.isFiltered ? "secondary" : "ghost"}
-            size="xs"
-            className="min-w-0 max-w-full justify-start gap-1.5 text-xs font-normal"
-            aria-label={t("hub.devices.filterAria")}
-            title={label}
-          >
-            <Laptop className="size-3.5 shrink-0 text-muted-foreground" />
-            <span className="truncate">{label}</span>
-          </Button>
-        </DropdownMenuTrigger>
-        <DropdownMenuContent align="start" className="min-w-48">
-          <HostScopeMenuItems scope={scope} />
-        </DropdownMenuContent>
-      </DropdownMenu>
-      {scope.isFiltered && (
+    <DropdownMenu modal={false}>
+      <DropdownMenuTrigger asChild>
         <Button
           type="button"
           variant="ghost"
-          size="icon-xs"
-          className="shrink-0 text-muted-foreground"
-          aria-label={t("hub.devices.showAll")}
-          title={t("hub.devices.showAll")}
-          onClick={scope.selectAll}
+          size="icon-sm"
+          className={cn(
+            "relative text-muted-foreground data-[filtered=true]:text-foreground",
+            className,
+          )}
+          aria-label={filterLabel}
+          aria-description={scope.isFiltered ? statusLabel : undefined}
+          title={`${filterLabel} · ${statusLabel}`}
+          data-filtered={scope.isFiltered}
         >
-          <X className="size-3" />
+          <Laptop aria-hidden="true" />
+          {scope.isFiltered && (
+            <span
+              aria-hidden="true"
+              className="absolute end-0.5 top-0.5 size-1.5 rounded-full bg-foreground"
+            />
+          )}
         </Button>
-      )}
-    </div>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align={align} className="min-w-48">
+        <HostScopeMenuItems scope={scope} />
+      </DropdownMenuContent>
+    </DropdownMenu>
   );
 }

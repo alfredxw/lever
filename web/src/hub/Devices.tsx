@@ -686,6 +686,7 @@ export function ProfilePanel({
       ws.transport.request<{
         enabled: boolean;
         notifyRequests: boolean;
+        notifyAlerts?: boolean;
         notifyResults: boolean;
         notifyFailures: boolean;
       }>("/api/push/web"),

@@ -707,7 +707,7 @@ export function buildWorkbenchCommands(
   }
 
   // Scheduled automations (manual run)
-  if (!isHub) {
+  if ((automations ?? []).length > 0 || !isHub) {
     const scheduled = (automations ?? []).filter(
       (plan) => plan.trigger.kind === "schedule",
     );
@@ -956,28 +956,30 @@ export function buildWorkbenchCommands(
     shortcut: keyHint("goAgents"),
     run: () => actions.setPage("agents"),
   });
+  commands.push(
+    {
+      id: "goTasks",
+      title: t("settings.shortcut.goTasks"),
+      group: groups.navigation,
+      keywords: "go nav tasks board notes works",
+      icon: "nav",
+      badge: page === "tasks" ? t("commands.current") : undefined,
+      shortcut: keyHint("goTasks"),
+      run: () => actions.setPage("tasks"),
+    },
+    {
+      id: "goAutomations",
+      title: t("settings.shortcut.goAutomations"),
+      group: groups.navigation,
+      keywords: "go nav automations schedule cron",
+      icon: "nav",
+      badge: page === "automations" ? t("commands.current") : undefined,
+      shortcut: keyHint("goAutomations"),
+      run: () => actions.setPage("automations"),
+    },
+  );
   if (!isHub) {
     commands.push(
-      {
-        id: "goTasks",
-        title: t("settings.shortcut.goTasks"),
-        group: groups.navigation,
-        keywords: "go nav tasks board notes works",
-        icon: "nav",
-        badge: page === "tasks" ? t("commands.current") : undefined,
-        shortcut: keyHint("goTasks"),
-        run: () => actions.setPage("tasks"),
-      },
-      {
-        id: "goAutomations",
-        title: t("settings.shortcut.goAutomations"),
-        group: groups.navigation,
-        keywords: "go nav automations schedule cron",
-        icon: "nav",
-        badge: page === "automations" ? t("commands.current") : undefined,
-        shortcut: keyHint("goAutomations"),
-        run: () => actions.setPage("automations"),
-      },
       {
         id: "goSkills",
         title: t("settings.shortcut.goSkills"),

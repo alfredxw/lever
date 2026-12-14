@@ -16,7 +16,9 @@ import {
   CUA_DRIVER_INSTALL_CMD_WINDOWS,
   CUA_DRIVER_MCP_ID,
   CUA_DRIVER_MCP_INPUT,
+  buildCuaDriverServerInput,
   buildPlaywrightServerInput,
+  cuaExistingProfileEnabled,
   cuaInstallDestinationSummary,
   cuaManualInstallCommand,
   formatArgsLine,
@@ -26,6 +28,7 @@ import {
   isSystemCapabilityMcpId,
   looksLikeSecretKey,
   mcpEndpointSummary,
+  normalizePlaywrightExtensionToken,
   parseCommandLine,
   parseKeyValueLines,
   parseMcpServersJson,
@@ -328,4 +331,110 @@ test("Playwright connection helpers toggle --extension and manage secret token s
   });
   assert.deepEqual(cleared.clearSecrets, [PLAYWRIGHT_EXTENSION_TOKEN_ENV]);
   assert.equal(cleared.secretEnv, undefined);
+
+  // Extension copy button pastes full KEY=VALUE assignment; normalize all common formats.
+  assert.equal(
+    normalizePlaywrightExtensionToken(
+      "PLAYWRIGHT_MCP_EXTENSION_TOKEN=x6E2QRl8CWSuCPHhn32H7Tm4mn3R-IL5UCkiNnBkl3I",
+    ),
+    "x6E2QRl8CWSuCPHhn32H7Tm4mn3R-IL5UCkiNnBkl3I",
+  );
+  assert.equal(
+    normalizePlaywrightExtensionToken(
+      'export PLAYWRIGHT_MCP_EXTENSION_TOKEN="pw-quoted-token";',
+    ),
+    "pw-quoted-token",
+  );
+  assert.equal(
+    normalizePlaywrightExtensionToken(
+      "$env:PLAYWRIGHT_MCP_EXTENSION_TOKEN='pw-ps-token'",
+    ),
+    "pw-ps-token",
+  );
+  assert.equal(
+    normalizePlaywrightExtensionToken(
+      '"PLAYWRIGHT_MCP_EXTENSION_TOKEN": "pw-json-token",',
+    ),
+    "pw-json-token",
+  );
+  assert.equal(
+    normalizePlaywrightExtensionToken("PLAYWRIGHT_MCP_EXTENSION_TOKEN=abc123=="),
+    "abc123==",
+  );
+  assert.equal(normalizePlaywrightExtensionToken("abc123=="), "abc123==");
+  assert.equal(
+    normalizePlaywrightExtensionToken("PLAYWRIGHT_MCP_EXTENSION_TOKEN="),
+    "",
+  );
+  assert.equal(
+    normalizePlaywrightExtensionToken('PLAYWRIGHT_MCP_EXTENSION_TOKEN=""'),
+    "",
+  );
+
+  const pastedAssign = buildPlaywrightServerInput(undefined, "extension", {
+    extensionToken:
+      "  PLAYWRIGHT_MCP_EXTENSION_TOKEN=pw-from-extension-copy  \n",
+  });
+  assert.deepEqual(pastedAssign.secretEnv, {
+    [PLAYWRIGHT_EXTENSION_TOKEN_ENV]: "pw-from-extension-copy",
+  });
+
+  const emptyAssign = buildPlaywrightServerInput(existing, "extension", {
+    extensionToken: "PLAYWRIGHT_MCP_EXTENSION_TOKEN=",
+  });
+  assert.equal(emptyAssign.secretEnv, undefined);
+  assert.deepEqual(emptyAssign.env, {
+    PLAYWRIGHT_MCP_EXTENSION: "1",
+    PLAYWRIGHT_MCP_CAPS: "vision",
+    [PLAYWRIGHT_EXTENSION_TOKEN_ENV]: "legacy-plain",
+  });
+});
+
+test("Cua Driver existing-profile grant helpers toggle flag while preserving other args", () => {
+  assert.equal(cuaExistingProfileEnabled(undefined), false);
+  assert.equal(cuaExistingProfileEnabled({ args: ["mcp"] }), false);
+  assert.equal(
+    cuaExistingProfileEnabled({ args: ["mcp", "--grant", "existing-profile"] }),
+    true,
+  );
+  assert.equal(
+    cuaExistingProfileEnabled({ args: ["mcp", "--grant=existing-profile"] }),
+    true,
+  );
+
+  const enabled = buildCuaDriverServerInput(undefined, {
+    existingProfile: true,
+    description: "Cua Driver",
+  });
+  assert.equal(enabled.id, CUA_DRIVER_MCP_ID);
+  assert.deepEqual(enabled.args, ["mcp", "--grant", "existing-profile"]);
+
+  const existing = {
+    id: CUA_DRIVER_MCP_ID,
+    name: "Cua Driver",
+    description: "Custom",
+    transport: "stdio" as const,
+    enabled: true,
+    agentScope: "selected" as const,
+    command: "cua-driver",
+    args: ["mcp", "--cursor-theme", "minimal", "--grant=existing-profile"],
+    createdAt: "2026-12-10T00:00:00Z",
+    updatedAt: "2026-12-10T00:00:00Z",
+  };
+  const disabled = buildCuaDriverServerInput(existing, {
+    existingProfile: false,
+  });
+  assert.equal(disabled.agentScope, "selected");
+  assert.deepEqual(disabled.args, ["mcp", "--cursor-theme", "minimal"]);
+
+  const reenabled = buildCuaDriverServerInput(existing, {
+    existingProfile: true,
+  });
+  assert.deepEqual(reenabled.args, [
+    "mcp",
+    "--cursor-theme",
+    "minimal",
+    "--grant",
+    "existing-profile",
+  ]);
 });

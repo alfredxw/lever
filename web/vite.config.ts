@@ -14,9 +14,7 @@ export default defineConfig(({ command, mode }) => {
     plugins: [
       react(),
       tailwindcss(),
-      mode !== "hub" &&
-        mode !== "cloud" &&
-        mode !== "mobile-note" &&
+      mode !== "mobile-note" &&
         mode !== "mobile-terminal" &&
         viteStaticCopy({
           targets: ["cmaps", "standard_fonts", "wasm"].map((directory) => ({

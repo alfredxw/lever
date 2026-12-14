@@ -3,7 +3,8 @@ import { DOMSerializer } from "@tiptap/pm/model";
 import type { QueryClient } from "@tanstack/react-query";
 import { isDesktopApp } from "@/api/desktop";
 import { Dialogs } from "@/api/desktop";
-import { clientApi } from "@/api/client";
+import { clientApi, fetchApiBlob, hasNodeBlobFetcher } from "@/api/client";
+import { resolveApiBlobUrl } from "@/api/mediaUrl";
 import type { TaskNote, TaskNotesDirectory } from "@/api/types.gen";
 import {
   getActiveNoteClient,
@@ -69,9 +70,16 @@ export async function exportNoteMarkdown(
   for (const [path, name] of assets) {
     const url = noteAssetURL(path, name, client);
     if (!url) throw new Error(i18n.t("tasks.assetMissing", { name }));
-    const response = await fetch(url);
-    if (!response.ok) throw new Error(i18n.t("tasks.assetMissing", { name }));
-    zip.file(path, await response.arrayBuffer());
+    let bytes: ArrayBuffer;
+    if (hasNodeBlobFetcher() && url.startsWith("/api/nodes/")) {
+      const { blob } = await fetchApiBlob(url);
+      bytes = await blob.arrayBuffer();
+    } else {
+      const response = await fetch(url);
+      if (!response.ok) throw new Error(i18n.t("tasks.assetMissing", { name }));
+      bytes = await response.arrayBuffer();
+    }
+    zip.file(path, bytes);
   }
   downloadNote(await zip.generateAsync({ type: "blob" }), base + ".zip");
 }
@@ -92,6 +100,16 @@ export async function printNote(title: string, editor: Editor) {
   document.body.append(article);
   try {
     const images = Array.from(article.querySelectorAll("img"));
+    if (hasNodeBlobFetcher()) {
+      await Promise.allSettled(
+        images.map(async (img) => {
+          const rawSrc = img.getAttribute("src") ?? "";
+          if (rawSrc.startsWith("/api/nodes/")) {
+            img.src = await resolveApiBlobUrl(rawSrc);
+          }
+        }),
+      );
+    }
     images.forEach((img) => {
       img.loading = "eager";
     });

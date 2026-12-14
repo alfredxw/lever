@@ -4,7 +4,7 @@ import { FileDiff, LoaderCircle, Monitor, Square } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { active } from "@/api/client";
-import { useHost } from "@/api/hostContext";
+import { useHost, useHostRegistry } from "@/api/hostContext";
 import { MaxHistoryPageSize } from "@/api/hub.gen";
 import type { Answer, ChatView } from "@/api/types.gen";
 import { Badge } from "@/components/ui/badge";
@@ -41,8 +41,15 @@ export function RemoteDelegationDialog({
 }) {
   const { t } = useTranslation();
   const host = useHost();
+  const registry = useHostRegistry();
+  const targetHost = target?.deviceId
+    ? registry.getHost(target.deviceId)
+    : undefined;
   const canPoll = Boolean(
-    target && target.hubId && target.spaceId && target.deviceId && target.chatId,
+    target &&
+      target.deviceId &&
+      target.chatId &&
+      (targetHost || (!host.isRemote && target.hubId && target.spaceId)),
   );
   const chatView = useQuery({
     queryKey: [
@@ -52,9 +59,21 @@ export function RemoteDelegationDialog({
       target?.deviceId,
       target?.chatId,
       target?.sessionId,
+      targetHost?.id,
     ],
     enabled: canPoll,
     queryFn: ({ signal }) => {
+      if (targetHost) {
+        const directPath = target!.sessionId
+          ? `/sessions/${encodeURIComponent(target!.sessionId)}/runs?limit=${MaxHistoryPageSize}&steps=lazy`
+          : `/chats/${encodeURIComponent(target!.chatId)}?limit=${MaxHistoryPageSize}&steps=lazy`;
+        return targetHost.api<Pick<ChatView, "runs" | "requests">>(
+          directPath,
+          undefined,
+          "GET",
+          signal,
+        );
+      }
       const path = target!.sessionId
         ? `/api/spaces/${encodeURIComponent(target!.spaceId)}/nodes/${encodeURIComponent(target!.deviceId)}/sessions/${encodeURIComponent(target!.sessionId)}/runs?limit=${MaxHistoryPageSize}&steps=lazy`
         : `/api/spaces/${encodeURIComponent(target!.spaceId)}/nodes/${encodeURIComponent(target!.deviceId)}/chats/${encodeURIComponent(target!.chatId)}?limit=${MaxHistoryPageSize}&steps=lazy`;

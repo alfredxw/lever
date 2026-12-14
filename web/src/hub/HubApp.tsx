@@ -23,6 +23,7 @@ import i18n from "@/i18n";
 import {
   Bell,
   Laptop,
+  LogOut,
   Monitor,
   Plus,
   QrCode,
@@ -68,7 +69,9 @@ import {
   WorkbenchShell,
   type NavigationSizing,
 } from "@/components/workbench/PrimaryNavigation";
+import { NavigationSplitFooter } from "@/components/workbench/NavigationSplitFooter";
 import { SecondarySidebar } from "@/components/workbench/SecondarySidebar";
+import { emailInitial } from "@/features/cloud/cloudStatusModel";
 import { usePreferences } from "@/features/settings/Preferences";
 import { useTheme, type Theme } from "@/hooks/useTheme";
 import { cn } from "@/lib/utils";
@@ -312,6 +315,7 @@ function Workbench({
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [accountMenuOpen, setAccountMenuOpen] = useState(false);
   const [pairDialogOpen, setPairDialogOpen] = useState(
     () => isDevicesTab && parts[3] === "pair",
   );
@@ -621,20 +625,75 @@ function Workbench({
             </div>
           )}
 
-          <button
-            type="button"
-            className={cn(
-              "navigation-item",
-              section === "settings" && "active",
-            )}
-            aria-label={isMobileUI ? t("hub.nav.me") : t("hub.nav.settings")}
-            title={t("hub.nav.settings")}
-            aria-current={section === "settings" ? "page" : undefined}
-            onClick={() => go("settings")}
-          >
-            <HubNavIcon name="settings" />
-            <span>{isMobileUI ? t("hub.nav.me") : t("hub.nav.settings")}</span>
-          </button>
+          <NavigationSplitFooter
+            visualState="online"
+            label={space.name || t("cloudNav.hubAccount")}
+            initial={emailInitial(space.name || account.userId)}
+            sublabel={t("cloudNav.hubAccount")}
+            accountTitle={`${space.name || t("cloudNav.hubAccount")} · ${t("cloudNav.statusConnected")}`}
+            accountAriaLabel={t("cloudNav.hubAccount")}
+            popoverOpen={accountMenuOpen}
+            onPopoverOpenChange={setAccountMenuOpen}
+            popoverContent={
+              <>
+                <div className="cloud-pop-section">
+                  <div className="cloud-pop-identity">
+                    <span className="cloud-pop-avatar-lg" aria-hidden="true">
+                      {emailInitial(space.name || account.userId)}
+                      <span
+                        className="cloud-nav-avatar-dot"
+                        data-state="online"
+                      />
+                    </span>
+                    <div className="cloud-pop-id-meta">
+                      <div className="truncate text-[13px] font-semibold text-foreground">
+                        {space.name || t("cloudNav.hubAccount")}
+                      </div>
+                      <div className="cloud-pop-badges">
+                        <span className="cloud-pop-pill" data-tone="positive">
+                          {t("cloudNav.statusConnected")}
+                        </span>
+                        <span className="cloud-pop-pill">Hub</span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+                <div className="cloud-pop-menu">
+                  <button
+                    type="button"
+                    className="cloud-pop-menu-item"
+                    onClick={() => {
+                      setAccountMenuOpen(false);
+                      setSettingsSection("account");
+                      go("settings");
+                    }}
+                  >
+                    <User className="size-3.5" />
+                    <span>{t("cloudNav.hubOpenSettings")}</span>
+                  </button>
+                  <div className="cloud-pop-menu-sep" role="separator" />
+                  <button
+                    type="button"
+                    className="cloud-pop-menu-item is-danger"
+                    onClick={() => {
+                      setAccountMenuOpen(false);
+                      onLogout();
+                    }}
+                  >
+                    <LogOut className="size-3.5" />
+                    <span>{t("cloudNav.hubSignOut")}</span>
+                  </button>
+                </div>
+              </>
+            }
+            settings={{
+              active: section === "settings",
+              label: isMobileUI ? t("hub.nav.me") : t("hub.nav.settings"),
+              title: t("hub.nav.settings"),
+              icon: <HubNavIcon name="settings" size={18} />,
+              onClick: () => go("settings"),
+            }}
+          />
 
           <div
             className="navigation-resize"
@@ -655,7 +714,11 @@ function Workbench({
       section,
       isMobileUI,
       account.spaces,
+      account.userId,
       space.id,
+      space.name,
+      accountMenuOpen,
+      onLogout,
       prefix,
       transport.kind,
       go,

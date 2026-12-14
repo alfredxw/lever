@@ -105,6 +105,23 @@ test("countLocalRunMatches retains earlier phase=final replies alongside termina
   assert.equal(countLocalRunMatches(run, "alpha"), 3);
 });
 
+test("countLocalRunMatches retains substantive non-final reply before trailing tools and short sign-off", () => {
+  const run = makeRun("r3", 3, "check alpha", [
+    { id: "n1", kind: "text", text: "short hidden alpha note", status: "completed" },
+    { id: "tool1", kind: "tool", title: "Read", text: "tool alpha", status: "completed" },
+    {
+      id: "report",
+      kind: "text",
+      text: "### Alpha Report\n\nDetailed alpha findings.",
+      status: "completed",
+    },
+    { id: "tool2", kind: "tool", title: "Write daily.md", text: "ok", status: "completed" },
+    { id: "closing", kind: "text", phase: "final", text: "All steps done.", status: "completed" },
+  ]);
+  // user prompt (1) + report heading & body (2); short pre-tool narration stays collapsed.
+  assert.equal(countLocalRunMatches(run, "alpha"), 3);
+});
+
 test("countLocalTopicSourceMatches and countLocalTopicCardMatches count visible text only", () => {
   const source: TopicSource = {
     message: {

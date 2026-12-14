@@ -691,10 +691,9 @@ export function McpServerDialog({
           </span>
           <ToggleGroup
             type="single"
+            variant="segmented"
             required
             size="sm"
-            spacing={0}
-            className="mcp-segments"
             aria-label={t("automation.agentScope.title")}
             value={agentScope}
             disabled={busy}
@@ -884,10 +883,9 @@ export function McpServerDialog({
                 {!isEditing && (
                   <ToggleGroup
                     type="single"
+                    variant="segmented"
                     required
                     size="sm"
-                    spacing={0}
-                    className="mcp-segments"
                     aria-label={t("mcp.dialog.mode")}
                     value={mode}
                     onValueChange={(value) => {
@@ -1177,10 +1175,9 @@ export function McpServerDialog({
                       </span>
                       <ToggleGroup
                         type="single"
+                        variant="segmented"
                         required
                         size="sm"
-                        spacing={0}
-                        className="mcp-segments"
                         aria-label={t("mcp.form.transport")}
                         value={transport}
                         disabled={busy}

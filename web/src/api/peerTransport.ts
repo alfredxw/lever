@@ -1122,6 +1122,45 @@ export async function peerApi<T>(
     }
   }
 
+  // 13d. Peer subscription quota & quick local stats overview
+  if (httpMethod === "GET" && pathname === "/usage/overview") {
+    if (!peer.node.online) {
+      throw Object.assign(
+        new Error("Target computer is offline and cannot report usage."),
+        { status: 503, code: "host_offline" },
+      );
+    }
+    if (
+      Array.isArray(peer.node.features) &&
+      peer.node.features.length > 0 &&
+      !peer.node.features.includes("usage_v1")
+    ) {
+      throw Object.assign(
+        new Error("Update Lever on this computer to view subscription usage."),
+        { status: 426, code: "usage_unsupported" },
+      );
+    }
+    return rawRequest<T>(
+      nodeSubPath(peer.nodeId, path),
+      undefined,
+      "GET",
+      signal,
+    ).catch((err) => {
+      if (
+        err &&
+        typeof err === "object" &&
+        "status" in err &&
+        (err.status === 404 || err.status === 501)
+      ) {
+        throw Object.assign(
+          new Error("Update Lever on this computer to view subscription usage."),
+          { status: 426, code: "usage_unsupported" },
+        );
+      }
+      throw err;
+    });
+  }
+
   // 14. Starred models (GET derives from composer meta; PUT passes through to /peer/v1/settings/starred-models)
   if (httpMethod === "GET" && pathname === "/settings/starred-models") {
     const meta = await fetchComposerMeta(peer, rawRequest, queryClient);

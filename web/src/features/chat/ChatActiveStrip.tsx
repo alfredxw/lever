@@ -30,6 +30,7 @@ import {
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { useQueryClient } from "@tanstack/react-query";
+import { canWriteHostNotes, useHost } from "@/api/hostContext";
 import type { Overview } from "@/api/types.gen";
 import {
   ActionContextMenu,
@@ -217,6 +218,7 @@ export const ChatActiveStrip = memo(function ChatActiveStrip({
   onFoldClearedChange: (next: boolean) => void;
 }) {
   const { t, i18n } = useTranslation();
+  const host = useHost();
   const queryClient = useQueryClient();
   const { preferences } = usePreferences();
   const searchShortcut = binding(preferences.shortcutOverrides, "search");
@@ -439,21 +441,23 @@ export const ChatActiveStrip = memo(function ChatActiveStrip({
 
   const chipMenuActions: (MenuAction | null)[] = [];
   if (chipMenu) {
-    chipMenuActions.push({
-      id: "rename",
-      label: t("agents.renameConversation") + "…",
-      run: () =>
-        setRenaming({
-          chatId: chipMenu.chatId,
-          title: chipMenu.title,
-          trigger: chipMenu.anchor.trigger,
-        }),
-    });
+    if (host.capabilities.canControl && host.capabilities.online) {
+      chipMenuActions.push({
+        id: "rename",
+        label: t("agents.renameConversation") + "…",
+        run: () =>
+          setRenaming({
+            chatId: chipMenu.chatId,
+            title: chipMenu.title,
+            trigger: chipMenu.anchor.trigger,
+          }),
+      });
+    }
     const overview = queryClient.getQueryData<Overview>(["overview"]);
     const mainSession = overview?.conversations.find(
       (item) => item.chatId === chipMenu.chatId && item.kind === "main",
     );
-    if (mainSession) {
+    if (mainSession && canWriteHostNotes(host)) {
       chipMenuActions.push({
         id: "add-to-note",
         label: t("tasks.addToNote") + "…",

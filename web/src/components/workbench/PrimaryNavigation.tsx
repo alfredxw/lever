@@ -32,6 +32,7 @@ import {
 import { CSS } from "@dnd-kit/utilities";
 import { PointerSensor } from "@/lib/dndSensors";
 import { cn } from "@/lib/utils";
+import type { HostId } from "@/api/hostContext";
 import type { ProviderInfo } from "@/api/types.gen";
 import {
   ActionContextMenu,
@@ -46,6 +47,7 @@ import {
   type PluginViewDescriptor,
 } from "@/features/plugins/views/pluginViewsModel";
 import { SubscriptionUsage } from "@/features/runtime/SubscriptionUsage";
+import { CloudAccountFooter } from "@/features/cloud/CloudAccountFooter";
 import { usePreferences } from "@/features/settings/Preferences";
 import {
   ariaShortcut,
@@ -261,6 +263,7 @@ export type PrimaryPage = BuiltinPrimaryPage | PluginPrimaryPage;
 type NavigationProps = {
   page: PrimaryPage;
   providers: ProviderInfo[];
+  activeHostId?: HostId;
   pluginViews?: readonly PluginViewDescriptor[];
   taskAlert?: boolean;
   settingsAlert?: boolean;
@@ -271,6 +274,7 @@ type NavigationProps = {
   onSkills: () => void;
   onUsageStats: () => void;
   onSettings: () => void;
+  onOpenCloudSettings?: () => void;
   onPlugins: () => void;
   onSelectPluginView?: (item: PluginViewDescriptor) => void;
   onReloadPluginView?: (item: PluginViewDescriptor) => void;
@@ -564,6 +568,7 @@ function SortablePluginNavItem({
 const PrimaryNavigation = memo(function PrimaryNavigation({
   page,
   providers,
+  activeHostId,
   pluginViews = [],
   taskAlert = false,
   settingsAlert = false,
@@ -574,6 +579,7 @@ const PrimaryNavigation = memo(function PrimaryNavigation({
   onSkills,
   onUsageStats,
   onSettings,
+  onOpenCloudSettings,
   onPlugins,
   onSelectPluginView,
   onReloadPluginView,
@@ -724,29 +730,24 @@ const PrimaryNavigation = memo(function PrimaryNavigation({
       <div className="flex-1" />
       <SubscriptionUsage
         providers={providers}
+        activeHostId={activeHostId}
         onOpenUsageStats={onUsageStats}
       />
-      <button
-        className={cn("navigation-item", page === "settings" && "active")}
-        aria-label={t("nav.settings")}
-        aria-keyshortcuts={ariaShortcut(settingsShortcut)}
-        title={
+      <CloudAccountFooter
+        settingsActive={page === "settings"}
+        settingsAlert={settingsAlert}
+        settingsAlertLabel={t("settings.updatesAvailableDot")}
+        settingsLabel={t("nav.settings")}
+        settingsTitle={
           settingsShortcut
             ? `${t("nav.settings")} (${formatShortcut(settingsShortcut)})`
             : t("nav.settings")
         }
-        onClick={onSettings}
-        aria-current={page === "settings" ? "page" : undefined}
-      >
-        <NavIcon name="settings" />
-        <span>{t("nav.settings")}</span>
-        {settingsAlert && (
-          <span
-            className="navigation-item-dot"
-            aria-label={t("settings.updatesAvailableDot")}
-          />
-        )}
-      </button>
+        settingsShortcutAria={ariaShortcut(settingsShortcut)}
+        settingsIcon={<NavIcon name="settings" size={18} />}
+        onSettings={onSettings}
+        onOpenCloudSettings={onOpenCloudSettings}
+      />
       <div
         className="navigation-resize"
         role="separator"

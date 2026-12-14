@@ -250,6 +250,14 @@ export function AutomationSummaryStrip({
             )}
             <span>{t("automations.notify." + notifyPolicy)}</span>
           </span>
+          {plan.deliverToChannel && (
+            <>
+              <span className="automation-summary-muted" aria-hidden="true">
+                ·
+              </span>
+              <span>{t("automations.deliverToChannelBadge")}</span>
+            </>
+          )}
           {plan.workItem !== false && (
             <>
               <span className="automation-summary-muted" aria-hidden="true">

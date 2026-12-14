@@ -44,7 +44,7 @@ export function automationEnvironmentQuery(enabled = true, hostId = "local") {
         signal,
       ),
     enabled,
-    staleTime: 15_000,
+    staleTime: 5_000,
   });
 }
 
@@ -164,6 +164,15 @@ export function openMacPrivacySettings(
   );
 }
 
+export function openChromeBrowser(client: QueryClient = localQueryClient) {
+  return clientApi<{ opened: boolean }>(
+    client,
+    "/automation/open-chrome",
+    {},
+    "POST",
+  );
+}
+
 export function isCuaSetupBusy(phase?: CuaDriverSetup["phase"]): boolean {
   return (
     phase === "resolving" || phase === "installing" || phase === "cancelling"
@@ -195,6 +204,15 @@ export function runCuaDriverSetup(
     client,
     "/automation/cua/setup",
     { action },
+    "POST",
+  );
+}
+
+export function verifyCuaPermissions(client: QueryClient = localQueryClient) {
+  return clientApi<AutomationEnvironment>(
+    client,
+    "/automation/cua/verify-permissions",
+    {},
     "POST",
   );
 }

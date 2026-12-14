@@ -319,6 +319,8 @@ export const Dialogs = {
     y: number,
   ): Promise<string> =>
     invoke<string>("Dialogs.ShowContextMenu", items, x, y),
+  macAppBundlePath: (): Promise<string | null> =>
+    invoke<string | null>("Dialogs.MacAppBundlePath"),
   showItemInFolder: (path: string): Promise<void> =>
     invoke<void>("Dialogs.ShowItemInFolder", path),
   writeClipboard: (text: string, markup: string): Promise<void> =>

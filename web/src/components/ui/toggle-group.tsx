@@ -31,7 +31,6 @@ function ToggleGroup({
   orientation,
   required = false,
   style,
-  ref,
   children,
   ...props
 }: React.ComponentProps<typeof ToggleGroupPrimitive.Root> & {
@@ -43,110 +42,6 @@ function ToggleGroup({
   required?: boolean;
 }) {
   const effectiveSpacing = spacing ?? (variant === "segmented" ? 0 : 2);
-  const isSegmentedSingle = variant === "segmented" && props.type === "single";
-  const controlledValue = props.type === "single" ? props.value : undefined;
-  const rootRef = React.useRef<HTMLDivElement | null>(null);
-  const [indicator, setIndicator] = React.useState({
-    x: 0,
-    width: 0,
-    visible: false,
-    ready: false,
-    animate: false,
-  });
-
-  const setMergedRef = React.useCallback(
-    (node: HTMLDivElement | null) => {
-      rootRef.current = node;
-      if (typeof ref === "function") {
-        ref(node);
-      } else if (ref && "current" in ref) {
-        (ref as React.MutableRefObject<HTMLDivElement | null>).current = node;
-      }
-    },
-    [ref],
-  );
-
-  const measure = React.useCallback((animate: boolean) => {
-    const root = rootRef.current;
-    if (!root) return;
-    const active = root.querySelector<HTMLElement>(
-      '[data-slot="toggle-group-item"][data-state="on"]',
-    );
-    if (!active) {
-      setIndicator((prev) =>
-        prev.visible ? { ...prev, visible: false } : prev,
-      );
-      return;
-    }
-    const rootRect = root.getBoundingClientRect();
-    const activeRect = active.getBoundingClientRect();
-    if (activeRect.width <= 0 || rootRect.width <= 0) return;
-    const x =
-      Math.round(
-        (activeRect.left - rootRect.left + root.scrollLeft - root.clientLeft) *
-          100,
-      ) / 100;
-    const width = Math.round(activeRect.width * 100) / 100;
-    setIndicator((prev) => {
-      if (prev.ready && prev.visible && prev.x === x && prev.width === width) {
-        return prev;
-      }
-      return {
-        x,
-        width,
-        visible: true,
-        ready: true,
-        animate: prev.ready && prev.visible && animate,
-      };
-    });
-  }, []);
-
-  React.useLayoutEffect(() => {
-    if (!isSegmentedSingle) return;
-    measure(true);
-  }, [isSegmentedSingle, controlledValue, measure]);
-
-  React.useEffect(() => {
-    if (!isSegmentedSingle) return;
-    const root = rootRef.current;
-    if (!root) return;
-
-    const mutationObserver = new MutationObserver(() => {
-      measure(true);
-    });
-    mutationObserver.observe(root, {
-      attributes: true,
-      subtree: true,
-      attributeFilter: ["data-state"],
-    });
-
-    const resizeObserver =
-      typeof ResizeObserver !== "undefined"
-        ? new ResizeObserver(() => measure(false))
-        : null;
-    if (resizeObserver) {
-      resizeObserver.observe(root);
-      for (const item of root.querySelectorAll<HTMLElement>(
-        '[data-slot="toggle-group-item"]',
-      )) {
-        resizeObserver.observe(item);
-      }
-    }
-
-    let cancelled = false;
-    if (typeof document !== "undefined" && document.fonts?.ready) {
-      void document.fonts.ready.then(() => {
-        if (!cancelled) measure(false);
-      });
-    }
-
-    return () => {
-      cancelled = true;
-      mutationObserver.disconnect();
-      resizeObserver?.disconnect();
-    };
-  }, [isSegmentedSingle, measure, children]);
-
   const rootProps: React.ComponentProps<typeof ToggleGroupPrimitive.Root> =
     props.type === "single" && required && props.onValueChange
       ? {
@@ -159,14 +54,10 @@ function ToggleGroup({
 
   return (
     <ToggleGroupPrimitive.Root
-      ref={setMergedRef}
       data-slot="toggle-group"
       data-variant={variant}
       data-size={size}
       data-spacing={effectiveSpacing}
-      data-indicator-ready={
-        isSegmentedSingle ? String(indicator.ready) : undefined
-      }
       orientation={orientation}
       data-orientation={orientation ?? "horizontal"}
       style={{ ...style, "--gap": effectiveSpacing } as React.CSSProperties}
@@ -176,18 +67,6 @@ function ToggleGroup({
       )}
       {...rootProps}
     >
-      {isSegmentedSingle && indicator.ready && (
-        <span
-          aria-hidden="true"
-          data-slot="toggle-group-indicator"
-          data-animate={indicator.animate ? "true" : "false"}
-          data-visible={indicator.visible ? "true" : "false"}
-          style={{
-            width: `${indicator.width}px`,
-            transform: `translate3d(${indicator.x}px, 0, 0)`,
-          }}
-        />
-      )}
       <ToggleGroupContext.Provider
         value={{
           variant,

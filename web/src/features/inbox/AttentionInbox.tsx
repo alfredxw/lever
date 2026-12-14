@@ -1,16 +1,20 @@
-import { useEffect, useMemo, useState } from "react";
-import { useMutation, useQuery } from "@tanstack/react-query";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useMutation } from "@tanstack/react-query";
 import {
-  ArrowLeft,
+  ArrowUpRight,
+  Brain,
   Check,
-  ChevronDown,
-  ChevronRight,
-  CircleCheck,
-  ExternalLink,
+  Clock,
   Inbox,
   Laptop,
   LoaderCircle,
   Lock,
+  MessageSquare,
+  Play,
+  RotateCcw,
+  SendHorizontal,
+  Sparkles,
+  SquareKanban,
   Terminal,
   X,
 } from "lucide-react";
@@ -23,14 +27,16 @@ import {
   type HostId,
 } from "@/api/hostContext";
 import type {
+  Agent,
   Answer,
+  Issue,
+  IssueUpdate,
   Run,
   ScriptDecision,
   ScriptDecisionAnswer,
   ScriptDecisionOption,
-  SessionRuns,
+  SendInput,
 } from "@/api/types.gen";
-import { ErrorNotice } from "@/components/common";
 import { Button } from "@/components/ui/button";
 import {
   Empty,
@@ -38,6 +44,7 @@ import {
   EmptyMedia,
   EmptyTitle,
 } from "@/components/ui/empty";
+import { Input } from "@/components/ui/input";
 import {
   Item,
   ItemActions,
@@ -50,18 +57,54 @@ import {
 } from "@/components/ui/item";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { AgentAvatar } from "@/features/agents/AgentAvatar";
-import { hasQuestionDraft } from "@/features/chat/questionDraft";
+import { automationPath } from "@/features/automations/automationsQuery";
 import { RequestCard } from "@/features/chat/RequestCard";
 import {
+  computeSnoozePresetUntil,
+  formatSnoozeUntilLabel,
+} from "@/features/tasks/taskTriageLogic";
+import { AgentMemoryModal } from "./AgentMemoryModal";
+import {
+  AutomationDecisionContext,
+  BlockerDecisionContext,
+  useLiveSessionTurnContext,
+  WorkItemDecisionContext,
+} from "./CardDecisionContext";
+import type { LiveTurnPhase } from "./decisionContextModel";
+import { dispatchRejectTuningTurn } from "./rejectTuning";
+import {
   formatWaitDuration,
+  type AttentionDomain,
+  type AttentionDomainCounts,
   type AttentionItem,
-  type AttentionItemKind,
   type ResolvedAttentionEntry,
+  type SecretaryAgentMatch,
 } from "./attentionModel";
 import "./attentionInbox.css";
 
-type InboxViewTab = "pending" | "done";
-type KindFilter = "all" | AttentionItemKind;
+type DomainFilter = "all" | AttentionDomain;
+type StatusTab = "pending" | "snoozed" | "done";
+type GroupMode = "agent" | "domain" | "timeline";
+type LayoutMode = "split" | "chatOnly";
+
+export interface InboxOriginTarget {
+  hostId: HostId;
+  nodeId?: string;
+  agentId?: string;
+  agent?: Agent;
+  agentName: string;
+  topicTitle: string;
+  chatId?: string;
+  sessionId?: string;
+  topicId?: string;
+  online: boolean;
+  canControl: boolean;
+}
+
+const SPLIT_RATIO_STORAGE_KEY = "lever:inbox:splitRatio";
+const DEFAULT_LEFT_RATIO = 0.48;
+const MIN_LEFT_RATIO = 0.34;
+const MAX_LEFT_RATIO = 0.66;
 
 function isEditableTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
@@ -81,118 +124,6 @@ function summarizeAnswer(
     return `${t("attentionInbox.receiptAnswered")} ${answers.join(" · ")}`;
   }
   return t("attentionInbox.receiptAllowed");
-}
-
-function extractRecentContextMessages(
-  runs: readonly Run[] | undefined,
-  agentName: string,
-  userLabel: string,
-): Array<{ role: "user" | "assistant"; author: string; text: string }> {
-  if (!runs?.length) return [];
-  const out: Array<{ role: "user" | "assistant"; author: string; text: string }> =
-    [];
-  const recent = runs.filter((r) => !r.superseded).slice(-3);
-  for (const run of recent) {
-    const prompt = run.input?.trim();
-    if (prompt) {
-      out.push({
-        role: "user",
-        author: userLabel,
-        text: prompt.length > 360 ? `${prompt.slice(0, 360)}…` : prompt,
-      });
-    }
-    const assistantText = (run.items ?? [])
-      .filter((it) => it.kind === "text" && it.text?.trim())
-      .map((it) => it.text.trim())
-      .join("\n")
-      .trim();
-    if (assistantText) {
-      out.push({
-        role: "assistant",
-        author: agentName,
-        text:
-          assistantText.length > 420
-            ? `${assistantText.slice(0, 420)}…`
-            : assistantText,
-      });
-    }
-  }
-  return out.slice(-4);
-}
-
-function ConversationContextDrawer({
-  item,
-  open,
-  onToggle,
-}: {
-  item: AttentionItem;
-  open: boolean;
-  onToggle: () => void;
-}) {
-  const { t } = useTranslation();
-  const host = useHost();
-  const canLoad = Boolean(item.sessionId && item.online);
-  const runsQuery = useQuery({
-    queryKey: ["attention-context", host.id, item.sessionId ?? ""],
-    queryFn: () =>
-      host.api<SessionRuns>(
-        `/sessions/${encodeURIComponent(item.sessionId!)}/runs?limit=4&toolOutput=lazy`,
-      ),
-    enabled: open && canLoad,
-    staleTime: 15_000,
-    retry: false,
-  });
-
-  if (!item.sessionId) return null;
-
-  const messages = extractRecentContextMessages(
-    runsQuery.data?.runs,
-    item.agentName,
-    t("attentionInbox.you"),
-  );
-
-  return (
-    <div className="attention-context-box">
-      <button
-        type="button"
-        className="attention-context-trigger"
-        aria-expanded={open}
-        onClick={onToggle}
-      >
-        {open ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
-        <span>{t("attentionInbox.recentContext")}</span>
-      </button>
-      {open && (
-        <div className="attention-context-thread">
-          {runsQuery.isPending ? (
-            <div className="flex items-center gap-2 text-xs text-muted-foreground">
-              <LoaderCircle className="size-3.5 animate-spin motion-reduce:animate-none" />
-              <span>{t("common.loading")}</span>
-            </div>
-          ) : runsQuery.error ? (
-            <ErrorNotice error={runsQuery.error} />
-          ) : messages.length === 0 ? (
-            <span className="text-xs text-muted-foreground">
-              {t("attentionInbox.noContext")}
-            </span>
-          ) : (
-            messages.map((msg, idx) => (
-              <div
-                key={`${msg.role}-${idx}`}
-                className="attention-context-msg"
-                data-role={msg.role}
-              >
-                <span className="attention-context-role">{msg.author}</span>
-                <span className="whitespace-pre-wrap break-words">
-                  {msg.text}
-                </span>
-              </div>
-            ))
-          )}
-        </div>
-      )}
-    </div>
-  );
 }
 
 function ScriptDecisionDetailCard({
@@ -255,7 +186,7 @@ function ScriptDecisionDetailCard({
   return (
     <Item
       variant="outline"
-      className="request-card bg-(--panel-background)"
+      className="request-card bg-background"
       data-kind="script"
       role="group"
       aria-label={decision.title}
@@ -274,7 +205,7 @@ function ScriptDecisionDetailCard({
       </ItemHeader>
       <ItemContent className="min-w-0 basis-full">
         {decision.body && (
-          <div className="whitespace-pre-wrap break-words rounded-md border border-border bg-background p-3 text-xs leading-relaxed text-foreground">
+          <div className="whitespace-pre-wrap break-words rounded-md border border-border bg-(--panel-background) p-3 text-xs leading-relaxed text-foreground">
             {decision.body}
           </div>
         )}
@@ -393,24 +324,927 @@ function ScriptDecisionDetailCard({
   );
 }
 
+function pillInfoForItem(
+  item: AttentionItem,
+  t: (key: string) => string,
+  livePhase?: LiveTurnPhase,
+): {
+  label: string;
+  tone?: "attention" | "danger" | "positive";
+  pulsing?: boolean;
+} {
+  if (item.kind === "approval") {
+    return { label: t("attentionInbox.kind.approval"), tone: "attention" };
+  }
+  if (item.kind === "question") {
+    return { label: t("attentionInbox.kind.question"), tone: "attention" };
+  }
+  if (item.kind === "script") {
+    return { label: t("attentionInbox.kind.script"), tone: "attention" };
+  }
+  if (livePhase === "executing" || livePhase === "executing_followup") {
+    return {
+      label: t("attentionInbox.kind.liveExecuting"),
+      tone: "attention",
+      pulsing: true,
+    };
+  }
+  if (livePhase === "followup_failed") {
+    return {
+      label: t("attentionInbox.kind.liveFollowUpFailed"),
+      tone: "danger",
+    };
+  }
+  if (livePhase === "followup_completed") {
+    return {
+      label: t("attentionInbox.kind.liveFollowUpDone"),
+      tone: "positive",
+    };
+  }
+  if (item.kind === "automation_run") {
+    const status = item.effectiveStatus || item.automationRun?.status;
+    if (status === "failed") {
+      return {
+        label: t("attentionInbox.kind.automationFailed"),
+        tone: "danger",
+      };
+    }
+    if (item.topicUpdated) {
+      return {
+        label: t("attentionInbox.kind.automationUpdated"),
+        tone: "positive",
+      };
+    }
+    return { label: t("attentionInbox.kind.automation"), tone: "positive" };
+  }
+  switch (item.workReason) {
+    case "deadline":
+      return { label: t("attentionInbox.kind.workDeadline"), tone: "danger" };
+    case "review":
+      return { label: t("attentionInbox.kind.workReview"), tone: "positive" };
+    case "attention":
+      return {
+        label: t("attentionInbox.kind.workAttention"),
+        tone: "attention",
+      };
+    case "snoozed_ended":
+      return {
+        label: t("attentionInbox.kind.workWakeup"),
+        tone: "attention",
+      };
+    default:
+      return { label: t("attentionInbox.kind.workTriage") };
+  }
+}
+
+function acceptLabelForItem(
+  item: AttentionItem,
+  t: (key: string, opts?: Record<string, unknown>) => string,
+): string {
+  if (item.kind === "work_item") {
+    if (item.workReason === "review") return t("attentionInbox.actionApproveWork");
+    if (item.workReason === "triage") return t("attentionInbox.actionAcceptBoard");
+    return t("attentionInbox.actionAccept");
+  }
+  if (item.kind === "automation_run") {
+    const status = item.effectiveStatus || item.automationRun?.status;
+    if (status === "failed") {
+      return t("attentionInbox.actionAcknowledge");
+    }
+    const linkedCount = item.linkedIssues?.length ?? 0;
+    if (linkedCount > 0) {
+      return t("attentionInbox.actionAcceptCount", { count: linkedCount });
+    }
+  }
+  return t("attentionInbox.actionAccept");
+}
+
+function DecisionStreamCard({
+  item,
+  showAgentBadge,
+  isSnoozed,
+  isReferenced,
+  pendingInlineText,
+  nowMs,
+  zh,
+  locale,
+  secretaryAgentId,
+  onResolved,
+  onInlineReplySent,
+  onSnoozeLocal,
+  onUnsnoozeLocal,
+  onAskLever,
+  onPeekOrigin,
+  onOpenWorks,
+  onOpenAutomation,
+}: {
+  item: AttentionItem;
+  showAgentBadge: boolean;
+  isSnoozed: boolean;
+  isReferenced: boolean;
+  pendingInlineText?: string;
+  nowMs: number;
+  zh: boolean;
+  locale: string;
+  secretaryAgentId?: string;
+  onResolved: (item: AttentionItem, summary: string, tuneDetail?: string) => void;
+  onInlineReplySent?: (item: AttentionItem, sentText: string) => void;
+  onSnoozeLocal?: (itemId: string, untilMs: number) => void;
+  onUnsnoozeLocal?: (itemId: string) => void;
+  onAskLever: (item: AttentionItem, liveText?: string) => void;
+  onPeekOrigin: (item: AttentionItem) => void;
+  onOpenWorks?: (issueId: string, hostId?: HostId) => void;
+  onOpenAutomation?: (automationId: string, hostId?: HostId) => void;
+}) {
+  const { t } = useTranslation();
+  const host = useHost();
+  const [rejectOpen, setRejectOpen] = useState(false);
+  const [rejectDraft, setRejectDraft] = useState("");
+  const [inlineDraft, setInlineDraft] = useState("");
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+
+  const liveState = useLiveSessionTurnContext(item, pendingInlineText);
+  const livePhase = liveState.live.phase;
+  const isLiveExecuting =
+    livePhase === "executing" || livePhase === "executing_followup";
+  const isLiveFollowUpDone = livePhase === "followup_completed";
+  const isLiveFollowUpFailed = livePhase === "followup_failed";
+
+  const canAct = item.online && item.canControl;
+  const pill = pillInfoForItem(item, t, livePhase);
+  const waitText = formatWaitDuration(
+    (liveState.live.activityAt ? Date.parse(liveState.live.activityAt) : 0) ||
+      item.createdAtMs,
+    nowMs,
+    zh,
+  );
+
+  const invalidateDomainQueries = () => {
+    void host.client.invalidateQueries({ queryKey: ["overview"] });
+    if (item.sessionId) {
+      void host.client.invalidateQueries({
+        queryKey: ["attention-decision-context", item.sessionId],
+      });
+    }
+    if (item.kind === "automation_run") {
+      void host.client.invalidateQueries({ queryKey: ["automation-runs"] });
+      void host.client.invalidateQueries({ queryKey: ["issues"] });
+    } else if (item.kind === "work_item") {
+      void host.client.invalidateQueries({ queryKey: ["issues"] });
+    }
+  };
+
+  const handleAccept = async () => {
+    if (!canAct || busyAction) return;
+    setBusyAction("accept");
+    try {
+      if (item.kind === "work_item" && item.issue) {
+        const patch: IssueUpdate =
+          item.workReason === "review"
+            ? { done: true }
+            : { action: "accept", snoozedUntil: 0 };
+        await host.api<Issue>(
+          `/tasks/issues/${encodeURIComponent(item.issue.id)}`,
+          patch,
+          "PATCH",
+        );
+        invalidateDomainQueries();
+        const summary =
+          item.workReason === "review"
+            ? t("attentionInbox.receiptWorkDone")
+            : t("attentionInbox.receiptWorkAccepted");
+        toast.success(summary);
+        onResolved(item, summary);
+      } else if (item.kind === "automation_run" && item.automationRun) {
+        const linkedIds = item.automationRun.workItemIds ?? [];
+        if (linkedIds.length > 0) {
+          await Promise.allSettled(
+            linkedIds.map((id) =>
+              host.api<Issue>(
+                `/tasks/issues/${encodeURIComponent(id)}`,
+                { action: "accept" } satisfies IssueUpdate,
+                "PATCH",
+              ),
+            ),
+          );
+        }
+        await host.api(
+          `/tasks/automation-runs/${encodeURIComponent(item.automationRun.id)}`,
+          { done: true },
+          "PATCH",
+        );
+        onUnsnoozeLocal?.(item.id);
+        invalidateDomainQueries();
+        const summary =
+          linkedIds.length > 0
+            ? t("attentionInbox.receiptAutoAcceptedLinked", {
+                count: linkedIds.length,
+              })
+            : t("attentionInbox.receiptMarkedHandled");
+        toast.success(summary);
+        onResolved(item, summary);
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleInlineReply = async () => {
+    const trimmed = inlineDraft.trim();
+    if (!canAct || busyAction || !trimmed || !item.chatId) return;
+    setBusyAction("reply");
+    try {
+      const isTopicReply = Boolean(item.sessionId && item.topicId);
+      const input: SendInput = {
+        commandId: `inbox-reply:${crypto.randomUUID()}`,
+        chatId: item.chatId,
+        ...(item.agentId ? { agentId: item.agentId } : {}),
+        text: trimmed,
+        operation: isTopicReply ? "reply" : "main",
+        delivery: "queue",
+        ...(isTopicReply && item.sessionId ? { sessionId: item.sessionId } : {}),
+      };
+      await host.api<Run>("/messages", input, "POST");
+      setInlineDraft("");
+      onInlineReplySent?.(item, trimmed);
+      invalidateDomainQueries();
+      if (item.sessionId) {
+        void host.client.invalidateQueries({
+          queryKey: ["session", item.sessionId],
+        });
+      }
+      void host.client.invalidateQueries({ queryKey: ["chat", item.chatId] });
+      toast.success(t("attentionInbox.inlineReplySentToast"));
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleRerunAutomation = async () => {
+    if (!canAct || busyAction || !item.automationPlan) return;
+    setBusyAction("rerun");
+    try {
+      await host.api(
+        `${automationPath}/${encodeURIComponent(item.automationPlan.id)}/run`,
+        {
+          commandId: crypto.randomUUID(),
+          ...(item.automationRun?.targetId
+            ? { targetId: item.automationRun.targetId }
+            : {}),
+        },
+        "POST",
+      );
+      invalidateDomainQueries();
+      toast.success(t("attentionInbox.rerunStartedToast"));
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleConfirmReject = async () => {
+    if (!canAct || busyAction) return;
+    const feedback = rejectDraft.trim();
+    setBusyAction("reject");
+    try {
+      if (item.kind === "work_item" && item.issue) {
+        await host.api<Issue>(
+          `/tasks/issues/${encodeURIComponent(item.issue.id)}`,
+          { archived: true } satisfies IssueUpdate,
+          "PATCH",
+        );
+      } else if (item.kind === "automation_run" && item.automationRun) {
+        await host.api(
+          `/tasks/automation-runs/${encodeURIComponent(item.automationRun.id)}`,
+          { done: true },
+          "PATCH",
+        );
+        onUnsnoozeLocal?.(item.id);
+      }
+
+      let tuneDetail: string | undefined;
+      if (feedback) {
+        const dispatched = await dispatchRejectTuningTurn({
+          host,
+          item,
+          feedback,
+          fallbackAgentId: secretaryAgentId,
+          zh,
+        });
+        if (dispatched.sent) {
+          tuneDetail = t("attentionInbox.rejectTuneDispatched", {
+            name: item.agentName,
+            feedback,
+          });
+        }
+      }
+
+      invalidateDomainQueries();
+      setRejectOpen(false);
+      setRejectDraft("");
+      toast.success(
+        tuneDetail
+          ? t("attentionInbox.rejectTuneToast", { name: item.agentName })
+          : t("attentionInbox.receiptRejected"),
+      );
+      onResolved(item, t("attentionInbox.receiptRejected"), tuneDetail);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleSnooze = async () => {
+    if (!canAct || busyAction) return;
+    const untilMs = computeSnoozePresetUntil("tomorrow", Date.now());
+    setBusyAction("snooze");
+    try {
+      if (item.kind === "work_item" && item.issue) {
+        await host.api<Issue>(
+          `/tasks/issues/${encodeURIComponent(item.issue.id)}`,
+          { snoozedUntil: untilMs } satisfies IssueUpdate,
+          "PATCH",
+        );
+        invalidateDomainQueries();
+      } else if (item.kind === "automation_run") {
+        onSnoozeLocal?.(item.id, untilMs);
+      }
+      toast.success(t("attentionInbox.snoozedTomorrowToast"));
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleUnsnooze = async () => {
+    if (!canAct || busyAction) return;
+    setBusyAction("unsnooze");
+    try {
+      if (item.kind === "work_item" && item.issue) {
+        await host.api<Issue>(
+          `/tasks/issues/${encodeURIComponent(item.issue.id)}`,
+          { snoozedUntil: 0 } satisfies IssueUpdate,
+          "PATCH",
+        );
+        invalidateDomainQueries();
+      } else {
+        onUnsnoozeLocal?.(item.id);
+      }
+      toast.success(t("attentionInbox.unsnoozedToast"));
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleCloseQuietly = async () => {
+    if (!canAct || busyAction) return;
+    setBusyAction("close");
+    try {
+      if (item.kind === "work_item" && item.issue) {
+        const patch: IssueUpdate =
+          item.workReason === "triage" ? { archived: true } : { done: true };
+        await host.api<Issue>(
+          `/tasks/issues/${encodeURIComponent(item.issue.id)}`,
+          patch,
+          "PATCH",
+        );
+      } else if (item.kind === "automation_run" && item.automationRun) {
+        await host.api(
+          `/tasks/automation-runs/${encodeURIComponent(item.automationRun.id)}`,
+          { done: true },
+          "PATCH",
+        );
+        onUnsnoozeLocal?.(item.id);
+      }
+      invalidateDomainQueries();
+      toast.success(t("attentionInbox.receiptClosed"));
+      onResolved(item, t("attentionInbox.receiptClosed"));
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const hasOriginTarget = Boolean(item.chatId || item.sessionId || item.agentId);
+  const rejectCues = [
+    t("attentionInbox.rejectCueLowValue"),
+    t("attentionInbox.rejectCueLowerFreq"),
+    t("attentionInbox.rejectCueOnlyCritical"),
+  ];
+
+  const isRunningBlocker =
+    item.kind === "approval" ||
+    item.kind === "question" ||
+    item.kind === "script";
+  const linkedWorkCount = item.linkedIssues?.length ?? 0;
+  const isFailedAutomation =
+    item.kind === "automation_run" &&
+    ((item.effectiveStatus || item.automationRun?.status) === "failed" ||
+      isLiveFollowUpFailed);
+  const isPlainAutomationReport =
+    item.kind === "automation_run" &&
+    linkedWorkCount === 0 &&
+    !isFailedAutomation;
+  const canInlineReply =
+    !isRunningBlocker &&
+    !isSnoozed &&
+    canAct &&
+    !isLiveExecuting &&
+    Boolean(item.chatId) &&
+    (item.kind === "automation_run" ||
+      (item.kind === "work_item" && Boolean(item.sessionId)));
+
+  return (
+    <article
+      className="decision-card"
+      data-active-ref={isReferenced || undefined}
+      data-domain={item.domain}
+      data-live-phase={livePhase}
+    >
+      <div className="decision-card-head">
+        <div className="decision-card-meta">
+          {showAgentBadge && (
+            <>
+              {item.agent && <AgentAvatar agent={item.agent} size="xs" />}
+              <strong className="text-xs font-semibold text-foreground">
+                {item.agentName}
+              </strong>
+            </>
+          )}
+          <span className="decision-pill" data-tone={pill.tone}>
+            {pill.pulsing && (
+              <span className="decision-live-dot" aria-hidden="true" />
+            )}
+            <span>{pill.label}</span>
+          </span>
+          {item.sourceLabel && (
+            <span className="decision-card-source" title={item.sourceLabel}>
+              {item.sourceLabel}
+            </span>
+          )}
+          {item.isRemote && item.nodeName && (
+            <span className="decision-pill">
+              <Laptop className="size-3" />
+              <span>{item.nodeName}</span>
+            </span>
+          )}
+          {isSnoozed && item.snoozedUntil && item.snoozedUntil > nowMs && (
+            <span className="decision-pill">
+              <Clock className="size-3" />
+              <span>
+                {t("attentionInbox.snoozedUntil", {
+                  time: formatSnoozeUntilLabel(
+                    item.snoozedUntil,
+                    nowMs,
+                    {
+                      today: t("tasks.deadline.today"),
+                      tomorrow: t("tasks.deadline.tomorrow"),
+                    },
+                    locale,
+                  ),
+                })}
+              </span>
+            </span>
+          )}
+        </div>
+        {waitText && <span className="decision-card-time">{waitText}</span>}
+      </div>
+
+      {!canAct && (
+        <div className="flex items-center gap-1.5 rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs text-muted-foreground">
+          <Lock className="size-3.5 shrink-0" />
+          <span>
+            {!item.online
+              ? t("attentionInbox.offlineReadOnly")
+              : t("attentionInbox.readOnlyControl")}
+          </span>
+        </div>
+      )}
+
+      {item.request ? (
+        <div className="decision-rich-stack">
+          <BlockerDecisionContext
+            item={item}
+            liveState={liveState}
+            locale={locale}
+          />
+          <RequestCard
+            request={item.request}
+            disabled={!canAct}
+            onAnswered={(value) => {
+              onResolved(item, summarizeAnswer(value, t));
+            }}
+          />
+        </div>
+      ) : item.scriptDecision ? (
+        <ScriptDecisionDetailCard
+          decision={item.scriptDecision}
+          disabled={!canAct}
+          onResolved={(summary) => {
+            onResolved(item, summary);
+          }}
+        />
+      ) : item.kind === "automation_run" ? (
+        <AutomationDecisionContext
+          item={item}
+          liveState={liveState}
+          locale={locale}
+          onOpenWorks={onOpenWorks}
+        />
+      ) : (
+        <WorkItemDecisionContext
+          item={item}
+          liveState={liveState}
+          nowMs={nowMs}
+          zh={zh}
+          locale={locale}
+        />
+      )}
+
+      {canInlineReply && (
+        <div className="decision-quick-reply">
+          <input
+            type="text"
+            value={inlineDraft}
+            onChange={(event) => setInlineDraft(event.target.value)}
+            placeholder={t("attentionInbox.inlineReplyPlaceholder")}
+            aria-label={t("attentionInbox.inlineReplyPlaceholder")}
+            disabled={busyAction !== null}
+            className="decision-quick-reply-input"
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+                event.preventDefault();
+                void handleInlineReply();
+              }
+            }}
+          />
+          <Button
+            type="button"
+            size="xs"
+            variant="default"
+            className="shrink-0"
+            disabled={busyAction !== null || !inlineDraft.trim()}
+            onClick={() => void handleInlineReply()}
+          >
+            {busyAction === "reply" ? (
+              <LoaderCircle className="size-3 animate-spin motion-reduce:animate-none" />
+            ) : (
+              <SendHorizontal className="size-3" />
+            )}
+            <span>{t("attentionInbox.inlineReplySend")}</span>
+          </Button>
+        </div>
+      )}
+
+      <div className="decision-card-footer">
+        <div className="decision-card-actions">
+          {!isRunningBlocker && isSnoozed && (
+            <>
+              <Button
+                type="button"
+                size="xs"
+                variant="default"
+                disabled={!canAct || busyAction !== null}
+                onClick={() => void handleUnsnooze()}
+              >
+                <RotateCcw className="size-3" />
+                <span>{t("attentionInbox.actionUnsnooze")}</span>
+              </Button>
+              <Button
+                type="button"
+                size="xs"
+                variant="ghost"
+                disabled={!canAct || busyAction !== null}
+                onClick={() => void handleCloseQuietly()}
+              >
+                <span>{t("attentionInbox.actionClose")}</span>
+              </Button>
+            </>
+          )}
+
+          {!isRunningBlocker && !isSnoozed && isLiveExecuting && (
+            <span className="text-xs text-muted-foreground">
+              {t("attentionInbox.liveExecutingLocked")}
+            </span>
+          )}
+
+          {!isRunningBlocker && !isSnoozed && !isLiveExecuting && (
+            <>
+              {isPlainAutomationReport ? (
+                <>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant={isLiveFollowUpDone ? "default" : "outline"}
+                    disabled={!canAct || busyAction !== null}
+                    onClick={() => void handleAccept()}
+                  >
+                    {busyAction === "accept" ? (
+                      <LoaderCircle className="size-3 animate-spin motion-reduce:animate-none" />
+                    ) : (
+                      <Check className="size-3" />
+                    )}
+                    <span>
+                      {isLiveFollowUpDone
+                        ? t("attentionInbox.actionDismissDone")
+                        : t("attentionInbox.actionMarkHandled")}
+                    </span>
+                  </Button>
+                  {!isLiveFollowUpDone && (
+                    <>
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        disabled={!canAct || busyAction !== null}
+                        onClick={() => {
+                          setRejectOpen((prev) => !prev);
+                          setRejectDraft("");
+                        }}
+                      >
+                        <X className="size-3" />
+                        <span>{t("attentionInbox.actionReject")}</span>
+                      </Button>
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="ghost"
+                        disabled={!canAct || busyAction !== null}
+                        onClick={() => void handleSnooze()}
+                      >
+                        <Clock className="size-3" />
+                        <span>{t("attentionInbox.actionSnooze")}</span>
+                      </Button>
+                    </>
+                  )}
+                </>
+              ) : isFailedAutomation ? (
+                <>
+                  {item.automationPlan && (
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="default"
+                      disabled={!canAct || busyAction !== null}
+                      onClick={() => void handleRerunAutomation()}
+                    >
+                      {busyAction === "rerun" ? (
+                        <LoaderCircle className="size-3 animate-spin motion-reduce:animate-none" />
+                      ) : (
+                        <Play className="size-3" />
+                      )}
+                      <span>{t("attentionInbox.actionRerun")}</span>
+                    </Button>
+                  )}
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant={item.automationPlan ? "outline" : "default"}
+                    disabled={!canAct || busyAction !== null}
+                    onClick={() => void handleAccept()}
+                  >
+                    {busyAction === "accept" ? (
+                      <LoaderCircle className="size-3 animate-spin motion-reduce:animate-none" />
+                    ) : (
+                      <Check className="size-3" />
+                    )}
+                    <span>{t("attentionInbox.actionAcknowledge")}</span>
+                  </Button>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    disabled={!canAct || busyAction !== null}
+                    onClick={() => {
+                      setRejectOpen((prev) => !prev);
+                      setRejectDraft("");
+                    }}
+                  >
+                    <X className="size-3" />
+                    <span>{t("attentionInbox.actionReject")}</span>
+                  </Button>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    disabled={!canAct || busyAction !== null}
+                    onClick={() => void handleSnooze()}
+                  >
+                    <Clock className="size-3" />
+                    <span>{t("attentionInbox.actionSnooze")}</span>
+                  </Button>
+                </>
+              ) : (
+                <>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="default"
+                    disabled={!canAct || busyAction !== null}
+                    onClick={() => void handleAccept()}
+                  >
+                    {busyAction === "accept" ? (
+                      <LoaderCircle className="size-3 animate-spin motion-reduce:animate-none" />
+                    ) : (
+                      <Check className="size-3" />
+                    )}
+                    <span>{acceptLabelForItem(item, t)}</span>
+                  </Button>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    disabled={!canAct || busyAction !== null}
+                    onClick={() => {
+                      setRejectOpen((prev) => !prev);
+                      setRejectDraft("");
+                    }}
+                  >
+                    <X className="size-3" />
+                    <span>{t("attentionInbox.actionReject")}</span>
+                  </Button>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="secondary"
+                    disabled={!canAct || busyAction !== null}
+                    onClick={() => void handleSnooze()}
+                  >
+                    <Clock className="size-3" />
+                    <span>{t("attentionInbox.actionSnooze")}</span>
+                  </Button>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    disabled={!canAct || busyAction !== null}
+                    onClick={() => void handleCloseQuietly()}
+                  >
+                    <span>{t("attentionInbox.actionClose")}</span>
+                  </Button>
+                </>
+              )}
+            </>
+          )}
+        </div>
+
+        <div className="decision-card-actions">
+          {item.kind === "work_item" && item.issue && onOpenWorks && (
+            <Button
+              type="button"
+              size="xs"
+              variant="ghost"
+              onClick={() => onOpenWorks(item.issue!.id, item.hostId)}
+            >
+              <SquareKanban className="size-3" />
+              <span>{t("attentionInbox.openInWorks")}</span>
+            </Button>
+          )}
+          {item.kind === "automation_run" &&
+            item.automationPlan &&
+            onOpenAutomation && (
+              <Button
+                type="button"
+                size="xs"
+                variant="ghost"
+                onClick={() =>
+                  onOpenAutomation(item.automationPlan!.id, item.hostId)
+                }
+              >
+                <ArrowUpRight className="size-3" />
+                <span>{t("attentionInbox.openAutomationPlan")}</span>
+              </Button>
+            )}
+          <Button
+            type="button"
+            size="xs"
+            variant="secondary"
+            onClick={() => onAskLever(item, liveState.live.latestReply)}
+          >
+            <Sparkles className="size-3" />
+            <span>{t("attentionInbox.askLever")}</span>
+          </Button>
+          {hasOriginTarget && (
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              onClick={() => onPeekOrigin(item)}
+            >
+              <MessageSquare className="size-3" />
+              <span>{t("attentionInbox.originSession")}</span>
+            </Button>
+          )}
+        </div>
+      </div>
+
+      {rejectOpen && !isRunningBlocker && !isSnoozed && !isLiveExecuting && (
+        <div className="reject-tune-panel">
+          <div className="reject-tune-title">
+            {t("attentionInbox.rejectTunePrompt", { name: item.agentName })}
+          </div>
+          <div className="reject-tune-chips">
+            {rejectCues.map((cue) => (
+              <button
+                key={cue}
+                type="button"
+                className="secretary-chip-btn"
+                onClick={() => setRejectDraft(cue)}
+              >
+                {cue}
+              </button>
+            ))}
+          </div>
+          <div className="flex items-center gap-2">
+            <Input
+              value={rejectDraft}
+              onChange={(event) => setRejectDraft(event.target.value)}
+              placeholder={t("attentionInbox.rejectTunePlaceholder")}
+              className="h-8 text-xs"
+              onKeyDown={(event) => {
+                if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+                  event.preventDefault();
+                  void handleConfirmReject();
+                }
+              }}
+            />
+            <Button
+              type="button"
+              size="sm"
+              className="h-8 shrink-0"
+              disabled={!canAct || busyAction !== null}
+              onClick={() => void handleConfirmReject()}
+            >
+              {busyAction === "reject" && (
+                <LoaderCircle className="size-3.5 animate-spin motion-reduce:animate-none" />
+              )}
+              <span>{t("attentionInbox.confirmReject")}</span>
+            </Button>
+          </div>
+        </div>
+      )}
+    </article>
+  );
+}
+
 export function AttentionInbox({
   items,
+  snoozedItems = [],
+  activeSessionKeys,
+  domainCounts,
+  secretary,
   resolved,
   focusHostId,
   focusRequestId,
   focusAgentId,
+  focusDomain,
   focusNonce = 0,
   onRecordResolved,
+  onSnoozeLocal,
+  onUnsnoozeLocal,
+  onMarkTopicRead,
+  onAskSecretary,
+  renderRightSession,
   onClose,
   onOpenConversation,
+  onOpenWorks,
+  onOpenAutomation,
 }: {
   items: AttentionItem[];
+  snoozedItems?: AttentionItem[];
+  activeSessionKeys?: ReadonlySet<string>;
+  domainCounts?: AttentionDomainCounts;
+  secretary?: SecretaryAgentMatch;
   resolved: ResolvedAttentionEntry[];
   focusHostId?: HostId;
   focusRequestId?: string;
   focusAgentId?: string;
+  focusDomain?: AttentionDomain;
   focusNonce?: number;
   onRecordResolved: (entry: ResolvedAttentionEntry) => void;
+  onSnoozeLocal?: (itemId: string, untilMs: number) => void;
+  onUnsnoozeLocal?: (itemId: string) => void;
+  onMarkTopicRead?: (
+    hostId: HostId,
+    sessionId: string,
+    unreadSequence: number,
+  ) => void;
+  onAskSecretary?: (item: AttentionItem, liveText?: string) => void;
+  renderRightSession?: (ctx: {
+    mode: "lever" | "originTopic";
+    layoutMode: LayoutMode;
+    originTarget?: InboxOriginTarget;
+  }) => ReactNode;
   onClose: () => void;
   onOpenConversation: (item: {
     hostId?: HostId;
@@ -419,30 +1253,80 @@ export function AttentionInbox({
     chatId?: string;
     topicId?: string;
   }) => void;
+  onOpenWorks?: (issueId: string, hostId?: HostId) => void;
+  onOpenAutomation?: (automationId: string, hostId?: HostId) => void;
 }) {
   const { t, i18n } = useTranslation();
   const registry = useHostRegistry();
-  const resolveHost = (hostId?: HostId, nodeId?: string) =>
-    (hostId ? registry.getHost(hostId) : undefined) ??
-    (nodeId ? registry.getHost(nodeId) : undefined) ??
-    registry.defaultHost;
   const zh = i18n.language.toLowerCase().startsWith("zh");
-  const [tab, setTab] = useState<InboxViewTab>("pending");
-  const [kindFilter, setKindFilter] = useState<KindFilter>("all");
-  const [selectedId, setSelectedId] = useState<string>();
-  const [openContexts, setOpenContexts] = useState<Set<string>>(
-    () => new Set(),
-  );
+
+  const [domainFilter, setDomainFilter] = useState<DomainFilter>("all");
+  const [statusTab, setStatusTab] = useState<StatusTab>("pending");
+  const [groupMode, setGroupMode] = useState<GroupMode>("agent");
+  const [layoutMode, setLayoutMode] = useState<LayoutMode>("split");
+  const [rightMode, setRightMode] = useState<"lever" | "originTopic">("lever");
+  const [activeRefId, setActiveRefId] = useState<string | null>(null);
+  const [originTarget, setOriginTarget] = useState<
+    InboxOriginTarget | undefined
+  >(undefined);
+  const [memoryModal, setMemoryModal] = useState<{
+    hostId: HostId;
+    agent: Agent;
+    readOnly: boolean;
+  } | null>(null);
+  const [inlineTracked, setInlineTracked] = useState<
+    Record<
+      string,
+      {
+        item: AttentionItem;
+        sentText: string;
+        sentAtMs: number;
+        sawActive: boolean;
+      }
+    >
+  >({});
   const [nowMs, setNowMs] = useState(Date.now);
+
+  const splitContainerRef = useRef<HTMLDivElement | null>(null);
+  const [leftRatio, setLeftRatio] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem(SPLIT_RATIO_STORAGE_KEY));
+      if (Number.isFinite(saved) && saved >= MIN_LEFT_RATIO && saved <= MAX_LEFT_RATIO) {
+        return saved;
+      }
+    } catch {
+      // ignore
+    }
+    return DEFAULT_LEFT_RATIO;
+  });
+  const [resizing, setResizing] = useState(false);
 
   useEffect(() => {
     const timer = window.setInterval(() => setNowMs(Date.now()), 30_000);
     return () => window.clearInterval(timer);
   }, []);
 
-  // Respond to explicit external focus requests (clicking Agent `|| N` or desktop notification)
+  const counts = useMemo<AttentionDomainCounts>(() => {
+    if (domainCounts) return domainCounts;
+    const agent = items.filter((i) => i.domain === "agent").length;
+    const automation = items.filter((i) => i.domain === "automation").length;
+    const works = items.filter((i) => i.domain === "works").length;
+    return { agent, automation, works, total: items.length };
+  }, [domainCounts, items]);
+
+  const resolveHost = (hostId?: HostId, nodeId?: string) =>
+    (hostId ? registry.getHost(hostId) : undefined) ??
+    (nodeId ? registry.getHost(nodeId) : undefined) ??
+    registry.defaultHost;
+
   useEffect(() => {
     if (!focusNonce) return;
+    setLayoutMode("split");
+    setStatusTab("pending");
+    if (focusDomain) {
+      setDomainFilter(focusDomain);
+      return;
+    }
     if (focusRequestId) {
       const match = items.find(
         (it) =>
@@ -450,9 +1334,8 @@ export function AttentionInbox({
           it.request?.id === focusRequestId,
       );
       if (match) {
-        setTab("pending");
-        setKindFilter("all");
-        setSelectedId(match.id);
+        setDomainFilter("all");
+        setActiveRefId(match.id);
         return;
       }
     }
@@ -463,38 +1346,18 @@ export function AttentionInbox({
           it.agentId === focusAgentId,
       );
       if (match) {
-        setTab("pending");
-        setKindFilter("all");
-        setSelectedId(match.id);
+        setDomainFilter("all");
+        setActiveRefId(match.id);
       }
     }
-  }, [focusNonce, focusHostId, focusRequestId, focusAgentId, items]);
+  }, [focusNonce, focusHostId, focusRequestId, focusAgentId, focusDomain, items]);
 
-  const filteredPending = useMemo(() => {
-    if (kindFilter === "all") return items;
-    return items.filter((item) => item.kind === kindFilter);
-  }, [items, kindFilter]);
-
-  // If the current kind filter empties while other pending items remain, smoothly reset to all.
-  useEffect(() => {
-    if (tab === "pending" && kindFilter !== "all" && filteredPending.length === 0 && items.length > 0) {
-      setKindFilter("all");
-    }
-  }, [tab, kindFilter, filteredPending.length, items.length]);
-
-  const activePending =
-    filteredPending.find((item) => item.id === selectedId) ?? filteredPending[0];
-  const activeResolved =
-    resolved.find((entry) => entry.id === selectedId) ?? resolved[0];
-
-  const activeListLength =
-    tab === "pending" ? filteredPending.length : resolved.length;
-
-  // Keyboard navigation: J/K or Up/Down to step items, Esc to return to workbench
+  // Escape returns to previous workbench conversation when not inside inputs/dialogs
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing) return;
       if (event.metaKey || event.ctrlKey || event.altKey) return;
+      if (event.key !== "Escape") return;
       if (
         document.querySelector(
           '[role="dialog"][data-state="open"], [role="alertdialog"][data-state="open"], [role="menu"][data-state="open"]',
@@ -502,47 +1365,111 @@ export function AttentionInbox({
       ) {
         return;
       }
-      if (event.key === "Escape") {
-        if (isEditableTarget(event.target)) {
-          (event.target as HTMLElement).blur();
-          return;
-        }
-        event.preventDefault();
-        onClose();
+      if (isEditableTarget(event.target)) {
+        (event.target as HTMLElement).blur();
         return;
       }
-      if (isEditableTarget(event.target)) return;
-      const list = tab === "pending" ? filteredPending : resolved;
-      if (!list.length) return;
-      if (event.key === "j" || event.key === "ArrowDown") {
-        event.preventDefault();
-        const cur = list.findIndex((x) => x.id === (tab === "pending" ? activePending?.id : activeResolved?.id));
-        const next = list[(cur + 1) % list.length];
-        if (next) setSelectedId(next.id);
-      } else if (event.key === "k" || event.key === "ArrowUp") {
-        event.preventDefault();
-        const cur = list.findIndex((x) => x.id === (tab === "pending" ? activePending?.id : activeResolved?.id));
-        const prev = list[(cur - 1 + list.length) % list.length];
-        if (prev) setSelectedId(prev.id);
-      }
+      event.preventDefault();
+      onClose();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [tab, filteredPending, resolved, activePending?.id, activeResolved?.id, onClose]);
+  }, [onClose]);
 
-  const kindLabel = (kind: AttentionItemKind) => {
-    if (kind === "approval") return t("attentionInbox.kind.approval");
-    if (kind === "question") return t("attentionInbox.kind.question");
-    return t("attentionInbox.kind.script");
+  useEffect(() => {
+    setInlineTracked((prev) => {
+      const entries = Object.entries(prev);
+      if (!entries.length) return prev;
+      const pendingIds = new Set(items.map((it) => it.id));
+      const snoozedIds = new Set(snoozedItems.map((it) => it.id));
+      const now = Date.now();
+      let changed = false;
+      const next: typeof prev = {};
+      for (const [id, entry] of entries) {
+        if (snoozedIds.has(id)) {
+          changed = true;
+          continue;
+        }
+        const sessionKey = entry.item.sessionId
+          ? `${entry.item.hostId}:${entry.item.sessionId}`
+          : "";
+        const isActive = Boolean(sessionKey && activeSessionKeys?.has(sessionKey));
+        const inItems = pendingIds.has(id);
+        if (inItems && !isActive && entry.sawActive) {
+          // Run finished and returned to live items with fresh follow-up state.
+          changed = true;
+          continue;
+        }
+        if (!inItems && !isActive && (entry.sawActive || now - entry.sentAtMs > 15_000)) {
+          // Run finished and auto-graduated (e.g. user read it in origin pane).
+          changed = true;
+          continue;
+        }
+        const nextSawActive = entry.sawActive || isActive;
+        if (nextSawActive !== entry.sawActive) changed = true;
+        next[id] = { ...entry, sawActive: nextSawActive };
+      }
+      return changed ? next : prev;
+    });
+  }, [items, snoozedItems, activeSessionKeys, nowMs]);
+
+  const effectivePendingItems = useMemo(() => {
+    const trackedEntries = Object.values(inlineTracked);
+    if (!trackedEntries.length) return items;
+    const presentIds = new Set(items.map((it) => it.id));
+    const pinnedActive = trackedEntries
+      .filter((entry) => !presentIds.has(entry.item.id))
+      .map((entry) => entry.item);
+    return pinnedActive.length ? [...pinnedActive, ...items] : items;
+  }, [items, inlineTracked]);
+
+  const activeSourceList =
+    statusTab === "snoozed" ? snoozedItems : effectivePendingItems;
+  const visibleItems = useMemo(() => {
+    if (domainFilter === "all") return activeSourceList;
+    return activeSourceList.filter((it) => it.domain === domainFilter);
+  }, [activeSourceList, domainFilter]);
+
+  const handleInlineReplySent = (item: AttentionItem, sentText: string) => {
+    setInlineTracked((prev) => ({
+      ...prev,
+      [item.id]: {
+        item,
+        sentText,
+        sentAtMs: Date.now(),
+        sawActive: false,
+      },
+    }));
   };
 
-  const handleResolvedItem = (item: AttentionItem, summary: string) => {
-    const idx = filteredPending.findIndex((x) => x.id === item.id);
-    const next = filteredPending[idx + 1] ?? filteredPending[idx - 1];
-    if (next) setSelectedId(next.id);
+  const handleResolvedItem = (
+    item: AttentionItem,
+    summary: string,
+    tuneDetail?: string,
+  ) => {
+    setInlineTracked((prev) => {
+      if (!prev[item.id]) return prev;
+      const copy = { ...prev };
+      delete copy[item.id];
+      return copy;
+    });
+    if (activeRefId === item.id) {
+      setActiveRefId(null);
+    }
+    // Bidirectional sync: handling a card in the unified inbox also marks its
+    // originating Topic read so the sidebar doesn't keep flashing an unread dot.
+    if (
+      onMarkTopicRead &&
+      item.sessionId &&
+      item.sessionUnreadSequence &&
+      item.sessionUnreadSequence > 0
+    ) {
+      onMarkTopicRead(item.hostId, item.sessionId, item.sessionUnreadSequence);
+    }
     onRecordResolved({
       id: `${item.id}:${Date.now()}`,
       hostId: item.hostId,
+      domain: item.domain,
       kind: item.kind,
       title: item.title,
       agent: item.agent,
@@ -553,30 +1480,148 @@ export function AttentionInbox({
       nodeName: item.nodeName,
       isRemote: item.isRemote,
       summary,
+      tuneDetail,
       resolvedAtMs: Date.now(),
       chatId: item.chatId,
       topicId: item.topicId,
     });
   };
 
-  const filterOptions: Array<{ id: KindFilter; label: string; count: number }> = [
-    { id: "all", label: t("attentionInbox.filter.all"), count: items.length },
-    {
-      id: "approval",
-      label: t("attentionInbox.filter.approval"),
-      count: items.filter((i) => i.kind === "approval").length,
-    },
-    {
-      id: "question",
-      label: t("attentionInbox.filter.question"),
-      count: items.filter((i) => i.kind === "question").length,
-    },
-    {
-      id: "script",
-      label: t("attentionInbox.filter.script"),
-      count: items.filter((i) => i.kind === "script").length,
-    },
-  ];
+  const handleAskLever = (item: AttentionItem, liveText?: string) => {
+    setActiveRefId(item.id);
+    setRightMode("lever");
+    onAskSecretary?.(item, liveText);
+  };
+
+  const handlePeekOrigin = (item: AttentionItem) => {
+    setActiveRefId(item.id);
+    setOriginTarget({
+      hostId: item.hostId,
+      nodeId: item.nodeId,
+      agentId: item.agentId,
+      agent: item.agent,
+      agentName: item.agentName,
+      topicTitle: item.topicTitle || item.title,
+      chatId: item.chatId,
+      sessionId: item.sessionId,
+      topicId: item.topicId,
+      online: item.online,
+      canControl: item.canControl,
+    });
+    setRightMode("originTopic");
+  };
+
+  const startResize = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0 || !splitContainerRef.current) return;
+    event.preventDefault();
+    const container = splitContainerRef.current;
+    setResizing(true);
+    let latest = leftRatio;
+    const onMove = (moveEvent: PointerEvent) => {
+      const rect = container.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      const next = (moveEvent.clientX - rect.left) / rect.width;
+      latest = Math.min(MAX_LEFT_RATIO, Math.max(MIN_LEFT_RATIO, next));
+      setLeftRatio(latest);
+    };
+    const onUp = () => {
+      setResizing(false);
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      try {
+        localStorage.setItem(SPLIT_RATIO_STORAGE_KEY, String(latest));
+      } catch {
+        // ignore
+      }
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  };
+
+  const agentGroups = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        key: string;
+        hostId: HostId;
+        agent?: Agent;
+        agentName: string;
+        online: boolean;
+        canControl: boolean;
+        items: AttentionItem[];
+      }
+    >();
+    for (const item of visibleItems) {
+      const key = `${item.hostId}:${item.agentId || item.agentName}`;
+      const existing = map.get(key);
+      if (existing) {
+        existing.items.push(item);
+      } else {
+        map.set(key, {
+          key,
+          hostId: item.hostId,
+          agent: item.agent,
+          agentName: item.agentName,
+          online: item.online,
+          canControl: item.canControl,
+          items: [item],
+        });
+      }
+    }
+    return Array.from(map.values());
+  }, [visibleItems]);
+
+  const domainGroups = useMemo(() => {
+    const defs: Array<{ key: AttentionDomain; label: string }> = [
+      { key: "agent", label: t("attentionInbox.groupDomainAgent") },
+      { key: "automation", label: t("attentionInbox.groupDomainAutomation") },
+      { key: "works", label: t("attentionInbox.groupDomainWorks") },
+    ];
+    return defs
+      .map((def) => ({
+        ...def,
+        items: visibleItems.filter((it) => it.domain === def.key),
+      }))
+      .filter((g) => g.items.length > 0);
+  }, [visibleItems, t]);
+
+  const renderCard = (item: AttentionItem, showAgentBadge: boolean) => {
+    const itemHost = resolveHost(item.hostId, item.nodeId);
+    const isRef =
+      activeRefId === item.id ||
+      (rightMode === "originTopic" &&
+        originTarget?.hostId === item.hostId &&
+        Boolean(item.sessionId && originTarget.sessionId === item.sessionId));
+    return (
+      <HostProvider key={item.id} host={itemHost}>
+        <DecisionStreamCard
+          item={item}
+          showAgentBadge={showAgentBadge}
+          isSnoozed={statusTab === "snoozed"}
+          isReferenced={isRef}
+          pendingInlineText={inlineTracked[item.id]?.sentText}
+          nowMs={nowMs}
+          zh={zh}
+          locale={i18n.language}
+          secretaryAgentId={secretary?.agent.id}
+          onResolved={handleResolvedItem}
+          onInlineReplySent={handleInlineReplySent}
+          onSnoozeLocal={onSnoozeLocal}
+          onUnsnoozeLocal={onUnsnoozeLocal}
+          onAskLever={handleAskLever}
+          onPeekOrigin={handlePeekOrigin}
+          onOpenWorks={onOpenWorks}
+          onOpenAutomation={onOpenAutomation}
+        />
+      </HostProvider>
+    );
+  };
+
+  const effectiveRightMode: "lever" | "originTopic" =
+    layoutMode === "chatOnly" || !originTarget ? "lever" : rightMode;
+  const memoryModalHost = memoryModal
+    ? resolveHost(memoryModal.hostId)
+    : undefined;
 
   return (
     <section
@@ -586,482 +1631,458 @@ export function AttentionInbox({
       <header className="attention-inbox-topbar">
         <div className="attention-inbox-topbar-left">
           <h2 className="attention-inbox-heading">
-            <Inbox className="size-4" aria-hidden="true" />
-            <span>{t("attentionInbox.title")}</span>
+            {secretary ? (
+              <AgentAvatar agent={secretary.agent} size="sm" />
+            ) : (
+              <Inbox className="size-4" aria-hidden="true" />
+            )}
+            <span>{secretary?.agent.name || t("attentionInbox.title")}</span>
           </h2>
+
+          {layoutMode === "split" ? (
+            <>
+              <ToggleGroup
+                type="single"
+                variant="segmented"
+                size="sm"
+                value={statusTab === "pending" ? domainFilter : ""}
+                aria-label={t("attentionInbox.domainFilterLabel")}
+                onValueChange={(value) => {
+                  if (
+                    value === "all" ||
+                    value === "agent" ||
+                    value === "automation" ||
+                    value === "works"
+                  ) {
+                    setStatusTab("pending");
+                    setDomainFilter(value);
+                  }
+                }}
+              >
+                <ToggleGroupItem value="all">
+                  {t("attentionInbox.domainAll", { count: counts.total })}
+                </ToggleGroupItem>
+                <ToggleGroupItem value="agent">
+                  {t("attentionInbox.domainAgent", { count: counts.agent })}
+                </ToggleGroupItem>
+                <ToggleGroupItem value="automation">
+                  {t("attentionInbox.domainAutomation", {
+                    count: counts.automation,
+                  })}
+                </ToggleGroupItem>
+                <ToggleGroupItem value="works">
+                  {t("attentionInbox.domainWorks", { count: counts.works })}
+                </ToggleGroupItem>
+              </ToggleGroup>
+
+              <ToggleGroup
+                type="single"
+                variant="segmented"
+                size="sm"
+                value={statusTab === "pending" ? "" : statusTab}
+                aria-label={t("attentionInbox.statusFilterLabel")}
+                onValueChange={(value) => {
+                  if (value === "snoozed" || value === "done") {
+                    setStatusTab(value);
+                  } else {
+                    setStatusTab("pending");
+                  }
+                }}
+              >
+                <ToggleGroupItem value="snoozed">
+                  {snoozedItems.length > 0
+                    ? t("attentionInbox.tabSnoozedCount", {
+                        count: snoozedItems.length,
+                      })
+                    : t("attentionInbox.tabSnoozed")}
+                </ToggleGroupItem>
+                <ToggleGroupItem value="done">
+                  {resolved.length > 0
+                    ? t("attentionInbox.tabDoneCount", {
+                        count: resolved.length,
+                      })
+                    : t("attentionInbox.tabDone")}
+                </ToggleGroupItem>
+              </ToggleGroup>
+            </>
+          ) : (
+            <span className="decision-pill">
+              {t("attentionInbox.chatOnlyBadge")}
+            </span>
+          )}
+        </div>
+
+        <div className="attention-inbox-topbar-right">
+          {layoutMode === "split" && statusTab !== "done" && (
+            <ToggleGroup
+              type="single"
+              variant="segmented"
+              size="sm"
+              value={groupMode}
+              aria-label={t("attentionInbox.groupModeLabel")}
+              onValueChange={(value) => {
+                if (
+                  value === "agent" ||
+                  value === "domain" ||
+                  value === "timeline"
+                ) {
+                  setGroupMode(value);
+                }
+              }}
+            >
+              <ToggleGroupItem value="agent">
+                {t("attentionInbox.groupByAgent")}
+              </ToggleGroupItem>
+              <ToggleGroupItem value="domain">
+                {t("attentionInbox.groupByDomain")}
+              </ToggleGroupItem>
+              <ToggleGroupItem value="timeline">
+                {t("attentionInbox.groupByTimeline")}
+              </ToggleGroupItem>
+            </ToggleGroup>
+          )}
+
           <ToggleGroup
             type="single"
             variant="segmented"
             size="sm"
-            value={tab}
-            aria-label={t("attentionInbox.viewToggle")}
+            value={layoutMode}
+            aria-label={t("attentionInbox.layoutModeLabel")}
             onValueChange={(value) => {
-              if (value === "pending" || value === "done") {
-                setTab(value);
+              if (value === "split" || value === "chatOnly") {
+                setLayoutMode(value);
               }
             }}
           >
-            <ToggleGroupItem value="pending">
-              {t("attentionInbox.tab.pending")}
-              <span className="ml-1 text-[11px] opacity-70 tabular-nums">
-                {items.length}
-              </span>
+            <ToggleGroupItem value="split">
+              {t("attentionInbox.layoutSplit")}
             </ToggleGroupItem>
-            <ToggleGroupItem value="done">
-              {t("attentionInbox.tab.done")}
-              <span className="ml-1 text-[11px] opacity-70 tabular-nums">
-                {resolved.length}
-              </span>
+            <ToggleGroupItem value="chatOnly">
+              {t("attentionInbox.layoutChatOnly")}
             </ToggleGroupItem>
           </ToggleGroup>
         </div>
+      </header>
 
-        <div className="attention-inbox-topbar-right">
-          {tab === "pending" && items.length > 0 && (
+      <div
+        ref={splitContainerRef}
+        className="secretary-split"
+        data-resizing={resizing || undefined}
+      >
+        {layoutMode === "split" && (
+          <>
             <div
-              className="attention-inbox-filters"
-              role="group"
-              aria-label={t("attentionInbox.filterLabel")}
+              className="secretary-stream-scroll"
+              style={{ flexBasis: `${Math.round(leftRatio * 1000) / 10}%` }}
             >
-              {filterOptions.map(
-                (opt) =>
-                  (opt.id === "all" || opt.count > 0) && (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      className="attention-inbox-filter-btn"
-                      aria-pressed={kindFilter === opt.id}
-                      onClick={() => setKindFilter(opt.id)}
+              <div className="secretary-stream-inner">
+                {statusTab === "done" ? (
+                  resolved.length === 0 ? (
+                    <Empty className="py-12">
+                      <EmptyMedia variant="icon">
+                        <Check />
+                      </EmptyMedia>
+                      <EmptyTitle>
+                        {t("attentionInbox.emptyDoneTitle")}
+                      </EmptyTitle>
+                      <EmptyDescription>
+                        {t("attentionInbox.emptyDoneDescription")}
+                      </EmptyDescription>
+                    </Empty>
+                  ) : (
+                    resolved.map((entry) => (
+                      <article key={entry.id} className="decision-card">
+                        <div className="decision-card-head">
+                          <div className="decision-card-meta">
+                            {entry.agent && (
+                              <AgentAvatar agent={entry.agent} size="xs" />
+                            )}
+                            <strong className="text-xs font-semibold">
+                              {entry.agentName}
+                            </strong>
+                            <span
+                              className="decision-pill"
+                              data-tone="positive"
+                            >
+                              {entry.summary}
+                            </span>
+                            {entry.isRemote && entry.nodeName && (
+                              <span className="decision-pill">
+                                <Laptop className="size-3" />
+                                <span>{entry.nodeName}</span>
+                              </span>
+                            )}
+                          </div>
+                          <span className="decision-card-time">
+                            {formatWaitDuration(entry.resolvedAtMs, nowMs, zh)}
+                          </span>
+                        </div>
+                        <h3 className="decision-card-title">{entry.title}</h3>
+                        {entry.tuneDetail && (
+                          <div className="tune-receipt-box">
+                            <strong className="text-foreground">
+                              ✓ {t("attentionInbox.rejectTuneReceiptTitle")}
+                            </strong>
+                            <span className="text-muted-foreground">
+                              {entry.tuneDetail}
+                            </span>
+                          </div>
+                        )}
+                        {entry.chatId && (
+                          <div className="decision-card-footer">
+                            <span className="truncate text-xs text-muted-foreground">
+                              {entry.topicTitle}
+                            </span>
+                            <Button
+                              type="button"
+                              size="xs"
+                              variant="outline"
+                              onClick={() =>
+                                onOpenConversation({
+                                  hostId: entry.hostId,
+                                  nodeId: entry.nodeId,
+                                  agentId: entry.agentId,
+                                  chatId: entry.chatId,
+                                  topicId: entry.topicId,
+                                })
+                              }
+                            >
+                              <MessageSquare className="size-3" />
+                              <span>{t("attentionInbox.openOrigin")}</span>
+                            </Button>
+                          </div>
+                        )}
+                      </article>
+                    ))
+                  )
+                ) : visibleItems.length === 0 ? (
+                  statusTab === "pending" && items.length === 0 ? (
+                    <div className="secretary-empty-card">
+                      {secretary ? (
+                        <AgentAvatar agent={secretary.agent} size="default" />
+                      ) : (
+                        <Inbox className="size-6 text-muted-foreground" />
+                      )}
+                      <div className="text-sm font-semibold text-foreground">
+                        {t("attentionInbox.emptyPendingTitle")}
+                      </div>
+                      <p className="m-0 max-w-md text-xs leading-relaxed text-muted-foreground">
+                        {t("attentionInbox.emptyPendingSecretaryDesc")}
+                      </p>
+                      <Button
+                        type="button"
+                        size="sm"
+                        onClick={() => setLayoutMode("chatOnly")}
+                      >
+                        <Sparkles className="size-3.5" />
+                        <span>{t("attentionInbox.expandSecretaryChat")}</span>
+                      </Button>
+                    </div>
+                  ) : (
+                    <Empty className="py-12">
+                      <EmptyMedia variant="icon">
+                        {statusTab === "snoozed" ? <Clock /> : <Inbox />}
+                      </EmptyMedia>
+                      <EmptyTitle>
+                        {statusTab === "snoozed"
+                          ? t("attentionInbox.emptySnoozedTitle")
+                          : t("attentionInbox.emptyFilteredTitle")}
+                      </EmptyTitle>
+                      <EmptyDescription>
+                        {statusTab === "snoozed"
+                          ? t("attentionInbox.emptySnoozedDesc")
+                          : t("attentionInbox.emptyFilteredDesc")}
+                      </EmptyDescription>
+                      {statusTab === "pending" && domainFilter !== "all" && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          onClick={() => setDomainFilter("all")}
+                        >
+                          {t("attentionInbox.showAllPending")}
+                        </Button>
+                      )}
+                    </Empty>
+                  )
+                ) : groupMode === "agent" ? (
+                  agentGroups.map((group) => (
+                    <section
+                      key={group.key}
+                      className="secretary-group-section"
                     >
-                      {opt.label}
-                    </button>
-                  ),
+                      <div className="secretary-group-head">
+                        <div className="secretary-group-title">
+                          {group.agent && (
+                            <AgentAvatar agent={group.agent} size="xs" />
+                          )}
+                          <span className="truncate">{group.agentName}</span>
+                          <span className="decision-pill tabular-nums">
+                            {t("attentionInbox.groupCount", {
+                              count: group.items.length,
+                            })}
+                          </span>
+                        </div>
+                        {group.agent && (
+                          <Button
+                            type="button"
+                            size="xs"
+                            variant="ghost"
+                            onClick={() =>
+                              setMemoryModal({
+                                hostId: group.hostId,
+                                agent: group.agent!,
+                                readOnly: !group.online || !group.canControl,
+                              })
+                            }
+                          >
+                            <Brain className="size-3.5" />
+                            <span>{t("attentionInbox.sharedMemoryBtn")}</span>
+                          </Button>
+                        )}
+                      </div>
+                      {group.items.map((item) => renderCard(item, false))}
+                    </section>
+                  ))
+                ) : groupMode === "domain" ? (
+                  domainGroups.map((group) => (
+                    <section
+                      key={group.key}
+                      className="secretary-group-section"
+                    >
+                      <div className="secretary-group-head">
+                        <span className="text-xs font-semibold text-muted-foreground">
+                          {group.label}
+                        </span>
+                        <span className="decision-pill tabular-nums">
+                          {group.items.length}
+                        </span>
+                      </div>
+                      {group.items.map((item) => renderCard(item, true))}
+                    </section>
+                  ))
+                ) : (
+                  visibleItems.map((item) => renderCard(item, true))
+                )}
+              </div>
+            </div>
+
+            <div
+              role="separator"
+              aria-orientation="vertical"
+              aria-label={t("attentionInbox.resizeSplit")}
+              className="secretary-split-resizer"
+              onPointerDown={startResize}
+            />
+          </>
+        )}
+
+        <aside
+          className={
+            layoutMode === "chatOnly"
+              ? "secretary-session-pane is-full"
+              : "secretary-session-pane"
+          }
+          aria-label={t("attentionInbox.secretaryPaneLabel")}
+        >
+          {layoutMode === "split" && (
+            <div className="secretary-pane-header">
+              <ToggleGroup
+                type="single"
+                variant="segmented"
+                size="sm"
+                className="w-full"
+                value={effectiveRightMode}
+                onValueChange={(value) => {
+                  if (value === "lever" || value === "originTopic") {
+                    setRightMode(value);
+                  }
+                }}
+              >
+                <ToggleGroupItem value="lever" className="flex-1 gap-1.5">
+                  <Sparkles className="size-3.5 shrink-0" />
+                  <span className="truncate">
+                    {secretary?.agent.name
+                      ? t("attentionInbox.secretaryTab", {
+                          name: secretary.agent.name,
+                        })
+                      : t("attentionInbox.secretaryFallbackName")}
+                  </span>
+                </ToggleGroupItem>
+                <ToggleGroupItem
+                  value="originTopic"
+                  disabled={!originTarget}
+                  className="flex-1 gap-1.5"
+                >
+                  <MessageSquare className="size-3.5 shrink-0" />
+                  <span className="truncate">
+                    {originTarget
+                      ? t("attentionInbox.originTabWithAgent", {
+                          name: originTarget.agentName,
+                        })
+                      : t("attentionInbox.originTabEmpty")}
+                  </span>
+                </ToggleGroupItem>
+              </ToggleGroup>
+            </div>
+          )}
+
+          {effectiveRightMode === "originTopic" && originTarget && (
+            <div className="secretary-origin-bar">
+              <div className="flex min-w-0 items-center gap-2">
+                {originTarget.agent && (
+                  <AgentAvatar agent={originTarget.agent} size="xs" />
+                )}
+                <span className="truncate text-xs font-medium text-foreground">
+                  {originTarget.topicTitle}
+                </span>
+              </div>
+              {(originTarget.chatId || originTarget.agentId) && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  className="shrink-0 gap-1"
+                  onClick={() =>
+                    onOpenConversation({
+                      hostId: originTarget.hostId,
+                      nodeId: originTarget.nodeId,
+                      agentId: originTarget.agentId,
+                      chatId: originTarget.chatId,
+                      topicId: originTarget.topicId,
+                    })
+                  }
+                >
+                  <span>{t("attentionInbox.openFullConversation")}</span>
+                  <ArrowUpRight className="size-3" />
+                </Button>
               )}
             </div>
           )}
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            onClick={onClose}
-            title={t("attentionInbox.backHint")}
-          >
-            <ArrowLeft data-icon="inline-start" />
-            {t("attentionInbox.backToWorkbench")}
-          </Button>
-        </div>
-      </header>
 
-      <div className="attention-inbox-split">
-        <div className="attention-inbox-list-pane">
-          <div className="attention-inbox-list-meta tabular-nums">
-            <span>
-              {t("attentionInbox.listCount", { count: activeListLength })}
-            </span>
-            <span>
-              {tab === "pending"
-                ? t("attentionInbox.sortedByWait")
-                : t("attentionInbox.sessionHistoryHint")}
-            </span>
+          <div className="secretary-native-host">
+            {renderRightSession?.({
+              mode: effectiveRightMode,
+              layoutMode,
+              originTarget,
+            })}
           </div>
-
-          {tab === "pending" ? (
-            filteredPending.length === 0 ? (
-              <div className="flex flex-1 items-center justify-center p-6">
-                <Empty>
-                  <EmptyMedia variant="icon">
-                    <CircleCheck />
-                  </EmptyMedia>
-                  <EmptyTitle>{t("attentionInbox.emptyTitle")}</EmptyTitle>
-                  <EmptyDescription>
-                    {t("attentionInbox.emptyDescription")}
-                  </EmptyDescription>
-                </Empty>
-              </div>
-            ) : (
-              <ul
-                className="attention-inbox-items"
-                role="listbox"
-                aria-label={t("attentionInbox.pendingList")}
-              >
-                {filteredPending.map((item) => {
-                  const isCurrent = item.id === activePending?.id;
-                  const draft = item.request
-                    ? hasQuestionDraft(item.request.id)
-                    : false;
-                  const waitText = formatWaitDuration(
-                    item.createdAtMs,
-                    nowMs,
-                    zh,
-                  );
-                  return (
-                    <li key={item.id}>
-                      <button
-                        type="button"
-                        className="attention-inbox-row"
-                        role="option"
-                        aria-selected={isCurrent}
-                        data-current={isCurrent || undefined}
-                        onClick={() => setSelectedId(item.id)}
-                      >
-                        <div className="attention-inbox-row-top">
-                          <span className="attention-inbox-row-origin truncate">
-                            <span
-                              className={`topic-meta-tag ${
-                                item.kind === "script"
-                                  ? "is-danger"
-                                  : "is-attention"
-                              }`}
-                            >
-                              {kindLabel(item.kind)}
-                            </span>
-                            <span className="truncate">
-                              {item.agentName}
-                              {item.isRemote && item.nodeName
-                                ? ` · ${item.nodeName}`
-                                : ""}
-                            </span>
-                          </span>
-                          {item.agent ? (
-                            <HostProvider
-                              host={resolveHost(item.hostId, item.nodeId)}
-                            >
-                              <AgentAvatar agent={item.agent} size="sm" />
-                            </HostProvider>
-                          ) : (
-                            <span className="inline-flex size-5 shrink-0 items-center justify-center rounded-full bg-muted text-muted-foreground">
-                              <Terminal className="size-3" />
-                            </span>
-                          )}
-                        </div>
-                        <div className="attention-inbox-row-title line-clamp-2">
-                          {item.title}
-                        </div>
-                        <div className="attention-inbox-row-sub">
-                          <span className="truncate">{item.topicTitle}</span>
-                          <span className="shrink-0 tabular-nums">
-                            {draft && (
-                              <span className="attention-inbox-draft-tag">
-                                {t("agents.draft")} ·{" "}
-                              </span>
-                            )}
-                            {waitText}
-                          </span>
-                        </div>
-                      </button>
-                    </li>
-                  );
-                })}
-              </ul>
-            )
-          ) : resolved.length === 0 ? (
-            <div className="flex flex-1 items-center justify-center p-6">
-              <Empty>
-                <EmptyMedia variant="icon">
-                  <Inbox />
-                </EmptyMedia>
-                <EmptyTitle>{t("attentionInbox.doneEmptyTitle")}</EmptyTitle>
-                <EmptyDescription>
-                  {t("attentionInbox.doneEmptyDescription")}
-                </EmptyDescription>
-              </Empty>
-            </div>
-          ) : (
-            <ul
-              className="attention-inbox-items"
-              role="listbox"
-              aria-label={t("attentionInbox.doneList")}
-            >
-              {resolved.map((entry) => {
-                const isCurrent = entry.id === activeResolved?.id;
-                return (
-                  <li key={entry.id}>
-                    <button
-                      type="button"
-                      className="attention-inbox-row"
-                      role="option"
-                      aria-selected={isCurrent}
-                      data-current={isCurrent || undefined}
-                      onClick={() => setSelectedId(entry.id)}
-                    >
-                      <div className="attention-inbox-row-top">
-                        <span className="attention-inbox-row-origin truncate">
-                          <span className="topic-meta-tag is-positive">
-                            {t("attentionInbox.tab.done")}
-                          </span>
-                          <span className="truncate">
-                            {entry.agentName}
-                            {entry.isRemote && entry.nodeName
-                              ? ` · ${entry.nodeName}`
-                              : ""}
-                          </span>
-                        </span>
-                        {entry.agent ? (
-                          <HostProvider
-                            host={resolveHost(entry.hostId, entry.nodeId)}
-                          >
-                            <AgentAvatar agent={entry.agent} size="sm" />
-                          </HostProvider>
-                        ) : (
-                          <span className="inline-flex size-5 shrink-0 items-center justify-center rounded-full bg-muted text-muted-foreground">
-                            <Terminal className="size-3" />
-                          </span>
-                        )}
-                      </div>
-                      <div className="attention-inbox-row-title line-clamp-2">
-                        {entry.title}
-                      </div>
-                      <div className="attention-inbox-row-sub">
-                        <span className="truncate">{entry.summary}</span>
-                        <span className="shrink-0 tabular-nums">
-                          {formatWaitDuration(entry.resolvedAtMs, nowMs, zh)}
-                        </span>
-                      </div>
-                    </button>
-                  </li>
-                );
-              })}
-            </ul>
-          )}
-
-          <div className="attention-inbox-kbd-foot" aria-hidden="true">
-            <span>
-              <kbd>J</kbd> <kbd>K</kbd> {t("attentionInbox.kbdNavigate")}
-            </span>
-            <span>
-              <kbd>Esc</kbd> {t("attentionInbox.kbdBack")}
-            </span>
-          </div>
-        </div>
-
-        <div className="attention-inbox-detail-pane">
-          {tab === "pending" ? (
-            activePending ? (
-              <HostProvider
-                host={resolveHost(activePending.hostId, activePending.nodeId)}
-              >
-              <div className="attention-inbox-detail-inner">
-                <div className="attention-inbox-identity">
-                  <div className="attention-inbox-identity-left">
-                    {activePending.agent ? (
-                      <AgentAvatar agent={activePending.agent} />
-                    ) : (
-                      <span className="inline-flex size-9 shrink-0 items-center justify-center rounded-full bg-muted text-muted-foreground">
-                        <Terminal className="size-4" />
-                      </span>
-                    )}
-                    <div className="attention-inbox-identity-text">
-                      <div className="attention-inbox-identity-title">
-                        <span>{activePending.agentName}</span>
-                        <span className="font-normal text-muted-foreground">
-                          /
-                        </span>
-                        <span className="font-medium">
-                          {activePending.topicTitle}
-                        </span>
-                        {(!activePending.online || !activePending.canControl) && (
-                          <span className="topic-meta-tag is-attention">
-                            <Lock className="size-3" />
-                            {!activePending.online
-                              ? t("hub.device.status.offline")
-                              : t("attentionInbox.readOnlyBadge")}
-                          </span>
-                        )}
-                      </div>
-                      <div className="attention-inbox-identity-sub">
-                        {activePending.isRemote && activePending.nodeName && (
-                          <>
-                            <span className="inline-flex items-center gap-1">
-                              <Laptop className="size-3" />
-                              {activePending.nodeName}
-                            </span>
-                            <span>·</span>
-                          </>
-                        )}
-                        <span>{kindLabel(activePending.kind)}</span>
-                        {activePending.createdAtMs > 0 && (
-                          <>
-                            <span>·</span>
-                            <span>
-                              {formatWaitDuration(
-                                activePending.createdAtMs,
-                                nowMs,
-                                zh,
-                              )}
-                            </span>
-                          </>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-
-                  {activePending.chatId && (
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="xs"
-                      onClick={() =>
-                        onOpenConversation({
-                          hostId: activePending.hostId,
-                          nodeId: activePending.nodeId,
-                          agentId: activePending.agentId,
-                          chatId: activePending.chatId,
-                          topicId: activePending.topicId,
-                        })
-                      }
-                    >
-                      <span>{t("attentionInbox.openConversation")}</span>
-                      <ExternalLink data-icon="inline-end" />
-                    </Button>
-                  )}
-                </div>
-
-                {(!activePending.online || !activePending.canControl) && (
-                  <div className="attention-readonly-notice">
-                    <Lock className="size-3.5 shrink-0" />
-                    <span>
-                      {!activePending.online
-                        ? t("attentionInbox.offlineNotice")
-                        : t("attentionInbox.readOnlyNotice")}
-                    </span>
-                  </div>
-                )}
-
-                <ConversationContextDrawer
-                  item={activePending}
-                  open={openContexts.has(activePending.id)}
-                  onToggle={() =>
-                    setOpenContexts((prev) => {
-                      const next = new Set(prev);
-                      if (next.has(activePending.id))
-                        next.delete(activePending.id);
-                      else next.add(activePending.id);
-                      return next;
-                    })
-                  }
-                />
-
-                {activePending.request && (
-                  <RequestCard
-                    key={activePending.id}
-                    request={activePending.request}
-                    disabled={
-                      !activePending.online || !activePending.canControl
-                    }
-                    onAnswered={(val) =>
-                      handleResolvedItem(activePending, summarizeAnswer(val, t))
-                    }
-                  />
-                )}
-
-                {activePending.scriptDecision && (
-                  <ScriptDecisionDetailCard
-                    key={activePending.id}
-                    decision={activePending.scriptDecision}
-                    disabled={
-                      !activePending.online || !activePending.canControl
-                    }
-                    onResolved={(summary) =>
-                      handleResolvedItem(activePending, summary)
-                    }
-                  />
-                )}
-              </div>
-              </HostProvider>
-            ) : (
-              <div className="flex h-full items-center justify-center">
-                <Empty>
-                  <EmptyMedia variant="icon">
-                    <CircleCheck />
-                  </EmptyMedia>
-                  <EmptyTitle>{t("attentionInbox.emptyTitle")}</EmptyTitle>
-                  <EmptyDescription>
-                    {t("attentionInbox.emptyDescription")}
-                  </EmptyDescription>
-                  <Button
-                    type="button"
-                    size="sm"
-                    className="mt-2"
-                    onClick={onClose}
-                  >
-                    {t("attentionInbox.backToWorkbench")}
-                  </Button>
-                </Empty>
-              </div>
-            )
-          ) : activeResolved ? (
-            <HostProvider
-              host={resolveHost(activeResolved.hostId, activeResolved.nodeId)}
-            >
-            <div className="attention-inbox-detail-inner">
-              <div className="attention-inbox-identity">
-                <div className="attention-inbox-identity-left">
-                  {activeResolved.agent ? (
-                    <AgentAvatar agent={activeResolved.agent} />
-                  ) : (
-                    <span className="inline-flex size-9 shrink-0 items-center justify-center rounded-full bg-muted text-muted-foreground">
-                      <Terminal className="size-4" />
-                    </span>
-                  )}
-                  <div className="attention-inbox-identity-text">
-                    <div className="attention-inbox-identity-title">
-                      <span>{activeResolved.agentName}</span>
-                      <span className="font-normal text-muted-foreground">/</span>
-                      <span className="font-medium">
-                        {activeResolved.topicTitle}
-                      </span>
-                    </div>
-                    <div className="attention-inbox-identity-sub">
-                      <span>{activeResolved.title}</span>
-                    </div>
-                  </div>
-                </div>
-                {activeResolved.chatId && (
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="xs"
-                    onClick={() =>
-                      onOpenConversation({
-                        hostId: activeResolved.hostId,
-                        nodeId: activeResolved.nodeId,
-                        agentId: activeResolved.agentId,
-                        chatId: activeResolved.chatId,
-                        topicId: activeResolved.topicId,
-                      })
-                    }
-                  >
-                    <span>{t("attentionInbox.openConversation")}</span>
-                    <ExternalLink data-icon="inline-end" />
-                  </Button>
-                )}
-              </div>
-              <div className="attention-receipt">
-                <span className="inline-flex items-center gap-2">
-                  <Check className="size-4 text-(--status-positive)" />
-                  <span>{activeResolved.summary}</span>
-                </span>
-                <span className="text-xs text-muted-foreground tabular-nums">
-                  {formatWaitDuration(activeResolved.resolvedAtMs, nowMs, zh)}
-                </span>
-              </div>
-            </div>
-            </HostProvider>
-          ) : (
-            <div className="flex h-full items-center justify-center">
-              <Empty>
-                <EmptyMedia variant="icon">
-                  <Inbox />
-                </EmptyMedia>
-                <EmptyTitle>{t("attentionInbox.doneEmptyTitle")}</EmptyTitle>
-                <EmptyDescription>
-                  {t("attentionInbox.doneEmptyDescription")}
-                </EmptyDescription>
-              </Empty>
-            </div>
-          )}
-        </div>
+        </aside>
       </div>
+
+      {memoryModal && memoryModalHost && (
+        <HostProvider host={memoryModalHost}>
+          <AgentMemoryModal
+            open={Boolean(memoryModal)}
+            onOpenChange={(open) => {
+              if (!open) setMemoryModal(null);
+            }}
+            agent={memoryModal.agent}
+            agentName={memoryModal.agent.name}
+            readOnly={memoryModal.readOnly}
+          />
+        </HostProvider>
+      )}
     </section>
   );
 }

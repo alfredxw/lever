@@ -4,9 +4,11 @@ import type { Item } from "@/api/types.gen";
 import {
   deriveLiveActivity,
   formatToolTarget,
+  isCollapsibleCompletedNarration,
   liveThoughtLine,
   partitionCompletedResponseParts,
   responseParts,
+  SHORT_NARRATION_MAX_RUNES,
   shouldAutoExpandThinking,
   thoughtSummary,
   toolAction,
@@ -353,5 +355,186 @@ test("partitionCompletedResponseParts keeps phase=final replies visible while fo
   assert.deepEqual(
     lazy.visibleParts.map((part) => (Array.isArray(part) ? "activity" : part.id)),
     ["f1", "f2"],
+  );
+});
+
+test("isCollapsibleCompletedNarration folds only brief unstructured narration and protects substantive prose", () => {
+  assert.equal(
+    isCollapsibleCompletedNarration(
+      item({
+        id: "n1",
+        kind: "text",
+        phase: "commentary",
+        text: "已完成行情与宏观数据抓取，接下来计算核心个股估值分位。",
+      }),
+    ),
+    true,
+  );
+  assert.equal(
+    isCollapsibleCompletedNarration(
+      item({
+        id: "n2",
+        kind: "text",
+        text: "Checking #123 and |x| in v1.2.\nNext I'll run tests.",
+      }),
+    ),
+    true,
+  );
+  assert.equal(
+    isCollapsibleCompletedNarration(
+      item({
+        id: "n3",
+        kind: "text",
+        text: "步".repeat(SHORT_NARRATION_MAX_RUNES),
+      }),
+    ),
+    true,
+  );
+  assert.equal(
+    isCollapsibleCompletedNarration(
+      item({
+        id: "long",
+        kind: "text",
+        text: "步".repeat(SHORT_NARRATION_MAX_RUNES + 1),
+      }),
+    ),
+    false,
+  );
+  assert.equal(
+    isCollapsibleCompletedNarration(
+      item({
+        id: "multi-para",
+        kind: "text",
+        text: "结论：推荐方案 B。\n\n具体原因如下。",
+      }),
+    ),
+    false,
+  );
+  assert.equal(
+    isCollapsibleCompletedNarration(
+      item({
+        id: "heading",
+        kind: "text",
+        text: "### 2026-12-14 投资趋势日报\n摘要如下。",
+      }),
+    ),
+    false,
+  );
+  assert.equal(
+    isCollapsibleCompletedNarration(
+      item({
+        id: "table",
+        kind: "text",
+        phase: "commentary",
+        text: "| 标的 | PE |\n| --- | --- |\n| A | 24x |",
+      }),
+    ),
+    false,
+  );
+  assert.equal(
+    isCollapsibleCompletedNarration(
+      item({
+        id: "list",
+        kind: "text",
+        text: "1. Set export compliance\n2. Upload build",
+      }),
+    ),
+    false,
+  );
+  assert.equal(
+    isCollapsibleCompletedNarration(
+      item({
+        id: "code",
+        kind: "text",
+        text: "```ts\nconst x = 1;\n```",
+      }),
+    ),
+    false,
+  );
+  assert.equal(
+    isCollapsibleCompletedNarration(
+      item({
+        id: "quote",
+        kind: "text",
+        text: "> 注意：不含港股通汇率折算。",
+      }),
+    ),
+    false,
+  );
+  assert.equal(
+    isCollapsibleCompletedNarration(
+      item({
+        id: "img-md",
+        kind: "text",
+        text: "![chart](file:///tmp/chart.png)",
+      }),
+    ),
+    false,
+  );
+  assert.equal(
+    isCollapsibleCompletedNarration(
+      item({
+        id: "img-file",
+        kind: "text",
+        text: "Generated preview.",
+        imageFiles: [{ path: "/tmp/a.png", name: "a.png" }],
+      }),
+    ),
+    false,
+  );
+  assert.equal(
+    isCollapsibleCompletedNarration(
+      item({
+        id: "cite",
+        kind: "text",
+        text: "Verified in docs.",
+        citations: [{ url: "https://example.com", title: "Docs" }],
+      }),
+    ),
+    false,
+  );
+  assert.equal(
+    isCollapsibleCompletedNarration(
+      item({
+        id: "viz",
+        kind: "text",
+        text: '\uE200visualize\uE202{"title":"Chart"}\uE201',
+      }),
+    ),
+    false,
+  );
+});
+
+test("partitionCompletedResponseParts retains substantive non-final report before trailing write/update tools and short sign-off", () => {
+  const parts = responseParts([
+    item({ id: "t1", kind: "tool", title: "Search market data" }),
+    item({
+      id: "n1",
+      kind: "text",
+      text: "已完成行情抓取，接下来整理日报。",
+    }),
+    item({ id: "t2", kind: "tool", title: "Run valuation script" }),
+    item({
+      id: "report",
+      kind: "text",
+      text: "### 2026-12-14 投资趋势日报\n\n1. 核心主线延续修复。\n2. 估值分位仍在安全区间。",
+    }),
+    item({ id: "t3", kind: "tool", title: "Write 2026-12-14-investment-trend-daily.md" }),
+    item({ id: "t4", kind: "tool", title: "Update steps" }),
+    item({
+      id: "signoff",
+      kind: "text",
+      phase: "final",
+      text: "所有步骤已完成，日报已保存。",
+    }),
+  ]);
+  const result = partitionCompletedResponseParts(parts, false);
+  assert.deepEqual(
+    result.visibleParts.map((part) => (Array.isArray(part) ? "activity" : part.id)),
+    ["report", "signoff"],
+  );
+  assert.deepEqual(
+    result.workParts.map((part) => (Array.isArray(part) ? part[0].id : part.id)),
+    ["t1", "n1", "t2", "t3"],
   );
 });

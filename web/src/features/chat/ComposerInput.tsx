@@ -12,8 +12,10 @@ import {
 import { useQuery } from "@tanstack/react-query";
 import { ArrowLeft } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { toast } from "sonner";
 import { clientApi } from "@/api/client";
 import { Dialogs } from "@/api/desktop";
+import { useHost } from "@/api/hostContext";
 import type {
   NativeCommand,
   Reference,
@@ -69,6 +71,8 @@ import { Empty } from "@/components/ui/empty";
 import { Input } from "@/components/ui/input";
 import { useComposerShortcuts } from "@/features/settings/Preferences";
 import { isDesktop, isMac } from "@/features/settings/shortcuts";
+import { buildTerminalChatContext } from "@/features/terminal/terminalReference";
+import { fetchTerminalSnapshot } from "@/features/terminal/terminalSession";
 import { ComposerContext, ReferenceScopeContext } from "./ComposerContext";
 
 const extensions = [...promptExtensions, ReferenceNode];
@@ -86,6 +90,7 @@ type Actions = {
 };
 
 export function ComposerInput({
+  agentId,
   chatId,
   draftAgentId,
   sessionId,
@@ -124,6 +129,7 @@ export function ComposerInput({
   visible: isVisible,
   autoFocus,
 }: {
+  agentId?: string;
   chatId: string;
   draftAgentId?: string;
   sessionId?: string;
@@ -166,6 +172,7 @@ export function ComposerInput({
   autoFocus?: boolean;
 }) {
   const { t } = useTranslation();
+  const host = useHost();
   const composer = useContext(ComposerContext);
   const referenceScope = useMemo(
     () => ({ sessionId, workingCopyId }),
@@ -194,6 +201,7 @@ export function ComposerInput({
   const mentions = useMentionSources(
     kind === "mention",
     query,
+    agentId ?? draftAgentId,
     sessionId,
     collaboratorIds,
     remoteCollaborators,
@@ -873,7 +881,9 @@ export function ComposerInput({
   useEffect(() => {
     if (isVisible === false) return;
     const key = reply ? sessionId! : chatId;
-    const insertion = composer?.insertions.get(key);
+    const insertion = composer?.getInsertion
+      ? composer.getInsertion(host.id, key)
+      : composer?.insertions.get(key);
     if (
       !composer ||
       !editor ||
@@ -901,24 +911,45 @@ export function ComposerInput({
       }
       chain.focus("end").run();
       onCommand("chat");
-      composer.inserted(key, insertion.id);
+      composer.inserted(key, insertion.id, host.id);
       return;
     }
     if (insertion.kind === "reply") {
-      editor
-        .chain()
-        .insertContentAt(doc.content.size, insertion.content)
-        .focus("end")
-        .run();
+      const isEmpty =
+        doc.childCount === 1 &&
+        doc.firstChild?.type.name === "paragraph" &&
+        doc.firstChild.content.size === 0;
+      const endsWithEmptyParagraph =
+        !isEmpty &&
+        doc.lastChild?.type.name === "paragraph" &&
+        doc.lastChild.content.size === 0;
+      const chain = editor.chain();
+      if (isEmpty) {
+        chain.insertContentAt({ from: 0, to: doc.content.size }, insertion.content);
+      } else if (endsWithEmptyParagraph && doc.lastChild) {
+        chain.insertContentAt(
+          {
+            from: doc.content.size - doc.lastChild.nodeSize,
+            to: doc.content.size,
+          },
+          insertion.content,
+        );
+      } else {
+        chain.insertContentAt(doc.content.size, insertion.content);
+      }
+      chain.focus("end").run();
       onCommand("chat");
-      composer.inserted(key, insertion.id);
+      composer.inserted(key, insertion.id, host.id);
       return;
     }
     if (insertion.kind !== "reference") return;
-    const inline = [
+    const inline: JSONContent[] = [
       ...(doc.lastChild?.content.size ? [{ type: "text", text: " " }] : []),
       { type: "reference", attrs: { reference: insertion.reference } },
-      { type: "text", text: " " },
+      {
+        type: "text",
+        text: insertion.prefillText ? ` ${insertion.prefillText}` : " ",
+      },
     ];
     const paragraph = doc.lastChild?.type.name === "paragraph";
     editor
@@ -929,8 +960,8 @@ export function ComposerInput({
         paragraph ? inline : { type: "paragraph", content: inline },
       )
       .run();
-    composer.inserted(key, insertion.id);
-  }, [editor, disabled, isVisible, composer, chatId, sessionId, reply, onCommand]);
+    composer.inserted(key, insertion.id, host.id);
+  }, [editor, disabled, isVisible, composer, host.id, chatId, sessionId, reply, onCommand]);
 
   function choose(option: Option) {
     if (!editor || disabled) return;
@@ -983,6 +1014,82 @@ export function ComposerInput({
           trigger.end +
           (next === " " && (option.reference || option.native) ? 1 : 0),
       };
+    }
+    if (option.terminalTarget) {
+      const target = option.terminalTarget;
+      const deleteChain = editor
+        .chain()
+        .focus()
+        .command(({ tr }) => {
+          closeHistory(tr);
+          return true;
+        });
+      if (!browser) deleteChain.deleteRange(range);
+      deleteChain.run();
+      editor.view.dispatch(closeHistory(editor.state.tr));
+      dismiss(false);
+      void fetchTerminalSnapshot(
+        target.agentId,
+        target.terminalId,
+        target.sessionId,
+        80,
+        host.client,
+      )
+        .then((snap) => {
+          if (!snap.text.trim()) {
+            toast.info(
+              t(
+                snap.altScreen
+                  ? "terminal.altScreenHint"
+                  : "terminal.noOutput",
+              ),
+            );
+            return;
+          }
+          const ctx = buildTerminalChatContext({
+            terminalId: snap.terminalId || target.terminalId,
+            cwd: snap.cwd || target.cwd,
+            command: snap.command,
+            exitCode: snap.exitCode,
+            text: snap.text,
+            lines: snap.lines,
+            truncated: snap.truncated,
+            sensitiveHint: snap.sensitiveHint,
+            fallbackLabel: t("workspace.terminal"),
+            formatLines: (count) => t("terminal.linesCount", { count }),
+          });
+          if (!ctx || editor.isDestroyed) return;
+          if (ctx.kind === "file") {
+            onFiles?.([ctx.file]);
+            return;
+          }
+          const insertPos = editor.state.selection.to;
+          const content = [
+            { type: "reference", attrs: { reference: ctx.reference } },
+            { type: "text", text: " " },
+          ];
+          const insertChain = editor
+            .chain()
+            .focus()
+            .command(({ tr }) => {
+              closeHistory(tr);
+              return true;
+            });
+          if (editor.state.selection.$to.parent.type.spec.code) {
+            insertChain.insertContentAt(editor.state.selection.$to.after(), {
+              type: "paragraph",
+              content,
+            });
+          } else {
+            insertChain.insertContentAt(insertPos, content);
+          }
+          insertChain.run();
+          editor.view.dispatch(closeHistory(editor.state.tr));
+        })
+        .catch((error) => {
+          toast.error(error instanceof Error ? error.message : String(error));
+        });
+      return;
     }
     const chain = editor
       .chain()

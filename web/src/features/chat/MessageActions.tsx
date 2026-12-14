@@ -2,6 +2,7 @@ import type { ReactNode } from "react";
 import { Bookmark, Forward, NotebookPen, Pencil, Quote, Split } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
+import { canWriteHostNotes, useHost } from "@/api/hostContext";
 import type { MessageQuote } from "@/api/types.gen";
 import { Button } from "@/components/ui/button";
 import { CodeBlockCopyButton } from "@/components/ui/code-block";
@@ -41,8 +42,11 @@ export function MessageActions({
   children?: ReactNode;
 }) {
   const { t, i18n } = useTranslation();
+  const host = useHost();
   const clip = useChatClip();
-  const canClip = Boolean(clip && sessionId && message.runId);
+  const canClip = Boolean(
+    clip && sessionId && message.runId && canWriteHostNotes(host),
+  );
   useLocalDayKey();
   const formattedTime = formatMessageTime(timestamp, i18n.language, {
     formatYesterday: (time) => t("chat.yesterdayTime", { time }),
@@ -119,7 +123,9 @@ export function MessageActions({
                   size="icon-xs"
                   aria-label={t("tasks.bookmark")}
                   title={t("tasks.bookmark")}
-                  onClick={() => clip!.bookmarkMessage(sessionId!, message)}
+                  onClick={() =>
+                    clip!.bookmarkMessage(sessionId!, message, host.id)
+                  }
                 >
                   <Bookmark />
                 </Button>
@@ -134,6 +140,7 @@ export function MessageActions({
                       sessionId!,
                       message,
                       event.currentTarget,
+                      host.id,
                     )
                   }
                 >

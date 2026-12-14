@@ -29,6 +29,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { api, queryClient } from "@/api/client";
+import type { HostId } from "@/api/hostContext";
 import type { Agent, Overview } from "@/api/types.gen";
 import { Dialogs, Notifications } from "@/api/desktop";
 import { ErrorNotice, Loading } from "@/components/common";
@@ -281,7 +282,7 @@ const sectionGroups = [
         icon: Sparkles,
         fields: [...textModelsSearchFields],
       },
- { id: "remoteDevices", icon: Monitor, fields: [] },
+      { id: "remoteDevices", icon: Monitor, fields: [] },
       {
         id: "shortcuts",
         icon: Keyboard,
@@ -440,6 +441,8 @@ export function SettingsPage({
   shortcutsTarget,
   updatesTarget,
   usageStatsTarget,
+  activeHostId,
+  remoteDevicesTarget,
   desktopUpdates,
   onOpenPlugin,
   onOpenArchivedAgent,
@@ -471,6 +474,8 @@ export function SettingsPage({
   shortcutsTarget?: number;
   updatesTarget?: number;
   usageStatsTarget?: number;
+  activeHostId?: HostId;
+  remoteDevicesTarget?: number;
   desktopUpdates?: DesktopUpdatesController;
   onOpenPlugin: (id?: string) => void;
   onOpenArchivedAgent?: (agent: Agent) => void;
@@ -495,9 +500,11 @@ export function SettingsPage({
             ? "changeActions"
             : usageStatsTarget
               ? "usageStats"
-              : updatesTarget && isDesktopApp()
-                ? "updates"
-                : "general",
+              : remoteDevicesTarget
+                ? "remoteDevices"
+                : updatesTarget && isDesktopApp()
+                  ? "updates"
+                  : "general",
   );
   const [providerId, setProviderId] = useState(providerTarget?.id);
   const [providerPlugin, setProviderPlugin] = useState(
@@ -542,6 +549,13 @@ export function SettingsPage({
       if (innerWidth < 760) setSidebar(false);
     }
   }, [usageStatsTarget]);
+  useEffect(() => {
+    if (remoteDevicesTarget) {
+      setSection("remoteDevices");
+      setSearch("");
+      if (innerWidth < 760) setSidebar(false);
+    }
+  }, [remoteDevicesTarget]);
   useEffect(() => {
     if (generalTarget) {
       setSection("general");
@@ -674,6 +688,23 @@ export function SettingsPage({
                 t(title),
                 ...rows.flatMap(({ label, keys }) => [t(label), keys]),
               ])
+            : []),
+          ...(item.id === "remoteDevices"
+            ? [
+                "Lever Cloud",
+                "Relay",
+                "lever-relay",
+                "盲中继",
+                "Hub",
+                "SSH",
+                "局域网",
+                "配对",
+                "远程",
+                "背书",
+                "账号与中继",
+                "屏幕共享",
+                "开放的 Agent",
+              ]
             : []),
           ...(item.id === "archivedAgents"
             ? [
@@ -960,8 +991,7 @@ export function SettingsPage({
               >
                 <ToggleGroup
                   type="single"
-                  variant="outline"
-                  spacing={0}
+                  variant="segmented"
                   value={
                     preferences.expandAgentActivity ? "expanded" : "collapsed"
                   }
@@ -1551,6 +1581,7 @@ export function SettingsPage({
           <UsageStatsPage
             visible={visible && (!!query || section === "usageStats")}
             providers={providers.data ?? []}
+            activeHostId={activeHostId}
             onOpenChat={onOpenChat}
           />
         );
@@ -1841,7 +1872,9 @@ export function SettingsPage({
                     id !== "usageStats" &&
                     id !== "textModels" &&
                     id !== "browserComputer" && (
-                      <h2 id={`settings-section-${id}`}>{t(`settings.${id}`)}</h2>
+                      <h2 id={`settings-section-${id}`}>
+                        {t(`settings.${id}`)}
+                      </h2>
                     )}
                   {content(id)}
                 </section>

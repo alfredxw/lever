@@ -10,6 +10,12 @@ import {
 } from "@/features/tasks/noteConversationLink";
 import { parseTaskMarkdown, taskNoteSchema } from "@/features/tasks/taskDocument";
 import { extractSelectionAnchor } from "./conversationFindDom";
+import {
+  formatTableRowsAsLines,
+  promptQuoteSchema,
+  wrapAsReplyQuote,
+  type ExtractedTableRow,
+} from "./selectionQuote";
 
 const STRIPPED_SELECTION_SELECTOR = [
   "button",
@@ -149,7 +155,7 @@ function normalizeClonedCodeBlocks(container: HTMLElement, doc: Document) {
     container.querySelectorAll('[data-slot="code-block"], pre'),
   );
   for (const wrapper of wrappers) {
-    if (!wrapper.isConnected) continue;
+    if (!container.contains(wrapper)) continue;
     if (
       wrapper.tagName === "PRE" &&
       wrapper.closest('[data-slot="code-block"]')
@@ -167,6 +173,202 @@ function normalizeClonedCodeBlocks(container: HTMLElement, doc: Document) {
   }
 }
 
+function wrapOrphanTableFragments(container: HTMLElement, doc: Document) {
+  const visit = (parent: Element) => {
+    const children = Array.from(parent.children);
+    let i = 0;
+    while (i < children.length) {
+      const child = children[i];
+      const tag = child.tagName;
+      const parentTag = parent.tagName;
+      const isOrphanSection =
+        (tag === "THEAD" || tag === "TBODY" || tag === "TFOOT") &&
+        parentTag !== "TABLE";
+      const isOrphanRow =
+        tag === "TR" &&
+        parentTag !== "TABLE" &&
+        parentTag !== "THEAD" &&
+        parentTag !== "TBODY" &&
+        parentTag !== "TFOOT";
+      const isOrphanCell =
+        (tag === "TD" || tag === "TH") && parentTag !== "TR";
+
+      if (isOrphanSection || isOrphanRow || isOrphanCell) {
+        const group: Element[] = [child];
+        let j = i + 1;
+        while (j < children.length) {
+          const nextTag = children[j].tagName;
+          const sameKind = isOrphanSection
+            ? nextTag === "THEAD" || nextTag === "TBODY" || nextTag === "TFOOT"
+            : isOrphanRow
+              ? nextTag === "TR"
+              : nextTag === "TD" || nextTag === "TH";
+          if (!sameKind) break;
+          group.push(children[j]);
+          j++;
+        }
+        const table = doc.createElement("table");
+        parent.insertBefore(table, group[0]);
+        if (isOrphanSection) {
+          for (const el of group) table.appendChild(el);
+        } else if (isOrphanRow) {
+          const tbody = doc.createElement("tbody");
+          for (const el of group) tbody.appendChild(el);
+          table.appendChild(tbody);
+        } else {
+          const tbody = doc.createElement("tbody");
+          const tr = doc.createElement("tr");
+          for (const el of group) tr.appendChild(el);
+          tbody.appendChild(tr);
+          table.appendChild(tbody);
+        }
+        i = j;
+        continue;
+      }
+
+      if (tag !== "TABLE") {
+        visit(child);
+      }
+      i++;
+    }
+  };
+  visit(container);
+}
+
+function collectTableRows(table: Element): {
+  rows: ExtractedTableRow[];
+  singleNonEmptyCell: Element | null;
+} {
+  const rowEls = Array.from(table.querySelectorAll("tr")).filter(
+    (tr) => tr.closest("table") === table,
+  );
+  const rows: ExtractedTableRow[] = [];
+  let singleNonEmptyCell: Element | null = null;
+  let nonEmptyCellCount = 0;
+
+  for (const tr of rowEls) {
+    const cellEls = Array.from(tr.children).filter(
+      (el) => el.tagName === "TD" || el.tagName === "TH",
+    );
+    if (!cellEls.length) continue;
+    const cells = cellEls.map((el) => el.textContent ?? "");
+    const hasContent = cells.some((text) => text.trim().length > 0);
+    if (!hasContent) continue;
+    for (const cellEl of cellEls) {
+      if ((cellEl.textContent ?? "").trim().length > 0) {
+        nonEmptyCellCount += 1;
+        singleNonEmptyCell = nonEmptyCellCount === 1 ? cellEl : null;
+      }
+    }
+    const isHeader =
+      tr.parentElement?.tagName === "THEAD" ||
+      cellEls.every((el) => el.tagName === "TH");
+    rows.push({ cells, isHeader });
+  }
+
+  return {
+    rows,
+    singleNonEmptyCell:
+      rows.length === 1 && nonEmptyCellCount === 1 ? singleNonEmptyCell : null,
+  };
+}
+
+function unwrapSingleCellTables(container: HTMLElement, doc: Document) {
+  const tables = Array.from(container.querySelectorAll("table"));
+  for (const table of tables) {
+    if (!container.contains(table)) continue;
+    const { rows, singleNonEmptyCell } = collectTableRows(table);
+    if (!rows.length) {
+      table.remove();
+      continue;
+    }
+    if (singleNonEmptyCell) {
+      const p = doc.createElement("p");
+      while (singleNonEmptyCell.firstChild) {
+        p.appendChild(singleNonEmptyCell.firstChild);
+      }
+      table.replaceWith(p);
+    }
+  }
+}
+
+function normalizeClonedTablesForPrompt(container: HTMLElement, doc: Document) {
+  const tables = Array.from(container.querySelectorAll("table"));
+  for (const table of tables) {
+    if (!container.contains(table)) continue;
+    const { rows, singleNonEmptyCell } = collectTableRows(table);
+    if (!rows.length) {
+      table.remove();
+      continue;
+    }
+    if (singleNonEmptyCell) {
+      const p = doc.createElement("p");
+      while (singleNonEmptyCell.firstChild) {
+        p.appendChild(singleNonEmptyCell.firstChild);
+      }
+      table.replaceWith(p);
+      continue;
+    }
+    const lines = formatTableRowsAsLines(rows);
+    if (!lines.length) {
+      table.remove();
+      continue;
+    }
+    const p = doc.createElement("p");
+    lines.forEach((line, index) => {
+      if (index > 0) p.appendChild(doc.createElement("br"));
+      p.appendChild(doc.createTextNode(line));
+    });
+    table.replaceWith(p);
+  }
+}
+
+function extractFallbackText(container: HTMLElement, range: Range): string {
+  const clone = container.cloneNode(true) as HTMLElement;
+  clone.querySelectorAll("br").forEach((br) => br.replaceWith("\n"));
+  return (clone.textContent || range.toString()).replace(/\r\n?/g, "\n").trim();
+}
+
+function cloneSelectionContainer(range: Range): {
+  doc: Document;
+  container: HTMLElement;
+  enclosingPre: Element | null;
+} {
+  const doc = range.commonAncestorContainer.ownerDocument ?? document;
+  const ancestorEl =
+    range.commonAncestorContainer.nodeType === Node.ELEMENT_NODE
+      ? (range.commonAncestorContainer as Element)
+      : range.commonAncestorContainer.parentElement;
+
+  const enclosingPre =
+    ancestorEl?.closest('pre, [data-slot="code-block"]') ?? null;
+  const container = doc.createElement("div");
+  const fragment = range.cloneContents();
+  if (enclosingPre) {
+    container.appendChild(fragment);
+    container
+      .querySelectorAll(STRIPPED_SELECTION_SELECTOR)
+      .forEach((node) => node.remove());
+    return { doc, container, enclosingPre };
+  }
+
+  const enclosingInlineCode = ancestorEl?.closest("code");
+  if (enclosingInlineCode && !enclosingInlineCode.closest("pre")) {
+    const code = doc.createElement("code");
+    code.appendChild(fragment);
+    container.appendChild(code);
+  } else {
+    container.appendChild(fragment);
+  }
+
+  container
+    .querySelectorAll(STRIPPED_SELECTION_SELECTOR)
+    .forEach((node) => node.remove());
+  normalizeClonedCodeBlocks(container, doc);
+  wrapOrphanTableFragments(container, doc);
+  return { doc, container, enclosingPre: null };
+}
+
 export function markdownToClipBlocks(markdown: string): JSONContent[] {
   const trimmed = markdown.trim();
   if (!trimmed) return [];
@@ -179,20 +381,9 @@ export function selectionRangeToClipBlocks(range: Range): {
   blocks: JSONContent[];
   previewText: string;
 } {
-  const doc = range.commonAncestorContainer.ownerDocument ?? document;
-  const ancestorEl =
-    range.commonAncestorContainer.nodeType === Node.ELEMENT_NODE
-      ? (range.commonAncestorContainer as Element)
-      : range.commonAncestorContainer.parentElement;
-
-  const enclosingPre = ancestorEl?.closest('pre, [data-slot="code-block"]');
+  const { doc, container, enclosingPre } = cloneSelectionContainer(range);
   if (enclosingPre) {
-    const temp = doc.createElement("div");
-    temp.appendChild(range.cloneContents());
-    temp
-      .querySelectorAll(STRIPPED_SELECTION_SELECTOR)
-      .forEach((node) => node.remove());
-    const codeText = extractCodeText(temp);
+    const codeText = extractCodeText(container);
     const fallback = range.toString().replace(/\r\n?/g, "\n");
     const text = codeText || fallback;
     if (!text.trim()) return { blocks: [], previewText: "" };
@@ -209,25 +400,9 @@ export function selectionRangeToClipBlocks(range: Range): {
     };
   }
 
-  const container = doc.createElement("div");
-  const fragment = range.cloneContents();
-  const enclosingInlineCode = ancestorEl?.closest("code");
-  if (enclosingInlineCode && !enclosingInlineCode.closest("pre")) {
-    const code = doc.createElement("code");
-    code.appendChild(fragment);
-    container.appendChild(code);
-  } else {
-    container.appendChild(fragment);
-  }
+  unwrapSingleCellTables(container, doc);
 
-  container
-    .querySelectorAll(STRIPPED_SELECTION_SELECTOR)
-    .forEach((node) => node.remove());
-  normalizeClonedCodeBlocks(container, doc);
-
-  const rawText = (container.textContent || range.toString())
-    .replace(/\r\n?/g, "\n")
-    .trim();
+  const rawText = extractFallbackText(container, range);
   if (!rawText) return { blocks: [], previewText: "" };
 
   try {
@@ -246,6 +421,43 @@ export function selectionRangeToClipBlocks(range: Range): {
       blocks: plainTextBlocks(rawText),
       previewText: rawText,
     };
+  }
+}
+
+export function buildSelectionQuoteContent(range: Range): JSONContent[] {
+  const { doc, container, enclosingPre } = cloneSelectionContainer(range);
+  if (enclosingPre) {
+    const codeText = extractCodeText(container);
+    const fallback = range.toString().replace(/\r\n?/g, "\n");
+    const text = codeText || fallback;
+    if (!text.trim()) return [];
+    const language = detectCodeLanguage(enclosingPre);
+    return wrapAsReplyQuote(
+      [
+        {
+          type: "codeBlock",
+          ...(language ? { attrs: { language } } : {}),
+          content: [{ type: "text", text }],
+        },
+      ],
+      text,
+    );
+  }
+
+  normalizeClonedTablesForPrompt(container, doc);
+
+  const rawText = extractFallbackText(container, range);
+  if (!rawText) return [];
+
+  try {
+    const parsed = ProseMirrorDOMParser.fromSchema(promptQuoteSchema).parse(
+      container,
+    );
+    const json = parsed.toJSON() as JSONContent;
+    const blocks = Array.isArray(json.content) ? json.content : [];
+    return wrapAsReplyQuote(blocks, rawText);
+  } catch {
+    return wrapAsReplyQuote([], rawText);
   }
 }
 

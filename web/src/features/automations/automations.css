@@ -300,42 +300,6 @@
   background: var(--auto-sig-running);
 }
 
-/* ── Segmented Toggle Group (Craft-aligned with prototype) ── */
-.automation-segmented {
-  display: inline-flex;
-  align-items: center;
-  padding: 2px;
-  border-radius: 8px;
-  border: 1px solid var(--auto-border);
-  background: var(--auto-bg);
-  gap: 2px;
-}
-
-.automation-segmented [data-slot="toggle-group-item"] {
-  height: 23px;
-  min-width: 0;
-  padding: 0 8px;
-  border: 0;
-  border-radius: 6px;
-  background: transparent;
-  font-size: 11.5px;
-  font-weight: 500;
-  color: var(--muted-foreground);
-  box-shadow: none;
-}
-
-.automation-segmented [data-slot="toggle-group-item"]:hover {
-  background: var(--control-hover);
-  color: var(--foreground);
-}
-
-.automation-segmented [data-slot="toggle-group-item"][data-state="on"],
-.automation-segmented [data-slot="toggle-group-item"][aria-pressed="true"] {
-  background: var(--control-selected);
-  color: var(--foreground);
-  font-weight: 600;
-}
-
 /* ── Main Content Stage ── */
 .automation-content {
   container: automation-content / inline-size;
@@ -2096,12 +2060,10 @@ button.automation-run-title:focus-visible {
   min-width: 0;
 }
 
-.automation-form-row[data-stacked] .automation-form-value,
-.automation-form-row[data-stacked] .automation-toggle-options {
+.automation-form-row[data-stacked] .automation-form-value {
   justify-content: flex-start;
 }
 
-.automation-toggle-options,
 .automation-interval-controls {
   display: flex;
   flex-wrap: wrap;

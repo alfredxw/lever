@@ -197,3 +197,92 @@ test("peerApi GET /providers/{id}/models?refresh=true triggers live remote refre
       err.status === 426 && err.code === "model_refresh_unsupported",
   );
 });
+
+test("peerApi GET /usage/overview forwards on usage_v1 peers and fails fast on offline/legacy hosts", async () => {
+  const fakeQC = {} as never;
+  const modernPeer = {
+    nodeId: sampleNode.nodeId,
+    node: {
+      ...sampleNode,
+      features: [...sampleNode.features, "usage_v1"],
+    },
+    spaceId: "",
+  };
+  const calls: string[] = [];
+  const overview = await peerApi<{ subscriptions: unknown[]; fetchedAt: string }>(
+    modernPeer,
+    "/usage/overview?tz=UTC&refresh=true",
+    undefined,
+    "GET",
+    undefined,
+    async (path) => {
+      calls.push(path);
+      return { subscriptions: [], fetchedAt: "2026-12-14T10:00:00Z" } as never;
+    },
+    fakeQC,
+  );
+  assert.deepEqual(calls, ["/nodes/node-ssh-1/usage/overview?tz=UTC&refresh=true"]);
+  assert.equal(overview.fetchedAt, "2026-12-14T10:00:00Z");
+
+  // Offline peer fails fast with 503 without sending a network request.
+  const offlinePeer = {
+    ...modernPeer,
+    node: { ...modernPeer.node, online: false },
+  };
+  await assert.rejects(
+    () =>
+      peerApi(
+        offlinePeer,
+        "/usage/overview?tz=UTC",
+        undefined,
+        "GET",
+        undefined,
+        async () => {
+          throw new Error("should not call remote");
+        },
+        fakeQC,
+      ),
+    (err: Error & { status?: number; code?: string }) =>
+      err.status === 503 && err.code === "host_offline",
+  );
+
+  // Online peer missing usage_v1 fails fast with 426 usage_unsupported.
+  const legacyPeer = {
+    ...modernPeer,
+    node: { ...sampleNode },
+  };
+  await assert.rejects(
+    () =>
+      peerApi(
+        legacyPeer,
+        "/usage/overview?tz=UTC",
+        undefined,
+        "GET",
+        undefined,
+        async () => {
+          throw new Error("should not call remote");
+        },
+        fakeQC,
+      ),
+    (err: Error & { status?: number; code?: string }) =>
+      err.status === 426 && err.code === "usage_unsupported",
+  );
+
+  // 404/501 from remote normalizes to usage_unsupported.
+  await assert.rejects(
+    () =>
+      peerApi(
+        modernPeer,
+        "/usage/overview?tz=UTC",
+        undefined,
+        "GET",
+        undefined,
+        async () => {
+          throw Object.assign(new Error("Not Found"), { status: 404 });
+        },
+        fakeQC,
+      ),
+    (err: Error & { status?: number; code?: string }) =>
+      err.status === 426 && err.code === "usage_unsupported",
+  );
+});

@@ -150,6 +150,9 @@ export function AutomationConfigView({
   const [memoryEnabled, setMemoryEnabled] = useState(() =>
     automationMemoryEnabledOf(plan),
   );
+  const [deliverToChannel, setDeliverToChannel] = useState(
+    Boolean(plan.deliverToChannel),
+  );
   const [addingScope, setAddingScope] = useState(false);
   const [pendingAgentId, setPendingAgentId] = useState("");
   const [highlightedSection, setHighlightedSection] =
@@ -172,6 +175,7 @@ export function AutomationConfigView({
     setDeliveryMode(deliveryModeOf(plan));
     setWorkItem(plan.workItem ?? true);
     setMemoryEnabled(automationMemoryEnabledOf(plan));
+    setDeliverToChannel(Boolean(plan.deliverToChannel));
   }, [plan]);
 
   useEffect(() => {
@@ -196,10 +200,16 @@ export function AutomationConfigView({
   const primaryTarget = targets[0];
   const primaryAgent = agents.find((a) => a.id === primaryTarget?.agentId);
   const isMultiTarget = targets.length > 1;
+  const isSessionWatch = Boolean(plan.sessionBound) || mode === "session";
+  const boundChat = plan.destination.chatId
+    ? chats.find((c) => c.id === plan.destination.chatId)
+    : undefined;
+  const isChannelWatch =
+    isSessionWatch && Boolean(boundChat?.channel || deliverToChannel);
   const ownedChats = chats.filter(
     (c) => !c.channel && c.agentId === primaryTarget?.agentId,
   );
-  const sharedMode = mode !== "newChat" && !isMultiTarget;
+  const sharedMode = !isSessionWatch && mode !== "newChat" && !isMultiTarget;
   const existingChat = sharedMode && chatSource === "existing";
 
   const selectedSource = eventSources.find(
@@ -225,7 +235,10 @@ export function AutomationConfigView({
       });
       onSaved();
     },
-    onError: (error) => toast.error(error.message),
+    onError: (error) => {
+      setDeliverToChannel(Boolean(plan.deliverToChannel));
+      toast.error(error.message);
+    },
   });
 
   function buildInput(overrides?: {
@@ -245,6 +258,7 @@ export function AutomationConfigView({
     deliveryMode?: DeliveryMode;
     workItem?: boolean;
     memoryEnabled?: boolean;
+    deliverToChannel?: boolean;
   }): AutomationInput | undefined {
     const nextName = (overrides?.name ?? name).trim();
     const nextPrompt = (overrides?.prompt ?? prompt).trim();
@@ -268,6 +282,8 @@ export function AutomationConfigView({
     const nextDelivery = overrides?.deliveryMode ?? deliveryMode;
     const nextWorkItem = overrides?.workItem ?? workItem;
     const nextMemoryEnabled = overrides?.memoryEnabled ?? memoryEnabled;
+    const nextDeliverToChannel =
+      overrides?.deliverToChannel ?? deliverToChannel;
 
     if (!nextName || !nextPrompt || !nextTargets.length) return;
     if (useExisting && !nextChatId) return;
@@ -328,6 +344,7 @@ export function AutomationConfigView({
         : false,
       preRunHook: plan.preRunHook,
       sessionBound: plan.sessionBound,
+      deliverToChannel: isChannelWatch ? nextDeliverToChannel : undefined,
       workItem: nextWorkItem,
       quiet: nextNotify === "silent",
     };
@@ -1080,9 +1097,8 @@ export function AutomationConfigView({
               </div>
               <ToggleGroup
                 type="single"
+                variant="segmented"
                 size="sm"
-                className="automation-segmented"
-                spacing={0}
                 value={deliveryMode}
                 disabled={savePlan.isPending}
                 onValueChange={(value) => {
@@ -1113,9 +1129,8 @@ export function AutomationConfigView({
               </div>
               <ToggleGroup
                 type="single"
+                variant="segmented"
                 size="sm"
-                className="automation-segmented"
-                spacing={0}
                 value={notifyPolicy}
                 disabled={savePlan.isPending}
                 onValueChange={(value) => {
@@ -1139,81 +1154,110 @@ export function AutomationConfigView({
                   {t("automations.destination")}
                 </div>
               </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <ToggleGroup
-                  type="single"
-                  size="sm"
-                  className="automation-segmented"
-                  spacing={0}
-                  value={mode}
-                  disabled={savePlan.isPending}
-                  onValueChange={(value) => {
-                    if (!value) return;
-                    const nextMode = value as AutomationDestination["mode"];
-                    setMode(nextMode);
-                    commit({ mode: nextMode });
-                  }}
-                >
-                  {(["topic", "chat", "newChat"] as const).map((id) => (
-                    <ToggleGroupItem key={id} value={id}>
-                      {t("automations.destinationOption." + id)}
-                    </ToggleGroupItem>
-                  ))}
-                </ToggleGroup>
-                {sharedMode && (
+              {isSessionWatch ? (
+                <div className="text-xs text-muted-foreground">
+                  {boundChat
+                    ? displayChatTitle(boundChat, t)
+                    : t("automations.sessionWatches")}
+                </div>
+              ) : (
+                <div className="flex flex-wrap items-center gap-2">
                   <ToggleGroup
                     type="single"
+                    variant="segmented"
                     size="sm"
-                    className="automation-segmented"
-                    spacing={0}
-                    value={chatSource}
+                    value={mode}
                     disabled={savePlan.isPending}
                     onValueChange={(value) => {
                       if (!value) return;
-                      const nextSrc = value as "existing" | "dedicated";
-                      setChatSource(nextSrc);
-                      if (nextSrc === "dedicated") {
-                        setChatId("");
-                        commit({ chatSource: "dedicated", chatId: "" });
-                      }
+                      const nextMode = value as AutomationDestination["mode"];
+                      setMode(nextMode);
+                      commit({ mode: nextMode });
                     }}
                   >
-                    <ToggleGroupItem
-                      value="existing"
-                      disabled={!ownedChats.length}
-                    >
-                      {t("automations.chatSource.existing")}
-                    </ToggleGroupItem>
-                    <ToggleGroupItem value="dedicated">
-                      {t("automations.chatSource.dedicated")}
-                    </ToggleGroupItem>
+                    {(["topic", "chat", "newChat"] as const).map((id) => (
+                      <ToggleGroupItem key={id} value={id}>
+                        {t("automations.destinationOption." + id)}
+                      </ToggleGroupItem>
+                    ))}
                   </ToggleGroup>
-                )}
-                {existingChat && (
-                  <SearchableSelect
-                    id="automation-inline-chat"
-                    label={t("workspace.chat")}
-                    className="automation-compact-select"
-                    value={chatId}
-                    placeholder={t("automations.selectChat")}
-                    searchLabel={t("conversationSearch.searchChats")}
-                    emptyLabel={t("tasks.noMatches")}
-                    disabled={savePlan.isPending || !ownedChats.length}
-                    onChange={(nextChat) => {
-                      setChatId(nextChat);
-                      commit({
-                        chatSource: "existing",
-                        chatId: nextChat,
-                      });
-                    }}
-                    options={ownedChats.map((item) => ({
-                      id: item.id,
-                      label: displayChatTitle(item, t),
-                    }))}
-                  />
-                )}
-              </div>
+                  {sharedMode && (
+                    <ToggleGroup
+                      type="single"
+                      variant="segmented"
+                      size="sm"
+                      value={chatSource}
+                      disabled={savePlan.isPending}
+                      onValueChange={(value) => {
+                        if (!value) return;
+                        const nextSrc = value as "existing" | "dedicated";
+                        setChatSource(nextSrc);
+                        if (nextSrc === "dedicated") {
+                          setChatId("");
+                          commit({ chatSource: "dedicated", chatId: "" });
+                        }
+                      }}
+                    >
+                      <ToggleGroupItem
+                        value="existing"
+                        disabled={!ownedChats.length}
+                      >
+                        {t("automations.chatSource.existing")}
+                      </ToggleGroupItem>
+                      <ToggleGroupItem value="dedicated">
+                        {t("automations.chatSource.dedicated")}
+                      </ToggleGroupItem>
+                    </ToggleGroup>
+                  )}
+                  {existingChat && (
+                    <SearchableSelect
+                      id="automation-inline-chat"
+                      label={t("workspace.chat")}
+                      className="automation-compact-select"
+                      value={chatId}
+                      placeholder={t("automations.selectChat")}
+                      searchLabel={t("conversationSearch.searchChats")}
+                      emptyLabel={t("tasks.noMatches")}
+                      disabled={savePlan.isPending || !ownedChats.length}
+                      onChange={(nextChat) => {
+                        setChatId(nextChat);
+                        commit({
+                          chatSource: "existing",
+                          chatId: nextChat,
+                        });
+                      }}
+                      options={ownedChats.map((item) => ({
+                        id: item.id,
+                        label: displayChatTitle(item, t),
+                      }))}
+                    />
+                  )}
+                </div>
+              )}
             </div>
+
+            {isChannelWatch && (
+              <div className="automation-cfg-row">
+                <div className="min-w-0">
+                  <div className="automation-cfg-label">
+                    {t("automations.deliverToChannel")}
+                  </div>
+                  <div className="automation-cfg-desc">
+                    {t("automations.deliverToChannelDesc")}
+                  </div>
+                </div>
+                <Switch
+                  size="sm"
+                  checked={deliverToChannel}
+                  disabled={savePlan.isPending}
+                  aria-label={t("automations.deliverToChannel")}
+                  onCheckedChange={(checked) => {
+                    setDeliverToChannel(checked);
+                    commit({ deliverToChannel: checked });
+                  }}
+                />
+              </div>
+            )}
 
             {automationMemorySupported(plan) && (
               <div className="automation-cfg-row">

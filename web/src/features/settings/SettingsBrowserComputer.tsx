@@ -1,11 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import {
   AlertCircle,
   ArrowUpRight,
-  Camera,
   Check,
   ChevronDown,
   ChevronRight,
@@ -13,7 +12,6 @@ import {
   Copy,
   Download,
   ExternalLink,
-  Hand,
   Lock,
   Monitor,
   RefreshCw,
@@ -30,7 +28,6 @@ import type {
   Overview,
   ProviderInfo,
 } from "@/api/types.gen";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   Collapsible,
@@ -64,7 +61,9 @@ import {
   PLAYWRIGHT_EXTENSION_STORE_URL,
   PLAYWRIGHT_EXTENSION_TOKEN_ENV,
   PLAYWRIGHT_MCP_ID,
+  buildCuaDriverServerInput,
   buildPlaywrightServerInput,
+  cuaExistingProfileEnabled,
   cuaInstallDestinationSummary,
   cuaManualInstallCommand,
   formatTokenCount,
@@ -72,6 +71,7 @@ import {
   isBrowserCapabilityMcpId,
   mcpEndpointSummary,
   mcpFallbackDescriptionKey,
+  normalizePlaywrightExtensionToken,
   playwrightConnectionModeOf,
   type BrowserCapabilityMcpId,
   type PlaywrightConnectionMode,
@@ -82,15 +82,30 @@ import {
   cuaDriverSetupQuery,
   isCuaSetupBusy,
   mcpServersQuery,
+  openChromeBrowser,
   openMacPrivacySettings,
   probeMcpServer,
   runCuaDriverSetup,
   setMcpServerAgentScope,
   setMcpServerEnabled,
   updateMcpServer,
+  verifyCuaPermissions,
   type MacPrivacyPane,
 } from "@/features/plugins/mcpQuery";
+import { copyTextToClipboard } from "@/lib/clipboard";
 import { cn } from "@/lib/utils";
+import {
+  ChromeSetupStepper,
+  CuaPermissionsSublist,
+  SetupQuietStatus,
+  SetupReadyBar,
+  SetupStep,
+  type SetupStepStatus,
+} from "./AutomationSetupStepper";
+import {
+  buildAutomationReadiness,
+  isCuaDirectCaptureReady,
+} from "./automationReadiness";
 
 export type CapabilityTone = "muted" | "positive" | "attention" | "error";
 export type BrowserControlMode = BrowserCapabilityMcpId;
@@ -180,6 +195,29 @@ export function browserCapabilityStatus(
       label: t("automation.browser.npxMissing"),
     };
   }
+  if (mode === CHROME_DEVTOOLS_MCP_ID && env?.chrome) {
+    if (env.chrome.status === "macos_permission") {
+      return {
+        enabled: true,
+        mode,
+        server: active,
+        tone: "attention",
+        label: t("automation.browser.permissionRequired"),
+      };
+    }
+    if (
+      env.chrome.status === "remote_debugging_off" ||
+      env.chrome.status === "error"
+    ) {
+      return {
+        enabled: true,
+        mode,
+        server: active,
+        tone: "attention",
+        label: t("automation.status.needsCheck"),
+      };
+    }
+  }
   if (active.probe?.ok) {
     return {
       enabled: true,
@@ -228,8 +266,17 @@ export function computerCapabilityStatus(
   const isMac = env?.os === "darwin";
   const driverReady = env?.cuaDriverAvailable === true;
   const probeOk = cuaServer?.probe?.ok === true;
+  const cuaPerms = env?.cuaPermissions;
+  const macPermsKnown = isMac && cuaPerms?.status === "ok";
+  const macPermsReady = macPermsKnown
+    ? cuaPerms.accessibility &&
+      cuaPerms.screenRecording &&
+      isCuaDirectCaptureReady(cuaPerms.directCaptureStatus)
+    : isMac && cuaPerms?.status === "error"
+      ? false
+      : probeOk;
   const totalSteps = isMac ? 2 : 1;
-  const doneSteps = (driverReady ? 1 : 0) + (isMac && probeOk ? 1 : 0);
+  const doneSteps = (driverReady ? 1 : 0) + (isMac && macPermsReady ? 1 : 0);
 
   if (!enabled) {
     return {
@@ -245,6 +292,27 @@ export function computerCapabilityStatus(
       enabled: true,
       tone: "attention",
       label: t("automation.computer.driverMissing"),
+      doneSteps,
+      totalSteps,
+    };
+  }
+  if (isMac && cuaPerms?.status === "ok" && !macPermsReady) {
+    return {
+      enabled: true,
+      tone: "attention",
+      label:
+        !cuaPerms.accessibility || !cuaPerms.screenRecording
+          ? t("automation.browser.permissionRequired")
+          : t("automation.status.needsCheck"),
+      doneSteps,
+      totalSteps,
+    };
+  }
+  if (isMac && cuaPerms?.status === "error") {
+    return {
+      enabled: true,
+      tone: "attention",
+      label: t("automation.status.needsCheck"),
       doneSteps,
       totalSteps,
     };
@@ -280,6 +348,8 @@ export function browserComputerNeedsAttention(
   servers: readonly MCPServer[] | undefined,
   env: AutomationEnvironment | undefined,
 ): boolean {
+  const readiness = buildAutomationReadiness(servers, env);
+  if (readiness.requiredPendingCount > 0) return true;
   const activeBrowser = activeBrowserServerFrom(servers);
   const cua = servers?.find((s) => s.id === CUA_DRIVER_MCP_ID);
   if (activeBrowser) {
@@ -430,7 +500,14 @@ export function SettingsBrowserComputer({
   const [openingPrivacy, setOpeningPrivacy] = useState<MacPrivacyPane | null>(
     null,
   );
-  const pendingFocusRecheckRef = useRef<"cua" | "chrome" | null>(null);
+  const [openingChrome, setOpeningChrome] = useState(false);
+  const [chromeStepsExpanded, setChromeStepsExpanded] = useState(false);
+  const [cuaStepsExpanded, setCuaStepsExpanded] = useState(false);
+  const [recheckingAll, setRecheckingAll] = useState(false);
+  const pendingFocusRecheckRef = useRef(false);
+  const lastFocusRecheckAtRef = useRef(0);
+  const prevChromeAllReadyRef = useRef<boolean | undefined>(undefined);
+  const prevCuaAllReadyRef = useRef<boolean | undefined>(undefined);
   const prevCuaSetupPhaseRef = useRef<CuaDriverSetup["phase"] | undefined>(
     undefined,
   );
@@ -522,15 +599,18 @@ export function SettingsBrowserComputer({
         (target
           ? playwrightConnectionModeOf(target)
           : (playwrightConnectionDraft ?? "standalone"));
+      const normalizedToken = normalizePlaywrightExtensionToken(
+        options?.playwrightExtensionToken,
+      );
       const wantsUpdate =
         Boolean(options?.playwrightConnection) ||
-        Boolean(options?.playwrightExtensionToken?.trim()) ||
+        Boolean(normalizedToken) ||
         Boolean(options?.clearPlaywrightExtensionToken);
       if (!target) {
         target = await createMcpServer(
           buildPlaywrightServerInput(undefined, connMode, {
             description: desc,
-            extensionToken: options?.playwrightExtensionToken,
+            extensionToken: normalizedToken || undefined,
           }),
           queryClient,
         );
@@ -543,7 +623,7 @@ export function SettingsBrowserComputer({
             connMode,
             {
               description: desc,
-              extensionToken: options?.playwrightExtensionToken,
+              extensionToken: normalizedToken || undefined,
               clearExtensionToken: options?.clearPlaywrightExtensionToken,
             },
           ),
@@ -646,7 +726,9 @@ export function SettingsBrowserComputer({
     mutationFn: async (mode: BrowserControlMode) => {
       await pauseOtherBrowserServers(mode);
       const pendingToken =
-        mode === PLAYWRIGHT_MCP_ID ? playwrightTokenDraft.trim() : "";
+        mode === PLAYWRIGHT_MCP_ID
+          ? normalizePlaywrightExtensionToken(playwrightTokenDraft)
+          : "";
       const pwConn =
         mode === PLAYWRIGHT_MCP_ID
           ? (findBrowserServer(servers, PLAYWRIGHT_MCP_ID)
@@ -678,6 +760,7 @@ export function SettingsBrowserComputer({
     },
     onSuccess: (probed) => {
       void queryClient.invalidateQueries({ queryKey: mcpServersQuery.queryKey });
+      void envQuery.refetch();
       if (probed.probe?.ok) {
         toast.success(
           t("mcp.toast.probeOk", {
@@ -822,6 +905,7 @@ export function SettingsBrowserComputer({
     },
     onSuccess: (probed) => {
       void queryClient.invalidateQueries({ queryKey: mcpServersQuery.queryKey });
+      void envQuery.refetch();
       if (!probed) {
         toast.info(t("automation.computer.driverStillMissing"));
         return;
@@ -1008,42 +1092,214 @@ export function SettingsBrowserComputer({
     },
   });
 
-  // Automatically re-check when returning from macOS System Settings.
+  const readiness = useMemo(
+    () =>
+      buildAutomationReadiness(servers, env, {
+        chromeGuideActive:
+          browserGuideOpen && effectiveBrowserMode === CHROME_DEVTOOLS_MCP_ID,
+        cuaGuideActive: cuaGuideOpen,
+      }),
+    [servers, env, browserGuideOpen, effectiveBrowserMode, cuaGuideOpen],
+  );
+
+  // Auto-collapse each capability stepper once all its required checks turn green.
+  const chromeAllReady = readiness.chrome?.allReady ?? false;
+  useEffect(() => {
+    const prev = prevChromeAllReadyRef.current;
+    prevChromeAllReadyRef.current = chromeAllReady;
+    if (prev !== undefined && prev !== chromeAllReady) {
+      setChromeStepsExpanded(false);
+    }
+  }, [chromeAllReady]);
+
+  const cuaAllReady = readiness.cua?.allReady ?? false;
+  useEffect(() => {
+    const prev = prevCuaAllReadyRef.current;
+    prevCuaAllReadyRef.current = cuaAllReady;
+    if (prev !== undefined && prev !== cuaAllReady) {
+      setCuaStepsExpanded(false);
+    }
+  }, [cuaAllReady]);
+
+  const verifyCuaCaptureMutation = useMutation({
+    mutationFn: () => verifyCuaPermissions(queryClient),
+    onSuccess: (nextEnv) => {
+      queryClient.setQueryData(
+        automationEnvironmentQuery(true, host.id).queryKey,
+        nextEnv,
+      );
+      if (nextEnv.cuaPermissions?.directCaptureStatus === "ready") {
+        toast.success(t("automation.readiness.captureVerifiedToast"));
+      } else {
+        pendingFocusRecheckRef.current = true;
+        toast.info(t("automation.readiness.capturePendingToast"));
+      }
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : t("common.error"));
+    },
+  });
+
+  const toggleCuaExistingProfileMutation = useMutation({
+    mutationFn: async (enabled: boolean) => {
+      const input = buildCuaDriverServerInput(cuaServer, {
+        existingProfile: enabled,
+        description: t("automation.computer.cuaDriverDesc"),
+      });
+      let saved: MCPServer;
+      if (cuaServer) {
+        saved = await updateMcpServer(CUA_DRIVER_MCP_ID, input, queryClient);
+      } else {
+        saved = await createMcpServer(input, queryClient);
+      }
+      updateServerInCache(queryClient, saved);
+      try {
+        const probed = await probeMcpServer(CUA_DRIVER_MCP_ID, queryClient);
+        updateServerInCache(queryClient, probed);
+      } catch {
+        // The MCP config change and daemon stop already took effect; recheck will reflect probe status.
+      }
+      return enabled;
+    },
+    onSuccess: (enabled) => {
+      void queryClient.invalidateQueries({ queryKey: mcpServersQuery.queryKey });
+      void envQuery.refetch();
+      toast.success(
+        t(
+          enabled
+            ? "automation.readiness.existingProfileOnToast"
+            : "automation.readiness.existingProfileOffToast",
+        ),
+      );
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : t("common.error"));
+    },
+  });
+
   const refetchEnv = envQuery.refetch;
-  const mutateProbeCua = probeCuaMutation.mutate;
   const probeCuaPending = probeCuaMutation.isPending;
-  const mutateConnectBrowser = connectBrowserMutation.mutate;
   const connectBrowserPending = connectBrowserMutation.isPending;
+  const runFullRecheck = useCallback(
+    async (opts?: { fromFocus?: boolean }) => {
+      if (recheckingAll) return;
+      const beforeReady = readiness.readyCount;
+      setRecheckingAll(true);
+      try {
+        const envRes = await refetchEnv();
+        const freshEnv = envRes.data ?? env;
+
+        let latestServers = servers;
+        if (canEditHost) {
+          const chromeSrv = servers.find(
+            (item) => item.id === CHROME_DEVTOOLS_MCP_ID && item.enabled,
+          );
+          if (
+            chromeSrv &&
+            !chromeSrv.probe?.ok &&
+            freshEnv?.chrome?.status === "ready" &&
+            !connectBrowserPending
+          ) {
+            try {
+              const probed = await probeMcpServer(
+                CHROME_DEVTOOLS_MCP_ID,
+                queryClient,
+              );
+              updateServerInCache(queryClient, probed);
+              latestServers = latestServers.map((item) =>
+                item.id === probed.id ? probed : item,
+              );
+            } catch {
+              // ignore; live readiness state already reflects current environment
+            }
+          }
+          const activeCua = servers.find(
+            (item) => item.id === CUA_DRIVER_MCP_ID && item.enabled,
+          );
+          if (
+            activeCua &&
+            !activeCua.probe?.ok &&
+            freshEnv?.cuaDriverAvailable &&
+            !probeCuaPending
+          ) {
+            try {
+              const probed = await probeMcpServer(
+                CUA_DRIVER_MCP_ID,
+                queryClient,
+              );
+              updateServerInCache(queryClient, probed);
+              latestServers = latestServers.map((item) =>
+                item.id === probed.id ? probed : item,
+              );
+            } catch {
+              // ignore
+            }
+          }
+        }
+
+        const nextReadiness = buildAutomationReadiness(
+          latestServers,
+          freshEnv,
+          {
+            chromeGuideActive:
+              browserGuideOpen &&
+              effectiveBrowserMode === CHROME_DEVTOOLS_MCP_ID,
+            cuaGuideActive: cuaGuideOpen,
+          },
+        );
+        if (opts?.fromFocus) {
+          const gained = nextReadiness.readyCount - beforeReady;
+          if (gained > 0) {
+            toast.success(
+              t("automation.readiness.autoResolvedToast", { count: gained }),
+            );
+          }
+        } else if (nextReadiness.totalCount > 0) {
+          toast.info(
+            t("automation.readiness.recheckedToast", {
+              done: nextReadiness.readyCount,
+              total: nextReadiness.totalCount,
+            }),
+          );
+        }
+      } finally {
+        setRecheckingAll(false);
+      }
+    },
+    [
+      recheckingAll,
+      readiness.readyCount,
+      refetchEnv,
+      env,
+      servers,
+      canEditHost,
+      connectBrowserPending,
+      queryClient,
+      probeCuaPending,
+      browserGuideOpen,
+      effectiveBrowserMode,
+      cuaGuideOpen,
+      t,
+    ],
+  );
+
+  // Automatically run a full host readiness recheck when returning from macOS System Settings or Chrome.
   useEffect(() => {
     if (!visible || peer) return;
     const onFocus = () => {
-      const target = pendingFocusRecheckRef.current;
-      if (!target) return;
-      pendingFocusRecheckRef.current = null;
-      void refetchEnv();
-      if (target === "cua" && cuaServer?.enabled && !probeCuaPending) {
-        mutateProbeCua();
-      } else if (
-        target === "chrome" &&
-        effectiveBrowserMode === CHROME_DEVTOOLS_MCP_ID &&
-        !connectBrowserPending
-      ) {
-        mutateConnectBrowser(CHROME_DEVTOOLS_MCP_ID);
+      const armed = pendingFocusRecheckRef.current;
+      const nowMs = Date.now();
+      if (!armed) {
+        if (readiness.requiredPendingCount === 0) return;
+        if (nowMs - lastFocusRecheckAtRef.current < 2000) return;
       }
+      pendingFocusRecheckRef.current = false;
+      lastFocusRecheckAtRef.current = nowMs;
+      void runFullRecheck({ fromFocus: true });
     };
     window.addEventListener("focus", onFocus);
     return () => window.removeEventListener("focus", onFocus);
-  }, [
-    visible,
-    peer,
-    cuaServer?.enabled,
-    probeCuaPending,
-    effectiveBrowserMode,
-    connectBrowserPending,
-    refetchEnv,
-    mutateProbeCua,
-    mutateConnectBrowser,
-  ]);
+  }, [visible, peer, readiness.requiredPendingCount, runFullRecheck]);
 
   const toggleAgentMcpMutation = useMutation({
     mutationFn: ({
@@ -1090,7 +1346,7 @@ export function SettingsBrowserComputer({
     setOpeningPrivacy(pane);
     try {
       await openMacPrivacySettings(pane);
-      pendingFocusRecheckRef.current = recheckTarget;
+      pendingFocusRecheckRef.current = true;
       toast.info(
         t(
           recheckTarget === "chrome"
@@ -1105,11 +1361,57 @@ export function SettingsBrowserComputer({
     }
   }
 
+  function handleCopyChromeDebugUrl() {
+    pendingFocusRecheckRef.current = true;
+    void copyTextToClipboard(CHROME_REMOTE_DEBUGGING_URL).then(
+      () => toast.success(t("automation.readiness.copiedDebugUrlToast")),
+      () => toast.error(t("automations.copyFailed")),
+    );
+  }
+
+  async function handleOpenChromeDebug() {
+    pendingFocusRecheckRef.current = true;
+    const copied = await copyTextToClipboard(CHROME_REMOTE_DEBUGGING_URL).then(
+      () => true,
+      () => false,
+    );
+    if (!canEditHost) {
+      if (copied) {
+        toast.success(t("automation.readiness.copiedDebugUrlToast"));
+      } else {
+        toast.error(t("automations.copyFailed"));
+      }
+      return;
+    }
+    setOpeningChrome(true);
+    try {
+      await openChromeBrowser(queryClient);
+      const shortcut = t(
+        isMac
+          ? "automation.stepper.pasteShortcutMac"
+          : "automation.stepper.pasteShortcutOther",
+      );
+      toast.success(
+        copied
+          ? t("automation.stepper.openedChromeToast", { shortcut })
+          : t("automation.stepper.openedChromeManualToast"),
+      );
+    } catch {
+      if (copied) {
+        toast.success(t("automation.readiness.copiedDebugUrlToast"));
+      } else {
+        toast.error(t("automations.copyFailed"));
+      }
+    } finally {
+      setOpeningChrome(false);
+    }
+  }
+
   function copyText(text: string) {
-    void navigator.clipboard
-      ?.writeText(text)
-      .then(() => toast.success(t("common.copied")))
-      .catch(() => {});
+    void copyTextToClipboard(text).then(
+      () => toast.success(t("common.copied")),
+      () => toast.error(t("automations.copyFailed")),
+    );
   }
 
   const cuaManualCommand = cuaManualInstallCommand(env?.os);
@@ -1159,6 +1461,8 @@ export function SettingsBrowserComputer({
     ? playwrightConnectionModeOf(playwrightServer)
     : (playwrightConnectionDraft ?? "standalone");
   const playwrightHasSavedToken = hasPlaywrightExtensionToken(playwrightServer);
+  const normalizedPlaywrightTokenDraft =
+    normalizePlaywrightExtensionToken(playwrightTokenDraft);
   const selectedBrowserPreset =
     effectiveBrowserMode === PLAYWRIGHT_MCP_ID
       ? buildPlaywrightServerInput(playwrightServer, playwrightConnectionMode)
@@ -1166,13 +1470,38 @@ export function SettingsBrowserComputer({
   const selectedBrowserEndpoint = selectedBrowserServer
     ? mcpEndpointSummary(selectedBrowserServer)
     : mcpEndpointSummary(selectedBrowserPreset);
-  const macHostAppLabel =
-    env?.macHostApp?.trim() || t("automation.browser.chromeMacHostFallback");
   const cuaScope: "all" | "selected" = cuaServer
     ? cuaServer.agentScope === "all"
       ? "all"
       : "selected"
     : "all";
+  const cuaExistingProfileOn = cuaExistingProfileEnabled(cuaServer);
+  const cuaReadiness = readiness.cua;
+  const cuaHasMacPermsStage =
+    isMac && Boolean(cuaReadiness && cuaReadiness.macPermissions.length > 0);
+  const cuaDriverStageStatus: SetupStepStatus =
+    env?.cuaDriverAvailable && cuaServer?.probe?.ok
+      ? "ok"
+      : !cuaInstallBusy &&
+          (cuaSetupPhase === "failed" ||
+            (cuaServer?.probe && !cuaServer.probe.ok))
+        ? "error"
+        : "active";
+  const cuaMacPermsStageStatus: SetupStepStatus = !env?.cuaDriverAvailable
+    ? "waiting"
+    : cuaReadiness?.macPermissionsAllOk
+      ? "ok"
+      : cuaReadiness?.macPermissionsError
+        ? "error"
+        : "active";
+  const cuaResponsibleApp = cuaReadiness?.macApp
+    ? cuaReadiness.macApp.endsWith(".app")
+      ? cuaReadiness.macApp
+      : `${cuaReadiness.macApp}.app`
+    : "CuaDriver.app";
+  const cuaDriverTargetChip = cuaSetup?.version
+    ? `cua-driver v${cuaSetup.version}`
+    : "cua-driver";
 
   return (
     <div className="flex flex-col gap-6">
@@ -1286,235 +1615,40 @@ export function SettingsBrowserComputer({
                   </div>
                 )}
 
-                {effectiveBrowserMode === CHROME_DEVTOOLS_MCP_ID ? (
+                {effectiveBrowserMode === CHROME_DEVTOOLS_MCP_ID &&
+                readiness.chrome ? (
                   <>
-                    <div className="flex flex-wrap items-start justify-between gap-3 rounded-lg border border-border/70 bg-background px-3 py-2.5">
-                      <div className="flex min-w-0 flex-1 items-start gap-2.5">
-                        <span
-                          className={cn(
-                            "mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold tabular-nums",
-                            selectedBrowserServer?.probe?.ok
-                              ? "bg-[color-mix(in_srgb,var(--status-positive)_14%,transparent)] text-[var(--status-positive)]"
-                              : "bg-muted text-muted-foreground",
-                          )}
-                        >
-                          {selectedBrowserServer?.probe?.ok ? (
-                            <Check className="size-3" strokeWidth={2.5} />
-                          ) : (
-                            "1"
-                          )}
-                        </span>
-                        <div className="min-w-0 flex-1">
-                          <div className="text-[13px] font-medium">
-                            {t("automation.browser.chromeStep1Title")}
-                          </div>
-                          <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
-                            {t("automation.browser.chromeStep1Desc")}
-                          </p>
-                          <div className="mt-1.5 inline-flex max-w-full items-center gap-1.5 rounded-md border border-border bg-[var(--panel-background)] px-2 py-0.5 font-mono text-[11px] text-foreground/85">
-                            <span className="truncate">
-                              {CHROME_REMOTE_DEBUGGING_URL}
-                            </span>
-                            <Button
-                              type="button"
-                              size="icon-xs"
-                              variant="ghost"
-                              className="size-5 shrink-0"
-                              aria-label={t("common.copy")}
-                              title={t("common.copy")}
-                              onClick={() =>
-                                copyText(CHROME_REMOTE_DEBUGGING_URL)
-                              }
-                            >
-                              <Copy className="size-3" />
-                            </Button>
-                          </div>
-                        </div>
-                      </div>
-                    </div>
-
-                    <div className="flex flex-wrap items-start justify-between gap-3 rounded-lg border border-border/70 bg-background px-3 py-2.5">
-                      <div className="flex min-w-0 flex-1 items-start gap-2.5">
-                        <span
-                          className={cn(
-                            "mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold tabular-nums",
-                            selectedBrowserServer?.probe?.ok
-                              ? "bg-[color-mix(in_srgb,var(--status-positive)_14%,transparent)] text-[var(--status-positive)]"
-                              : "bg-muted text-muted-foreground",
-                          )}
-                        >
-                          {selectedBrowserServer?.probe?.ok ? (
-                            <Check className="size-3" strokeWidth={2.5} />
-                          ) : (
-                            "2"
-                          )}
-                        </span>
-                        <div className="min-w-0 flex-1">
-                          <div className="flex flex-wrap items-center gap-1.5 text-[13px] font-medium">
-                            <span>
-                              {t("automation.browser.chromeStep2Title")}
-                            </span>
-                            {selectedBrowserServer?.probe?.ok && (
-                              <span className="font-mono text-[11px] font-normal text-muted-foreground tabular-nums">
-                                {t("mcp.toolCountTokens", {
-                                  count: selectedBrowserServer.probe.toolCount,
-                                  tokens: formatTokenCount(
-                                    selectedBrowserServer.probe.estimatedTokens,
-                                  ),
-                                })}
-                              </span>
-                            )}
-                          </div>
-                          <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
-                            {t("automation.browser.chromeStep2Desc")}
-                          </p>
-                          {selectedBrowserServer?.probe &&
-                            !selectedBrowserServer.probe.ok &&
-                            (selectedBrowserServer.probe.errorCode ===
-                            "chrome_macos_permission" ? (
-                              <div className="mt-2 flex flex-col gap-2 rounded-lg border border-[color-mix(in_srgb,var(--status-attention)_35%,transparent)] bg-[color-mix(in_srgb,var(--status-attention)_8%,transparent)] px-3 py-2.5">
-                                <div className="flex items-start gap-1.5 text-xs font-medium text-foreground">
-                                  <AlertCircle className="mt-0.5 size-3.5 shrink-0 text-[var(--status-attention)]" />
-                                  <span>
-                                    {t(
-                                      "automation.browser.chromeMacPermissionTitle",
-                                    )}
-                                  </span>
-                                </div>
-                                <p className="text-xs leading-relaxed text-muted-foreground">
-                                  {t(
-                                    "automation.browser.chromeMacPermissionDesc",
-                                    { hostApp: macHostAppLabel },
-                                  )}
-                                </p>
-                                {canEditHost && (
-                                  <div className="flex flex-wrap items-center gap-1.5">
-                                    {isMac && (
-                                      <>
-                                        <Button
-                                          type="button"
-                                          size="xs"
-                                          variant="outline"
-                                          disabled={
-                                            openingPrivacy === "filesAndFolders"
-                                          }
-                                          onClick={() =>
-                                            void handleOpenPrivacy(
-                                              "filesAndFolders",
-                                              "chrome",
-                                            )
-                                          }
-                                        >
-                                          {t(
-                                            "automation.browser.openFilesAndFolders",
-                                          )}
-                                        </Button>
-                                        <Button
-                                          type="button"
-                                          size="xs"
-                                          variant="outline"
-                                          disabled={
-                                            openingPrivacy === "fullDiskAccess"
-                                          }
-                                          onClick={() =>
-                                            void handleOpenPrivacy(
-                                              "fullDiskAccess",
-                                              "chrome",
-                                            )
-                                          }
-                                        >
-                                          {t(
-                                            "automation.browser.openFullDiskAccess",
-                                          )}
-                                        </Button>
-                                      </>
-                                    )}
-                                    <Button
-                                      type="button"
-                                      size="xs"
-                                      variant="ghost"
-                                      disabled={browserBusy}
-                                      onClick={() =>
-                                        switchBrowserModeMutation.mutate(
-                                          PLAYWRIGHT_MCP_ID,
-                                        )
-                                      }
-                                    >
-                                      {t(
-                                        "automation.browser.switchToPlaywright",
-                                      )}
-                                    </Button>
-                                  </div>
-                                )}
-                              </div>
-                            ) : selectedBrowserServer.probe.errorCode ===
-                              "chrome_remote_debugging_off" ? (
-                              <p className="mt-1.5 flex items-start gap-1.5 text-xs leading-relaxed text-[var(--status-attention)]">
-                                <AlertCircle className="mt-0.5 size-3.5 shrink-0" />
-                                <span>
-                                  {t(
-                                    "automation.browser.chromeRemoteDebuggingOffDesc",
-                                  )}
-                                </span>
-                              </p>
-                            ) : (
-                              <p className="mt-1.5 flex items-start gap-1.5 break-all text-xs text-destructive">
-                                <AlertCircle className="mt-0.5 size-3.5 shrink-0" />
-                                <span>{selectedBrowserServer.probe.error}</span>
-                              </p>
-                            ))}
-                        </div>
-                      </div>
-                      <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-                        {selectedBrowserServer && (
-                          <Button
-                            type="button"
-                            size="xs"
-                            variant="ghost"
-                            onClick={() =>
-                              onOpenMcpServers(CHROME_DEVTOOLS_MCP_ID)
-                            }
-                          >
-                            <Wrench data-icon="inline-start" />
-                            {t("automation.inspectTools")}
-                          </Button>
-                        )}
-                        {canEditHost && (
-                          <Button
-                            type="button"
-                            size="xs"
-                            variant={
-                              selectedBrowserServer?.probe?.ok
-                                ? "outline"
-                                : "default"
-                            }
-                            disabled={
-                              connectBrowserMutation.isPending ||
-                              env?.npxAvailable === false
-                            }
-                            onClick={() =>
-                              connectBrowserMutation.mutate(
-                                CHROME_DEVTOOLS_MCP_ID,
-                              )
-                            }
-                          >
-                            <RefreshCw
-                              data-icon="inline-start"
-                              className={
-                                connectBrowserMutation.isPending
-                                  ? "animate-spin"
-                                  : undefined
-                              }
-                            />
-                            {connectBrowserMutation.isPending
-                              ? t("mcp.probing")
-                              : selectedBrowserServer?.probe
-                                ? t("automation.recheck")
-                                : t("automation.browser.verifyAndConnect")}
-                          </Button>
-                        )}
-                      </div>
-                    </div>
+                    <ChromeSetupStepper
+                      chrome={readiness.chrome}
+                      server={selectedBrowserServer}
+                      isMac={isMac}
+                      canEditHost={canEditHost}
+                      npxAvailable={env?.npxAvailable !== false}
+                      browserBusy={browserBusy}
+                      openingPrivacy={openingPrivacy}
+                      openingChrome={openingChrome}
+                      rechecking={recheckingAll || envQuery.isFetching}
+                      connecting={connectBrowserMutation.isPending}
+                      expanded={chromeStepsExpanded}
+                      onToggleExpanded={() =>
+                        setChromeStepsExpanded((prev) => !prev)
+                      }
+                      onOpenPrivacy={(pane) =>
+                        void handleOpenPrivacy(pane, "chrome")
+                      }
+                      onOpenChromeDebug={() => void handleOpenChromeDebug()}
+                      onCopyDebugUrl={handleCopyChromeDebugUrl}
+                      onRecheck={() => void runFullRecheck()}
+                      onConnect={() =>
+                        connectBrowserMutation.mutate(CHROME_DEVTOOLS_MCP_ID)
+                      }
+                      onInspectTools={() =>
+                        onOpenMcpServers(CHROME_DEVTOOLS_MCP_ID)
+                      }
+                      onSwitchToPlaywright={() =>
+                        switchBrowserModeMutation.mutate(PLAYWRIGHT_MCP_ID)
+                      }
+                    />
 
                     <p className="text-[11.5px] leading-relaxed text-muted-foreground">
                       {t("automation.browser.chromeBudgetNote")}
@@ -1665,13 +1799,13 @@ export function SettingsBrowserComputer({
                                     size="xs"
                                     variant="outline"
                                     disabled={
-                                      !playwrightTokenDraft.trim() ||
+                                      !normalizedPlaywrightTokenDraft ||
                                       savePlaywrightTokenMutation.isPending ||
                                       connectBrowserMutation.isPending
                                     }
                                     onClick={() =>
                                       savePlaywrightTokenMutation.mutate({
-                                        token: playwrightTokenDraft.trim(),
+                                        token: normalizedPlaywrightTokenDraft,
                                       })
                                     }
                                   >
@@ -2012,23 +2146,10 @@ export function SettingsBrowserComputer({
           <h3 id="automation-computer-heading" className="text-sm font-semibold">
             {t("automation.computer.sectionTitle")}
           </h3>
-          <div className="flex items-center gap-1.5">
-            {cuaSwitchOn && cSummary.doneSteps < cSummary.totalSteps && (
-              <Badge
-                variant="outline"
-                className="h-5 px-2 text-[10.5px] font-medium tabular-nums text-muted-foreground"
-              >
-                {t("automation.stepProgress", {
-                  done: cSummary.doneSteps,
-                  total: cSummary.totalSteps,
-                })}
-              </Badge>
-            )}
-            <StatusPill
-              tone={effectiveComputerSummary.tone}
-              label={effectiveComputerSummary.label}
-            />
-          </div>
+          <StatusPill
+            tone={effectiveComputerSummary.tone}
+            label={effectiveComputerSummary.label}
+          />
         </div>
 
         <div className="panel-surface divide-y divide-border overflow-hidden rounded-[10px]">
@@ -2064,259 +2185,21 @@ export function SettingsBrowserComputer({
           {cuaSwitchOn && (
             <>
               <div className="flex flex-col gap-2.5 px-4 py-3">
-                {/* Step 1: cua-driver detection & probe */}
-                <div className="flex flex-wrap items-start justify-between gap-3 rounded-lg border border-border/70 bg-background px-3 py-2.5">
-                  <div className="flex min-w-0 flex-1 items-start gap-2.5">
-                    <span
-                      className={cn(
-                        "mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold tabular-nums",
-                        env?.cuaDriverAvailable
-                          ? "bg-[color-mix(in_srgb,var(--status-positive)_14%,transparent)] text-[var(--status-positive)]"
-                          : "bg-muted text-muted-foreground",
-                      )}
-                    >
-                      {env?.cuaDriverAvailable ? (
-                        <Check className="size-3" strokeWidth={2.5} />
-                      ) : (
-                        "1"
-                      )}
-                    </span>
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-1.5 text-[13px] font-medium">
-                        <span>{t("automation.computer.step1Title")}</span>
-                        {env?.cuaDriverAvailable && (
-                          <StatusPill
-                            tone="positive"
-                            label={t("automation.computer.driverInstalled")}
-                          />
-                        )}
-                        {cuaServer?.probe?.ok && (
-                          <span className="font-mono text-[11px] font-normal text-muted-foreground tabular-nums">
-                            {t("mcp.toolCountTokens", {
-                              count: cuaServer.probe.toolCount,
-                              tokens: formatTokenCount(
-                                cuaServer.probe.estimatedTokens,
-                              ),
-                            })}
-                          </span>
-                        )}
-                      </div>
-                      <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
-                        {env?.cuaDriverAvailable
-                          ? t("automation.computer.step1InstalledDesc")
-                          : env?.cuaDriverInstallable && canEditHost
-                            ? t("automation.computer.step1MissingInstallableDesc")
-                            : t("automation.computer.step1MissingDesc")}
-                      </p>
-                      {!env?.cuaDriverAvailable &&
-                        canEditHost &&
-                        env &&
-                        !env.cuaDriverInstallable &&
-                        env.cuaDriverInstallReason && (
-                          <div className="mt-2 flex items-start gap-1.5 rounded-md border border-border bg-[var(--panel-background)] px-2.5 py-2 text-[11.5px] leading-relaxed text-muted-foreground">
-                            <AlertCircle className="mt-0.5 size-3.5 shrink-0 text-[var(--status-attention)]" />
-                            <span>
-                              {t(
-                                `automation.computer.installUnavailable.${env.cuaDriverInstallReason}`,
-                              )}
-                            </span>
-                          </div>
-                        )}
-                      {canEditHost && cuaSetupPhase !== "idle" && (
-                        <div
-                          role="status"
-                          className={cn(
-                            "mt-2 flex items-start gap-1.5 text-xs leading-relaxed",
-                            cuaSetupPhase === "failed"
-                              ? "text-destructive"
-                              : "text-muted-foreground",
-                          )}
-                        >
-                          {cuaInstallBusy ? (
-                            <RefreshCw
-                              className="mt-0.5 size-3.5 shrink-0 animate-spin"
-                              aria-hidden="true"
-                            />
-                          ) : cuaSetupPhase === "failed" ? (
-                            <AlertCircle
-                              className="mt-0.5 size-3.5 shrink-0"
-                              aria-hidden="true"
-                            />
-                          ) : null}
-                          <span className="break-all">
-                            {cuaSetupPhase === "failed" && cuaSetup?.error
-                              ? cuaSetup.error
-                              : t(
-                                  `automation.computer.setupPhase.${cuaSetupPhase}`,
-                                  { version: cuaVersionLabel },
-                                )}
-                          </span>
-                        </div>
-                      )}
-                      {canEditHost && cuaSetup?.log && (
-                        <Collapsible
-                          open={showCuaLog}
-                          onOpenChange={setCuaLogOpen}
-                          className="mt-1.5"
-                        >
-                          <CollapsibleTrigger asChild>
-                            <button
-                              type="button"
-                              className="inline-flex items-center gap-1 rounded px-1 py-0.5 text-[11.5px] text-muted-foreground transition-colors outline-none hover:bg-[var(--control-hover)] hover:text-foreground focus-visible:bg-[var(--control-focus)] focus-visible:text-foreground"
-                            >
-                              {showCuaLog ? (
-                                <ChevronDown className="size-3" aria-hidden="true" />
-                              ) : (
-                                <ChevronRight className="size-3" aria-hidden="true" />
-                              )}
-                              <span>
-                                {t(
-                                  showCuaLog
-                                    ? "automation.computer.hideInstallLog"
-                                    : "automation.computer.showInstallLog",
-                                )}
-                              </span>
-                            </button>
-                          </CollapsibleTrigger>
-                          <CollapsibleContent>
-                            <pre className="mt-1.5 max-h-40 overflow-auto rounded-md border border-border bg-[var(--panel-background)] p-2.5 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-all text-foreground/85">
-                              {cuaSetup.log}
-                            </pre>
-                          </CollapsibleContent>
-                        </Collapsible>
-                      )}
-                      {(!env?.cuaDriverAvailable || cuaSetupPhase === "failed") &&
-                        canEditHost && (
-                        <Collapsible
-                          open={showCuaManual}
-                          onOpenChange={setCuaManualOpen}
-                          className="mt-2"
-                        >
-                          <CollapsibleTrigger asChild>
-                            <button
-                              type="button"
-                              className="inline-flex items-center gap-1 rounded px-1 py-0.5 text-[11.5px] text-muted-foreground transition-colors outline-none hover:bg-[var(--control-hover)] hover:text-foreground focus-visible:bg-[var(--control-focus)] focus-visible:text-foreground"
-                            >
-                              {showCuaManual ? (
-                                <ChevronDown className="size-3" aria-hidden="true" />
-                              ) : (
-                                <ChevronRight className="size-3" aria-hidden="true" />
-                              )}
-                              <span>
-                                {t("automation.computer.manualCommandToggle")}
-                              </span>
-                            </button>
-                          </CollapsibleTrigger>
-                          <CollapsibleContent>
-                            <div className="mt-1.5 flex flex-col gap-1.5">
-                              <p className="text-[11.5px] leading-relaxed text-muted-foreground">
-                                {t("automation.computer.manualCommandHint")}
-                              </p>
-                              <div className="flex max-w-full items-center gap-1.5 rounded-md border border-border bg-[var(--panel-background)] px-2 py-1 font-mono text-[11px] text-foreground/85">
-                                <span className="min-w-0 flex-1 overflow-x-auto whitespace-nowrap">
-                                  {cuaManualCommand}
-                                </span>
-                                <Button
-                                  type="button"
-                                  size="icon-xs"
-                                  variant="ghost"
-                                  className="size-5 shrink-0"
-                                  aria-label={t("common.copy")}
-                                  title={t("common.copy")}
-                                  onClick={() => copyText(cuaManualCommand)}
-                                >
-                                  <Copy className="size-3" />
-                                </Button>
-                              </div>
-                              <div className="flex flex-wrap items-center gap-3 text-[11.5px] text-muted-foreground">
-                                <a
-                                  href={CUA_DRIVER_RELEASES_URL}
-                                  target="_blank"
-                                  rel="noreferrer"
-                                  className="inline-flex items-center gap-1 rounded px-0.5 underline-offset-2 transition-colors outline-none hover:text-foreground hover:underline focus-visible:bg-[var(--control-focus)] focus-visible:text-foreground"
-                                >
-                                  <span>
-                                    {t("automation.computer.openReleases")}
-                                  </span>
-                                  <ExternalLink className="size-3" aria-hidden="true" />
-                                </a>
-                                {isMac && (
-                                  <a
-                                    href={CUA_SPACES_DOWNLOAD_URL}
-                                    target="_blank"
-                                    rel="noreferrer"
-                                    className="inline-flex items-center gap-1 rounded px-0.5 underline-offset-2 transition-colors outline-none hover:text-foreground hover:underline focus-visible:bg-[var(--control-focus)] focus-visible:text-foreground"
-                                  >
-                                    <span>
-                                      {t("automation.computer.openCuaSpaces")}
-                                    </span>
-                                    <ExternalLink className="size-3" aria-hidden="true" />
-                                  </a>
-                                )}
-                              </div>
-                            </div>
-                          </CollapsibleContent>
-                        </Collapsible>
-                      )}
-                      {!cuaInstallBusy && cuaServer?.probe && !cuaServer.probe.ok && (
-                        <p className="mt-1.5 flex items-start gap-1.5 break-all text-xs text-destructive">
-                          <AlertCircle className="mt-0.5 size-3.5 shrink-0" />
-                          <span>{cuaServer.probe.error}</span>
-                        </p>
-                      )}
-                    </div>
-                  </div>
-                  <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-                    {cuaInstallBusy ? (
-                      canEditHost && (
-                        <Button
-                          type="button"
-                          size="xs"
-                          variant="ghost"
-                          disabled={
-                            cuaSetupMutation.isPending ||
-                            cuaSetupPhase === "cancelling"
-                          }
-                          onClick={() => cuaSetupMutation.mutate("cancel")}
-                        >
-                          {t("common.cancel")}
-                        </Button>
-                      )
-                    ) : !env?.cuaDriverAvailable ? (
-                      canEditHost && (
-                        <>
-                          <Button
-                            type="button"
-                            size="xs"
-                            variant="outline"
-                            disabled={envQuery.isFetching}
-                            onClick={() => void envQuery.refetch()}
-                          >
-                            <RefreshCw
-                              data-icon="inline-start"
-                              className={
-                                envQuery.isFetching ? "animate-spin" : undefined
-                              }
-                            />
-                            {t("automation.recheck")}
-                          </Button>
-                          <Button
-                            type="button"
-                            size="xs"
-                            variant="default"
-                            disabled={
-                              envQuery.isPending ||
-                              env?.cuaDriverInstallable === false ||
-                              cuaSetupMutation.isPending
-                            }
-                            onClick={() => setCuaInstallConfirmOpen(true)}
-                          >
-                            <Download data-icon="inline-start" />
-                            {t("automation.computer.installDriver")}
-                          </Button>
-                        </>
-                      )
-                    ) : (
+                {cuaReadiness?.allReady && !cuaStepsExpanded ? (
+                  <SetupReadyBar
+                    title={t("automation.stepper.cuaReadyTitle")}
+                    meta={
+                      cuaHasMacPermsStage
+                        ? t("automation.stepper.cuaReadyMacMeta", {
+                            driver: cuaDriverTargetChip,
+                            tools: cuaServer?.probe?.toolCount ?? 0,
+                          })
+                        : t("automation.stepper.cuaReadyMeta", {
+                            driver: cuaDriverTargetChip,
+                            tools: cuaServer?.probe?.toolCount ?? 0,
+                          })
+                    }
+                    actions={
                       <>
                         {cuaServer && (
                           <Button
@@ -2329,7 +2212,7 @@ export function SettingsBrowserComputer({
                             {t("automation.inspectTools")}
                           </Button>
                         )}
-                        {canEditHost && env.cuaDriverInstallable && (
+                        {canEditHost && env?.cuaDriverInstallable && (
                           <Button
                             type="button"
                             size="xs"
@@ -2348,130 +2231,502 @@ export function SettingsBrowserComputer({
                           <Button
                             type="button"
                             size="xs"
-                            variant={
-                              cuaServer?.probe?.ok ? "outline" : "default"
-                            }
+                            variant="outline"
                             disabled={
-                              probeCuaMutation.isPending || envQuery.isFetching
+                              recheckingAll ||
+                              probeCuaMutation.isPending ||
+                              envQuery.isFetching
                             }
-                            onClick={() => probeCuaMutation.mutate()}
+                            onClick={() => void runFullRecheck()}
                           >
                             <RefreshCw
                               data-icon="inline-start"
                               className={
-                                probeCuaMutation.isPending || envQuery.isFetching
+                                recheckingAll ||
+                                probeCuaMutation.isPending ||
+                                envQuery.isFetching
                                   ? "animate-spin"
                                   : undefined
                               }
                             />
-                            {probeCuaMutation.isPending
-                              ? t("mcp.probing")
-                              : cuaServer?.probe?.ok
-                                ? t("automation.recheck")
-                                : t("automation.computer.probeDriver")}
+                            {t("automation.recheck")}
                           </Button>
                         )}
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="ghost"
+                          onClick={() => setCuaStepsExpanded(true)}
+                        >
+                          {t("automation.stepper.showSteps")}
+                          <ChevronRight
+                            data-icon="inline-end"
+                            aria-hidden="true"
+                          />
+                        </Button>
                       </>
+                    }
+                  />
+                ) : (
+                  <div className="flex flex-col">
+                    {cuaReadiness?.allReady && (
+                      <div className="mb-1.5 flex justify-end">
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="ghost"
+                          onClick={() => setCuaStepsExpanded(false)}
+                        >
+                          {t("automation.stepper.hideSteps")}
+                          <ChevronDown
+                            data-icon="inline-end"
+                            aria-hidden="true"
+                          />
+                        </Button>
+                      </div>
                     )}
-                  </div>
-                </div>
 
-                {/* Step 2: macOS privacy shortcuts (honest copy, no fake TCC state) */}
-                {isMac && (
-                  <div
-                    className={cn(
-                      "flex flex-col gap-2.5 rounded-lg border border-border/70 bg-background px-3 py-2.5 transition-opacity",
-                      !env?.cuaDriverAvailable && "opacity-60",
-                    )}
-                  >
-                    <div className="flex flex-wrap items-start justify-between gap-2">
-                      <div className="flex min-w-0 flex-1 items-start gap-2.5">
-                        <span
-                          className={cn(
-                            "mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold tabular-nums",
-                            cuaServer?.probe?.ok
-                              ? "bg-[color-mix(in_srgb,var(--status-positive)_14%,transparent)] text-[var(--status-positive)]"
-                              : "bg-muted text-muted-foreground",
-                          )}
-                        >
-                          {cuaServer?.probe?.ok ? (
-                            <Check className="size-3" strokeWidth={2.5} />
-                          ) : (
-                            "2"
-                          )}
-                        </span>
-                        <div className="min-w-0 flex-1">
-                          <div className="text-[13px] font-medium">
-                            {t("automation.computer.step2Title")}
-                          </div>
-                          <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
-                            {t("automation.computer.step2Desc")}
+                    {/* Stage 1: Install & probe cua-driver */}
+                    <SetupStep
+                      stepNumber={1}
+                      status={cuaDriverStageStatus}
+                      isLast={!cuaHasMacPermsStage}
+                      title={t("automation.computer.step1Title")}
+                      target={cuaDriverTargetChip}
+                      actions={
+                        cuaInstallBusy ? (
+                          canEditHost && (
+                            <Button
+                              type="button"
+                              size="xs"
+                              variant="ghost"
+                              disabled={
+                                cuaSetupMutation.isPending ||
+                                cuaSetupPhase === "cancelling"
+                              }
+                              onClick={() => cuaSetupMutation.mutate("cancel")}
+                            >
+                              {t("common.cancel")}
+                            </Button>
+                          )
+                        ) : !env?.cuaDriverAvailable ? (
+                          canEditHost && (
+                            <>
+                              <Button
+                                type="button"
+                                size="xs"
+                                variant="outline"
+                                disabled={envQuery.isFetching}
+                                onClick={() => void envQuery.refetch()}
+                              >
+                                <RefreshCw
+                                  data-icon="inline-start"
+                                  className={
+                                    envQuery.isFetching
+                                      ? "animate-spin"
+                                      : undefined
+                                  }
+                                />
+                                {t("automation.recheck")}
+                              </Button>
+                              <Button
+                                type="button"
+                                size="xs"
+                                variant="default"
+                                disabled={
+                                  envQuery.isPending ||
+                                  env?.cuaDriverInstallable === false ||
+                                  cuaSetupMutation.isPending
+                                }
+                                onClick={() => setCuaInstallConfirmOpen(true)}
+                              >
+                                <Download data-icon="inline-start" />
+                                {t("automation.computer.installDriver")}
+                              </Button>
+                            </>
+                          )
+                        ) : (
+                          <>
+                            {cuaServer && (
+                              <Button
+                                type="button"
+                                size="xs"
+                                variant="ghost"
+                                onClick={() =>
+                                  onOpenMcpServers(CUA_DRIVER_MCP_ID)
+                                }
+                              >
+                                <Wrench data-icon="inline-start" />
+                                {t("automation.inspectTools")}
+                              </Button>
+                            )}
+                            {canEditHost && env.cuaDriverInstallable && (
+                              <Button
+                                type="button"
+                                size="xs"
+                                variant="ghost"
+                                disabled={
+                                  probeCuaMutation.isPending ||
+                                  cuaSetupMutation.isPending
+                                }
+                                onClick={() => setCuaInstallConfirmOpen(true)}
+                              >
+                                <Download data-icon="inline-start" />
+                                {t("automation.computer.updateDriver")}
+                              </Button>
+                            )}
+                            {cuaDriverStageStatus === "ok" &&
+                            cuaServer?.probe?.ok ? (
+                              <SetupQuietStatus tone="ok">
+                                {t("automation.stepper.driverInstalledTools", {
+                                  count: cuaServer.probe.toolCount,
+                                })}
+                              </SetupQuietStatus>
+                            ) : (
+                              canEditHost && (
+                                <Button
+                                  type="button"
+                                  size="xs"
+                                  variant="default"
+                                  disabled={
+                                    probeCuaMutation.isPending ||
+                                    envQuery.isFetching
+                                  }
+                                  onClick={() => probeCuaMutation.mutate()}
+                                >
+                                  <RefreshCw
+                                    data-icon="inline-start"
+                                    className={
+                                      probeCuaMutation.isPending ||
+                                      envQuery.isFetching
+                                        ? "animate-spin"
+                                        : undefined
+                                    }
+                                  />
+                                  {probeCuaMutation.isPending
+                                    ? t("mcp.probing")
+                                    : cuaServer?.probe
+                                      ? t("automation.recheck")
+                                      : t("automation.computer.probeDriver")}
+                                </Button>
+                              )
+                            )}
+                          </>
+                        )
+                      }
+                    >
+                      {(cuaDriverStageStatus !== "ok" ||
+                        cuaInstallBusy ||
+                        (canEditHost && Boolean(cuaSetup?.log))) && (
+                        <>
+                          <p className="text-xs leading-[1.56] text-muted-foreground text-pretty">
+                            {env?.cuaDriverAvailable
+                              ? t("automation.computer.step1InstalledDesc")
+                              : env?.cuaDriverInstallable && canEditHost
+                                ? t(
+                                    "automation.computer.step1MissingInstallableDesc",
+                                  )
+                                : t("automation.computer.step1MissingDesc")}
                           </p>
-                        </div>
-                      </div>
-                    </div>
-                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                      <div className="flex items-center justify-between gap-2.5 rounded-lg border border-border/70 bg-[var(--panel-background)] px-3 py-2">
-                        <div className="flex min-w-0 items-center gap-2.5">
-                          <span className="flex size-7 shrink-0 items-center justify-center rounded-md border border-border bg-background text-muted-foreground">
-                            <Hand className="size-3.5" aria-hidden="true" />
-                          </span>
-                          <div className="min-w-0">
-                            <div className="truncate text-[12.5px] font-medium">
-                              {t("automation.computer.permAccessibility")}
+                          {!env?.cuaDriverAvailable &&
+                            canEditHost &&
+                            env &&
+                            !env.cuaDriverInstallable &&
+                            env.cuaDriverInstallReason && (
+                              <div className="mt-2 flex items-start gap-1.5 rounded-md border border-border bg-[var(--panel-background)] px-2.5 py-2 text-[11.5px] leading-relaxed text-muted-foreground">
+                                <AlertCircle className="mt-0.5 size-3.5 shrink-0 text-[var(--status-attention)]" />
+                                <span>
+                                  {t(
+                                    `automation.computer.installUnavailable.${env.cuaDriverInstallReason}`,
+                                  )}
+                                </span>
+                              </div>
+                            )}
+                          {canEditHost && cuaSetupPhase !== "idle" && (
+                            <div
+                              role="status"
+                              className={cn(
+                                "mt-2 flex items-start gap-1.5 text-xs leading-relaxed",
+                                cuaSetupPhase === "failed"
+                                  ? "text-destructive"
+                                  : "text-muted-foreground",
+                              )}
+                            >
+                              {cuaInstallBusy ? (
+                                <RefreshCw
+                                  className="mt-0.5 size-3.5 shrink-0 animate-spin"
+                                  aria-hidden="true"
+                                />
+                              ) : cuaSetupPhase === "failed" ? (
+                                <AlertCircle
+                                  className="mt-0.5 size-3.5 shrink-0"
+                                  aria-hidden="true"
+                                />
+                              ) : null}
+                              <span className="break-all">
+                                {cuaSetupPhase === "failed" && cuaSetup?.error
+                                  ? cuaSetup.error
+                                  : t(
+                                      `automation.computer.setupPhase.${cuaSetupPhase}`,
+                                      { version: cuaVersionLabel },
+                                    )}
+                              </span>
                             </div>
-                            <div className="truncate text-[11px] text-muted-foreground">
-                              {t("automation.computer.permAccessibilityDesc")}
-                            </div>
-                          </div>
-                        </div>
-                        <Button
-                          type="button"
-                          size="xs"
-                          variant="outline"
-                          disabled={
-                            !canEditHost ||
-                            !env?.cuaDriverAvailable ||
-                            openingPrivacy === "accessibility"
-                          }
-                          onClick={() => void handleOpenPrivacy("accessibility")}
-                        >
-                          {t("automation.computer.openSettings")}
-                        </Button>
-                      </div>
-                      <div className="flex items-center justify-between gap-2.5 rounded-lg border border-border/70 bg-[var(--panel-background)] px-3 py-2">
-                        <div className="flex min-w-0 items-center gap-2.5">
-                          <span className="flex size-7 shrink-0 items-center justify-center rounded-md border border-border bg-background text-muted-foreground">
-                            <Camera className="size-3.5" aria-hidden="true" />
-                          </span>
-                          <div className="min-w-0">
-                            <div className="truncate text-[12.5px] font-medium">
-                              {t("automation.computer.permScreen")}
-                            </div>
-                            <div className="truncate text-[11px] text-muted-foreground">
-                              {t("automation.computer.permScreenDesc")}
-                            </div>
-                          </div>
-                        </div>
-                        <Button
-                          type="button"
-                          size="xs"
-                          variant="outline"
-                          disabled={
-                            !canEditHost ||
-                            !env?.cuaDriverAvailable ||
-                            openingPrivacy === "screenRecording"
-                          }
-                          onClick={() =>
-                            void handleOpenPrivacy("screenRecording")
-                          }
-                        >
-                          {t("automation.computer.openSettings")}
-                        </Button>
-                      </div>
-                    </div>
+                          )}
+                          {canEditHost && cuaSetup?.log && (
+                            <Collapsible
+                              open={showCuaLog}
+                              onOpenChange={setCuaLogOpen}
+                              className="mt-1.5"
+                            >
+                              <CollapsibleTrigger asChild>
+                                <button
+                                  type="button"
+                                  className="inline-flex items-center gap-1 rounded px-1 py-0.5 text-[11.5px] text-muted-foreground transition-colors outline-none hover:bg-[var(--control-hover)] hover:text-foreground focus-visible:bg-[var(--control-focus)] focus-visible:text-foreground"
+                                >
+                                  {showCuaLog ? (
+                                    <ChevronDown
+                                      className="size-3"
+                                      aria-hidden="true"
+                                    />
+                                  ) : (
+                                    <ChevronRight
+                                      className="size-3"
+                                      aria-hidden="true"
+                                    />
+                                  )}
+                                  <span>
+                                    {t(
+                                      showCuaLog
+                                        ? "automation.computer.hideInstallLog"
+                                        : "automation.computer.showInstallLog",
+                                    )}
+                                  </span>
+                                </button>
+                              </CollapsibleTrigger>
+                              <CollapsibleContent>
+                                <pre className="mt-1.5 max-h-40 overflow-auto rounded-md border border-border bg-[var(--panel-background)] p-2.5 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-all text-foreground/85">
+                                  {cuaSetup.log}
+                                </pre>
+                              </CollapsibleContent>
+                            </Collapsible>
+                          )}
+                          {(!env?.cuaDriverAvailable ||
+                            cuaSetupPhase === "failed") &&
+                            canEditHost && (
+                              <Collapsible
+                                open={showCuaManual}
+                                onOpenChange={setCuaManualOpen}
+                                className="mt-2"
+                              >
+                                <CollapsibleTrigger asChild>
+                                  <button
+                                    type="button"
+                                    className="inline-flex items-center gap-1 rounded px-1 py-0.5 text-[11.5px] text-muted-foreground transition-colors outline-none hover:bg-[var(--control-hover)] hover:text-foreground focus-visible:bg-[var(--control-focus)] focus-visible:text-foreground"
+                                  >
+                                    {showCuaManual ? (
+                                      <ChevronDown
+                                        className="size-3"
+                                        aria-hidden="true"
+                                      />
+                                    ) : (
+                                      <ChevronRight
+                                        className="size-3"
+                                        aria-hidden="true"
+                                      />
+                                    )}
+                                    <span>
+                                      {t(
+                                        "automation.computer.manualCommandToggle",
+                                      )}
+                                    </span>
+                                  </button>
+                                </CollapsibleTrigger>
+                                <CollapsibleContent>
+                                  <div className="mt-1.5 flex flex-col gap-1.5">
+                                    <p className="text-[11.5px] leading-relaxed text-muted-foreground">
+                                      {t(
+                                        "automation.computer.manualCommandHint",
+                                      )}
+                                    </p>
+                                    <div className="flex max-w-full items-center gap-1.5 rounded-md border border-border bg-[var(--panel-background)] px-2 py-1 font-mono text-[11px] text-foreground/85">
+                                      <span className="min-w-0 flex-1 overflow-x-auto whitespace-nowrap">
+                                        {cuaManualCommand}
+                                      </span>
+                                      <Button
+                                        type="button"
+                                        size="icon-xs"
+                                        variant="ghost"
+                                        className="size-5 shrink-0"
+                                        aria-label={t("common.copy")}
+                                        title={t("common.copy")}
+                                        onClick={() =>
+                                          copyText(cuaManualCommand)
+                                        }
+                                      >
+                                        <Copy className="size-3" />
+                                      </Button>
+                                    </div>
+                                    <div className="flex flex-wrap items-center gap-3 text-[11.5px] text-muted-foreground">
+                                      <a
+                                        href={CUA_DRIVER_RELEASES_URL}
+                                        target="_blank"
+                                        rel="noreferrer"
+                                        className="inline-flex items-center gap-1 rounded px-0.5 underline-offset-2 transition-colors outline-none hover:text-foreground hover:underline focus-visible:bg-[var(--control-focus)] focus-visible:text-foreground"
+                                      >
+                                        <span>
+                                          {t(
+                                            "automation.computer.openReleases",
+                                          )}
+                                        </span>
+                                        <ExternalLink
+                                          className="size-3"
+                                          aria-hidden="true"
+                                        />
+                                      </a>
+                                      {isMac && (
+                                        <a
+                                          href={CUA_SPACES_DOWNLOAD_URL}
+                                          target="_blank"
+                                          rel="noreferrer"
+                                          className="inline-flex items-center gap-1 rounded px-0.5 underline-offset-2 transition-colors outline-none hover:text-foreground hover:underline focus-visible:bg-[var(--control-focus)] focus-visible:text-foreground"
+                                        >
+                                          <span>
+                                            {t(
+                                              "automation.computer.openCuaSpaces",
+                                            )}
+                                          </span>
+                                          <ExternalLink
+                                            className="size-3"
+                                            aria-hidden="true"
+                                          />
+                                        </a>
+                                      )}
+                                    </div>
+                                  </div>
+                                </CollapsibleContent>
+                              </Collapsible>
+                            )}
+                          {!cuaInstallBusy &&
+                            cuaServer?.probe &&
+                            !cuaServer.probe.ok && (
+                              <p className="mt-1.5 flex items-start gap-1.5 break-all text-xs text-destructive">
+                                <AlertCircle className="mt-0.5 size-3.5 shrink-0" />
+                                <span>{cuaServer.probe.error}</span>
+                              </p>
+                            )}
+                        </>
+                      )}
+                    </SetupStep>
+
+                    {/* Stage 2 (macOS): Grouped CuaDriver.app permissions */}
+                    {cuaHasMacPermsStage && cuaReadiness && (
+                      <SetupStep
+                        stepNumber={2}
+                        status={cuaMacPermsStageStatus}
+                        isLast
+                        title={t("automation.stepper.cuaPermsTitle")}
+                        target={cuaResponsibleApp}
+                        actions={
+                          cuaMacPermsStageStatus === "ok" ? (
+                            <SetupQuietStatus tone="ok">
+                              {t("automation.stepper.cuaPermsPassed", {
+                                done: cuaReadiness.macPermissionsReadyCount,
+                                total: cuaReadiness.macPermissions.length,
+                              })}
+                            </SetupQuietStatus>
+                          ) : cuaMacPermsStageStatus === "waiting" ? (
+                            <SetupQuietStatus tone="waiting">
+                              {t("automation.stepper.waitingDriver")}
+                            </SetupQuietStatus>
+                          ) : (
+                            <Button
+                              type="button"
+                              size="xs"
+                              variant="ghost"
+                              disabled={recheckingAll || envQuery.isFetching}
+                              onClick={() => void runFullRecheck()}
+                            >
+                              <RefreshCw
+                                data-icon="inline-start"
+                                className={
+                                  recheckingAll || envQuery.isFetching
+                                    ? "animate-spin"
+                                    : undefined
+                                }
+                                aria-hidden="true"
+                              />
+                              {t("automation.stepper.recheckShort")}
+                            </Button>
+                          )
+                        }
+                      >
+                        {(cuaMacPermsStageStatus === "active" ||
+                          cuaMacPermsStageStatus === "error") && (
+                          <>
+                            <p className="text-xs leading-[1.56] text-muted-foreground text-pretty">
+                              {t("automation.stepper.cuaPermsDesc", {
+                                done: cuaReadiness.macPermissionsReadyCount,
+                                total: cuaReadiness.macPermissions.length,
+                              })}
+                            </p>
+                            {cuaReadiness.macPermissionsError && (
+                              <p className="mt-1.5 flex items-start gap-1.5 break-all text-xs text-destructive">
+                                <AlertCircle className="mt-0.5 size-3.5 shrink-0" />
+                                <span>{cuaReadiness.macPermissionsError}</span>
+                              </p>
+                            )}
+                            <CuaPermissionsSublist
+                              items={cuaReadiness.macPermissions}
+                              canEditHost={canEditHost}
+                              openingPrivacy={openingPrivacy}
+                              verifyingCapture={
+                                verifyCuaCaptureMutation.isPending
+                              }
+                              onOpenPrivacy={(pane) =>
+                                void handleOpenPrivacy(pane, "cua")
+                              }
+                              onVerifyCapture={() =>
+                                verifyCuaCaptureMutation.mutate()
+                              }
+                            />
+                          </>
+                        )}
+                      </SetupStep>
+                    )}
                   </div>
                 )}
+              </div>
+
+              {/* Independent Optional Option: Attach to existing logged-in browser */}
+              <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-1.5 text-[13.5px] font-medium">
+                    <span>
+                      {t("automation.computer.existingProfileTitle")}
+                    </span>
+                    <span className="inline-flex h-[18px] items-center rounded-full border border-[var(--surface-border)] bg-background px-1.5 text-[10.5px] font-medium text-muted-foreground">
+                      {t("automation.stepper.optionalBadge")}
+                    </span>
+                  </div>
+                  <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground text-pretty">
+                    {t("automation.computer.existingProfileDesc")}
+                  </p>
+                </div>
+                <Switch
+                  aria-label={t(
+                    "automation.readiness.action.toggleExistingProfile",
+                  )}
+                  checked={cuaExistingProfileOn}
+                  disabled={
+                    !canEditHost ||
+                    !env?.cuaDriverAvailable ||
+                    toggleCuaExistingProfileMutation.isPending
+                  }
+                  onCheckedChange={(enabled) =>
+                    toggleCuaExistingProfileMutation.mutate(enabled)
+                  }
+                />
               </div>
 
               <AgentAssignmentDisclosure

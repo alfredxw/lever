@@ -205,6 +205,8 @@ export default function AutomationsPage({
   onOpenRun,
   onOpenAgent,
   onForward,
+  pendingAutomationCount = 0,
+  onOpenUnifiedInbox,
 }: {
   defaultHostId?: HostId;
   defaultAgentId?: string;
@@ -215,6 +217,8 @@ export default function AutomationsPage({
   onOpenRun: (hostId: HostId, ...args: Parameters<OpenRun>) => void;
   onOpenAgent: (hostId: HostId, id: string) => void;
   onForward: (hostId: HostId, message: MessageQuote) => void;
+  pendingAutomationCount?: number;
+  onOpenUnifiedInbox?: () => void;
 }) {
   const { t, i18n } = useTranslation();
   const registry = useHostRegistry();
@@ -243,7 +247,7 @@ export default function AutomationsPage({
   }, [selectedTarget, eligibleHosts, hostScope]);
 
   const { compact, sidebar, setSidebar } = useSecondarySidebarState();
-  const [view, setView] = useState<WorkbenchView>("inbox");
+  const [view, setView] = useState<WorkbenchView>("monitor");
   const [search, setSearch] = useState("");
   const [showSessionWatches, setShowSessionWatches] = useState(false);
   const [creating, setCreating] = useState(false);
@@ -906,16 +910,21 @@ export default function AutomationsPage({
       >
         <header className="sidebar-heading">
           <h1>{t("nav.automations")}</h1>
-          {creatableHosts.length > 0 && (
-            <Button
-              variant="ghost"
-              size="icon-sm"
-              aria-label={t("automations.create")}
-              title={t("automations.create")}
-              onClick={openCreateDialog}
-            >
-              <Plus />
-            </Button>
+          {(hostScope.hasMultipleHosts || creatableHosts.length > 0) && (
+            <div className="flex shrink-0 items-center gap-0.5">
+              <HostScopeFilterControl scope={hostScope} />
+              {creatableHosts.length > 0 && (
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  aria-label={t("automations.create")}
+                  title={t("automations.create")}
+                  onClick={openCreateDialog}
+                >
+                  <Plus />
+                </Button>
+              )}
+            </div>
           )}
         </header>
         <div className="automation-search">
@@ -932,54 +941,8 @@ export default function AutomationsPage({
             />
           </InputGroup>
         </div>
-        {hostScope.hasMultipleHosts && (
-          <HostScopeFilterControl
-            scope={hostScope}
-            className="px-(--sidebar-gutter) pb-2"
-          />
-        )}
         <nav className="automation-nav" aria-label={t("automations.plans")}>
           <div className="automation-workbench-nav">
-            <Button
-              variant="ghost"
-              className="sidebar-nav-item automation-wb-item"
-              aria-current={
-                !selectedTarget && view === "inbox" ? "page" : undefined
-              }
-              onClick={() => selectWorkbench("inbox")}
-            >
-              <Inbox className="automation-wb-icon" aria-hidden="true" />
-              <span className="min-w-0 flex-1 truncate">
-                {t("automations.inbox")}
-              </span>
-              <span className="automation-nav-badge tabular-nums">
-                {nonSilentItems.length}
-              </span>
-            </Button>
-            <Button
-              variant="ghost"
-              className="sidebar-nav-item automation-wb-item"
-              aria-current={
-                !selectedTarget && view === "attention" ? "page" : undefined
-              }
-              onClick={() => selectWorkbench("attention")}
-            >
-              <Bell
-                className="automation-wb-icon automation-wb-bell"
-                aria-hidden="true"
-              />
-              <span className="min-w-0 flex-1 truncate">
-                {t("automations.attention")}
-              </span>
-              {attentionItems.length > 0 && (
-                <span
-                  className="automation-nav-badge tabular-nums"
-                  data-tone="attention"
-                >
-                  {attentionItems.length}
-                </span>
-              )}
-            </Button>
             <Button
               variant="ghost"
               className="sidebar-nav-item automation-wb-item"
@@ -996,6 +959,24 @@ export default function AutomationsPage({
                 {rows.length}
               </span>
             </Button>
+            {onOpenUnifiedInbox && pendingAutomationCount > 0 && (
+              <Button
+                variant="ghost"
+                className="sidebar-nav-item automation-wb-item"
+                onClick={onOpenUnifiedInbox}
+              >
+                <Inbox className="automation-wb-icon" aria-hidden="true" />
+                <span className="min-w-0 flex-1 truncate">
+                  {t("automations.openUnifiedPending")}
+                </span>
+                <span
+                  className="automation-nav-badge tabular-nums"
+                  data-tone="attention"
+                >
+                  {pendingAutomationCount}
+                </span>
+              </Button>
+            )}
           </div>
 
           {plansPending ? (

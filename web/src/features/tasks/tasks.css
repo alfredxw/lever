@@ -5652,11 +5652,7 @@ button.task-ai-triage-item-title:focus-visible {
 }
 
 
-/* Multi-device Works scope, per-device notes grouping, and host tags */
-.task-sidebar-scope {
-  flex-shrink: 0;
-  margin: 0 var(--sidebar-gutter) 8px;
-}
+/* Multi-device per-device notes grouping and host tags */
 .task-note-device-groups {
   display: flex;
   flex-direction: column;

@@ -40,6 +40,10 @@ import {
   lockAutomationSelection,
 } from "./AutomationRuntimeControls";
 import { AutomationScheduleFields } from "./AutomationScheduleFields";
+import {
+  AUTOMATION_STARTER_PRESETS,
+  type AutomationStarterPreset,
+} from "./automationPresets";
 import { scheduleDraft, scheduleInput } from "./automationSchedule";
 import {
   automationMemoryEnabledOf,
@@ -77,8 +81,12 @@ export function AutomationEditor({
   onClose: () => void;
   onSaved: (plan: Automation) => void;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const zh = i18n.language.toLowerCase().startsWith("zh");
   const host = useHost();
+  const [selectedPresetId, setSelectedPresetId] = useState<
+    AutomationStarterPreset["id"] | null
+  >(null);
   const initialSource = plan?.trigger.source;
   const [name, setName] = useState(plan?.name ?? "");
   const [prompt, setPrompt] = useState(plan?.prompt ?? "");
@@ -224,6 +232,20 @@ export function AutomationEditor({
     );
   }
 
+  function applyStarterPreset(preset: AutomationStarterPreset) {
+    setSelectedPresetId(preset.id);
+    setName(zh ? preset.name.zh : preset.name.en);
+    setPrompt(zh ? preset.prompt.zh : preset.prompt.en);
+    setTrigger("schedule");
+    setSchedule((prev) => ({
+      ...prev,
+      ...preset.schedule,
+    }));
+    setNotifyPolicy(preset.notifyPolicy);
+    setDeliveryMode(preset.deliveryMode);
+    setQuiet(false);
+  }
+
   return (
     <Dialog open onOpenChange={(open) => !open && !save.isPending && onClose()}>
       <DialogContent aria-describedby={undefined} className="automation-editor">
@@ -305,6 +327,7 @@ export function AutomationEditor({
                   : false,
               preRunHook: plan?.preRunHook,
               sessionBound: plan?.sessionBound,
+              deliverToChannel: plan?.deliverToChannel,
               workItem,
               quiet,
             });
@@ -317,6 +340,33 @@ export function AutomationEditor({
             >
               <FieldGroup className="automation-form-group">
                 {hostPicker}
+                {!plan && (
+                  <FormRow
+                    id="automation-presets"
+                    label={t("automations.starterPresetsLabel")}
+                  >
+                    <div
+                      id="automation-presets"
+                      className="flex flex-wrap items-center justify-end gap-1.5"
+                    >
+                      {AUTOMATION_STARTER_PRESETS.map((preset) => (
+                        <Button
+                          key={preset.id}
+                          type="button"
+                          size="xs"
+                          variant={
+                            selectedPresetId === preset.id
+                              ? "default"
+                              : "outline"
+                          }
+                          onClick={() => applyStarterPreset(preset)}
+                        >
+                          {t(preset.labelKey)}
+                        </Button>
+                      ))}
+                    </div>
+                  </FormRow>
+                )}
                 <FormRow id="automation-name" label={t("automations.name")}>
                   <Input
                     id="automation-name"
@@ -475,7 +525,21 @@ export function AutomationEditor({
                     (item) => item.id === extra.agentId,
                   );
                   if (!extraAgent) return null;
-                  return (
+                  function applyStarterPreset(preset: AutomationStarterPreset) {
+    setSelectedPresetId(preset.id);
+    setName(zh ? preset.name.zh : preset.name.en);
+    setPrompt(zh ? preset.prompt.zh : preset.prompt.en);
+    setTrigger("schedule");
+    setSchedule((prev) => ({
+      ...prev,
+      ...preset.schedule,
+    }));
+    setNotifyPolicy(preset.notifyPolicy);
+    setDeliveryMode(preset.deliveryMode);
+    setQuiet(false);
+  }
+
+  return (
                     <div
                       key={`${extra.id}-runtime`}
                       className="automation-runtime-form-row"
@@ -593,7 +657,21 @@ export function AutomationEditor({
                             field.kind === "secret" &&
                             sourceUnchanged &&
                             plan?.sourceSecrets?.includes(field.id);
-                          return (
+                          function applyStarterPreset(preset: AutomationStarterPreset) {
+    setSelectedPresetId(preset.id);
+    setName(zh ? preset.name.zh : preset.name.en);
+    setPrompt(zh ? preset.prompt.zh : preset.prompt.en);
+    setTrigger("schedule");
+    setSchedule((prev) => ({
+      ...prev,
+      ...preset.schedule,
+    }));
+    setNotifyPolicy(preset.notifyPolicy);
+    setDeliveryMode(preset.deliveryMode);
+    setQuiet(false);
+  }
+
+  return (
                             <FormRow
                               key={field.id}
                               id={id}

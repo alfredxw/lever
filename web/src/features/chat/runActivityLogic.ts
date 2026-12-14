@@ -435,11 +435,156 @@ export function responseParts(items: Item[]) {
   return parts;
 }
 
+export const SHORT_NARRATION_MAX_RUNES = 160;
+const INLINE_VISUALIZATION_MARKER = "\uE200visualize\uE202";
+
+function hasMarkdownImageSyntax(line: string): boolean {
+  let rest = line;
+  for (;;) {
+    const start = rest.indexOf("![");
+    if (start < 0) return false;
+    const afterAlt = rest.slice(start + 2);
+    const mid = afterAlt.indexOf("](");
+    if (mid < 0) return false;
+    if (afterAlt.indexOf(")", mid + 2) >= 0) return true;
+    rest = afterAlt;
+  }
+}
+
+function isMarkdownHeadingLine(line: string): boolean {
+  let hashes = 0;
+  while (hashes < line.length && hashes < 6 && line[hashes] === "#") {
+    hashes++;
+  }
+  if (hashes === 0 || hashes >= line.length) return false;
+  if (line[hashes] !== " " && line[hashes] !== "\t") return false;
+  return line.slice(hashes + 1).trim() !== "";
+}
+
+function isMarkdownCodeFenceLine(line: string): boolean {
+  return line.startsWith("```") || line.startsWith("~~~");
+}
+
+function isMarkdownTableRowLine(line: string): boolean {
+  if (line.length < 3 || !line.startsWith("|") || !line.endsWith("|")) {
+    return false;
+  }
+  let pipes = 0;
+  for (let i = 0; i < line.length; i++) {
+    if (line[i] === "|") {
+      pipes++;
+      if (pipes >= 3) return true;
+    }
+  }
+  return false;
+}
+
+function isMarkdownBlockquoteLine(line: string): boolean {
+  if (line.length < 2 || line[0] !== ">") return false;
+  if (line[1] !== " " && line[1] !== "\t") return false;
+  return line.slice(2).trim() !== "";
+}
+
+function isMarkdownListItemLine(line: string): boolean {
+  if (
+    line.length >= 2 &&
+    (line[0] === "-" || line[0] === "*" || line[0] === "+") &&
+    (line[1] === " " || line[1] === "\t")
+  ) {
+    return line.slice(2).trim() !== "";
+  }
+  let digits = 0;
+  while (digits < line.length && line[digits] >= "0" && line[digits] <= "9") {
+    digits++;
+  }
+  if (digits === 0 || digits + 1 >= line.length) return false;
+  if (line[digits] !== "." && line[digits] !== ")") return false;
+  if (line[digits + 1] !== " " && line[digits + 1] !== "\t") return false;
+  return line.slice(digits + 2).trim() !== "";
+}
+
+/**
+ * Reports whether a non-terminal completed assistant text item is brief,
+ * unstructured transitional narration that may fold into the work drawer.
+ * Substantive prose (longer replies, multi-paragraph text, structured Markdown,
+ * media, citations, visualizations, or explicit final-phase replies) is never
+ * folded so trailing tool calls and short sign-offs never hide real answers.
+ */
+export function isCollapsibleCompletedNarration(
+  item: Pick<Item, "phase" | "text" | "citations" | "imageFiles">,
+): boolean {
+  if (
+    item.phase === "final" ||
+    Boolean(item.citations?.length) ||
+    Boolean(item.imageFiles?.length)
+  ) {
+    return false;
+  }
+  const trimmed = item.text.trim();
+  if (!trimmed) return true;
+  if (
+    trimmed.length > SHORT_NARRATION_MAX_RUNES * 2 ||
+    Array.from(trimmed).length > SHORT_NARRATION_MAX_RUNES
+  ) {
+    return false;
+  }
+  if (trimmed.includes(INLINE_VISUALIZATION_MARKER)) {
+    return false;
+  }
+
+  const normalized = trimmed.replace(/\r\n?/g, "\n");
+  let listItems = 0;
+  let sawNonBlank = false;
+  let sawBlankAfterNonBlank = false;
+  for (const rawLine of normalized.split("\n")) {
+    const line = rawLine.trim();
+    if (!line) {
+      if (sawNonBlank) sawBlankAfterNonBlank = true;
+      continue;
+    }
+    if (sawBlankAfterNonBlank) return false;
+    sawNonBlank = true;
+
+    if (
+      hasMarkdownImageSyntax(line) ||
+      isMarkdownHeadingLine(line) ||
+      isMarkdownCodeFenceLine(line) ||
+      isMarkdownTableRowLine(line) ||
+      isMarkdownBlockquoteLine(line)
+    ) {
+      return false;
+    }
+    if (isMarkdownListItemLine(line)) {
+      listItems++;
+      if (listItems >= 2) return false;
+    }
+  }
+  return true;
+}
+
 export function isRetainedCompletedText(
-  item: Pick<Item, "kind" | "phase">,
+  item: Pick<Item, "kind" | "phase" | "text" | "citations" | "imageFiles">,
   continued?: boolean,
 ): boolean {
-  return item.kind === "text" && (Boolean(continued) || item.phase === "final");
+  if (item.kind !== "text" || !item.text.trim()) return false;
+  if (Boolean(continued) || item.phase === "final") return true;
+  return !isCollapsibleCompletedNarration(item);
+}
+
+export function isRetainedSharedAssistantText(message: {
+  kind: string;
+  text: string;
+  citations?: Item["citations"];
+  images?: unknown[];
+}): boolean {
+  if (message.kind === "final" || message.kind === "image") return true;
+  if (message.images?.length) return true;
+  return !isCollapsibleCompletedNarration({
+    phase: undefined,
+    text: message.text,
+    citations: message.citations,
+    imageFiles: undefined,
+  });
 }
 
 export function partitionCompletedResponseParts(

@@ -7,9 +7,11 @@ import {
   useState,
 } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useTranslation } from "react-i18next";
 import { QRCodeSVG } from "qrcode.react";
 import { toast } from "sonner";
 import {
+  Bell,
   Check,
   Copy,
   Flame,
@@ -63,11 +65,36 @@ import {
   WorkbenchShell,
   type NavigationSizing,
 } from "@/components/workbench/PrimaryNavigation";
+import { NavigationSplitFooter } from "@/components/workbench/NavigationSplitFooter";
 import { SecondarySidebar } from "@/components/workbench/SecondarySidebar";
-import { usePreferences } from "@/features/settings/Preferences";
-import { SettingsGroup, SettingsRow } from "@/features/settings/SettingsControls";
+import {
+  cloudUsagePercent,
+  cloudUsedBytes,
+  emailHandle,
+  emailInitial,
+  formatCloudBytes,
+  type CloudVisualState,
+} from "@/features/cloud/cloudStatusModel";
+import {
+  chatFontSizes,
+  chatWidths,
+  sendShortcuts,
+  usePreferences,
+} from "@/features/settings/Preferences";
+import { isMac } from "@/features/settings/shortcuts";
+import {
+  SettingsChoiceRow,
+  SettingsGroup,
+  SettingsRow,
+} from "@/features/settings/SettingsControls";
 import { useTheme, type Theme } from "@/hooks/useTheme";
+import { isWebPushSupported } from "@/hub/webPush";
 import { HubNavIcon, LeverMark } from "@/hub/ui";
+import i18n, {
+  changeLanguage,
+  languages,
+  useLanguagePreference,
+} from "@/i18n";
 import { copyTextToClipboard } from "@/lib/clipboard";
 import { cn } from "@/lib/utils";
 import {
@@ -76,7 +103,10 @@ import {
   generatePKCE,
   getAuthProviders,
   getCloudMe,
+  getCloudWebPushState,
+  listAuthIdentities,
   listCloudDevices,
+  listCloudSessions,
   logoutCloud,
   mintWebE2EEConnectTicket,
   normalizeOrigin,
@@ -84,9 +114,13 @@ import {
   refreshCloudSession,
   registerWebEphemeralDevice,
   revokeCloudDevice,
+  revokeCloudSession,
   startEmailOTP,
   startOAuthLogin,
   startWebQRLogin,
+  testCloudWebPush,
+  unlinkAuthIdentity,
+  updateCloudDevice,
   verifyEmailOTP,
   type CloudAccount,
   type CloudAuthProviderInfo,
@@ -97,8 +131,16 @@ import {
 } from "./cloudApi";
 import {
   OAuthProviderButtons,
+  OAuthProviderIcon,
   oauthProviderLabel,
 } from "./OAuthProviderButtons";
+import {
+  clearCloudPushSealKeys,
+  disableCloudBrowserWebPush,
+  enableCloudBrowserWebPush,
+  syncCloudPushKeyToHost,
+  updateCloudBrowserWebPushPrefs,
+} from "./webPush";
 import {
   b64Decode,
   b64urlDecode,
@@ -1025,11 +1067,21 @@ function AuthenticatedCloudWorkbench({
   onBurnLogout: () => Promise<void>;
 }) {
   const qc = useQueryClient();
-  const { preferences } = usePreferences();
+  const { t } = useTranslation();
+  const { preferences, updatePreferences } = usePreferences();
+  const languagePreference = useLanguagePreference();
   const [section, setSection] = useState<HubPrimaryPage>("agents");
   const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [accountMenuOpen, setAccountMenuOpen] = useState(false);
   const [tunnels, setTunnels] = useState<Record<string, CloudTunnelEntry>>({});
   const [manualHostIds, setManualHostIds] = useState<string[]>([]);
+  const [editingDeviceId, setEditingDeviceId] = useState<string | undefined>();
+  const [confirmRevokeDeviceId, setConfirmRevokeDeviceId] = useState<
+    string | undefined
+  >();
+  const [deviceBusyId, setDeviceBusyId] = useState<string | undefined>();
+  const [webPushBusy, setWebPushBusy] = useState(false);
+  const syncedPushHostsRef = useRef<Map<string, string>>(new Map());
 
   const routerRef = useRef<WebE2EERouter | null>(null);
   if (!routerRef.current) routerRef.current = new WebE2EERouter();
@@ -1199,6 +1251,7 @@ function AuthenticatedCloudWorkbench({
             prev.id === nextHosts[i].id &&
             prev.name === nextHosts[i].name &&
             prev.online === nextHosts[i].online &&
+            Boolean(prev.draining) === Boolean(nextHosts[i].draining) &&
             prev.publicKey === nextHosts[i].publicKey &&
             prev.role === nextHosts[i].role &&
             prev.revokedAt === nextHosts[i].revokedAt,
@@ -1224,6 +1277,104 @@ function AuthenticatedCloudWorkbench({
   const isCloudEndorsed =
     persisted.mode === "standalone" ||
     Boolean(cloudDevicesQuery.data?.selfVerified);
+
+  const webPushSupported = isWebPushSupported();
+
+  // Zero-knowledge Browser Web Push subscription state (queried once endorsed so
+  // connected hosts automatically receive this browser's AES-256-GCM sealKey).
+  const cloudWebPushQuery = useQuery({
+    queryKey: [
+      "cloud-web:web-push",
+      persisted.mode === "cloud" ? persisted.account.id : "none",
+      identity.deviceId,
+    ],
+    enabled: persisted.mode === "cloud" && isCloudEndorsed && webPushSupported,
+    staleTime: 60_000,
+    queryFn: async () => {
+      const cur = persistedRef.current;
+      if (cur.mode !== "cloud") return null;
+      const token = await getValidAccessToken();
+      return getCloudWebPushState(cur.controlPlaneUrl, token, identity);
+    },
+    retry: false,
+  });
+
+  const cloudSessionsQuery = useQuery({
+    queryKey: [
+      "cloud-web:sessions",
+      persisted.mode === "cloud" ? persisted.account.id : "none",
+    ],
+    enabled: persisted.mode === "cloud" && section === "settings",
+    staleTime: 30_000,
+    queryFn: async () => {
+      const cur = persistedRef.current;
+      if (cur.mode !== "cloud") return [];
+      const token = await getValidAccessToken();
+      return listCloudSessions(cur.controlPlaneUrl, token);
+    },
+    retry: false,
+  });
+
+  const cloudIdentitiesQuery = useQuery({
+    queryKey: [
+      "cloud-web:identities",
+      persisted.mode === "cloud" ? persisted.account.id : "none",
+    ],
+    enabled: persisted.mode === "cloud" && section === "settings",
+    staleTime: 60_000,
+    queryFn: async () => {
+      const cur = persistedRef.current;
+      if (cur.mode !== "cloud") return [];
+      const token = await getValidAccessToken();
+      return listAuthIdentities(cur.controlPlaneUrl, token);
+    },
+    retry: false,
+  });
+
+  // Automatically share this browser's local AES-256-GCM push sealKey over E2EE
+  // whenever a Host connects while Cloud Web Push is enabled.
+  const webPushEnabled = Boolean(cloudWebPushQuery.data?.enabled);
+  const webPushPrefsSig = cloudWebPushQuery.data
+    ? `${cloudWebPushQuery.data.notifyRequests ? 1 : 0}:${cloudWebPushQuery.data.notifyAlerts !== false ? 1 : 0}:${cloudWebPushQuery.data.notifyResults ? 1 : 0}:${cloudWebPushQuery.data.notifyFailures ? 1 : 0}`
+    : "";
+  const connectedHostIdsSig = Object.entries(tunnels)
+    .filter(([, entry]) => entry.status === "connected")
+    .map(([hostId]) => hostId)
+    .sort()
+    .join(",");
+
+  useEffect(() => {
+    if (persisted.mode !== "cloud" || !webPushEnabled) {
+      syncedPushHostsRef.current.clear();
+      return;
+    }
+    const pushState = cloudWebPushQuery.data;
+    if (!pushState?.enabled) return;
+    const connectedIds = connectedHostIdsSig
+      ? connectedHostIdsSig.split(",")
+      : [];
+    for (const hostId of connectedIds) {
+      if (syncedPushHostsRef.current.get(hostId) === webPushPrefsSig) continue;
+      const entry = sessionsRef.current.get(hostId);
+      if (!entry) continue;
+      syncedPushHostsRef.current.set(hostId, webPushPrefsSig);
+      void syncCloudPushKeyToHost(hostId, entry.session, identity.deviceId, {
+        notifyRequests: pushState.notifyRequests,
+        notifyAlerts: pushState.notifyAlerts ?? true,
+        notifyResults: pushState.notifyResults,
+        notifyFailures: pushState.notifyFailures,
+      }).catch(() => {
+        syncedPushHostsRef.current.delete(hostId);
+      });
+    }
+  }, [
+    persisted.mode,
+    webPushEnabled,
+    webPushPrefsSig,
+    connectedHostIdsSig,
+    cloudWebPushQuery.data,
+    identity.deviceId,
+  ]);
 
   const sessionMode = persisted.mode;
   const sessionAccountId =
@@ -1587,10 +1738,29 @@ function AuthenticatedCloudWorkbench({
 
   const handleFullLogout = useCallback(async () => {
     const entries = Array.from(sessionsRef.current.entries());
-    if (persisted.mode === "standalone") {
+    const cur = persistedRef.current;
+    if (cur.mode === "cloud") {
+      try {
+        const activeSessions = new Map(
+          entries.map(([hostId, entry]) => [hostId, entry.session]),
+        );
+        const token = await getValidAccessToken().catch(
+          () => cur.session.accessToken,
+        );
+        await disableCloudBrowserWebPush({
+          controlPlaneUrl: cur.controlPlaneUrl,
+          accessToken: token,
+          identity,
+          sessions: activeSessions,
+        });
+      } catch {
+        await clearCloudPushSealKeys().catch(() => {});
+      }
+    } else {
       await Promise.allSettled(
         entries.map(([, entry]) => entry.session.unpair()),
       );
+      await clearCloudPushSealKeys().catch(() => {});
     }
     for (const [hostId, entry] of entries) {
       entry.session.dispose();
@@ -1599,6 +1769,7 @@ function AuthenticatedCloudWorkbench({
       );
     }
     sessionsRef.current.clear();
+    syncedPushHostsRef.current.clear();
     routerRef.current?.clear();
     for (const rt of hostRuntimesRef.current.values()) {
       clearPeerCache(rt.client);
@@ -1606,12 +1777,257 @@ function AuthenticatedCloudWorkbench({
     }
     hostRuntimesRef.current.clear();
     await onBurnLogout();
-  }, [persisted.mode, onBurnLogout]);
+  }, [getValidAccessToken, identity, onBurnLogout]);
 
   const renderNavigation = useCallback(
     (navigation: NavigationSizing) => {
       const { sizing, restingWidth, width, resizing, toggle, handleProps } =
         navigation;
+
+      const cloudEntitlements =
+        persisted.mode === "cloud"
+          ? cloudMeQuery.data?.entitlements ?? persisted.entitlements
+          : undefined;
+      const cloudUsed = cloudUsedBytes(cloudEntitlements);
+      const cloudUsagePct = cloudUsagePercent(cloudEntitlements);
+      const connectedHosts = verifiedHosts.filter(
+        (h) => tunnels[h.id]?.status === "connected",
+      );
+      const hasErroredHost = Object.values(tunnels).some(
+        (entry) => entry.status === "error",
+      );
+      const standaloneTunnel =
+        persisted.mode === "standalone" ? tunnels[persisted.hostId] : undefined;
+
+      const footerVisualState: CloudVisualState =
+        persisted.mode === "cloud"
+          ? !isCloudEndorsed
+            ? "pending"
+            : connectedHosts.length > 0
+              ? "online"
+              : hasErroredHost
+                ? "error"
+                : "offline"
+          : standaloneTunnel?.status === "connected"
+            ? "online"
+            : standaloneTunnel?.status === "error"
+              ? "error"
+              : "pending";
+
+      const accountLabel =
+        persisted.mode === "cloud"
+          ? emailHandle(persisted.account.email) || t("cloudNav.subtitle")
+          : standaloneTunnel?.device?.name ||
+            persisted.hostName ||
+            persisted.hostId.slice(0, 8);
+      const accountEmailOrHost =
+        persisted.mode === "cloud" ? persisted.account.email : accountLabel;
+      const accountInitial = emailInitial(accountEmailOrHost);
+      const accountSublabel =
+        persisted.mode === "cloud"
+          ? !isCloudEndorsed
+            ? t("cloudNav.statusPending")
+            : connectedHosts.length > 0
+              ? t("cloudNav.statusOnlineDevices", {
+                  count: connectedHosts.length,
+                })
+              : hasErroredHost
+                ? t("cloudNav.statusError")
+                : t("cloudNav.statusOffline")
+          : footerVisualState === "online"
+            ? t("cloudNav.e2eeBadge")
+            : footerVisualState === "error"
+              ? t("cloudNav.statusError")
+              : t("cloudNav.statusPending");
+
+      const statusTone =
+        footerVisualState === "online"
+          ? "positive"
+          : footerVisualState === "pending"
+            ? "attention"
+            : footerVisualState === "error"
+              ? "danger"
+              : "neutral";
+
+      const statusPillText =
+        footerVisualState === "online"
+          ? t("cloudNav.statusConnected")
+          : footerVisualState === "pending"
+            ? t("cloudNav.statusPending")
+            : footerVisualState === "error"
+              ? t("cloudNav.statusError")
+              : t("cloudNav.statusOffline");
+
+      const popoverContent = (
+        <>
+          <div className="cloud-pop-section">
+            <div className="cloud-pop-identity">
+              <span className="cloud-pop-avatar-lg" aria-hidden="true">
+                {accountInitial}
+                <span
+                  className="cloud-nav-avatar-dot"
+                  data-state={footerVisualState}
+                />
+              </span>
+              <div className="cloud-pop-id-meta">
+                {persisted.mode === "cloud" ? (
+                  <button
+                    type="button"
+                    className="cloud-pop-email-btn"
+                    title={t("cloudNav.copyEmail")}
+                    onClick={() => {
+                      void copyTextToClipboard(persisted.account.email)
+                        .then(() =>
+                          toast.success(
+                            t("cloudNav.emailCopied", {
+                              email: persisted.account.email,
+                            }),
+                          ),
+                        )
+                        .catch(() => {});
+                    }}
+                  >
+                    <span className="cloud-pop-email-text">
+                      {persisted.account.email}
+                    </span>
+                    <Copy className="size-[11px] shrink-0 text-muted-foreground" />
+                  </button>
+                ) : (
+                  <div className="truncate text-[13px] font-semibold text-foreground">
+                    {accountLabel}
+                  </div>
+                )}
+                <div className="cloud-pop-badges">
+                  <span className="cloud-pop-pill" data-tone={statusTone}>
+                    {statusPillText}
+                  </span>
+                  {cloudEntitlements?.plan && (
+                    <span className="cloud-pop-pill">
+                      {cloudEntitlements.plan.toUpperCase()}
+                    </span>
+                  )}
+                  <span className="cloud-pop-pill">
+                    <ShieldCheck className="size-[11px]" />
+                    {t("cloudNav.e2eeBadge")}
+                  </span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {persisted.mode === "cloud" && (
+            <div className="cloud-pop-section cloud-pop-telemetry">
+              {cloudEntitlements && cloudEntitlements.monthlyRelayBytes > 0 && (
+                <>
+                  <div className="cloud-pop-stat-row">
+                    <span>{t("cloudNav.monthlyTraffic")}</span>
+                    <strong>
+                      {formatCloudBytes(cloudUsed)} /{" "}
+                      {formatCloudBytes(cloudEntitlements.monthlyRelayBytes)}
+                    </strong>
+                  </div>
+                  <div className="cloud-pop-progress" aria-hidden="true">
+                    <div
+                      className="cloud-pop-progress-fill"
+                      style={{ width: `${cloudUsagePct}%` }}
+                    />
+                  </div>
+                </>
+              )}
+              {verifiedHosts.length > 0 && (
+                <div className="cloud-pop-devices">
+                  {verifiedHosts.slice(0, 4).map((host) => {
+                    const online = tunnels[host.id]?.status === "connected";
+                    return (
+                      <span
+                        key={host.id}
+                        className="cloud-pop-device-chip"
+                        title={host.name}
+                      >
+                        <span
+                          className="cloud-pop-device-dot"
+                          data-online={online ? "true" : "false"}
+                        />
+                        <span className="truncate">{host.name}</span>
+                      </span>
+                    );
+                  })}
+                  {verifiedHosts.length > 4 && (
+                    <span className="cloud-pop-device-chip tabular-nums">
+                      {t("cloudNav.moreDevices", {
+                        count: verifiedHosts.length - 4,
+                      })}
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className="cloud-pop-menu">
+            {persisted.mode === "cloud" && (
+              <>
+                <button
+                  type="button"
+                  className="cloud-pop-menu-item"
+                  onClick={() => {
+                    void qc.invalidateQueries({
+                      queryKey: ["cloud-web:devices"],
+                    });
+                    void qc.invalidateQueries({ queryKey: ["cloud-web:me"] });
+                    toast.success(t("cloudNav.syncedToast"));
+                  }}
+                >
+                  <RefreshCw className="size-3.5" />
+                  <span>{t("cloudNav.webRefreshDevices")}</span>
+                </button>
+                <button
+                  type="button"
+                  className="cloud-pop-menu-item"
+                  onClick={() => {
+                    setAccountMenuOpen(false);
+                    setSection("devices");
+                  }}
+                >
+                  <Laptop className="size-3.5" />
+                  <span>{t("cloudNav.webManageDevices")}</span>
+                  {verifiedHosts.length > 0 && (
+                    <span className="cloud-pop-menu-right">
+                      {t("cloudNav.deviceCount", {
+                        count: verifiedHosts.length,
+                      })}
+                    </span>
+                  )}
+                </button>
+              </>
+            )}
+            <button
+              type="button"
+              className="cloud-pop-menu-item"
+              onClick={() => {
+                setAccountMenuOpen(false);
+                setSection("settings");
+              }}
+            >
+              <ShieldCheck className="size-3.5" />
+              <span>{t("cloudNav.webOpenSettings")}</span>
+            </button>
+            <div className="cloud-pop-menu-sep" role="separator" />
+            <button
+              type="button"
+              className="cloud-pop-menu-item is-danger"
+              onClick={() => {
+                setAccountMenuOpen(false);
+                void handleFullLogout();
+              }}
+            >
+              <LogOut className="size-3.5" />
+              <span>{t("cloudNav.webSessionBurn")}</span>
+            </button>
+          </div>
+        </>
+      );
+
       return (
         <nav
           aria-label="Lever Cloud 工作台导航"
@@ -1676,17 +2092,25 @@ function AuthenticatedCloudWorkbench({
 
           <div className="hub-nav-spacer flex-1" />
 
-          <button
-            type="button"
-            className={cn("navigation-item", section === "settings" && "active")}
-            aria-label="设置"
-            title="设置"
-            aria-current={section === "settings" ? "page" : undefined}
-            onClick={() => setSection("settings")}
-          >
-            <HubNavIcon name="settings" />
-            <span>设置</span>
-          </button>
+          <NavigationSplitFooter
+            visualState={footerVisualState}
+            label={accountLabel}
+            initial={accountInitial}
+            plan={cloudEntitlements?.plan}
+            sublabel={accountSublabel}
+            accountTitle={`${accountEmailOrHost} · ${accountSublabel}`}
+            accountAriaLabel={`${accountEmailOrHost} · ${accountSublabel}`}
+            popoverOpen={accountMenuOpen}
+            onPopoverOpenChange={setAccountMenuOpen}
+            popoverContent={popoverContent}
+            settings={{
+              active: section === "settings",
+              label: t("nav.settings"),
+              title: t("nav.settings"),
+              icon: <HubNavIcon name="settings" size={18} />,
+              onClick: () => setSection("settings"),
+            }}
+          />
 
           <div
             className="navigation-resize"
@@ -1703,7 +2127,18 @@ function AuthenticatedCloudWorkbench({
         </nav>
       );
     },
-    [section],
+    [
+      section,
+      persisted,
+      cloudMeQuery.data?.entitlements,
+      verifiedHosts,
+      tunnels,
+      isCloudEndorsed,
+      accountMenuOpen,
+      handleFullLogout,
+      qc,
+      t,
+    ],
   );
 
   // Only show the quiet E2EE status strip in Standalone Blind Relay mode;
@@ -1739,7 +2174,22 @@ function AuthenticatedCloudWorkbench({
   const renderPageEntitlements = pageDataActive
     ? cloudMeQuery.data?.entitlements
     : undefined;
+  const renderPageWebPush = pageDataActive ? cloudWebPushQuery.data : undefined;
+  const renderPageSessions = pageDataActive ? cloudSessionsQuery.data : undefined;
+  const renderPageIdentities = pageDataActive
+    ? cloudIdentitiesQuery.data
+    : undefined;
   const renderPageTunnels = pageDataActive ? tunnels : undefined;
+
+  const activeConnectedSessionsMap = useCallback(() => {
+    const map = new Map<string, WebE2EEHostSession>();
+    for (const [hostId, entry] of sessionsRef.current) {
+      if (tunnelsRef.current[hostId]?.status === "connected") {
+        map.set(hostId, entry.session);
+      }
+    }
+    return map;
+  }, []);
 
   const renderPage = useCallback(
     (page: Exclude<HubPrimaryPage, "agents" | "tasks" | "automations">) => {
@@ -1755,6 +2205,14 @@ function AuthenticatedCloudWorkbench({
         : 0;
       const standaloneTunnel =
         persisted.mode === "standalone" ? tunnels[persisted.hostId] : undefined;
+      const widthLabels: Record<(typeof chatWidths)[number], string> = {
+        comfortable: t("hub.settings.width.comfortable"),
+        wide: t("hub.settings.width.wide"),
+        full: t("hub.settings.width.full"),
+      };
+      const cloudSessions = cloudSessionsQuery.data ?? [];
+      const cloudIdentities = cloudIdentitiesQuery.data ?? [];
+      const webPushData = cloudWebPushQuery.data;
 
       return (
         <div
@@ -1787,7 +2245,7 @@ function AuthenticatedCloudWorkbench({
             <div className="px-(--sidebar-gutter) py-2 text-xs leading-relaxed text-muted-foreground">
               {page === "devices"
                 ? "所有在线工作机均会自动并行建立端到端加密通道，并在 Agents 列表中打平展示；盲中继无法解密任何对话或文件。"
-                : "陌生电脑使用完毕后，点击「退出并清除本地密钥」即可彻底撤销并抹除本地临时身份。"}
+                : "陌生电脑使用完毕后，点击「退出并清除本地密钥」即可彻底撤销并抹除本地临时身份与推送密钥。"}
             </div>
           </SecondarySidebar>
 
@@ -1835,9 +2293,12 @@ function AuthenticatedCloudWorkbench({
                       const isHost =
                         d.role === "workstation" || d.role === "executor";
                       const isVerified = Boolean(verifiedMap?.has(d.id));
+                      const isEditing = editingDeviceId === d.id;
+                      const isBusy = deviceBusyId === d.id;
                       const tunnel = tunnels[d.id];
-                      const dotClass =
-                        isHost && tunnel && tunnel.status !== "offline"
+                      const dotClass = d.draining
+                        ? "bg-amber-500"
+                        : isHost && tunnel && tunnel.status !== "offline"
                           ? tunnel.status === "connected"
                             ? "bg-emerald-500"
                             : tunnel.status === "error"
@@ -1871,88 +2332,115 @@ function AuthenticatedCloudWorkbench({
                           : baseDescription;
 
                       return (
-                        <SettingsRow
-                          key={d.id}
-                          title={
-                            <span className="flex flex-wrap items-center gap-2">
-                              <span
-                                className={cn(
-                                  "size-1.5 shrink-0 rounded-full",
-                                  dotClass,
+                        <div key={d.id} className="flex flex-col">
+                          <SettingsRow
+                            title={
+                              <span className="flex flex-wrap items-center gap-2">
+                                <span
+                                  className={cn(
+                                    "size-1.5 shrink-0 rounded-full",
+                                    dotClass,
+                                  )}
+                                />
+                                {d.platform === "ios" ||
+                                d.platform === "android" ? (
+                                  <Smartphone className="size-3.5 text-muted-foreground" />
+                                ) : isHost ? (
+                                  <Laptop className="size-3.5 text-muted-foreground" />
+                                ) : (
+                                  <Monitor className="size-3.5 text-muted-foreground" />
                                 )}
-                              />
-                              {d.platform === "ios" ||
-                              d.platform === "android" ? (
-                                <Smartphone className="size-3.5 text-muted-foreground" />
-                              ) : isHost ? (
-                                <Laptop className="size-3.5 text-muted-foreground" />
-                              ) : (
-                                <Monitor className="size-3.5 text-muted-foreground" />
-                              )}
-                              <span className="text-[13px] font-medium">
-                                {d.name}
+                                <span className="text-[13px] font-medium">
+                                  {d.name}
+                                </span>
+                                {isSelf && (
+                                  <Badge variant="secondary">当前浏览器</Badge>
+                                )}
+                                {d.isRoot && (
+                                  <Badge variant="outline">根设备</Badge>
+                                )}
+                                {d.draining && (
+                                  <Badge variant="outline">暂停接单</Badge>
+                                )}
+                                {d.platform === "web_ephemeral" && (
+                                  <Badge variant="outline">7 天临时</Badge>
+                                )}
+                                {isVerified ? (
+                                  <Badge variant="outline">
+                                    <ShieldCheck className="mr-1 size-3" />
+                                    已验证
+                                  </Badge>
+                                ) : (
+                                  <Badge variant="outline">待背书</Badge>
+                                )}
+                                {tunnelBadge}
                               </span>
-                              {isSelf && (
-                                <Badge variant="secondary">当前浏览器</Badge>
-                              )}
-                              {d.isRoot && <Badge variant="outline">根设备</Badge>}
-                              {d.platform === "web_ephemeral" && (
-                                <Badge variant="outline">7 天临时</Badge>
-                              )}
-                              {isVerified ? (
-                                <Badge variant="outline">
-                                  <ShieldCheck className="mr-1 size-3" />
-                                  已验证
-                                </Badge>
-                              ) : (
-                                <Badge variant="outline">待背书</Badge>
-                              )}
-                              {tunnelBadge}
-                            </span>
-                          }
-                          description={description}
-                        >
-                          <div className="flex items-center gap-2">
-                            {isHost &&
-                              isVerified &&
-                              tunnel?.status === "error" && (
-                                <Button
-                                  size="sm"
-                                  variant="outline"
-                                  onClick={() => reconnectHost(d.id)}
-                                >
-                                  <RefreshCw data-icon="inline-start" />
-                                  重试连接
-                                </Button>
-                              )}
-                            {isHost &&
-                              isVerified &&
-                              (!tunnel || tunnel.status === "offline") &&
-                              d.online && (
-                                <Button
-                                  size="sm"
-                                  variant="outline"
-                                  onClick={() => reconnectHost(d.id)}
-                                >
-                                  连接
-                                </Button>
-                              )}
-                            {!isSelf && (
+                            }
+                            description={description}
+                          >
+                            <div className="flex items-center gap-2">
+                              {isHost &&
+                                isVerified &&
+                                tunnel?.status === "error" && (
+                                  <Button
+                                    size="sm"
+                                    variant="outline"
+                                    onClick={() => reconnectHost(d.id)}
+                                  >
+                                    <RefreshCw data-icon="inline-start" />
+                                    重试连接
+                                  </Button>
+                                )}
+                              {isHost &&
+                                isVerified &&
+                                (!tunnel || tunnel.status === "offline") &&
+                                d.online && (
+                                  <Button
+                                    size="sm"
+                                    variant="outline"
+                                    onClick={() => reconnectHost(d.id)}
+                                  >
+                                    连接
+                                  </Button>
+                                )}
                               <Button
+                                type="button"
                                 size="sm"
                                 variant="ghost"
-                                onClick={async () => {
+                                onClick={() => {
+                                  setEditingDeviceId(
+                                    isEditing ? undefined : d.id,
+                                  );
+                                  setConfirmRevokeDeviceId(undefined);
+                                }}
+                              >
+                                {isEditing ? "收起" : "管理"}
+                              </Button>
+                            </div>
+                          </SettingsRow>
+
+                          {isEditing && (
+                            <div className="mx-4 mb-3 flex flex-col gap-3 rounded-xl border border-(--surface-border) bg-background p-3.5">
+                              <form
+                                className="flex items-center gap-2"
+                                onSubmit={async (e) => {
+                                  e.preventDefault();
+                                  const nextName = String(
+                                    new FormData(e.currentTarget).get("name") ??
+                                      "",
+                                  ).trim();
+                                  if (!nextName) return;
+                                  setDeviceBusyId(d.id);
                                   try {
                                     const tok = await getValidAccessToken();
-                                    await revokeCloudDevice(
+                                    await updateCloudDevice(
                                       persisted.controlPlaneUrl,
                                       tok,
                                       d.id,
+                                      { name: nextName },
                                     );
-                                    disposeHostSession(d.id, {
-                                      removeRuntime: true,
-                                    });
-                                    toast.success("已撤销设备访问权限");
+                                    setEditingDeviceId(undefined);
+                                    toast.success("已更新设备名称");
                                     void qc.invalidateQueries({
                                       queryKey: ["cloud-web:devices"],
                                     });
@@ -1962,22 +2450,148 @@ function AuthenticatedCloudWorkbench({
                                         ? err.message
                                         : String(err),
                                     );
+                                  } finally {
+                                    setDeviceBusyId(undefined);
                                   }
                                 }}
                               >
-                                <Trash2 data-icon="inline-start" />
-                                吊销
-                              </Button>
-                            )}
-                          </div>
-                        </SettingsRow>
+                                <Input
+                                  key={d.name}
+                                  name="name"
+                                  aria-label="设备名称"
+                                  defaultValue={d.name}
+                                  disabled={isBusy}
+                                  className="flex-1"
+                                />
+                                <Button
+                                  type="submit"
+                                  size="sm"
+                                  variant="outline"
+                                  disabled={isBusy}
+                                >
+                                  重命名
+                                </Button>
+                              </form>
+
+                              <div className="flex flex-wrap items-center justify-between gap-3">
+                                {isHost ? (
+                                  <label className="flex cursor-pointer items-center gap-2 text-xs font-medium">
+                                    <Switch
+                                      checked={Boolean(d.draining)}
+                                      disabled={isBusy}
+                                      onCheckedChange={async (draining) => {
+                                        setDeviceBusyId(d.id);
+                                        try {
+                                          const tok =
+                                            await getValidAccessToken();
+                                          await updateCloudDevice(
+                                            persisted.controlPlaneUrl,
+                                            tok,
+                                            d.id,
+                                            { draining },
+                                          );
+                                          toast.success(
+                                            draining
+                                              ? "已暂停该主机接单（维护排空）"
+                                              : "已恢复该主机接单",
+                                          );
+                                          void qc.invalidateQueries({
+                                            queryKey: ["cloud-web:devices"],
+                                          });
+                                        } catch (err) {
+                                          toast.error(
+                                            err instanceof Error
+                                              ? err.message
+                                              : String(err),
+                                          );
+                                        } finally {
+                                          setDeviceBusyId(undefined);
+                                        }
+                                      }}
+                                    />
+                                    <span>暂停接单（维护排空）</span>
+                                  </label>
+                                ) : (
+                                  <span />
+                                )}
+
+                                {!isSelf &&
+                                  (confirmRevokeDeviceId === d.id ? (
+                                    <div className="flex items-center gap-2">
+                                      <Button
+                                        type="button"
+                                        size="sm"
+                                        variant="ghost"
+                                        disabled={isBusy}
+                                        onClick={() =>
+                                          setConfirmRevokeDeviceId(undefined)
+                                        }
+                                      >
+                                        取消
+                                      </Button>
+                                      <Button
+                                        type="button"
+                                        size="sm"
+                                        variant="destructive"
+                                        disabled={isBusy}
+                                        onClick={async () => {
+                                          setDeviceBusyId(d.id);
+                                          try {
+                                            const tok =
+                                              await getValidAccessToken();
+                                            await revokeCloudDevice(
+                                              persisted.controlPlaneUrl,
+                                              tok,
+                                              d.id,
+                                            );
+                                            disposeHostSession(d.id, {
+                                              removeRuntime: true,
+                                            });
+                                            setConfirmRevokeDeviceId(undefined);
+                                            setEditingDeviceId(undefined);
+                                            toast.success("已吊销设备访问权限");
+                                            void qc.invalidateQueries({
+                                              queryKey: ["cloud-web:devices"],
+                                            });
+                                          } catch (err) {
+                                            toast.error(
+                                              err instanceof Error
+                                                ? err.message
+                                                : String(err),
+                                            );
+                                          } finally {
+                                            setDeviceBusyId(undefined);
+                                          }
+                                        }}
+                                      >
+                                        确认吊销
+                                      </Button>
+                                    </div>
+                                  ) : (
+                                    <Button
+                                      type="button"
+                                      size="sm"
+                                      variant="ghost"
+                                      disabled={isBusy}
+                                      onClick={() =>
+                                        setConfirmRevokeDeviceId(d.id)
+                                      }
+                                    >
+                                      <Trash2 data-icon="inline-start" />
+                                      吊销设备
+                                    </Button>
+                                  ))}
+                              </div>
+                            </div>
+                          )}
+                        </div>
                       );
                     })
                   )}
                 </SettingsGroup>
               ) : (
                 <>
-                  <SettingsGroup title="外观">
+                  <SettingsGroup title="外观与语言">
                     <SettingsRow
                       title="主题模式"
                       description="浅色与深色主题均采用黑白灰阶中性表面"
@@ -1996,7 +2610,334 @@ function AuthenticatedCloudWorkbench({
                         <ToggleGroupItem value="dark">深色</ToggleGroupItem>
                       </ToggleGroup>
                     </SettingsRow>
+                    <SettingsChoiceRow
+                      title={t("hub.settings.language")}
+                      description={t("hub.settings.languageDescription")}
+                      value={languagePreference}
+                      onChange={(value) => {
+                        void changeLanguage(value);
+                      }}
+                      options={[
+                        { value: "system", label: t("settings.system") },
+                        ...languages,
+                      ]}
+                    />
                   </SettingsGroup>
+
+                  <SettingsGroup title={t("hub.settings.reading")}>
+                    <SettingsChoiceRow
+                      title={t("hub.settings.sendShortcut")}
+                      description={t("hub.settings.sendShortcutDescription")}
+                      value={preferences.sendShortcut}
+                      onChange={(value) => {
+                        const next = sendShortcuts.find((o) => o === value);
+                        if (next) updatePreferences({ sendShortcut: next });
+                      }}
+                      options={sendShortcuts.map((value) => ({
+                        value,
+                        label:
+                          value === "enter"
+                            ? "Enter"
+                            : `${isMac ? "⌘" : "Ctrl"} + Enter`,
+                      }))}
+                    />
+                    <SettingsChoiceRow
+                      title={t("hub.settings.chatFontSize")}
+                      description={t("hub.settings.chatFontSizeDescription")}
+                      value={String(preferences.chatFontSize)}
+                      onChange={(value) => {
+                        const next = chatFontSizes.find(
+                          (s) => String(s) === value,
+                        );
+                        if (next) updatePreferences({ chatFontSize: next });
+                      }}
+                      options={chatFontSizes.map((value) => ({
+                        value: String(value),
+                        label:
+                          value === 14
+                            ? t("hub.settings.defaultFontSize", { size: value })
+                            : `${value} px`,
+                      }))}
+                    />
+                    <SettingsChoiceRow
+                      title={t("hub.settings.chatWidth")}
+                      description={t("hub.settings.chatWidthDescription")}
+                      value={preferences.chatWidth}
+                      onChange={(value) => {
+                        const next = chatWidths.find((w) => w === value);
+                        if (next) updatePreferences({ chatWidth: next });
+                      }}
+                      options={chatWidths.map((value) => ({
+                        value,
+                        label: widthLabels[value],
+                      }))}
+                    />
+                  </SettingsGroup>
+
+                  {persisted.mode === "cloud" && (
+                    <SettingsGroup title="浏览器后台推送">
+                      <SettingsRow
+                        id="cloud-web-push-switch"
+                        title="零知识浏览器推送通知"
+                        description={
+                          !webPushSupported
+                            ? "当前浏览器或非 HTTPS 环境不支持 Web Push"
+                            : "宿主机端到端加密推送内容，由本浏览器 Service Worker 在本地解密展示，Lever Cloud 不可见任何明文。"
+                        }
+                      >
+                        <div className="flex items-center gap-2">
+                          {webPushData?.enabled && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              disabled={webPushBusy}
+                              onClick={async () => {
+                                setWebPushBusy(true);
+                                try {
+                                  const tok = await getValidAccessToken();
+                                  await testCloudWebPush(
+                                    persisted.controlPlaneUrl,
+                                    tok,
+                                    identity,
+                                  );
+                                  toast.success("已发送浏览器测试推送");
+                                } catch (err) {
+                                  toast.error(
+                                    err instanceof Error
+                                      ? err.message
+                                      : String(err),
+                                  );
+                                } finally {
+                                  setWebPushBusy(false);
+                                }
+                              }}
+                            >
+                              <Bell data-icon="inline-start" />
+                              发送测试
+                            </Button>
+                          )}
+                          <Switch
+                            id="cloud-web-push-switch"
+                            aria-label="零知识浏览器推送通知"
+                            checked={Boolean(webPushData?.enabled)}
+                            disabled={
+                              !webPushSupported ||
+                              !isCloudEndorsed ||
+                              webPushBusy ||
+                              cloudWebPushQuery.isLoading
+                            }
+                            onCheckedChange={async (enabled) => {
+                              setWebPushBusy(true);
+                              try {
+                                const tok = await getValidAccessToken();
+                                const sessions = activeConnectedSessionsMap();
+                                if (enabled) {
+                                  await enableCloudBrowserWebPush({
+                                    controlPlaneUrl: persisted.controlPlaneUrl,
+                                    accessToken: tok,
+                                    identity,
+                                    sessions,
+                                  });
+                                  syncedPushHostsRef.current.clear();
+                                  toast.success("已开启端到端加密浏览器推送");
+                                } else {
+                                  await disableCloudBrowserWebPush({
+                                    controlPlaneUrl: persisted.controlPlaneUrl,
+                                    accessToken: tok,
+                                    identity,
+                                    sessions,
+                                  });
+                                  syncedPushHostsRef.current.clear();
+                                  toast.success("已关闭浏览器推送并清除推送密钥");
+                                }
+                                await cloudWebPushQuery.refetch();
+                              } catch (err) {
+                                toast.error(
+                                  err instanceof Error
+                                    ? err.message
+                                    : String(err),
+                                );
+                              } finally {
+                                setWebPushBusy(false);
+                              }
+                            }}
+                          />
+                        </div>
+                      </SettingsRow>
+
+                      {webPushData?.enabled && (
+                        <>
+                          {(
+                            [
+                              {
+                                key: "notifyRequests",
+                                title: "审批与提问提醒",
+                                checked: webPushData.notifyRequests,
+                              },
+                              {
+                                key: "notifyAlerts",
+                                title: "主动提醒与巡检通知",
+                                checked: webPushData.notifyAlerts ?? true,
+                              },
+                              {
+                                key: "notifyResults",
+                                title: "任务完成提醒",
+                                checked: webPushData.notifyResults,
+                              },
+                              {
+                                key: "notifyFailures",
+                                title: "失败与中断提醒",
+                                checked: webPushData.notifyFailures,
+                              },
+                            ] as const
+                          ).map((item) => (
+                            <SettingsRow key={item.key} title={item.title}>
+                              <Switch
+                                aria-label={item.title}
+                                checked={item.checked}
+                                disabled={webPushBusy}
+                                onCheckedChange={async (val) => {
+                                  setWebPushBusy(true);
+                                  try {
+                                    const tok = await getValidAccessToken();
+                                    await updateCloudBrowserWebPushPrefs({
+                                      controlPlaneUrl:
+                                        persisted.controlPlaneUrl,
+                                      accessToken: tok,
+                                      identity,
+                                      sessions: activeConnectedSessionsMap(),
+                                      prefs: { [item.key]: val },
+                                    });
+                                    syncedPushHostsRef.current.clear();
+                                    await cloudWebPushQuery.refetch();
+                                  } catch (err) {
+                                    toast.error(
+                                      err instanceof Error
+                                        ? err.message
+                                        : String(err),
+                                    );
+                                  } finally {
+                                    setWebPushBusy(false);
+                                  }
+                                }}
+                              />
+                            </SettingsRow>
+                          ))}
+                        </>
+                      )}
+                    </SettingsGroup>
+                  )}
+
+                  {persisted.mode === "cloud" && cloudIdentities.length > 0 && (
+                    <SettingsGroup title="已关联登录方式">
+                      <SettingsRow
+                        title="账号登录方式"
+                        description="可在桌面端或移动端绑定多种登录方式，至少保留一种。"
+                      >
+                        <div className="flex flex-wrap items-center justify-end gap-1.5">
+                          {cloudIdentities.map((id) => (
+                            <span
+                              key={`${id.provider}-${id.email ?? ""}`}
+                              className="inline-flex items-center gap-1.5 rounded-md border border-border bg-background px-2 py-1 text-xs"
+                            >
+                              <OAuthProviderIcon
+                                provider={id.provider}
+                                className="size-3.5 shrink-0"
+                              />
+                              <span>{oauthProviderLabel(id.provider)}</span>
+                              {cloudIdentities.length > 1 && (
+                                <button
+                                  type="button"
+                                  className="ml-0.5 text-muted-foreground transition-colors hover:text-destructive"
+                                  aria-label={`解绑 ${oauthProviderLabel(id.provider)}`}
+                                  onClick={async () => {
+                                    try {
+                                      const tok = await getValidAccessToken();
+                                      await unlinkAuthIdentity(
+                                        persisted.controlPlaneUrl,
+                                        tok,
+                                        id.provider,
+                                      );
+                                      toast.success(
+                                        `已解绑 ${oauthProviderLabel(id.provider)}`,
+                                      );
+                                      void cloudIdentitiesQuery.refetch();
+                                    } catch (err) {
+                                      toast.error(
+                                        err instanceof Error
+                                          ? err.message
+                                          : String(err),
+                                      );
+                                    }
+                                  }}
+                                >
+                                  ×
+                                </button>
+                              )}
+                            </span>
+                          ))}
+                        </div>
+                      </SettingsRow>
+                    </SettingsGroup>
+                  )}
+
+                  {persisted.mode === "cloud" && (
+                    <SettingsGroup title="活跃登录会话">
+                      {cloudSessions.length === 0 ? (
+                        <div className="px-4 py-5 text-center text-xs text-muted-foreground">
+                          暂无其他活跃会话
+                        </div>
+                      ) : (
+                        cloudSessions.map((s) => (
+                          <SettingsRow
+                            key={s.id}
+                            title={
+                              <span className="flex items-center gap-2">
+                                <span className="truncate">
+                                  {s.current
+                                    ? "当前浏览器会话"
+                                    : s.userAgent || "Lever 客户端"}
+                                </span>
+                                {s.current && (
+                                  <Badge variant="secondary">当前</Badge>
+                                )}
+                              </span>
+                            }
+                            description={`有效期至 ${new Date(s.refreshExpiresAt).toLocaleDateString(i18n.resolvedLanguage)}`}
+                          >
+                            {!s.current && (
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="outline"
+                                onClick={async () => {
+                                  try {
+                                    const tok = await getValidAccessToken();
+                                    await revokeCloudSession(
+                                      persisted.controlPlaneUrl,
+                                      tok,
+                                      s.id,
+                                    );
+                                    toast.success("已下线该会话");
+                                    void cloudSessionsQuery.refetch();
+                                  } catch (err) {
+                                    toast.error(
+                                      err instanceof Error
+                                        ? err.message
+                                        : String(err),
+                                    );
+                                  }
+                                }}
+                              >
+                                下线
+                              </Button>
+                            )}
+                          </SettingsRow>
+                        ))
+                      )}
+                    </SettingsGroup>
+                  )}
 
                   <SettingsGroup title="当前临时网页会话">
                     {persisted.mode === "cloud" && (
@@ -2017,7 +2958,7 @@ function AuthenticatedCloudWorkbench({
                     )}
                     <SettingsRow
                       title="退出并清除本地密钥"
-                      description="立即断开端到端加密通道、吊销本次临时浏览器授权并彻底抹除本地存储。"
+                      description="立即断开端到端加密通道、吊销本次临时浏览器授权并彻底抹除本地身份与推送密钥。"
                     >
                       <Button
                         variant="destructive"
@@ -2039,16 +2980,33 @@ function AuthenticatedCloudWorkbench({
     [
       renderPageDevicesData,
       renderPageEntitlements,
+      renderPageWebPush,
+      renderPageSessions,
+      renderPageIdentities,
       persisted,
       sidebarOpen,
       renderPageTunnels,
-      identity.deviceId,
+      identity,
+      isCloudEndorsed,
+      webPushSupported,
+      webPushBusy,
+      editingDeviceId,
+      confirmRevokeDeviceId,
+      deviceBusyId,
       theme,
       onThemeChange,
+      languagePreference,
+      preferences,
+      updatePreferences,
+      t,
       reconnectHost,
       disposeHostSession,
       getValidAccessToken,
+      activeConnectedSessionsMap,
       handleFullLogout,
+      cloudWebPushQuery,
+      cloudSessionsQuery,
+      cloudIdentitiesQuery,
       qc,
     ],
   );
@@ -2084,6 +3042,7 @@ function AuthenticatedCloudWorkbench({
         nodeId: hostId,
         name: cloudHost?.name || dev.name || dev.node.name,
         online: tunnel.status === "connected",
+        draining: Boolean(cloudHost?.draining || dev.node.draining),
       };
       let runtime = hostRuntimesRef.current.get(hostId);
       if (!runtime) {

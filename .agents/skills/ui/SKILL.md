@@ -45,7 +45,7 @@ Avoid unnecessary secondary labels and descriptions. Let the layout do the expla
 按用户动作查表选型，优先复用仓库已有组件及变体。 [组件选型表](references/components.md)
 
 - 执行操作用按钮，跳转页面用链接。选值时先区分单选和多选，少量固定选项优先用 `ToggleGroup` 直接展示，独立开关用 `Switch`。选项较多时，按是否需要搜索选择下拉列表或搜索选择器。
-- 少量固定单选（通常 2–5 项）统一使用 `<ToggleGroup type="single" variant="segmented">`（设置项优先复用 `SettingsChoiceRow`；紧凑工具栏加 `size="sm"`，需等宽铺满时给容器加 `w-full`、子项加 `flex-1`），不要用多个独立描边按钮并排，也不要在业务 CSS 里重复实现分段轨道样式。共享组件统一处理内外同心圆角（`外圆角 = 内圆角 + 内边距 + 1px 边框`）、四边等距间隔、浅深主题微阴影浮起与平滑滑动指示器（首屏直显不飞入，遵循 `prefers-reduced-motion`）；仅多行折行芯片或叠加多选才使用 `variant="outline"`。 [ToggleGroup](../../../web/src/components/ui/toggle-group.tsx) · [设置控件](../../../web/src/features/settings/SettingsControls.tsx)
+- 少量固定单选（通常 2–5 项）统一使用 `<ToggleGroup type="single" variant="segmented">`（设置项优先复用 `SettingsChoiceRow`；紧凑工具栏加 `size="sm"`，需等宽铺满时给容器加 `w-full`、子项加 `flex-1`），不要用多个独立描边按钮并排，也不要在业务 CSS 里重复实现分段轨道样式。共享组件用纯 CSS 统一处理内外同心圆角（`外圆角 = 内圆角 + 内边距 + 1px 边框`）、四边等距间隔、扁平边框轨道与 `--control-selected` 选中态（无自研滑块 JS 或重阴影，遵循 `prefers-reduced-motion`）；仅多行折行芯片或叠加多选才使用 `variant="outline"`。 [ToggleGroup](../../../web/src/components/ui/toggle-group.tsx) · [设置控件](../../../web/src/features/settings/SettingsControls.tsx)
 - 常用操作靠近作用对象。多组低频筛选可收进一个 `Popover`，触发按钮与搜索框同排，并标记已生效的筛选。弹层内用 `ToggleGroup` 展示少量固定选项。 [Plugins 总览](../../../web/src/features/plugins/PluginsPage.tsx)
 - 工作区标签默认把可用宽度留给标题，选中的标签也遵循这条规则。鼠标悬停或键盘焦点进入标签时才显示关闭按钮，由当前标题让出空间，相邻标签保持原位。无悬停能力的设备在选中标签上显示关闭按钮。 [工作区标签样式](../../../web/src/index.css)
 - 次要内容按需展开，需要集中处理或确认时用模态弹窗。校验错误随字段显示，阻碍继续操作的提示保留在相关区域，完成反馈可用短通知。图标按钮提供可访问名称，选择和展开状态随控件更新。

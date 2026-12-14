@@ -3,6 +3,8 @@ import type { Editor } from "@tiptap/core";
 import { useTranslation } from "react-i18next";
 import { ArrowLeft, ArrowRight, Copy, Download } from "lucide-react";
 import { toast } from "sonner";
+import { fetchApiBlob, hasNodeBlobFetcher } from "@/api/client";
+import { downloadApiFile, useResolvedApiUrl } from "@/api/mediaUrl";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
@@ -49,6 +51,7 @@ export function NoteImageGallery({
     ),
   );
   const current = images[index];
+  const resolvedSrc = useResolvedApiUrl(current?.src);
   if (!current) return null;
   function advance(dir: number) {
     setIndex((i) => (i + dir + images.length) % images.length);
@@ -77,7 +80,7 @@ export function NoteImageGallery({
         <DialogTitle className="truncate text-sm">{current.name}</DialogTitle>
         <ImageViewer
           key={current.src}
-          src={current.src}
+          src={resolvedSrc ?? ""}
           name={current.name}
           onClose={onClose}
         />
@@ -141,9 +144,14 @@ export function NoteImageGallery({
             onClick={async () => {
               try {
                 const png = async () => {
-                  const res = await fetch(current.src);
-                  if (!res.ok) throw new Error(res.statusText);
-                  const blob = await res.blob();
+                  const blob =
+                    hasNodeBlobFetcher() &&
+                    current.src.startsWith("/api/nodes/")
+                      ? (await fetchApiBlob(current.src)).blob
+                      : await fetch(current.src).then((res) => {
+                          if (!res.ok) throw new Error(res.statusText);
+                          return res.blob();
+                        });
                   if (blob.type === "image/png") return blob;
                   const image = await createImageBitmap(blob);
                   try {
@@ -176,9 +184,15 @@ export function NoteImageGallery({
           </Button>
           <Button asChild variant="ghost" size="icon-xs">
             <a
-              href={current.src}
+              href={resolvedSrc ?? current.src}
               download={current.name}
               aria-label={t("tasks.image.download")}
+              onClick={(event) => {
+                if (!hasNodeBlobFetcher() || !current.src.startsWith("/api/nodes/"))
+                  return;
+                event.preventDefault();
+                void downloadApiFile(current.src, current.name);
+              }}
             >
               <Download />
             </a>

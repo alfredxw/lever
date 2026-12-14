@@ -436,6 +436,8 @@ export default function TasksPage({
   onOpenAutomation,
   onOpenRun,
   onComposeDraft,
+  pendingWorksCount,
+  onOpenUnifiedInbox,
 }: {
   visible: boolean;
   revealTask?: TaskDestination;
@@ -463,6 +465,8 @@ export default function TasksPage({
       text: string;
     },
   ) => void;
+  pendingWorksCount?: number;
+  onOpenUnifiedInbox?: () => void;
 }) {
   const { t } = useTranslation();
   const registry = useHostRegistry();
@@ -1300,6 +1304,7 @@ export default function TasksPage({
         >
           <header className="sidebar-heading">
             <h1>{t("nav.tasks")}</h1>
+            <HostScopeFilterControl scope={hostScope} />
           </header>
           <form
             role="search"
@@ -1325,33 +1330,11 @@ export default function TasksPage({
               />
             </InputGroup>
           </form>
-          {hostScope.hasMultipleHosts && (
-            <div className="task-sidebar-scope">
-              <HostScopeFilterControl scope={hostScope} />
-            </div>
-          )}
           <nav className="task-sidebar-nav" aria-label={t("nav.tasks")}>
             <div className="task-sidebar-focus">
               <div className="task-sidebar-section-label">
                 {t("tasks.focus")}
               </div>
-              <Button
-                variant="ghost"
-                className="sidebar-nav-item task-focus-item"
-                aria-current={showInbox ? "page" : undefined}
-                onClick={() => openInbox()}
-              >
-                <Inbox data-icon="inline-start" />
-                <span className="truncate">{t("tasks.focus.inbox")}</span>
-                {inboxStats.count > 0 && (
-                  <span
-                    className="task-focus-badge tabular-nums"
-                    data-tone="attention"
-                  >
-                    {inboxStats.count}
-                  </span>
-                )}
-              </Button>
               <Button
                 variant="ghost"
                 className="sidebar-nav-item task-focus-item"
@@ -1377,6 +1360,24 @@ export default function TasksPage({
                   </span>
                 )}
               </Button>
+              {onOpenUnifiedInbox && (pendingWorksCount ?? inboxStats.count) > 0 && (
+                <Button
+                  variant="ghost"
+                  className="sidebar-nav-item task-focus-item"
+                  onClick={onOpenUnifiedInbox}
+                >
+                  <Inbox data-icon="inline-start" />
+                  <span className="truncate">
+                    {t("tasks.openUnifiedPending")}
+                  </span>
+                  <span
+                    className="task-focus-badge tabular-nums"
+                    data-tone="attention"
+                  >
+                    {pendingWorksCount ?? inboxStats.count}
+                  </span>
+                </Button>
+              )}
             </div>
             <TaskSidebarGroups
               expanded={expanded}
@@ -1991,7 +1992,11 @@ export default function TasksPage({
                   taskDialogTrigger.current = trigger;
                   setAssignment({ task });
                 }}
-                onOpenTriage={() => openInbox("unconfirmed")}
+                onOpenTriage={() =>
+                  onOpenUnifiedInbox
+                    ? onOpenUnifiedInbox()
+                    : openInbox("unconfirmed")
+                }
                 triageBanner={!activePreset ? triageBanner : undefined}
                 toolbarExtra={!activePreset ? globalDispatchTrigger : undefined}
                 onAiTriage={

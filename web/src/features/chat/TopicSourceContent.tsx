@@ -1,5 +1,6 @@
 import { CornerUpLeft, MessagesCircle } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { useHost } from "@/api/hostContext";
 import type { Agent, Session, TopicOpening, TopicSource } from "@/api/types.gen";
 import { Button } from "@/components/ui/button";
 import {
@@ -93,6 +94,7 @@ export function TopicSourceContent({
   onOpenFile: OpenChatFile;
 }) {
   const { t } = useTranslation();
+  const host = useHost();
   const { message, items } = source;
   const output = items
     .filter((item) => item.kind === "text")
@@ -119,6 +121,7 @@ export function TopicSourceContent({
         <Message
           className="agent-message"
           aria-label={agent.name}
+          data-clip-host={host.id}
           data-clip-session={session.id}
           data-clip-run={message.id}
           data-clip-role="assistant"

@@ -273,8 +273,9 @@ test("remote settings omit local-only section, control agent visibility via expo
       page.getByRole("combobox", { name: "选择要设置的对话" }),
     ).toHaveCount(0);
 
-    // Agent visibility is controlled directly under "本机 Agent 开放范围".
-    await expect(page.getByText("本机 Agent 开放范围")).toBeVisible();
+    // Agent visibility is controlled directly under "本机开放与权限" -> "开放的 Agent".
+    await expect(page.getByText("本机开放与权限")).toBeVisible();
+    await expect(page.getByText("开放的 Agent")).toBeVisible();
     await page.getByRole("radio", { name: "仅选定 Agent" }).click();
     const agentSwitch = page.getByRole("switch", {
       name: "开放 Exposure Scope Agent",
@@ -295,7 +296,7 @@ test("remote settings omit local-only section, control agent visibility via expo
       .getByRole("navigation", { name: "设置分类" })
       .getByRole("button", { name: "远程与设备" })
       .click();
-    await expect(page.getByText("远程设备可使用的本机权限")).toBeVisible();
+    await expect(page.getByText("本机开放与权限")).toBeVisible();
     // Direct LAN QR pairing auto-pairs and must not display secondary host confirmation toggle.
     await expect(
       page.getByRole("switch", { name: "新设备接入需本机确认" }),

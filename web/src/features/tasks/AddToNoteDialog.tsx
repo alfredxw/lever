@@ -245,6 +245,7 @@ export default function AddToNoteDialog({
                   void composer.openReference?.(
                     { kind: "note", id: saved.id, name: saved.title, path: "" },
                     {},
+                    host.id,
                   ),
               }
             : undefined,

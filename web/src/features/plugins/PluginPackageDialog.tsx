@@ -321,6 +321,7 @@ export function PluginPackageDialog({
           {action.kind === "install" && !reviewing && (
             <ToggleGroup
               type="single"
+              variant="segmented"
               value={origin}
               aria-label={t("plugins.filterOrigin")}
               onValueChange={(v) => {

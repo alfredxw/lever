@@ -5,20 +5,36 @@ import {
   useRef,
   useState,
   type CSSProperties,
+  type MouseEvent as ReactMouseEvent,
   type Ref,
 } from "react";
 import { useTranslation } from "react-i18next";
-import { Terminal as XTerm } from "@xterm/xterm";
+import { Terminal as XTerm, type IMarker } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
-import { RotateCcw } from "lucide-react";
+import {
+  Copy,
+  MessageSquarePlus,
+  RotateCcw,
+  Wrench,
+  X,
+} from "lucide-react";
 import { toast } from "sonner";
 import { createApiWebSocket } from "@/api/client";
+import { Dialogs, isDesktopApp } from "@/api/desktop";
 import { useHost } from "@/api/hostContext";
+import {
+  ActionContextMenu,
+  type MenuAction,
+} from "@/components/ui/action-context-menu";
 import { Button } from "@/components/ui/button";
 import { browserAddress } from "@/features/browser/browserAddress";
 import { isMac } from "@/features/settings/shortcuts";
 import { useEventCallback } from "@/hooks/useEventCallback";
+import {
+  countLines,
+  normalizeTerminalSnippetText,
+} from "./terminalReference";
 import "@xterm/xterm/css/xterm.css";
 
 // Match complete loopback URLs without surrounding log punctuation.
@@ -34,6 +50,56 @@ export type TerminalResult =
   | { type: "exited"; code: number }
   | { type: "ended" | "disconnected" }
   | { type: "error"; message: string };
+
+export type TerminalCommandBlock = {
+  command?: string;
+  exitCode?: number;
+  text: string;
+  lines: number;
+};
+
+export type TerminalPaneHandle = {
+  focus: () => void;
+  getSelectionText: () => string;
+  getLastCommandBlock: () => TerminalCommandBlock | null;
+};
+
+type TrackedOscBlock = {
+  command?: string;
+  exitCode?: number;
+  outputStart: IMarker;
+  outputEnd?: IMarker;
+};
+
+type FailedCommandNotice = {
+  id: number;
+  command?: string;
+  exitCode: number;
+};
+
+function readBufferSlice(
+  term: XTerm,
+  startLine: number,
+  endLine: number,
+  startCol = 0,
+): string {
+  const buf = term.buffer.active;
+  const maxLine = Math.min(endLine, buf.length - 1);
+  const firstLine = Math.max(0, startLine);
+  if (firstLine > maxLine) return "";
+  const logicalLines: string[] = [];
+  for (let row = firstLine; row <= maxLine; row += 1) {
+    const line = buf.getLine(row);
+    if (!line) continue;
+    const raw = line.translateToString(true, row === firstLine ? startCol : 0);
+    if (line.isWrapped && logicalLines.length > 0) {
+      logicalLines[logicalLines.length - 1] += raw;
+    } else {
+      logicalLines.push(raw);
+    }
+  }
+  return normalizeTerminalSnippetText(logicalLines.join("\n"));
+}
 
 function theme() {
   const css = getComputedStyle(document.documentElement);
@@ -63,6 +129,9 @@ export default function TerminalPane({
   readOnly = false,
   onResult,
   onOpenLocalPreview,
+  onSendSelectionToChat,
+  onSendCommandBlockToChat,
+  onSendRecentToChat,
   initialCommand,
   onInitialCommandConsumed,
 }: {
@@ -73,13 +142,16 @@ export default function TerminalPane({
   onStarted?: () => void;
   onRestart?: () => Promise<void>;
   dark?: boolean;
-  ref?: Ref<() => void>;
+  ref?: Ref<TerminalPaneHandle>;
   style: CSSProperties;
   selected: boolean;
   onSelect?: () => void;
   readOnly?: boolean;
   onResult?: (result: TerminalResult) => void;
   onOpenLocalPreview?: (url: string) => void;
+  onSendSelectionToChat?: (text: string, fix: boolean) => void;
+  onSendCommandBlockToChat?: (block: TerminalCommandBlock, fix: boolean) => void;
+  onSendRecentToChat?: (fix?: boolean) => void;
   initialCommand?: string;
   onInitialCommandConsumed?: () => void;
 }) {
@@ -122,7 +194,77 @@ export default function TerminalPane({
   const [restarting, setRestarting] = useState(false);
   const [trimmed, setTrimmed] = useState(false);
   const [status, setStatus] = useState<Status>({ type: "connecting" });
-  useImperativeHandle(ref, () => () => terminal.current?.focus(), []);
+  const [selectionLines, setSelectionLines] = useState(0);
+  const [failedNotice, setFailedNotice] = useState<FailedCommandNotice | null>(
+    null,
+  );
+  const [contextPoint, setContextPoint] = useState<{
+    x: number;
+    y: number;
+  } | null>(null);
+  const lastBlockRef = useRef<TrackedOscBlock | null>(null);
+  const failedBlockRef = useRef<TrackedOscBlock | null>(null);
+  const canSendToChat = !readOnly && Boolean(onSendSelectionToChat || onSendRecentToChat);
+
+  const sendSelection = useEventCallback((fix: boolean) => {
+    const term = terminal.current;
+    if (!term || !onSendSelectionToChat) return;
+    const text = normalizeTerminalSnippetText(term.getSelection());
+    if (!text) return;
+    onSendSelectionToChat(text, fix);
+    term.clearSelection();
+    setSelectionLines(0);
+  });
+
+  const sendRecent = useEventCallback((fix: boolean = false) => {
+    onSendRecentToChat?.(fix);
+  });
+
+  const extractBlock = useEventCallback(
+    (block: TrackedOscBlock | null): TerminalCommandBlock | null => {
+      const term = terminal.current;
+      if (!term || !block) return null;
+      const startLine = block.outputStart.line;
+      if (startLine < 0) return null;
+      const buf = term.buffer.active;
+      const endLine =
+        block.outputEnd && block.outputEnd.line >= startLine
+          ? Math.max(startLine, block.outputEnd.line - 1)
+          : buf.baseY + buf.cursorY;
+      const text = readBufferSlice(term, startLine, endLine);
+      if (!text && !(typeof block.exitCode === "number" && block.exitCode !== 0)) {
+        return null;
+      }
+      return {
+        command: block.command,
+        exitCode: block.exitCode,
+        text,
+        lines: countLines(text),
+      };
+    },
+  );
+
+  const sendFailedBlock = useEventCallback((fix: boolean) => {
+    const block = extractBlock(failedBlockRef.current ?? lastBlockRef.current);
+    if (block && block.text && onSendCommandBlockToChat) {
+      onSendCommandBlockToChat(block, fix);
+      setFailedNotice(null);
+      return;
+    }
+    setFailedNotice(null);
+    sendRecent(fix);
+  });
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      focus: () => terminal.current?.focus(),
+      getSelectionText: () =>
+        normalizeTerminalSnippetText(terminal.current?.getSelection() ?? ""),
+      getLastCommandBlock: () => extractBlock(lastBlockRef.current),
+    }),
+    [extractBlock],
+  );
 
   useLayoutEffect(() => {
     const element = container.current!;
@@ -152,6 +294,101 @@ export default function TerminalPane({
     }
     term.open(element);
     terminal.current = term;
+    const markers: IMarker[] = [];
+    const trackMarker = (offset = 0) => {
+      const marker = term.registerMarker(offset);
+      if (marker) markers.push(marker);
+      return marker;
+    };
+    let inputStartMarker: IMarker | undefined;
+    let inputStartCol = 0;
+    let activeBlock: TrackedOscBlock | null = null;
+    let failedNoticeSeq = 0;
+    const oscDisposable = term.parser.registerOscHandler(133, (data) => {
+      const [kind, rawCode] = data.split(";");
+      const buf = term.buffer.active;
+      switch (kind) {
+        case "A":
+          inputStartMarker = undefined;
+          break;
+        case "B":
+          inputStartMarker = trackMarker(0);
+          inputStartCol = buf.cursorX;
+          break;
+        case "C": {
+          const endLine = buf.baseY + buf.cursorY;
+          const cmd =
+            inputStartMarker && inputStartMarker.line >= 0
+              ? readBufferSlice(
+                  term,
+                  inputStartMarker.line,
+                  endLine,
+                  inputStartCol,
+                )
+                  .split("\n")[0]
+                  ?.trim()
+              : undefined;
+          inputStartMarker = undefined;
+          const outputStart = trackMarker(0);
+          if (outputStart) {
+            activeBlock = {
+              command: cmd || undefined,
+              outputStart,
+            };
+            lastBlockRef.current = activeBlock;
+          }
+          setFailedNotice(null);
+          break;
+        }
+        case "D": {
+          const parsedCode =
+            rawCode !== undefined && rawCode !== ""
+              ? Number.parseInt(rawCode, 10)
+              : Number.NaN;
+          const exitCode = Number.isFinite(parsedCode) ? parsedCode : undefined;
+          if (activeBlock) {
+            activeBlock.outputEnd = trackMarker(0);
+            activeBlock.exitCode = exitCode;
+            lastBlockRef.current = activeBlock;
+            if (typeof exitCode === "number" && exitCode !== 0) {
+              failedBlockRef.current = activeBlock;
+              failedNoticeSeq += 1;
+              setFailedNotice({
+                id: failedNoticeSeq,
+                command: activeBlock.command,
+                exitCode,
+              });
+            }
+            activeBlock = null;
+          }
+          break;
+        }
+      }
+      return true;
+    });
+    const selectionDisposable = term.onSelectionChange(() => {
+      if (readOnly) return;
+      const text = normalizeTerminalSnippetText(term.getSelection());
+      setSelectionLines(text ? countLines(text) : 0);
+    });
+    term.attachCustomKeyEventHandler((event) => {
+      if (event.type !== "keydown" || readOnly) return true;
+      const mod = isMac
+        ? event.metaKey && !event.ctrlKey
+        : event.ctrlKey && !event.metaKey;
+      const isL =
+        event.key.toLowerCase() === "l" || event.code === "KeyL";
+      if (mod && event.shiftKey && !event.altKey && isL) {
+        event.preventDefault();
+        if (term.hasSelection() && term.getSelection().trim()) {
+          sendSelection(false);
+        } else {
+          sendRecent(false);
+        }
+        return false;
+      }
+      return true;
+    });
     let socket: WebSocket | undefined;
     let timer: number | undefined;
     let initialCommandTimer: number | undefined;
@@ -369,6 +606,13 @@ export default function TerminalPane({
       window.clearTimeout(initialCommandTimer);
       observer.disconnect();
       themeObserver?.disconnect();
+      oscDisposable.dispose();
+      selectionDisposable.dispose();
+      for (const marker of markers) marker.dispose();
+      lastBlockRef.current = null;
+      failedBlockRef.current = null;
+      setSelectionLines(0);
+      setFailedNotice(null);
       socket?.close();
       term.dispose();
       element.removeAttribute("title");
@@ -422,6 +666,69 @@ export default function TerminalPane({
     }
   }
 
+  async function copySelection() {
+    const text = terminal.current?.getSelection() ?? "";
+    if (!text) return;
+    try {
+      if (isDesktopApp()) {
+        await Dialogs.writeClipboard(text, "");
+      } else {
+        await navigator.clipboard.writeText(text);
+      }
+      toast.success(t("chat.copied"));
+    } catch {
+      toast.error(t("chat.copyFailed"));
+    }
+  }
+
+  function handleContextMenu(event: ReactMouseEvent<HTMLDivElement>) {
+    if (readOnly || !canSendToChat) return;
+    event.preventDefault();
+    event.stopPropagation();
+    onSelect?.();
+    setContextPoint({ x: event.clientX, y: event.clientY });
+  }
+
+  const shortcutLabel = isMac ? "⌘⇧L" : "Ctrl+Shift+L";
+  const hasSelection = selectionLines > 0;
+  const contextActions: (MenuAction | null)[] = [
+    ...(hasSelection
+      ? [
+          {
+            id: "copy",
+            label: t("chat.copy"),
+            icon: Copy,
+            run: copySelection,
+          },
+          null,
+          {
+            id: "send-selection",
+            label: `${t("terminal.quoteSelection")} (${shortcutLabel})`,
+            icon: MessageSquarePlus,
+            restoreFocus: false,
+            run: () => sendSelection(false),
+          },
+          {
+            id: "fix-selection",
+            label: t("terminal.fixWithAgent"),
+            icon: Wrench,
+            restoreFocus: false,
+            run: () => sendSelection(true),
+          },
+          null,
+        ]
+      : []),
+    {
+      id: "send-recent",
+      label: hasSelection
+        ? t("terminal.sendRecentOutput")
+        : `${t("terminal.sendRecentOutput")} (${shortcutLabel})`,
+      icon: MessageSquarePlus,
+      restoreFocus: false,
+      run: () => sendRecent(false),
+    },
+  ];
+
   return (
     <div
       className="terminal-pane"
@@ -429,8 +736,92 @@ export default function TerminalPane({
       style={style}
       onPointerDown={onSelect}
       onFocus={onSelect}
+      onContextMenu={handleContextMenu}
     >
       <div className="terminal-surface" ref={container} />
+      {canSendToChat && hasSelection && (
+        <div
+          className="terminal-selection-bar"
+          role="toolbar"
+          aria-label={t("terminal.selectionActions")}
+          onMouseDown={(event) => event.preventDefault()}
+        >
+          <span className="terminal-bar-meta tabular-nums">
+            {t("terminal.linesCount", { count: selectionLines })}
+          </span>
+          <Button
+            type="button"
+            variant="ghost"
+            size="xs"
+            title={`${t("terminal.quoteSelection")} (${shortcutLabel})`}
+            onClick={() => sendSelection(false)}
+          >
+            <MessageSquarePlus aria-hidden="true" />
+            {t("terminal.quoteSelection")}
+          </Button>
+          <Button
+            type="button"
+            variant="ghost"
+            size="xs"
+            onClick={() => sendSelection(true)}
+          >
+            <Wrench aria-hidden="true" />
+            {t("terminal.fixWithAgent")}
+          </Button>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-xs"
+            aria-label={t("chat.copy")}
+            title={t("chat.copy")}
+            onClick={() => void copySelection()}
+          >
+            <Copy aria-hidden="true" />
+          </Button>
+        </div>
+      )}
+      {canSendToChat && !hasSelection && failedNotice && status.type === "ready" && (
+        <div
+          className="terminal-failed-bar"
+          role="status"
+          onMouseDown={(event) => event.preventDefault()}
+        >
+          <span className="terminal-failed-dot" aria-hidden="true" />
+          <span className="terminal-bar-meta font-mono tabular-nums">
+            {t("terminal.commandFailed", { code: failedNotice.exitCode })}
+          </span>
+          <Button
+            type="button"
+            variant="ghost"
+            size="xs"
+            onClick={() => sendFailedBlock(true)}
+          >
+            <Wrench aria-hidden="true" />
+            {t("terminal.fixWithAgent")}
+          </Button>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-xs"
+            aria-label={t("common.close")}
+            title={t("common.close")}
+            onClick={() => setFailedNotice(null)}
+          >
+            <X aria-hidden="true" />
+          </Button>
+        </div>
+      )}
+      {contextPoint && (
+        <ActionContextMenu
+          actions={contextActions}
+          point={contextPoint}
+          label={t("terminal.actions")}
+          onClose={(restore) => {
+            setContextPoint(null);
+            if (restore) requestAnimationFrame(() => terminal.current?.focus());
+          }}
+        />
+      )}
       {trimmed && status.type === "ready" && (
         <span className="terminal-status" role="status">
           {t("terminal.historyTrimmed")}

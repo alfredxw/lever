@@ -8,6 +8,7 @@ import {
   type Viewport,
 } from "@plait/core";
 import { useTranslation } from "react-i18next";
+import { fetchApiBlob, hasNodeBlobFetcher } from "@/api/client";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { noteAssetURL, uploadNoteAsset } from "./noteAsset";
@@ -34,9 +35,15 @@ async function openScene(
   if (scenePath) {
     const url = noteAssetURL(scenePath, "scene.drawnix");
     if (!url) throw new Error("Invalid Drawnix scene path");
-    const response = await fetch(url, { signal });
-    if (!response.ok) throw new Error(response.statusText);
-    const scene: Scene = await response.json();
+    let scene: Scene;
+    if (hasNodeBlobFetcher() && url.startsWith("/api/nodes/")) {
+      const { blob } = await fetchApiBlob(url, signal);
+      scene = JSON.parse(await blob.text()) as Scene;
+    } else {
+      const response = await fetch(url, { signal });
+      if (!response.ok) throw new Error(response.statusText);
+      scene = (await response.json()) as Scene;
+    }
     if (
       !Array.isArray(scene?.elements) ||
       scene.elements.some(

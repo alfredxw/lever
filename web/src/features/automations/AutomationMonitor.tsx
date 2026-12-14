@@ -117,6 +117,7 @@ export function AutomationMonitor({
         memoryReview: plan.memoryReview,
         preRunHook: plan.preRunHook,
         sessionBound: plan.sessionBound,
+        deliverToChannel: plan.deliverToChannel,
         workItem: plan.workItem,
         quiet: notifyPolicy === "silent",
       };
@@ -191,9 +192,8 @@ export function AutomationMonitor({
         <div className="automation-stage-actions">
           <ToggleGroup
             type="single"
+            variant="segmented"
             size="sm"
-            className="automation-segmented"
-            spacing={0}
             value={filter}
             onValueChange={(value) => {
               if (value) setFilter(value as typeof filter);

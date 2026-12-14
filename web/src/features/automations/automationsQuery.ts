@@ -143,6 +143,7 @@ export function automationInputFromPlan(
     memoryEnabled: plan.memoryEnabled,
     preRunHook: plan.preRunHook,
     sessionBound: plan.sessionBound,
+    deliverToChannel: plan.deliverToChannel,
     workItem: plan.workItem,
     quiet: notifyPolicy === "silent",
     ...overrides,

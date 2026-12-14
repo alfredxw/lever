@@ -8,6 +8,9 @@ import type {
   RemoteAgentTarget,
   ResourceReferenceGroup,
 } from "@/api/types.gen";
+import { cwdBasename } from "@/features/terminal/terminalReference";
+import { listTerminals } from "@/features/terminal/terminalSession";
+import type { ComposerOption } from "./composerActions";
 import { displayChatTitle } from "./conversationTitle";
 import { searchComposerOptions } from "./composerSearch";
 
@@ -20,6 +23,7 @@ const summaries = ({ agents, chats, conversations }: Overview) => ({
 export function useMentionSources(
   enabled: boolean,
   query: string,
+  agentId?: string,
   sessionId?: string,
   collaboratorIds?: string[],
   remoteCollaborators?: RemoteAgentTarget[],
@@ -58,6 +62,14 @@ export function useMentionSources(
       ),
     enabled,
     subscribed: enabled,
+    retry: false,
+  });
+  const terminals = useQuery({
+    queryKey: ["mention-terminals", agentId ?? ""],
+    queryFn: ({ client }) => listTerminals(agentId!, undefined, client),
+    enabled: enabled && Boolean(agentId),
+    subscribed: enabled && Boolean(agentId),
+    staleTime: 5_000,
     retry: false,
   });
   const trimmedQuery = query.trim();
@@ -147,6 +159,41 @@ export function useMentionSources(
       }));
       return { label, options: searchComposerOptions(options, query) };
     }
+    const terminalOptions: ComposerOption[] = [...(terminals.data ?? [])]
+      .sort((a, b) => {
+        const aMatch = sessionId && a.sessionId === sessionId ? 0 : 1;
+        const bMatch = sessionId && b.sessionId === sessionId ? 0 : 1;
+        if (aMatch !== bMatch) return aMatch - bMatch;
+        return b.updatedAt.localeCompare(a.updatedAt);
+      })
+      .map((item): ComposerOption => {
+        const dir = cwdBasename(item.cwd);
+        const heading = item.lastCommand || dir || item.id.slice(0, 8);
+        const exitTag =
+          typeof item.lastExitCode === "number" && item.lastExitCode !== 0
+            ? `exit ${item.lastExitCode}`
+            : item.status === "exited" && typeof item.exitCode === "number"
+              ? `exit ${item.exitCode}`
+              : undefined;
+        const terminalWord = t("workspace.terminal");
+        const name = `${terminalWord} · ${heading}`;
+        const descriptionParts = [
+          exitTag,
+          item.cwd || item.id.slice(0, 8),
+          terminalWord.toLowerCase() === "terminal" ? undefined : "terminal",
+        ].filter(Boolean);
+        return {
+          id: `terminal:${item.id}`,
+          name,
+          description: descriptionParts.join(" · "),
+          terminalTarget: {
+            agentId: item.agentId || agentId || "",
+            terminalId: item.id,
+            sessionId: item.sessionId,
+            cwd: item.cwd,
+          },
+        };
+      });
     const noteRefs = notes.data ?? [];
     const resourceGroups = (resources.data ?? [])
       .filter((entry) => entry.references?.length > 0)
@@ -165,6 +212,10 @@ export function useMentionSources(
         })),
       }));
     return [
+      {
+        label: t("composer.terminalsGroup"),
+        options: searchComposerOptions(terminalOptions, query),
+      },
       group(t("composer.conversationsGroup"), conversations),
       group(t("composer.workItemsGroup"), [
         ...(board.data ?? []),
@@ -180,6 +231,7 @@ export function useMentionSources(
   }, [
     enabled,
     query,
+    agentId,
     sessionId,
     collaboratorIds,
     remoteCollaborators,
@@ -187,7 +239,8 @@ export function useMentionSources(
     board.data,
     notes.data,
     resources.data,
+    terminals.data,
     t,
   ]);
-  return { groups, queries: [overview, board, notes, resources] };
+  return { groups, queries: [overview, board, notes, resources, terminals] };
 }

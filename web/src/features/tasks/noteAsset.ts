@@ -7,7 +7,13 @@ import {
 import { NodeSelection, type Selection } from "@tiptap/pm/state";
 import type { EditorView, NodeView } from "@tiptap/pm/view";
 import type { QueryClient } from "@tanstack/react-query";
-import { clientApi, clientApiUrl, localQueryClient } from "@/api/client";
+import {
+  clientApi,
+  clientApiUrl,
+  hasNodeBlobFetcher,
+  localQueryClient,
+} from "@/api/client";
+import { downloadApiFile, resolveApiBlobUrl } from "@/api/mediaUrl";
 import { formatImageAltLayout, type NoteAlignment } from "./noteMarkdownCodec";
 import { isolateNoteEdit } from "./taskEditing";
 
@@ -133,7 +139,36 @@ function noteAssetView({
   );
   const figure = dom as HTMLElement;
   const img = figure.querySelector("img");
-  if (!img) return { dom };
+  if (!img) {
+    const anchor = figure.querySelector("a");
+    if (anchor && hasNodeBlobFetcher()) {
+      const rawHref = anchor.getAttribute("href") ?? "";
+      const downloadName = anchor.getAttribute("download") || node.attrs.name || "download";
+      if (rawHref.startsWith("/api/nodes/")) {
+        anchor.addEventListener("click", (event) => {
+          event.preventDefault();
+          void downloadApiFile(rawHref, downloadName);
+        });
+      }
+    }
+    return { dom };
+  }
+
+  let e2eeAbort: AbortController | undefined;
+  const rawImgSrc = img.getAttribute("src") ?? "";
+  if (hasNodeBlobFetcher() && rawImgSrc.startsWith("/api/nodes/")) {
+    img.removeAttribute("src");
+    e2eeAbort = new AbortController();
+    void resolveApiBlobUrl(rawImgSrc, e2eeAbort.signal)
+      .then((blobUrl) => {
+        if (!e2eeAbort?.signal.aborted) {
+          img.src = blobUrl;
+        }
+      })
+      .catch(() => {
+        /* Ignore abort or offline host errors. */
+      });
+  }
 
   let width = imageWidth(node.attrs.width);
   let align = noteImageAlignment(node.attrs.align);
@@ -268,7 +303,10 @@ function noteAssetView({
       return true;
     },
     ignoreMutation: (mutation) => mutation.type !== "selection",
-    destroy: () => finishResize(),
+    destroy: () => {
+      e2eeAbort?.abort();
+      finishResize();
+    },
   };
 }
 

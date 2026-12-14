@@ -1,7 +1,9 @@
 import { memo, useEffect, useMemo, useState } from "react";
-import { ArrowRight, Gauge } from "lucide-react";
+import { ArrowRight, Gauge, RefreshCw } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import type { ProviderInfo } from "@/api/types.gen";
+import type { HostId } from "@/api/hostContext";
+import type { LocalStatsQuickSummary, ProviderInfo } from "@/api/types.gen";
+import { RuntimeIcon } from "@/components/RuntimeIcon";
 import {
   Popover,
   PopoverContent,
@@ -20,97 +22,296 @@ import {
 } from "@/features/usage/format";
 import {
   prefetchLocalStats,
-  prefetchLocalStatsSummary,
   useLocalStatsSummary,
-  useSubscriptionUsage,
+  useMultiHostSubscriptionUsage,
 } from "@/features/usage/queries";
+import {
+  UsageHostIssueCard,
+  UsageHostPills,
+} from "@/features/usage/UsageHostStatus";
 import "@/features/usage/usage-stats.css";
-import type { Subscription } from "./subscriptionUsageModel";
+import { cn } from "@/lib/utils";
+import {
+  formatUsageRingTitle,
+  selectSummaryWindows,
+  summarizeUsageRing,
+  type AggregatedMultiHostUsage,
+  type DeduplicatedSubscription,
+  type Subscription,
+} from "./subscriptionUsageModel";
 
 const minuteMs = 60_000;
-const summaryColors = [
-  "var(--subscription-usage-blue)",
-  "var(--subscription-usage-clay)",
-  "var(--subscription-usage-violet)",
-];
+const MAX_SUMMARY_RINGS = 3;
+const WARN_USED_THRESHOLD = 85;
+const CRITICAL_USED_THRESHOLD = 95;
 
-function UsageIndicator({ subscriptions }: { subscriptions: Subscription[] }) {
-  if (!subscriptions.length) return <Gauge size={18} strokeWidth={1.6} aria-hidden="true" />;
-  const used = (subscription: Subscription) =>
-    Math.max(...subscription.windows.map((window) => window.usedPercent));
-  const remaining =
-    subscriptions.length === 1 ? 100 - used(subscriptions[0]) : undefined;
+function ringStrokeColor(usedPercent: number, accent: string): string {
+  return usedPercent >= CRITICAL_USED_THRESHOLD ? "var(--destructive)" : accent;
+}
+
+function SubscriptionRing({
+  subscription,
+  index,
+  title,
+}: {
+  subscription: Subscription;
+  index: number;
+  title?: string;
+}) {
+  const { outerUsed, innerUsed } = summarizeUsageRing(
+    subscription.windows,
+    subscription.provider.type || subscription.provider.id,
+  );
+  const accent = providerAccent(
+    subscription.provider.type || subscription.provider.id,
+    index,
+  );
+  const isDual = innerUsed !== undefined;
+  const outerAlert = outerUsed >= WARN_USED_THRESHOLD;
+  const outerStroke = ringStrokeColor(outerUsed, accent);
+  const innerAlert =
+    innerUsed !== undefined && innerUsed >= WARN_USED_THRESHOLD;
+  const innerCritical =
+    innerUsed !== undefined && innerUsed >= CRITICAL_USED_THRESHOLD;
+  const innerStroke =
+    innerUsed !== undefined ? ringStrokeColor(innerUsed, accent) : accent;
+
+  return (
+    <span
+      className="subscription-usage-ring"
+      data-ring-kind={isDual ? "dual" : "single"}
+      data-provider-id={subscription.provider.id}
+      title={title}
+    >
+      <svg
+        viewBox="0 0 32 32"
+        className="subscription-usage-ring-svg"
+        aria-hidden="true"
+      >
+        {isDual ? (
+          <>
+            <circle
+              cx="16"
+              cy="16"
+              r="14.1"
+              fill="none"
+              stroke={outerStroke}
+              strokeOpacity={outerAlert ? 0.24 : 0.18}
+              strokeWidth="2.9"
+            />
+            {outerUsed > 0 && (
+              <circle
+                cx="16"
+                cy="16"
+                r="14.1"
+                fill="none"
+                stroke={outerStroke}
+                strokeWidth="2.9"
+                pathLength="100"
+                strokeDasharray={`${outerUsed} 100`}
+                strokeLinecap="round"
+                transform="rotate(-90 16 16)"
+              />
+            )}
+            <circle
+              cx="16"
+              cy="16"
+              r="10.2"
+              fill="none"
+              stroke={innerStroke}
+              strokeOpacity={innerAlert ? 0.2 : 0.13}
+              strokeWidth="2.5"
+            />
+            {innerUsed > 0 && (
+              <circle
+                cx="16"
+                cy="16"
+                r="10.2"
+                fill="none"
+                stroke={innerStroke}
+                strokeOpacity={innerCritical ? 0.92 : innerAlert ? 0.8 : 0.58}
+                strokeWidth="2.5"
+                pathLength="100"
+                strokeDasharray={`${innerUsed} 100`}
+                strokeLinecap="round"
+                transform="rotate(-90 16 16)"
+              />
+            )}
+          </>
+        ) : (
+          <>
+            <circle
+              cx="16"
+              cy="16"
+              r="13.5"
+              fill="none"
+              stroke={outerStroke}
+              strokeOpacity={outerAlert ? 0.24 : 0.18}
+              strokeWidth="3.3"
+            />
+            {outerUsed > 0 && (
+              <circle
+                cx="16"
+                cy="16"
+                r="13.5"
+                fill="none"
+                stroke={outerStroke}
+                strokeWidth="3.3"
+                pathLength="100"
+                strokeDasharray={`${outerUsed} 100`}
+                strokeLinecap="round"
+                transform="rotate(-90 16 16)"
+              />
+            )}
+          </>
+        )}
+      </svg>
+      <span
+        className={
+          isDual
+            ? "subscription-usage-ring-icon is-dual"
+            : "subscription-usage-ring-icon"
+        }
+        aria-hidden="true"
+      >
+        <RuntimeIcon provider={subscription.provider} size={14} />
+      </span>
+    </span>
+  );
+}
+
+const COLLAPSED_PAIR_LAYOUT = [
+  { cx: 7.4, cy: 14 },
+  { cx: 20.6, cy: 14 },
+] as const;
+
+const COLLAPSED_TRIAD_LAYOUT = [
+  { cx: 14, cy: 8.6 },
+  { cx: 7.9, cy: 19.2 },
+  { cx: 20.1, cy: 19.2 },
+] as const;
+
+function CollapsedUsageRings({
+  subscriptions,
+  overflow,
+}: {
+  subscriptions: Subscription[];
+  overflow: number;
+}) {
+  const isPair = subscriptions.length === 2;
+  const positions = isPair ? COLLAPSED_PAIR_LAYOUT : COLLAPSED_TRIAD_LAYOUT;
+  const radius = isPair ? 4.6 : 4.15;
+  const strokeWidth = isPair ? 2.55 : 2.45;
 
   return (
     <svg
-      width={23}
-      height={23}
-      viewBox="0 0 24 24"
-      className="-mx-0.5"
+      width={26}
+      height={26}
+      viewBox="0 0 28 28"
+      className="subscription-usage-collapsed-svg"
       aria-hidden="true"
     >
-      {remaining !== undefined ? (
-        <g fill="none" stroke="currentColor" strokeWidth="1.6">
-          <circle cx="12" cy="12" r="10.5" strokeOpacity="0.2" />
-          {remaining > 0 && (
+      {subscriptions.map((subscription, index) => {
+        const pos = positions[index];
+        if (!pos) return null;
+        const { maxUsed } = summarizeUsageRing(
+          subscription.windows,
+          subscription.provider.type || subscription.provider.id,
+        );
+        const color = providerAccent(
+          subscription.provider.type || subscription.provider.id,
+          index,
+        );
+        const dotColor =
+          maxUsed >= CRITICAL_USED_THRESHOLD
+            ? "var(--destructive)"
+            : maxUsed >= WARN_USED_THRESHOLD
+              ? "var(--status-attention)"
+              : undefined;
+
+        return (
+          <g key={subscription.provider.id}>
             <circle
-              cx="12"
-              cy="12"
-              r="10.5"
-              pathLength="100"
-              strokeDasharray={`${remaining} 100`}
-              strokeLinecap="round"
-              transform="rotate(-90 12 12)"
+              cx={pos.cx}
+              cy={pos.cy}
+              r={radius}
+              fill="none"
+              stroke={color}
+              strokeOpacity={0.2}
+              strokeWidth={strokeWidth}
             />
-          )}
-        </g>
-      ) : (
-        subscriptions.map((subscription, index) => {
-          const y = 10.5 + (index - (subscriptions.length - 1) / 2) * 8;
-          const color = providerAccent(
-            subscription.provider.type || subscription.provider.id,
-            index,
-          );
-          return (
-            <g key={subscription.provider.id} fill={color}>
-              <rect y={y} width={24} height={3} rx={1.5} fillOpacity={0.14} />
-              <rect
-                y={y}
-                width={(24 * used(subscription)) / 100}
-                height={3}
-                rx={1.5}
+            {maxUsed > 0 && (
+              <circle
+                cx={pos.cx}
+                cy={pos.cy}
+                r={radius}
+                fill="none"
+                stroke={color}
+                strokeWidth={strokeWidth}
+                pathLength="100"
+                strokeDasharray={`${maxUsed} 100`}
+                strokeLinecap="round"
+                transform={`rotate(-90 ${pos.cx} ${pos.cy})`}
               />
-            </g>
-          );
-        })
+            )}
+            {dotColor && (
+              <circle
+                cx={pos.cx}
+                cy={pos.cy}
+                r={maxUsed >= CRITICAL_USED_THRESHOLD ? 1.45 : 1.35}
+                fill={dotColor}
+              />
+            )}
+          </g>
+        );
+      })}
+      {overflow > 0 && (
+        <circle
+          cx="24.2"
+          cy="4.2"
+          r="2.1"
+          fill="currentColor"
+          opacity={0.55}
+        />
       )}
     </svg>
   );
 }
 
 const UsagePopoverBody = memo(function UsagePopoverBody({
-  subscriptions,
+  aggregated,
+  multiHost,
+  activeHostId,
   timeZone,
+  now,
+  refreshingHostIds,
+  isRefreshing,
+  onRefreshAll,
+  onRefreshHosts,
+  onReconnectSSH,
   onClose,
   onOpenUsageStats,
   warmFullStats,
 }: {
-  subscriptions: Subscription[];
+  aggregated: AggregatedMultiHostUsage;
+  multiHost: boolean;
+  activeHostId?: string;
   timeZone: string;
+  now: number;
+  refreshingHostIds: ReadonlySet<string>;
+  isRefreshing: boolean;
+  onRefreshAll: () => Promise<void>;
+  onRefreshHosts: (hostIds: readonly string[]) => Promise<void>;
+  onReconnectSSH?: (nodeId: string) => Promise<void>;
   onClose: () => void;
   onOpenUsageStats?: () => void;
   warmFullStats: () => void;
 }) {
   const { t, i18n } = useTranslation();
   const [popRange, setPopRange] = useState<"today" | "7d">("today");
-  const [now, setNow] = useState(Date.now);
-  const localSummary = useLocalStatsSummary(timeZone, true);
-
-  useEffect(() => {
-    setNow(Date.now());
-    const timer = setInterval(() => setNow(Date.now()), minuteMs);
-    return () => clearInterval(timer);
-  }, []);
+  const activeSnapshot = aggregated.activeHostSnapshot;
+  const activeIsRemote = Boolean(activeSnapshot?.host.isRemote);
+  const localSummary = useLocalStatsSummary(timeZone, !activeIsRemote);
 
   const resetFormat = useMemo(
     () =>
@@ -131,171 +332,339 @@ const UsagePopoverBody = memo(function UsagePopoverBody({
     [i18n.language],
   );
 
-  const hasAnyPaceTick = subscriptions.some((s) =>
-    s.windows.some((w) => computeWindowPace(w, now).elapsedPercent !== null),
-  );
+  // In single-host mode, preserve legacy local notice display (loading / readFailed / noAllowance).
+  const singleHostFallbackSubs: Subscription[] = useMemo(() => {
+    if (multiHost) return [];
+    return activeSnapshot?.subscriptions ?? [];
+  }, [multiHost, activeSnapshot]);
 
+  const liveItems: DeduplicatedSubscription[] = aggregated.subscriptions;
+  const hasAnyQuotaSection = multiHost
+    ? liveItems.length > 0 ||
+      aggregated.activeHostIssues.length > 0 ||
+      aggregated.otherHostIssues.length > 0
+    : singleHostFallbackSubs.length > 0;
+
+  const hasAnyPaceTick = multiHost
+    ? liveItems.some((item) =>
+        item.subscription.windows.some(
+          (w) => computeWindowPace(w, now).elapsedPercent !== null,
+        ),
+      ) ||
+      [...aggregated.activeHostIssues, ...aggregated.otherHostIssues].some(
+        (issue) =>
+          issue.cachedSubscriptions.some((s) =>
+            s.windows.some(
+              (w) => computeWindowPace(w, now).elapsedPercent !== null,
+            ),
+          ),
+      )
+    : singleHostFallbackSubs.some((s) =>
+        s.windows.some(
+          (w) => computeWindowPace(w, now).elapsedPercent !== null,
+        ),
+      );
+
+  const quickSummaryData: LocalStatsQuickSummary | undefined = activeIsRemote
+    ? activeSnapshot?.localSummary
+    : localSummary.data;
   const activeLocal =
-    popRange === "today" ? localSummary.data?.today : localSummary.data?.last7d;
+    popRange === "today" ? quickSummaryData?.today : quickSummaryData?.last7d;
+  const statsPending = activeIsRemote
+    ? activeSnapshot?.status === "loading" && !activeLocal
+    : localSummary.isPending && !activeLocal;
+
+  const renderSubscriptionSection = (
+    subscription: Subscription,
+    idx: number,
+    options?: {
+      key?: string;
+      hosts?: DeduplicatedSubscription["hosts"];
+      onRefreshCard?: () => void;
+      cardRefreshing?: boolean;
+    },
+  ) => {
+    const { provider, windows, sampledAt, notice } = subscription;
+    const sampled = sampledAt ? Date.parse(sampledAt) : NaN;
+    const sampledTitle = Number.isFinite(sampled)
+      ? resetFormat.format(sampled)
+      : undefined;
+    const color = providerAccent(provider.type || provider.id, idx);
+
+    const leadWindow = selectSummaryWindows(
+      windows,
+      provider.type || provider.id,
+    )[0];
+    const leadPace = leadWindow ? computeWindowPace(leadWindow, now) : null;
+    let paceBadgeText = "";
+    let paceBadgeClass = "usage-pop-provider-pace";
+    if (leadPace) {
+      if (leadPace.usedPercent >= 90) {
+        paceBadgeText = t("usage.paceNearLimit");
+        paceBadgeClass += " usage-pace-critical";
+      } else if (leadPace.delta !== null && leadPace.delta >= 6) {
+        paceBadgeText = t("usage.paceFastDelta", {
+          delta: leadPace.delta,
+        });
+        paceBadgeClass += " usage-pace-fast";
+      } else if (leadPace.delta !== null && leadPace.delta <= -6) {
+        paceBadgeText = t("usage.paceAmple");
+        paceBadgeClass += " usage-pace-ok";
+      } else if (leadPace.delta !== null) {
+        paceBadgeText = t("usage.paceSteady");
+      }
+    }
+
+    const showHostPills = Boolean(multiHost && options?.hosts?.length);
+
+    return (
+      <section
+        key={options?.key ?? provider.id}
+        className="usage-pop-provider"
+      >
+        <div
+          className={cn(
+            "usage-pop-provider-name",
+            showHostPills && "usage-pop-provider-name--with-hosts",
+          )}
+        >
+          <span className="usage-pop-provider-title">
+            {multiHost && <RuntimeIcon provider={provider} size={14} />}
+            <span className="truncate">{provider.name}</span>
+          </span>
+          <span className="usage-pop-provider-right">
+            {paceBadgeText && (
+              <span className={paceBadgeClass}>{paceBadgeText}</span>
+            )}
+            {multiHost && options?.onRefreshCard && (
+              <button
+                type="button"
+                className="usage-pop-icon-btn"
+                aria-label={t("usage.refreshSubscription")}
+                title={t("usage.refreshSubscription")}
+                disabled={options.cardRefreshing}
+                onClick={options.onRefreshCard}
+              >
+                <RefreshCw
+                  size={11}
+                  strokeWidth={1.9}
+                  className={cn(options.cardRefreshing && "animate-spin")}
+                  aria-hidden="true"
+                />
+              </button>
+            )}
+          </span>
+        </div>
+
+        {showHostPills && options?.hosts && (
+          <UsageHostPills
+            hosts={options.hosts}
+            activeHostId={activeHostId}
+          />
+        )}
+
+        {notice && (
+          <p
+            title={notice === "usage.lastReading" ? sampledTitle : undefined}
+            className={
+              windows.length
+                ? "mb-1.5 text-xs text-muted-foreground"
+                : "text-xs text-muted-foreground"
+            }
+          >
+            {t(notice)}
+          </p>
+        )}
+
+        {windows.map((window, windowIndex) => {
+          const reset = Date.parse(window.resetsAt ?? "");
+          const pace = computeWindowPace(window, now);
+          const showGroup =
+            window.group && window.group !== windows[windowIndex - 1]?.group;
+          return (
+            <div key={window.id} className="usage-pop-win">
+              {showGroup && (
+                <div className="mb-1 pt-0.5 text-[11px] font-medium text-muted-foreground">
+                  {window.group}
+                </div>
+              )}
+              <div className="usage-pop-win-top tabular-nums">
+                <span className="usage-pop-win-left">
+                  <span>{windowLabel(window, t)}</span>
+                  {Number.isFinite(reset) && reset > now && (
+                    <time
+                      dateTime={window.resetsAt}
+                      title={resetFormat.format(reset)}
+                    >
+                      {t("usage.reset", {
+                        when: resetCountdown(reset - now),
+                      })}
+                    </time>
+                  )}
+                </span>
+                <span className="usage-pop-win-right">
+                  {t("usage.remaining", {
+                    percent: percentFormat.format(pace.remainingPercent / 100),
+                  })}
+                </span>
+              </div>
+              <div
+                aria-hidden="true"
+                className="usage-pace-bar"
+                style={{
+                  backgroundColor: `color-mix(in srgb, ${color} 14%, transparent)`,
+                }}
+              >
+                <div
+                  className="usage-pace-bar-fill"
+                  style={{
+                    width: `${pace.usedPercent}%`,
+                    backgroundColor: color,
+                  }}
+                />
+                {pace.elapsedPercent !== null && (
+                  <div
+                    className="usage-pace-tick"
+                    style={{ left: `${pace.elapsedPercent}%` }}
+                    title={t("usage.paceElapsedTitle", {
+                      percent: pace.elapsedPercent,
+                    })}
+                  />
+                )}
+              </div>
+            </div>
+          );
+        })}
+      </section>
+    );
+  };
 
   return (
     <>
       <div className="usage-pop-body">
-        {subscriptions.length > 0 && (
+        {hasAnyQuotaSection && (
           <>
             <div className="usage-pop-head">
               <span className="usage-pop-label">{t("usage.title")}</span>
-              {hasAnyPaceTick && (
-                <span className="usage-pop-label tabular-nums">
-                  {t("usage.paceLegend")}
-                </span>
-              )}
+              <span className="usage-pop-head-right">
+                {hasAnyPaceTick && (
+                  <span className="usage-pop-label tabular-nums">
+                    {t("usage.paceLegend")}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  className="usage-pop-icon-btn"
+                  aria-label={t("usage.refreshAll")}
+                  title={t("usage.refreshAll")}
+                  disabled={isRefreshing}
+                  onClick={() => void onRefreshAll()}
+                >
+                  <RefreshCw
+                    size={12}
+                    strokeWidth={1.9}
+                    className={cn(isRefreshing && "animate-spin")}
+                    aria-hidden="true"
+                  />
+                </button>
+              </span>
             </div>
 
-            <div className="usage-pop-sub-list">
-              {subscriptions.map((subscription, idx) => {
-                const { provider, windows, sampledAt, notice } = subscription;
-                const sampled = sampledAt ? Date.parse(sampledAt) : NaN;
-                const sampledTitle = Number.isFinite(sampled)
-                  ? resetFormat.format(sampled)
-                  : undefined;
-                const color = providerAccent(
-                  provider.type || provider.id,
-                  idx,
-                );
-
-                const leadWindow = windows[0];
-                const leadPace = leadWindow
-                  ? computeWindowPace(leadWindow, now)
-                  : null;
-                let paceBadgeText = "";
-                let paceBadgeClass = "usage-pop-provider-pace";
-                if (leadPace) {
-                  if (leadPace.usedPercent >= 90) {
-                    paceBadgeText = t("usage.paceNearLimit");
-                    paceBadgeClass += " usage-pace-fast";
-                  } else if (leadPace.delta !== null && leadPace.delta >= 6) {
-                    paceBadgeText = t("usage.paceFastDelta", {
-                      delta: leadPace.delta,
-                    });
-                    paceBadgeClass += " usage-pace-fast";
-                  } else if (
-                    leadPace.delta !== null &&
-                    leadPace.delta <= -6
-                  ) {
-                    paceBadgeText = t("usage.paceAmple");
-                    paceBadgeClass += " usage-pace-ok";
-                  } else if (leadPace.delta !== null) {
-                    paceBadgeText = t("usage.paceSteady");
-                  }
-                }
-
-                return (
-                  <section key={provider.id} className="usage-pop-provider">
-                    <div className="usage-pop-provider-name">
-                      <span className="truncate">{provider.name}</span>
-                      {paceBadgeText && (
-                        <span className={paceBadgeClass}>{paceBadgeText}</span>
-                      )}
-                    </div>
-
-                    {notice && (
-                      <p
-                        title={
-                          notice === "usage.lastReading"
-                            ? sampledTitle
-                            : undefined
-                        }
-                        className={
-                          windows.length
-                            ? "mb-1.5 text-xs text-muted-foreground"
-                            : "text-xs text-muted-foreground"
-                        }
-                      >
-                        {t(notice)}
-                      </p>
+            {multiHost ? (
+              <>
+                {aggregated.activeHostIssues.length > 0 && (
+                  <div
+                    className={cn(
+                      "usage-host-issues-block",
+                      liveItems.length > 0 ||
+                        aggregated.otherHostIssues.length > 0
+                        ? "usage-host-issues-block--top"
+                        : "usage-host-issues-block--standalone",
                     )}
+                  >
+                    {aggregated.activeHostIssues.map((issue) => (
+                      <UsageHostIssueCard
+                        key={issue.key}
+                        issue={issue}
+                        activeHostId={activeHostId}
+                        now={now}
+                        refreshing={refreshingHostIds.has(issue.host.id)}
+                        onRetry={(hostId) => void onRefreshHosts([hostId])}
+                        onReconnect={onReconnectSSH}
+                        resetFormat={resetFormat}
+                        percentFormat={percentFormat}
+                      />
+                    ))}
+                  </div>
+                )}
 
-                    {windows.map((window, windowIndex) => {
-                      const reset = Date.parse(window.resetsAt ?? "");
-                      const pace = computeWindowPace(window, now);
-                      const showGroup =
-                        window.group &&
-                        window.group !== windows[windowIndex - 1]?.group;
-                      return (
-                        <div key={window.id} className="usage-pop-win">
-                          {showGroup && (
-                            <div className="mb-1 pt-0.5 text-[11px] font-medium text-muted-foreground">
-                              {window.group}
-                            </div>
-                          )}
-                          <div className="usage-pop-win-top tabular-nums">
-                            <span className="usage-pop-win-left">
-                              <span>{windowLabel(window, t)}</span>
-                              {Number.isFinite(reset) && reset > now && (
-                                <time
-                                  dateTime={window.resetsAt}
-                                  title={resetFormat.format(reset)}
-                                >
-                                  {t("usage.reset", {
-                                    when: resetCountdown(reset - now),
-                                  })}
-                                </time>
-                              )}
-                            </span>
-                            <span className="usage-pop-win-right">
-                              {t("usage.remaining", {
-                                percent: percentFormat.format(
-                                  pace.remainingPercent / 100,
-                                ),
-                              })}
-                            </span>
-                          </div>
-                          <div
-                            aria-hidden="true"
-                            className="usage-pace-bar"
-                            style={{
-                              backgroundColor: `color-mix(in srgb, ${color} 14%, transparent)`,
-                            }}
-                          >
-                            <div
-                              className="usage-pace-bar-fill"
-                              style={{
-                                width: `${pace.usedPercent}%`,
-                                backgroundColor: color,
-                              }}
-                            />
-                            {pace.elapsedPercent !== null && (
-                              <div
-                                className="usage-pace-tick"
-                                style={{ left: `${pace.elapsedPercent}%` }}
-                                title={t("usage.paceElapsedTitle", {
-                                  percent: pace.elapsedPercent,
-                                })}
-                              />
-                            )}
-                          </div>
-                        </div>
+                {liveItems.length > 0 && (
+                  <div className="usage-pop-sub-list">
+                    {liveItems.map((item, idx) => {
+                      const hostIds = item.hosts.map((h) => h.id);
+                      const cardRefreshing = hostIds.some((id) =>
+                        refreshingHostIds.has(id),
                       );
+                      return renderSubscriptionSection(item.subscription, idx, {
+                        key: item.key,
+                        hosts: item.hosts,
+                        cardRefreshing,
+                        onRefreshCard: () => void onRefreshHosts(hostIds),
+                      });
                     })}
-                  </section>
-                );
-              })}
-            </div>
+                  </div>
+                )}
+
+                {aggregated.otherHostIssues.length > 0 && (
+                  <div
+                    className={cn(
+                      "usage-host-issues-block",
+                      liveItems.length === 0 &&
+                        aggregated.activeHostIssues.length === 0 &&
+                        "usage-host-issues-block--standalone",
+                    )}
+                  >
+                    {aggregated.otherHostIssues.map((issue) => (
+                      <UsageHostIssueCard
+                        key={issue.key}
+                        issue={issue}
+                        activeHostId={activeHostId}
+                        now={now}
+                        refreshing={refreshingHostIds.has(issue.host.id)}
+                        onRetry={(hostId) => void onRefreshHosts([hostId])}
+                        onReconnect={onReconnectSSH}
+                        resetFormat={resetFormat}
+                        percentFormat={percentFormat}
+                      />
+                    ))}
+                  </div>
+                )}
+              </>
+            ) : (
+              <div className="usage-pop-sub-list">
+                {singleHostFallbackSubs.map((subscription, idx) =>
+                  renderSubscriptionSection(subscription, idx),
+                )}
+              </div>
+            )}
           </>
         )}
 
-        {/* Local Usage Quick Summary */}
+        {/* Quick Usage Overview (follows active executing host!) */}
         <div
           className={
-            subscriptions.length > 0
+            hasAnyQuotaSection
               ? "usage-pop-stats"
               : "usage-pop-stats usage-pop-stats--standalone"
           }
         >
           <div className="usage-pop-stats-head">
-            <span className="usage-pop-label">
-              {t("usage.popoverLocalTitle")}
+            <span className="usage-pop-label truncate">
+              {multiHost && activeIsRemote && activeSnapshot
+                ? t("usage.popoverHostStatsTitle", {
+                    host: activeSnapshot.host.name,
+                  })
+                : t("usage.popoverLocalTitle")}
             </span>
             <div className="usage-mini-seg" role="group">
               <button
@@ -315,7 +684,7 @@ const UsagePopoverBody = memo(function UsagePopoverBody({
             </div>
           </div>
 
-          {localSummary.isPending && !activeLocal ? (
+          {statsPending ? (
             <div className="usage-pop-stats-grid">
               <div className="flex flex-col gap-1.5">
                 <Skeleton className="h-3 w-14" />
@@ -328,6 +697,12 @@ const UsagePopoverBody = memo(function UsagePopoverBody({
                 <Skeleton className="h-3 w-20" />
               </div>
             </div>
+          ) : activeIsRemote && !activeLocal ? (
+            <p className="usage-host-issue-desc">
+              {activeSnapshot && !activeSnapshot.host.online
+                ? t("usage.popoverHostStatsOffline")
+                : t("usage.popoverHostStatsUnavailable")}
+            </p>
           ) : (
             <div className="usage-pop-stats-grid tabular-nums">
               <div className="usage-pop-stat-item">
@@ -375,49 +750,170 @@ const UsagePopoverBody = memo(function UsagePopoverBody({
   );
 });
 
+function subscriptionRingTitle(
+  subscription: Subscription,
+  t: ReturnType<typeof useTranslation>["t"],
+  hostPrefix?: string,
+): string {
+  const summary = summarizeUsageRing(
+    subscription.windows,
+    subscription.provider.type || subscription.provider.id,
+  );
+  const base = formatUsageRingTitle(
+    subscription.provider.name,
+    summary,
+    (window) => windowLabel(window, t),
+  );
+  return hostPrefix ? `${hostPrefix} · ${base}` : base;
+}
+
 export const SubscriptionUsage = memo(function SubscriptionUsage({
   providers,
+  activeHostId,
   onOpenUsageStats,
 }: {
   providers: ProviderInfo[];
+  activeHostId?: HostId;
   onOpenUsageStats?: () => void;
 }) {
   const { t } = useTranslation();
-  const { subscriptions } = useSubscriptionUsage(providers);
-  const measured = subscriptions.filter(({ windows }) => windows.length);
-  const summary = measured.slice(0, summaryColors.length);
-  const overflow = measured.length - summary.length;
-
   const [open, setOpen] = useState(false);
+  const [now, setNow] = useState(Date.now);
   const timeZone = useMemo(browserTimeZone, []);
 
-  const warmSummary = () => {
-    void prefetchLocalStatsSummary(timeZone);
-  };
+  useEffect(() => {
+    if (!open) return;
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), minuteMs);
+    return () => clearInterval(timer);
+  }, [open]);
+
+  const {
+    aggregated,
+    multiHost,
+    refreshingHostIds,
+    isRefreshing,
+    refreshAll,
+    refreshHosts,
+    prefetchAll,
+    reconnectSSH,
+  } = useMultiHostSubscriptionUsage({
+    providers,
+    activeHostId,
+    timeZone,
+    enabled: true,
+    scope: open ? "all" : "active",
+    now: open ? now : undefined,
+  });
+
+  const measured = aggregated.activeHostSubscriptions.filter(
+    ({ windows }) => windows.length,
+  );
+  const summary = measured.slice(0, MAX_SUMMARY_RINGS);
+  const overflow = measured.length - summary.length;
+
+  const activeSnapshot = aggregated.activeHostSnapshot;
+  const activeHostName =
+    multiHost && activeSnapshot ? activeSnapshot.host.name : undefined;
+  const activeRemoteOffline = Boolean(
+    activeSnapshot?.host.isRemote &&
+      (!activeSnapshot.host.online || activeSnapshot.status === "offline"),
+  );
+  const activeRemoteDegraded = Boolean(
+    activeSnapshot?.host.isRemote &&
+      (activeSnapshot.status === "error" ||
+        activeSnapshot.status === "unsupported" ||
+        aggregated.activeHostIssues.some((i) => i.kind === "read_failed")),
+  );
+
   const warmFullStats = () => {
     void prefetchLocalStats("7d", "all", timeZone);
   };
+
+  const triggerTitle = summary.length
+    ? summary
+        .map((sub) => subscriptionRingTitle(sub, t, activeHostName))
+        .join("\n")
+    : activeRemoteOffline && activeSnapshot
+      ? t("usage.triggerHostOffline", { host: activeSnapshot.host.name })
+      : activeRemoteDegraded && activeSnapshot
+        ? t("usage.triggerHostUnavailable", { host: activeSnapshot.host.name })
+        : t("usage.navigation");
 
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>
         <button
           type="button"
-          className="navigation-item data-[state=open]:bg-control-hover data-[state=open]:text-foreground"
+          className="navigation-item subscription-usage-trigger data-[state=open]:bg-control-hover data-[state=open]:text-foreground"
+          data-usage-count={summary.length}
+          data-usage-overflow={overflow > 0 || undefined}
           aria-label={t("usage.title")}
-          title={t("usage.navigation")}
-          onPointerEnter={warmSummary}
-          onFocus={warmSummary}
+          title={triggerTitle}
+          onPointerEnter={prefetchAll}
+          onFocus={prefetchAll}
         >
-          <UsageIndicator subscriptions={summary} />
-          <span>{t("usage.navigation")}</span>
-          {overflow > 0 && (
-            <span
-              aria-hidden="true"
-              className="subscription-usage-overflow ml-auto shrink-0 text-[11px] tabular-nums text-muted-foreground"
-            >
-              +{overflow}
-            </span>
+          {summary.length === 0 ? (
+            <>
+              <span className="usage-trigger-icon-wrap" aria-hidden="true">
+                <Gauge size={18} strokeWidth={1.6} />
+                {(activeRemoteOffline || activeRemoteDegraded) && (
+                  <span
+                    className="usage-trigger-status-dot"
+                    style={{
+                      backgroundColor: activeRemoteOffline
+                        ? "var(--status-attention)"
+                        : "var(--destructive)",
+                    }}
+                  />
+                )}
+              </span>
+              <span>{t("usage.navigation")}</span>
+            </>
+          ) : summary.length === 1 ? (
+            <>
+              <span
+                className="subscription-usage-single-ring"
+                aria-hidden="true"
+              >
+                <SubscriptionRing subscription={summary[0]} index={0} />
+              </span>
+              <span>{t("usage.navigation")}</span>
+            </>
+          ) : (
+            <>
+              <span
+                className="subscription-usage-collapsed"
+                aria-hidden="true"
+              >
+                <CollapsedUsageRings
+                  subscriptions={summary}
+                  overflow={overflow}
+                />
+              </span>
+              <span className="subscription-usage-expanded">
+                {summary.map((subscription, index) => (
+                  <SubscriptionRing
+                    key={subscription.provider.id}
+                    subscription={subscription}
+                    index={index}
+                    title={subscriptionRingTitle(
+                      subscription,
+                      t,
+                      activeHostName,
+                    )}
+                  />
+                ))}
+                {overflow > 0 && (
+                  <span
+                    aria-hidden="true"
+                    className="subscription-usage-overflow tabular-nums"
+                  >
+                    +{overflow}
+                  </span>
+                )}
+              </span>
+            </>
           )}
         </button>
       </PopoverTrigger>
@@ -426,12 +922,23 @@ export const SubscriptionUsage = memo(function SubscriptionUsage({
         side="right"
         align="end"
         sideOffset={8}
-        className="usage-popover-content"
+        className={cn(
+          "usage-popover-content",
+          multiHost && "usage-popover-content--multi",
+        )}
       >
         {open && (
           <UsagePopoverBody
-            subscriptions={subscriptions}
+            aggregated={aggregated}
+            multiHost={multiHost}
+            activeHostId={activeSnapshot?.host.id ?? activeHostId}
             timeZone={timeZone}
+            now={now}
+            refreshingHostIds={refreshingHostIds}
+            isRefreshing={isRefreshing}
+            onRefreshAll={refreshAll}
+            onRefreshHosts={refreshHosts}
+            onReconnectSSH={reconnectSSH}
             onClose={() => setOpen(false)}
             onOpenUsageStats={onOpenUsageStats}
             warmFullStats={warmFullStats}

@@ -140,6 +140,15 @@ export function computeHostCapabilities(
   };
 }
 
+export function canWriteHostNotes(host: HostRuntime): boolean {
+  if (!host.isRemote) return host.capabilities.notes;
+  return (
+    host.capabilities.notes &&
+    host.capabilities.online &&
+    !host.node?.readOnlyFs
+  );
+}
+
 export interface HostDescriptorDelta {
   publicKeyChanged: boolean;
   scopeChanged: boolean;
