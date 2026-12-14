@@ -863,7 +863,7 @@ func unmarshalRun(raw string, lazySteps bool) (model.Run, error) {
 	}
 	kinds := make([]string, len(rawItems))
 	emptyText := make([]bool, len(rawItems))
-	finalText := make([]bool, len(rawItems))
+	retainedText := make([]bool, len(rawItems))
 	lastOrdinary := -1
 	activitySteps := 0
 	for i, itemRaw := range rawItems {
@@ -883,9 +883,10 @@ func unmarshalRun(raw string, lazySteps bool) (model.Run, error) {
 		}
 		if kind == "text" || kind == "reasoning" {
 			var textProbe struct {
-				Phase     model.ItemPhase   `json:"phase"`
-				Text      string            `json:"text"`
-				Citations []json.RawMessage `json:"citations"`
+				Phase      model.ItemPhase   `json:"phase"`
+				Text       string            `json:"text"`
+				Citations  []json.RawMessage `json:"citations"`
+				ImageFiles []json.RawMessage `json:"imageFiles"`
 			}
 			if err := json.Unmarshal(itemRaw, &textProbe); err != nil {
 				return model.Run{}, err
@@ -897,8 +898,8 @@ func unmarshalRun(raw string, lazySteps bool) (model.Run, error) {
 				emptyText[i] = true
 				continue
 			}
-			if kind == "text" && textProbe.Phase == model.ItemPhaseFinal {
-				finalText[i] = true
+			if kind == "text" && (run.Continued || !model.IsCollapsibleCompletedNarration(textProbe.Phase, textProbe.Text, len(textProbe.Citations) > 0, len(textProbe.ImageFiles) > 0)) {
+				retainedText[i] = true
 			}
 		}
 		lastOrdinary = i
@@ -923,7 +924,7 @@ func unmarshalRun(raw string, lazySteps bool) (model.Run, error) {
 		if emptyText[i] {
 			continue
 		}
-		if i == lastOrdinary || (kind == "text" && (run.Continued || finalText[i])) {
+		if i == lastOrdinary || retainedText[i] {
 			var item model.Item
 			if err := json.Unmarshal(rawItems[i], &item); err != nil {
 				return model.Run{}, err

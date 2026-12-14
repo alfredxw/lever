@@ -134,6 +134,10 @@ func (c *acpRuntime) observeAntigravitySteerBoundaryLocked(update acp.SessionUpd
 }
 
 func (c *acpRuntime) runPrompts(blocks []acp.ContentBlock, steers <-chan struct{}) (result acp.PromptResponse, err error) {
+	if c.background != nil {
+		stop := c.pollAntigravityChildren()
+		defer stop()
+	}
 	method := c.steerMethod()
 	if method == "" || steers == nil {
 		result, err = c.sendPrompt(blocks)

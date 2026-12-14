@@ -114,3 +114,30 @@ func TestUnmarshalRunLazyStepsRetainsFinalPhaseReplies(t *testing.T) {
 		t.Fatalf("expected final replies retained on lazy decode, got items=%+v stepCount=%d", projected.Items, projected.StepCount)
 	}
 }
+
+func TestUnmarshalRunLazyStepsRetainsSubstantiveNonFinalAndImageReplies(t *testing.T) {
+	run := model.Run{
+		ID:     "run-lazy-substantive",
+		Status: "completed",
+		Items: []model.Item{
+			{ID: "narration", Kind: "text", Text: "已完成抓取，接下来整理日报。", Status: "completed"},
+			{ID: "tool-1", Kind: "tool", Title: "Read", Text: "ok", Status: "completed"},
+			{ID: "report", Kind: "text", Text: "### 投资趋势日报\n\n核心结论与估值表。", Status: "completed"},
+			{ID: "img-note", Kind: "text", Text: "附图如下。", ImageFiles: []model.ImageFile{{Path: "/tmp/a.png", Name: "a.png"}}, Status: "completed"},
+			{ID: "tool-2", Kind: "tool", Title: "Write daily.md", Text: "ok", Status: "completed"},
+			{ID: "closing", Kind: "text", Phase: model.ItemPhaseFinal, Text: "所有步骤已完成，文件已保存。", Status: "completed"},
+		},
+	}
+	projected, err := unmarshalRun(JSON(run), true)
+	if err != nil {
+		t.Fatalf("unmarshalRun() error = %v", err)
+	}
+	want := run
+	want.DeferCompletedSteps()
+	if projected.StepCount != want.StepCount || len(projected.Items) != len(want.Items) {
+		t.Fatalf("lazy projection mismatch: got items=%+v stepCount=%d, want items=%+v stepCount=%d", projected.Items, projected.StepCount, want.Items, want.StepCount)
+	}
+	if projected.StepCount != 3 || projected.Items[0].ID != "report" || projected.Items[1].ID != "img-note" || projected.Items[2].ID != "closing" {
+		t.Fatalf("expected substantive + image + closing replies retained, got items=%+v stepCount=%d", projected.Items, projected.StepCount)
+	}
+}

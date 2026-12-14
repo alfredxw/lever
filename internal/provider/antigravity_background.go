@@ -21,6 +21,7 @@ const (
 	antigravityCommandPollInterval  = 5 * time.Second
 	antigravityCommandGraceTimeout  = 10 * time.Second
 	antigravitySettleTimeout        = time.Second
+	antigravityChildPollInterval    = 2 * time.Second
 	antigravityChildIdleGrace       = 3 * time.Second
 )
 
@@ -48,6 +49,7 @@ type antigravityBackground struct {
 	commandProbe     antigravityCommandProbe
 	childCalls       map[string]int
 	childStates      map[string]string
+	lastChildCheck   time.Time
 }
 
 func newAntigravityBackground() *antigravityBackground {
@@ -756,6 +758,62 @@ func (c *acpRuntime) probeAntigravityBackgroundLocked() (antigravityProbeState, 
 	return state, true, nil
 }
 
+// One observer spans both session/prompt and the background wait, including
+// steers. Only quiet boundary checks may release calls or change reply timers.
+func (c *acpRuntime) pollAntigravityChildren() func() {
+	ctx, cancel := context.WithCancel(c.ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(antigravityChildPollInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				c.mu.Lock()
+				if err := c.refreshAntigravityChildrenLocked(ctx); err != nil {
+					c.err = err
+					c.cancel()
+				}
+				c.mu.Unlock()
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
+}
+
+func (c *acpRuntime) refreshAntigravityChildrenLocked(ctx context.Context) error {
+	bg := c.background
+	last := bg.lastChildCheck
+	if len(bg.childCalls) == 0 || c.err != nil || time.Since(last) < antigravityChildPollInterval {
+		return nil
+	}
+	calls := maps.Clone(bg.childCalls)
+	c.mu.Unlock()
+	outcomes, err := bg.childProbe(ctx, calls)
+	c.mu.Lock()
+	// A newer boundary probe wins. Unrelated parent activity must not
+	// starve updates, and missing records mid-write are not completion.
+	if err != nil || ctx.Err() != nil || c.err != nil || bg.lastChildCheck != last {
+		return nil
+	}
+	for id, outcome := range outcomes {
+		agent := c.subagents[id]
+		if agent == nil || bg.childCalls[id] != calls[id] || outcome.partial {
+			continue
+		}
+		if err := c.publishAntigravityChildLocked(id, agent, outcome); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // Called at a quiet prompt/response boundary. Leave the ACP reader free to
 // receive the next tool, permission request or reply while reading the store.
 func (c *acpRuntime) checkAntigravityChildrenLocked() (bool, error) {
@@ -774,6 +832,7 @@ func (c *acpRuntime) checkAntigravityChildrenLocked() (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	bg.lastChildCheck = time.Now()
 	active := false
 	for id := range calls {
 		agent := c.subagents[id]
@@ -795,49 +854,15 @@ func (c *acpRuntime) checkAntigravityChildrenLocked() (bool, error) {
 			}
 			delete(bg.childCalls, id)
 			delete(bg.childStates, id)
+			continue
 		case outcome.status == "running":
 			active = true
-			bg.childStates[id] = "running"
-			if agent.item.Status != "running" {
-				agent.restart()
-				if err := agent.publish(c.sink); err != nil {
-					return false, err
-				}
-			}
-			if progress := clip(outcome.report); progress != "" && agent.detail.Progress != progress {
-				agent.detail.Progress = progress
-				if err := agent.publish(c.sink); err != nil {
-					return false, err
-				}
-			}
-		case outcome.status == "interrupted":
-			bg.childStates[id] = "interrupted"
-			if agent.item.Status != "interrupted" {
-				agent.finish("interrupted", outcome.report)
-				if err := agent.publish(c.sink); err != nil {
-					return false, err
-				}
-			}
-		default:
-			bg.childStates[id] = "reported"
-			if prev == "running" && !bg.settling {
-				bg.replyPending = true
-			}
-			imgs := extractExistingImagePaths(outcome.report, c.cwd)
-			prevImgCount := len(agent.item.ImageFiles)
-			if len(imgs) > 0 {
-				agent.addImages(imgs)
-				if agent.imageGenerator {
-					c.recordGeneratedImages(id, imgs)
-				}
-			}
-			report := clip(outcome.report)
-			if agent.item.Status != "completed" || (report != "" && agent.item.Text != report) || len(agent.item.ImageFiles) != prevImgCount {
-				agent.finish("completed", outcome.report)
-				if err := agent.publish(c.sink); err != nil {
-					return false, err
-				}
-			}
+		case outcome.status == "reported" && prev == "running" && !bg.settling:
+			bg.replyPending = true
+		}
+		bg.childStates[id] = outcome.status
+		if err := c.publishAntigravityChildLocked(id, agent, outcome); err != nil {
+			return false, err
 		}
 	}
 	if active && bg.settling {
@@ -845,6 +870,47 @@ func (c *acpRuntime) checkAntigravityChildrenLocked() (bool, error) {
 		bg.replyPending = false
 	}
 	return active, nil
+}
+
+func (c *acpRuntime) publishAntigravityChildLocked(id string, agent *subagent, outcome antigravityChildOutcome) error {
+	report := clip(outcome.report)
+	if outcome.status == "running" {
+		if agent.item.Status != "running" {
+			agent.restart()
+		} else if report == "" || agent.detail.Progress == report {
+			return nil
+		}
+		agent.detail.Progress = report
+		return agent.publish(c.sink)
+	}
+
+	status := "completed"
+	if outcome.status == "interrupted" {
+		status = "interrupted"
+	}
+	finishedAt := agent.detail.FinishedAt
+	if agent.item.Status != status {
+		finishedAt = ""
+	}
+	if status == "completed" && !outcome.reportedAt.IsZero() {
+		start, err := time.Parse(time.RFC3339Nano, agent.detail.StartedAt)
+		if err == nil && !outcome.reportedAt.Before(start) && !outcome.reportedAt.After(time.Now()) {
+			finishedAt = outcome.reportedAt.UTC().Format(time.RFC3339Nano)
+		}
+	}
+	if agent.item.Status == status && (report == "" || agent.item.Text == report) && agent.detail.FinishedAt == finishedAt {
+		return nil
+	}
+	if status == "completed" {
+		before := len(agent.item.ImageFiles)
+		agent.addImages(extractExistingImagePaths(outcome.report, c.cwd))
+		if agent.imageGenerator {
+			c.recordGeneratedImages(id, agent.item.ImageFiles[before:])
+		}
+	}
+	agent.detail.FinishedAt = finishedAt
+	agent.finish(status, report)
+	return agent.publish(c.sink)
 }
 
 func (c *acpRuntime) finishRemainingAntigravityChildrenLocked() error {

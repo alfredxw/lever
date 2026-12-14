@@ -530,7 +530,7 @@ func (c *renderContext) enhanceChildren(parent *html.Node) {
 			}
 		case "table":
 			c.enhanceChildren(child)
-			wrapInContainer(parent, child, "md-table-wrap")
+			c.enhanceTable(parent, child)
 		default:
 			c.enhanceChildren(child)
 		}
@@ -748,16 +748,26 @@ func (c *renderContext) upgradeCodeBlock(parent, pre *html.Node) bool {
 	return true
 }
 
-func wrapInContainer(parent, target *html.Node, className string) {
-	wrapper := &html.Node{
+func (c *renderContext) enhanceTable(parent, table *html.Node) {
+	if layout := analyzeHTMLTable(table); layout != nil {
+		applyTableLayout(table, layout)
+	}
+	frame := &html.Node{
 		Type:     html.ElementNode,
 		DataAtom: atom.Div,
 		Data:     "div",
-		Attr:     []html.Attribute{{Key: "class", Val: className}},
+		Attr:     []html.Attribute{{Key: "class", Val: "md-table-frame"}},
 	}
-	parent.InsertBefore(wrapper, target)
-	parent.RemoveChild(target)
-	wrapper.AppendChild(target)
+	wrap := &html.Node{
+		Type:     html.ElementNode,
+		DataAtom: atom.Div,
+		Data:     "div",
+		Attr:     []html.Attribute{{Key: "class", Val: "md-table-wrap"}},
+	}
+	parent.InsertBefore(frame, table)
+	parent.RemoveChild(table)
+	wrap.AppendChild(table)
+	frame.AppendChild(wrap)
 }
 
 func (c *renderContext) resolveSrcSet(raw string) string {

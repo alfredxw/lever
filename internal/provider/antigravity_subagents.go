@@ -9,7 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -58,8 +58,10 @@ type antigravityMessageRecord struct {
 }
 
 type antigravityChildOutcome struct {
-	status string
-	report string
+	status     string
+	report     string
+	reportedAt time.Time
+	partial    bool
 }
 
 type antigravityChildProbe func(context.Context, map[string]int) (map[string]antigravityChildOutcome, error)
@@ -148,33 +150,47 @@ func (s *antigravitySessionDB) providerFailureAfter(ctx context.Context, before 
 }
 
 type antigravitySenderSummary struct {
-	count  int
-	latest antigravityMessageRecord
+	count        int
+	direct, idle antigravityMessageRecord
 }
 
 func antigravityInboxReports(owner string, messages []antigravityMessageRecord) map[string]antigravitySenderSummary {
 	reports := map[string]antigravitySenderSummary{}
 	for _, msg := range messages {
-		if msg.Recipient != "" && msg.Recipient != owner {
+		if msg.Sender == "" || (msg.Recipient != "" && msg.Recipient != owner) || strings.TrimSpace(msg.Content) == "" {
 			continue
 		}
 		sender := msg.Sender
-		// A child that ends its turn without send_message is reported by the runtime's
-		// "has gone idle" system notice, which names the child in sourceMetadata.
-		if sender == "system" && msg.SourceMetadata != nil && msg.SourceMetadata.ConversationID != "" {
+		if sender == "system" {
+			if msg.SourceMetadata == nil || msg.SourceMetadata.ConversationID == "" || !strings.Contains(msg.Content, "has gone idle") {
+				continue
+			}
 			sender = msg.SourceMetadata.ConversationID
 		}
-		if sender == "" {
-			continue
-		}
 		summary := reports[sender]
-		if summary.count == 0 || antigravityMessageAfter(msg, summary.latest) {
-			summary.latest = msg
+		latest := &summary.direct
+		if msg.Sender == "system" {
+			latest = &summary.idle
+		}
+		if latest.Content == "" || antigravityMessageAfter(msg, *latest) {
+			*latest = msg
 		}
 		summary.count++
 		reports[sender] = summary
 	}
 	return reports
+}
+
+// Prefer the child's own words. An idle notice can answer a later handoff
+// when the only direct report belongs to an earlier round.
+func (r antigravitySenderSummary) report(h antigravityChildHandoff) (antigravityMessageRecord, bool) {
+	pending := func(msg antigravityMessageRecord) bool {
+		return h.hasFollowup && antigravityFollowupPending(h.latestFollowup, msg, h.sentCount, r.count)
+	}
+	if r.direct.Content == "" || (pending(r.direct) && r.idle.Content != "" && !pending(r.idle)) {
+		return r.idle, pending(r.idle)
+	}
+	return r.direct, pending(r.direct)
 }
 
 type antigravityChildHandoff struct {
@@ -266,11 +282,16 @@ func (s *antigravitySessionDB) subagentOutcomes(ctx context.Context, parent stri
 	parentReports := antigravityInboxReports(parent, parentMessages)
 
 	type groupedState struct {
-		statuses []string
-		reports  []string
+		status     string
+		reportedAt time.Time
+		count      int
+		reports    []string
 	}
 	grouped := map[string]*groupedState{}
 	for _, childID := range childIDs {
+		if ctx.Err() != nil {
+			return nil
+		}
 		child := readAntigravityChild(subagentsDir, childID)
 		if child == nil {
 			continue
@@ -285,49 +306,102 @@ func (s *antigravitySessionDB) subagentOutcomes(ctx context.Context, parent stri
 		}
 		group := grouped[handoff.launchCallID]
 		if group == nil {
-			group = &groupedState{}
+			group = &groupedState{status: "reported"}
 			grouped[handoff.launchCallID] = group
 		}
-		rep := parentReports[childID]
+		group.count++
+		report, pending := parentReports[childID].report(handoff)
+		text := strings.TrimSpace(report.Content)
 		switch child.State {
 		case "SUBAGENT_STATE_KILLED":
-			group.statuses = append(group.statuses, "interrupted")
+			// Cleanup after a report does not invalidate it.
+			if (text == "" || pending) && group.status != "running" {
+				group.status = "interrupted"
+			}
 		case "", "SUBAGENT_STATE_ALIVE":
-			followupPending := handoff.hasFollowup && antigravityFollowupPending(handoff.latestFollowup, rep.latest, handoff.sentCount, rep.count)
-			if rep.count == 0 || followupPending || s.childActive(ctx, root, childID, map[string]bool{parent: true}) {
-				group.statuses = append(group.statuses, "running")
-				if rep.count > 0 && !followupPending {
-					if text := strings.TrimSpace(rep.latest.Content); text != "" {
-						group.reports = append(group.reports, text)
-					}
+			if text == "" || pending || s.childActive(ctx, root, childID, map[string]bool{parent: true}) {
+				group.status = "running"
+				since := report.parsedTime
+				if pending {
+					text = ""
+					since = handoff.latestFollowup.parsedTime
 				}
-			} else {
-				group.statuses = append(group.statuses, "reported")
-				if text := strings.TrimSpace(rep.latest.Content); text != "" {
-					group.reports = append(group.reports, text)
+				if progress := antigravityChildProgress(ctx, root, childID, since); progress != "" {
+					text = progress
 				}
 			}
-		default:
-			group.statuses = append(group.statuses, "reported")
-			if text := strings.TrimSpace(rep.latest.Content); text != "" {
-				group.reports = append(group.reports, text)
-			}
+		}
+		if text != "" {
+			group.reports = append(group.reports, text)
+		}
+		if report.parsedTime.After(group.reportedAt) {
+			group.reportedAt = report.parsedTime
 		}
 	}
 
 	outcomes := make(map[string]antigravityChildOutcome, len(grouped))
 	for call, group := range grouped {
-		for _, status := range []string{"running", "reported", "interrupted"} {
-			if slices.Contains(group.statuses, status) {
-				outcomes[call] = antigravityChildOutcome{
-					status: status,
-					report: strings.Join(group.reports, "\n\n"),
-				}
-				break
-			}
+		outcomes[call] = antigravityChildOutcome{
+			status:     group.status,
+			report:     strings.Join(group.reports, "\n\n"),
+			reportedAt: group.reportedAt,
+			partial:    group.count < calls[call],
 		}
 	}
 	return outcomes
+}
+
+// Only project public planner output. Raw arguments, tool results, thinking
+// and system messages can contain sensitive or very large payloads.
+func antigravityChildProgress(ctx context.Context, root *os.Root, childID string, since time.Time) string {
+	dir, err := openManagedSubdir(root, "brain", childID, ".system_generated", "logs")
+	if err != nil {
+		return ""
+	}
+	defer dir.Close()
+	const name = "transcript.jsonl"
+	info, err := dir.Lstat(name)
+	if err != nil || !info.Mode().IsRegular() {
+		return ""
+	}
+	f, err := dir.Open(name)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	var progress string
+	_ = readSharedFileBackwards(ctx, f, info.Size(), max(0, info.Size()-(128<<10)), func(line []byte) bool {
+		var step struct {
+			Source, Type, Content string
+			CreatedAt             time.Time `json:"created_at"`
+			Tools                 []struct {
+				Name string
+				Args struct {
+					Summary string `json:"toolSummary"`
+				}
+			} `json:"tool_calls"`
+		}
+		if json.Unmarshal(line, &step) != nil || step.Source != "MODEL" || step.Type != "PLANNER_RESPONSE" {
+			return false
+		}
+		if !since.IsZero() && !step.CreatedAt.After(since) {
+			return true
+		}
+		progress = sharedSnippet(step.Content)
+		if progress == "" && len(step.Tools) > 0 {
+			tool := step.Tools[len(step.Tools)-1]
+			summary := tool.Args.Summary
+			if decoded, err := strconv.Unquote(summary); err == nil {
+				summary = decoded
+			}
+			progress = sharedSnippet(summary)
+			if progress == "" {
+				progress = sharedSnippet(tool.Name)
+			}
+		}
+		return progress != ""
+	})
+	return progress
 }
 
 // childActive checks whether a live detached subagent still has in-flight work
@@ -374,9 +448,8 @@ func (s *antigravitySessionDB) hasActiveSubagents(ctx context.Context, root *os.
 		if !handoff.launched {
 			continue
 		}
-		rep := ownerReports[childID]
-		followupPending := handoff.hasFollowup && antigravityFollowupPending(handoff.latestFollowup, rep.latest, handoff.sentCount, rep.count)
-		if rep.count == 0 || followupPending || s.childActive(ctx, root, childID, visited) {
+		report, followupPending := ownerReports[childID].report(handoff)
+		if report.Content == "" || followupPending || s.childActive(ctx, root, childID, visited) {
 			return true
 		}
 	}

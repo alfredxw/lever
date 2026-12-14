@@ -787,3 +787,125 @@ func TestAntigravityDetachedSubagentRetainsMainReplyBeforeFollowupTool(t *testin
 		}
 	})
 }
+
+func TestAntigravityDetachedLiveProgressAndCleanup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newAntigravityChildFixture(t)
+		p := startAntigravityPrompt(t)
+		p.runtime.background.childProbe = f.store.watchSubagents("test-session")
+		p.tool("launch", "other", "Run invoke_subagent", "in_progress")
+		p.completeTool("launch")
+		time.Sleep(antigravityChildPollInterval)
+		p.checkRunning()
+		if child := p.sink.byID["subagent:launch"]; child.Status != "running" {
+			t.Fatalf("missing native records prematurely completed child: %+v", child)
+		}
+
+		f.declare(1, "launch", "child", "SUBAGENT_STATE_ALIVE")
+		log := filepath.Join(f.store.dataDir, "brain", "child", ".system_generated", "logs", "transcript.jsonl")
+		if err := os.MkdirAll(filepath.Dir(log), 0700); err != nil {
+			t.Fatal(err)
+		}
+		data := `{"source":"MODEL","type":"PLANNER_RESPONSE","thinking":"private","tool_calls":[{"name":"run_command","args":{"toolSummary":"\"Checking tests\"","CommandLine":"secret"}}]}
+{"source":"MODEL","type":"GENERIC","content":"private tool output"}
+{"source":"SYSTEM","type":"CHECKPOINT","content":"private checkpoint"}
+{"source":"MODEL","type":"PLANNER_RESPONSE","content":`
+		if err := os.WriteFile(log, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(antigravityChildPollInterval)
+		p.checkRunning()
+		if child := p.sink.byID["subagent:launch"]; child.Status != "running" || child.Subagent.Progress != "Checking tests" {
+			t.Fatalf("missing public progress during prompt: %+v", child)
+		}
+		n := len(p.sink.items)
+		time.Sleep(antigravityChildPollInterval)
+		p.checkRunning()
+		if len(p.sink.items) != n {
+			t.Fatal("unchanged progress was republished")
+		}
+
+		time.Sleep(300 * time.Millisecond)
+		at := time.Now().UTC().Format(time.RFC3339Nano)
+		inbox := filepath.Join(f.store.dataDir, "brain", "test-session", ".system_generated", "messages")
+		f.writeJSON(filepath.Join(inbox, "report.json"), object{"sender": "child", "timestamp": at, "content": "Full report"})
+		time.Sleep(200 * time.Millisecond)
+		f.writeJSON(filepath.Join(inbox, "idle.json"), object{"sender": "system", "timestamp": time.Now().UTC().Format(time.RFC3339Nano), "content": "Subagent child has gone idle. Summary", "sourceMetadata": object{"conversationId": "child"}})
+		f.kill("child")
+		time.Sleep(antigravityChildPollInterval)
+		p.checkRunning()
+		child := p.sink.byID["subagent:launch"]
+		if child.Status != "completed" || child.Text != "Full report" || child.Subagent.Progress != "" || child.Subagent.FinishedAt != at {
+			t.Fatalf("lost report or timestamp: %+v %+v", child, child.Subagent)
+		}
+		p.message("Done.")
+		p.endPrompt()
+		p.settle()
+		p.checkResult(nil)
+	})
+}
+
+func TestAntigravityDetachedLiveReportDuringParentCommand(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newAntigravityChildFixture(t)
+		p := startAntigravityPrompt(t)
+		p.runtime.background.childProbe = f.store.watchSubagents("test-session")
+		f.declare(1, "launch", "child", "SUBAGENT_STATE_ALIVE")
+		p.tool("launch", "other", "Run invoke_subagent", "in_progress")
+		p.completeTool("launch")
+		p.command("parent", "in_progress", false)
+		p.endPrompt()
+		p.checkRunning()
+		f.report(2, "child", "test-session", "First result")
+		time.Sleep(antigravityChildPollInterval)
+		p.checkRunning()
+		if child := p.sink.byID["subagent:launch"]; child.Status != "completed" || child.Text != "First result" {
+			t.Fatalf("parent command blocked report: %+v", child)
+		}
+		f.sendMessage(3, "child", "Follow up")
+		time.Sleep(antigravityChildPollInterval)
+		p.checkRunning()
+		if child := p.sink.byID["subagent:launch"]; child.Status != "running" || child.Subagent.FinishedAt != "" {
+			t.Fatalf("follow-up did not reopen child: %+v", child)
+		}
+		f.kill("child")
+		time.Sleep(antigravityChildPollInterval)
+		p.checkRunning()
+		if child := p.sink.byID["subagent:launch"]; child.Status != "interrupted" || child.Text != "First result" {
+			t.Fatalf("interrupted follow-up lost earlier report: %+v", child)
+		}
+		p.completeTool("parent")
+		p.message("Done.")
+		p.settle()
+		p.checkResult(nil)
+	})
+}
+
+func TestAntigravityChildProgressOnlyReadsManagedPlannerResponses(t *testing.T) {
+	f := newAntigravityChildFixture(t)
+	root, err := os.OpenRoot(f.store.dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	path := func(id string) string {
+		return filepath.Join(f.store.dataDir, "brain", id, ".system_generated", "logs", "transcript.jsonl")
+	}
+	at := time.Now().UTC()
+	f.writeJSON(path("child"), object{"source": "MODEL", "type": "PLANNER_RESPONSE", "created_at": at, "content": "Reviewing tests", "thinking": "private"})
+	if got := antigravityChildProgress(t.Context(), root, "child", time.Time{}); got != "Reviewing tests" {
+		t.Fatalf("planner response = %q", got)
+	}
+	if got := antigravityChildProgress(t.Context(), root, "child", at.Add(time.Second)); got != "" {
+		t.Fatalf("stale activity after follow-up = %q", got)
+	}
+	if err := os.MkdirAll(filepath.Dir(path("other")), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(path("child"), path("other")); err != nil {
+		t.Fatal(err)
+	}
+	if got := antigravityChildProgress(t.Context(), root, "other", time.Time{}); got != "" {
+		t.Fatalf("followed transcript symlink: %q", got)
+	}
+}
