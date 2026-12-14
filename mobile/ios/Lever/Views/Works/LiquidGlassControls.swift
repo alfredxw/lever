@@ -83,16 +83,6 @@ struct LiquidGlassIconButton: View {
             action()
         } label: {
             iconBody
-                .overlay(alignment: .topTrailing) {
-                    if let badgeDotColor {
-                        Circle()
-                            .fill(badgeDotColor)
-                            .frame(width: 8, height: 8)
-                            .overlay(Circle().strokeBorder(LeverTheme.canvas, lineWidth: 1.5))
-                            .offset(x: -1, y: 1)
-                            .allowsHitTesting(false)
-                    }
-                }
         }
         .buttonStyle(.plain)
         .accessibilityLabel(accessibilityLabel)
@@ -115,10 +105,15 @@ struct LiquidGlassIconButton: View {
         .contentShape(Circle())
 
         if #available(iOS 26.0, *) {
+            // Keep the badge dot inside `.glassEffect`'s content pass so `GlassEffectContainer`
+            // does not composite the circular glass surface above the badge.
+            let badgedGlyph = glyph.overlay(alignment: .topTrailing) {
+                badgeDot(withCanvasRing: false)
+            }
             if let activeTint {
-                glyph.glassEffect(.regular.tint(activeTint).interactive(), in: Circle())
+                badgedGlyph.glassEffect(.regular.tint(activeTint).interactive(), in: Circle())
             } else {
-                glyph.glassEffect(.regular.interactive(), in: Circle())
+                badgedGlyph.glassEffect(.regular.interactive(), in: Circle())
             }
         } else {
             glyph
@@ -127,7 +122,137 @@ struct LiquidGlassIconButton: View {
                     Circle()
                         .strokeBorder(activeTint != nil ? Color.clear : LeverTheme.hairline, lineWidth: 0.5)
                 )
+                .overlay(alignment: .topTrailing) {
+                    badgeDot(withCanvasRing: true)
+                }
         }
+    }
+
+    @ViewBuilder
+    private func badgeDot(withCanvasRing: Bool) -> some View {
+        if let badgeDotColor {
+            Circle()
+                .fill(badgeDotColor)
+                .frame(width: 8, height: 8)
+                .overlay {
+                    if withCanvasRing {
+                        Circle().strokeBorder(LeverTheme.canvas, lineWidth: 1.5)
+                    }
+                }
+                .offset(x: -1.5, y: 1.5)
+                .allowsHitTesting(false)
+        }
+    }
+}
+
+/// Circular Apple Liquid Glass icon face for top-right device filter menus,
+/// matching `LiquidGlassIconButton` and the Chats header toggle button.
+struct LiquidGlassDeviceFilterLabel: View {
+    let isFiltered: Bool
+    var size: CGFloat = 36
+    var legacySize: CGFloat? = nil
+    var useGlassChrome: Bool = true
+
+    var body: some View {
+        if useGlassChrome {
+            if #available(iOS 26.0, *) {
+                let effect: Glass = isFiltered
+                    ? .regular.tint(LeverTheme.inkPrimary).interactive()
+                    : .regular.interactive()
+                Image(systemName: "line.3.horizontal.decrease")
+                    .font(.system(size: size * 0.40, weight: .semibold))
+                    .foregroundStyle(isFiltered ? LeverTheme.canvas : LeverTheme.inkPrimary)
+                    .frame(width: size, height: size)
+                    .contentShape(Circle())
+                    .glassEffect(effect, in: Circle())
+            } else {
+                let dim = legacySize ?? size
+                Image(systemName: "line.3.horizontal.decrease")
+                    .font(.system(size: dim * 0.40, weight: .semibold))
+                    .foregroundStyle(isFiltered ? LeverTheme.canvas : LeverTheme.inkPrimary)
+                    .frame(width: dim, height: dim)
+                    .background(isFiltered ? LeverTheme.inkPrimary : LeverTheme.surfaceInset, in: Circle())
+                    .overlay(
+                        Circle()
+                            .strokeBorder(isFiltered ? Color.clear : LeverTheme.hairline, lineWidth: 0.5)
+                    )
+                    .contentShape(Circle())
+            }
+        } else {
+            Image(systemName: isFiltered ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
+                .font(.system(size: 17, weight: .medium))
+                .foregroundStyle(isFiltered ? LeverTheme.inkPrimary : LeverTheme.inkSecondary)
+        }
+    }
+}
+
+/// Unified top-right Liquid Glass single-device filter menu shared by Works, Automations,
+/// Search overlays, Usage overview, and Reorder sheets.
+struct LiquidGlassDeviceFilterMenu: View {
+    let hosts: [DeviceInfo]
+    @Binding var selectedDeviceId: String?
+    var size: CGFloat = 36
+    var legacySize: CGFloat? = nil
+    var useGlassChrome: Bool = true
+    var badgeCount: (String) -> Int = { _ in 0 }
+    var badgeLabel: (Int) -> String = { L("\($0) 未读", "\($0) unread") }
+    var onSelect: (String?) -> Void = { _ in }
+
+    private var activeSelectedHost: DeviceInfo? {
+        guard let id = selectedDeviceId else { return nil }
+        return hosts.first { $0.id == id }
+    }
+
+    var body: some View {
+        let current = activeSelectedHost
+        let isFiltered = current != nil
+        let allLabel = L("全部设备", "All Devices")
+
+        Menu {
+            Button {
+                select(nil)
+            } label: {
+                if !isFiltered {
+                    Label(allLabel, systemImage: "checkmark")
+                } else {
+                    Text(allLabel)
+                }
+            }
+            Divider()
+            ForEach(hosts) { host in
+                let isSelected = current?.id == host.id
+                let count = badgeCount(host.id)
+                let status = host.online ? "" : L(" · 离线", " · Offline")
+                let badge = count > 0 ? " · \(badgeLabel(count))" : ""
+                let title = (host.name.isEmpty ? host.id : host.name) + status + badge
+                Button {
+                    select(host.id)
+                } label: {
+                    if isSelected {
+                        Label(title, systemImage: "checkmark")
+                    } else {
+                        Text(title)
+                    }
+                }
+            }
+        } label: {
+            LiquidGlassDeviceFilterLabel(
+                isFiltered: isFiltered,
+                size: size,
+                legacySize: legacySize,
+                useGlassChrome: useGlassChrome
+            )
+        }
+        .accessibilityLabel(L("按设备筛选", "Filter by Device"))
+        .accessibilityValue(current?.name ?? allLabel)
+    }
+
+    private func select(_ nextId: String?) {
+        Haptics.light()
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+            selectedDeviceId = nextId
+        }
+        onSelect(nextId)
     }
 }
 
@@ -722,6 +847,7 @@ struct LiquidGlassNavHeader<Trailing: View>: View {
     let title: String
     var subtitle: String? = nil
     var showsTitle: Bool = true
+    var backSystemImage: String = "chevron.left"
     let onBack: () -> Void
     @ViewBuilder var trailing: () -> Trailing
 
@@ -729,10 +855,10 @@ struct LiquidGlassNavHeader<Trailing: View>: View {
         LiquidGlassGroup(spacing: 8) {
             HStack(spacing: 8) {
                 LiquidGlassIconButton(
-                    systemImage: "chevron.left",
-                    accessibilityLabel: L("返回", "Back"),
+                    systemImage: backSystemImage,
+                    accessibilityLabel: backSystemImage == "xmark" ? L("关闭", "Close") : L("返回", "Back"),
                     size: 38,
-                    iconSize: 16,
+                    iconSize: backSystemImage == "xmark" ? 14.5 : 16,
                     action: onBack
                 )
 
@@ -939,22 +1065,28 @@ struct AgentAvatarStack: View {
     }
 }
 
-/// 7-dot pulse bar visualizing `Automation.recentRuns`, aligned with Desktop `AutomationSparkline`.
+/// Pulse bar visualizing `Automation.recentRuns`, aligned with Desktop `AutomationSparkline`.
 struct AutomationPulseDots: View {
     let runs: [AutomationRunSummary]
+    var maxSlots: Int = 7
+    var dotWidth: CGFloat = 4.5
+    var dotHeight: CGFloat = 13
+    var emptyHeight: CGFloat = 8
+    var spacing: CGFloat = 3.5
 
     private var slots: [AutomationRunSummary?] {
-        let recent = Array(runs.prefix(7).reversed())
-        let padCount = max(0, 7 - recent.count)
+        let count = max(1, maxSlots)
+        let recent = Array(runs.prefix(count).reversed())
+        let padCount = max(0, count - recent.count)
         return Array(repeating: nil, count: padCount) + recent.map { Optional($0) }
     }
 
     var body: some View {
-        HStack(spacing: 3.5) {
+        HStack(spacing: spacing) {
             ForEach(Array(slots.enumerated()), id: \.offset) { _, item in
-                RoundedRectangle(cornerRadius: 2, style: .continuous)
+                RoundedRectangle(cornerRadius: max(1.5, dotWidth / 2.2), style: .continuous)
                     .fill(color(for: item?.status))
-                    .frame(width: 4.5, height: item == nil ? 8 : 13)
+                    .frame(width: dotWidth, height: item == nil ? emptyHeight : dotHeight)
             }
         }
         .accessibilityHidden(true)

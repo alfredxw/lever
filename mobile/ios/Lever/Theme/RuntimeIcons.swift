@@ -135,3 +135,41 @@ struct ConversationIconView: View {
             .frame(width: size, height: size)
     }
 }
+
+/// Official OAuth provider brand marks synced verbatim from `web/src/cloud/OAuthProviderButtons.tsx`.
+struct OAuthProviderIconView: View {
+    let provider: String
+    var size: CGFloat = 18
+
+    var body: some View {
+        switch provider {
+        case "apple":
+            Image("OAuthApple")
+                .renderingMode(.template)
+                .resizable()
+                .scaledToFit()
+                .frame(width: size, height: size)
+                .offset(y: -0.75)
+        case "google":
+            Image("OAuthGoogle")
+                .renderingMode(.original)
+                .resizable()
+                .scaledToFit()
+                .frame(width: size, height: size)
+        case "github":
+            Image("OAuthGitHub")
+                .renderingMode(.template)
+                .resizable()
+                .scaledToFit()
+                .frame(width: size, height: size)
+        case "email":
+            Image(systemName: "envelope")
+                .font(.system(size: size * 0.84, weight: .medium))
+                .frame(width: size, height: size)
+        default:
+            Image(systemName: "person.crop.circle")
+                .font(.system(size: size * 0.88, weight: .medium))
+                .frame(width: size, height: size)
+        }
+    }
+}

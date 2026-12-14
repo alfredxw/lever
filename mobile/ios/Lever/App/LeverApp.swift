@@ -907,6 +907,31 @@ private struct RootContainerView: View {
         .sheet(isPresented: Binding(get: { store.isPaired && store.pendingPairLink != nil }, set: { if !$0 { store.pendingPairLink = nil } })) {
             PairingView(store: store)
         }
+        .sheet(item: Binding(
+            get: { store.isPaired ? store.pendingShareBatch : nil },
+            set: { next in
+                if next == nil, store.pendingShareBatch != nil {
+                    store.cancelPendingShareBatch()
+                }
+            }
+        )) { batch in
+            ShareToAgentSheetView(
+                store: store,
+                batch: batch,
+                onSelectAgent: { row in
+                    dismissAllSearchesImmediately()
+                    store.commitShareBatch(to: row)
+                },
+                onRemoveItem: { itemId in
+                    store.removeItemFromPendingShareBatch(itemId: itemId)
+                },
+                onCancel: {
+                    store.cancelPendingShareBatch()
+                }
+            )
+            .presentationDetents([.large])
+            .presentationDragIndicator(.visible)
+        }
         .onChange(of: store.isPaired) { _, paired in
             if !paired {
                 dismissAllSearchesImmediately()
@@ -914,6 +939,8 @@ private struct RootContainerView: View {
                 works = nil
                 navPath = []
                 selectedTab = .chats
+            } else {
+                store.consumePendingShareBatchIfNeeded()
             }
         }
         .onChange(of: store.isDemoMode) { _, _ in
@@ -1038,9 +1065,11 @@ private struct RootTabView: View {
             Tab(L("聊天", "Chats"), systemImage: "message", value: RootTab.chats) {
                 FeedView(
                     store: store,
+                    works: works,
                     searchPresentation: searchPresentation,
                     onOpenChat: onOpenChat,
-                    onOpenTopic: onOpenTopic
+                    onOpenTopic: onOpenTopic,
+                    onOpenAutomationPlan: onOpenPlan
                 )
                 .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.bottom } action: { inset in
                     if selectedTab == .chats, inset > 0 {
@@ -1081,7 +1110,7 @@ private struct RootTabView: View {
                 .badge(works.attentionAutomationCount)
             }
 
-            Tab(L("设置", "Settings"), systemImage: "gearshape", value: RootTab.settings) {
+            Tab(L("我", "Me"), systemImage: "person.crop.circle", value: RootTab.settings) {
                 SettingsView(
                     store: store,
                     works: works,

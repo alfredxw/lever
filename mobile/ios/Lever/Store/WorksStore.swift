@@ -741,6 +741,7 @@ final class WorksStore {
             task.cancel()
         }
         draftTasks.removeAll()
+        store.clearAllActiveWatchedSessions()
     }
 
     func handleLocaleDidChange() async {
@@ -752,6 +753,7 @@ final class WorksStore {
             serverAutomations = [:]
             works = [:]
             automations = [:]
+            store.clearAllActiveWatchedSessions()
             await refresh()
         }
         await scheduleReminders()
@@ -1080,6 +1082,7 @@ final class WorksStore {
         if automations[device] != projected {
             automations[device] = projected
         }
+        syncActiveWatchedSessionsToStore(for: device)
         if persist {
             db.saveKV(raw, forKey: "automations:\(device)")
         }
@@ -1091,6 +1094,7 @@ final class WorksStore {
         if automations[device] != projected {
             automations[device] = projected
         }
+        syncActiveWatchedSessionsToStore(for: device)
     }
 
     private func mutateAutomations(_ device: String, _ body: (inout AutomationSnapshot) -> Void) {
@@ -1100,8 +1104,14 @@ final class WorksStore {
         } else if var current = automations[device] {
             body(&current)
             automations[device] = current
+            syncActiveWatchedSessionsToStore(for: device)
             db.saveKV(current, forKey: "automations:\(device)")
         }
+    }
+
+    private func syncActiveWatchedSessionsToStore(for device: String) {
+        let activeIds = activeWatchedSessionIds(device: device)
+        store.updateActiveWatchedSessions(deviceId: device, sessionIds: activeIds)
     }
 
     private nonisolated static let worksEventTypes: Set<String> = [
@@ -3617,10 +3627,132 @@ final class WorksStore {
         return nil
     }
 
+    func activeWatchedSessionIds(device: String) -> Set<String> {
+        var ids = Set<String>()
+        for plan in automations[device]?.automations ?? [] {
+            if plan.isSessionWatch && plan.enabled, let sid = plan.destination.sessionId, !sid.isEmpty {
+                ids.insert(sid)
+            }
+        }
+        return ids
+    }
+
     func sessionWatches(device: String, sessionId: String) -> [Automation] {
         guard !sessionId.isEmpty else { return [] }
-        return (automations[device]?.automations ?? []).filter { plan in
-            plan.sessionBound == true && plan.destination.sessionId == sessionId
+        let now = Date()
+        return (automations[device]?.automations ?? [])
+            .filter { plan in
+                plan.isSessionWatch && plan.destination.sessionId == sessionId
+            }
+            .sorted { lhs, rhs in
+                if lhs.enabled != rhs.enabled { return lhs.enabled }
+                let lExp = lhs.isExpired(at: now)
+                let rExp = rhs.isExpired(at: now)
+                if lExp != rExp { return !lExp }
+                return lhs.id < rhs.id
+            }
+    }
+
+    func sessionWatchSummary(device: String, sessionId: String, now: Date = Date()) -> SessionWatchSummary? {
+        let watches = sessionWatches(device: device, sessionId: sessionId)
+        guard !watches.isEmpty else { return nil }
+        var activeCount = 0
+        var pausedCount = 0
+        var expiredCount = 0
+        var firstActive: Automation?
+        for watch in watches {
+            if watch.enabled {
+                activeCount += 1
+                if firstActive == nil { firstActive = watch }
+            } else if watch.isExpired(at: now) {
+                expiredCount += 1
+            } else {
+                pausedCount += 1
+            }
         }
+        let primary = firstActive ?? watches[0]
+        let watchIds = Set(watches.map(\.id))
+        let allSnapRuns = (automations[device]?.runs ?? []).filter { watchIds.contains($0.automationId) }
+        let primaryHistory = runsForPlan(device, primary.id)
+        let latestRun = primaryHistory.first ?? allSnapRuns.sorted { $0.createdAt > $1.createdAt }.first
+        let hasError = watches.contains(where: { !($0.error ?? "").isEmpty || !($0.sourceError ?? "").isEmpty })
+            || latestRun?.status == "failed"
+        let isRunning = allSnapRuns.contains(where: { isActiveRunStatus($0.status) })
+            || (primary.recentRuns ?? []).contains(where: { isActiveRunStatus($0.status) })
+        let pulseRuns: [AutomationRunSummary] = {
+            if let recent = primary.recentRuns, !recent.isEmpty {
+                return recent
+            }
+            return Array(primaryHistory.prefix(7)).map { run in
+                AutomationRunSummary(
+                    runId: run.execution?.runId ?? run.id,
+                    targetId: run.targetId,
+                    agentId: run.agentId,
+                    status: run.status,
+                    done: run.done,
+                    createdAt: run.createdAt
+                )
+            }
+        }()
+        return SessionWatchSummary(
+            watches: watches,
+            activeCount: activeCount,
+            pausedCount: pausedCount,
+            expiredCount: expiredCount,
+            hasActive: activeCount > 0,
+            hasError: hasError,
+            isRunning: isRunning,
+            primaryWatch: primary,
+            latestRun: latestRun,
+            pulseRuns: pulseRuns
+        )
+    }
+
+    func boundSessionTarget(device: String, plan: Automation) -> BoundSessionTarget? {
+        guard plan.isSessionWatch, let sessionId = plan.destination.sessionId, !sessionId.isEmpty else { return nil }
+        let records = store.mergedIndex(for: device)
+        let session = records.first(where: { $0.kind == "session" && $0.id == sessionId })
+        let chatId = session?.chatId ?? plan.destination.chatId ?? plan.boundChatId ?? ""
+        let chat = !chatId.isEmpty ? records.first(where: { $0.kind == "chat" && $0.id == chatId }) : nil
+        let agentId = session?.agentId
+            ?? chat?.agentId
+            ?? plan.destination.agentId
+            ?? plan.effectiveTargets.first?.agentId
+            ?? ""
+        guard !chatId.isEmpty || !agentId.isEmpty else { return nil }
+        let isTopic = session?.type == "topic"
+        let chatTitle = (chat?.title?.isEmpty == false) ? chat!.title! : L("未命名对话", "Untitled Chat")
+        let title: String
+        if isTopic {
+            title = (session?.title?.isEmpty == false) ? session!.title! : L("独立话题", "Topic")
+        } else {
+            title = chatTitle
+        }
+        return BoundSessionTarget(
+            deviceId: device,
+            agentId: agentId.isEmpty ? "__chat:\(chatId)" : agentId,
+            chatId: chatId,
+            sessionId: sessionId,
+            isTopic: isTopic,
+            isPrivate: chat?.isPrivate ?? false,
+            title: title,
+            chatTitle: chatTitle
+        )
+    }
+
+    func openBoundSession(device: String, plan: Automation) {
+        guard let target = boundSessionTarget(device: device, plan: plan), !target.chatId.isEmpty else { return }
+        store.pendingNavigationRoute = ChatRoute(
+            deviceId: target.deviceId,
+            agentId: target.agentId,
+            chatId: target.chatId,
+            isPrivate: target.isPrivate,
+            initialTopicId: target.isTopic ? target.sessionId : nil
+        )
+    }
+
+    func planName(device: String, automationId: String?) -> String? {
+        guard let automationId, !automationId.isEmpty else { return nil }
+        return plan(device, automationId)?.name
     }
 }

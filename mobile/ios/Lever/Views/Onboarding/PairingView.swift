@@ -13,6 +13,7 @@ struct PairingView: View {
     @State private var showCloudRelay = false
     @State private var pendingWebQRLink: String?
     @State private var pendingWebQRName: String = ""
+    @State private var pendingWebQRIsWeb: Bool = true
     @State private var webQRBanner: String?
 
     private enum InputMode: String, CaseIterable, Identifiable {
@@ -163,9 +164,10 @@ struct PairingView: View {
 
                                 Button {
                                     let resolved = effectivePairLink
-                                    if let webName = Self.webQRName(from: resolved) {
+                                    if let parsed = Self.parseWebQR(from: resolved) {
                                         pendingWebQRLink = resolved
-                                        pendingWebQRName = webName
+                                        pendingWebQRName = parsed.name
+                                        pendingWebQRIsWeb = parsed.isWeb
                                     } else {
                                         Task { await store.pair(link: resolved) }
                                     }
@@ -301,35 +303,46 @@ struct PairingView: View {
                 store.errorMessage = nil
             }
             .sheet(isPresented: $showScanner) {
-                QRScannerSheet { scanned in
+                QRScannerSheet(
+                    validator: { raw in
+                        LeverBridge.shared.isValidPairLink(raw) || Self.parseWebQR(from: raw) != nil
+                    }
+                ) { scanned in
                     showScanner = false
                     inputMode = .link
                     linkText = scanned
-                    if let webName = Self.webQRName(from: scanned) {
+                    if let parsed = Self.parseWebQR(from: scanned) {
                         pendingWebQRLink = scanned
-                        pendingWebQRName = webName
+                        pendingWebQRName = parsed.name
+                        pendingWebQRIsWeb = parsed.isWeb
                     } else {
                         Task { await store.pair(link: scanned) }
                     }
                 }
             }
             .alert(
-                L("批准临时网页登录？", "Approve Temporary Web Login?"),
+                pendingWebQRIsWeb
+                    ? L("批准临时网页登录？", "Approve Temporary Web Login?")
+                    : L("批准新设备登录并背书？", "Approve New Device Login?"),
                 isPresented: Binding(
                     get: { pendingWebQRLink != nil },
                     set: { if !$0 { pendingWebQRLink = nil } }
                 )
             ) {
                 Button(L("取消", "Cancel"), role: .cancel) { pendingWebQRLink = nil }
-                Button(L("批准（7 天有效）", "Approve (7 days)")) {
+                Button(pendingWebQRIsWeb ? L("批准（7 天有效）", "Approve (7 days)") : L("批准并背书", "Approve & Endorse")) {
                     if let link = pendingWebQRLink {
+                        let isWeb = pendingWebQRIsWeb
+                        let name = pendingWebQRName
                         pendingWebQRLink = nil
                         Task {
                             do {
                                 try await LeverBridge.shared.requestVoid("POST", path: "/native/cloud/web-qr/approve", body: ["qrLink": link])
                                 Haptics.success()
                                 store.errorMessage = nil
-                                webQRBanner = L("已批准「\(pendingWebQRName)」临时登录（7 天自动过期）", "Approved \"\(pendingWebQRName)\" (7 days)")
+                                webQRBanner = isWeb
+                                    ? L("已批准「\(name)」临时登录（7 天自动过期）", "Approved \"\(name)\" (7 days)")
+                                    : L("已批准「\(name)」登录并完成端到端背书", "Approved & endorsed \"\(name)\"")
                             } catch {
                                 store.errorMessage = error.localizedDescription
                             }
@@ -337,10 +350,17 @@ struct PairingView: View {
                     }
                 }
             } message: {
-                Text(L(
-                    "将为「\(pendingWebQRName)」签发 7 天自动过期的临时端到端访问权限。",
-                    "Grants 7-day auto-expiring E2EE access to \"\(pendingWebQRName)\"."
-                ))
+                Text(
+                    pendingWebQRIsWeb
+                        ? L(
+                            "将为「\(pendingWebQRName)」签发 7 天自动过期的临时端到端访问权限。",
+                            "Grants 7-day auto-expiring E2EE access to \"\(pendingWebQRName)\"."
+                        )
+                        : L(
+                            "将允许「\(pendingWebQRName)」登录你的 Lever Cloud 账号并自动签发端到端背书。",
+                            "Signs \"\(pendingWebQRName)\" into your Lever Cloud account with E2EE endorsement."
+                        )
+                )
             }
             .sheet(isPresented: $showCloudRelay) {
                 NavigationStack {
@@ -363,7 +383,7 @@ struct PairingView: View {
         }
     }
 
-    private static func webQRName(from raw: String) -> String? {
+    private static func parseWebQR(from raw: String) -> (name: String, isWeb: Bool)? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let comps = URLComponents(string: trimmed),
               comps.scheme?.lowercased() == "leverdevice",
@@ -376,8 +396,11 @@ struct PairingView: View {
               let pub = items.first(where: { $0.name == "pub" })?.value, !pub.isEmpty else {
             return nil
         }
+        let plat = items.first(where: { $0.name == "plat" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let isWeb = plat.isEmpty || plat == "web_ephemeral"
         let name = items.first(where: { $0.name == "name" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return (name?.isEmpty == false) ? name! : "Web Browser"
+        let resolvedName = (name?.isEmpty == false) ? name! : (isWeb ? "Web Browser" : "Lever")
+        return (resolvedName, isWeb)
     }
 }
 
@@ -386,6 +409,7 @@ struct QRScannerSheet: View {
     var title: String = L("扫码配对", "Scan QR Code")
     var hint: String = L("对准电脑端 Lever 显示的配对二维码", "Align the pairing QR code from Lever Desktop")
     var unavailableHint: String = L("请返回上一页直接粘贴电脑端生成的配对链接", "Go back and paste the pairing link from Lever Desktop")
+    var validator: ((String) -> Bool)? = nil
     let onScanned: (String) -> Void
     @State private var cameraUnavailable = false
 
@@ -408,6 +432,7 @@ struct QRScannerSheet: View {
                     .padding(24)
                 } else {
                     QRScannerRepresentable(
+                        validator: validator,
                         onScanned: onScanned,
                         onUnavailable: { cameraUnavailable = true }
                     )
@@ -444,11 +469,13 @@ struct QRScannerSheet: View {
 }
 
 private struct QRScannerRepresentable: UIViewControllerRepresentable {
+    let validator: ((String) -> Bool)?
     let onScanned: (String) -> Void
     let onUnavailable: () -> Void
 
     func makeUIViewController(context: Context) -> QRScannerController {
         let vc = QRScannerController()
+        vc.validator = validator
         vc.onScanned = onScanned
         vc.onUnavailable = onUnavailable
         return vc
@@ -458,6 +485,7 @@ private struct QRScannerRepresentable: UIViewControllerRepresentable {
 }
 
 private final class QRScannerController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
+    var validator: ((String) -> Bool)?
     var onScanned: ((String) -> Void)?
     var onUnavailable: (() -> Void)?
 
@@ -518,8 +546,9 @@ private final class QRScannerController: UIViewController, AVCaptureMetadataOutp
     ) {
         guard !didScan,
               let obj = metadataObjects.first as? AVMetadataMachineReadableCodeObject,
-              let raw = obj.stringValue,
-              LeverBridge.shared.isValidPairLink(raw) else { return }
+              let raw = obj.stringValue else { return }
+        let accepted = validator?(raw) ?? LeverBridge.shared.isValidPairLink(raw)
+        guard accepted else { return }
         didScan = true
         Haptics.success()
         session.stopRunning()

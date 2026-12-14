@@ -342,7 +342,35 @@ struct AutomationSchedule: Codable, Sendable, Hashable {
     var weekdays: [Int]? = nil
     var dayOfMonth: Int? = nil
     var intervalMinutes: Int? = nil
+    var afterFinish: Bool? = nil
     var expiresAt: Int64? = nil
+}
+
+struct AutomationPreRunHook: Codable, Sendable, Hashable {
+    var kind: String? = nil
+    var command: String? = nil
+    var timeoutSeconds: Int? = nil
+
+    var effectiveKind: String {
+        if let kind, !kind.isEmpty { return kind }
+        if !trimmedCommand.isEmpty { return "command" }
+        return ""
+    }
+
+    var trimmedCommand: String {
+        command?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    var isActive: Bool {
+        switch effectiveKind {
+        case "command":
+            return !trimmedCommand.isEmpty
+        case "browser_text_changed":
+            return true
+        default:
+            return false
+        }
+    }
 }
 
 struct AutomationEventSource: Codable, Sendable, Hashable {
@@ -400,11 +428,13 @@ struct AutomationInput: Codable, Sendable, Hashable {
     var destination: AutomationDestination
     var selection: AutomationSelection? = nil
     var targets: [AutomationTarget]? = nil
+    var preRunHook: AutomationPreRunHook? = nil
     var notifyPolicy: String? = nil
     var deliveryMode: String? = nil
     var memoryReview: String? = nil
     var memoryEnabled: Bool? = nil
     var sessionBound: Bool? = nil
+    var deliverToChannel: Bool? = nil
     var workItem: Bool? = nil
     var quiet: Bool? = nil
 }
@@ -426,11 +456,13 @@ struct Automation: Codable, Sendable, Hashable, Identifiable {
     var destination: AutomationDestination
     var selection: AutomationSelection? = nil
     var targets: [AutomationTarget]? = nil
+    var preRunHook: AutomationPreRunHook? = nil
     var notifyPolicy: String? = nil
     var deliveryMode: String? = nil
     var memoryReview: String? = nil
     var memoryEnabled: Bool? = nil
     var sessionBound: Bool? = nil
+    var deliverToChannel: Bool? = nil
     var workItem: Bool? = nil
     var quiet: Bool? = nil
     var enabled: Bool
@@ -447,6 +479,15 @@ struct Automation: Codable, Sendable, Hashable, Identifiable {
     var boundChats: [String: String]? = nil
     var recentRuns: [AutomationRunSummary]? = nil
 
+    var isSessionWatch: Bool {
+        sessionBound == true && destination.mode == "session" && !(destination.sessionId ?? "").isEmpty
+    }
+
+    func isExpired(at now: Date = Date()) -> Bool {
+        guard let exp = trigger.schedule?.expiresAt, exp > 0 else { return false }
+        return !enabled && TimeInterval(exp) <= now.timeIntervalSince1970
+    }
+
     var supportsMemory: Bool {
         sessionBound != true && (memoryReview ?? "").isEmpty
     }
@@ -457,9 +498,9 @@ struct Automation: Codable, Sendable, Hashable, Identifiable {
 
     var input: AutomationInput {
         AutomationInput(name: name, prompt: prompt, trigger: trigger, destination: destination, selection: selection,
-                        targets: targets, notifyPolicy: notifyPolicy, deliveryMode: deliveryMode,
+                        targets: targets, preRunHook: preRunHook, notifyPolicy: notifyPolicy, deliveryMode: deliveryMode,
                         memoryReview: memoryReview, memoryEnabled: memoryEnabled, sessionBound: sessionBound,
-                        workItem: workItem, quiet: quiet)
+                        deliverToChannel: deliverToChannel, workItem: workItem, quiet: quiet)
     }
     var effectiveTargets: [AutomationTarget] {
         if let targets, !targets.isEmpty { return targets }
@@ -534,6 +575,136 @@ struct AutomationSnapshot: Codable, Sendable, Equatable {
     var automations: [Automation]
     var runs: [AutomationRun]
     var eventTypes: [AutomationEventType]
+}
+
+struct SessionWatchSummary: Equatable, Hashable {
+    let watches: [Automation]
+    let activeCount: Int
+    let pausedCount: Int
+    let expiredCount: Int
+    let hasActive: Bool
+    let hasError: Bool
+    let isRunning: Bool
+    let primaryWatch: Automation
+    let latestRun: AutomationRun?
+    let pulseRuns: [AutomationRunSummary]
+}
+
+struct BoundSessionTarget: Equatable, Hashable {
+    let deviceId: String
+    let agentId: String
+    let chatId: String
+    let sessionId: String
+    let isTopic: Bool
+    let isPrivate: Bool
+    let title: String
+    let chatTitle: String
+}
+
+enum SessionWatchFormatting {
+    static func formatRemaining(targetSec: Int64, now: Date = Date()) -> String {
+        let diffSec = max(0, Int(round(TimeInterval(targetSec) - now.timeIntervalSince1970)))
+        if diffSec < 60 { return "\(diffSec)s" }
+        let mins = diffSec / 60
+        if mins < 60 { return "\(mins)m" }
+        let hours = mins / 60
+        let remMins = mins % 60
+        return remMins > 0 ? "\(hours)h \(remMins)m" : "\(hours)h"
+    }
+
+    static func compactStatusLabel(for summary: SessionWatchSummary, now: Date = Date()) -> String {
+        if summary.hasError {
+            return L("异常", "Error")
+        }
+        if summary.hasActive && summary.isRunning {
+            return L("巡检中", "Checking")
+        }
+        if summary.hasActive {
+            if let nextAt = summary.primaryWatch.nextAt, nextAt > 0 {
+                let rem = formatRemaining(targetSec: nextAt, now: now)
+                return L("\(rem) 后", "in \(rem)")
+            }
+            return L("盯盘中", "Watching")
+        }
+        if summary.pausedCount > 0 {
+            return L("已暂停", "Paused")
+        }
+        return L("已到期", "Expired")
+    }
+
+    static func barStatusMeta(for watch: Automation, latestRun: AutomationRun?, now: Date = Date()) -> String {
+        let remText: String? = (watch.enabled && (watch.nextAt ?? 0) > 0)
+            ? formatRemaining(targetSec: watch.nextAt!, now: now)
+            : nil
+        if watch.enabled {
+            if let latestRun, isActiveRunStatus(latestRun.status) {
+                return L("正在巡检…", "Checking…")
+            }
+            let hasError = !(watch.error ?? "").isEmpty || !(watch.sourceError ?? "").isEmpty || latestRun?.status == "failed"
+            if hasError {
+                if let remText {
+                    return L("上次异常 · \(remText) 后", "Last failed · in \(remText)")
+                }
+                return L("上次异常", "Last failed")
+            }
+            if let remText {
+                if latestRun?.status == "skipped" {
+                    return L("上次无变化 · \(remText) 后", "No change · in \(remText)")
+                }
+                if latestRun?.status == "completed" {
+                    return L("上次正常 · \(remText) 后", "Last OK · in \(remText)")
+                }
+                if let interval = watch.trigger.schedule?.intervalMinutes, interval > 0 {
+                    return L("每 \(interval)m · \(remText) 后", "Every \(interval)m · in \(remText)")
+                }
+                return L("\(remText) 后", "in \(remText)")
+            }
+            if let interval = watch.trigger.schedule?.intervalMinutes, interval > 0 {
+                return L("每 \(interval)m", "Every \(interval)m")
+            }
+            return L("盯盘中", "Watching")
+        }
+        if watch.isExpired(at: now) {
+            return L("已到期", "Expired")
+        }
+        if let exp = watch.trigger.schedule?.expiresAt, TimeInterval(exp) > now.timeIntervalSince1970 {
+            let rem = formatRemaining(targetSec: exp, now: now)
+            return L("已暂停 · 剩余 \(rem)", "Paused · ends \(rem)")
+        }
+        return L("已暂停", "Paused")
+    }
+
+    static func scheduleDetailLine(for watch: Automation, notifyPolicy: String, now: Date = Date()) -> String {
+        var parts: [String] = []
+        if let interval = watch.trigger.schedule?.intervalMinutes, interval > 0 {
+            if watch.trigger.schedule?.afterFinish == true {
+                parts.append(L("每 \(interval)m（完成后计时）", "Every \(interval)m (after finish)"))
+            } else {
+                parts.append(L("每 \(interval)m", "Every \(interval)m"))
+            }
+        }
+        if watch.enabled, let nextAt = watch.nextAt, nextAt > 0 {
+            let rem = formatRemaining(targetSec: nextAt, now: now)
+            parts.append(L("\(rem) 后下次", "next in \(rem)"))
+        } else if watch.isExpired(at: now) {
+            parts.append(L("已到期", "Expired"))
+        } else if !watch.enabled {
+            parts.append(L("已暂停", "Paused"))
+        }
+        if let exp = watch.trigger.schedule?.expiresAt, TimeInterval(exp) > now.timeIntervalSince1970 {
+            let rem = formatRemaining(targetSec: exp, now: now)
+            parts.append(L("剩余 \(rem)", "ends \(rem)"))
+        }
+        switch notifyPolicy {
+        case "actionable":
+            parts.append(L("仅异常提醒", "Actionable only"))
+        case "silent":
+            parts.append(L("静默巡检", "Silent"))
+        default:
+            parts.append(L("每次提醒", "Always notify"))
+        }
+        return parts.joined(separator: " · ")
+    }
 }
 
 // MARK: - Offline changes

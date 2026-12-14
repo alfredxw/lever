@@ -109,12 +109,49 @@ private final class BoundedLRUCache<Value> {
     }
 }
 
+enum MarkdownTableColumnAlignment: Sendable, Hashable {
+    case leading
+    case center
+    case trailing
+
+    var textAlignment: NSTextAlignment {
+        switch self {
+        case .leading: return .left
+        case .center: return .center
+        case .trailing: return .right
+        }
+    }
+}
+
+/// Pre-built synchronous GFM table payload shared across streaming (`DirectMarkdownNode`)
+/// and finalized (`InlineMarkdownBlock`) render paths so tables compute exact Frame-0
+/// column widths and row heights without multi-pass SwiftUI `@State` waterfalls.
+struct MarkdownTableData: Sendable, Equatable {
+    struct Row: Sendable {
+        let isHeader: Bool
+        let cells: [SendableAttributedString]
+    }
+
+    let key: String
+    let alignments: [MarkdownTableColumnAlignment]
+    let rows: [Row]
+    let plainFallback: String
+    let flattenedAttributed: SendableAttributedString?
+
+    var columnCount: Int { alignments.count }
+
+    static func == (lhs: MarkdownTableData, rhs: MarkdownTableData) -> Bool {
+        lhs.key == rhs.key
+    }
+}
+
 /// Pre-split synchronous Markdown AST for Frame-0 layout without Textual's multi-frame
 /// `@State` + `.onChange(initial: true)` empty-height waterfall (`StructuredText` -> `WithInlineStyle` -> `TextFragment`).
 indirect enum DirectMarkdownNode: Sendable, Equatable {
     case paragraph(assistant: AttributedString, user: AttributedString)
     case heading(level: Int, assistant: AttributedString, user: AttributedString)
     case codeBlock(language: String, code: String)
+    case table(assistant: MarkdownTableData, user: MarkdownTableData)
     case blockQuote([DirectMarkdownNode])
     case unorderedList(depth: Int, items: [[DirectMarkdownNode]])
     case orderedList(items: [OrderedItem])
@@ -172,38 +209,34 @@ struct PreparedMarkdown: MarkupParser, Sendable {
 }
 
 private enum MarkdownFastHash {
+    static let offsetBasis: UInt64 = 14_695_981_039_346_656_037
+    static let prime: UInt64 = 1_099_511_628_211
+
     static func fnv1a64(_ text: String) -> UInt64 {
-        var hash: UInt64 = 14_695_981_039_346_656_037
-        for b in text.utf8 {
-            hash ^= UInt64(b)
-            hash &*= 1_099_511_628_211
-        }
+        var hash = offsetBasis
+        combine(&hash, string: text)
         return hash
     }
-}
 
-private final class MarkdownHeightCache: @unchecked Sendable {
-    static let shared = MarkdownHeightCache()
-    private let cache = OSAllocatedUnfairLock(initialState: BoundedLRUCache<CGFloat>(countLimit: 512, totalCostLimit: 64 * 1024))
-
-    private func makeKey(text: String, isUserBubble: Bool, widthBucket: Int) -> String {
-        "\(isUserBubble ? 1 : 0)|\(widthBucket)|\(text.utf8.count)|\(MarkdownFastHash.fnv1a64(text))"
+    static func combine(_ hash: inout UInt64, byte: UInt8) {
+        hash ^= UInt64(byte)
+        hash &*= prime
     }
 
-    func height(for text: String, isUserBubble: Bool, width: CGFloat) -> CGFloat? {
-        let bucket = Int((width / 4).rounded()) * 4
-        guard bucket > 0 else { return nil }
-        return cache.withLock { $0.get(makeKey(text: text, isUserBubble: isUserBubble, widthBucket: bucket)) }
+    static func combine(_ hash: inout UInt64, int value: Int) {
+        var v = UInt64(bitPattern: Int64(value))
+        for _ in 0..<8 {
+            hash ^= (v & 0xFF)
+            hash &*= prime
+            v >>= 8
+        }
     }
 
-    func record(_ height: CGFloat, for text: String, isUserBubble: Bool, width: CGFloat) {
-        let bucket = Int((width / 4).rounded()) * 4
-        guard bucket > 0, height > 4 else { return }
-        cache.withLock { $0.set(makeKey(text: text, isUserBubble: isUserBubble, widthBucket: bucket), value: height, cost: 64) }
-    }
-
-    func clear() {
-        cache.withLock { $0.removeAll() }
+    static func combine(_ hash: inout UInt64, string: String) {
+        for b in string.utf8 {
+            hash ^= UInt64(b)
+            hash &*= prime
+        }
     }
 }
 
@@ -266,11 +299,11 @@ final class CachedMarkdownParser: @unchecked Sendable {
             st.streamingCache.removeAll()
             st.mathFormulaCache.removeAll()
         }
-        MarkdownHeightCache.shared.clear()
         MarkdownSegmentSplitter.clearCache()
         Task { @MainActor in
             InlineMarkdownBlockCache.shared.clear()
             InlineTextSizeCache.shared.clear()
+            MarkdownTableMetricsCache.shared.clear()
             InlineSelectableTextViewPool.shared.clear()
         }
     }
@@ -288,11 +321,11 @@ final class CachedMarkdownParser: @unchecked Sendable {
         }
         for t in tasksToCancel.0 { t.cancel() }
         for t in tasksToCancel.1 { t.cancel() }
-        MarkdownHeightCache.shared.clear()
         MarkdownSegmentSplitter.clearCache()
         Task { @MainActor in
             InlineMarkdownBlockCache.shared.clear()
             InlineTextSizeCache.shared.clear()
+            MarkdownTableMetricsCache.shared.clear()
             InlineSelectableTextViewPool.shared.clear()
         }
     }
@@ -506,6 +539,7 @@ final class CachedMarkdownParser: @unchecked Sendable {
                 cachePrefix: "0|p|\(sourceKey)",
                 isUserBubble: false,
                 textColor: InlineMarkdownBuilder.assistantPrimaryColor,
+                foregroundTag: "p",
                 compactSpacing: false
             )
             // Pre-build the user-bubble variant off the main thread for typical prompt lengths;
@@ -516,6 +550,7 @@ final class CachedMarkdownParser: @unchecked Sendable {
                     cachePrefix: "1|u|\(sourceKey)",
                     isUserBubble: true,
                     textColor: InlineMarkdownBuilder.userPrimaryColor,
+                    foregroundTag: "u",
                     compactSpacing: false
                 )
             }
@@ -741,16 +776,6 @@ private enum DirectMarkdownBuilder {
             if run.imageURL != nil || run.textual.attachment != nil {
                 return nil
             }
-            if let comps = run.presentationIntent?.components {
-                for comp in comps {
-                    switch comp.kind {
-                    case .table, .tableHeaderRow, .tableRow, .tableCell:
-                        return nil
-                    default:
-                        break
-                    }
-                }
-            }
         }
         let fullSlice = attributedString[attributedString.startIndex..<attributedString.endIndex]
         return extractBlocks(in: fullSlice, parent: nil, listDepth: 0, includeUserVariant: includeUserVariant)
@@ -872,6 +897,35 @@ private enum DirectMarkdownBuilder {
                 if !items.isEmpty {
                     nodes.append(.orderedList(items: items))
                 }
+
+            case .table(let columns):
+                guard let assistantTable = InlineMarkdownBuilder.buildTableData(
+                    from: slice,
+                    tableIntent: intent,
+                    columns: columns,
+                    isUserBubble: false,
+                    textColor: InlineMarkdownBuilder.assistantPrimaryColor,
+                    foregroundTag: "p",
+                    includeFlattened: false
+                ) else {
+                    return nil
+                }
+                let userTable: MarkdownTableData
+                if includeUserVariant,
+                   let builtUser = InlineMarkdownBuilder.buildTableData(
+                       from: slice,
+                       tableIntent: intent,
+                       columns: columns,
+                       isUserBubble: true,
+                       textColor: InlineMarkdownBuilder.userPrimaryColor,
+                       foregroundTag: "u",
+                       includeFlattened: false
+                   ) {
+                    userTable = builtUser
+                } else {
+                    userTable = assistantTable
+                }
+                nodes.append(.table(assistant: assistantTable, user: userTable))
 
             case .thematicBreak:
                 nodes.append(.thematicBreak)
@@ -1065,17 +1119,6 @@ private struct CodeBlockHeaderBar: View {
     }
 }
 
-private struct CodeBlockWrapDidChangeKey: EnvironmentKey {
-    static let defaultValue: (() -> Void)? = nil
-}
-
-private extension EnvironmentValues {
-    var leverCodeBlockWrapDidChange: (() -> Void)? {
-        get { self[CodeBlockWrapDidChangeKey.self] }
-        set { self[CodeBlockWrapDidChangeKey.self] = newValue }
-    }
-}
-
 private struct DirectCodeBlockCard: View, Equatable {
     let language: String
     let code: String
@@ -1229,6 +1272,15 @@ private struct DirectMarkdownBlocksView: View, Equatable {
             DirectCodeBlockCard(language: language, code: code, isUserBubble: isUserBubble)
                 .padding(.top, isFirst ? 0 : 4)
                 .padding(.bottom, isLast ? 0 : 12)
+
+        case let .table(assistant, user):
+            NativeMarkdownTableCardView(
+                table: isUserBubble ? user : assistant,
+                isUserBubble: isUserBubble
+            )
+            .equatable()
+            .padding(.top, isFirst ? 0 : 4)
+            .padding(.bottom, isLast ? 0 : 12)
 
         case let .blockQuote(children):
             HStack(alignment: .top, spacing: 10) {
@@ -1479,8 +1531,6 @@ private struct SingleChunkMarkdownView: View {
     var allowInlineSelection: Bool = true
     var forceStructuredText: Bool = false
     @State private var prepared: PreparedMarkdown?
-    @State private var containerWidth: CGFloat = 0
-    @State private var hasDynamicCodeWrap = false
     @State private var streamCoordinator = StreamingMarkdownCoordinator()
     @Environment(\.leverMarkdownMedia) private var media
     private static let emptyEmojiLoader = MarkdownMediaLoader()
@@ -1580,26 +1630,11 @@ private struct SingleChunkMarkdownView: View {
                         .equatable()
                         .modifier(StreamingFallbackEditMenuModifier(text: text, isUserBubble: isUserBubble, isStreaming: streaming))
                 } else {
-                    let reservedHeight = (!streaming && !forceStructuredText && !hasDynamicCodeWrap && containerWidth > 0)
-                        ? MarkdownHeightCache.shared.height(for: text, isUserBubble: isUserBubble, width: containerWidth)
-                        : nil
                     StructuredText(current.source, parser: current)
                         .textual.imageAttachmentLoader(media)
                         .textual.emojiAttachmentLoader(Self.emptyEmojiLoader)
                         .textual.highlighterTheme(Self.theme)
-                        .environment(\.leverCodeBlockWrapDidChange) {
-                            hasDynamicCodeWrap = true
-                        }
-                        .frame(minHeight: reservedHeight, alignment: .topLeading)
-                        .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
-                            guard !streaming && !forceStructuredText else { return }
-                            if abs(containerWidth - size.width) > 1 {
-                                containerWidth = size.width
-                            }
-                            if !hasDynamicCodeWrap && size.width > 10 && size.height > 8 {
-                                MarkdownHeightCache.shared.record(size.height, for: text, isUserBubble: isUserBubble, width: size.width)
-                            }
-                        }
+                        .fixedSize(horizontal: false, vertical: true)
                         .modifier(StreamingFallbackEditMenuModifier(text: text, isUserBubble: isUserBubble, isStreaming: streaming))
                 }
             } else {
@@ -2813,6 +2848,11 @@ enum InlineMarkdownBlock: Sendable {
         topSpacing: CGFloat,
         bottomSpacing: CGFloat
     )
+    case table(
+        table: MarkdownTableData,
+        topSpacing: CGFloat,
+        bottomSpacing: CGFloat
+    )
     case blockQuote(children: [InlineMarkdownBlock], topSpacing: CGFloat, bottomSpacing: CGFloat)
     case unorderedList(depth: Int, items: [[InlineMarkdownBlock]], bottomSpacing: CGFloat)
     case orderedList(items: [OrderedItem], bottomSpacing: CGFloat)
@@ -2892,6 +2932,7 @@ private final class InlineMarkdownBlockCache {
             cachePrefix: key,
             isUserBubble: isUserBubble,
             textColor: UIColor(foreground),
+            foregroundTag: token,
             compactSpacing: false
         )
         blockCache.set(key, value: built, cost: max(256, prepared.source.utf8.count * 6))
@@ -2964,6 +3005,11 @@ private enum InlineMarkdownBuilder {
             ? UIColor(red: 0.133, green: 0.133, blue: 0.153, alpha: 1)
             : UIColor(red: 0.941, green: 0.941, blue: 0.949, alpha: 1)
     }
+    private static let userTableBodyColor = UIColor { tc in
+        tc.userInterfaceStyle == .dark
+            ? UIColor(red: 0.067, green: 0.067, blue: 0.078, alpha: 0.90)
+            : UIColor.white.withAlphaComponent(0.90)
+    }
     private static let tertiaryColor = UIColor { tc in
         tc.userInterfaceStyle == .dark
             ? UIColor(red: 0.443, green: 0.443, blue: 0.478, alpha: 1)
@@ -2973,16 +3019,28 @@ private enum InlineMarkdownBuilder {
     private struct StyleConfig {
         let isUserBubble: Bool
         let textColor: UIColor
+        let foregroundTag: String
         let linkColor: UIColor
         let inlineCodeBg: UIColor
         let quoteColor: UIColor
+        let tableBodyColor: UIColor
 
-        init(isUserBubble: Bool, textColor: UIColor) {
+        init(isUserBubble: Bool, textColor: UIColor, foregroundTag: String = "p") {
             self.isUserBubble = isUserBubble
             self.textColor = textColor
+            self.foregroundTag = foregroundTag
             self.linkColor = isUserBubble ? userLinkColor : assistantLinkColor
             self.inlineCodeBg = isUserBubble ? userInlineCodeBg : assistantInlineCodeBg
             self.quoteColor = isUserBubble ? userQuoteColor : assistantQuoteColor
+            if isUserBubble {
+                self.tableBodyColor = (textColor === InlineMarkdownBuilder.userPrimaryColor)
+                    ? InlineMarkdownBuilder.userTableBodyColor
+                    : textColor.withAlphaComponent(0.90)
+            } else {
+                self.tableBodyColor = (textColor === InlineMarkdownBuilder.assistantPrimaryColor)
+                    ? InlineMarkdownBuilder.assistantQuoteColor
+                    : textColor.withAlphaComponent(0.90)
+            }
         }
     }
 
@@ -3004,11 +3062,12 @@ private enum InlineMarkdownBuilder {
         cachePrefix: String,
         isUserBubble: Bool,
         textColor: UIColor,
+        foregroundTag: String = "p",
         compactSpacing: Bool
     ) -> [InlineMarkdownBlock] {
         guard !source.runs.isEmpty else { return [] }
         let fullSlice = source[source.startIndex..<source.endIndex]
-        let config = StyleConfig(isUserBubble: isUserBubble, textColor: textColor)
+        let config = StyleConfig(isUserBubble: isUserBubble, textColor: textColor, foregroundTag: foregroundTag)
         var counter = 0
         return extractBlocks(
             in: fullSlice,
@@ -3019,6 +3078,217 @@ private enum InlineMarkdownBuilder {
             cachePrefix: cachePrefix,
             counter: &counter
         )
+    }
+
+    nonisolated static func buildTableData(
+        from slice: AttributedSubstring,
+        tableIntent: PresentationIntent.IntentType?,
+        columns: [PresentationIntent.TableColumn],
+        isUserBubble: Bool,
+        textColor: UIColor,
+        foregroundTag: String,
+        includeFlattened: Bool
+    ) -> MarkdownTableData? {
+        guard !containsStructuredOnlyContent(slice) else { return nil }
+        let rowGroups = DirectMarkdownBuilder.splitBlockRuns(in: slice, parent: tableIntent)
+        guard !rowGroups.isEmpty else { return nil }
+
+        struct ParsedRow {
+            let isHeader: Bool
+            let cells: [(colIndex: Int, slice: AttributedSubstring)]
+        }
+
+        var parsedRows: [ParsedRow] = []
+        parsedRows.reserveCapacity(rowGroups.count)
+        var columnCount = columns.count
+
+        for (rowIntent, rowRange) in rowGroups {
+            let isHeader: Bool = {
+                if case .tableHeaderRow = rowIntent?.kind { return true }
+                return false
+            }()
+            let rowSlice = slice[rowRange]
+            let cellGroups = DirectMarkdownBuilder.splitBlockRuns(in: rowSlice, parent: rowIntent)
+            var rowCells: [(colIndex: Int, slice: AttributedSubstring)] = []
+            rowCells.reserveCapacity(cellGroups.count)
+            var fallbackCol = 0
+            for (cellIntent, cellRange) in cellGroups {
+                let colIndex: Int
+                if case .tableCell(let idx) = cellIntent?.kind, idx >= 0 {
+                    colIndex = idx
+                } else {
+                    colIndex = fallbackCol
+                }
+                fallbackCol = colIndex + 1
+                columnCount = max(columnCount, colIndex + 1)
+                rowCells.append((colIndex: colIndex, slice: rowSlice[cellRange]))
+            }
+            parsedRows.append(ParsedRow(isHeader: isHeader, cells: rowCells))
+        }
+
+        guard columnCount > 0, !parsedRows.isEmpty else { return nil }
+
+        var alignments: [MarkdownTableColumnAlignment] = []
+        alignments.reserveCapacity(columnCount)
+        for col in 0..<columnCount {
+            if col < columns.count {
+                switch columns[col].alignment {
+                case .left: alignments.append(.leading)
+                case .center: alignments.append(.center)
+                case .right: alignments.append(.trailing)
+                @unknown default: alignments.append(.leading)
+                }
+            } else {
+                alignments.append(.leading)
+            }
+        }
+
+        let config = StyleConfig(isUserBubble: isUserBubble, textColor: textColor, foregroundTag: foregroundTag)
+        let cellStyles: [NSParagraphStyle] = alignments.map { align in
+            let style = NSMutableParagraphStyle()
+            style.lineSpacing = 12.5 * 0.24
+            style.alignment = align.textAlignment
+            style.lineBreakMode = .byWordWrapping
+            return style
+        }
+        let emptyCell = SendableAttributedString(NSAttributedString())
+
+        var hash = MarkdownFastHash.offsetBasis
+        MarkdownFastHash.combine(&hash, byte: isUserBubble ? 1 : 0)
+        MarkdownFastHash.combine(&hash, string: foregroundTag)
+        MarkdownFastHash.combine(&hash, int: columnCount)
+        MarkdownFastHash.combine(&hash, int: parsedRows.count)
+        for align in alignments {
+            switch align {
+            case .leading: MarkdownFastHash.combine(&hash, byte: 0)
+            case .center: MarkdownFastHash.combine(&hash, byte: 1)
+            case .trailing: MarkdownFastHash.combine(&hash, byte: 2)
+            }
+        }
+
+        var rows: [MarkdownTableData.Row] = []
+        rows.reserveCapacity(parsedRows.count)
+        var plainLines: [String] = []
+        plainLines.reserveCapacity(parsedRows.count)
+        let flattened = includeFlattened ? NSMutableAttributedString() : nil
+
+        for parsedRow in parsedRows {
+            MarkdownFastHash.combine(&hash, byte: parsedRow.isHeader ? 0x11 : 0x10)
+            var cells = Array(repeating: emptyCell, count: columnCount)
+            var plainCells = Array(repeating: "", count: columnCount)
+            let cellColor = parsedRow.isHeader ? config.textColor : config.tableBodyColor
+            let cellWeight: UIFont.Weight = parsedRow.isHeader ? .semibold : .regular
+
+            let flatStyle: NSMutableParagraphStyle?
+            if let flattened {
+                appendNewlineIfNeeded(to: flattened)
+                let style = NSMutableParagraphStyle()
+                style.lineSpacing = 13.5 * 0.24
+                style.paragraphSpacing = parsedRow.isHeader ? 6 : 4
+                flatStyle = style
+            } else {
+                flatStyle = nil
+            }
+
+            var cellSlicesByCol: [AttributedSubstring?] = Array(repeating: nil, count: columnCount)
+            for entry in parsedRow.cells where entry.colIndex >= 0 && entry.colIndex < columnCount {
+                cellSlicesByCol[entry.colIndex] = entry.slice
+            }
+
+            for col in 0..<columnCount {
+                MarkdownFastHash.combine(&hash, byte: 0x1F)
+                if let cellSlice = cellSlicesByCol[col] {
+                    for run in cellSlice.runs {
+                        let chunk = String(cellSlice[run.range].characters)
+                        MarkdownFastHash.combine(&hash, string: chunk)
+                        MarkdownFastHash.combine(&hash, int: Int(run.inlinePresentationIntent?.rawValue ?? 0))
+                        if let link = run.link {
+                            MarkdownFastHash.combine(&hash, byte: 0x1E)
+                            MarkdownFastHash.combine(&hash, string: link.absoluteString)
+                        }
+                    }
+
+                    let cellBuffer = NSMutableAttributedString()
+                    appendInline(
+                        cellSlice,
+                        into: cellBuffer,
+                        baseSize: 12.5,
+                        baseWeight: cellWeight,
+                        defaultColor: cellColor,
+                        paragraphStyle: cellStyles[col],
+                        config: config,
+                        includeAttachmentDescriptions: false,
+                        monospacedDigits: true,
+                        linkAttributeKey: MarkdownTableLinkAttributeKey
+                    )
+                    trimTrailingNewlines(in: cellBuffer)
+                    if cellBuffer.length > 0 {
+                        cells[col] = SendableAttributedString(NSAttributedString(attributedString: cellBuffer))
+                        plainCells[col] = cellBuffer.string
+                    }
+                }
+
+                if let flattened, let flatStyle {
+                    if col > 0 {
+                        flattened.append(
+                            NSAttributedString(
+                                string: "  |  ",
+                                attributes: [
+                                    .font: UIFont.systemFont(ofSize: 13.5, weight: .regular),
+                                    .foregroundColor: config.isUserBubble ? config.quoteColor : tertiaryColor,
+                                    .paragraphStyle: flatStyle,
+                                ]
+                            )
+                        )
+                    }
+                    if let cellSlice = cellSlicesByCol[col] {
+                        appendInline(
+                            cellSlice,
+                            into: flattened,
+                            baseSize: 13.5,
+                            baseWeight: parsedRow.isHeader ? .semibold : .regular,
+                            defaultColor: config.textColor,
+                            paragraphStyle: flatStyle,
+                            config: config,
+                            includeAttachmentDescriptions: true
+                        )
+                    }
+                }
+            }
+
+            rows.append(MarkdownTableData.Row(isHeader: parsedRow.isHeader, cells: cells))
+            plainLines.append(plainCells.joined(separator: " | "))
+        }
+
+        let flattenedSnapshot: SendableAttributedString?
+        if let flattened {
+            zeroTrailingParagraphSpacing(in: flattened)
+            flattenedSnapshot = flattened.length > 0
+                ? SendableAttributedString(NSAttributedString(attributedString: flattened))
+                : nil
+        } else {
+            flattenedSnapshot = nil
+        }
+
+        let key = "tbl|\(isUserBubble ? 1 : 0)|\(foregroundTag)|\(parsedRows.count)x\(columnCount)|\(hash)"
+        return MarkdownTableData(
+            key: key,
+            alignments: alignments,
+            rows: rows,
+            plainFallback: plainLines.joined(separator: "\n"),
+            flattenedAttributed: flattenedSnapshot
+        )
+    }
+
+    private static func trimTrailingNewlines(in output: NSMutableAttributedString) {
+        while output.length > 0 {
+            let lastChar = output.mutableString.character(at: output.length - 1)
+            if lastChar == 0x0A || lastChar == 0x0D {
+                output.deleteCharacters(in: NSRange(location: output.length - 1, length: 1))
+            } else {
+                break
+            }
+        }
     }
 
     /// Flattens a single `.structuredFallback` block (table, math, image) into styled selectable
@@ -3067,16 +3337,6 @@ private enum InlineMarkdownBuilder {
         for run in slice.runs {
             if run.imageURL != nil || run.textual.attachment != nil {
                 return true
-            }
-            if let comps = run.presentationIntent?.components {
-                for comp in comps {
-                    switch comp.kind {
-                    case .table, .tableHeaderRow, .tableRow, .tableCell:
-                        return true
-                    default:
-                        break
-                    }
-                }
             }
         }
         return false
@@ -3366,7 +3626,11 @@ private enum InlineMarkdownBuilder {
                         )
                     )
                 } else {
-                    let quoteConfig = StyleConfig(isUserBubble: config.isUserBubble, textColor: config.quoteColor)
+                    let quoteConfig = StyleConfig(
+                        isUserBubble: config.isUserBubble,
+                        textColor: config.quoteColor,
+                        foregroundTag: "\(config.foregroundTag)q"
+                    )
                     let children = extractBlocks(
                         in: slice,
                         parent: intent,
@@ -3379,6 +3643,32 @@ private enum InlineMarkdownBuilder {
                     if !children.isEmpty {
                         blocks.append(.blockQuote(children: children, topSpacing: top, bottomSpacing: bottom))
                     }
+                }
+
+            case .table(let columns):
+                flushBuffer(isFinal: false)
+                let top: CGFloat = isFirst ? 0 : 4
+                let bottom: CGFloat = isLast ? 0 : 12
+                if let tableData = buildTableData(
+                    from: slice,
+                    tableIntent: intent,
+                    columns: columns,
+                    isUserBubble: config.isUserBubble,
+                    textColor: config.textColor,
+                    foregroundTag: config.foregroundTag,
+                    includeFlattened: true
+                ) {
+                    blocks.append(.table(table: tableData, topSpacing: top, bottomSpacing: bottom))
+                } else {
+                    blocks.append(
+                        makeStructuredFallback(
+                            slice: slice,
+                            cachePrefix: cachePrefix,
+                            counter: &counter,
+                            topSpacing: top,
+                            bottomSpacing: bottom
+                        )
+                    )
                 }
 
             case .thematicBreak:
@@ -3444,11 +3734,14 @@ private enum InlineMarkdownBuilder {
         size: CGFloat,
         weight: UIFont.Weight,
         monospaced: Bool,
-        italic: Bool
+        italic: Bool,
+        monospacedDigits: Bool = false
     ) -> UIFont {
         let base: UIFont = monospaced
             ? .monospacedSystemFont(ofSize: size, weight: weight)
-            : .systemFont(ofSize: size, weight: weight)
+            : (monospacedDigits
+                ? .monospacedDigitSystemFont(ofSize: size, weight: weight)
+                : .systemFont(ofSize: size, weight: weight))
         guard italic else { return base }
         var traits = base.fontDescriptor.symbolicTraits
         traits.insert(.traitItalic)
@@ -3825,7 +4118,9 @@ private enum InlineMarkdownBuilder {
         defaultColor: UIColor,
         paragraphStyle: NSParagraphStyle,
         config: StyleConfig,
-        includeAttachmentDescriptions: Bool
+        includeAttachmentDescriptions: Bool,
+        monospacedDigits: Bool = false,
+        linkAttributeKey: NSAttributedString.Key = .link
     ) {
         for run in slice.runs {
             let chunk: String
@@ -3861,10 +4156,16 @@ private enum InlineMarkdownBuilder {
                 }
             }
 
-            attrs[.font] = makeFont(size: size, weight: weight, monospaced: isMonospaced, italic: isItalic)
+            attrs[.font] = makeFont(
+                size: size,
+                weight: weight,
+                monospaced: isMonospaced,
+                italic: isItalic,
+                monospacedDigits: monospacedDigits
+            )
 
             if let url = run.link {
-                attrs[.link] = url
+                attrs[linkAttributeKey] = url
                 attrs[.foregroundColor] = config.linkColor
             }
 
@@ -4748,6 +5049,15 @@ private struct InlineSelectableMarkdownBlocksView: View, Equatable {
             .padding(.top, topSpacing)
             .padding(.bottom, bottomSpacing)
 
+        case let .table(table, topSpacing, bottomSpacing):
+            InlineSelectableTableBlockView(
+                table: table,
+                isUserBubble: isUserBubble,
+                foreground: foreground
+            )
+            .padding(.top, topSpacing)
+            .padding(.bottom, bottomSpacing)
+
         case let .blockQuote(children, topSpacing, bottomSpacing):
             let quoteFg = isUserBubble ? LeverTheme.userBubbleInk.opacity(0.86) : LeverTheme.inkSecondary
             HStack(alignment: .top, spacing: 10) {
@@ -4847,9 +5157,699 @@ private struct InlineSelectableMarkdownBlocksView: View, Equatable {
     }
 }
 
-/// Renders non-text blocks (GFM tables, LaTeX math, inline images) via `Textual.StructuredText`,
-/// switching that single block in-place into a native `UITextView` if the user chooses `自由选择`
-/// or `全选` from its stationary long-press menu — with no modal sheet.
+// MARK: - Synchronous Frame-0 Native GFM Table Renderer
+
+/// Custom attribute key used on native table canvas cells so `NSLayoutManager` draws crisp
+/// Lever-blue links without TextKit 1's automatic `.link` underline while still preserving
+/// exact URL hit-testing on tap.
+private let MarkdownTableLinkAttributeKey = NSAttributedString.Key("LeverMarkdownTableLinkURL")
+
+private struct MarkdownTableMetrics {
+    let containerWidth: CGFloat
+    let contentWidth: CGFloat
+    let totalHeight: CGFloat
+    let colWidths: [CGFloat]
+    let colOrigins: [CGFloat]
+    let rowHeights: [CGFloat]
+    let rowOrigins: [CGFloat]
+    let cellTextSizes: [[CGSize]]
+    let expandToContainer: Bool
+
+    static let empty = MarkdownTableMetrics(
+        containerWidth: 0,
+        contentWidth: 0,
+        totalHeight: 0,
+        colWidths: [],
+        colOrigins: [],
+        rowHeights: [],
+        rowOrigins: [],
+        cellTextSizes: [],
+        expandToContainer: false
+    )
+}
+
+@MainActor
+private final class MarkdownTableMetricsCache {
+    static let shared = MarkdownTableMetricsCache()
+    private let cache = BoundedLRUCache<MarkdownTableMetrics>(countLimit: 400, totalCostLimit: 256 * 1024)
+
+    private init() {}
+
+    func metrics(for key: String) -> MarkdownTableMetrics? {
+        cache.get(key)
+    }
+
+    func record(_ metrics: MarkdownTableMetrics, for key: String) {
+        let cellCount = metrics.rowHeights.count * metrics.colWidths.count
+        cache.set(key, value: metrics, cost: max(128, cellCount * 24))
+    }
+
+    func clear() {
+        cache.removeAll()
+    }
+}
+
+/// Computes, draws, and hit-tests GFM tables with a single shared TextKit 1 layout engine so
+/// Frame-0 `sizeThatFits`, `UIView.draw(_:)`, and link tap hit-testing match to the sub-pixel.
+@MainActor
+private enum MarkdownTableMetricsEngine {
+    static let borderInset: CGFloat = 0.5
+    static let dividerWidth: CGFloat = 0.5
+    static let cellPaddingH: CGFloat = 10
+    static let cellPaddingV: CGFloat = 8
+    static let minColumnWidth: CGFloat = 44
+    static let fallbackContainerWidth: CGFloat = 326
+    private static let minRowHeight: CGFloat = ceil(UIFont.systemFont(ofSize: 12.5).lineHeight) + cellPaddingV * 2
+
+    private static let scratchStorage = NSTextStorage()
+    private static let scratchLayoutManager: NSLayoutManager = {
+        let lm = NSLayoutManager()
+        let container = NSTextContainer(size: CGSize(width: 0, height: CGFloat.greatestFiniteMagnitude))
+        container.lineFragmentPadding = 0
+        container.lineBreakMode = .byWordWrapping
+        lm.addTextContainer(container)
+        scratchStorage.addLayoutManager(lm)
+        return lm
+    }()
+    private static var scratchContainer: NSTextContainer {
+        scratchLayoutManager.textContainers[0]
+    }
+
+    static func metrics(
+        for table: MarkdownTableData,
+        containerWidth: CGFloat,
+        expandToContainer: Bool
+    ) -> MarkdownTableMetrics {
+        let colCount = table.columnCount
+        let rowCount = table.rows.count
+        guard colCount > 0, rowCount > 0 else { return .empty }
+
+        let effectiveContainer = containerWidth > 1 ? containerWidth : fallbackContainerWidth
+        let widthBucket = Int((effectiveContainer * 2).rounded())
+        let cacheKey = "\(table.key)|\(expandToContainer ? 1 : 0)|w\(widthBucket)"
+        if let hit = MarkdownTableMetricsCache.shared.metrics(for: cacheKey) {
+            return hit
+        }
+
+        let innerAvailable = max(minColumnWidth, effectiveContainer - borderInset * 2)
+        let baseMaxCol = min(max(effectiveContainer * 0.65, 210), 280)
+        let maxColWidth = colCount == 1 ? max(baseMaxCol, innerAvailable) : baseMaxCol
+
+        var idealWidths = Array(repeating: minColumnWidth, count: colCount)
+        for row in table.rows {
+            let limit = min(colCount, row.cells.count)
+            for col in 0..<limit {
+                let attr = row.cells[col].value
+                guard attr.length > 0 else { continue }
+                let textW = measureUnboundedWidth(attr)
+                idealWidths[col] = max(idealWidths[col], textW + cellPaddingH * 2)
+            }
+        }
+
+        var colWidths = idealWidths.map { min(max($0, minColumnWidth), maxColWidth) }
+        let dividersH = CGFloat(max(0, colCount - 1)) * dividerWidth
+        let targetInnerWidth = max(0, effectiveContainer - borderInset * 2 - dividersH)
+
+        if expandToContainer {
+            let currentSum = colWidths.reduce(0, +)
+            var extra = targetInnerWidth - currentSum
+            if extra > 0.5 {
+                // First give extra space to columns clamped below their natural width so fewer lines wrap.
+                let unmetNeeds = (0..<colCount).map { max(0, idealWidths[$0] - colWidths[$0]) }
+                let totalUnmet = unmetNeeds.reduce(0, +)
+                if totalUnmet > 0.5 {
+                    let grant = min(extra, totalUnmet)
+                    for col in 0..<colCount where unmetNeeds[col] > 0 {
+                        colWidths[col] += grant * (unmetNeeds[col] / totalUnmet)
+                    }
+                    extra -= grant
+                }
+                if extra > 0.5 {
+                    let updatedSum = colWidths.reduce(0, +)
+                    if updatedSum > 0 {
+                        for col in 0..<colCount {
+                            colWidths[col] += extra * (colWidths[col] / updatedSum)
+                        }
+                    }
+                }
+            }
+        }
+
+        for col in 0..<colCount {
+            colWidths[col] = floor(colWidths[col] * 2) / 2
+        }
+        if expandToContainer {
+            let roundedSum = colWidths.reduce(0, +)
+            let remainder = targetInnerWidth - roundedSum
+            if abs(remainder) > 0.01 && remainder > 0 {
+                colWidths[colCount - 1] += remainder
+            }
+        }
+
+        var colOrigins: [CGFloat] = []
+        colOrigins.reserveCapacity(colCount)
+        var cursorX = borderInset
+        for col in 0..<colCount {
+            colOrigins.append(cursorX)
+            cursorX += colWidths[col] + (col + 1 < colCount ? dividerWidth : 0)
+        }
+        let contentWidth = max(
+            expandToContainer ? effectiveContainer : 0,
+            ceil((cursorX + borderInset) * 2) / 2
+        )
+
+        var rowHeights: [CGFloat] = []
+        rowHeights.reserveCapacity(rowCount)
+        var cellTextSizes: [[CGSize]] = []
+        cellTextSizes.reserveCapacity(rowCount)
+
+        for row in table.rows {
+            var rowH = minRowHeight
+            var sizes = Array(repeating: CGSize.zero, count: colCount)
+            let limit = min(colCount, row.cells.count)
+            for col in 0..<limit {
+                let attr = row.cells[col].value
+                guard attr.length > 0 else { continue }
+                let availableTextW = max(1, colWidths[col] - cellPaddingH * 2)
+                let size = measureWrappedSize(attr, maxWidth: availableTextW)
+                sizes[col] = size
+                rowH = max(rowH, size.height + cellPaddingV * 2)
+            }
+            rowHeights.append(ceil(rowH))
+            cellTextSizes.append(sizes)
+        }
+
+        var rowOrigins: [CGFloat] = []
+        rowOrigins.reserveCapacity(rowCount)
+        var cursorY = borderInset
+        for row in 0..<rowCount {
+            rowOrigins.append(cursorY)
+            cursorY += rowHeights[row] + (row + 1 < rowCount ? dividerWidth : 0)
+        }
+        let totalHeight = ceil(cursorY + borderInset)
+
+        let result = MarkdownTableMetrics(
+            containerWidth: effectiveContainer,
+            contentWidth: contentWidth,
+            totalHeight: totalHeight,
+            colWidths: colWidths,
+            colOrigins: colOrigins,
+            rowHeights: rowHeights,
+            rowOrigins: rowOrigins,
+            cellTextSizes: cellTextSizes,
+            expandToContainer: expandToContainer
+        )
+        MarkdownTableMetricsCache.shared.record(result, for: cacheKey)
+        return result
+    }
+
+    private static func measureUnboundedWidth(_ attr: NSAttributedString) -> CGFloat {
+        guard attr.length > 0 else { return 0 }
+        scratchStorage.setAttributedString(attr)
+        scratchContainer.size = CGSize(width: CGFloat(100_000), height: CGFloat.greatestFiniteMagnitude)
+        scratchLayoutManager.ensureLayout(for: scratchContainer)
+        let glyphCount = scratchLayoutManager.numberOfGlyphs
+        guard glyphCount > 0 else { return 0 }
+        var maxWidth: CGFloat = 0
+        var glyphIndex = 0
+        while glyphIndex < glyphCount {
+            var lineRange = NSRange()
+            let lineUsed = scratchLayoutManager.lineFragmentUsedRect(forGlyphAt: glyphIndex, effectiveRange: &lineRange)
+            maxWidth = max(maxWidth, lineUsed.width)
+            let next = NSMaxRange(lineRange)
+            guard next > glyphIndex else { break }
+            glyphIndex = next
+        }
+        return ceil(maxWidth + 0.5)
+    }
+
+    private static func measureWrappedSize(_ attr: NSAttributedString, maxWidth: CGFloat) -> CGSize {
+        guard attr.length > 0 else { return .zero }
+        scratchStorage.setAttributedString(attr)
+        scratchContainer.size = CGSize(width: max(1, maxWidth), height: .greatestFiniteMagnitude)
+        scratchLayoutManager.ensureLayout(for: scratchContainer)
+        let used = scratchLayoutManager.usedRect(for: scratchContainer)
+        return CGSize(width: min(maxWidth, ceil(used.width + 0.5)), height: ceil(used.height))
+    }
+
+    static func drawText(_ attr: NSAttributedString, in textRect: CGRect, textSize: CGSize) {
+        guard attr.length > 0, textRect.width > 0.5, textRect.height > 0.5 else { return }
+        scratchStorage.setAttributedString(attr)
+        scratchContainer.size = CGSize(width: textRect.width, height: .greatestFiniteMagnitude)
+        scratchLayoutManager.ensureLayout(for: scratchContainer)
+        let glyphRange = scratchLayoutManager.glyphRange(for: scratchContainer)
+        guard glyphRange.length > 0 else { return }
+        let drawY = textRect.minY + max(0, floor((textRect.height - textSize.height) * 0.5))
+        let origin = CGPoint(x: textRect.minX, y: drawY)
+        scratchLayoutManager.drawBackground(forGlyphRange: glyphRange, at: origin)
+        scratchLayoutManager.drawGlyphs(forGlyphRange: glyphRange, at: origin)
+    }
+
+    static func linkURL(
+        in attr: NSAttributedString,
+        at point: CGPoint,
+        textRect: CGRect,
+        textSize: CGSize
+    ) -> URL? {
+        guard attr.length > 0, textRect.width > 0.5, textRect.height > 0.5 else { return nil }
+        let drawY = textRect.minY + max(0, floor((textRect.height - textSize.height) * 0.5))
+        let localPoint = CGPoint(x: point.x - textRect.minX, y: point.y - drawY)
+        guard localPoint.x >= -2, localPoint.x <= textRect.width + 2,
+              localPoint.y >= -2, localPoint.y <= textSize.height + 2 else {
+            return nil
+        }
+
+        scratchStorage.setAttributedString(attr)
+        scratchContainer.size = CGSize(width: textRect.width, height: .greatestFiniteMagnitude)
+        scratchLayoutManager.ensureLayout(for: scratchContainer)
+        let glyphCount = scratchLayoutManager.numberOfGlyphs
+        guard glyphCount > 0 else { return nil }
+
+        var fraction: CGFloat = 0
+        let glyphIndex = scratchLayoutManager.glyphIndex(
+            for: localPoint,
+            in: scratchContainer,
+            fractionOfDistanceThroughGlyph: &fraction
+        )
+        guard glyphIndex < glyphCount else { return nil }
+        let glyphRect = scratchLayoutManager.boundingRect(
+            forGlyphRange: NSRange(location: glyphIndex, length: 1),
+            in: scratchContainer
+        )
+        guard glyphRect.insetBy(dx: -4, dy: -4).contains(localPoint) else { return nil }
+        let charIndex = scratchLayoutManager.characterIndexForGlyph(at: glyphIndex)
+        guard charIndex < attr.length else { return nil }
+        return (attr.attribute(MarkdownTableLinkAttributeKey, at: charIndex, effectiveRange: nil) as? URL)
+            ?? (attr.attribute(.link, at: charIndex, effectiveRange: nil) as? URL)
+    }
+}
+
+@MainActor
+private final class NativeMarkdownTableCanvasView: UIView {
+    private var table: MarkdownTableData?
+    private var metrics: MarkdownTableMetrics = .empty
+    private var isUserBubble = false
+    var onOpenURL: ((URL) -> Void)?
+
+    private static let assistantBgColor = UIColor(LeverTheme.surface)
+    private static let assistantHeaderBgColor = UIColor(LeverTheme.surfaceInset)
+    private static let assistantDividerColor = UIColor(LeverTheme.hairline)
+    private static let userBgColor = UIColor(LeverTheme.userBubbleTableBg)
+    private static let userHeaderBgColor = UIColor(LeverTheme.userBubbleTableHeader)
+    private static let userDividerColor = UIColor(LeverTheme.userBubbleTableDivider)
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isOpaque = false
+        contentMode = .redraw
+
+        let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
+        tap.cancelsTouchesInView = false
+        tap.delaysTouchesBegan = false
+        addGestureRecognizer(tap)
+
+        registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: NativeMarkdownTableCanvasView, _) in
+            self.setNeedsDisplay()
+        }
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func update(table: MarkdownTableData, metrics: MarkdownTableMetrics, isUserBubble: Bool) {
+        self.table = table
+        self.metrics = metrics
+        self.isUserBubble = isUserBubble
+        setNeedsDisplay()
+    }
+
+    override func draw(_ rect: CGRect) {
+        guard let table, let ctx = UIGraphicsGetCurrentContext() else { return }
+        let rowCount = min(table.rows.count, metrics.rowOrigins.count)
+        let colCount = min(table.columnCount, metrics.colOrigins.count)
+        guard rowCount > 0, colCount > 0 else { return }
+
+        let bgColor = (isUserBubble ? Self.userBgColor : Self.assistantBgColor)
+            .resolvedColor(with: traitCollection)
+        let headerBgColor = (isUserBubble ? Self.userHeaderBgColor : Self.assistantHeaderBgColor)
+            .resolvedColor(with: traitCollection)
+        let dividerColor = (isUserBubble ? Self.userDividerColor : Self.assistantDividerColor)
+            .resolvedColor(with: traitCollection)
+
+        ctx.setFillColor(bgColor.cgColor)
+        ctx.fill(rect)
+
+        for row in 0..<rowCount where table.rows[row].isHeader {
+            let rowTop = row == 0 ? 0 : metrics.rowOrigins[row]
+            let rowBottom = metrics.rowOrigins[row] + metrics.rowHeights[row]
+            let headerRect = CGRect(x: 0, y: rowTop, width: bounds.width, height: rowBottom - rowTop)
+            if headerRect.intersects(rect) {
+                ctx.setFillColor(headerBgColor.cgColor)
+                ctx.fill(headerRect)
+            }
+        }
+
+        ctx.setFillColor(dividerColor.cgColor)
+        let divW = MarkdownTableMetricsEngine.dividerWidth
+        for row in 0..<(rowCount - 1) {
+            let y = metrics.rowOrigins[row] + metrics.rowHeights[row]
+            let line = CGRect(x: 0, y: y, width: bounds.width, height: divW)
+            if line.intersects(rect) {
+                ctx.fill(line)
+            }
+        }
+        for col in 0..<(colCount - 1) {
+            let x = metrics.colOrigins[col] + metrics.colWidths[col]
+            let line = CGRect(x: x, y: 0, width: divW, height: bounds.height)
+            if line.intersects(rect) {
+                ctx.fill(line)
+            }
+        }
+
+        let padH = MarkdownTableMetricsEngine.cellPaddingH
+        let padV = MarkdownTableMetricsEngine.cellPaddingV
+        for row in 0..<rowCount {
+            let rowY = metrics.rowOrigins[row]
+            let rowH = metrics.rowHeights[row]
+            guard rowY + rowH >= rect.minY, rowY <= rect.maxY else { continue }
+            let rowData = table.rows[row]
+            let rowTextSizes = metrics.cellTextSizes[row]
+            let limit = min(colCount, rowData.cells.count)
+            for col in 0..<limit {
+                let colX = metrics.colOrigins[col]
+                let colW = metrics.colWidths[col]
+                guard colX + colW >= rect.minX, colX <= rect.maxX else { continue }
+                let attr = rowData.cells[col].value
+                guard attr.length > 0 else { continue }
+                let textRect = CGRect(
+                    x: colX + padH,
+                    y: rowY + padV,
+                    width: max(0, colW - padH * 2),
+                    height: max(0, rowH - padV * 2)
+                )
+                MarkdownTableMetricsEngine.drawText(attr, in: textRect, textSize: rowTextSizes[col])
+            }
+        }
+    }
+
+    @objc private func handleTap(_ gesture: UITapGestureRecognizer) {
+        guard gesture.state == .ended, let table, let onOpenURL else { return }
+        let point = gesture.location(in: self)
+        guard let row = indexContaining(point.y, origins: metrics.rowOrigins, sizes: metrics.rowHeights),
+              let col = indexContaining(point.x, origins: metrics.colOrigins, sizes: metrics.colWidths),
+              row < table.rows.count,
+              col < table.rows[row].cells.count else {
+            return
+        }
+        let attr = table.rows[row].cells[col].value
+        guard attr.length > 0 else { return }
+        let padH = MarkdownTableMetricsEngine.cellPaddingH
+        let padV = MarkdownTableMetricsEngine.cellPaddingV
+        let textRect = CGRect(
+            x: metrics.colOrigins[col] + padH,
+            y: metrics.rowOrigins[row] + padV,
+            width: max(0, metrics.colWidths[col] - padH * 2),
+            height: max(0, metrics.rowHeights[row] - padV * 2)
+        )
+        if let url = MarkdownTableMetricsEngine.linkURL(
+            in: attr,
+            at: point,
+            textRect: textRect,
+            textSize: metrics.cellTextSizes[row][col]
+        ) {
+            onOpenURL(url)
+        }
+    }
+
+    private func indexContaining(_ coord: CGFloat, origins: [CGFloat], sizes: [CGFloat]) -> Int? {
+        for i in 0..<min(origins.count, sizes.count) {
+            if coord >= origins[i] && coord <= origins[i] + sizes[i] {
+                return i
+            }
+        }
+        return nil
+    }
+}
+
+@MainActor
+private final class NativeMarkdownTableHostScrollView: UIScrollView {
+    private let canvasView = NativeMarkdownTableCanvasView(frame: .zero)
+    private var table: MarkdownTableData?
+    private var isUserBubble = false
+    private var lastAppliedKey = ""
+    private var lastAppliedWidthBucket = -1
+    private var lastAppliedUserBubble = false
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isOpaque = false
+        showsVerticalScrollIndicator = false
+        showsHorizontalScrollIndicator = true
+        alwaysBounceVertical = false
+        alwaysBounceHorizontal = false
+        isDirectionalLockEnabled = true
+        contentInsetAdjustmentBehavior = .never
+        clipsToBounds = true
+        addSubview(canvasView)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func configure(table: MarkdownTableData, isUserBubble: Bool, onOpenURL: @escaping (URL) -> Void) {
+        canvasView.onOpenURL = onOpenURL
+        let keyChanged = (self.table?.key != table.key)
+        let themeChanged = (self.isUserBubble != isUserBubble)
+        self.table = table
+        self.isUserBubble = isUserBubble
+        if keyChanged {
+            contentOffset = .zero
+        }
+        if keyChanged || themeChanged {
+            lastAppliedKey = ""
+            if bounds.width > 1 {
+                applyLayout(forWidth: bounds.width)
+            }
+        }
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        guard bounds.width > 1 else { return }
+        applyLayout(forWidth: bounds.width)
+    }
+
+    private func applyLayout(forWidth width: CGFloat) {
+        guard let table else { return }
+        let bucket = Int((width * 2).rounded())
+        if lastAppliedKey == table.key,
+           lastAppliedWidthBucket == bucket,
+           lastAppliedUserBubble == isUserBubble {
+            return
+        }
+        lastAppliedKey = table.key
+        lastAppliedWidthBucket = bucket
+        lastAppliedUserBubble = isUserBubble
+
+        let metrics = MarkdownTableMetricsEngine.metrics(
+            for: table,
+            containerWidth: width,
+            expandToContainer: !isUserBubble
+        )
+        let targetSize = CGSize(width: metrics.contentWidth, height: metrics.totalHeight)
+        if canvasView.frame.size != targetSize || canvasView.frame.origin != .zero {
+            canvasView.frame = CGRect(origin: .zero, size: targetSize)
+        }
+        if contentSize != targetSize {
+            contentSize = targetSize
+        }
+        let scrollable = metrics.contentWidth > width + 0.5
+        if isScrollEnabled != scrollable {
+            isScrollEnabled = scrollable
+        }
+        if bounces != scrollable {
+            bounces = scrollable
+        }
+        canvasView.update(table: table, metrics: metrics, isUserBubble: isUserBubble)
+    }
+}
+
+private struct NativeMarkdownTableScrollView: UIViewRepresentable {
+    let table: MarkdownTableData
+    let isUserBubble: Bool
+
+    @Environment(\.openURL) private var openURL
+
+    func makeUIView(context: Context) -> NativeMarkdownTableHostScrollView {
+        let view = NativeMarkdownTableHostScrollView(frame: .zero)
+        view.configure(table: table, isUserBubble: isUserBubble) { [openURL] url in
+            openURL(url)
+        }
+        return view
+    }
+
+    func updateUIView(_ uiView: NativeMarkdownTableHostScrollView, context: Context) {
+        uiView.configure(table: table, isUserBubble: isUserBubble) { [openURL] url in
+            openURL(url)
+        }
+    }
+
+    func sizeThatFits(
+        _ proposal: ProposedViewSize,
+        uiView: NativeMarkdownTableHostScrollView,
+        context: Context
+    ) -> CGSize? {
+        guard let proposedWidth = proposal.width, proposedWidth.isFinite else {
+            let metrics = MarkdownTableMetricsEngine.metrics(
+                for: table,
+                containerWidth: MarkdownTableMetricsEngine.fallbackContainerWidth,
+                expandToContainer: !isUserBubble
+            )
+            return CGSize(width: metrics.contentWidth, height: metrics.totalHeight)
+        }
+        if proposedWidth <= 0 {
+            return .zero
+        }
+        let metrics = MarkdownTableMetricsEngine.metrics(
+            for: table,
+            containerWidth: proposedWidth,
+            expandToContainer: !isUserBubble
+        )
+        let resolvedWidth = isUserBubble ? min(proposedWidth, metrics.contentWidth) : proposedWidth
+        // Always return the exact measured height regardless of `proposal.height` so
+        // `VStack` and self-sizing cells can never compress the table onto following prose.
+        return CGSize(width: resolvedWidth, height: metrics.totalHeight)
+    }
+}
+
+private struct NativeMarkdownTableCardView: View, Equatable {
+    let table: MarkdownTableData
+    let isUserBubble: Bool
+
+    static func == (lhs: NativeMarkdownTableCardView, rhs: NativeMarkdownTableCardView) -> Bool {
+        lhs.isUserBubble == rhs.isUserBubble && lhs.table == rhs.table
+    }
+
+    var body: some View {
+        NativeMarkdownTableScrollView(table: table, isUserBubble: isUserBubble)
+            .fixedSize(horizontal: false, vertical: true)
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(
+                        isUserBubble ? LeverTheme.userBubbleTableBorder : LeverTheme.hairlineStrong,
+                        lineWidth: 0.5
+                    )
+            )
+    }
+}
+
+/// Renders a GFM table via `NativeMarkdownTableCardView` at Frame-0 exact height, while keeping
+/// Lever's stationary long-press edit menu (`复制` / `自由选择` / `全选` / `复制整轮`) with
+/// in-place `UITextView` free selection across rows and columns.
+private struct InlineSelectableTableBlockView: View {
+    let table: MarkdownTableData
+    let isUserBubble: Bool
+    let foreground: Color
+
+    @Environment(\.leverMarkdownMenuContext) private var menuContext
+    @Environment(\.leverTimelineBeginInlineResize) private var beginInlineResize
+    @State private var isSelectingInline = false
+    @State private var initialSelectAll = false
+
+    var body: some View {
+        if isSelectingInline {
+            let attr: NSAttributedString = table.flattenedAttributed?.value ?? {
+                let style = NSMutableParagraphStyle()
+                style.lineSpacing = 13.5 * 0.24
+                return NSAttributedString(
+                    string: table.plainFallback,
+                    attributes: [
+                        .font: UIFont.systemFont(ofSize: 13.5, weight: .regular),
+                        .foregroundColor: UIColor(foreground),
+                        .paragraphStyle: style,
+                    ]
+                )
+            }()
+            VStack(alignment: .leading, spacing: 6) {
+                InlineSelectableTextView(
+                    cacheKey: "\(table.key)#sel",
+                    attributedText: attr,
+                    isUserBubble: isUserBubble,
+                    wrapsLines: true,
+                    shrinkToFitWidth: isUserBubble,
+                    initialSelectAll: initialSelectAll,
+                    autoFocusOnAppear: true,
+                    autoResignWhenSelectionClears: false,
+                    onDidResignFirstResponder: {
+                        exitInlineSelection()
+                    }
+                )
+                HStack {
+                    Spacer(minLength: 0)
+                    Button(L("完成", "Done")) {
+                        Haptics.light()
+                        exitInlineSelection()
+                    }
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(isUserBubble ? LeverTheme.userBubbleInk : LeverTheme.inkSecondary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(
+                        Capsule()
+                            .fill(isUserBubble ? LeverTheme.userBubbleCodeBg : LeverTheme.surfacePill)
+                    )
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, isUserBubble ? 0 : 8)
+            .padding(.vertical, isUserBubble ? 0 : 6)
+            .background {
+                if !isUserBubble {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(LeverTheme.surfaceInset.opacity(0.65))
+                }
+            }
+        } else {
+            let copyText = (menuContext?.messageText.isEmpty == false) ? menuContext!.messageText : table.plainFallback
+            NativeMarkdownTableCardView(table: table, isUserBubble: isUserBubble)
+                .equatable()
+                .modifier(
+                    LeverTextEditMenuModifier(
+                        text: copyText,
+                        fullTurnText: menuContext?.fullTurnText,
+                        fullTurnTextProvider: menuContext?.fullTurnTextProvider,
+                        isUserBubble: isUserBubble,
+                        isStreaming: false,
+                        enabled: !table.plainFallback.isEmpty,
+                        onInlineSelect: { selectAll in
+                            beginInlineResize()
+                            initialSelectAll = selectAll
+                            isSelectingInline = true
+                        },
+                        injectMenuContext: false
+                    )
+                )
+        }
+    }
+
+    private func exitInlineSelection() {
+        guard isSelectingInline else { return }
+        beginInlineResize()
+        isSelectingInline = false
+        initialSelectAll = false
+    }
+}
+
+/// Renders remaining non-text blocks (LaTeX math, inline images, or tables containing math/images)
+/// via `Textual.StructuredText`, switching that single block in-place into a native `UITextView`
+/// if the user chooses `自由选择` or `全选` from its stationary long-press menu — with no modal sheet.
 private struct InlineSelectableFallbackBlockView: View {
     let cacheKey: String
     let prepared: PreparedMarkdown
@@ -4862,8 +5862,6 @@ private struct InlineSelectableFallbackBlockView: View {
 
     @Environment(\.leverMarkdownMenuContext) private var menuContext
     @Environment(\.leverTimelineBeginInlineResize) private var beginInlineResize
-    @State private var containerWidth: CGFloat = 0
-    @State private var hasDynamicCodeWrap = false
     @State private var isSelectingInline = false
     @State private var initialSelectAll = false
     @State private var fallbackAttributed: NSAttributedString?
@@ -4916,27 +5914,13 @@ private struct InlineSelectableFallbackBlockView: View {
                 }
             }
         } else {
-            let reservedHeight = (!hasDynamicCodeWrap && containerWidth > 0)
-                ? MarkdownHeightCache.shared.height(for: cacheKey, isUserBubble: isUserBubble, width: containerWidth)
-                : nil
             let copyText = (menuContext?.messageText.isEmpty == false) ? menuContext!.messageText : plainFallback
             StructuredText(prepared.source, parser: prepared)
                 .textual.tableStyle(LeverTableStyle(isUserBubble: isUserBubble, selectable: true))
                 .textual.imageAttachmentLoader(media)
                 .textual.emojiAttachmentLoader(emptyEmojiLoader)
                 .textual.highlighterTheme(theme)
-                .environment(\.leverCodeBlockWrapDidChange) {
-                    hasDynamicCodeWrap = true
-                }
-                .frame(minHeight: reservedHeight, alignment: .topLeading)
-                .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
-                    if abs(containerWidth - size.width) > 1 {
-                        containerWidth = size.width
-                    }
-                    if !hasDynamicCodeWrap && size.width > 10 && size.height > 8 {
-                        MarkdownHeightCache.shared.record(size.height, for: cacheKey, isUserBubble: isUserBubble, width: size.width)
-                    }
-                }
+                .fixedSize(horizontal: false, vertical: true)
                 .modifier(
                     LeverTextEditMenuModifier(
                         text: copyText,
@@ -5064,7 +6048,6 @@ private struct LeverCodeBlockBody: View {
     let configuration: StructuredText.CodeBlockStyleConfiguration
     let isUserBubble: Bool
     @Environment(\.leverTimelineBeginInlineResize) private var beginInlineResize
-    @Environment(\.leverCodeBlockWrapDidChange) private var onCodeBlockWrapDidChange
     @State private var copied = false
     @State private var wrapLines = false
 
@@ -5075,7 +6058,6 @@ private struct LeverCodeBlockBody: View {
                 wrapLines: $wrapLines,
                 copied: copied,
                 onBeforeWrapToggle: {
-                    onCodeBlockWrapDidChange?()
                     beginInlineResize()
                 },
                 onCopy: {
@@ -5131,7 +6113,8 @@ private struct LeverCodeBlockBody: View {
 }
 
 /// Overflow keeps selection in scrolling content coordinates. Bind the measured height
-/// to the outer view as well so wrapped rows reserve space in self-sizing timeline cells.
+/// to the outer view as well so fallback blocks (math-in-tables, fallback code blocks)
+/// reserve exact space inside `StructuredText` without collapsing under `fixedSize(vertical: true)`.
 private struct MeasuredHorizontalScrollView<Content: View>: View {
     let showsIndicators: Bool
     @ViewBuilder let content: (_ containerWidth: CGFloat?) -> Content

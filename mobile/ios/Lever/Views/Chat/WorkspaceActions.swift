@@ -37,6 +37,7 @@ struct WorkspaceActions: View {
     var agentRoots: [WorkspaceRoot] = []
     var primaryRootId: String? = nil
     let chat, session: String?
+    var onSendTerminalReference: ((MessageReference) -> Void)? = nil
 
     @State private var showWorkspace = false
     @State private var terminal = false
@@ -56,7 +57,14 @@ struct WorkspaceActions: View {
                 }
             }
             .fullScreenCover(isPresented: $terminal) {
-                if let device { TerminalSheetView(device: device.id, agent: agent, session: session) }
+                if let device {
+                    TerminalSheetView(
+                        device: device.id,
+                        agent: agent,
+                        session: session,
+                        onSendToChat: onSendTerminalReference
+                    )
+                }
             }
             .alert(L("设备操作", "Device Action"), isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
                 Button(L("好", "OK")) {}
@@ -127,11 +135,9 @@ struct ConversationTopBar<TitleMenu: View>: View {
     let sessionId: String?
     let showDrawerUnreadDot: Bool
     var showTitleChevron: Bool = false
-    var isPinned: Bool? = nil
-    var onTogglePin: (() -> Void)? = nil
-    var onPinEvidence: (() -> Void)? = nil
     let onBack: () -> Void
     let onOpenDrawer: () -> Void
+    var onSendTerminalReference: ((MessageReference) -> Void)? = nil
     private let hasTitleMenu: Bool
     @ViewBuilder private let titleMenu: () -> TitleMenu
 
@@ -147,11 +153,9 @@ struct ConversationTopBar<TitleMenu: View>: View {
         sessionId: String?,
         showDrawerUnreadDot: Bool,
         showTitleChevron: Bool = false,
-        isPinned: Bool? = nil,
-        onTogglePin: (() -> Void)? = nil,
-        onPinEvidence: (() -> Void)? = nil,
         onBack: @escaping () -> Void,
         onOpenDrawer: @escaping () -> Void,
+        onSendTerminalReference: ((MessageReference) -> Void)? = nil,
         @ViewBuilder titleMenu: @escaping () -> TitleMenu
     ) {
         self.title = title
@@ -165,11 +169,9 @@ struct ConversationTopBar<TitleMenu: View>: View {
         self.sessionId = sessionId
         self.showDrawerUnreadDot = showDrawerUnreadDot
         self.showTitleChevron = showTitleChevron
-        self.isPinned = isPinned
-        self.onTogglePin = onTogglePin
-        self.onPinEvidence = onPinEvidence
         self.onBack = onBack
         self.onOpenDrawer = onOpenDrawer
+        self.onSendTerminalReference = onSendTerminalReference
         self.hasTitleMenu = true
         self.titleMenu = titleMenu
     }
@@ -231,136 +233,19 @@ struct ConversationTopBar<TitleMenu: View>: View {
                     agentRoots: agentRoots,
                     primaryRootId: primaryRootId,
                     chat: chatId,
-                    session: sessionId
+                    session: sessionId,
+                    onSendTerminalReference: onSendTerminalReference
                 )
-
-                if let isPinned, let onTogglePin {
-                    trailingPinAndDrawerControls(isPinned: isPinned, onTogglePin: onTogglePin)
-                } else {
-                    Button {
-                        onOpenDrawer()
-                    } label: {
-                        drawerGlyph
-                            .overlay(alignment: .topTrailing) {
-                                if showDrawerUnreadDot {
-                                    Circle()
-                                        .fill(LeverTheme.unreadRed)
-                                        .frame(width: 8, height: 8)
-                                        .offset(x: -1.5, y: 1.5)
-                                        .allowsHitTesting(false)
-                                }
-                            }
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(L("展开当前 Agent 话题与对话侧栏", "Open Agent chats and topics drawer"))
-                }
-            }
-            .fixedSize()
-        }
-    }
-
-    @ViewBuilder
-    private func trailingPinAndDrawerControls(isPinned: Bool, onTogglePin: @escaping () -> Void) -> some View {
-        if #available(iOS 26.0, *) {
-            HStack(spacing: 0) {
-                if let onPinEvidence {
-                    Button {
-                        onPinEvidence()
-                    } label: {
-                        Image(systemName: "bookmark")
-                            .font(.system(size: 13.5, weight: .medium))
-                            .foregroundStyle(LeverTheme.inkSecondary)
-                            .frame(width: 32, height: 38)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(L("钉选状态或链接", "Pin status or link"))
-                }
-
-                Button {
-                    onTogglePin()
-                } label: {
-                    Image(systemName: isPinned ? "pin.fill" : "pin")
-                        .font(.system(size: 14.5, weight: isPinned ? .semibold : .medium))
-                        .foregroundStyle(isPinned ? LeverTheme.inkPrimary : LeverTheme.inkSecondary)
-                        .frame(width: 34, height: 38)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(isPinned ? L("取消置顶话题", "Unpin Topic") : L("置顶话题", "Pin Topic"))
-
-                Button {
-                    onOpenDrawer()
-                } label: {
-                    Image(systemName: "sidebar.right")
-                        .font(.system(size: 15.5, weight: .medium))
-                        .foregroundStyle(LeverTheme.inkPrimary)
-                        .frame(width: 34, height: 38)
-                        .contentShape(Rectangle())
-                        .overlay(alignment: .topTrailing) {
-                            if showDrawerUnreadDot {
-                                Circle()
-                                    .fill(LeverTheme.unreadRed)
-                                    .frame(width: 7.5, height: 7.5)
-                                    .offset(x: -4, y: 6)
-                                    .allowsHitTesting(false)
-                            }
-                        }
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(L("展开当前 Agent 话题与对话侧栏", "Open Agent chats and topics drawer"))
-            }
-            .padding(.horizontal, 4)
-            .glassEffect(.regular.interactive(), in: Capsule())
-        } else {
-            HStack(spacing: 6) {
-                if let onPinEvidence {
-                    Button {
-                        onPinEvidence()
-                    } label: {
-                        Image(systemName: "bookmark")
-                            .font(.system(size: 13.5, weight: .medium))
-                            .foregroundStyle(LeverTheme.inkSecondary)
-                            .frame(width: 38, height: 38)
-                            .background(LeverTheme.surfaceInset, in: Circle())
-                            .overlay(Circle().strokeBorder(LeverTheme.hairline, lineWidth: 0.5))
-                            .contentShape(Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(L("钉选状态或链接", "Pin status or link"))
-                }
-
-                Button {
-                    onTogglePin()
-                } label: {
-                    Image(systemName: isPinned ? "pin.fill" : "pin")
-                        .font(.system(size: 14.5, weight: isPinned ? .semibold : .medium))
-                        .foregroundStyle(isPinned ? LeverTheme.inkPrimary : LeverTheme.inkSecondary)
-                        .frame(width: 38, height: 38)
-                        .background(isPinned ? LeverTheme.surfacePill : LeverTheme.surfaceInset, in: Circle())
-                        .overlay(Circle().strokeBorder(isPinned ? LeverTheme.hairlineStrong : LeverTheme.hairline, lineWidth: 0.5))
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(isPinned ? L("取消置顶话题", "Unpin Topic") : L("置顶话题", "Pin Topic"))
 
                 Button {
                     onOpenDrawer()
                 } label: {
                     drawerGlyph
-                        .overlay(alignment: .topTrailing) {
-                            if showDrawerUnreadDot {
-                                Circle()
-                                    .fill(LeverTheme.unreadRed)
-                                    .frame(width: 8, height: 8)
-                                    .offset(x: -1.5, y: 1.5)
-                                    .allowsHitTesting(false)
-                            }
-                        }
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(L("展开当前 Agent 话题与对话侧栏", "Open Agent chats and topics drawer"))
             }
+            .fixedSize()
         }
     }
 
@@ -426,11 +311,31 @@ struct ConversationTopBar<TitleMenu: View>: View {
             .frame(width: 38, height: 38)
             .contentShape(Circle())
         if #available(iOS 26.0, *) {
-            icon.glassEffect(.regular.interactive(), in: Circle())
+            // Keep the unread badge inside `.glassEffect`'s content pass so `GlassEffectContainer`
+            // does not composite the circular glass surface on top of the dot.
+            icon
+                .overlay(alignment: .topTrailing) {
+                    drawerUnreadDot
+                }
+                .glassEffect(.regular.interactive(), in: Circle())
         } else {
             icon
                 .background(LeverTheme.surfaceInset, in: Circle())
                 .overlay(Circle().strokeBorder(LeverTheme.hairline, lineWidth: 0.5))
+                .overlay(alignment: .topTrailing) {
+                    drawerUnreadDot
+                }
+        }
+    }
+
+    @ViewBuilder
+    private var drawerUnreadDot: some View {
+        if showDrawerUnreadDot {
+            Circle()
+                .fill(LeverTheme.unreadRed)
+                .frame(width: 8, height: 8)
+                .offset(x: -1.5, y: 1.5)
+                .allowsHitTesting(false)
         }
     }
 }
@@ -447,11 +352,9 @@ extension ConversationTopBar where TitleMenu == EmptyView {
         chatId: String?,
         sessionId: String?,
         showDrawerUnreadDot: Bool,
-        isPinned: Bool? = nil,
-        onTogglePin: (() -> Void)? = nil,
-        onPinEvidence: (() -> Void)? = nil,
         onBack: @escaping () -> Void,
-        onOpenDrawer: @escaping () -> Void
+        onOpenDrawer: @escaping () -> Void,
+        onSendTerminalReference: ((MessageReference) -> Void)? = nil
     ) {
         self.title = title
         self.isSyncing = isSyncing
@@ -464,11 +367,9 @@ extension ConversationTopBar where TitleMenu == EmptyView {
         self.sessionId = sessionId
         self.showDrawerUnreadDot = showDrawerUnreadDot
         self.showTitleChevron = false
-        self.isPinned = isPinned
-        self.onTogglePin = onTogglePin
-        self.onPinEvidence = onPinEvidence
         self.onBack = onBack
         self.onOpenDrawer = onOpenDrawer
+        self.onSendTerminalReference = onSendTerminalReference
         self.hasTitleMenu = false
         self.titleMenu = { EmptyView() }
     }

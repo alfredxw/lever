@@ -29,6 +29,10 @@ struct DraftAttachmentItem: Identifiable, Equatable {
         return PersistedDraftAttachment(id: id, fileName: fileName, isImage: isImage, uploaded: uploaded)
     }
 
+    var canRetry: Bool {
+        retryFileURL != nil || (isImage && !(localPreviewData?.isEmpty ?? true))
+    }
+
     static func fromPersisted(_ item: PersistedDraftAttachment) -> DraftAttachmentItem {
         DraftAttachmentItem(
             id: item.id,
@@ -1239,6 +1243,7 @@ struct ComposerAttachmentsAndRefsBar: View {
     let onRemoveReference: (String) -> Void
 
     @State private var previewAttachment: DraftAttachmentItem? = nil
+    @State private var previewTerminalRef: MessageReference? = nil
 
     private var hasMCPRequiredRef: Bool {
         references.contains { $0.kind == "agent" || $0.kind == "topic" || $0.kind == "chat" }
@@ -1285,6 +1290,11 @@ struct ComposerAttachmentsAndRefsBar: View {
                     deviceId: deviceId,
                     store: store
                 )
+            }
+            .sheet(item: $previewTerminalRef) { ref in
+                if let snippet = ref.terminal {
+                    TerminalSnippetPreviewSheet(title: ref.name, snippet: snippet)
+                }
             }
         }
     }
@@ -1493,7 +1503,7 @@ struct ComposerAttachmentsAndRefsBar: View {
                 ProgressView()
                     .scaleEffect(0.58)
                     .tint(LeverTheme.inkSecondary)
-            } else if att.error != nil, att.retryFileURL != nil, let onRetryAttachment {
+            } else if att.error != nil, att.canRetry, let onRetryAttachment {
                 Button {
                     Haptics.light()
                     onRetryAttachment(att.id)
@@ -1551,11 +1561,16 @@ struct ComposerAttachmentsAndRefsBar: View {
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(LeverTheme.inkSecondary)
             }
-            Text("\(ref.kind == "skill" ? "$" : "@")\(ref.name)")
+            Text(ref.kind == "terminalOutput" ? ref.name : "\(ref.kind == "skill" ? "$" : "@")\(ref.name)")
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(LeverTheme.inkPrimary)
                 .lineLimit(1)
-                .frame(maxWidth: 140, alignment: .leading)
+                .frame(maxWidth: 150, alignment: .leading)
+            if ref.terminal?.sensitiveHint == true {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(LeverTheme.approvalAmberDot)
+            }
             if let dName = ref.deviceName, !dName.isEmpty {
                 Text(dName)
                     .font(.system(size: 10, weight: .medium))
@@ -1576,13 +1591,122 @@ struct ComposerAttachmentsAndRefsBar: View {
         .padding(.vertical, 5.5)
         .background(LeverTheme.glassControlFill)
         .clipShape(Capsule())
+        .contentShape(Capsule())
+        .onTapGesture {
+            if ref.kind == "terminalOutput", ref.terminal != nil {
+                Haptics.light()
+                previewTerminalRef = ref
+            }
+        }
     }
 
     private func referenceIcon(_ kind: String) -> String {
         switch kind {
         case "skill": return "sparkles"
         case "agent": return "cpu"
+        case "terminalOutput": return "terminal"
         default: return "at"
+        }
+    }
+}
+
+struct TerminalSnippetPreviewSheet: View {
+    let title: String
+    let snippet: TerminalSnippet
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 0) {
+                if let cwd = snippet.cwd, !cwd.isEmpty {
+                    Text(cwd)
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundStyle(LeverTheme.inkSecondary)
+                        .lineLimit(2)
+                        .padding(.horizontal, 16)
+                        .padding(.top, 10)
+                        .padding(.bottom, 6)
+                }
+                if snippet.sensitiveHint == true {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 13))
+                            .foregroundStyle(LeverTheme.approvalAmberDot)
+                        Text(L("捕获内容中可能包含令牌或密钥，发送前请确认；关闭后可点击胶囊上的 × 移除。", "Captured output may include a token or secret. Review before sending, or tap × on the chip to remove it."))
+                            .font(.system(size: 12))
+                            .foregroundStyle(LeverTheme.inkSecondary)
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(LeverTheme.surfaceInset)
+                }
+                ScrollView([.vertical, .horizontal]) {
+                    Text(snippet.text)
+                        .font(.system(size: 12.5, design: .monospaced))
+                        .foregroundStyle(LeverTheme.inkPrimary)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(14)
+                }
+                .background(LeverTheme.canvas)
+            }
+            .navigationTitle(snippet.command ?? title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(L("关闭", "Close")) { dismiss() }
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        UIPasteboard.general.string = snippet.text
+                        Haptics.light()
+                    } label: {
+                        Image(systemName: "doc.on.doc")
+                    }
+                    .accessibilityLabel(L("复制", "Copy"))
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+}
+
+struct TerminalOutputChipsRow: View {
+    let references: [MessageReference]
+    @State private var previewRef: MessageReference? = nil
+
+    var body: some View {
+        let terminalRefs = references.filter { $0.kind == "terminalOutput" && $0.terminal != nil }
+        if !terminalRefs.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(terminalRefs) { ref in
+                        Button {
+                            Haptics.light()
+                            previewRef = ref
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "terminal")
+                                    .font(.system(size: 11, weight: .semibold))
+                                Text(ref.name)
+                                    .font(.system(size: 12, weight: .medium))
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(LeverTheme.inkPrimary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(LeverTheme.surfaceInset, in: Capsule())
+                            .overlay(Capsule().strokeBorder(LeverTheme.hairline, lineWidth: 0.5))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .sheet(item: $previewRef) { ref in
+                if let snippet = ref.terminal {
+                    TerminalSnippetPreviewSheet(title: ref.name, snippet: snippet)
+                }
+            }
         }
     }
 }
@@ -2333,33 +2457,78 @@ enum ComposerMediaHelper {
         guard let rawData = try? await item.loadTransferable(type: Data.self), !rawData.isEmpty else {
             return nil
         }
-        return await Task.detached(priority: .userInitiated) {
-            guard let img = UIImage(data: rawData) else {
-                return ("photo_\(index).jpg", rawData, nil)
+        return await prepareImageData(rawData, preferredName: nil, index: index)
+    }
+
+    /// Reads an image file URL off the main thread and normalizes it to upload-ready image data + thumbnail.
+    static func prepareImageFile(url: URL, preferredName: String?, index: Int) async -> (fileName: String, data: Data, thumbnail: UIImage?)? {
+        let rawData: Data? = await Task.detached(priority: .userInitiated) {
+            try? Data(contentsOf: url)
+        }.value
+        guard let rawData, !rawData.isEmpty else { return nil }
+        let nameHint = (preferredName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? preferredName
+            : url.lastPathComponent
+        return await prepareImageData(rawData, preferredName: nameHint, index: index)
+    }
+
+    /// Downscales and compresses raw image bytes (<= 3.5 MiB JPEG, preserving small GIFs) + square thumbnail off the main thread.
+    static func prepareImageData(
+        _ rawData: Data,
+        preferredName: String?,
+        index: Int
+    ) async -> (fileName: String, data: Data, thumbnail: UIImage?) {
+        await Task.detached(priority: .userInitiated) {
+            let stamp = Int(Date().timeIntervalSince1970)
+            let cleanedPreferred = (preferredName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let preferredExt = (cleanedPreferred as NSString).pathExtension.lowercased()
+            let preferredBase = (cleanedPreferred as NSString).deletingPathExtension.trimmingCharacters(in: .whitespacesAndNewlines)
+
+            func resolvedName(ext: String) -> String {
+                if !preferredBase.isEmpty {
+                    return "\(preferredBase).\(ext)"
+                }
+                return "IMG_\(stamp)_\(index).\(ext)"
             }
+
+            guard let img = UIImage(data: rawData) else {
+                let ext = preferredExt.isEmpty ? "jpg" : preferredExt
+                return (resolvedName(ext: ext), rawData, nil)
+            }
+
+            let thumbPixels: CGFloat = 180
+            func renderSquareThumb(from source: UIImage) -> UIImage {
+                let thumbFormat = UIGraphicsImageRendererFormat()
+                thumbFormat.scale = 1
+                let rw = max(source.size.width, 1)
+                let rh = max(source.size.height, 1)
+                let fillScale = max(thumbPixels / rw, thumbPixels / rh)
+                let drawW = rw * fillScale
+                let drawH = rh * fillScale
+                let drawOrigin = CGPoint(x: (thumbPixels - drawW) / 2, y: (thumbPixels - drawH) / 2)
+                return UIGraphicsImageRenderer(size: CGSize(width: thumbPixels, height: thumbPixels), format: thumbFormat).image { _ in
+                    source.draw(in: CGRect(origin: drawOrigin, size: CGSize(width: drawW, height: drawH)))
+                }
+            }
+
+            if preferredExt == "gif" && Int64(rawData.count) <= AttachmentLimits.maxImageBytes {
+                return (resolvedName(ext: "gif"), rawData, renderSquareThumb(from: img))
+            }
+
             let maxEdge: CGFloat = 2048
             let resized: UIImage
             let w = img.size.width, h = img.size.height
             if max(w, h) > maxEdge {
                 let scale = maxEdge / max(w, h)
                 let targetSize = CGSize(width: w * scale, height: h * scale)
-                let renderer = UIGraphicsImageRenderer(size: targetSize)
+                let format = UIGraphicsImageRendererFormat()
+                format.scale = 1
+                let renderer = UIGraphicsImageRenderer(size: targetSize, format: format)
                 resized = renderer.image { _ in img.draw(in: CGRect(origin: .zero, size: targetSize)) }
             } else {
                 resized = img
             }
-            let thumbPixels: CGFloat = 180
-            let thumbFormat = UIGraphicsImageRendererFormat()
-            thumbFormat.scale = 1
-            let rw = max(resized.size.width, 1)
-            let rh = max(resized.size.height, 1)
-            let fillScale = max(thumbPixels / rw, thumbPixels / rh)
-            let drawW = rw * fillScale
-            let drawH = rh * fillScale
-            let drawOrigin = CGPoint(x: (thumbPixels - drawW) / 2, y: (thumbPixels - drawH) / 2)
-            let thumb = UIGraphicsImageRenderer(size: CGSize(width: thumbPixels, height: thumbPixels), format: thumbFormat).image { _ in
-                resized.draw(in: CGRect(origin: drawOrigin, size: CGSize(width: drawW, height: drawH)))
-            }
+            let thumb = renderSquareThumb(from: resized)
             var quality: CGFloat = 0.82
             var jpeg = resized.jpegData(compressionQuality: quality) ?? rawData
             while jpeg.count > 3_500_000 && quality > 0.35 {
@@ -2370,8 +2539,16 @@ enum ComposerMediaHelper {
                     break
                 }
             }
-            let stamp = Int(Date().timeIntervalSince1970)
-            return ("IMG_\(stamp)_\(index).jpg", jpeg, thumb)
+            return (resolvedName(ext: "jpg"), jpeg, thumb)
+        }.value
+    }
+
+    static func thumbnailForFile(url: URL, isVideo: Bool) async -> UIImage? {
+        if isVideo {
+            return await videoThumbnail(url: url)
+        }
+        return await Task.detached(priority: .userInitiated) {
+            imageThumbnail(url: url)
         }.value
     }
 
@@ -2471,7 +2648,8 @@ enum ComposerMediaHelper {
                     start: start,
                     end: end,
                     deviceId: ref.deviceId,
-                    deviceName: ref.deviceName
+                    deviceName: ref.deviceName,
+                    terminal: ref.terminal
                 ))
             } else {
                 out.append(ref)

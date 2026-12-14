@@ -1,3 +1,4 @@
+import CoreImage.CIFilterBuiltins
 import SwiftUI
 import UIKit
 
@@ -140,6 +141,18 @@ struct NotificationSettingsView: View {
                             }
                             .font(.system(size: 12.5, weight: .semibold))
                             .buttonStyle(.borderless)
+                        } else if store.pushRegistrationFailed && store.isPaired {
+                            if store.isRetryingPushRegistration {
+                                ProgressView()
+                                    .scaleEffect(0.75)
+                            } else {
+                                Button(L("重试", "Retry")) {
+                                    Haptics.light()
+                                    Task { await store.retryPushRegistration() }
+                                }
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .buttonStyle(.borderless)
+                            }
                         }
                     }
                 } else if store.systemNotificationStatus == .denied {
@@ -166,6 +179,18 @@ struct NotificationSettingsView: View {
                                 .font(.system(size: 15, weight: .medium))
                                 .foregroundStyle(LeverTheme.inkPrimary)
                             Text(L("Agent 等待你确认命令、权限或回答问题时立即提醒", "Alert immediately when an Agent waits for command approval, permission, or input"))
+                                .font(.system(size: 12))
+                                .foregroundStyle(LeverTheme.inkTertiary)
+                        }
+                    }
+                    .tint(LeverTheme.switchTint)
+
+                    Toggle(isOn: $store.notifyAlerts) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(L("主动提醒与巡检通知", "Watch & Agent Alerts"))
+                                .font(.system(size: 15, weight: .medium))
+                                .foregroundStyle(LeverTheme.inkPrimary)
+                            Text(L("巡检或 Agent 主动发起 notify 提醒时立即推送，不受「任务运行完成」开关影响", "Alert immediately when a watch or Agent sends an explicit notify alert, independent of Completed Runs"))
                                 .font(.system(size: 12))
                                 .foregroundStyle(LeverTheme.inkTertiary)
                         }
@@ -322,9 +347,7 @@ struct NotificationSettingsView: View {
     @MainActor
     private func refreshDiagnostics() async {
         await store.refreshNotificationDiagnostics()
-        if !store.isDirectMode {
-            await store.refreshPushSettings()
-        }
+        await store.refreshPushSettings()
     }
 
     private var liveActivityStatusDotColor: Color {
@@ -1112,21 +1135,48 @@ private struct MobileCloudVerifyResponse: Decodable {
     let registered: Bool?
     let isRoot: Bool?
     let endorsed: Bool?
-    let recoveryKey: String?
 }
 
-private struct MobileCloudRecoverResponse: Decodable {
-    let recoveryKey: String?
+private struct MobileCloudInviteStartResponse: Decodable {
+    let inviteId: String
+    let qrLink: String
+    let expiresAt: String?
+}
+
+private struct MobileCloudInvitePollResponse: Decodable {
+    let status: String
+    let device: MobileCloudInviteDevice?
+}
+
+private struct MobileCloudInviteDevice: Decodable {
+    let name: String?
 }
 
 private struct MobileCloudSyncResponse: Decodable {
     let syncedHosts: Int?
 }
 
+private struct CloudTactileButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.975 : 1.0)
+            .opacity(configuration.isPressed ? 0.92 : 1.0)
+            .animation(.easeOut(duration: 0.14), value: configuration.isPressed)
+    }
+}
+
 struct CloudRelaySettingsView: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
     @Bindable var store: LeverStore
     var dismissOnPair: Bool = false
+
+    private enum CloudFormField: Hashable {
+        case email
+        case otp
+    }
+
+    @FocusState private var focusedField: CloudFormField?
 
     @State private var cloudStatus: MobileCloudStatus?
     @State private var relayStatus: MobileRelayConfigStatus?
@@ -1139,19 +1189,27 @@ struct CloudRelaySettingsView: View {
     @State private var emailInput = ""
     @State private var codeInput = ""
     @State private var otpSent = false
-    @State private var showAdvancedCloud = false
+    @State private var otpResendCooldown = 0
     @State private var controlPlaneInput = ""
-    @State private var recoveryKeyBanner = ""
     @State private var authProviders: [MobileCloudAuthProvider] = []
     @State private var activeOAuthProvider: String? = nil
 
-    // Root recovery, Web QR approver & delete account dialogs
-    @State private var showRecoverDialog = false
-    @State private var recoverKeyInput = ""
+    // Sheets, confirmations & QR flows
+    @State private var showRelaySheet = false
+    @State private var showControlPlaneSheet = false
+    @State private var showResetRootConfirm = false
     @State private var showDeleteConfirm = false
+    @State private var pendingRevokeDevice: MobileCloudDevice? = nil
+    @State private var pendingUnlinkIdentity: MobileCloudAuthIdentity? = nil
     @State private var showWebQRScanner = false
+    @State private var showInviteJoinScanner = false
+    @State private var showInviteQRSheet = false
+    @State private var activeInviteID: String?
+    @State private var activeInviteQRLink: String = ""
+    @State private var activeInviteExpired = false
     @State private var pendingWebQRLink: String?
     @State private var pendingWebQRName: String = ""
+    @State private var pendingWebQRIsWeb: Bool = true
 
     // Standalone blind relay form
     @State private var relayEnabled = false
@@ -1195,458 +1253,299 @@ struct CloudRelaySettingsView: View {
         return availableIOSProviders.filter { !linked.contains($0.id) }
     }
 
+    private var trimmedEmail: String {
+        emailInput.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var normalizedOTPCode: String {
+        String(codeInput.filter(\.isNumber).prefix(6))
+    }
+
+    private var canSendOTP: Bool {
+        !isBusy && !trimmedEmail.isEmpty && trimmedEmail.contains("@")
+    }
+
+    private var canVerifyOTP: Bool {
+        !isBusy && normalizedOTPCode.count == 6
+    }
+
+    private var canSaveEnabledRelay: Bool {
+        !relayEndpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && (!relaySecret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || relayStatus?.hasSecret == true)
+    }
+
+    private var shouldShowRelaySaveButton: Bool {
+        relayEnabled || (relayStatus?.enabled == true && !relayEnabled)
+    }
+
+    private var isStandaloneRelayActive: Bool {
+        relayStatus?.enabled == true
+    }
+
+    private var cardShadowColor: Color {
+        colorScheme == .dark ? .clear : Color.black.opacity(0.05)
+    }
+
     var body: some View {
-        List {
-            if let banner = bannerMessage, !banner.isEmpty {
-                Section {
-                    HStack(spacing: 8) {
-                        Image(systemName: "checkmark.circle.fill")
-                            .foregroundStyle(LeverTheme.runningEmerald)
-                        Text(banner)
-                            .font(.system(size: 13.5))
-                            .foregroundStyle(LeverTheme.inkPrimary)
+        ScrollView {
+            VStack(spacing: 14) {
+                if let banner = bannerMessage, !banner.isEmpty {
+                    feedbackBanner(text: banner, isError: false) {
+                        bannerMessage = nil
                     }
                 }
-            }
 
-            if let err = errorMessage, !err.isEmpty {
-                Section {
-                    Text(err)
-                        .font(.system(size: 13.5))
-                        .foregroundStyle(LeverTheme.unreadRed)
-                }
-            }
-
-            if !recoveryKeyBanner.isEmpty {
-                Section(L("请立即保存离线恢复密钥（仅显示一次）", "Save Recovery Key Offline (Shown Once)")) {
-                    Text(L("若所有已背书设备丢失，仅此恢复密钥可在新设备上重建根设备身份；Lever Cloud 不保存明文。", "If all endorsed devices are lost, only this key can recover root trust. Lever Cloud does not store it."))
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(LeverTheme.inkSecondary)
-
-                    Text(recoveryKeyBanner)
-                        .font(.system(size: 13, design: .monospaced))
-                        .foregroundStyle(LeverTheme.inkPrimary)
-                        .textSelection(.enabled)
-
-                    HStack {
-                        Button {
-                            UIPasteboard.general.string = recoveryKeyBanner
-                            Haptics.success()
-                            bannerMessage = L("已复制离线恢复密钥", "Recovery key copied")
-                        } label: {
-                            Label(L("复制密钥", "Copy Key"), systemImage: "doc.on.doc")
-                        }
-                        Spacer()
-                        Button(L("我已保存", "Saved")) {
-                            recoveryKeyBanner = ""
-                        }
-                        .foregroundStyle(LeverTheme.inkSecondary)
+                if let err = errorMessage, !err.isEmpty {
+                    feedbackBanner(text: err, isError: true) {
+                        errorMessage = nil
                     }
                 }
-            }
 
-            // 1. Lever Cloud
-            Section {
                 if cloudStatus?.signedIn == true {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 8) {
-                            Circle()
-                                .fill(cloudStatus?.endorsed == true ? LeverTheme.runningEmerald : LeverTheme.approvalAmber)
-                                .frame(width: 8, height: 8)
-                            Text(cloudStatus?.email ?? "Lever Cloud")
-                                .font(.system(size: 15, weight: .semibold))
-                                .foregroundStyle(LeverTheme.inkPrimary)
-                            Spacer()
-                            if let plan = cloudStatus?.entitlements?.plan, !plan.isEmpty {
-                                Text(plan.uppercased())
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, 2)
-                                    .background(LeverTheme.surfacePill)
-                                    .clipShape(Capsule())
-                            }
-                        }
-                        Text(cloudAccountSubtitle)
-                            .font(.system(size: 12.5))
-                            .foregroundStyle(LeverTheme.inkSecondary)
-                    }
-                    .padding(.vertical, 2)
-
-                    Button {
-                        Task { await syncCloudHosts() }
-                    } label: {
-                        HStack {
-                            Label(L("同步云端设备并自动握手", "Sync Cloud Devices"), systemImage: "arrow.triangle.2.circlepath")
-                                .foregroundStyle(LeverTheme.inkPrimary)
-                            Spacer()
-                            if isBusy { ProgressView().scaleEffect(0.8) }
-                        }
-                    }
-                    .disabled(isBusy)
-
-                    if cloudStatus?.endorsed == true {
-                        Button {
-                            Haptics.light()
-                            showWebQRScanner = true
-                        } label: {
-                            Label(L("扫码批准临时网页登录", "Scan QR to Approve Web Login"), systemImage: "qrcode.viewfinder")
-                                .foregroundStyle(LeverTheme.inkPrimary)
-                        }
-                        .disabled(isBusy)
-                    } else {
-                        Button {
-                            showRecoverDialog = true
-                        } label: {
-                            Label(L("使用离线恢复密钥接管根设备", "Recover Root with Recovery Key"), systemImage: "key")
-                                .foregroundStyle(LeverTheme.inkPrimary)
-                        }
-                        .disabled(isBusy)
-                    }
-
-                    Button {
-                        Task { await logoutCloud() }
-                    } label: {
-                        Label(L("退出 Lever Cloud", "Sign Out"), systemImage: "rectangle.portrait.and.arrow.right")
-                            .foregroundStyle(LeverTheme.inkPrimary)
-                    }
-                    .disabled(isBusy)
-
-                    Button(role: .destructive) {
-                        showDeleteConfirm = true
-                    } label: {
-                        Label(L("注销 Lever Cloud 账号", "Delete Cloud Account"), systemImage: "trash")
-                    }
-                    .disabled(isBusy)
+                    signedInContent
                 } else {
-                    Text(
-                        availableIOSProviders.isEmpty
-                            ? L("使用邮箱验证码登录即可跨网端到端直连名下电脑，并自动启用推送与灵动岛。", "Sign in with email OTP to connect to your computers E2EE across networks with Push & Live Activity.")
-                            : L("支持 Apple、Google、GitHub 一键登录或邮箱验证码登录，自动发现名下电脑并启用加密推送。", "Sign in with Apple, Google, GitHub, or email OTP to connect to your computers E2EE with Push & Live Activity.")
-                    )
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(LeverTheme.inkSecondary)
-
-                    if !availableIOSProviders.isEmpty {
-                        VStack(spacing: 10) {
-                            ForEach(availableIOSProviders) { provider in
-                                let isApple = provider.id == "apple"
-                                Button {
-                                    Haptics.light()
-                                    Task { await performOAuth(provider: provider, intent: "login") }
-                                } label: {
-                                    HStack(spacing: 8) {
-                                        if activeOAuthProvider == provider.id {
-                                            ProgressView()
-                                                .tint(isApple ? LeverTheme.surface : LeverTheme.inkPrimary)
-                                                .scaleEffect(0.85)
-                                        } else {
-                                            Image(systemName: Self.providerSymbolName(provider.id))
-                                                .font(.system(size: 15, weight: .semibold))
-                                        }
-                                        Text(Self.providerSignInTitle(provider))
-                                            .font(.system(size: 15, weight: .semibold))
-                                    }
-                                    .frame(maxWidth: .infinity)
-                                    .frame(height: 44)
-                                    .background(isApple ? LeverTheme.inkPrimary : LeverTheme.surfacePill)
-                                    .foregroundStyle(isApple ? LeverTheme.surface : LeverTheme.inkPrimary)
-                                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                }
-                                .buttonStyle(.plain)
-                                .disabled(isBusy)
-                            }
-                        }
-                        .padding(.vertical, 4)
-
-                        HStack(spacing: 10) {
-                            Rectangle().fill(LeverTheme.hairline).frame(height: 0.5)
-                            Text(L("或使用邮箱验证码", "Or continue with email"))
-                                .font(.system(size: 12))
-                                .foregroundStyle(LeverTheme.inkTertiary)
-                            Rectangle().fill(LeverTheme.hairline).frame(height: 0.5)
-                        }
-                        .padding(.vertical, 2)
-                    }
-
-                    TextField(L("输入邮箱地址", "Email address"), text: $emailInput)
-                        .keyboardType(.emailAddress)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .foregroundStyle(LeverTheme.inkPrimary)
-
-                    if otpSent {
-                        TextField(L("6 位验证码", "6-digit code"), text: $codeInput)
-                            .keyboardType(.numberPad)
-                            .font(.system(size: 15, design: .monospaced))
-                            .foregroundStyle(LeverTheme.inkPrimary)
-
-                        HStack {
-                            Button {
-                                Task { await verifyCloudOTP() }
-                            } label: {
-                                HStack(spacing: 6) {
-                                    if isBusy { ProgressView().scaleEffect(0.8) }
-                                    Text(L("验证并登录", "Verify & Sign In"))
-                                        .fontWeight(.semibold)
-                                }
-                            }
-                            .disabled(isBusy || codeInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-
-                            Spacer()
-
-                            Button(L("重新发送", "Resend")) {
-                                Task { await startCloudOTP() }
-                            }
-                            .font(.system(size: 13.5))
-                            .foregroundStyle(LeverTheme.inkSecondary)
-                            .disabled(isBusy)
-                        }
-                    } else {
-                        Button {
-                            Task { await startCloudOTP() }
-                        } label: {
-                            HStack(spacing: 6) {
-                                if isBusy { ProgressView().scaleEffect(0.8) }
-                                Text(L("发送验证码", "Send Code"))
-                                    .fontWeight(.semibold)
-                            }
-                        }
-                        .disabled(isBusy || emailInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    }
-
-                    DisclosureGroup(L("自定义控制面地址（可选）", "Custom Control Plane URL (Optional)"), isExpanded: $showAdvancedCloud) {
-                        HStack {
-                            TextField("https://api.lever.wang", text: $controlPlaneInput)
-                                .keyboardType(.URL)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                                .font(.system(size: 13.5, design: .monospaced))
-                            Button(L("刷新", "Refresh")) {
-                                Task { await loadProviders() }
-                            }
-                            .font(.system(size: 13, weight: .medium))
-                            .disabled(isBusy)
-                        }
-                    }
-                    .font(.system(size: 13))
-                    .foregroundStyle(LeverTheme.inkSecondary)
-                }
-            } header: {
-                Text("Lever Cloud")
-            }
-
-            // 1.5 Linked Sign-In Methods
-            if cloudStatus?.signedIn == true && (!linkedIdentities.isEmpty || !linkableProviders.isEmpty) {
-                Section(L("已关联登录方式", "Linked Sign-In Methods")) {
-                    ForEach(linkedIdentities) { identity in
-                        HStack(spacing: 10) {
-                            Image(systemName: Self.providerSymbolName(identity.provider))
-                                .font(.system(size: 14, weight: .medium))
-                                .foregroundStyle(LeverTheme.inkPrimary)
-                                .frame(width: 20)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(Self.providerDisplayName(identity.provider))
-                                    .font(.system(size: 14.5, weight: .medium))
-                                    .foregroundStyle(LeverTheme.inkPrimary)
-                                if let email = identity.email, !email.isEmpty {
-                                    Text(email)
-                                        .font(.system(size: 12))
-                                        .foregroundStyle(LeverTheme.inkTertiary)
-                                }
-                            }
-                            Spacer()
-                        }
-                        .swipeActions {
-                            if linkedIdentities.count > 1 {
-                                Button(L("解绑", "Unlink"), role: .destructive) {
-                                    Task { await unlinkIdentity(identity.provider) }
-                                }
-                            }
-                        }
-                    }
-                    ForEach(linkableProviders) { provider in
-                        Button {
-                            Haptics.light()
-                            Task { await performOAuth(provider: provider, intent: "link") }
-                        } label: {
-                            HStack {
-                                Label(
-                                    L("关联 \(Self.providerDisplayName(provider.id)) 登录", "Link \(Self.providerDisplayName(provider.id))"),
-                                    systemImage: Self.providerSymbolName(provider.id)
-                                )
-                                .foregroundStyle(LeverTheme.inkPrimary)
-                                Spacer()
-                                if activeOAuthProvider == provider.id {
-                                    ProgressView().scaleEffect(0.8)
-                                }
-                            }
-                        }
-                        .disabled(isBusy)
-                    }
+                    signedOutContent
                 }
             }
-
-            // 2. Cloud Devices (Endorse / Revoke)
-            if cloudStatus?.signedIn == true && !activeCloudDevices.isEmpty {
-                Section(L("云端设备 (\(activeCloudDevices.count))", "Cloud Devices (\(activeCloudDevices.count))")) {
-                    ForEach(activeCloudDevices) { dev in
-                        HStack(spacing: 10) {
-                            Circle()
-                                .fill(dev.online ? LeverTheme.runningEmerald : LeverTheme.inkTertiary)
-                                .frame(width: 7, height: 7)
-                            VStack(alignment: .leading, spacing: 2) {
-                                HStack(spacing: 6) {
-                                    Text(dev.name.isEmpty ? String(dev.id.prefix(8)) : dev.name)
-                                        .font(.system(size: 14.5, weight: .medium))
-                                        .foregroundStyle(LeverTheme.inkPrimary)
-                                    if dev.current == true {
-                                        Text(L("本机", "This Device"))
-                                            .font(.system(size: 11, weight: .medium))
-                                            .foregroundStyle(LeverTheme.inkSecondary)
-                                    }
-                                    if dev.isRoot {
-                                        Text(L("根设备", "Root"))
-                                            .font(.system(size: 11, weight: .medium))
-                                            .foregroundStyle(LeverTheme.inkSecondary)
-                                    }
-                                }
-                                Text("\(dev.platform) · \(dev.role) · \((dev.verifiedEndorsed == true) ? L("已背书", "Endorsed") : L("待背书", "Pending"))")
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(LeverTheme.inkTertiary)
-                            }
-                            Spacer()
-                            if dev.verifiedEndorsed != true && cloudStatus?.endorsed == true {
-                                Button(L("背书", "Endorse")) {
-                                    Task { await endorseDevice(dev.id) }
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .controlSize(.small)
-                                .disabled(isBusy)
-                            }
-                        }
-                        .swipeActions {
-                            if dev.current != true {
-                                Button(L("吊销", "Revoke"), role: .destructive) {
-                                    Task { await revokeDevice(dev.id) }
-                                }
-                            }
-                        }
+            .padding(.horizontal, 18)
+            .padding(.top, 8)
+            .padding(.bottom, 32)
+        }
+        .scrollDismissesKeyboard(.interactively)
+        .background(LeverTheme.canvas.ignoresSafeArea())
+        .floatingTopBar {
+            LiquidGlassNavHeader(
+                title: "Lever Cloud",
+                backSystemImage: dismissOnPair ? "xmark" : "chevron.left",
+                onBack: { dismiss() }
+            ) {
+                if cloudStatus?.signedIn != true {
+                    LiquidGlassIconButton(
+                        systemImage: "slider.horizontal.3",
+                        accessibilityLabel: L("自定义控制面地址", "Custom Control Plane URL"),
+                        size: 38,
+                        iconSize: 15
+                    ) {
+                        showControlPlaneSheet = true
                     }
                 }
-            }
-
-            // 3. Standalone Self-Hosted Blind Relay
-            Section {
-                Toggle(isOn: $relayEnabled) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(L("启用独立盲中继", "Enable Standalone Blind Relay"))
-                            .font(.system(size: 15, weight: .medium))
-                            .foregroundStyle(LeverTheme.inkPrimary)
-                        Text(L("无需账号或数据库，连接自部署的 lever-relay 节点", "Connect to a self-hosted stateless lever-relay without an account"))
-                            .font(.system(size: 12))
-                            .foregroundStyle(LeverTheme.inkTertiary)
-                    }
-                }
-                .tint(LeverTheme.switchTint)
-
-                if relayEnabled {
-                    TextField("https://relay.example.com", text: $relayEndpoint)
-                        .keyboardType(.URL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .font(.system(size: 13.5, design: .monospaced))
-
-                    TextField(L("QUIC UDP 端口（可选，如 443）", "QUIC UDP Port (optional, e.g. 443)"), text: $relayQuicPort)
-                        .keyboardType(.numberPad)
-                        .font(.system(size: 13.5, design: .monospaced))
-
-                    SecureField(
-                        relayStatus?.hasSecret == true
-                            ? L("接入密钥（已保存，留空保持不变）", "Secret (saved; leave blank to keep)")
-                            : L("接入密钥 RELAY_SECRET", "Relay Secret"),
-                        text: $relaySecret
-                    )
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .font(.system(size: 13.5, design: .monospaced))
-
-                    TextField(L("自签证书 TLS SPKI 指纹（可选，sha256:...）", "Self-Signed TLS SPKI Pin (optional)"), text: $relayTlsPin)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .font(.system(size: 13, design: .monospaced))
-                }
-
-                Button {
-                    Task { await saveRelayConfig() }
-                } label: {
-                    HStack {
-                        Text(relayEnabled ? L("保存并应用盲中继", "Save & Apply Relay") : L("保存关闭状态", "Save Disabled State"))
-                            .fontWeight(.semibold)
-                        Spacer()
-                        if isBusy { ProgressView().scaleEffect(0.8) }
-                    }
-                }
-                .disabled(isBusy || (relayEnabled && (relayEndpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (relaySecret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && relayStatus?.hasSecret != true))))
-            } header: {
-                Text(L("独立盲中继（自部署 lever-relay）", "Standalone Blind Relay"))
             }
         }
-        .listStyle(.insetGrouped)
-        .scrollContentBackground(.hidden)
-        .background(LeverTheme.canvas)
-        .navigationTitle(L("Lever Cloud 与盲中继", "Cloud & Relay"))
-        .navigationBarTitleDisplayMode(.inline)
+        .background(InteractivePopEnabler())
+        .toolbar(.hidden, for: .navigationBar)
         .task {
             await loadAll()
         }
-        .alert(L("使用离线恢复密钥接管根设备", "Recover Root Device"), isPresented: $showRecoverDialog) {
-            TextField("lvrec_...", text: $recoverKeyInput)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-            Button(L("取消", "Cancel"), role: .cancel) { recoverKeyInput = "" }
-            Button(L("确认接管", "Recover")) {
-                let rk = recoverKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
-                recoverKeyInput = ""
-                if !rk.isEmpty {
-                    Task { await recoverRoot(rk) }
+        .task(id: otpResendCooldown > 0) {
+            guard otpResendCooldown > 0 else { return }
+            while otpResendCooldown > 0 && !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard !Task.isCancelled else { break }
+                if otpResendCooldown > 0 {
+                    otpResendCooldown -= 1
+                }
+            }
+        }
+        .sheet(isPresented: $showRelaySheet) {
+            standaloneRelaySheet
+        }
+        .onChange(of: showRelaySheet) { _, isPresented in
+            if isPresented, let rs = relayStatus {
+                relayEnabled = rs.enabled
+                relayEndpoint = rs.endpoint ?? ""
+                relayQuicPort = (rs.quicPort ?? 0) > 0 ? String(rs.quicPort ?? 0) : ""
+                relayTlsPin = rs.tlsPin ?? ""
+                relaySecret = ""
+            }
+        }
+        .sheet(isPresented: $showControlPlaneSheet) {
+            controlPlaneSheet
+        }
+        .alert(L("重置设备信任并设为新根设备？", "Reset Device Trust?"), isPresented: $showResetRootConfirm) {
+            Button(L("取消", "Cancel"), role: .cancel) {}
+            Button(L("确认重置并接管", "Reset & Take Over"), role: .destructive) {
+                Task { await resetRootDevice() }
+            }
+        } message: {
+            Text(L(
+                "若所有旧设备已丢失，此操作将吊销账号下全部旧设备与会话并立即断开旧中继，仅保留本机作为新根设备。账号与订阅不受影响。",
+                "Revokes all previous devices and sessions, disconnects old relays, and sets this device as the new root. Your account and subscription are unaffected."
+            ))
+        }
+        .alert(
+            L("吊销此设备？", "Revoke Device?"),
+            isPresented: Binding(
+                get: { pendingRevokeDevice != nil },
+                set: { if !$0 { pendingRevokeDevice = nil } }
+            )
+        ) {
+            Button(L("取消", "Cancel"), role: .cancel) { pendingRevokeDevice = nil }
+            Button(L("确认吊销", "Revoke"), role: .destructive) {
+                if let dev = pendingRevokeDevice {
+                    pendingRevokeDevice = nil
+                    Task { await revokeDevice(dev.id) }
                 }
             }
         } message: {
-            Text(L("输入首次初始化账号时保存的恢复密钥，成功后旧密钥将作废并生成新密钥。", "Enter the recovery key saved during initial account setup. It will be rotated upon success."))
+            let name = pendingRevokeDevice?.name.isEmpty == false
+                ? pendingRevokeDevice!.name
+                : String((pendingRevokeDevice?.id ?? "").prefix(8))
+            Text(L(
+                "将立即断开「\(name)」的云中继会话并吊销其端到端背书。",
+                "Immediately disconnects \"\(name)\" from cloud relays and revokes its E2EE endorsement."
+            ))
+        }
+        .alert(
+            L("解绑登录方式？", "Unlink Sign-In Method?"),
+            isPresented: Binding(
+                get: { pendingUnlinkIdentity != nil },
+                set: { if !$0 { pendingUnlinkIdentity = nil } }
+            )
+        ) {
+            Button(L("取消", "Cancel"), role: .cancel) { pendingUnlinkIdentity = nil }
+            Button(L("确认解绑", "Unlink"), role: .destructive) {
+                if let identity = pendingUnlinkIdentity {
+                    pendingUnlinkIdentity = nil
+                    Task { await unlinkIdentity(identity.provider) }
+                }
+            }
+        } message: {
+            let label = Self.providerDisplayName(pendingUnlinkIdentity?.provider ?? "")
+            Text(L(
+                "解绑后将无法通过 \(label) 登录此 Lever Cloud 账号，可随时重新关联。",
+                "You will no longer be able to sign in with \(label). You can re-link it anytime."
+            ))
+        }
+        .sheet(isPresented: $showInviteJoinScanner) {
+            QRScannerSheet(
+                title: L("扫码加入已有账号", "Scan Invite QR"),
+                hint: L("对准已登录电脑或手机上「生成添加二维码」显示的二维码", "Align the device invite QR code shown on your signed-in Lever device"),
+                validator: { Self.isCloudInviteLink($0) }
+            ) { scanned in
+                showInviteJoinScanner = false
+                Task { await joinCloudInvite(scanned) }
+            }
+        }
+        .sheet(isPresented: $showInviteQRSheet, onDismiss: {
+            Task { await cancelActiveInvite() }
+        }) {
+            NavigationStack {
+                VStack(spacing: 18) {
+                    Text(L("用新手机上的 Lever 扫描此二维码，一步完成账号登录与端到端背书。保持此页面打开直至完成。", "Scan this QR code with Lever on your new device to sign in and endorse in one step. Keep this screen open until finished."))
+                        .font(.system(size: 13.5))
+                        .foregroundStyle(LeverTheme.inkSecondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 20)
+
+                    if activeInviteExpired {
+                        VStack(spacing: 12) {
+                            Text(L("二维码已过期，请重新生成", "QR code expired"))
+                                .font(.system(size: 14))
+                                .foregroundStyle(LeverTheme.inkSecondary)
+                            Button(L("重新生成", "Regenerate")) {
+                                Task { await startInviteSession() }
+                            }
+                            .buttonStyle(.borderedProminent)
+                        }
+                        .frame(height: 220)
+                    } else if let qrImg = Self.generateQRImage(from: activeInviteQRLink) {
+                        Image(uiImage: qrImg)
+                            .interpolation(.none)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: 210, height: 210)
+                            .padding(14)
+                            .background(Color.white)
+                            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                    .strokeBorder(LeverTheme.hairline, lineWidth: 0.5)
+                            )
+                    } else {
+                        ProgressView()
+                            .frame(height: 220)
+                    }
+
+                    if !activeInviteQRLink.isEmpty && !activeInviteExpired {
+                        HStack(spacing: 12) {
+                            ProgressView().scaleEffect(0.8)
+                            Text(L("等待新设备扫码加入（5 分钟内有效）…", "Waiting for new device (valid 5 min)…"))
+                                .font(.system(size: 13))
+                                .foregroundStyle(LeverTheme.inkSecondary)
+                        }
+
+                        Button {
+                            UIPasteboard.general.string = activeInviteQRLink
+                            Haptics.success()
+                            bannerMessage = L("已复制设备邀请链接", "Invite link copied")
+                        } label: {
+                            Label(L("复制邀请链接", "Copy Invite Link"), systemImage: "doc.on.doc")
+                        }
+                        .buttonStyle(.bordered)
+                    }
+
+                    Spacer()
+                }
+                .padding(.top, 24)
+                .background(LeverTheme.canvas.ignoresSafeArea())
+                .navigationTitle(L("扫码添加新设备", "Add New Device"))
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button(L("关闭", "Close")) { showInviteQRSheet = false }
+                    }
+                }
+                .task(id: activeInviteID) {
+                    await pollActiveInviteLoop()
+                }
+            }
         }
         .sheet(isPresented: $showWebQRScanner) {
             QRScannerSheet(
-                title: L("扫码授权网页登录", "Approve Web Login"),
-                hint: L("对准陌生电脑网页版 Lever 显示的临时登录二维码", "Align the temporary web login QR code shown in Lever Web")
+                title: L("扫码批准登录", "Approve Device / Web Login"),
+                hint: L("对准新电脑或网页版 Lever 显示的登录二维码", "Align the login QR code shown on a new Lever Desktop or Web"),
+                validator: { Self.parseWebQR($0) != nil }
             ) { scanned in
                 showWebQRScanner = false
-                if let name = Self.parseWebQRDeviceName(scanned) {
+                if let parsed = Self.parseWebQR(scanned) {
                     pendingWebQRLink = scanned
-                    pendingWebQRName = name
+                    pendingWebQRName = parsed.name
+                    pendingWebQRIsWeb = parsed.isWeb
                 } else {
-                    errorMessage = L("未识别到有效的网页临时登录二维码", "Invalid temporary web login QR code")
+                    errorMessage = L("未识别到有效的扫码登录二维码", "Invalid login QR code")
                 }
             }
         }
         .alert(
-            L("批准临时网页登录？", "Approve Temporary Web Login?"),
+            pendingWebQRIsWeb
+                ? L("批准临时网页登录？", "Approve Temporary Web Login?")
+                : L("批准新设备登录并背书？", "Approve New Device Login?"),
             isPresented: Binding(
                 get: { pendingWebQRLink != nil },
                 set: { if !$0 { pendingWebQRLink = nil } }
             )
         ) {
             Button(L("取消", "Cancel"), role: .cancel) { pendingWebQRLink = nil }
-            Button(L("批准（7 天有效）", "Approve (7 days)")) {
+            Button(pendingWebQRIsWeb ? L("批准（7 天有效）", "Approve (7 days)") : L("批准并背书", "Approve & Endorse")) {
                 if let link = pendingWebQRLink {
+                    let isWeb = pendingWebQRIsWeb
+                    let name = pendingWebQRName
                     pendingWebQRLink = nil
-                    Task { await approveWebQR(link) }
+                    Task { await approveWebQR(link, deviceName: name, isWeb: isWeb) }
                 }
             }
         } message: {
-            Text(L(
-                "将为「\(pendingWebQRName)」签发 7 天自动过期的临时端到端访问权限，期间可随时在云端设备列表中撤销。",
-                "Grants 7-day auto-expiring E2EE access to \"\(pendingWebQRName)\". You can revoke it anytime from Cloud Devices."
-            ))
+            Text(
+                pendingWebQRIsWeb
+                    ? L(
+                        "将为「\(pendingWebQRName)」签发 7 天自动过期的临时端到端访问权限，期间可随时在云端设备列表中撤销。",
+                        "Grants 7-day auto-expiring E2EE access to \"\(pendingWebQRName)\". You can revoke it anytime from Cloud Devices."
+                    )
+                    : L(
+                        "将允许「\(pendingWebQRName)」登录你的 Lever Cloud 账号并自动签发端到端背书。",
+                        "Signs \"\(pendingWebQRName)\" into your Lever Cloud account with E2EE endorsement."
+                    )
+            )
         }
         .alert(L("确认注销 Lever Cloud 账号？", "Delete Lever Cloud Account?"), isPresented: $showDeleteConfirm) {
             Button(L("取消", "Cancel"), role: .cancel) {}
@@ -1658,18 +1557,1184 @@ struct CloudRelaySettingsView: View {
         }
     }
 
-    private var cloudAccountSubtitle: String {
+    // MARK: - Signed-Out View (Proposal B: Focused Auth Card + Clean Utility List)
+
+    @ViewBuilder
+    private var signedOutContent: some View {
+        // Compact Brand Hero Row
+        HStack(spacing: 13) {
+            LeverBrandMark(size: 46)
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(L("登录 Lever Cloud", "Sign in to Lever Cloud"))
+                    .font(.system(size: 20, weight: .bold))
+                    .tracking(-0.3)
+                    .foregroundStyle(LeverTheme.inkPrimary)
+                Text(L("跨网端到端直连名下电脑与加密推送", "Zero-QR E2EE discovery & encrypted push"))
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(LeverTheme.inkSecondary)
+                    .lineLimit(2)
+            }
+
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 2)
+        .padding(.top, 4)
+        .padding(.bottom, 4)
+
+        // Focused Main Auth Card
+        VStack(spacing: 0) {
+            if !availableIOSProviders.isEmpty {
+                VStack(spacing: 10) {
+                    ForEach(availableIOSProviders) { provider in
+                        oauthButton(for: provider)
+                    }
+                }
+
+                HStack(spacing: 12) {
+                    Rectangle()
+                        .fill(LeverTheme.hairlineStrong)
+                        .frame(height: 0.5)
+                    Text(L("或使用邮箱验证码", "Or continue with email"))
+                        .font(.system(size: 12))
+                        .foregroundStyle(LeverTheme.inkTertiary)
+                        .fixedSize()
+                    Rectangle()
+                        .fill(LeverTheme.hairlineStrong)
+                        .frame(height: 0.5)
+                }
+                .padding(.vertical, 14)
+            }
+
+            emailOrOTPSection
+        }
+        .padding(16)
+        .background(LeverTheme.surface)
+        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 22, style: .continuous)
+                .strokeBorder(LeverTheme.hairline, lineWidth: 0.5)
+        )
+        .shadow(color: cardShadowColor, radius: 12, x: 0, y: 4)
+
+        // Secondary Utility Card (Scan QR to Join + Standalone Blind Relay)
+        VStack(spacing: 0) {
+            utilityRow(
+                icon: "qrcode.viewfinder",
+                title: L("扫码加入已有账号", "Scan QR to Join Account"),
+                subtitle: L("一步登录并自动完成端到端背书", "Sign in & endorse in one scan"),
+                statusText: nil,
+                statusActive: false
+            ) {
+                Haptics.light()
+                showInviteJoinScanner = true
+            }
+            .disabled(isBusy)
+
+            Rectangle()
+                .fill(LeverTheme.hairline)
+                .frame(height: 0.5)
+                .padding(.leading, 60)
+                .padding(.trailing, 14)
+
+            utilityRow(
+                icon: "server.rack",
+                title: L("独立盲中继（自部署）", "Standalone Blind Relay"),
+                subtitle: L("无需账号 · 自建 lever-relay", "Accountless self-hosted lever-relay"),
+                statusText: isStandaloneRelayActive ? L("已启用", "On") : L("未启用", "Off"),
+                statusActive: isStandaloneRelayActive
+            ) {
+                Haptics.light()
+                showRelaySheet = true
+            }
+        }
+        .background(LeverTheme.surface)
+        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(LeverTheme.hairline, lineWidth: 0.5)
+        )
+        .shadow(color: cardShadowColor, radius: 10, x: 0, y: 3)
+
+        // Bottom Trust & Control Plane Footer
+        HStack(spacing: 8) {
+            HStack(spacing: 4) {
+                Image(systemName: "checkmark.shield")
+                    .font(.system(size: 11.5, weight: .medium))
+                Text(L("零知识端到端加密", "Zero-knowledge E2EE"))
+                    .font(.system(size: 11.5))
+            }
+            .foregroundStyle(LeverTheme.inkTertiary)
+
+            Text("·")
+                .font(.system(size: 11.5))
+                .foregroundStyle(LeverTheme.inkTertiary)
+
+            Button {
+                Haptics.light()
+                showControlPlaneSheet = true
+            } label: {
+                Text(L("控制面地址", "Control Plane"))
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(LeverTheme.inkSecondary)
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 3)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.top, 10)
+    }
+
+    @ViewBuilder
+    private func oauthButton(for provider: MobileCloudAuthProvider) -> some View {
+        let isApple = provider.id == "apple"
+        let secondaryBg = colorScheme == .dark ? LeverTheme.surfaceInset : LeverTheme.surfaceElevated
+        let secondaryBorder = colorScheme == .dark ? LeverTheme.hairlineStrong : LeverTheme.hairline
+
+        Button {
+            Haptics.light()
+            Task { await performOAuth(provider: provider, intent: "login") }
+        } label: {
+            HStack(spacing: 9) {
+                if activeOAuthProvider == provider.id {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(isApple ? LeverTheme.surface : LeverTheme.inkPrimary)
+                } else {
+                    OAuthProviderIconView(provider: provider.id, size: 18)
+                }
+                Text(Self.providerSignInTitle(provider))
+                    .font(.system(size: 15, weight: .semibold))
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 48)
+            .background(isApple ? LeverTheme.inkPrimary : secondaryBg)
+            .foregroundStyle(isApple ? LeverTheme.surface : LeverTheme.inkPrimary)
+            .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                    .strokeBorder(isApple ? Color.clear : secondaryBorder, lineWidth: 0.75)
+            )
+        }
+        .buttonStyle(CloudTactileButtonStyle())
+        .disabled(isBusy)
+    }
+
+    @ViewBuilder
+    private var emailOrOTPSection: some View {
+        if otpSent {
+            VStack(spacing: 12) {
+                HStack(spacing: 8) {
+                    HStack(spacing: 0) {
+                        Text(L("验证码已发送至 ", "Code sent to "))
+                            .foregroundStyle(LeverTheme.inkSecondary)
+                        Text(trimmedEmail)
+                            .fontWeight(.semibold)
+                            .foregroundStyle(LeverTheme.inkPrimary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    .font(.system(size: 12))
+
+                    Spacer(minLength: 6)
+
+                    Button {
+                        Haptics.light()
+                        withAnimation(.snappy(duration: 0.22)) {
+                            otpSent = false
+                            codeInput = ""
+                            otpResendCooldown = 0
+                        }
+                        focusedField = .email
+                    } label: {
+                        Text(L("更换邮箱", "Change"))
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(LeverTheme.inkSecondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 3)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isBusy)
+                }
+
+                // 6-Box Segmented OTP Input backed by single `.oneTimeCode` TextField for native AutoFill & paste
+                ZStack {
+                    TextField("", text: $codeInput)
+                        .keyboardType(.numberPad)
+                        .textContentType(.oneTimeCode)
+                        .focused($focusedField, equals: .otp)
+                        .frame(width: 1, height: 1)
+                        .opacity(0.01)
+                        .onChange(of: codeInput) { _, newValue in
+                            let filtered = String(newValue.filter(\.isNumber).prefix(6))
+                            if filtered != newValue {
+                                codeInput = filtered
+                            }
+                        }
+
+                    HStack(spacing: 7) {
+                        let chars = Array(normalizedOTPCode)
+                        ForEach(0..<6, id: \.self) { idx in
+                            let isActive = focusedField == .otp && (idx == min(chars.count, 5))
+                            let digitText = idx < chars.count ? String(chars[idx]) : ""
+
+                            Text(digitText)
+                                .font(.system(size: 18, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(LeverTheme.inkPrimary)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 44)
+                                .background(LeverTheme.surface)
+                                .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                        .strokeBorder(
+                                            isActive ? LeverTheme.inkPrimary : LeverTheme.hairline,
+                                            lineWidth: isActive ? 1.5 : 0.75
+                                        )
+                                )
+                        }
+                    }
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        focusedField = .otp
+                    }
+                }
+
+                HStack(spacing: 10) {
+                    Button {
+                        Task { await startCloudOTP() }
+                    } label: {
+                        Text(
+                            otpResendCooldown > 0
+                                ? L("\(otpResendCooldown)s 后可重发", "Resend in \(otpResendCooldown)s")
+                                : L("重新发送验证码", "Resend code")
+                        )
+                        .font(.system(size: 12.5, weight: otpResendCooldown > 0 ? .regular : .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(otpResendCooldown > 0 ? LeverTheme.inkTertiary : LeverTheme.inkPrimary)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isBusy || otpResendCooldown > 0)
+
+                    Spacer()
+
+                    Button {
+                        Haptics.light()
+                        focusedField = nil
+                        Task { await verifyCloudOTP() }
+                    } label: {
+                        HStack(spacing: 6) {
+                            if isBusy && activeOAuthProvider == nil {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .tint(LeverTheme.surface)
+                            }
+                            Text(L("验证并登录", "Verify & Sign In"))
+                                .font(.system(size: 13.5, weight: .semibold))
+                        }
+                        .padding(.horizontal, 16)
+                        .frame(height: 38)
+                        .background(canVerifyOTP ? LeverTheme.inkPrimary : LeverTheme.surfacePill)
+                        .foregroundStyle(canVerifyOTP ? LeverTheme.surface : LeverTheme.inkTertiary)
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                    .buttonStyle(CloudTactileButtonStyle())
+                    .disabled(!canVerifyOTP)
+                }
+            }
+            .padding(13)
+            .background(LeverTheme.surfaceInset)
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(LeverTheme.hairline, lineWidth: 0.5)
+            )
+            .transition(.opacity.combined(with: .move(edge: .top)))
+        } else {
+            HStack(spacing: 8) {
+                TextField(L("输入邮箱地址", "Email address"), text: $emailInput)
+                    .keyboardType(.emailAddress)
+                    .textContentType(.emailAddress)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .submitLabel(.send)
+                    .focused($focusedField, equals: .email)
+                    .font(.system(size: 14.5))
+                    .foregroundStyle(LeverTheme.inkPrimary)
+                    .onSubmit {
+                        if canSendOTP {
+                            Task { await startCloudOTP() }
+                        }
+                    }
+
+                Button {
+                    Haptics.light()
+                    Task { await startCloudOTP() }
+                } label: {
+                    HStack(spacing: 5) {
+                        if isBusy && activeOAuthProvider == nil {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .tint(canSendOTP ? LeverTheme.surface : LeverTheme.inkTertiary)
+                        }
+                        Text(L("发送验证码", "Send Code"))
+                            .font(.system(size: 13, weight: .semibold))
+                    }
+                    .padding(.horizontal, 13)
+                    .frame(height: 38)
+                    .background(canSendOTP ? LeverTheme.inkPrimary : LeverTheme.surfacePill)
+                    .foregroundStyle(canSendOTP ? LeverTheme.surface : LeverTheme.inkTertiary)
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+                .buttonStyle(CloudTactileButtonStyle())
+                .disabled(!canSendOTP)
+            }
+            .padding(.leading, 14)
+            .padding(.trailing, 5)
+            .frame(height: 48)
+            .background(LeverTheme.surfaceInset)
+            .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                    .strokeBorder(
+                        focusedField == .email ? LeverTheme.inkPrimary : LeverTheme.hairline,
+                        lineWidth: focusedField == .email ? 1.5 : 0.5
+                    )
+            )
+        }
+    }
+
+    @ViewBuilder
+    private func utilityRow(
+        icon: String,
+        title: String,
+        subtitle: String,
+        statusText: String?,
+        statusActive: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                Image(systemName: icon)
+                    .font(.system(size: 15.5, weight: .medium))
+                    .foregroundStyle(LeverTheme.inkPrimary)
+                    .frame(width: 34, height: 34)
+                    .background(LeverTheme.surfaceInset)
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.system(size: 14.5, weight: .semibold))
+                        .foregroundStyle(LeverTheme.inkPrimary)
+                        .lineLimit(1)
+                    Text(subtitle)
+                        .font(.system(size: 12))
+                        .foregroundStyle(LeverTheme.inkSecondary)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 6)
+
+                if let statusText {
+                    Text(statusText)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(statusActive ? LeverTheme.runningEmerald : LeverTheme.inkSecondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(statusActive ? LeverTheme.runningEmeraldSoft : LeverTheme.surfaceInset)
+                        .clipShape(Capsule())
+                }
+
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(LeverTheme.inkTertiary)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 13)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - Signed-In View (Crafted Cards + Official OAuth Icons)
+
+    @ViewBuilder
+    private var signedInContent: some View {
+        // 1. Account Identity & Quota Hero Card
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 12) {
+                ZStack(alignment: .bottomTrailing) {
+                    Circle()
+                        .fill(LeverTheme.inkPrimary)
+                        .frame(width: 46, height: 46)
+                        .overlay {
+                            Text(accountInitial)
+                                .font(.system(size: 18, weight: .semibold))
+                                .foregroundStyle(LeverTheme.surface)
+                        }
+
+                    Circle()
+                        .fill(cloudStatus?.endorsed == true ? LeverTheme.runningEmerald : LeverTheme.approvalAmber)
+                        .frame(width: 12, height: 12)
+                        .overlay(
+                            Circle()
+                                .strokeBorder(LeverTheme.surface, lineWidth: 2.5)
+                        )
+                        .offset(x: 1, y: 1)
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(cloudStatus?.email ?? "Lever Cloud")
+                            .font(.system(size: 15.5, weight: .semibold))
+                            .foregroundStyle(LeverTheme.inkPrimary)
+                            .lineLimit(1)
+
+                        if let plan = cloudStatus?.entitlements?.plan, !plan.isEmpty {
+                            Text(plan.uppercased())
+                                .font(.system(size: 10, weight: .bold))
+                                .tracking(0.4)
+                                .foregroundStyle(LeverTheme.inkPrimary)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(LeverTheme.surfacePill)
+                                .clipShape(Capsule())
+                        }
+                    }
+
+                    Text(cloudAccountHeroStatusText)
+                        .font(.system(size: 12))
+                        .foregroundStyle(cloudStatus?.endorsed == true ? LeverTheme.inkSecondary : LeverTheme.approvalAmber)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Spacer(minLength: 0)
+            }
+
+            if let ent = cloudStatus?.entitlements, let cap = ent.monthlyRelayBytes, cap > 0 {
+                let used = max(0, (ent.usedBytesIn ?? 0) + (ent.usedBytesOut ?? 0))
+                let ratio = min(1.0, max(0.0, Double(used) / Double(cap)))
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text(L("本月加密中继流量", "Monthly Encrypted Relay"))
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(LeverTheme.inkSecondary)
+                        Spacer()
+                        Text("\(Self.formatBytes(used)) / \(Self.formatBytes(cap))")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .monospacedDigit()
+                            .foregroundStyle(LeverTheme.inkPrimary)
+                    }
+
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Capsule()
+                                .fill(LeverTheme.surfaceInset)
+                            Capsule()
+                                .fill(ratio >= 0.9 ? LeverTheme.approvalAmber : LeverTheme.inkPrimary)
+                                .frame(width: max(ratio > 0 ? 6 : 0, geo.size.width * ratio))
+                        }
+                    }
+                    .frame(height: 5)
+                }
+            }
+
+            // Quick Actions
+            HStack(spacing: 8) {
+                signedInQuickAction(
+                    icon: "arrow.triangle.2.circlepath",
+                    title: L("同步设备", "Sync"),
+                    isLoading: isBusy && activeOAuthProvider == nil
+                ) {
+                    Task { await syncCloudHosts() }
+                }
+
+                if cloudStatus?.endorsed == true {
+                    signedInQuickAction(
+                        icon: "qrcode.viewfinder",
+                        title: L("扫码批准", "Approve QR")
+                    ) {
+                        Haptics.light()
+                        showWebQRScanner = true
+                    }
+
+                    signedInQuickAction(
+                        icon: "qrcode",
+                        title: L("添加设备", "Add Device")
+                    ) {
+                        Haptics.light()
+                        Task { await openInviteQRSheet() }
+                    }
+                } else {
+                    signedInQuickAction(
+                        icon: "arrow.counterclockwise",
+                        title: L("重置根设备", "Reset Root")
+                    ) {
+                        Haptics.light()
+                        showResetRootConfirm = true
+                    }
+                }
+            }
+        }
+        .padding(16)
+        .background(LeverTheme.surface)
+        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(LeverTheme.hairline, lineWidth: 0.5)
+        )
+        .shadow(color: cardShadowColor, radius: 12, x: 0, y: 4)
+
+        // 2. Linked Sign-In Methods (Official Icons)
+        if !linkedIdentities.isEmpty || !linkableProviders.isEmpty {
+            VStack(alignment: .leading, spacing: 7) {
+                sectionKicker(L("已关联登录方式", "Linked Sign-In Methods"))
+
+                VStack(spacing: 0) {
+                    let totalLinked = linkedIdentities.count
+                    ForEach(Array(linkedIdentities.enumerated()), id: \.element.id) { idx, identity in
+                        if idx > 0 {
+                            insetRowDivider(leading: 54)
+                        }
+                        HStack(spacing: 11) {
+                            OAuthProviderIconView(provider: identity.provider, size: 16)
+                                .foregroundStyle(LeverTheme.inkPrimary)
+                                .frame(width: 30, height: 30)
+                                .background(LeverTheme.surfaceInset)
+                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(Self.providerDisplayName(identity.provider))
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(LeverTheme.inkPrimary)
+                                if let email = identity.email, !email.isEmpty {
+                                    Text(email)
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(LeverTheme.inkTertiary)
+                                        .lineLimit(1)
+                                }
+                            }
+
+                            Spacer(minLength: 6)
+
+                            Text(L("已关联", "Linked"))
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(LeverTheme.runningEmerald)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(LeverTheme.runningEmeraldSoft)
+                                .clipShape(Capsule())
+
+                            if totalLinked > 1 {
+                                Button {
+                                    Haptics.light()
+                                    pendingUnlinkIdentity = identity
+                                } label: {
+                                    Text(L("解绑", "Unlink"))
+                                        .font(.system(size: 11.5, weight: .medium))
+                                        .foregroundStyle(LeverTheme.inkSecondary)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 4)
+                                        .background(LeverTheme.surfaceInset)
+                                        .clipShape(Capsule())
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(isBusy)
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 11)
+                    }
+
+                    ForEach(Array(linkableProviders.enumerated()), id: \.element.id) { idx, provider in
+                        if !linkedIdentities.isEmpty || idx > 0 {
+                            insetRowDivider(leading: 54)
+                        }
+                        HStack(spacing: 11) {
+                            OAuthProviderIconView(provider: provider.id, size: 16)
+                                .foregroundStyle(LeverTheme.inkPrimary)
+                                .frame(width: 30, height: 30)
+                                .background(LeverTheme.surfaceInset)
+                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(Self.providerDisplayName(provider.id))
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(LeverTheme.inkPrimary)
+                                Text(L("未关联", "Not linked"))
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(LeverTheme.inkTertiary)
+                            }
+
+                            Spacer(minLength: 6)
+
+                            Button {
+                                Haptics.light()
+                                Task { await performOAuth(provider: provider, intent: "link") }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    if activeOAuthProvider == provider.id {
+                                        ProgressView()
+                                            .controlSize(.mini)
+                                            .tint(LeverTheme.inkPrimary)
+                                    }
+                                    Text(L("关联", "Link"))
+                                        .font(.system(size: 12, weight: .semibold))
+                                }
+                                .foregroundStyle(LeverTheme.inkPrimary)
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 5)
+                                .background(LeverTheme.surfaceInset)
+                                .clipShape(Capsule())
+                            }
+                            .buttonStyle(CloudTactileButtonStyle())
+                            .disabled(isBusy)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 11)
+                    }
+                }
+                .background(LeverTheme.surface)
+                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .strokeBorder(LeverTheme.hairline, lineWidth: 0.5)
+                )
+                .shadow(color: cardShadowColor, radius: 10, x: 0, y: 3)
+            }
+        }
+
+        // 3. Cloud Devices
+        if !activeCloudDevices.isEmpty {
+            VStack(alignment: .leading, spacing: 7) {
+                sectionKicker(L("云端设备（\(activeCloudDevices.count)）", "Cloud Devices (\(activeCloudDevices.count))"))
+
+                VStack(spacing: 0) {
+                    ForEach(Array(activeCloudDevices.enumerated()), id: \.element.id) { idx, dev in
+                        if idx > 0 {
+                            insetRowDivider(leading: 54)
+                        }
+                        HStack(spacing: 11) {
+                            Image(systemName: Self.devicePlatformIcon(dev.platform))
+                                .font(.system(size: 14.5, weight: .medium))
+                                .foregroundStyle(LeverTheme.inkPrimary)
+                                .frame(width: 30, height: 30)
+                                .background(LeverTheme.surfaceInset)
+                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 5) {
+                                    Text(dev.name.isEmpty ? String(dev.id.prefix(8)) : dev.name)
+                                        .font(.system(size: 14, weight: .semibold))
+                                        .foregroundStyle(LeverTheme.inkPrimary)
+                                        .lineLimit(1)
+
+                                    if dev.current == true {
+                                        miniTag(L("本机", "This"))
+                                    }
+                                    if dev.isRoot {
+                                        miniTag(L("根设备", "Root"))
+                                    }
+                                }
+
+                                Text("\(dev.platform) · \(dev.role) · \((dev.verifiedEndorsed == true) ? L("已背书", "Endorsed") : L("待背书", "Pending"))")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(LeverTheme.inkTertiary)
+                                    .lineLimit(1)
+                            }
+
+                            Spacer(minLength: 6)
+
+                            if dev.verifiedEndorsed != true && cloudStatus?.endorsed == true {
+                                Button {
+                                    Haptics.light()
+                                    Task { await endorseDevice(dev.id) }
+                                } label: {
+                                    Text(L("背书", "Endorse"))
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundStyle(LeverTheme.surface)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                        .background(LeverTheme.inkPrimary)
+                                        .clipShape(Capsule())
+                                }
+                                .buttonStyle(CloudTactileButtonStyle())
+                                .disabled(isBusy)
+                            }
+
+                            if dev.current != true {
+                                Button {
+                                    Haptics.light()
+                                    pendingRevokeDevice = dev
+                                } label: {
+                                    Text(L("吊销", "Revoke"))
+                                        .font(.system(size: 11.5, weight: .medium))
+                                        .foregroundStyle(LeverTheme.unreadRed)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 4)
+                                        .background(LeverTheme.surfaceInset)
+                                        .clipShape(Capsule())
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(isBusy)
+                            }
+
+                            Circle()
+                                .fill(dev.online ? LeverTheme.runningEmerald : LeverTheme.inkTertiary.opacity(0.5))
+                                .frame(width: 7, height: 7)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 11)
+                    }
+                }
+                .background(LeverTheme.surface)
+                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .strokeBorder(LeverTheme.hairline, lineWidth: 0.5)
+                )
+                .shadow(color: cardShadowColor, radius: 10, x: 0, y: 3)
+            }
+        }
+
+        // 4. Standalone Blind Relay Entry
+        VStack(alignment: .leading, spacing: 7) {
+            sectionKicker(L("高级连接", "Advanced Connection"))
+
+            utilityRow(
+                icon: "server.rack",
+                title: L("独立盲中继（自部署）", "Standalone Blind Relay"),
+                subtitle: L("无需账号 · 自建 lever-relay", "Accountless self-hosted lever-relay"),
+                statusText: isStandaloneRelayActive ? L("已启用", "On") : L("未启用", "Off"),
+                statusActive: isStandaloneRelayActive
+            ) {
+                Haptics.light()
+                showRelaySheet = true
+            }
+            .background(LeverTheme.surface)
+            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .strokeBorder(LeverTheme.hairline, lineWidth: 0.5)
+            )
+            .shadow(color: cardShadowColor, radius: 10, x: 0, y: 3)
+        }
+
+        // 5. Sign Out & Delete Account
+        VStack(spacing: 10) {
+            Button {
+                Haptics.light()
+                Task { await logoutCloud() }
+            } label: {
+                Text(L("退出 Lever Cloud", "Sign Out"))
+                    .font(.system(size: 14.5, weight: .semibold))
+                    .foregroundStyle(LeverTheme.inkPrimary)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 46)
+                    .background(LeverTheme.surface)
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(LeverTheme.hairline, lineWidth: 0.5)
+                    )
+            }
+            .buttonStyle(CloudTactileButtonStyle())
+            .disabled(isBusy)
+
+            Button {
+                Haptics.light()
+                showDeleteConfirm = true
+            } label: {
+                Text(L("注销 Lever Cloud 账号", "Delete Cloud Account"))
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(LeverTheme.unreadRed)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 40)
+            }
+            .buttonStyle(.plain)
+            .disabled(isBusy)
+        }
+        .padding(.top, 6)
+    }
+
+    @ViewBuilder
+    private func signedInQuickAction(
+        icon: String,
+        title: String,
+        isLoading: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            VStack(spacing: 5) {
+                if isLoading {
+                    ProgressView()
+                        .controlSize(.small)
+                        .frame(height: 18)
+                } else {
+                    Image(systemName: icon)
+                        .font(.system(size: 15.5, weight: .medium))
+                        .frame(height: 18)
+                }
+                Text(title)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(LeverTheme.inkPrimary)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 10)
+            .background(LeverTheme.surfaceInset)
+            .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+        }
+        .buttonStyle(CloudTactileButtonStyle())
+        .disabled(isBusy)
+    }
+
+    // MARK: - Standalone Blind Relay Sheet
+
+    private var standaloneRelaySheet: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 14) {
+                    if let err = errorMessage, !err.isEmpty {
+                        feedbackBanner(text: err, isError: true) {
+                            errorMessage = nil
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 14) {
+                        Toggle(isOn: $relayEnabled.animation(.snappy(duration: 0.22))) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(L("启用独立盲中继", "Enable Standalone Blind Relay"))
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundStyle(LeverTheme.inkPrimary)
+                                Text(L("无需账号或数据库，直连你自部署的无状态 lever-relay 节点", "Connect directly to your self-hosted stateless lever-relay without an account"))
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(LeverTheme.inkSecondary)
+                            }
+                        }
+                        .tint(LeverTheme.switchTint)
+
+                        if relayEnabled {
+                            Rectangle()
+                                .fill(LeverTheme.hairline)
+                                .frame(height: 0.5)
+
+                            VStack(alignment: .leading, spacing: 11) {
+                                labeledMonoField(
+                                    label: L("中继服务地址", "Relay Endpoint"),
+                                    placeholder: "https://relay.example.com",
+                                    text: $relayEndpoint,
+                                    keyboard: .URL
+                                )
+
+                                VStack(alignment: .leading, spacing: 5) {
+                                    Text(L("接入密钥（RELAY_SECRET）", "Relay Secret"))
+                                        .font(.system(size: 11.5, weight: .medium))
+                                        .foregroundStyle(LeverTheme.inkSecondary)
+                                        .padding(.leading, 2)
+
+                                    SecureField(
+                                        relayStatus?.hasSecret == true
+                                            ? L("已保存，留空保持不变", "Saved; leave blank to keep")
+                                            : L("粘贴服务端配置的接入密钥", "Paste RELAY_SECRET"),
+                                        text: $relaySecret
+                                    )
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                                    .font(.system(size: 13, design: .monospaced))
+                                    .foregroundStyle(LeverTheme.inkPrimary)
+                                    .padding(.horizontal, 12)
+                                    .frame(height: 42)
+                                    .background(LeverTheme.surfaceInset)
+                                    .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                            .strokeBorder(LeverTheme.hairline, lineWidth: 0.5)
+                                    )
+                                }
+
+                                HStack(spacing: 8) {
+                                    labeledMonoField(
+                                        label: L("QUIC 端口（可选）", "QUIC Port (opt.)"),
+                                        placeholder: L("如 443", "e.g. 443"),
+                                        text: $relayQuicPort,
+                                        keyboard: .numberPad
+                                    )
+                                    .frame(maxWidth: 132)
+
+                                    labeledMonoField(
+                                        label: L("TLS 指纹（可选）", "TLS Pin (opt.)"),
+                                        placeholder: "sha256:...",
+                                        text: $relayTlsPin,
+                                        keyboard: .asciiCapable
+                                    )
+                                }
+                            }
+                        } else {
+                            Text(L("当前未启用独立盲中继。开启后可填写自建 lever-relay 地址与密钥，所有流量仍在设备间端到端加密。", "Standalone blind relay is off. Turn it on to configure your self-hosted lever-relay endpoint and secret; all traffic remains E2EE."))
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(LeverTheme.inkSecondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(13)
+                                .background(LeverTheme.surfaceElevated)
+                                .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 13, style: .continuous)
+                                        .strokeBorder(LeverTheme.hairline, lineWidth: 0.5)
+                                )
+                        }
+
+                        if shouldShowRelaySaveButton {
+                            let canSubmit = !isBusy && (!relayEnabled || canSaveEnabledRelay)
+                            Button {
+                                Haptics.light()
+                                Task {
+                                    let saved = await saveRelayConfig()
+                                    if saved {
+                                        showRelaySheet = false
+                                    }
+                                }
+                            } label: {
+                                HStack(spacing: 7) {
+                                    if isBusy {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                            .tint(canSubmit ? LeverTheme.surface : LeverTheme.inkTertiary)
+                                    }
+                                    Text(relayEnabled ? L("保存并启用盲中继", "Save & Enable Relay") : L("确认关闭独立盲中继", "Disable Standalone Relay"))
+                                        .font(.system(size: 14.5, weight: .semibold))
+                                }
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 46)
+                                .background(canSubmit ? LeverTheme.inkPrimary : LeverTheme.surfacePill)
+                                .foregroundStyle(canSubmit ? LeverTheme.surface : LeverTheme.inkTertiary)
+                                .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+                            }
+                            .buttonStyle(CloudTactileButtonStyle())
+                            .disabled(!canSubmit)
+                        }
+                    }
+                    .padding(16)
+                    .background(LeverTheme.surface)
+                    .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 20, style: .continuous)
+                            .strokeBorder(LeverTheme.hairline, lineWidth: 0.5)
+                    )
+                }
+                .padding(.horizontal, 18)
+                .padding(.top, 12)
+                .padding(.bottom, 28)
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .background(LeverTheme.canvas.ignoresSafeArea())
+            .navigationTitle(L("独立盲中继（自部署）", "Standalone Blind Relay"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(L("完成", "Done")) {
+                        showRelaySheet = false
+                    }
+                    .fontWeight(.semibold)
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+    }
+
+    // MARK: - Custom Control Plane Sheet
+
+    private var controlPlaneSheet: some View {
+        NavigationStack {
+            VStack(spacing: 14) {
+                VStack(alignment: .leading, spacing: 12) {
+                    labeledMonoField(
+                        label: L("Lever Cloud 控制面 URL（可选）", "Control Plane URL (Optional)"),
+                        placeholder: "https://api.lever.wang",
+                        text: $controlPlaneInput,
+                        keyboard: .URL
+                    )
+
+                    Text(L("默认连接官方控制面。仅在使用自托管 Lever Cloud 控制面或调试环境时需要修改；应用后将重新拉取可用登录方式。", "Uses the official control plane by default. Only customize for self-hosted Lever Cloud or staging environments."))
+                        .font(.system(size: 12))
+                        .foregroundStyle(LeverTheme.inkSecondary)
+
+                    Button {
+                        Haptics.light()
+                        Task {
+                            isBusy = true
+                            errorMessage = nil
+                            await loadProviders()
+                            isBusy = false
+                            bannerMessage = L("已刷新控制面与可用登录方式", "Refreshed control plane and providers")
+                            showControlPlaneSheet = false
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            if isBusy {
+                                ProgressView()
+                                    .controlSize(.small)
+                                    .tint(LeverTheme.surface)
+                            }
+                            Text(L("应用并刷新登录方式", "Apply & Refresh Providers"))
+                                .font(.system(size: 14, weight: .semibold))
+                        }
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 44)
+                        .background(LeverTheme.inkPrimary)
+                        .foregroundStyle(LeverTheme.surface)
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    .buttonStyle(CloudTactileButtonStyle())
+                    .disabled(isBusy)
+                }
+                .padding(16)
+                .background(LeverTheme.surface)
+                .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 20, style: .continuous)
+                        .strokeBorder(LeverTheme.hairline, lineWidth: 0.5)
+                )
+
+                Spacer()
+            }
+            .padding(.horizontal, 18)
+            .padding(.top, 12)
+            .background(LeverTheme.canvas.ignoresSafeArea())
+            .navigationTitle(L("自定义控制面地址", "Custom Control Plane"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(L("完成", "Done")) {
+                        showControlPlaneSheet = false
+                    }
+                    .fontWeight(.semibold)
+                }
+            }
+        }
+        .presentationDetents([.height(320), .medium])
+        .presentationDragIndicator(.visible)
+    }
+
+    // MARK: - Shared UI Helpers
+
+    @ViewBuilder
+    private func labeledMonoField(
+        label: String,
+        placeholder: String,
+        text: Binding<String>,
+        keyboard: UIKeyboardType
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(label)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(LeverTheme.inkSecondary)
+                .padding(.leading, 2)
+
+            TextField(placeholder, text: text)
+                .keyboardType(keyboard)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .font(.system(size: 13, design: .monospaced))
+                .foregroundStyle(LeverTheme.inkPrimary)
+                .padding(.horizontal, 12)
+                .frame(height: 42)
+                .background(LeverTheme.surfaceInset)
+                .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .strokeBorder(LeverTheme.hairline, lineWidth: 0.5)
+                )
+        }
+    }
+
+    @ViewBuilder
+    private func feedbackBanner(text: String, isError: Bool, onDismiss: @escaping () -> Void) -> some View {
+        HStack(spacing: 9) {
+            Image(systemName: isError ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
+                .font(.system(size: 15))
+                .foregroundStyle(isError ? LeverTheme.unreadRed : LeverTheme.runningEmerald)
+            Text(text)
+                .font(.system(size: 13))
+                .foregroundStyle(isError ? LeverTheme.unreadRed : LeverTheme.inkPrimary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button(action: onDismiss) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(LeverTheme.inkTertiary)
+                    .padding(4)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 13)
+        .padding(.vertical, 10)
+        .background(isError ? LeverTheme.unreadRed.opacity(0.10) : LeverTheme.surface)
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(isError ? LeverTheme.unreadRed.opacity(0.22) : LeverTheme.hairline, lineWidth: 0.5)
+        )
+    }
+
+    @ViewBuilder
+    private func sectionKicker(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(LeverTheme.inkTertiary)
+            .padding(.leading, 4)
+            .padding(.top, 4)
+    }
+
+    @ViewBuilder
+    private func insetRowDivider(leading: CGFloat) -> some View {
+        Rectangle()
+            .fill(LeverTheme.hairline)
+            .frame(height: 0.5)
+            .padding(.leading, leading)
+            .padding(.trailing, 14)
+    }
+
+    @ViewBuilder
+    private func miniTag(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 10.5, weight: .medium))
+            .foregroundStyle(LeverTheme.inkSecondary)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 1.5)
+            .background(LeverTheme.surfaceInset)
+            .clipShape(Capsule())
+    }
+
+    private var accountInitial: String {
+        let email = (cloudStatus?.email ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let first = email.first else { return "L" }
+        return String(first).uppercased()
+    }
+
+    private var cloudAccountHeroStatusText: String {
         guard let st = cloudStatus else { return "" }
         if !st.endorsed {
-            return L("等待已有已背书设备批准背书，或使用离线恢复密钥接管。", "Waiting for endorsement from an existing trusted device, or use your recovery key.")
+            return L("等待已有已背书设备批准背书；若旧设备已全部丢失，可重置根设备。", "Waiting for endorsement from a trusted device, or reset device trust if all old devices are lost.")
         }
-        var parts: [String] = []
-        parts.append(st.isRoot ? L("根设备", "Root Device") : L("已背书", "Endorsed"))
-        if let ent = st.entitlements, let cap = ent.monthlyRelayBytes, cap > 0 {
-            let used = (ent.usedBytesIn ?? 0) + (ent.usedBytesOut ?? 0)
-            parts.append(L("本月已用 \(Self.formatBytes(used)) / \(Self.formatBytes(cap))", "Monthly \(Self.formatBytes(used)) / \(Self.formatBytes(cap))"))
+        return st.isRoot
+            ? L("根设备 · 端到端信任已建立", "Root Device · E2EE Trust Active")
+            : L("已背书 · 端到端信任已建立", "Endorsed · E2EE Trust Active")
+    }
+
+    private static func devicePlatformIcon(_ platform: String) -> String {
+        let lower = platform.lowercased()
+        if lower.contains("ios") || lower.contains("android") || lower.contains("mobile") {
+            return "iphone"
         }
-        return parts.joined(separator: " · ")
+        if lower.contains("web") || lower.contains("browser") {
+            return "globe"
+        }
+        if lower.contains("darwin") || lower.contains("mac") {
+            return "laptopcomputer"
+        }
+        return "desktopcomputer"
     }
 
     private static func formatBytes(_ bytes: Int64) -> String {
@@ -1709,13 +2774,17 @@ struct CloudRelaySettingsView: View {
         bannerMessage = nil
         defer { isBusy = false }
         do {
-            var body: [String: String] = ["email": emailInput.trimmingCharacters(in: .whitespacesAndNewlines)]
+            var body: [String: String] = ["email": trimmedEmail]
             let cp = controlPlaneInput.trimmingCharacters(in: .whitespacesAndNewlines)
             if !cp.isEmpty { body["controlPlaneUrl"] = cp }
             try await LeverBridge.shared.requestVoid("POST", path: "/native/cloud/email/start", body: body)
-            otpSent = true
-            bannerMessage = L("验证码已发送到邮箱", "Verification code sent")
+            withAnimation(.snappy(duration: 0.22)) {
+                otpSent = true
+            }
+            otpResendCooldown = 60
+            bannerMessage = L("6 位验证码已发送到邮箱", "Verification code sent")
             Haptics.success()
+            focusedField = .otp
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -1729,37 +2798,26 @@ struct CloudRelaySettingsView: View {
         defer { isBusy = false }
         do {
             var body: [String: String] = [
-                "email": emailInput.trimmingCharacters(in: .whitespacesAndNewlines),
-                "code": codeInput.trimmingCharacters(in: .whitespacesAndNewlines),
+                "email": trimmedEmail,
+                "code": normalizedOTPCode,
                 "deviceName": UIDevice.current.name,
             ]
             let cp = controlPlaneInput.trimmingCharacters(in: .whitespacesAndNewlines)
             if !cp.isEmpty { body["controlPlaneUrl"] = cp }
-            let res: MobileCloudVerifyResponse = try await LeverBridge.shared.request("POST", path: "/native/cloud/email/verify", body: body)
+            let _: MobileCloudVerifyResponse = try await LeverBridge.shared.request("POST", path: "/native/cloud/email/verify", body: body)
             otpSent = false
+            otpResendCooldown = 0
             codeInput = ""
-            if let rk = res.recoveryKey, !rk.isEmpty {
-                recoveryKeyBanner = rk
-            }
+            focusedField = nil
             bannerMessage = L("已登录 Lever Cloud", "Signed in to Lever Cloud")
             Haptics.success()
             await loadAll()
             await store.reloadAfterCloudOrRelayChange()
-            if dismissOnPair && store.isPaired && recoveryKeyBanner.isEmpty {
+            if dismissOnPair && store.isPaired {
                 dismiss()
             }
         } catch {
             errorMessage = error.localizedDescription
-        }
-    }
-
-    private static func providerSymbolName(_ id: String) -> String {
-        switch id {
-        case "apple": return "apple.logo"
-        case "google": return "g.circle"
-        case "github": return "chevron.left.forwardslash.chevron.right"
-        case "email": return "envelope"
-        default: return "person.crop.circle"
         }
     }
 
@@ -1867,20 +2925,18 @@ struct CloudRelaySettingsView: View {
 
     @MainActor
     private func finishOAuthSuccess(providerID: String, intent: String, res: MobileCloudVerifyResponse) async {
+        _ = res
         if intent == "link" {
             bannerMessage = L("已关联 \(Self.providerDisplayName(providerID)) 登录", "Linked \(Self.providerDisplayName(providerID))")
             Haptics.success()
             await loadAll()
             return
         }
-        if let rk = res.recoveryKey, !rk.isEmpty {
-            recoveryKeyBanner = rk
-        }
         bannerMessage = L("已登录 Lever Cloud", "Signed in to Lever Cloud")
         Haptics.success()
         await loadAll()
         await store.reloadAfterCloudOrRelayChange()
-        if dismissOnPair && store.isPaired && recoveryKeyBanner.isEmpty {
+        if dismissOnPair && store.isPaired {
             dismiss()
         }
     }
@@ -1916,7 +2972,7 @@ struct CloudRelaySettingsView: View {
                 ? L("已同步 \(count) 台云端主机", "Synced \(count) cloud host(s)")
                 : L("已刷新云端设备状态", "Cloud devices refreshed")
             Haptics.success()
-            if dismissOnPair && store.isPaired && recoveryKeyBanner.isEmpty {
+            if dismissOnPair && store.isPaired {
                 dismiss()
             }
         } catch {
@@ -1959,21 +3015,18 @@ struct CloudRelaySettingsView: View {
     }
 
     @MainActor
-    private func recoverRoot(_ recoveryKey: String) async {
+    private func resetRootDevice() async {
         isBusy = true
         errorMessage = nil
         bannerMessage = nil
         defer { isBusy = false }
         do {
-            let res: MobileCloudRecoverResponse = try await LeverBridge.shared.request(
+            try await LeverBridge.shared.requestVoid(
                 "POST",
-                path: "/native/cloud/recover-root",
-                body: ["recoveryKey": recoveryKey, "deviceName": UIDevice.current.name]
+                path: "/native/cloud/reset-root",
+                body: ["deviceName": UIDevice.current.name]
             )
-            if let rk = res.recoveryKey, !rk.isEmpty {
-                recoveryKeyBanner = rk
-            }
-            bannerMessage = L("已接管为新的根设备", "Recovered as new root device")
+            bannerMessage = L("已重置设备信任并将本机设为新根设备", "Reset device trust and set as new root")
             Haptics.success()
             await loadAll()
             await store.reloadAfterCloudOrRelayChange()
@@ -1982,7 +3035,125 @@ struct CloudRelaySettingsView: View {
         }
     }
 
-    private static func parseWebQRDeviceName(_ raw: String) -> String? {
+    @MainActor
+    private func joinCloudInvite(_ qrLink: String) async {
+        isBusy = true
+        errorMessage = nil
+        bannerMessage = nil
+        defer { isBusy = false }
+        do {
+            try await LeverBridge.shared.requestVoid(
+                "POST",
+                path: "/native/cloud/invite/join",
+                body: ["qrLink": qrLink, "deviceName": UIDevice.current.name]
+            )
+            bannerMessage = L("已扫码加入账号并完成端到端背书", "Joined account and endorsed")
+            Haptics.success()
+            await loadAll()
+            await store.reloadAfterCloudOrRelayChange()
+            if dismissOnPair && store.isPaired {
+                dismiss()
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    @MainActor
+    private func openInviteQRSheet() async {
+        activeInviteID = nil
+        activeInviteQRLink = ""
+        activeInviteExpired = false
+        showInviteQRSheet = true
+        await startInviteSession()
+    }
+
+    @MainActor
+    private func startInviteSession() async {
+        activeInviteExpired = false
+        errorMessage = nil
+        do {
+            let res: MobileCloudInviteStartResponse = try await LeverBridge.shared.request(
+                "POST",
+                path: "/native/cloud/invite/start",
+                body: ["deviceName": UIDevice.current.name]
+            )
+            activeInviteID = res.inviteId
+            activeInviteQRLink = res.qrLink
+        } catch {
+            activeInviteExpired = true
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    @MainActor
+    private func pollActiveInviteLoop() async {
+        guard let inviteId = activeInviteID, !inviteId.isEmpty else { return }
+        while showInviteQRSheet && activeInviteID == inviteId && !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            guard showInviteQRSheet && activeInviteID == inviteId && !Task.isCancelled else { break }
+            do {
+                let res: MobileCloudInvitePollResponse = try await LeverBridge.shared.request(
+                    "POST",
+                    path: "/native/cloud/invite/poll",
+                    body: ["inviteId": inviteId]
+                )
+                if res.status == "approved" {
+                    let devName = res.device?.name?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let label = (devName?.isEmpty == false) ? devName! : L("新设备", "New Device")
+                    activeInviteID = nil
+                    showInviteQRSheet = false
+                    bannerMessage = L("已添加并背书「\(label)」", "Added & endorsed \"\(label)\"")
+                    Haptics.success()
+                    await loadAll()
+                    break
+                } else if res.status == "expired" || res.status == "consumed" {
+                    activeInviteID = nil
+                    activeInviteExpired = true
+                    break
+                }
+            } catch {
+                activeInviteID = nil
+                activeInviteExpired = true
+                errorMessage = error.localizedDescription
+                break
+            }
+        }
+    }
+
+    @MainActor
+    private func cancelActiveInvite() async {
+        guard let inviteId = activeInviteID, !inviteId.isEmpty else { return }
+        activeInviteID = nil
+        try? await LeverBridge.shared.requestVoid("POST", path: "/native/cloud/invite/cancel", body: ["inviteId": inviteId])
+    }
+
+    private static func isCloudInviteLink(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let comps = URLComponents(string: trimmed),
+              comps.scheme?.lowercased() == "leverdevice",
+              comps.host?.lowercased() == "cloud-invite" else {
+            return false
+        }
+        let items = comps.queryItems ?? []
+        let id = items.first(where: { $0.name == "id" })?.value ?? ""
+        let key = items.first(where: { $0.name == "k" })?.value ?? ""
+        return !id.isEmpty && !key.isEmpty
+    }
+
+    private static func generateQRImage(from text: String) -> UIImage? {
+        guard !text.isEmpty, let data = text.data(using: .utf8) else { return nil }
+        let filter = CIFilter.qrCodeGenerator()
+        filter.message = data
+        filter.correctionLevel = "M"
+        guard let output = filter.outputImage else { return nil }
+        let scaled = output.transformed(by: CGAffineTransform(scaleX: 8, y: 8))
+        let ctx = CIContext()
+        guard let cgImage = ctx.createCGImage(scaled, from: scaled.extent) else { return nil }
+        return UIImage(cgImage: cgImage)
+    }
+
+    private static func parseWebQR(_ raw: String) -> (name: String, isWeb: Bool)? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let comps = URLComponents(string: trimmed),
               comps.scheme?.lowercased() == "leverdevice",
@@ -1994,19 +3165,24 @@ struct CloudRelaySettingsView: View {
         let dev = items.first(where: { $0.name == "dev" })?.value ?? ""
         let pub = items.first(where: { $0.name == "pub" })?.value ?? ""
         guard !id.isEmpty, !dev.isEmpty, !pub.isEmpty else { return nil }
+        let plat = items.first(where: { $0.name == "plat" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let isWeb = plat.isEmpty || plat == "web_ephemeral"
         let name = items.first(where: { $0.name == "name" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return (name?.isEmpty == false) ? name! : "Web Browser"
+        let resolvedName = (name?.isEmpty == false) ? name! : (isWeb ? "Web Browser" : "Lever")
+        return (resolvedName, isWeb)
     }
 
     @MainActor
-    private func approveWebQR(_ link: String) async {
+    private func approveWebQR(_ link: String, deviceName: String, isWeb: Bool) async {
         isBusy = true
         errorMessage = nil
         bannerMessage = nil
         defer { isBusy = false }
         do {
             try await LeverBridge.shared.requestVoid("POST", path: "/native/cloud/web-qr/approve", body: ["qrLink": link])
-            bannerMessage = L("已批准临时网页登录（7 天自动过期）", "Approved temporary web login (expires in 7 days)")
+            bannerMessage = isWeb
+                ? L("已批准「\(deviceName)」临时网页登录（7 天自动过期）", "Approved \"\(deviceName)\" temporary web login (7 days)")
+                : L("已批准「\(deviceName)」登录并完成端到端背书", "Approved & endorsed \"\(deviceName)\"")
             Haptics.success()
             await loadAll()
         } catch {
@@ -2022,9 +3198,9 @@ struct CloudRelaySettingsView: View {
         defer { isBusy = false }
         do {
             try await LeverBridge.shared.requestVoid("POST", path: "/native/cloud/logout")
-            recoveryKeyBanner = ""
             bannerMessage = L("已退出 Lever Cloud", "Signed out")
             await loadAll()
+            await store.reloadAfterCloudOrRelayChange()
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -2038,16 +3214,17 @@ struct CloudRelaySettingsView: View {
         defer { isBusy = false }
         do {
             try await LeverBridge.shared.requestVoid("DELETE", path: "/native/cloud/account")
-            recoveryKeyBanner = ""
             bannerMessage = L("已注销 Lever Cloud 账号", "Cloud account deleted")
             await loadAll()
+            await store.reloadAfterCloudOrRelayChange()
         } catch {
             errorMessage = error.localizedDescription
         }
     }
 
     @MainActor
-    private func saveRelayConfig() async {
+    @discardableResult
+    private func saveRelayConfig() async -> Bool {
         isBusy = true
         errorMessage = nil
         bannerMessage = nil
@@ -2077,8 +3254,10 @@ struct CloudRelaySettingsView: View {
             Haptics.success()
             await loadAll()
             await store.reloadAfterCloudOrRelayChange()
+            return true
         } catch {
             errorMessage = error.localizedDescription
+            return false
         }
     }
 }

@@ -1,5 +1,6 @@
 import Foundation
 import LeverCore
+import UIKit
 
 enum LeverCoreError: LocalizedError {
     case message(String)
@@ -124,6 +125,21 @@ final class LeverBridge: @unchecked Sendable {
         }
 
         LeverCore_Init(getFn, setFn, delFn, eventFn, freeFn)
+        setPlatform(name: "iPhone")
+        DispatchQueue.main.async {
+            let devName = UIDevice.current.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !devName.isEmpty {
+                LeverBridge.shared.setPlatform(name: devName)
+            }
+        }
+    }
+
+    func setPlatform(name: String) {
+        withMutableCString("ios") { cPlat in
+            withMutableCString(name) { cName in
+                LeverCore_SetPlatform(cPlat, cName)
+            }
+        }
     }
 
     func events(

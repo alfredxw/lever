@@ -185,7 +185,11 @@ struct AgentReorderSheetView: View {
 
                 if hasMultipleDevices {
                     ToolbarItem(placement: .topBarTrailing) {
-                        FeedDeviceMenu(hosts: store.hostDevices, selectedDeviceId: $selectedDeviceId)
+                        LiquidGlassDeviceFilterMenu(
+                            hosts: store.hostDevices,
+                            selectedDeviceId: $selectedDeviceId,
+                            useGlassChrome: false
+                        )
                     }
                 }
                 ToolbarItem(placement: .topBarTrailing) {

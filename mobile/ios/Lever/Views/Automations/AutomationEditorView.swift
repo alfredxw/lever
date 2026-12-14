@@ -47,12 +47,23 @@ final class AutomationFormModel {
     var weekdays: Set<Int> = [1, 3, 5]
     var dayOfMonth: Int = 1
     var intervalMinutes: Int = 60
+    var afterFinish: Bool = false
+    var expiresAt: Int64? = nil
+    var preRunCommand: String = ""
+    var preRunTimeoutSeconds: Int = 30
+
+    private var initialAfterFinish: Bool? = nil
+    private var initialPreRunHook: AutomationPreRunHook? = nil
 
     var sourceKey: String = "webhook"
     var sourceFields: [String: String] = [:]
     var batchSize: Int = 1
 
-    var destinationMode: String = "topic" // "topic" | "chat" | "newChat"
+    var destinationMode: String = "topic" // "topic" | "chat" | "newChat" | "session"
+    var boundSessionId: String? = nil
+    var boundChatId: String? = nil
+    var isChannelSession: Bool = false
+    var deliverToChannel: Bool = false
     var deliveryMode: String = "deliver" // "deliver" | "audit" | "propose" | "curate"
     var notifyPolicy: String = "always" // "always" | "actionable" | "silent"
     var workItem: Bool = true
@@ -96,6 +107,16 @@ final class AutomationFormModel {
             memoryTouched = false
             memoryReview = nil
             sessionBound = nil
+            boundSessionId = nil
+            boundChatId = nil
+            isChannelSession = false
+            deliverToChannel = false
+            afterFinish = false
+            initialAfterFinish = nil
+            expiresAt = nil
+            preRunCommand = ""
+            preRunTimeoutSeconds = 30
+            initialPreRunHook = nil
             return
         }
 
@@ -130,6 +151,12 @@ final class AutomationFormModel {
         if let t = s?.time, let parsed = Self.timeFormat.date(from: t) {
             time = parsed
         }
+        initialAfterFinish = s?.afterFinish
+        afterFinish = s?.afterFinish == true
+        expiresAt = s?.expiresAt
+        initialPreRunHook = plan.preRunHook
+        preRunCommand = plan.preRunHook?.trimmedCommand ?? ""
+        preRunTimeoutSeconds = max(1, plan.preRunHook?.timeoutSeconds ?? 30)
 
         if let src = plan.trigger.source {
             let key = "\(src.pluginId)/\(src.contributionId)"
@@ -147,6 +174,14 @@ final class AutomationFormModel {
         batchSize = max(1, plan.trigger.batchSize ?? 1)
 
         destinationMode = plan.destination.mode
+        boundSessionId = plan.destination.sessionId
+        boundChatId = plan.destination.chatId
+        let boundChat = plan.destination.chatId.flatMap { cid in
+            works.store.mergedIndex(for: deviceId).first(where: { $0.id == cid })
+        }
+        isChannelSession = (plan.sessionBound == true || plan.destination.mode == "session")
+            && ((boundChat?.channel?.isEmpty == false) || plan.deliverToChannel == true)
+        deliverToChannel = plan.deliverToChannel == true
         deliveryMode = works.deliveryMode(of: plan)
         notifyPolicy = works.notifyPolicy(of: plan)
         workItem = plan.workItem ?? true
@@ -188,15 +223,18 @@ final class AutomationFormModel {
                 : L("收到事件立即运行", "Run on every event")
         }
         if frequency == .interval {
+            let base: String
             if intervalMinutes % 60 == 0 {
                 let hours = intervalMinutes / 60
-                return hours == 1
+                base = hours == 1
                     ? L("每 1 小时运行", "Every hour")
                     : L("每 \(hours) 小时运行", "Every \(hours) hours")
+            } else {
+                base = intervalMinutes == 1
+                    ? L("每 1 分钟运行", "Every minute")
+                    : L("每 \(intervalMinutes) 分钟运行", "Every \(intervalMinutes) min")
             }
-            return intervalMinutes == 1
-                ? L("每 1 分钟运行", "Every minute")
-                : L("每 \(intervalMinutes) 分钟运行", "Every \(intervalMinutes) min")
+            return afterFinish ? L("\(base)（完成后计时）", "\(base) (after finish)") : base
         }
         let timeStr = Self.timeFormat.string(from: time)
         let tzSuffix = timezone != TimeZone.current.identifier ? " (\(timezone))" : ""
@@ -228,6 +266,11 @@ final class AutomationFormModel {
             var s = AutomationSchedule()
             if frequency == .interval {
                 s.intervalMinutes = intervalMinutes
+                if afterFinish {
+                    s.afterFinish = true
+                } else if initialAfterFinish == false {
+                    s.afterFinish = false
+                }
             } else {
                 s.time = Self.timeFormat.string(from: time)
                 s.timezone = timezone
@@ -244,6 +287,7 @@ final class AutomationFormModel {
                     break
                 }
             }
+            s.expiresAt = expiresAt
             trigger = AutomationTrigger(kind: "schedule", schedule: s)
         } else {
             let matchedSource = eventTypes.first { "\($0.pluginId)/\($0.contribution.id)" == sourceKey }
@@ -279,6 +323,10 @@ final class AutomationFormModel {
         }
 
         var destination = AutomationDestination(mode: destinationMode)
+        if destinationMode == "session" {
+            destination.sessionId = boundSessionId
+            destination.chatId = boundChatId
+        }
         var topSelection: AutomationSelection? = nil
         var finalTargets: [AutomationTarget]? = nil
 
@@ -286,12 +334,29 @@ final class AutomationFormModel {
             let primary = cleanedTargets[0]
             destination.agentId = primary.agentId
             destination.workingCopyId = primary.workingCopyId
-            destination.chatId = isNewChat ? nil : primary.chatId
+            if destinationMode != "session" {
+                destination.chatId = isNewChat ? nil : primary.chatId
+            }
             topSelection = primary.selection
         } else {
             finalTargets = cleanedTargets
             destination.agentId = cleanedTargets.first(where: { $0.enabled != false })?.agentId ?? cleanedTargets.first?.agentId
         }
+
+        let resolvedPreRunHook: AutomationPreRunHook? = {
+            let trimmed = preRunCommand.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { return nil }
+            if let initial = initialPreRunHook,
+               initial.trimmedCommand == trimmed,
+               (initial.timeoutSeconds ?? 30) == preRunTimeoutSeconds {
+                return initial
+            }
+            return AutomationPreRunHook(
+                kind: initialPreRunHook?.kind ?? "shell",
+                command: trimmed,
+                timeoutSeconds: preRunTimeoutSeconds
+            )
+        }()
 
         return AutomationInput(
             name: String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80)),
@@ -300,11 +365,13 @@ final class AutomationFormModel {
             destination: destination,
             selection: topSelection,
             targets: finalTargets,
+            preRunHook: resolvedPreRunHook,
             notifyPolicy: notifyPolicy,
             deliveryMode: deliveryMode,
             memoryReview: memoryReview,
             memoryEnabled: supportsMemory ? memoryEnabled : false,
             sessionBound: sessionBound,
+            deliverToChannel: isChannelSession ? deliverToChannel : nil,
             workItem: workItem,
             quiet: notifyPolicy == "silent"
         )
@@ -776,6 +843,35 @@ struct AutomationConfigSectionsView: View {
                     } else {
                         eventControls
                     }
+
+                    if form.sessionBound == true || !form.preRunCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Divider().overlay(LeverTheme.hairline)
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 6) {
+                                Image(systemName: "terminal")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundStyle(LeverTheme.inkSecondary)
+                                Text(L("前置检查脚本（可选）", "Pre-run Check Script (Optional)"))
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .foregroundStyle(LeverTheme.inkPrimary)
+                            }
+                            Text(L("返回 exit 2 时跳过本轮（零 Token 消耗）；留空则每次直接唤醒 Agent。", "Exit 2 skips the run with zero token cost; leave empty to invoke the Agent every time."))
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(LeverTheme.inkTertiary)
+                            TextField(
+                                L("例如：curl -sf ... | jq -e ...", "e.g. curl -sf ... | jq -e ..."),
+                                text: $form.preRunCommand,
+                                axis: .vertical
+                            )
+                            .font(.system(size: 12.5, design: .monospaced))
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .lineLimit(2...5)
+                            .padding(9)
+                            .background(LeverTheme.surfaceInset, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+                    }
                 }
             }
         }
@@ -904,10 +1000,22 @@ struct AutomationConfigSectionsView: View {
                                 : L("当前：每 \(form.intervalMinutes / 60) 小时", "Current: Every \(form.intervalMinutes / 60) hours"))
                             : L("当前：每 \(form.intervalMinutes) 分钟", "Current: Every \(form.intervalMinutes) min"),
                         value: $form.intervalMinutes,
-                        in: 5...(24 * 60),
-                        step: form.intervalMinutes < 60 ? 5 : 30
+                        in: 1...(24 * 60),
+                        step: form.intervalMinutes < 10 ? 1 : (form.intervalMinutes < 60 ? 5 : 30)
                     )
                     .font(.system(size: 13, weight: .medium).monospacedDigit())
+
+                    Toggle(isOn: $form.afterFinish) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(L("上一轮完成后再开始计时", "Count interval after previous run finishes"))
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(LeverTheme.inkPrimary)
+                            Text(L("适合耗时不稳定的盯盘巡检，避免重叠触发", "Avoids overlapping checks when runs vary in duration"))
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(LeverTheme.inkTertiary)
+                        }
+                    }
+                    .tint(LeverTheme.switchTint)
                 }
 
             case .once:
@@ -1167,31 +1275,50 @@ struct AutomationConfigSectionsView: View {
             // Session Destination & Board WorkItem Switch
             WorkbenchCard(padding: 13) {
                 VStack(alignment: .leading, spacing: 12) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(L("会话投递方式", "Session Destination"))
-                            .font(.system(size: 12.5, weight: .medium))
-                            .foregroundStyle(LeverTheme.inkSecondary)
+                    if form.destinationMode != "session" {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(L("会话投递方式", "Session Destination"))
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(LeverTheme.inkSecondary)
 
-                        MonochromeSegmentedControl(
-                            options: [
-                                ("topic", L("每轮新建话题", "New Topic")),
-                                ("chat", L("续接同一对话", "Same Chat")),
-                                ("newChat", L("每次新建对话", "New Chat")),
-                            ],
-                            selection: Binding(
-                                get: { form.destinationMode },
-                                set: { next in
-                                    form.destinationMode = next
-                                    if !form.memoryTouched {
-                                        form.memoryEnabled = (next == "topic" || next == "newChat")
+                            MonochromeSegmentedControl(
+                                options: [
+                                    ("topic", L("每轮新建话题", "New Topic")),
+                                    ("chat", L("续接同一对话", "Same Chat")),
+                                    ("newChat", L("每次新建对话", "New Chat")),
+                                ],
+                                selection: Binding(
+                                    get: { form.destinationMode },
+                                    set: { next in
+                                        form.destinationMode = next
+                                        if !form.memoryTouched {
+                                            form.memoryEnabled = (next == "topic" || next == "newChat")
+                                        }
                                     }
-                                }
+                                )
                             )
-                        )
 
-                        Text(destinationModeDescription)
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(LeverTheme.inkTertiary)
+                            Text(destinationModeDescription)
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(LeverTheme.inkTertiary)
+                        }
+                    }
+
+                    if form.isChannelSession {
+                        if form.destinationMode != "session" {
+                            Divider().overlay(LeverTheme.hairline)
+                        }
+                        Toggle(isOn: $form.deliverToChannel) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(L("同步推送到原渠道", "Deliver Alerts to Channel"))
+                                    .font(.system(size: 14, weight: .medium))
+                                    .foregroundStyle(LeverTheme.inkPrimary)
+                                Text(L("默认仅留在 Lever 通知；开启后，仅在触发提醒或异常时回复原渠道，静默巡检不外发", "Stay in Lever by default; when enabled, only alerted or failed runs reply back to the channel"))
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(LeverTheme.inkTertiary)
+                            }
+                        }
+                        .tint(LeverTheme.switchTint)
                     }
 
                     if form.supportsMemory {
@@ -1216,7 +1343,9 @@ struct AutomationConfigSectionsView: View {
                         .tint(LeverTheme.switchTint)
                     }
 
-                    Divider().overlay(LeverTheme.hairline)
+                    if form.destinationMode != "session" || form.isChannelSession || form.supportsMemory {
+                        Divider().overlay(LeverTheme.hairline)
+                    }
 
                     Toggle(isOn: $form.workItem) {
                         VStack(alignment: .leading, spacing: 2) {

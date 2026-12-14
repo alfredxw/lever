@@ -17,9 +17,11 @@ enum NavDestination: Hashable {
 /// - Seamless integration with native iOS Liquid Glass TabView
 struct FeedView: View {
     @Bindable var store: LeverStore
+    var works: WorksStore? = nil
     var searchPresentation: SearchPresentationState
     let onOpenChat: (ChatRoute) -> Void
     let onOpenTopic: (TopicRoute) -> Void
+    var onOpenAutomationPlan: ((PlanRoute) -> Void)? = nil
 
     @State private var manuallyCollapsedAgentIds: Set<String> = []
     @State private var manuallyExpandedAgentIds: Set<String> = []
@@ -111,7 +113,7 @@ struct FeedView: View {
     }
 
     private func isAgentTopicsExpanded(_ row: AgentFeedRow) -> Bool {
-        guard !row.activeTopics.isEmpty else { return false }
+        guard row.totalVisibleSubRowCount > 0 else { return false }
         if store.homeTopicsExpanded {
             return !manuallyCollapsedAgentIds.contains(row.id)
         } else {
@@ -202,6 +204,7 @@ struct FeedView: View {
                                 let expanded = isAgentTopicsExpanded(row)
                                 AgentWeChatGroupView(
                                     store: store,
+                                    works: works,
                                     row: row,
                                     isPinned: pinnedSet.contains(row.id),
                                     isManualSort: isManualSort,
@@ -213,6 +216,15 @@ struct FeedView: View {
                                         swipeCoordinator.closeOpenRow()
                                         openAgent(row, topicId: nil)
                                     },
+                                    onOpenMainChat: { mainCue in
+                                        swipeCoordinator.closeOpenRow()
+                                        openAgent(
+                                            row,
+                                            topicId: nil,
+                                            chatIdOverride: mainCue.chatId,
+                                            isPrivateOverride: mainCue.isPrivate
+                                        )
+                                    },
                                     onOpenTopic: { cue in
                                         swipeCoordinator.closeOpenRow()
                                         openAgent(
@@ -222,6 +234,7 @@ struct FeedView: View {
                                             isPrivateOverride: cue.isPrivate
                                         )
                                     },
+                                    onOpenAutomationPlan: onOpenAutomationPlan,
                                     onToggleTopics: {
                                         swipeCoordinator.closeOpenRow()
                                         toggleAgentTopics(row)
@@ -393,8 +406,6 @@ struct FeedView: View {
                     .foregroundStyle(LeverTheme.inkPrimary)
                     .fixedSize()
 
-                deviceMenu
-
                 connectionDotPill
                     .layoutPriority(-1)
 
@@ -418,7 +429,10 @@ struct FeedView: View {
                             manuallyExpandedAgentIds.removeAll()
                         }
                     },
-                    onCreateAgent: triggerCreateAgent
+                    onCreateAgent: triggerCreateAgent,
+                    deviceFilterMenu: {
+                        deviceMenu
+                    }
                 )
             }
         }
@@ -430,6 +444,7 @@ struct FeedView: View {
             FeedMultiDeviceMenu(
                 store: store,
                 hosts: store.hostDevices,
+                legacySize: 32,
                 unreadCount: { unreadCount(forDevice: $0) },
                 onSelect: { swipeCoordinator.closeOpenRow() }
             )
@@ -455,7 +470,6 @@ struct FeedView: View {
 
                 Spacer(minLength: 4)
 
-                deviceMenu
                 reorderHeaderActions
             }
         }
@@ -469,6 +483,8 @@ struct FeedView: View {
         if #available(iOS 26.0, *) {
             GlassEffectContainer(spacing: 8) {
                 HStack(spacing: 8) {
+                    deviceMenu
+
                     resetOrderMenu {
                         Image(systemName: "arrow.counterclockwise")
                             .font(.system(size: 13.5, weight: .semibold))
@@ -497,6 +513,8 @@ struct FeedView: View {
             }
         } else {
             HStack(spacing: 8) {
+                deviceMenu
+
                 resetOrderMenu {
                     Image(systemName: "arrow.counterclockwise")
                         .font(.system(size: 12.5, weight: .semibold))
@@ -547,10 +565,22 @@ struct FeedView: View {
     private var connectionDotPill: some View {
         let isSyncing = store.isShowingFeedSyncIndicator
         let host = store.hostDevices.first { $0.id == activeSelectedDeviceId }
-        let online = host?.online ?? store.hostDevices.contains(where: \.online)
-        let offlineDirect = host == nil ? store.firstOfflineDirectDevice : host.flatMap {
-            !$0.online && store.isDirectPeer($0.id) ? $0 : nil
-        }
+        let activeHosts = hasMultipleDevices
+            ? store.hostDevices.filter { activeDeviceIds.contains($0.id) }
+            : store.hostDevices
+        let online = host?.online ?? activeHosts.contains(where: \.online)
+        let offlineDirect = activeHosts.first { !$0.online && store.isDirectPeer($0.id) }
+        let pillLabel: String = {
+            if isSyncing { return L("同步中…", "Syncing…") }
+            if let host { return host.name }
+            if isDeviceFiltered {
+                if activeDeviceIds.isEmpty {
+                    return L("未选设备", "No Devices")
+                }
+                return L("\(activeDeviceIds.count)/\(store.hostDevices.count) 台设备", "\(activeDeviceIds.count)/\(store.hostDevices.count) devices")
+            }
+            return store.connectionSummary
+        }()
         let pill = HStack(spacing: 5) {
             if isSyncing {
                 ProgressView()
@@ -562,7 +592,7 @@ struct FeedView: View {
                     .fill(online ? LeverTheme.runningEmerald : LeverTheme.inkTertiary)
                     .frame(width: 6, height: 6)
             }
-            Text(isSyncing ? L("同步中…", "Syncing…") : (host?.name ?? store.connectionSummary))
+            Text(pillLabel)
                 .font(.system(size: 11.5, weight: .medium))
                 .foregroundStyle(isSyncing ? LeverTheme.inkSecondary : (offlineDirect != nil && !online ? LeverTheme.inkPrimary : LeverTheme.inkTertiary))
                 .lineLimit(1)
@@ -611,7 +641,7 @@ struct FeedView: View {
                 .foregroundStyle(LeverTheme.inkPrimary)
             Text(
                 noDevicesSelected
-                    ? L("在上方设备筛选中勾选需要显示的设备", "Select one or more devices in the device filter above")
+                    ? L("在右上角设备筛选中勾选需要显示的设备", "Select one or more devices in the top-right device filter")
                     : allHidden
                         ? L("隐藏仅影响当前设备列表；审批提醒仍会正常送达", "Hiding only affects this device; pending approvals still notify you")
                         : L("在电脑端开放 Agent，或直接在移动端新建第一个 Agent", "Share an Agent on Desktop, or create your first Agent here")
@@ -913,7 +943,7 @@ private struct FeedInlineSearchBar: View {
 
 /// Top-right action cluster in `FeedView` that seamlessly morphs a circular search button into
 /// the floating header when the inline search bar collapses on downward scroll.
-private struct FeedHeaderActionsView: View {
+private struct FeedHeaderActionsView<DeviceFilter: View>: View {
     var scrollState: FeedHeaderScrollState
     let displayedUnreadCount: Int
     let topicsExpanded: Bool
@@ -921,6 +951,7 @@ private struct FeedHeaderActionsView: View {
     let onMarkAllRead: () -> Void
     let onToggleTopics: () -> Void
     let onCreateAgent: () -> Void
+    @ViewBuilder let deviceFilterMenu: () -> DeviceFilter
 
     @Namespace private var headerGlassNamespace
 
@@ -958,6 +989,8 @@ private struct FeedHeaderActionsView: View {
                         .glassEffectID("feedMarkAllRead", in: headerGlassNamespace)
                         .accessibilityLabel(L("全部标为已读", "Mark all read"))
                     }
+
+                    deviceFilterMenu()
 
                     Button(action: onToggleTopics) {
                         Image(systemName: topicsExpanded ? "list.bullet.indent" : "list.bullet")
@@ -1012,6 +1045,8 @@ private struct FeedHeaderActionsView: View {
                     .buttonStyle(.plain)
                     .accessibilityLabel(L("全部标为已读", "Mark all read"))
                 }
+
+                deviceFilterMenu()
 
                 Button(action: onToggleTopics) {
                     Image(systemName: topicsExpanded ? "list.bullet.indent" : "list.bullet")
@@ -1070,6 +1105,8 @@ private struct FeedSearchHeaderContainer<TitleRow: View>: View {
 struct FeedMultiDeviceMenu: View {
     @Bindable var store: LeverStore
     let hosts: [DeviceInfo]
+    var size: CGFloat = 36
+    var legacySize: CGFloat? = nil
     var unreadCount: (String) -> Int = { _ in 0 }
     var onSelect: () -> Void = {}
 
@@ -1107,53 +1144,14 @@ struct FeedMultiDeviceMenu: View {
                 }
             }
         } label: {
-            HStack(spacing: 3) {
-                Image(systemName: isFiltered ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
-                    .font(.system(size: 19, weight: .medium))
-                if isFiltered {
-                    Text("\(activeCount)/\(hosts.count)")
-                        .font(.system(size: 11, weight: .semibold).monospacedDigit())
-                }
-            }
-            .foregroundStyle(isFiltered ? LeverTheme.inkPrimary : LeverTheme.inkSecondary)
-            .frame(minWidth: 32, minHeight: 36)
-            .contentShape(Rectangle())
+            LiquidGlassDeviceFilterLabel(
+                isFiltered: isFiltered,
+                size: size,
+                legacySize: legacySize
+            )
         }
         .accessibilityLabel(L("按设备筛选", "Filter by Device"))
         .accessibilityValue(isFiltered ? "\(activeCount)/\(hosts.count)" : allLabel)
-    }
-}
-
-struct FeedDeviceMenu: View {
-    let hosts: [DeviceInfo]
-    @Binding var selectedDeviceId: String?
-    var unreadCount: (String) -> Int = { _ in 0 }
-    var onSelect: () -> Void = {}
-
-    var body: some View {
-        let current = hosts.first { $0.id == selectedDeviceId }
-        let all = L("全部设备", "All Devices")
-        Menu {
-            Picker(L("按设备筛选", "Filter by Device"), selection: $selectedDeviceId) {
-                Text(all).tag(nil as String?)
-                ForEach(hosts) { host in
-                    let count = unreadCount(host.id)
-                    let status = host.online ? "" : L(" · 离线", " · Offline")
-                    let unread = count > 0 ? L(" · \(count) 未读", " · \(count) unread") : ""
-                    Text(host.name + status + unread).tag(Optional(host.id))
-                }
-            }
-            .pickerStyle(.inline)
-        } label: {
-            Image(systemName: current == nil ? "line.3.horizontal.decrease.circle" : "line.3.horizontal.decrease.circle.fill")
-                .font(.system(size: 19, weight: .medium))
-                .foregroundStyle(current == nil ? LeverTheme.inkSecondary : LeverTheme.inkPrimary)
-                .frame(width: 32, height: 36)
-                .contentShape(Rectangle())
-        }
-        .accessibilityLabel(L("按设备筛选", "Filter by Device"))
-        .accessibilityValue(current?.name ?? all)
-        .onChange(of: selectedDeviceId) { _, _ in onSelect() }
     }
 }
 
@@ -1265,6 +1263,7 @@ struct DeviceFilterStrip: View {
 
 private struct AgentWeChatGroupView: View {
     let store: LeverStore
+    var works: WorksStore? = nil
     let row: AgentFeedRow
     let isPinned: Bool
     let isManualSort: Bool
@@ -1273,7 +1272,9 @@ private struct AgentWeChatGroupView: View {
     let showDeviceBadge: Bool
     let swipeCoordinator: SwipeRowCoordinator
     let onOpenChat: () -> Void
+    let onOpenMainChat: (ActiveMainSessionCue) -> Void
     let onOpenTopic: (ActiveTopicCue) -> Void
+    var onOpenAutomationPlan: ((PlanRoute) -> Void)? = nil
     let onToggleTopics: () -> Void
     let onClearCompleted: () -> Void
     let onStartReorder: () -> Void
@@ -1368,6 +1369,18 @@ private struct AgentWeChatGroupView: View {
                     }
                 )
             ]
+        } else if row.activeWatchCount > 0 {
+            return [
+                SwipeActionItem(
+                    id: "clear-watched",
+                    title: L("盯盘中", "Watching"),
+                    systemImage: "dot.radiowaves.left.and.right",
+                    background: LeverTheme.surfaceInset,
+                    foreground: LeverTheme.inkTertiary,
+                    labelColor: LeverTheme.inkTertiary,
+                    action: onClearCompleted
+                )
+            ]
         } else if row.pinnedTopicCount > 0 {
             return [
                 SwipeActionItem(
@@ -1435,6 +1448,20 @@ private struct AgentWeChatGroupView: View {
                                 unreadSequence: cue.unreadSequence
                             )
                         }
+                    }
+                )
+            ]
+        } else if cue.hasActiveWatch && cue.status != "approval" && cue.status != "running" && cue.status != "syncing" {
+            return [
+                SwipeActionItem(
+                    id: "clear-topic-watched",
+                    title: L("盯盘中", "Watching"),
+                    systemImage: "dot.radiowaves.left.and.right",
+                    background: LeverTheme.surfaceInset,
+                    foreground: LeverTheme.inkTertiary,
+                    labelColor: LeverTheme.inkTertiary,
+                    action: {
+                        store.showBanner(L("盯盘中的话题暂不支持清理，请先暂停或停止盯盘", "Topics with active watches can't be cleared. Pause or stop the watch first."))
                     }
                 )
             ]
@@ -1617,10 +1644,21 @@ private struct AgentWeChatGroupView: View {
                             }
                             .buttonStyle(.plain)
 
-                            if !row.activeTopics.isEmpty {
+                            if row.totalVisibleSubRowCount > 0 {
                                 Button(action: onToggleTopics) {
-                                    HStack(spacing: 3) {
-                                        Text("\(row.activeTopics.count)")
+                                    HStack(spacing: 3.5) {
+                                        if !isTopicsExpanded {
+                                            if row.unreadSessionCount > 0 {
+                                                Circle()
+                                                    .fill(LeverTheme.unreadRed)
+                                                    .frame(width: 5.5, height: 5.5)
+                                            } else if row.activeWatchCount > 0 {
+                                                Image(systemName: "dot.radiowaves.left.and.right")
+                                                    .font(.system(size: 9, weight: .semibold))
+                                                    .foregroundStyle(LeverTheme.runningEmerald)
+                                            }
+                                        }
+                                        Text("\(row.totalVisibleSubRowCount)")
                                             .font(.system(size: 11, weight: .semibold).monospacedDigit())
                                         Image(systemName: "chevron.down")
                                             .font(.system(size: 9, weight: .semibold))
@@ -1634,7 +1672,7 @@ private struct AgentWeChatGroupView: View {
                                     .contentShape(Capsule())
                                 }
                                 .buttonStyle(.plain)
-                                .accessibilityLabel(isTopicsExpanded ? L("收起 \(row.name) 的话题", "Collapse topics for \(row.name)") : L("展开 \(row.name) 的话题", "Expand topics for \(row.name)"))
+                                .accessibilityLabel(isTopicsExpanded ? L("收起 \(row.name) 的会话与话题", "Collapse sessions for \(row.name)") : L("展开 \(row.name) 的会话与话题", "Expand sessions for \(row.name)"))
                             }
                         }
                         .frame(minHeight: 22)
@@ -1703,12 +1741,12 @@ private struct AgentWeChatGroupView: View {
                             Label(L("清理已完成 (\(row.clearableCount))", "Clear Completed (\(row.clearableCount))"), systemImage: "archivebox")
                         }
                     }
-                    if !row.activeTopics.isEmpty {
+                    if row.totalVisibleSubRowCount > 0 {
                         Button {
                             onToggleTopics()
                         } label: {
                             Label(
-                                isTopicsExpanded ? L("收起话题", "Collapse Topics") : L("展开话题", "Expand Topics"),
+                                isTopicsExpanded ? L("收起会话", "Collapse Sessions") : L("展开会话", "Expand Sessions"),
                                 systemImage: isTopicsExpanded ? "chevron.up" : "chevron.down"
                             )
                         }
@@ -1725,13 +1763,133 @@ private struct AgentWeChatGroupView: View {
             }
             .zIndex(1)
 
-            // Smooth in-place expandable sub-topics clipped strictly below the Agent row
-            // so expansion emerges from the fold seam rather than flying over the Agent item.
-            if !row.activeTopics.isEmpty {
+            // Smooth in-place expandable sub-sessions (unread/watched main chats + active topics)
+            // clipped strictly below the Agent row so avatar unread badges always have a visible source.
+            if row.totalVisibleSubRowCount > 0 {
                 VStack(spacing: 0) {
                     if isTopicsExpanded {
                         VStack(spacing: 5) {
+                            ForEach(row.activeMainSessions) { mainCue in
+                                let watchSummary = works?.sessionWatchSummary(device: row.device.id, sessionId: mainCue.id)
+                                SwipeableAgentRow(
+                                    rowId: "main:\(row.device.id):\(mainCue.id)",
+                                    coordinator: swipeCoordinator,
+                                    style: .compact,
+                                    leadingActions: [],
+                                    trailingActions: mainSessionTrailingSwipeActions(mainCue)
+                                ) {
+                                    Button {
+                                        onOpenMainChat(mainCue)
+                                    } label: {
+                                        HStack(spacing: 6) {
+                                            if mainCue.status == "syncing" {
+                                                ProgressView()
+                                                    .scaleEffect(0.5)
+                                                    .frame(width: 10, height: 10)
+                                                    .tint(LeverTheme.inkTertiary)
+                                            } else if let watchSummary {
+                                                Image(systemName: "dot.radiowaves.left.and.right")
+                                                    .font(.system(size: 10.5, weight: .semibold))
+                                                    .foregroundStyle(watchIconColor(watchSummary))
+                                            } else {
+                                                Circle()
+                                                    .fill(subStatusDotColor(mainCue.status))
+                                                    .frame(width: 6, height: 6)
+                                            }
+
+                                            Text(mainCue.sourceBadge ?? L("主对话", "Main"))
+                                                .font(.system(size: 9.5, weight: .semibold))
+                                                .foregroundStyle(LeverTheme.inkSecondary)
+                                                .padding(.horizontal, 5.5)
+                                                .padding(.vertical, 1.5)
+                                                .background(LeverTheme.surfaceInset, in: Capsule())
+                                                .fixedSize()
+
+                                            Text(mainCue.title)
+                                                .font(.system(size: 13, weight: mainCue.isUnread ? .medium : .regular))
+                                                .foregroundStyle(mainCue.isUnread ? LeverTheme.inkPrimary : LeverTheme.inkSecondary)
+                                                .lineLimit(1)
+
+                                            Spacer(minLength: 6)
+
+                                            if mainCue.status == "approval" {
+                                                Text(L("待审批", "Approval"))
+                                                    .font(.system(size: 11, weight: .medium))
+                                                    .foregroundStyle(LeverTheme.approvalAmber)
+                                            } else if mainCue.status == "syncing" {
+                                                Text(L("同步中…", "Syncing…"))
+                                                    .font(.system(size: 11, weight: .medium))
+                                                    .foregroundStyle(LeverTheme.inkSecondary)
+                                            } else if mainCue.status == "running" {
+                                                Text(L("运行中", "Running"))
+                                                    .font(.system(size: 11, weight: .medium))
+                                                    .foregroundStyle(LeverTheme.runningEmerald)
+                                            } else if let watchSummary {
+                                                Text(SessionWatchFormatting.compactStatusLabel(for: watchSummary))
+                                                    .font(.system(size: 11, weight: watchSummary.hasError ? .semibold : .medium).monospacedDigit())
+                                                    .foregroundStyle(watchSummary.hasError ? LeverTheme.unreadRed : (watchSummary.isRunning ? LeverTheme.runningEmerald : LeverTheme.inkTertiary))
+                                            } else if !mainCue.updatedText.isEmpty {
+                                                Text(mainCue.updatedText)
+                                                    .font(.system(size: 11).monospacedDigit())
+                                                    .foregroundStyle(LeverTheme.inkTertiary)
+                                            }
+
+                                            if mainCue.isUnread {
+                                                Circle()
+                                                    .fill(LeverTheme.unreadRed)
+                                                    .frame(width: 6, height: 6)
+                                            }
+                                        }
+                                        .frame(minHeight: 18)
+                                        .padding(.horizontal, 11)
+                                        .padding(.vertical, 8)
+                                        .background(LeverTheme.surfaceElevated)
+                                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                .strokeBorder(LeverTheme.hairlineStrong, lineWidth: 0.5)
+                                        )
+                                        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    }
+                                    .buttonStyle(.plain)
+                                    .contextMenu {
+                                        if let watch = watchSummary?.primaryWatch, let onOpenAutomationPlan {
+                                            Button {
+                                                onOpenAutomationPlan(PlanRoute(deviceId: row.device.id, planId: watch.id))
+                                            } label: {
+                                                Label(L("查看盯盘自动化", "View Watch Automation"), systemImage: "dot.radiowaves.left.and.right")
+                                            }
+                                        }
+                                        if mainCue.isUnread && mainCue.unreadSequence > 0 {
+                                            Button {
+                                                store.markSessionsRead(
+                                                    deviceId: row.device.id,
+                                                    marks: [ReadMark(sessionId: mainCue.id, sequence: mainCue.unreadSequence)],
+                                                    banner: L("已将主对话「\(mainCue.title)」标为已读", "Marked \"\(mainCue.title)\" as read")
+                                                )
+                                            } label: {
+                                                Label(L("标为已读", "Mark Read"), systemImage: "checkmark.circle")
+                                            }
+                                        }
+                                        if mainCue.canClear {
+                                            Button {
+                                                withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) {
+                                                    store.clearSingleTopic(
+                                                        deviceId: row.device.id,
+                                                        topicId: mainCue.id,
+                                                        unreadSequence: mainCue.unreadSequence
+                                                    )
+                                                }
+                                            } label: {
+                                                Label(L("清理主对话", "Clear Main Chat"), systemImage: "archivebox")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
                             ForEach(row.activeTopics) { cue in
+                                let watchSummary = works?.sessionWatchSummary(device: row.device.id, sessionId: cue.id)
                                 SwipeableAgentRow(
                                     rowId: "topic:\(row.device.id):\(cue.id)",
                                     coordinator: swipeCoordinator,
@@ -1748,6 +1906,10 @@ private struct AgentWeChatGroupView: View {
                                                     .scaleEffect(0.5)
                                                     .frame(width: 10, height: 10)
                                                     .tint(LeverTheme.inkTertiary)
+                                            } else if let watchSummary {
+                                                Image(systemName: "dot.radiowaves.left.and.right")
+                                                    .font(.system(size: 10.5, weight: .semibold))
+                                                    .foregroundStyle(watchIconColor(watchSummary))
                                             } else {
                                                 Circle()
                                                     .fill(subTopicDotColor(cue))
@@ -1798,6 +1960,10 @@ private struct AgentWeChatGroupView: View {
                                                 Text(L("草稿", "Draft"))
                                                     .font(.system(size: 11, weight: .medium))
                                                     .foregroundStyle(LeverTheme.approvalAmber)
+                                            } else if let watchSummary {
+                                                Text(SessionWatchFormatting.compactStatusLabel(for: watchSummary))
+                                                    .font(.system(size: 11, weight: watchSummary.hasError ? .semibold : .medium).monospacedDigit())
+                                                    .foregroundStyle(watchSummary.hasError ? LeverTheme.unreadRed : (watchSummary.isRunning ? LeverTheme.runningEmerald : LeverTheme.inkTertiary))
                                             } else if !cue.updatedText.isEmpty {
                                                 Text(cue.updatedText)
                                                     .font(.system(size: 11).monospacedDigit())
@@ -1819,6 +1985,13 @@ private struct AgentWeChatGroupView: View {
                                     }
                                     .buttonStyle(.plain)
                                     .contextMenu {
+                                        if let watch = watchSummary?.primaryWatch, let onOpenAutomationPlan {
+                                            Button {
+                                                onOpenAutomationPlan(PlanRoute(deviceId: row.device.id, planId: watch.id))
+                                            } label: {
+                                                Label(L("查看盯盘自动化", "View Watch Automation"), systemImage: "dot.radiowaves.left.and.right")
+                                            }
+                                        }
                                         Button {
                                             withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) {
                                                 store.toggleTopicPin(
@@ -1883,6 +2056,75 @@ private struct AgentWeChatGroupView: View {
         }
         .background(LeverTheme.surface)
         .clipped()
+    }
+
+    private func mainSessionTrailingSwipeActions(_ cue: ActiveMainSessionCue) -> [SwipeActionItem] {
+        if cue.canClear {
+            return [
+                SwipeActionItem(
+                    id: "clear-main",
+                    title: L("清理", "Clear"),
+                    fullSwipeTitle: L("松手清理", "Release to Clear"),
+                    systemImage: "archivebox.fill",
+                    background: LeverTheme.inkPrimary,
+                    foreground: LeverTheme.surface,
+                    fullSwipeBehavior: .returnHome,
+                    action: {
+                        withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) {
+                            store.clearSingleTopic(
+                                deviceId: row.device.id,
+                                topicId: cue.id,
+                                unreadSequence: cue.unreadSequence
+                            )
+                        }
+                    }
+                )
+            ]
+        } else if cue.hasActiveWatch && cue.status != "approval" && cue.status != "running" && cue.status != "syncing" {
+            return [
+                SwipeActionItem(
+                    id: "clear-main-watched",
+                    title: L("盯盘中", "Watching"),
+                    systemImage: "dot.radiowaves.left.and.right",
+                    background: LeverTheme.surfaceInset,
+                    foreground: LeverTheme.inkTertiary,
+                    labelColor: LeverTheme.inkTertiary,
+                    action: {
+                        store.showBanner(L("盯盘中的主对话暂不支持清理，请先暂停或停止盯盘", "Watched main chats can't be cleared. Pause or stop the watch first."))
+                    }
+                )
+            ]
+        } else {
+            return [
+                SwipeActionItem(
+                    id: "clear-main-busy",
+                    title: cue.status == "approval" ? L("待审批", "Pending") : (cue.status == "syncing" ? L("同步中", "Syncing") : L("运行中", "Running")),
+                    systemImage: "archivebox",
+                    background: LeverTheme.surfaceInset,
+                    foreground: LeverTheme.inkTertiary,
+                    labelColor: LeverTheme.inkTertiary,
+                    action: {
+                        store.showBanner(L("运行中的对话暂不支持清理", "Running conversations can't be cleared"))
+                    }
+                )
+            ]
+        }
+    }
+
+    private func watchIconColor(_ summary: SessionWatchSummary) -> Color {
+        if summary.hasError { return LeverTheme.unreadRed }
+        if summary.hasActive { return LeverTheme.runningEmerald }
+        return LeverTheme.inkTertiary
+    }
+
+    private func subStatusDotColor(_ status: String) -> Color {
+        switch status {
+        case "approval": return LeverTheme.approvalAmberDot
+        case "running": return LeverTheme.runningEmerald
+        case "syncing": return LeverTheme.inkTertiary
+        case "unread": return LeverTheme.inkPrimary
+        default: return LeverTheme.inkTertiary.opacity(0.6)
+        }
     }
 
     private func subTopicDotColor(_ cue: ActiveTopicCue) -> Color {

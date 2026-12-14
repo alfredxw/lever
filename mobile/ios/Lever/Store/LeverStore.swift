@@ -215,6 +215,7 @@ final class LeverStore {
     @ObservationIgnored var dirtyOccludedAgentTopicsKeys = Set<String>()
     @ObservationIgnored var unreadTopicIdsByAgent: [String: Set<String>] = [:]
     @ObservationIgnored var unreadMainChatIdsByAgent: [String: Set<String>] = [:]
+    @ObservationIgnored var activeWatchedSessionIdsByDevice: [String: Set<String>] = [:]
     @ObservationIgnored var agentUnreadSignalsByKey: [String: ObservationSignal] = [:]
     var draftVersion: Int = 0
     var draftDiscardToken: Int = 0
@@ -647,6 +648,15 @@ final class LeverStore {
             }
         }
     }
+    var notifyAlerts: Bool = true {
+        didSet {
+            guard oldValue != notifyAlerts else { return }
+            UserDefaults.standard.set(notifyAlerts, forKey: "lever.notifyAlerts")
+            if !isApplyingRemotePushSettings {
+                Task { await syncPushPreferencesToHub() }
+            }
+        }
+    }
     var notifyResults: Bool = true {
         didSet {
             guard oldValue != notifyResults else { return }
@@ -689,11 +699,14 @@ final class LeverStore {
     var systemNotificationStatus: UNAuthorizationStatus = .notDetermined
     var systemLiveActivitiesEnabled: Bool = ActivityAuthorizationInfo().areActivitiesEnabled
     var pushErrorMessage: String? = nil
+    var pushRegistrationFailed: Bool = false
+    var isRetryingPushRegistration: Bool = false
     var isTestingPush: Bool = false
     var pendingTabSelection: String? = nil
     var pendingWorksTaskRoute: PendingWorksTaskRoute? = nil
     @ObservationIgnored private var isApplyingRemotePushSettings = false
     @ObservationIgnored private var lastAppliedBadgeCount: Int = -1
+    @ObservationIgnored private var lastAPNsDeviceTokenHex: String? = nil
 
     // UI Preferences
     var isBootstrapping = true
@@ -701,6 +714,7 @@ final class LeverStore {
     var isForegroundSyncing = false
     var showForegroundSyncIndicator = false
     var pushCompletionHints: [PushCompletionHint] = []
+    var highlightedNoticeId: String? = nil
     var isPairing = false
     enum BannerTone: Sendable, Equatable {
         case standard
@@ -718,6 +732,18 @@ final class LeverStore {
     var errorMessage: String?
     var pendingPairLink: String?
     var pendingNavigationRoute: ChatRoute?
+    var pendingShareBatch: SharedInboxBatch?
+    var pendingSharedIntake: PendingSharedIntake?
+    @ObservationIgnored var pendingShareBatchId: String?
+    var lastSharedAgentKey: String? = UserDefaults.standard.string(forKey: "lever.lastSharedAgentKey") {
+        didSet {
+            if let key = lastSharedAgentKey, !key.isEmpty {
+                UserDefaults.standard.set(key, forKey: "lever.lastSharedAgentKey")
+            } else {
+                UserDefaults.standard.removeObject(forKey: "lever.lastSharedAgentKey")
+            }
+        }
+    }
     var activeChatKey: String? {
         didSet {
             if oldValue != activeChatKey {
@@ -896,6 +922,9 @@ final class LeverStore {
         }
         if UserDefaults.standard.object(forKey: "lever.notifyRequests") != nil {
             notifyRequests = UserDefaults.standard.bool(forKey: "lever.notifyRequests")
+        }
+        if UserDefaults.standard.object(forKey: "lever.notifyAlerts") != nil {
+            notifyAlerts = UserDefaults.standard.bool(forKey: "lever.notifyAlerts")
         }
         if UserDefaults.standard.object(forKey: "lever.notifyResults") != nil {
             notifyResults = UserDefaults.standard.bool(forKey: "lever.notifyResults")
@@ -1099,6 +1128,11 @@ final class LeverStore {
             await consumePendingPushNoticeNow(triggerBackgroundRefresh: false)
             isBootstrapping = false
             if pendingPushPayload != nil { consumePendingPushNotice() }
+            consumePendingShareBatchIfNeeded()
+            let activeShareIds = Set([pendingShareBatch?.id, pendingSharedIntake?.batchId, pendingShareBatchId].compactMap { $0 })
+            Task.detached(priority: .utility) {
+                LeverSharedInboxStore.pruneExpiredBatches(excluding: activeShareIds)
+            }
             let syncGen = beginForegroundSync(immediate: true)
             activities.startBackgroundObservers()
             syncActiveChatWatch(forceRestart: true)
@@ -1225,6 +1259,10 @@ final class LeverStore {
     }
 
     func handleIncomingURL(_ url: URL) {
+        if url.scheme == "leverdevice", url.host == "share" {
+            handleIncomingShareURL(url)
+            return
+        }
         if url.scheme == "leverdevice", url.host == "open" {
             pendingActivityLink = url
             openPendingActivity()
@@ -1257,7 +1295,8 @@ final class LeverStore {
             directScopeHost = hostId.isEmpty ? nil : hostId
         } else {
             directScopeHost = nil
-            if !linkSpace.isEmpty, linkSpace != "hub", linkSpace != activeSpace?.id { return }
+            let isCloudSpace = linkSpace == "cloud" || linkSpace.hasPrefix("cloud:")
+            if !linkSpace.isEmpty, linkSpace != "hub", !isCloudSpace, linkSpace != activeSpace?.id { return }
         }
 
         if let tab = field("tab"), !tab.isEmpty {
@@ -1357,22 +1396,52 @@ final class LeverStore {
     }
 
     func handleAPNsDeviceToken(_ tokenHex: String) {
+        lastAPNsDeviceTokenHex = tokenHex
         guard isPaired else { return }
         Task {
-            do {
-                pushErrorMessage = nil
-                try await bridge.registerPushToken(tokenHex)
-                coreStatus = try await bridge.status()
-                await syncPushPreferencesToHub()
-                await refreshPushSettings()
-                updateLiveActivity()
-            } catch {
-                pushErrorMessage = L(
-                    "推送令牌注册失败：\(error.localizedDescription)",
-                    "Failed to register push token: \(error.localizedDescription)"
-                )
-                errorMessage = error.localizedDescription
-            }
+            await registerAPNsDeviceToken(tokenHex)
+        }
+    }
+
+    private func registerAPNsDeviceToken(_ tokenHex: String) async {
+        guard isPaired else { return }
+        do {
+            pushErrorMessage = nil
+            pushRegistrationFailed = false
+            try await bridge.registerPushToken(tokenHex)
+            coreStatus = try await bridge.status()
+            await syncPushPreferencesToHub()
+            await refreshPushSettings()
+            updateLiveActivity()
+        } catch {
+            pushRegistrationFailed = true
+            pushErrorMessage = L(
+                "推送令牌注册失败：\(error.localizedDescription)",
+                "Failed to register push token: \(error.localizedDescription)"
+            )
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func retryPushRegistration() async {
+        guard isPaired, !isRetryingPushRegistration else { return }
+        isRetryingPushRegistration = true
+        defer { isRetryingPushRegistration = false }
+        await refreshNotificationDiagnostics()
+        guard systemNotificationStatus != .denied else {
+            pushErrorMessage = L(
+                "系统通知权限未开启，请前往「设置 → 通知」允许 Lever 发送通知",
+                "Notifications are disabled. Allow Lever notifications in Settings → Notifications."
+            )
+            return
+        }
+        await refreshPushSettings(reconcileLiveActivity: false)
+        if let tokenHex = lastAPNsDeviceTokenHex, !tokenHex.isEmpty {
+            await registerAPNsDeviceToken(tokenHex)
+        } else {
+            pushErrorMessage = nil
+            pushRegistrationFailed = false
+            UIApplication.shared.registerForRemoteNotifications()
         }
     }
 
@@ -1404,6 +1473,7 @@ final class LeverStore {
             "系统推送注册失败：\(error.localizedDescription)",
             "System push registration failed: \(error.localizedDescription)"
         )
+        pushRegistrationFailed = true
         pushErrorMessage = msg
         errorMessage = msg
     }
@@ -1463,6 +1533,9 @@ final class LeverStore {
         _ = await ingestStagedPushReceipts()
         guard isPaired, revision == workspaceRevision else { return }
         recordPushCompletionHint(from: notice)
+        if notice.subKind == "script_notice", let nid = notice.noticeId, !nid.isEmpty {
+            highlightedNoticeId = nid
+        }
 
         let index = mergedIndex(for: notice.deviceId)
         let chatRec = index.first { $0.kind == "chat" && $0.id == chatId }
@@ -1704,6 +1777,7 @@ final class LeverStore {
             await refreshPushSettings(reconcileLiveActivity: false)
             await refreshAll(silent: false)
             startPollingLoop()
+            consumePendingShareBatchIfNeeded()
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -1759,6 +1833,7 @@ final class LeverStore {
             await bridge.watch(true)
             await refreshAll(silent: false)
             startPollingLoop()
+            consumePendingShareBatchIfNeeded()
         } catch {
             showBanner(error.localizedDescription)
         }
@@ -1856,6 +1931,9 @@ final class LeverStore {
         pendingTabSelection = nil
         pendingWorksTaskRoute = nil
         pushErrorMessage = nil
+        pushRegistrationFailed = false
+        isRetryingPushRegistration = false
+        lastAPNsDeviceTokenHex = nil
         liveRunsByDevice.removeAll()
         trackedActiveRunsByKey.removeAll()
         recentTerminalRuns.removeAll()
@@ -1964,6 +2042,7 @@ final class LeverStore {
         activeAgentTopicsKey = nil
         activeTopicId = nil
         pendingNavigationRoute = nil
+        clearPendingShareState(deleteStagedFiles: clearDisk)
         chatSignalsByKey.values.forEach { $0.bump() }
         chatSignalsByKey.removeAll(keepingCapacity: false)
         sessionSignalsByKey.values.forEach { $0.bump() }
@@ -1978,6 +2057,7 @@ final class LeverStore {
         dirtyOccludedAgentTopicsKeys.removeAll(keepingCapacity: false)
         unreadTopicIdsByAgent.removeAll(keepingCapacity: false)
         unreadMainChatIdsByAgent.removeAll(keepingCapacity: false)
+        activeWatchedSessionIdsByDevice.removeAll(keepingCapacity: false)
         agentUnreadSignalsByKey.values.forEach { $0.bump() }
         agentUnreadSignalsByKey.removeAll(keepingCapacity: false)
         pendingSends.removeAll()
@@ -2028,8 +2108,9 @@ final class LeverStore {
     func syncPushStateOnForeground(reconcileLiveActivity: Bool = true) async {
         guard isPaired else { return }
         await refreshPushSettings(reconcileLiveActivity: reconcileLiveActivity)
-        if (pushSettings.enabled || coreStatus.pushEnabled == true),
-           pushSettings.available,
+        let hasPushChannel = pushSettings.available || pushTargets.anyAvailable
+        if (pushSettings.enabled || coreStatus.pushEnabled == true || pushRegistrationFailed),
+           hasPushChannel,
            systemNotificationStatus == .authorized {
             UIApplication.shared.registerForRemoteNotifications()
         }
@@ -2069,6 +2150,9 @@ final class LeverStore {
                 if let remoteReq = settings.notifyRequests {
                     notifyRequests = remoteReq
                 }
+                if let remoteAlerts = settings.notifyAlerts {
+                    notifyAlerts = remoteAlerts
+                }
                 if let remoteRes = settings.notifyResults {
                     notifyResults = remoteRes
                 }
@@ -2101,6 +2185,7 @@ final class LeverStore {
         let body = PushPreferencesRequest(
             silenceWhenDesktopActive: silenceWhenDesktopActive,
             notifyRequests: notifyRequests,
+            notifyAlerts: notifyAlerts,
             notifyResults: notifyResults,
             notifyFailures: notifyFailures,
             liveActivityMode: liveActivityMode.rawValue,
@@ -2113,6 +2198,7 @@ final class LeverStore {
 
     func setPushEnabled(_ enabled: Bool) async {
         pushErrorMessage = nil
+        pushRegistrationFailed = false
         if !enabled {
             do {
                 try await bridge.disablePush()
@@ -2180,6 +2266,7 @@ final class LeverStore {
         guard !isTestingPush else { return }
         isTestingPush = true
         pushErrorMessage = nil
+        pushRegistrationFailed = false
         defer { isTestingPush = false }
         do {
             try await bridge.requestVoid("POST", path: "/native/push/test")
@@ -2262,6 +2349,7 @@ final class LeverStore {
             duration: isError ? 6.5 : 5.0,
             tone: isError ? .error : .info,
             action: canOpen ? { [weak self] in
+                self?.highlightedNoticeId = notice.id
                 self?.openConversationFromNotice(
                     deviceId: devId,
                     chatId: cid,

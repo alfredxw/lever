@@ -120,7 +120,8 @@ verify_archive_bundle() {
   for bundle in \
     "$app" \
     "$app/PlugIns/LeverLiveActivityExtension.appex" \
-    "$app/PlugIns/LeverNotificationServiceExtension.appex"; do
+    "$app/PlugIns/LeverNotificationServiceExtension.appex" \
+    "$app/PlugIns/LeverShareExtension.appex"; do
     plist="$bundle/Info.plist"
     ver="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")"
     bld="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$plist")"

@@ -8,6 +8,7 @@ import WebKit
 /// cleared Topics and Chats (bidirectionally synced with Lever Desktop), plus 120Hz left-swipe-to-clear.
 struct AgentDrawerView: View {
     @Bindable var store: LeverStore
+    var works: WorksStore? = nil
     let deviceId: String
     let agentId: String
     let agentName: String
@@ -16,8 +17,13 @@ struct AgentDrawerView: View {
     let currentChatId: String?
     var currentTopicId: String? = nil
     var isAllTopicsSelected: Bool = false
+    var isCurrentTopicPinned: Bool = false
+    var currentTopicEvidenceCount: Int = 0
     let swipeCoordinator: SwipeRowCoordinator
+    var onToggleCurrentTopicPin: (() -> Void)? = nil
+    var onPinCurrentTopicEvidence: (() -> Void)? = nil
     var onSelectAllTopics: (() -> Void)? = nil
+    var onOpenAutomationPlan: ((PlanRoute) -> Void)? = nil
     let onSelectTopic: (AgentDrawerTopicItem) -> Void
     let onSelectChat: (AgentDrawerChatItem) -> Void
     let onStartNewChat: () -> Void
@@ -51,49 +57,15 @@ struct AgentDrawerView: View {
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 16) {
+                if hasCurrentTopicSection {
+                    currentTopicSection
+                }
+
                 if let onSelectAllTopics {
                     allTopicsRow(action: onSelectAllTopics)
                 }
 
                 clearedToggleRow
-
-                if let clearedCurrent = currentClearedTopic, !showCleared {
-                    HStack(spacing: 8) {
-                        Image(systemName: "archivebox")
-                            .font(.system(size: 12.5, weight: .medium))
-                            .foregroundStyle(LeverTheme.inkSecondary)
-                        Text(L("当前话题已清理", "Current Topic cleared"))
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(LeverTheme.inkSecondary)
-                            .lineLimit(1)
-                        Spacer(minLength: 4)
-                        Button {
-                            store.restoreSessions(
-                                deviceId: deviceId,
-                                sessionIds: [clearedCurrent.id],
-                                banner: L("已恢复此话题", "Topic restored")
-                            )
-                        } label: {
-                            Text(L("恢复", "Restore"))
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(LeverTheme.inkPrimary)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
-                                .background(LeverTheme.surfacePill)
-                                .clipShape(Capsule())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
-                    .background(LeverTheme.surfaceElevated)
-                    .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 11, style: .continuous)
-                            .strokeBorder(LeverTheme.hairline, lineWidth: 0.5)
-                    )
-                    .transition(.opacity)
-                }
 
                 // Section 1: Active (Un-cleared) Topics
                 VStack(alignment: .leading, spacing: 6) {
@@ -159,7 +131,7 @@ struct AgentDrawerView: View {
                     let hasNewChatDraft = data.newChatDraftKey != nil && data.newChatDraftPreview != nil
                     let activeChatList = visibleActiveChats
                     let totalActiveChats = activeChatList.count + (hasNewChatDraft ? 1 : 0)
-                    let hasMainAttention = activeChatList.contains { $0.hasMainUnread || $0.mainPendingCount > 0 || $0.mainIsRunning }
+                    let hasMainAttention = activeChatList.contains { $0.hasMainUnread || $0.mainPendingCount > 0 || $0.mainIsRunning || $0.mainHasActiveWatch }
                     let chatsExpanded = showChatsSection ?? ((!isAllTopicsSelected && currentChatId != nil) || hasNewChatDraft || hasMainAttention)
 
                     Button {
@@ -357,6 +329,134 @@ struct AgentDrawerView: View {
         return data.clearedTopics.first { $0.id == tid }
     }
 
+    private var hasCurrentTopicSection: Bool {
+        onToggleCurrentTopicPin != nil
+            || onPinCurrentTopicEvidence != nil
+            || (currentClearedTopic != nil && !showCleared)
+    }
+
+    private var currentTopicSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(L("当前话题", "Current Topic"))
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(LeverTheme.inkTertiary)
+                .padding(.horizontal, 4)
+
+            if onToggleCurrentTopicPin != nil || onPinCurrentTopicEvidence != nil {
+                HStack(spacing: 8) {
+                    if let onToggleCurrentTopicPin {
+                        Button {
+                            swipeCoordinator.closeOpenRow()
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                                onToggleCurrentTopicPin()
+                            }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: isCurrentTopicPinned ? "pin.fill" : "pin")
+                                    .font(.system(size: 12.5, weight: isCurrentTopicPinned ? .semibold : .medium))
+                                    .foregroundStyle(isCurrentTopicPinned ? LeverTheme.inkPrimary : LeverTheme.inkSecondary)
+                                Text(isCurrentTopicPinned ? L("已置顶", "Pinned") : L("置顶话题", "Pin Topic"))
+                                    .font(.system(size: 13, weight: isCurrentTopicPinned ? .semibold : .medium))
+                                    .foregroundStyle(LeverTheme.inkPrimary)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 38)
+                            .padding(.horizontal, 10)
+                            .background(isCurrentTopicPinned ? LeverTheme.surfacePill : LeverTheme.surfaceElevated)
+                            .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                    .strokeBorder(isCurrentTopicPinned ? LeverTheme.hairlineStrong : LeverTheme.hairline, lineWidth: 0.5)
+                            )
+                            .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(isCurrentTopicPinned ? L("取消置顶话题", "Unpin Topic") : L("置顶话题", "Pin Topic"))
+                    }
+
+                    if let onPinCurrentTopicEvidence {
+                        Button {
+                            Haptics.light()
+                            swipeCoordinator.closeOpenRow()
+                            onPinCurrentTopicEvidence()
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: currentTopicEvidenceCount > 0 ? "bookmark.fill" : "bookmark")
+                                    .font(.system(size: 12.5, weight: currentTopicEvidenceCount > 0 ? .semibold : .medium))
+                                    .foregroundStyle(currentTopicEvidenceCount > 0 ? LeverTheme.inkPrimary : LeverTheme.inkSecondary)
+                                Text(L("钉选状态", "Pin Status"))
+                                    .font(.system(size: 13, weight: .medium))
+                                    .foregroundStyle(LeverTheme.inkPrimary)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
+                                if currentTopicEvidenceCount > 0 {
+                                    Text("\(currentTopicEvidenceCount)")
+                                        .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                                        .foregroundStyle(LeverTheme.inkSecondary)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1.5)
+                                        .background(LeverTheme.surfaceInset, in: Capsule())
+                                }
+                            }
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 38)
+                            .padding(.horizontal, 10)
+                            .background(LeverTheme.surfaceElevated)
+                            .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                    .strokeBorder(LeverTheme.hairline, lineWidth: 0.5)
+                            )
+                            .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(L("钉选状态或链接", "Pin status or link"))
+                    }
+                }
+            }
+
+            if let clearedCurrent = currentClearedTopic, !showCleared {
+                HStack(spacing: 8) {
+                    Image(systemName: "archivebox")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(LeverTheme.inkSecondary)
+                    Text(L("当前话题已清理", "Current Topic cleared"))
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(LeverTheme.inkSecondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Button {
+                        store.restoreSessions(
+                            deviceId: deviceId,
+                            sessionIds: [clearedCurrent.id],
+                            banner: L("已恢复此话题", "Topic restored")
+                        )
+                    } label: {
+                        Text(L("恢复", "Restore"))
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(LeverTheme.inkPrimary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(LeverTheme.surfacePill)
+                            .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(LeverTheme.surfaceElevated)
+                .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .strokeBorder(LeverTheme.hairline, lineWidth: 0.5)
+                )
+                .transition(.opacity)
+            }
+        }
+    }
+
     // MARK: - Header, Cleared Toggle & Native Liquid Glass Footer
 
     private var drawerHeader: some View {
@@ -532,7 +632,8 @@ struct AgentDrawerView: View {
                                 marks: data.clearableMarks,
                                 readMarks: data.clearableReadMarks,
                                 hasActive: data.hasActiveSessions,
-                                hasPinned: data.hasPinnedTopics
+                                hasPinned: data.hasPinnedTopics,
+                                hasActiveWatch: data.hasActiveWatches
                             )
                         }
                     } label: {
@@ -589,7 +690,8 @@ struct AgentDrawerView: View {
                             marks: data.clearableMarks,
                             readMarks: data.clearableReadMarks,
                             hasActive: data.hasActiveSessions,
-                            hasPinned: data.hasPinnedTopics
+                            hasPinned: data.hasPinnedTopics,
+                            hasActiveWatch: data.hasActiveWatches
                         )
                     }
                 } label: {
@@ -667,6 +769,20 @@ struct AgentDrawerView: View {
                                 unreadSequence: item.unreadSequence
                             )
                         }
+                    }
+                )
+            ]
+        } else if item.hasActiveWatch && item.status != "approval" && item.status != "running" {
+            return [
+                SwipeActionItem(
+                    id: "clear-topic-watched",
+                    title: L("盯盘中", "Watching"),
+                    systemImage: "dot.radiowaves.left.and.right",
+                    background: LeverTheme.surfaceInset,
+                    foreground: LeverTheme.inkTertiary,
+                    labelColor: LeverTheme.inkTertiary,
+                    action: {
+                        store.showBanner(L("盯盘中的话题暂不支持清理，请先暂停或停止盯盘", "Topics with active watches can't be cleared. Pause or stop the watch first."))
                     }
                 )
             ]
@@ -770,6 +886,20 @@ struct AgentDrawerView: View {
                     }
                 )
             ]
+        } else if item.hasAnyActiveWatch {
+            return [
+                SwipeActionItem(
+                    id: "clear-chat-watched",
+                    title: L("盯盘中", "Watching"),
+                    systemImage: "dot.radiowaves.left.and.right",
+                    background: LeverTheme.surfaceInset,
+                    foreground: LeverTheme.inkTertiary,
+                    labelColor: LeverTheme.inkTertiary,
+                    action: {
+                        store.showBanner(L("包含活跃盯盘的会话不会被清理，请先暂停或停止盯盘", "Chats with active watches won't be cleared. Pause or stop the watch first."))
+                    }
+                )
+            ]
         } else if item.hasPinnedTopics {
             return [
                 SwipeActionItem(
@@ -829,6 +959,7 @@ struct AgentDrawerView: View {
 
     private func topicRow(_ item: AgentDrawerTopicItem, clearedStyle: Bool) -> some View {
         let isCurrent = item.id == currentTopicId
+        let watchSummary = works?.sessionWatchSummary(device: deviceId, sessionId: item.id)
         return HStack(spacing: 8) {
             Button {
                 Haptics.light()
@@ -836,9 +967,15 @@ struct AgentDrawerView: View {
                 onSelectTopic(item)
             } label: {
                 HStack(spacing: 8) {
-                    Circle()
-                        .fill(topicDotColor(item, cleared: clearedStyle))
-                        .frame(width: 6.5, height: 6.5)
+                    if let watchSummary {
+                        Image(systemName: "dot.radiowaves.left.and.right")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(watchSummary.hasError ? LeverTheme.unreadRed : (watchSummary.hasActive ? LeverTheme.runningEmerald : LeverTheme.inkTertiary))
+                    } else {
+                        Circle()
+                            .fill(topicDotColor(item, cleared: clearedStyle))
+                            .frame(width: 6.5, height: 6.5)
+                    }
 
                     VStack(alignment: .leading, spacing: 2.5) {
                         HStack(spacing: 5) {
@@ -893,6 +1030,11 @@ struct AgentDrawerView: View {
                                 Text(draftPreview)
                                     .font(.system(size: 11))
                                     .foregroundStyle(LeverTheme.inkTertiary)
+                                    .lineLimit(1)
+                            } else if let watchSummary {
+                                Text(L("盯盘 · \(SessionWatchFormatting.compactStatusLabel(for: watchSummary))", "Watch · \(SessionWatchFormatting.compactStatusLabel(for: watchSummary))"))
+                                    .font(.system(size: 11, weight: .medium).monospacedDigit())
+                                    .foregroundStyle(watchSummary.hasError ? LeverTheme.unreadRed : (watchSummary.hasActive ? LeverTheme.runningEmerald : LeverTheme.inkTertiary))
                                     .lineLimit(1)
                             } else {
                                 Text(item.chatTitle)
@@ -968,6 +1110,14 @@ struct AgentDrawerView: View {
                 .strokeBorder(isCurrent ? LeverTheme.hairlineStrong : LeverTheme.hairline, lineWidth: 0.5)
         )
         .contextMenu {
+            if let watch = watchSummary?.primaryWatch, let onOpenAutomationPlan {
+                Button {
+                    onClose()
+                    onOpenAutomationPlan(PlanRoute(deviceId: deviceId, planId: watch.id))
+                } label: {
+                    Label(L("查看盯盘自动化", "View Watch Automation"), systemImage: "dot.radiowaves.left.and.right")
+                }
+            }
             if store.hasNativeOwner(deviceId),
                store.devices.first(where: { $0.id == deviceId })?.node?.readOnlyFs != true {
                 Button {
@@ -1088,15 +1238,23 @@ struct AgentDrawerView: View {
 
     private func chatRow(_ item: AgentDrawerChatItem, historyStyle: Bool) -> some View {
         let isCurrent = item.id == currentChatId
+        let mainWatchSummary = item.mainSessionId.flatMap { works?.sessionWatchSummary(device: deviceId, sessionId: $0) }
         return Button {
             Haptics.light()
             swipeCoordinator.closeOpenRow()
             onSelectChat(item)
         } label: {
             HStack(spacing: 8) {
-                ConversationIconView(kind: isCurrent ? .chatFilled : .chat, size: 14)
-                    .foregroundStyle(isCurrent ? LeverTheme.inkPrimary : LeverTheme.inkTertiary)
-                    .frame(width: 18)
+                if let mainWatchSummary {
+                    Image(systemName: "dot.radiowaves.left.and.right")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(mainWatchSummary.hasError ? LeverTheme.unreadRed : (mainWatchSummary.hasActive ? LeverTheme.runningEmerald : LeverTheme.inkTertiary))
+                        .frame(width: 18)
+                } else {
+                    ConversationIconView(kind: isCurrent ? .chatFilled : .chat, size: 14)
+                        .foregroundStyle(isCurrent ? LeverTheme.inkPrimary : LeverTheme.inkTertiary)
+                        .frame(width: 18)
+                }
 
                 VStack(alignment: .leading, spacing: 2.5) {
                     HStack(spacing: 5) {
@@ -1143,6 +1301,11 @@ struct AgentDrawerView: View {
                                 .font(.system(size: 11))
                                 .foregroundStyle(LeverTheme.inkTertiary)
                                 .lineLimit(1)
+                        } else if let mainWatchSummary {
+                            Text(L("主对话盯盘 · \(SessionWatchFormatting.compactStatusLabel(for: mainWatchSummary))", "Main watch · \(SessionWatchFormatting.compactStatusLabel(for: mainWatchSummary))"))
+                                .font(.system(size: 11, weight: .medium).monospacedDigit())
+                                .foregroundStyle(mainWatchSummary.hasError ? LeverTheme.unreadRed : (mainWatchSummary.hasActive ? LeverTheme.runningEmerald : LeverTheme.inkTertiary))
+                                .lineLimit(1)
                         } else {
                             if item.topicCount > 0 {
                                 let topicLabel = (!historyStyle && item.activeTopicCount > 0 && item.activeTopicCount < item.topicCount)
@@ -1186,6 +1349,14 @@ struct AgentDrawerView: View {
                 .strokeBorder(isCurrent ? LeverTheme.hairlineStrong : LeverTheme.hairline, lineWidth: 0.5)
         )
         .contextMenu {
+            if let watch = mainWatchSummary?.primaryWatch, let onOpenAutomationPlan {
+                Button {
+                    onClose()
+                    onOpenAutomationPlan(PlanRoute(deviceId: deviceId, planId: watch.id))
+                } label: {
+                    Label(L("查看盯盘自动化", "View Watch Automation"), systemImage: "dot.radiowaves.left.and.right")
+                }
+            }
             if store.hasNativeOwner(deviceId),
                store.devices.first(where: { $0.id == deviceId })?.node?.readOnlyFs != true {
                 Button {
@@ -1474,6 +1645,7 @@ private struct DrawerHitTestingModifier: ViewModifier {
 struct RightEdgeDrawerOverlay: View {
     let controller: RightEdgeDrawerController
     let store: LeverStore
+    var works: WorksStore? = nil
     let deviceId: String
     let agentId: String
     let agentName: String
@@ -1482,8 +1654,13 @@ struct RightEdgeDrawerOverlay: View {
     let currentChatId: String?
     var currentTopicId: String? = nil
     var isAllTopicsSelected: Bool = false
+    var isCurrentTopicPinned: Bool = false
+    var currentTopicEvidenceCount: Int = 0
     let onDismissKeyboard: () -> Void
+    var onToggleCurrentTopicPin: (() -> Void)? = nil
+    var onPinCurrentTopicEvidence: (() -> Void)? = nil
     var onSelectAllTopics: (() -> Void)? = nil
+    var onOpenAutomationPlan: ((PlanRoute) -> Void)? = nil
     let onSelectTopic: (AgentDrawerTopicItem) -> Void
     let onSelectChat: (AgentDrawerChatItem) -> Void
     let onStartNewChat: () -> Void
@@ -1498,6 +1675,7 @@ struct RightEdgeDrawerOverlay: View {
 
                 AgentDrawerView(
                     store: store,
+                    works: works,
                     deviceId: deviceId,
                     agentId: agentId,
                     agentName: agentName,
@@ -1506,8 +1684,13 @@ struct RightEdgeDrawerOverlay: View {
                     currentChatId: currentChatId,
                     currentTopicId: currentTopicId,
                     isAllTopicsSelected: isAllTopicsSelected,
+                    isCurrentTopicPinned: isCurrentTopicPinned,
+                    currentTopicEvidenceCount: currentTopicEvidenceCount,
                     swipeCoordinator: controller.swipeCoordinator,
+                    onToggleCurrentTopicPin: onToggleCurrentTopicPin,
+                    onPinCurrentTopicEvidence: onPinCurrentTopicEvidence,
                     onSelectAllTopics: onSelectAllTopics,
+                    onOpenAutomationPlan: onOpenAutomationPlan,
                     onSelectTopic: onSelectTopic,
                     onSelectChat: onSelectChat,
                     onStartNewChat: onStartNewChat,

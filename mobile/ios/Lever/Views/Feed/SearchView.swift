@@ -388,7 +388,11 @@ struct SearchView: View {
                         .glassEffectID("searchBar", in: glassMorphNamespace)
 
                     if isExpanded && hasMultipleDevices {
-                        FeedDeviceMenu(hosts: store.hostDevices, selectedDeviceId: $selectedDeviceId)
+                        LiquidGlassDeviceFilterMenu(
+                            hosts: store.hostDevices,
+                            selectedDeviceId: $selectedDeviceId,
+                            size: 40
+                        )
                     }
                     if isExpanded {
                         Button {
@@ -424,7 +428,11 @@ struct SearchView: View {
                     .background(LeverTheme.surfaceInset, in: Capsule())
 
                 if isExpanded && hasMultipleDevices {
-                    FeedDeviceMenu(hosts: store.hostDevices, selectedDeviceId: $selectedDeviceId)
+                    LiquidGlassDeviceFilterMenu(
+                        hosts: store.hostDevices,
+                        selectedDeviceId: $selectedDeviceId,
+                        size: 36
+                    )
                 }
                 Button {
                     Haptics.light()

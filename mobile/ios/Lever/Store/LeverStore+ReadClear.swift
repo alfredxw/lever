@@ -97,8 +97,8 @@ extension LeverStore {
                 continue
             }
             let activeState = effectiveSessionActiveState(deviceId: deviceId, session: sess, overlay: overlay)
-            if unreadSeq > localVal || isTopicPinned(deviceId: deviceId, session: sess) || activeState.blocked {
-                // Superseded by newer activity or blocked/pinned on Host; drop stale local clear.
+            if unreadSeq > localVal || isTopicPinned(deviceId: deviceId, session: sess) || activeState.blocked || isSessionProtectedByWatch(deviceId: deviceId, sessionId: sessionId) {
+                // Superseded by newer activity or blocked/pinned/watched on Host; drop stale local clear.
                 localClearedCursors.removeValue(forKey: key)
                 localClearedRestoreBase.removeValue(forKey: key)
                 clearReconcileBackoffByKey.removeValue(forKey: key)
@@ -333,6 +333,31 @@ extension LeverStore {
         }
     }
 
+    // MARK: - Active Session Watch Protection
+
+    func isSessionProtectedByWatch(deviceId: String, sessionId: String) -> Bool {
+        guard !deviceId.isEmpty, !sessionId.isEmpty else { return false }
+        return activeWatchedSessionIdsByDevice[deviceId]?.contains(sessionId) == true
+    }
+
+    func updateActiveWatchedSessions(deviceId: String, sessionIds: Set<String>) {
+        guard !deviceId.isEmpty else { return }
+        let previous = activeWatchedSessionIdsByDevice[deviceId] ?? []
+        guard previous != sessionIds else { return }
+        if sessionIds.isEmpty {
+            activeWatchedSessionIdsByDevice.removeValue(forKey: deviceId)
+        } else {
+            activeWatchedSessionIdsByDevice[deviceId] = sessionIds
+        }
+        invalidateDerivedProjections(deviceId: deviceId)
+    }
+
+    func clearAllActiveWatchedSessions() {
+        guard !activeWatchedSessionIdsByDevice.isEmpty else { return }
+        activeWatchedSessionIdsByDevice.removeAll(keepingCapacity: false)
+        invalidateDerivedProjections()
+    }
+
     // MARK: - Active Session Protection (Running / Pending / Queued Cannot Be Cleared)
 
     func isForegroundVisibleRun(deviceId: String, run: ArchiveRecord) -> Bool {
@@ -358,6 +383,9 @@ extension LeverStore {
         status: String
     ) -> Bool {
         if session.type == "topic" && isTopicPinned(deviceId: deviceId, session: session) {
+            return true
+        }
+        if isSessionProtectedByWatch(deviceId: deviceId, sessionId: session.id) {
             return true
         }
         guard session.backgroundOnly == true else { return true }
@@ -469,6 +497,9 @@ extension LeverStore {
         if session.type == "topic" && isTopicPinned(deviceId: deviceId, session: session) {
             return false
         }
+        if isSessionProtectedByWatch(deviceId: deviceId, sessionId: session.id) {
+            return false
+        }
         let state = effectiveSessionActiveState(deviceId: deviceId, session: session, overlay: overlay)
         if state.blocked || isSessionUnread(deviceId: deviceId, session: session) || hasSessionDraft(deviceId: deviceId, session: session) {
             return false
@@ -494,11 +525,13 @@ extension LeverStore {
         var skippedActive = 0
         var skippedDraft = 0
         var skippedPinned = 0
+        var skippedWatched = 0
         let normalized = marks.compactMap { m -> ClearMark? in
             guard !m.sessionId.isEmpty else { return nil }
             let blocked: Bool
             let hasDraft: Bool
             let isPinned: Bool
+            let isWatched = isSessionProtectedByWatch(deviceId: deviceId, sessionId: m.sessionId)
             if let sess = sessionsById[m.sessionId] {
                 blocked = effectiveSessionActiveState(deviceId: deviceId, session: sess, overlay: overlay).blocked
                 hasDraft = hasSessionDraft(deviceId: deviceId, session: sess)
@@ -516,6 +549,10 @@ extension LeverStore {
                 skippedPinned += 1
                 return nil
             }
+            if isWatched {
+                skippedWatched += 1
+                return nil
+            }
             if blocked {
                 skippedActive += 1
                 return nil
@@ -529,6 +566,8 @@ extension LeverStore {
         guard !normalized.isEmpty else {
             if skippedActive > 0 {
                 showBanner(L("运行中的会话或话题暂不支持清理", "Cannot clear running sessions or topics"))
+            } else if skippedWatched > 0 {
+                showBanner(L("盯盘中的会话暂不支持清理，请先暂停或停止盯盘", "Sessions with active watches can't be cleared. Pause or stop the watch first."))
             } else if skippedDraft > 0 {
                 showBanner(L("有未发送草稿的会话暂不支持清理", "Cannot clear sessions with unsent drafts"))
             } else if skippedPinned > 0 {
@@ -583,7 +622,8 @@ extension LeverStore {
             marks: row.clearableMarks,
             readMarks: row.clearableReadMarks,
             hasActive: row.isRunning || row.pendingApprovalCount > 0,
-            hasPinned: row.pinnedTopicCount > 0
+            hasPinned: row.pinnedTopicCount > 0,
+            hasActiveWatch: row.activeWatchCount > 0
         )
     }
 
@@ -593,11 +633,14 @@ extension LeverStore {
         marks: [ClearMark],
         readMarks: [ReadMark],
         hasActive: Bool,
-        hasPinned: Bool = false
+        hasPinned: Bool = false,
+        hasActiveWatch: Bool = false
     ) {
         guard !marks.isEmpty else {
             if hasActive {
                 showBanner(L("「\(agentName)」运行中的会话暂不支持清理", "Cannot clear running sessions in \(agentName)"))
+            } else if hasActiveWatch {
+                showBanner(L("「\(agentName)」盯盘中的会话不会被清理，请先暂停或停止盯盘", "Watched sessions in \(agentName) won't be cleared"))
             } else if hasPinned {
                 showBanner(L("「\(agentName)」的已置顶话题不会被清理", "Pinned topics in \(agentName) won't be cleared"))
             } else {
@@ -765,7 +808,8 @@ extension LeverStore {
         enqueuePendingReadSync(deviceId: deviceId, items: payload.items)
         var peerSynced = false
         var hubSynced = false
-        if hasNativeOwner(deviceId) {
+        let tryPeer = isDirectMode || hasNativeOwner(deviceId)
+        if tryPeer {
             do {
                 try await bridge.requestVoid("POST", path: "\(sPath)/nodes/\(deviceId)/sessions/read", body: SessionItemsRequest(items: payload.items))
                 peerSynced = true
@@ -781,7 +825,7 @@ extension LeverStore {
                 // Retry on next refresh if both failed.
             }
         }
-        let succeeded = hasNativeOwner(deviceId) ? (peerSynced && (isDirectMode || hubSynced)) : hubSynced
+        let succeeded = tryPeer ? (peerSynced && (isDirectMode || hubSynced)) : hubSynced
         if succeeded {
             clearPendingReadSync(deviceId: deviceId, items: payload.items)
         }
@@ -791,7 +835,8 @@ extension LeverStore {
         enqueuePendingClearSync(deviceId: deviceId, items: payload.items)
         var peerSynced = false
         var hubSynced = false
-        if hasNativeOwner(deviceId) {
+        let tryPeer = isDirectMode || hasNativeOwner(deviceId)
+        if tryPeer {
             do {
                 try await bridge.requestVoid("POST", path: "\(sPath)/nodes/\(deviceId)/sessions/cleared", body: SessionItemsRequest(items: payload.items))
                 peerSynced = true
@@ -835,7 +880,7 @@ extension LeverStore {
         } else {
             hubSynced = true
         }
-        let succeeded = hasNativeOwner(deviceId) ? (peerSynced && hubSynced) : hubSynced
+        let succeeded = tryPeer ? (peerSynced && hubSynced) : hubSynced
         if succeeded {
             clearPendingClearSync(deviceId: deviceId, items: payload.items)
         }

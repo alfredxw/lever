@@ -274,6 +274,9 @@ final class LiveActivityCoordinator {
         if raw.hasPrefix("direct:") {
             return raw
         }
+        if raw == "cloud" || raw.hasPrefix("cloud:") {
+            return "cloud"
+        }
         return "hub"
     }
 
@@ -643,10 +646,20 @@ final class LiveActivityCoordinator {
                 }
                 guard !Task.isCancelled else { return }
                 do {
-                    var body: [String: String] = ["token": hexToken]
-                    if let env = LeverAPNsEnvironment.current {
-                        body["environment"] = env
+                    struct StartTokenPayload: Encodable {
+                        let token: String
+                        let environment: String?
+                        let mode: String
+                        let silenceDesktop: Bool
                     }
+                    let savedMode = UserDefaults.standard.string(forKey: "lever.liveActivityMode") ?? LiveActivityMode.always.rawValue
+                    let savedSilence = UserDefaults.standard.bool(forKey: "lever.liveActivitySilence")
+                    let body = StartTokenPayload(
+                        token: hexToken,
+                        environment: LeverAPNsEnvironment.current,
+                        mode: savedMode,
+                        silenceDesktop: savedSilence
+                    )
                     try await LeverBridge.shared.requestVoid("PUT", path: "/native/push/live-activity-start", body: body)
                     self.registeredStartToken = hexToken
                     self.startRetryAfter = .distantPast
@@ -735,6 +748,11 @@ extension LeverStore {
     }
 
     func liveActivityScope(forHost hostId: String) -> String {
+        // Lever Cloud aggregates all Cloud hosts under one unified "cloud"
+        // Live Activity (matching Cloud Push-to-Start activities).
+        if pushTargets.cloud == true && (isDirectMode || !pushTargets.hub) {
+            return "cloud"
+        }
         let directSet = Set(coreStatus.directPeerIds ?? [])
         if isDirectMode || directSet.contains(hostId) {
             // If this host is also backed by Hub (non-direct mode + Hub supports push),

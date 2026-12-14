@@ -1001,6 +1001,7 @@ struct TopicDetailView: View {
             RightEdgeDrawerOverlay(
                 controller: drawerController,
                 store: store,
+                works: works,
                 deviceId: route.deviceId,
                 agentId: route.agentId,
                 agentName: agentName,
@@ -1008,9 +1009,24 @@ struct TopicDetailView: View {
                 agentAvatarSpec: agentRecord?.avatarSpec,
                 currentChatId: nil,
                 currentTopicId: currentTopicId,
+                isCurrentTopicPinned: isCurrentTopicPinned,
+                currentTopicEvidenceCount: topic?.evidences.count ?? 0,
                 onDismissKeyboard: {
                     dismissKeyboardOnNavigation()
                 },
+                onToggleCurrentTopicPin: {
+                    store.toggleTopicPin(
+                        deviceId: route.deviceId,
+                        topicId: currentTopicId,
+                        title: topicTitle
+                    )
+                },
+                onPinCurrentTopicEvidence: agentRecord?.archived != true ? {
+                    drawerController.close(fast: true)
+                    DispatchQueue.main.async {
+                        showPinEvidenceSheet = true
+                    }
+                } : nil,
                 onSelectAllTopics: onSelectAllTopics.map { handler in
                     {
                         persistCurrentDraft(immediate: false)
@@ -1030,6 +1046,7 @@ struct TopicDetailView: View {
                         }
                     }
                 },
+                onOpenAutomationPlan: onOpenAutomationPlan,
                 onSelectTopic: { item in
                     guard item.id != currentTopicId || item.chatId != currentChatId || item.isPrivate != currentIsPrivate else {
                         drawerController.close(fast: true)
@@ -1582,6 +1599,10 @@ struct TopicDetailView: View {
             isSessionCleared: item.isSessionCleared,
             canRetry: item.canRetry,
             canEditSent: agentRecord?.archived != true && activeTopicRun == nil && store.hasNativeOwner(route.deviceId),
+            automationName: works?.planName(device: route.deviceId, automationId: run.automationId),
+            onOpenAutomation: onOpenAutomationPlan.map { handler in
+                { aid in handler(PlanRoute(deviceId: route.deviceId, planId: aid)) }
+            },
             syncTransition: item.syncTransition,
             lazySteps: item.lazySteps,
             isLoadingSteps: item.isLoadingSteps,
@@ -1806,13 +1827,16 @@ struct TopicDetailView: View {
 
     // MARK: - Header
 
+    private var isCurrentTopicPinned: Bool {
+        topic?.isPinned ?? store.isTopicPinned(deviceId: route.deviceId, topicId: currentTopicId)
+    }
+
     private var topicHeader: some View {
         let hasOtherUnreadTopics = store.hasOtherUnreadTopics(
             deviceId: route.deviceId,
             agentId: route.agentId,
             excludingTopicId: currentTopicId
         )
-        let isTopicPinned = topic?.isPinned ?? store.isTopicPinned(deviceId: route.deviceId, topicId: currentTopicId)
         let delSource = topic?.delegationSource ?? chatDelegations?.sources?[currentTopicId] ?? chatDelegations?.source
 
         return VStack(spacing: 2) {
@@ -1827,23 +1851,15 @@ struct TopicDetailView: View {
                 chatId: currentChatId,
                 sessionId: currentTopicId,
                 showDrawerUnreadDot: hasOtherUnreadTopics,
-                isPinned: isTopicPinned,
-                onTogglePin: {
-                    store.toggleTopicPin(
-                        deviceId: route.deviceId,
-                        topicId: currentTopicId,
-                        title: topicTitle
-                    )
-                },
-                onPinEvidence: (agentRecord?.archived != true && (topic?.evidences.isEmpty ?? true)) ? {
-                    showPinEvidenceSheet = true
-                } : nil,
                 onBack: {
                     dismissKeyboardOnNavigation()
                     dismiss()
                 },
                 onOpenDrawer: {
                     openDrawer()
+                },
+                onSendTerminalReference: { ref in
+                    appendReference(ref, replacingRange: nil, refocusInline: true)
                 }
             ) {
                 if store.hasNativeOwner(route.deviceId),
@@ -2449,11 +2465,24 @@ struct TopicDetailView: View {
         let targetIsPrivate = currentIsPrivate
         let targetTopicId = currentTopicId
         Task {
-            await store.loadTopic(
+            await store.retryManualSync(
                 deviceId: route.deviceId,
-                chatId: targetChatId,
-                isPrivate: targetIsPrivate,
-                topicId: targetTopicId
+                load: {
+                    await store.loadTopic(
+                        deviceId: route.deviceId,
+                        chatId: targetChatId,
+                        isPrivate: targetIsPrivate,
+                        topicId: targetTopicId
+                    )
+                },
+                hasError: {
+                    store.topicLoadError(
+                        deviceId: route.deviceId,
+                        chatId: targetChatId,
+                        isPrivate: targetIsPrivate,
+                        topicId: targetTopicId
+                    ) != nil
+                }
             )
             guard currentChatId == targetChatId && currentIsPrivate == targetIsPrivate && currentTopicId == targetTopicId else { return }
             initialLoadFinished = true
@@ -2893,32 +2922,117 @@ struct TopicDetailView: View {
     }
 
     private func retryDraftAttachment(_ id: UUID) {
-        guard let item = draftAttachments.first(where: { $0.id == id }),
-              let fileURL = item.retryFileURL else { return }
-        let fileSize = item.fileSize
-            ?? ((try? FileManager.default.attributesOfItem(atPath: fileURL.path)[.size] as? NSNumber)?.int64Value ?? 0)
-        if let budgetError = validateAttachmentBudget(adding: fileSize, isImage: item.isImage, excluding: id) {
+        guard let item = draftAttachments.first(where: { $0.id == id }) else { return }
+        if let fileURL = item.retryFileURL {
+            let fileSize = item.fileSize
+                ?? ((try? FileManager.default.attributesOfItem(atPath: fileURL.path)[.size] as? NSNumber)?.int64Value ?? 0)
+            if let budgetError = validateAttachmentBudget(adding: fileSize, isImage: item.isImage, excluding: id) {
+                updateDraftAttachment(id) { $0.error = budgetError }
+                return
+            }
+            updateDraftAttachment(id) {
+                $0.isUploading = true
+                $0.error = nil
+                $0.progress = 0
+            }
+            let originIsNewTopic = isLaunchingNewTopic
+            startFileAttachmentUpload(
+                draftId: id,
+                fileName: item.fileName,
+                fileURL: fileURL,
+                fileSize: fileSize,
+                isImage: item.isImage,
+                isVideo: item.isVideo,
+                targetChatId: originIsNewTopic ? newTopicDestination.chatId : currentChatId,
+                originDraftKey: activeDraftKey,
+                originIsChatComposer: originIsNewTopic,
+                chatKey: originIsNewTopic ? nil : parentChatKey
+            )
+            return
+        }
+        guard item.isImage, let previewData = item.localPreviewData, !previewData.isEmpty else { return }
+        let byteSize = Int64(previewData.count)
+        if byteSize > AttachmentLimits.maxImageBytes {
+            updateDraftAttachment(id) { $0.error = L("图片超过 5 MB 限制", "Image exceeds 5 MB limit") }
+            return
+        }
+        if let budgetError = validateAttachmentBudget(adding: byteSize, isImage: true, excluding: id) {
             updateDraftAttachment(id) { $0.error = budgetError }
             return
         }
+        let fileName = item.fileName
+        let devId = route.deviceId
+        let originIsNewTopic = isLaunchingNewTopic
+        let targetChatId = originIsNewTopic ? newTopicDestination.chatId : currentChatId
+        let originDraftKey = activeDraftKey
+        let originTopicChatKey = originIsNewTopic ? nil : parentChatKey
         updateDraftAttachment(id) {
             $0.isUploading = true
             $0.error = nil
-            $0.progress = 0
+            $0.progress = nil
         }
-        let originIsNewTopic = isLaunchingNewTopic
-        startFileAttachmentUpload(
-            draftId: id,
-            fileName: item.fileName,
-            fileURL: fileURL,
-            fileSize: fileSize,
-            isImage: item.isImage,
-            isVideo: item.isVideo,
-            targetChatId: originIsNewTopic ? newTopicDestination.chatId : currentChatId,
-            originDraftKey: activeDraftKey,
-            originIsChatComposer: originIsNewTopic,
-            chatKey: originIsNewTopic ? nil : parentChatKey
-        )
+        let task = Task {
+            defer { attachmentUploadTasks.removeValue(forKey: id) }
+            do {
+                let ref = try await store.uploadAttachment(
+                    deviceId: devId,
+                    chatId: targetChatId,
+                    agentId: route.agentId,
+                    fileName: fileName,
+                    data: previewData
+                )
+                let persisted = PersistedDraftAttachment(
+                    id: id,
+                    fileName: fileName,
+                    isImage: true,
+                    uploaded: ref
+                )
+                if isVisible && activeDraftKey == originDraftKey {
+                    if draftAttachments.contains(where: { $0.id == id }) {
+                        let cached = store.media.storeAttachment(
+                            data: previewData,
+                            space: store.activeSpace?.id,
+                            device: devId,
+                            id: ref.id
+                        )
+                        updateDraftAttachment(id) {
+                            $0.uploaded = ref
+                            $0.isUploading = false
+                            $0.fileSize = ref.size ?? byteSize
+                            if cached {
+                                $0.localPreviewData = nil
+                            }
+                        }
+                        persistCurrentDraft(immediate: true)
+                    } else {
+                        await store.deleteAttachment(deviceId: devId, attachmentId: ref.id)
+                    }
+                } else {
+                    store.media.storeAttachment(
+                        data: previewData,
+                        space: store.activeSpace?.id,
+                        device: devId,
+                        id: ref.id
+                    )
+                    store.appendUploadedAttachmentToDraft(
+                        persisted,
+                        forKey: originDraftKey,
+                        isChatComposer: originIsNewTopic,
+                        topicChatKey: originTopicChatKey
+                    )
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                if activeDraftKey == originDraftKey {
+                    updateDraftAttachment(id) {
+                        $0.isUploading = false
+                        $0.error = error.localizedDescription
+                    }
+                }
+            }
+        }
+        attachmentUploadTasks[id] = task
     }
 
     private func handlePickedPhotos(_ items: [PhotosPickerItem]) {

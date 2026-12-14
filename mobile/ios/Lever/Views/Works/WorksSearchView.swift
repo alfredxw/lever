@@ -77,7 +77,7 @@ private struct WorkbenchSearchScaffold<Content: View>: View {
         self.devices = devices
         self._selectedDeviceId = selectedDeviceId
         self.content = content
-        self._expandedHeaderHeight = State(initialValue: devices.count > 1 ? 105 : 58)
+        self._expandedHeaderHeight = State(initialValue: 58)
     }
 
     var body: some View {
@@ -188,6 +188,14 @@ private struct WorkbenchSearchScaffold<Content: View>: View {
                         .glassEffect(.regular.interactive(), in: Capsule())
                         .glassEffectID("workbenchSearchBar", in: glassMorphNamespace)
 
+                    if isExpanded && devices.count > 1 {
+                        LiquidGlassDeviceFilterMenu(
+                            hosts: devices,
+                            selectedDeviceId: $selectedDeviceId,
+                            size: 40
+                        )
+                    }
+
                     if isExpanded {
                         Button {
                             Haptics.light()
@@ -207,13 +215,6 @@ private struct WorkbenchSearchScaffold<Content: View>: View {
                     }
                 }
             }
-
-            if devices.count > 1 {
-                DeviceFilterStrip(
-                    hosts: devices,
-                    selectedDeviceId: $selectedDeviceId
-                )
-            }
         }
         .padding(.horizontal, 16)
         .padding(.top, 8)
@@ -227,6 +228,14 @@ private struct WorkbenchSearchScaffold<Content: View>: View {
                     .padding(.horizontal, 14)
                     .frame(height: 40)
                     .background(LeverTheme.surfaceInset, in: Capsule())
+
+                if isExpanded && devices.count > 1 {
+                    LiquidGlassDeviceFilterMenu(
+                        hosts: devices,
+                        selectedDeviceId: $selectedDeviceId,
+                        size: 36
+                    )
+                }
 
                 Button {
                     Haptics.light()
@@ -259,13 +268,6 @@ private struct WorkbenchSearchScaffold<Content: View>: View {
                             cancelButtonWidth = width
                         }
                     }
-            }
-
-            if devices.count > 1 {
-                DeviceFilterStrip(
-                    hosts: devices,
-                    selectedDeviceId: $selectedDeviceId
-                )
             }
         }
         .padding(.horizontal, 16)

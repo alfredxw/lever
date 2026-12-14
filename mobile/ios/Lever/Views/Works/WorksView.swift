@@ -235,16 +235,7 @@ struct WorksView: View {
             } content: {
                 WorksFloatingTabBar(
                     chromeState: chromeState,
-                    items: tabItems,
-                    devices: devices,
-                    deviceFilter: deviceFilterBinding,
-                    works: works,
-                    onDeviceSelect: {
-                        if let activeView, let deviceFilter, activeView.deviceId != deviceFilter {
-                            self.activeView = nil
-                        }
-                        agentFilterId = nil
-                    }
+                    items: tabItems
                 )
             }
         }
@@ -253,12 +244,23 @@ struct WorksView: View {
             WorksTopRowHeader(
                 chromeState: chromeState,
                 tabItems: tabItems,
+                devices: devices,
+                deviceFilter: deviceFilterBinding,
                 pendingSyncCount: works.changes.count,
                 consumingCount: consumingCount,
                 hasSourceWarning: hasSourceWarning,
                 canCreateDirectly: primaryWritableDevice != nil,
                 singleNoteDeviceId: singleNoteTargetDeviceId,
                 notesSwipeCoordinator: notesSwipeCoordinator,
+                pendingCountForDevice: { devId in
+                    works.sortedInboxTasks(works.boardTasks(devId)).count
+                },
+                onDeviceSelect: { nextDevice in
+                    if let activeView, let nextDevice, activeView.deviceId != nextDevice {
+                        self.activeView = nil
+                    }
+                    agentFilterId = nil
+                },
                 onOpenSearch: {
                     searchPresentation.open(initialDeviceId: deviceFilter, origin: .headerButton)
                 },
@@ -1601,17 +1603,26 @@ struct WorksView: View {
 private struct WorksTopRowHeader<CreateMenu: View>: View {
     var chromeState: WorkbenchTabChromeState<WorksSection>
     let tabItems: [SegmentedOptionItem<WorksSection>]
+    let devices: [DeviceInfo]
+    @Binding var deviceFilter: String?
     let pendingSyncCount: Int
     let consumingCount: Int
     let hasSourceWarning: Bool
     let canCreateDirectly: Bool
     let singleNoteDeviceId: String?
     let notesSwipeCoordinator: SwipeRowCoordinator
+    let pendingCountForDevice: (String) -> Int
+    let onDeviceSelect: (String?) -> Void
     let onOpenSearch: () -> Void
     let onShowManage: () -> Void
     let onShowAccessGuide: () -> Void
     let onQuickCreateNote: (String) -> Void
     @ViewBuilder let createMenuItems: () -> CreateMenu
+
+    private var selectedHost: DeviceInfo? {
+        guard let id = deviceFilter else { return nil }
+        return devices.first { $0.id == id }
+    }
 
     var body: some View {
         HStack(alignment: .center, spacing: 8) {
@@ -1622,12 +1633,21 @@ private struct WorksTopRowHeader<CreateMenu: View>: View {
 
             WorkbenchCollapsedTabMenu(items: tabItems, chromeState: chromeState)
 
-            if pendingSyncCount > 0 && !chromeState.isTabBarCollapsed {
-                WorkbenchStatusPill(
-                    text: L("\(pendingSyncCount) 待同步", "\(pendingSyncCount) Pending"),
-                    systemImage: "arrow.triangle.2.circlepath",
-                    tone: .neutral
-                )
+            if !chromeState.isTabBarCollapsed {
+                if pendingSyncCount > 0 {
+                    WorkbenchStatusPill(
+                        text: L("\(pendingSyncCount) 待同步", "\(pendingSyncCount) Pending"),
+                        systemImage: "arrow.triangle.2.circlepath",
+                        tone: .neutral
+                    )
+                } else if let selectedHost {
+                    WorkbenchStatusPill(
+                        text: selectedHost.name,
+                        showDot: true,
+                        tone: selectedHost.online ? .running : .neutral
+                    )
+                    .layoutPriority(-1)
+                }
             }
 
             Spacer(minLength: 4)
@@ -1640,6 +1660,16 @@ private struct WorksTopRowHeader<CreateMenu: View>: View {
                         size: 36,
                         action: onOpenSearch
                     )
+
+                    if devices.count > 1 {
+                        LiquidGlassDeviceFilterMenu(
+                            hosts: devices,
+                            selectedDeviceId: $deviceFilter,
+                            badgeCount: pendingCountForDevice,
+                            badgeLabel: { L("\($0) 待处理", "\($0) pending") },
+                            onSelect: onDeviceSelect
+                        )
+                    }
 
                     LiquidGlassIconButton(
                         systemImage: "tray.2",
@@ -1711,32 +1741,15 @@ private struct WorksTopRowHeader<CreateMenu: View>: View {
 private struct WorksFloatingTabBar: View {
     var chromeState: WorkbenchTabChromeState<WorksSection>
     let items: [SegmentedOptionItem<WorksSection>]
-    let devices: [DeviceInfo]
-    @Binding var deviceFilter: String?
-    let works: WorksStore
-    let onDeviceSelect: () -> Void
 
     var body: some View {
-        VStack(spacing: 8) {
-            LiquidGlassSegmentedBar(
-                items: items,
-                selection: Binding(
-                    get: { chromeState.selection },
-                    set: { chromeState.select($0, animated: true) }
-                )
+        LiquidGlassSegmentedBar(
+            items: items,
+            selection: Binding(
+                get: { chromeState.selection },
+                set: { chromeState.select($0, animated: true) }
             )
-
-            if devices.count > 1 {
-                DeviceFilterStrip(
-                    hosts: devices,
-                    selectedDeviceId: $deviceFilter,
-                    unreadCount: { devId in
-                        works.sortedInboxTasks(works.boardTasks(devId)).count
-                    },
-                    onSelect: onDeviceSelect
-                )
-            }
-        }
+        )
         .padding(.horizontal, 16)
         .padding(.bottom, 8)
     }

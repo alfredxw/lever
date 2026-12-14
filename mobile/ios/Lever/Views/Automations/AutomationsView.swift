@@ -36,6 +36,7 @@ struct AutomationsView: View {
     @State private var chromeState = WorkbenchTabChromeState(initial: AutomationWorkbenchTab.inbox)
     @State private var tabStripHeight: CGFloat = 40
     @State private var showSilentInInbox = false
+    @State private var showSessionWatches = true
     @State private var creating: NewPlanTarget?
     @State private var showAdminGuide = false
     @State private var dispatchingTask: BoardTask?
@@ -133,10 +134,7 @@ struct AutomationsView: View {
             } content: {
                 AutomationsFloatingTabBar(
                     chromeState: chromeState,
-                    items: tabItems,
-                    devices: devices,
-                    deviceFilter: deviceFilterBinding,
-                    works: works
+                    items: tabItems
                 )
             }
         }
@@ -145,8 +143,17 @@ struct AutomationsView: View {
             AutomationsTopRowHeader(
                 chromeState: chromeState,
                 tabItems: tabItems,
+                devices: devices,
+                deviceFilter: deviceFilterBinding,
                 attnCount: attnCount,
                 activeCount: activeCount,
+                attentionCountForDevice: { devId in
+                    let devRuns = (works.automations[devId]?.runs ?? []).filter { works.runNeedsAttention(devId, $0) }.count
+                    let devPlans = (works.automations[devId]?.automations ?? []).filter {
+                        works.planHasAttentionAlert(devId, $0)
+                    }.count
+                    return devRuns + devPlans
+                },
                 onOpenSearch: {
                     searchPresentation.open(initialDeviceId: deviceFilter, origin: .headerButton)
                 },
@@ -447,9 +454,20 @@ struct AutomationsView: View {
         activePlanCount: Int,
         totalAttentionBadge: Int
     ) -> some View {
-        let deliveryPlans = plans.filter { $0.plan.enabled && works.notifyPolicy(of: $0.plan) != "silent" }
-        let silentPlans = plans.filter { $0.plan.enabled && works.notifyPolicy(of: $0.plan) == "silent" }
-        let pausedPlans = plans.filter { !$0.plan.enabled }
+        let standingPlans = plans.filter { !$0.plan.isSessionWatch }
+        let sessionWatchPlans = plans
+            .filter { $0.plan.isSessionWatch }
+            .sorted { lhs, rhs in
+                if lhs.plan.enabled != rhs.plan.enabled { return lhs.plan.enabled }
+                let lExp = lhs.plan.isExpired()
+                let rExp = rhs.plan.isExpired()
+                if lExp != rExp { return !lExp }
+                return lhs.plan.name.localizedCaseInsensitiveCompare(rhs.plan.name) == .orderedAscending
+            }
+        let deliveryPlans = standingPlans.filter { $0.plan.enabled && works.notifyPolicy(of: $0.plan) != "silent" }
+        let silentPlans = standingPlans.filter { $0.plan.enabled && works.notifyPolicy(of: $0.plan) == "silent" }
+        let pausedPlans = standingPlans.filter { !$0.plan.enabled }
+        let totalSilentCount = plans.filter { $0.plan.enabled && works.notifyPolicy(of: $0.plan) == "silent" }.count
 
         return ScrollView {
             LazyVStack(alignment: .leading, spacing: 16) {
@@ -457,7 +475,7 @@ struct AutomationsView: View {
                     kpiStrip(
                         active: activePlanCount,
                         total: plans.count,
-                        silent: silentPlans.count,
+                        silent: totalSilentCount,
                         attention: totalAttentionBadge
                     )
                     .padding(.horizontal, 16)
@@ -488,6 +506,7 @@ struct AutomationsView: View {
                     planGroupSection(title: L("主动推送 / 交付", "Push / Delivery"), items: deliveryPlans)
                     planGroupSection(title: L("静默守护", "Silent"), items: silentPlans)
                     planGroupSection(title: L("已暂停", "Paused"), items: pausedPlans)
+                    sessionWatchGroupSection(items: sessionWatchPlans)
                 }
             }
             .padding(.top, tabStripHeight + 2)
@@ -565,6 +584,61 @@ struct AutomationsView: View {
                         onRunNow: { triggerPlanNow(entry.device, entry.plan) }
                     )
                     .padding(.horizontal, 16)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func sessionWatchGroupSection(items: [(device: String, plan: Automation)]) -> some View {
+        if !items.isEmpty {
+            let activeWatchCount = items.filter(\.plan.enabled).count
+            VStack(alignment: .leading, spacing: 8) {
+                Button {
+                    Haptics.light()
+                    withAnimation(.spring(response: 0.25, dampingFraction: 0.88)) {
+                        showSessionWatches.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "dot.radiowaves.left.and.right")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(activeWatchCount > 0 ? LeverTheme.runningEmerald : LeverTheme.inkTertiary)
+                        Text(L("会话盯盘（绑定至会话）", "Session Watches"))
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(LeverTheme.inkSecondary)
+                        Text("\(items.count)")
+                            .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                            .foregroundStyle(LeverTheme.inkTertiary)
+                        Spacer(minLength: 4)
+                        if activeWatchCount > 0 {
+                            Text(L("\(activeWatchCount) 运行中", "\(activeWatchCount) active"))
+                                .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                                .foregroundStyle(LeverTheme.runningEmerald)
+                        }
+                        Image(systemName: showSessionWatches ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(LeverTheme.inkTertiary)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 2)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                if showSessionWatches {
+                    ForEach(items, id: \.plan.id) { entry in
+                        AutomationPlanCardView(
+                            works: works,
+                            deviceId: entry.device,
+                            plan: entry.plan,
+                            showDevice: devices.count > 1 && deviceFilter == nil,
+                            isTriggering: runningPlanIds.contains(entry.plan.id),
+                            onOpen: { onOpenPlan(PlanRoute(deviceId: entry.device, planId: entry.plan.id)) },
+                            onRunNow: { triggerPlanNow(entry.device, entry.plan) }
+                        )
+                        .padding(.horizontal, 16)
+                    }
                 }
             }
         }
@@ -652,10 +726,18 @@ struct AutomationsView: View {
 private struct AutomationsTopRowHeader<CreateButton: View>: View {
     var chromeState: WorkbenchTabChromeState<AutomationWorkbenchTab>
     let tabItems: [SegmentedOptionItem<AutomationWorkbenchTab>]
+    let devices: [DeviceInfo]
+    @Binding var deviceFilter: String?
     let attnCount: Int
     let activeCount: Int
+    let attentionCountForDevice: (String) -> Int
     let onOpenSearch: () -> Void
     @ViewBuilder let createButton: () -> CreateButton
+
+    private var selectedHost: DeviceInfo? {
+        guard let id = deviceFilter else { return nil }
+        return devices.first { $0.id == id }
+    }
 
     var body: some View {
         HStack(alignment: .center, spacing: 8) {
@@ -667,7 +749,14 @@ private struct AutomationsTopRowHeader<CreateButton: View>: View {
             WorkbenchCollapsedTabMenu(items: tabItems, chromeState: chromeState)
 
             if !chromeState.isTabBarCollapsed {
-                if attnCount > 0 {
+                if let selectedHost {
+                    WorkbenchStatusPill(
+                        text: selectedHost.name,
+                        showDot: true,
+                        tone: selectedHost.online ? .running : .neutral
+                    )
+                    .layoutPriority(-1)
+                } else if attnCount > 0 {
                     WorkbenchStatusPill(
                         text: L("\(attnCount) 需处理", "\(attnCount) Attention"),
                         showDot: true,
@@ -693,6 +782,15 @@ private struct AutomationsTopRowHeader<CreateButton: View>: View {
                         action: onOpenSearch
                     )
 
+                    if devices.count > 1 {
+                        LiquidGlassDeviceFilterMenu(
+                            hosts: devices,
+                            selectedDeviceId: $deviceFilter,
+                            badgeCount: attentionCountForDevice,
+                            badgeLabel: { L("\($0) 需处理", "\($0) attention") }
+                        )
+                    }
+
                     createButton()
                 }
             }
@@ -707,34 +805,15 @@ private struct AutomationsTopRowHeader<CreateButton: View>: View {
 private struct AutomationsFloatingTabBar: View {
     var chromeState: WorkbenchTabChromeState<AutomationWorkbenchTab>
     let items: [SegmentedOptionItem<AutomationWorkbenchTab>]
-    let devices: [DeviceInfo]
-    @Binding var deviceFilter: String?
-    let works: WorksStore
 
     var body: some View {
-        VStack(spacing: 8) {
-            LiquidGlassSegmentedBar(
-                items: items,
-                selection: Binding(
-                    get: { chromeState.selection },
-                    set: { chromeState.select($0, animated: true) }
-                )
+        LiquidGlassSegmentedBar(
+            items: items,
+            selection: Binding(
+                get: { chromeState.selection },
+                set: { chromeState.select($0, animated: true) }
             )
-
-            if devices.count > 1 {
-                DeviceFilterStrip(
-                    hosts: devices,
-                    selectedDeviceId: $deviceFilter,
-                    unreadCount: { devId in
-                        let devRuns = (works.automations[devId]?.runs ?? []).filter { works.runNeedsAttention(devId, $0) }.count
-                        let devPlans = (works.automations[devId]?.automations ?? []).filter {
-                            works.planHasAttentionAlert(devId, $0)
-                        }.count
-                        return devRuns + devPlans
-                    }
-                )
-            }
-        }
+        )
         .padding(.horizontal, 16)
         .padding(.bottom, 8)
     }
@@ -767,86 +846,161 @@ private struct AutomationPlanCardView: View {
         return nil
     }
 
+    private var boundTarget: BoundSessionTarget? {
+        guard plan.isSessionWatch else { return nil }
+        return works.boundSessionTarget(device: deviceId, plan: plan)
+    }
+
+    private var watchStatusBadge: (label: String, tone: StatusPillTone)? {
+        guard plan.isSessionWatch else { return nil }
+        if !(plan.error ?? "").isEmpty || !(plan.sourceError ?? "").isEmpty {
+            return (L("异常", "Error"), .danger)
+        }
+        if plan.enabled {
+            return (L("盯盘中", "Watching"), .running)
+        }
+        if plan.isExpired() {
+            return (L("已到期", "Expired"), .neutral)
+        }
+        return (L("已暂停", "Paused"), .neutral)
+    }
+
     var body: some View {
-        HStack(alignment: .center, spacing: 11) {
-            Button(action: onOpen) {
-                HStack(alignment: .center, spacing: 11) {
-                    AgentAvatarStack(
-                        store: works.store,
-                        deviceId: deviceId,
-                        agentIds: plan.effectiveTargets.map(\.agentId),
-                        size: 32
-                    )
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(alignment: .center, spacing: 11) {
+                Button(action: onOpen) {
+                    HStack(alignment: .center, spacing: 11) {
+                        AgentAvatarStack(
+                            store: works.store,
+                            deviceId: deviceId,
+                            agentIds: plan.effectiveTargets.map(\.agentId),
+                            size: 32
+                        )
 
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 6) {
-                            Text(plan.name)
-                                .font(.system(size: 15.5, weight: .semibold))
-                                .foregroundStyle(plan.enabled ? LeverTheme.inkPrimary : LeverTheme.inkTertiary)
-                                .lineLimit(1)
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 6) {
+                                Text(plan.name)
+                                    .font(.system(size: 15.5, weight: .semibold))
+                                    .foregroundStyle(plan.enabled ? LeverTheme.inkPrimary : LeverTheme.inkTertiary)
+                                    .lineLimit(1)
 
-                            if works.notifyPolicy(of: plan) == "silent" {
-                                Image(systemName: "bell.slash.fill")
-                                    .font(.system(size: 10.5))
-                                    .foregroundStyle(LeverTheme.inkTertiary)
+                                if let badge = watchStatusBadge {
+                                    WorkbenchStatusPill(text: badge.label, tone: badge.tone)
+                                } else if works.notifyPolicy(of: plan) == "silent" {
+                                    Image(systemName: "bell.slash.fill")
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(LeverTheme.inkTertiary)
+                                }
+                            }
+
+                            HStack(spacing: 5) {
+                                Image(systemName: plan.isSessionWatch ? "dot.radiowaves.left.and.right" : triggerSymbol(plan.trigger))
+                                    .font(.system(size: 10.5, weight: .medium))
+                                Text(scheduleSummary(plan.trigger))
+                                Text("·")
+                                Text(nextRunSummary(plan))
+                                if showDevice, let devName = works.device(deviceId)?.name {
+                                    Text("· \(devName)")
+                                }
+                            }
+                            .font(.system(size: 12).monospacedDigit())
+                            .foregroundStyle(LeverTheme.inkSecondary)
+                            .lineLimit(1)
+
+                            if let warningText {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "exclamationmark.triangle.fill")
+                                        .font(.system(size: 10.5))
+                                    Text(warningText)
+                                        .lineLimit(1)
+                                }
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(LeverTheme.approvalAmber)
                             }
                         }
 
-                        HStack(spacing: 5) {
-                            Image(systemName: triggerSymbol(plan.trigger))
-                                .font(.system(size: 10.5, weight: .medium))
-                            Text(scheduleSummary(plan.trigger))
-                            Text("·")
-                            Text(nextRunSummary(plan))
-                            if showDevice, let devName = works.device(deviceId)?.name {
-                                Text("· \(devName)")
-                            }
+                        Spacer(minLength: 4)
+
+                        if let recent = plan.recentRuns, !recent.isEmpty {
+                            AutomationPulseDots(runs: recent)
                         }
-                        .font(.system(size: 12).monospacedDigit())
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                if adminOnline {
+                    if hasAskWarning, let onFixAskPermission {
+                        LiquidGlassCapsuleButton(
+                            title: L("切为自动", "Use Auto"),
+                            size: .xs,
+                            isLoading: isFixingPermission,
+                            action: onFixAskPermission
+                        )
+                        .fixedSize()
+                    } else {
+                        LiquidGlassIconButton(
+                            systemImage: "play.fill",
+                            accessibilityLabel: L("立即运行 \(plan.name)", "Run \(plan.name) now"),
+                            size: 34,
+                            iconSize: 12,
+                            isLoading: isTriggering,
+                            action: onRunNow
+                        )
+                    }
+                }
+            }
+
+            if let hook = plan.preRunHook, hook.isActive {
+                HStack(spacing: 5) {
+                    Image(systemName: "terminal")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(LeverTheme.inkTertiary)
+                    Text(verbatim: hook.trimmedCommand)
+                        .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(LeverTheme.inkSecondary)
                         .lineLimit(1)
-
-                        if let warningText {
-                            HStack(spacing: 4) {
-                                Image(systemName: "exclamationmark.triangle.fill")
-                                    .font(.system(size: 10.5))
-                                Text(warningText)
-                                    .lineLimit(1)
-                            }
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(LeverTheme.approvalAmber)
-                        }
-                    }
-
-                    Spacer(minLength: 4)
-
-                    if let recent = plan.recentRuns, !recent.isEmpty {
-                        AutomationPulseDots(runs: recent)
-                    }
                 }
-                .contentShape(Rectangle())
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(LeverTheme.surfaceInset, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
-            .buttonStyle(.plain)
 
-            if adminOnline {
-                if hasAskWarning, let onFixAskPermission {
-                    LiquidGlassCapsuleButton(
-                        title: L("切为自动", "Use Auto"),
-                        size: .xs,
-                        isLoading: isFixingPermission,
-                        action: onFixAskPermission
+            if let target = boundTarget, !target.chatId.isEmpty {
+                Button {
+                    Haptics.light()
+                    works.openBoundSession(device: deviceId, plan: plan)
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: target.isTopic ? "number" : "bubble.left.and.bubble.right")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(LeverTheme.inkTertiary)
+                        Text(target.isTopic
+                             ? L("绑定话题：\(target.title)", "Bound Topic: \(target.title)")
+                             : L("绑定主对话：\(target.title)", "Bound Main Chat: \(target.title)"))
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(LeverTheme.inkSecondary)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        HStack(spacing: 2) {
+                            Text(target.isTopic ? L("回到话题", "Open Topic") : L("回到会话", "Open Chat"))
+                                .font(.system(size: 11.5, weight: .semibold))
+                            Image(systemName: "arrow.up.right")
+                                .font(.system(size: 9.5, weight: .semibold))
+                        }
+                        .foregroundStyle(LeverTheme.inkPrimary)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(LeverTheme.surfaceInset.opacity(0.8), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(LeverTheme.hairline, lineWidth: 0.5)
                     )
-                    .fixedSize()
-                } else {
-                    LiquidGlassIconButton(
-                        systemImage: "play.fill",
-                        accessibilityLabel: L("立即运行 \(plan.name)", "Run \(plan.name) now"),
-                        size: 34,
-                        iconSize: 12,
-                        isLoading: isTriggering,
-                        action: onRunNow
-                    )
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
             }
         }
         .padding(.horizontal, 14)
@@ -860,6 +1014,13 @@ private struct AutomationPlanCardView: View {
                 )
         )
         .contextMenu {
+            if let target = boundTarget, !target.chatId.isEmpty {
+                Button {
+                    works.openBoundSession(device: deviceId, plan: plan)
+                } label: {
+                    Label(target.isTopic ? L("回到绑定话题", "Open Bound Topic") : L("回到绑定会话", "Open Bound Chat"), systemImage: "arrow.up.right.square")
+                }
+            }
             Button(action: onOpen) {
                 Label(L("查看计划详情", "View Plan Details"), systemImage: "doc.text.magnifyingglass")
             }
@@ -1518,6 +1679,10 @@ struct PlanDetailView: View {
                     VStack(alignment: .leading, spacing: 14) {
                         summaryHeroCard(plan, proxy: proxy)
 
+                        if plan.isSessionWatch {
+                            boundSessionCard(plan)
+                        }
+
                         alertsAndWebhookStack(plan)
 
                         LiquidGlassSegmentedBar(
@@ -1772,10 +1937,79 @@ struct PlanDetailView: View {
         .buttonStyle(.plain)
     }
 
+    // MARK: - Bound Session Card (Session Watch)
+
+    @ViewBuilder
+    private func boundSessionCard(_ plan: Automation) -> some View {
+        let target = works.boundSessionTarget(device: deviceId, plan: plan)
+        WorkbenchCard(padding: 12) {
+            HStack(alignment: .center, spacing: 10) {
+                Image(systemName: "dot.radiowaves.left.and.right")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(plan.enabled ? LeverTheme.runningEmerald : LeverTheme.inkTertiary)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(target?.isTopic == true
+                         ? L("已绑定至话题", "Bound to Topic")
+                         : L("已绑定至主对话", "Bound to Main Chat"))
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(LeverTheme.inkSecondary)
+                    Text(target?.title ?? L("当前会话", "Bound Session"))
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(LeverTheme.inkPrimary)
+                        .lineLimit(1)
+                    if let target, target.isTopic, !target.chatTitle.isEmpty, target.chatTitle != target.title {
+                        Text(target.chatTitle)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(LeverTheme.inkTertiary)
+                            .lineLimit(1)
+                    }
+                }
+
+                Spacer(minLength: 6)
+
+                if let target, !target.chatId.isEmpty {
+                    LiquidGlassCapsuleButton(
+                        title: target.isTopic ? L("回到话题", "Open Topic") : L("回到会话", "Open Chat"),
+                        systemImage: "arrow.up.right",
+                        size: .xs
+                    ) {
+                        works.openBoundSession(device: deviceId, plan: plan)
+                    }
+                }
+            }
+        }
+    }
+
     // MARK: - Smart Alerts & Webhook Card
 
     @ViewBuilder
     private func alertsAndWebhookStack(_ plan: Automation) -> some View {
+        if let hook = plan.preRunHook, hook.isActive {
+            WorkbenchCard(padding: 12) {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "terminal")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(LeverTheme.inkSecondary)
+                        Text(L("前置检查脚本（无变化零 Token 跳过）", "Pre-run Check (Zero-Token Skip)"))
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(LeverTheme.inkSecondary)
+                        Spacer()
+                        if let sec = hook.timeoutSeconds, sec > 0 {
+                            Text("\(sec)s")
+                                .font(.system(size: 11).monospacedDigit())
+                                .foregroundStyle(LeverTheme.inkTertiary)
+                        }
+                    }
+                    Text(verbatim: hook.trimmedCommand)
+                        .font(.system(size: 12, design: .monospaced))
+                        .foregroundStyle(LeverTheme.inkPrimary)
+                        .textSelection(.enabled)
+                }
+            }
+        }
+
         if works.planHasAskPermission(deviceId, plan) {
             WorkbenchCard(padding: 12) {
                 HStack(alignment: .center, spacing: 10) {
@@ -2873,11 +3107,14 @@ func scheduleSummary(_ trigger: AutomationTrigger) -> String {
         return L("Webhook 事件", "Webhook")
     }
     if let minutes = s.intervalMinutes, minutes > 0 {
+        let base: String
         if minutes % 60 == 0 {
             let hours = minutes / 60
-            return hours == 1 ? L("每 1 小时", "Every hour") : L("每 \(hours) 小时", "Every \(hours)h")
+            base = hours == 1 ? L("每 1 小时", "Every hour") : L("每 \(hours) 小时", "Every \(hours)h")
+        } else {
+            base = minutes == 1 ? L("每 1 分钟", "Every minute") : L("每 \(minutes) 分钟", "Every \(minutes)m")
         }
-        return minutes == 1 ? L("每 1 分钟", "Every minute") : L("每 \(minutes) 分钟", "Every \(minutes)m")
+        return s.afterFinish == true ? L("\(base)（完成后）", "\(base) (after finish)") : base
     }
     let time = s.time ?? ""
     let tzSuffix = (s.timezone != nil && s.timezone != TimeZone.current.identifier) ? " (\(s.timezone!))" : ""
@@ -2894,7 +3131,9 @@ func scheduleSummary(_ trigger: AutomationTrigger) -> String {
 }
 
 func nextRunSummary(_ plan: Automation) -> String {
-    if !plan.enabled { return L("已暂停", "Paused") }
+    if !plan.enabled {
+        return plan.isExpired() ? L("已到期", "Expired") : L("已暂停", "Paused")
+    }
     if plan.sourceDisabled == true { return L("插件已停用", "Plugin disabled") }
     if plan.sourceError != nil { return L("来源异常", "Source error") }
     if plan.trigger.kind == "event" {

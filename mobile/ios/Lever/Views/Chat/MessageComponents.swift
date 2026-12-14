@@ -45,6 +45,8 @@ struct RunTurnView: View, Equatable {
     var showUserBubble: Bool = true
     var canRetry: Bool = true
     var canEditSent: Bool = false
+    var automationName: String? = nil
+    var onOpenAutomation: ((String) -> Void)? = nil
     var syncTransition: RunSyncTransition? = nil
     var lazySteps: [RunItem]? = nil
     var isLoadingSteps: Bool = false
@@ -78,6 +80,8 @@ struct RunTurnView: View, Equatable {
     @State private var showChanges = false
     @State private var showTools = false
     @State private var expandedToolIds: Set<String> = []
+    @State private var expandQuietWatchTurn = false
+    @State private var showWatchPrompt = false
 
     static func == (lhs: RunTurnView, rhs: RunTurnView) -> Bool {
         lhs.run == rhs.run
@@ -95,6 +99,7 @@ struct RunTurnView: View, Equatable {
             && lhs.showUserBubble == rhs.showUserBubble
             && lhs.canRetry == rhs.canRetry
             && lhs.canEditSent == rhs.canEditSent
+            && lhs.automationName == rhs.automationName
             && lhs.syncTransition == rhs.syncTransition
             && lhs.lazySteps == rhs.lazySteps
             && lhs.isLoadingSteps == rhs.isLoadingSteps
@@ -357,6 +362,184 @@ struct RunTurnView: View, Equatable {
         effectiveStatus == "unverifiable"
     }
 
+    private var isAutomationRun: Bool {
+        !(run.automationId ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var resolvedAutomationTitle: String {
+        let trimmed = automationName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? L("会话盯盘", "Session Watch") : trimmed
+    }
+
+    private var isCollapsibleQuietWatchRun: Bool {
+        isAutomationRun
+            && run.quiet == true
+            && effectiveStatus == "completed"
+            && (run.notifications ?? []).isEmpty
+            && requests.isEmpty
+            && (run.error ?? "").isEmpty
+            && delegatedRuns.isEmpty
+            && (run.createdAgents ?? []).isEmpty
+            && (run.createdTopics ?? []).isEmpty
+    }
+
+    private var watchTriggerColor: Color {
+        if effectiveStatus == "failed" || !(run.error ?? "").isEmpty {
+            return LeverTheme.unreadRed
+        }
+        if effectiveStatus == "waiting_user" || !(run.notifications ?? []).isEmpty {
+            return LeverTheme.approvalAmber
+        }
+        if isActive {
+            return LeverTheme.runningEmerald
+        }
+        return LeverTheme.inkTertiary
+    }
+
+    private var watchTriggerCaption: String {
+        let title = resolvedAutomationTitle
+        if isActive {
+            return L("盯盘「\(title)」触发 · 巡检中", "Watch “\(title)” · Checking")
+        }
+        if effectiveStatus == "failed" || !(run.error ?? "").isEmpty {
+            return L("盯盘「\(title)」触发异常", "Watch “\(title)” failed")
+        }
+        if !(run.notifications ?? []).isEmpty {
+            return L("盯盘「\(title)」触发提醒", "Watch “\(title)” alerted")
+        }
+        if run.quiet == true {
+            return L("盯盘「\(title)」静默巡检", "Quiet watch “\(title)”")
+        }
+        return L("盯盘「\(title)」触发", "Triggered by “\(title)”")
+    }
+
+    @ViewBuilder
+    private var collapsedQuietWatchRow: some View {
+        let timeLabel = LeverDate.compact(run.createdAt)
+        Button {
+            Haptics.light()
+            beginInlineResize()
+            expandQuietWatchTurn = true
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "dot.radiowaves.left.and.right")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(LeverTheme.inkTertiary)
+                Text(L("静默巡检 · \(resolvedAutomationTitle)", "Quiet check · \(resolvedAutomationTitle)"))
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(LeverTheme.inkSecondary)
+                    .lineLimit(1)
+                if !timeLabel.isEmpty {
+                    Text("· \(timeLabel)")
+                        .font(.system(size: 11.5).monospacedDigit())
+                        .foregroundStyle(LeverTheme.inkTertiary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(LeverTheme.inkTertiary)
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 7)
+            .background(LeverTheme.surfaceInset.opacity(0.8), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(LeverTheme.hairline, lineWidth: 0.5)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private var watchTriggerHeaderView: some View {
+        let timeLabel = LeverDate.compact(run.createdAt)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "dot.radiowaves.left.and.right")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(watchTriggerColor)
+
+                if let aid = run.automationId, !aid.isEmpty, let onOpenAutomation {
+                    Button {
+                        Haptics.light()
+                        onOpenAutomation(aid)
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text(watchTriggerCaption)
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(effectiveStatus == "failed" ? LeverTheme.unreadRed : LeverTheme.inkSecondary)
+                                .lineLimit(1)
+                            Image(systemName: "arrow.up.right")
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(LeverTheme.inkTertiary)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    Text(watchTriggerCaption)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(effectiveStatus == "failed" ? LeverTheme.unreadRed : LeverTheme.inkSecondary)
+                        .lineLimit(1)
+                }
+
+                if !timeLabel.isEmpty {
+                    Text("· \(timeLabel)")
+                        .font(.system(size: 11).monospacedDigit())
+                        .foregroundStyle(LeverTheme.inkTertiary)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 4)
+
+                if !userText.isEmpty {
+                    Button {
+                        Haptics.light()
+                        beginInlineResize()
+                        showWatchPrompt.toggle()
+                    } label: {
+                        Text(showWatchPrompt ? L("收起指令", "Hide") : L("指令", "Prompt"))
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(LeverTheme.inkTertiary)
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if isCollapsibleQuietWatchRun {
+                    Button {
+                        Haptics.light()
+                        beginInlineResize()
+                        expandQuietWatchTurn = false
+                    } label: {
+                        Image(systemName: "chevron.up")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(LeverTheme.inkTertiary)
+                            .frame(width: 20, height: 20)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(L("折叠静默巡检", "Collapse quiet check"))
+                }
+            }
+
+            if showWatchPrompt && !userText.isEmpty {
+                Text(userText)
+                    .font(.system(size: 12))
+                    .foregroundStyle(LeverTheme.inkSecondary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(LeverTheme.surfaceInset, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(LeverTheme.hairline, lineWidth: 0.5)
+                    )
+                    .textSelection(.enabled)
+            }
+        }
+        .padding(.leading, 35)
+    }
+
     private var diffSummary: (files: Int, additions: Int, deletions: Int)? {
         run.resolvedDiff
     }
@@ -392,6 +575,7 @@ struct RunTurnView: View, Equatable {
         let hasError: Bool
         let hasDiff: Bool
         let requestCount: Int
+        let notificationCount: Int
     }
 
     private func structuralMotionKey(for breakdown: RunResponseBreakdown) -> StructuralMotionKey {
@@ -407,7 +591,8 @@ struct RunTurnView: View, Equatable {
             isUnverifiable: isUnverifiable,
             hasError: !(run.error ?? "").isEmpty,
             hasDiff: diffSummary != nil,
-            requestCount: requests.count
+            requestCount: requests.count,
+            notificationCount: (run.notifications ?? []).count
         )
     }
 
@@ -420,7 +605,11 @@ struct RunTurnView: View, Equatable {
         let resolvedUnanchored = unanchoredResolvedQuestions(anchored: breakdown.anchoredQuestionIds)
         let trailingUnanchored = unanchoredTrailingRequests(anchored: breakdown.anchoredQuestionIds)
         VStack(alignment: .leading, spacing: 11) {
+            if isCollapsibleQuietWatchRun && !expandQuietWatchTurn {
+                collapsedQuietWatchRow
+            } else {
             let runAttachments = run.attachments ?? []
+            let terminalRefs = (run.references ?? []).filter { $0.kind == "terminalOutput" && $0.terminal != nil }
             let receipts = run.delegationReceipts ?? []
             if !receipts.isEmpty {
                 DelegationReceiptsBannerView(
@@ -431,10 +620,15 @@ struct RunTurnView: View, Equatable {
                         { receipt in handler(.fromReceipt(receipt)) }
                     }
                 )
-            } else if showUserBubble && (!userText.isEmpty || !runAttachments.isEmpty || run.quote != nil) {
+            } else if isAutomationRun {
+                watchTriggerHeaderView
+            } else if showUserBubble && (!userText.isEmpty || !runAttachments.isEmpty || !terminalRefs.isEmpty || run.quote != nil) {
                 HStack {
                     Spacer(minLength: 48)
                     VStack(alignment: .trailing, spacing: 6) {
+                        if !terminalRefs.isEmpty {
+                            TerminalOutputChipsRow(references: terminalRefs)
+                        }
                         if !runAttachments.isEmpty {
                             AttachmentPreviewViews(attachments: runAttachments, device: device, store: store)
                         }
@@ -741,17 +935,21 @@ struct RunTurnView: View, Equatable {
                             .map(\.displayText)
                             .joined(separator: "\n\n")
                             .trimmingCharacters(in: .whitespacesAndNewlines)
+                        let visibleDiffSummary = (!isActive && !isSendingPending && !isUnverifiable && run.status != "queued") ? diffSummary : nil
+                        let showForkAction = !isActive && !isSendingPending && !isUnverifiable && effectiveStatus == "completed" && run.superseded != true && onFork != nil
                         let showAssistantQuoteActions = !isActive && !isSendingPending && !isUnverifiable && run.status != "queued" && !assistantReplyText.isEmpty && (onQuote != nil || onForward != nil)
 
-                        if diffSummary != nil || (!isActive && !isSendingPending && !isUnverifiable && run.status != "queued" && device?.node?.features.contains("git_v1") == true) || (!isActive && !isSendingPending && !isUnverifiable && effectiveStatus == "completed" && run.superseded != true && onFork != nil) || showAssistantQuoteActions {
+                        if visibleDiffSummary != nil || showForkAction || showAssistantQuoteActions {
                             HStack(spacing: 8) {
-                                if diffSummary != nil || (!isActive && !isSendingPending && !isUnverifiable && run.status != "queued" && device?.node?.features.contains("git_v1") == true) {
-                                    Button { showChanges = true } label: {
-                                        if let diff = diffSummary {
-                                            DiffSummaryBadge(files: diff.files, additions: diff.additions, deletions: diff.deletions)
-                                        } else { Label(L("查看本轮变更", "View Turn Changes"), systemImage: "doc.text.magnifyingglass").font(.caption) }
+                                if let diff = visibleDiffSummary {
+                                    Button {
+                                        Haptics.light()
+                                        showChanges = true
+                                    } label: {
+                                        DiffSummaryBadge(files: diff.files, additions: diff.additions, deletions: diff.deletions)
                                     }
                                     .buttonStyle(.plain)
+                                    .accessibilityLabel(L("查看本轮变更", "View Turn Changes"))
                                     .sheet(isPresented: $showChanges) {
                                         RunChangesSheetView(
                                             device: device,
@@ -761,21 +959,17 @@ struct RunTurnView: View, Equatable {
                                         )
                                     }
                                 }
-                                if !isActive && !isSendingPending && !isUnverifiable && effectiveStatus == "completed" && run.superseded != true, let onFork {
+                                if showForkAction, let onFork {
                                     Button {
                                         Haptics.light()
                                         onFork(run.id)
                                     } label: {
-                                        HStack(spacing: 4) {
-                                            Image(systemName: "arrow.triangle.branch")
-                                                .font(.system(size: 10.5, weight: .medium))
-                                            Text(L("开启新话题", "Fork"))
-                                                .font(.system(size: 11.5, weight: .medium))
-                                        }
-                                        .foregroundStyle(LeverTheme.inkSecondary)
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 4)
-                                        .background(LeverTheme.surfaceInset, in: Capsule())
+                                        Image(systemName: "arrow.triangle.branch")
+                                            .font(.system(size: 11, weight: .medium))
+                                            .foregroundStyle(LeverTheme.inkSecondary)
+                                            .frame(width: 26, height: 22)
+                                            .background(LeverTheme.surfaceInset, in: Capsule())
+                                            .contentShape(Capsule())
                                     }
                                     .buttonStyle(.plain)
                                     .disabled(isBusy)
@@ -796,9 +990,9 @@ struct RunTurnView: View, Equatable {
                                             Image(systemName: "arrowshape.turn.up.left")
                                                 .font(.system(size: 11, weight: .medium))
                                                 .foregroundStyle(LeverTheme.inkSecondary)
-                                                .padding(.horizontal, 7)
-                                                .padding(.vertical, 5)
+                                                .frame(width: 26, height: 22)
                                                 .background(LeverTheme.surfaceInset, in: Capsule())
+                                                .contentShape(Capsule())
                                         }
                                         .buttonStyle(.plain)
                                         .accessibilityLabel(L("引用回复", "Quote reply"))
@@ -811,9 +1005,9 @@ struct RunTurnView: View, Equatable {
                                             Image(systemName: "arrowshape.turn.up.forward")
                                                 .font(.system(size: 11, weight: .medium))
                                                 .foregroundStyle(LeverTheme.inkSecondary)
-                                                .padding(.horizontal, 7)
-                                                .padding(.vertical, 5)
+                                                .frame(width: 26, height: 22)
                                                 .background(LeverTheme.surfaceInset, in: Capsule())
+                                                .contentShape(Capsule())
                                         }
                                         .buttonStyle(.plain)
                                         .accessibilityLabel(L("转发回复", "Forward reply"))
@@ -1001,6 +1195,18 @@ struct RunTurnView: View, Equatable {
                 }
             }
 
+            if !(run.notifications ?? []).isEmpty {
+                RunNotificationsListView(
+                    items: run.notifications ?? [],
+                    highlightedNoticeId: store?.highlightedNoticeId,
+                    onCopy: { text in
+                        UIPasteboard.general.string = text
+                        Haptics.light()
+                        store?.showBanner(L("已复制通知内容", "Notification copied"))
+                    }
+                )
+            }
+
             if !(run.createdAgents ?? []).isEmpty {
                 CreatedAgentsListView(
                     items: run.createdAgents ?? [],
@@ -1037,6 +1243,7 @@ struct RunTurnView: View, Equatable {
             ForEach(trailingUnanchored) { req in
                 requestCardView(for: req)
             }
+            }
         }
         .animation(showTools ? nil : .easeOut(duration: 0.22), value: structuralMotionKey(for: breakdown))
         .environment(
@@ -1052,6 +1259,158 @@ struct RunTurnView: View, Equatable {
                 pipeline: ["workspace", "admin"].contains(resolvedDevice?.node?.accessLevel ?? "") ? store?.media.pipeline : nil
             )
         )
+    }
+}
+
+struct RunNotificationsListView: View {
+    let items: [PeerScriptNotification]
+    var highlightedNoticeId: String? = nil
+    var onCopy: ((String) -> Void)? = nil
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(items) { notice in
+                RunNotificationCardView(
+                    notice: notice,
+                    isHighlighted: highlightedNoticeId == notice.id,
+                    onCopy: onCopy
+                )
+            }
+        }
+    }
+}
+
+private struct RunNotificationCardView: View {
+    let notice: PeerScriptNotification
+    let isHighlighted: Bool
+    var onCopy: ((String) -> Void)? = nil
+
+    @Environment(\.leverTimelineBeginInlineResize) private var beginInlineResize
+    @State private var expanded: Bool
+
+    init(
+        notice: PeerScriptNotification,
+        isHighlighted: Bool,
+        onCopy: ((String) -> Void)? = nil
+    ) {
+        self.notice = notice
+        self.isHighlighted = isHighlighted
+        self.onCopy = onCopy
+        self._expanded = State(initialValue: isHighlighted)
+    }
+
+    private var bodyText: String {
+        notice.body?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    private var isLong: Bool {
+        guard !bodyText.isEmpty else { return false }
+        if bodyText.count > 240 { return true }
+        return bodyText.split(separator: "\n", omittingEmptySubsequences: false).count > 4
+    }
+
+    private var isError: Bool {
+        notice.severity == "error"
+    }
+
+    private func toggleExpanded() {
+        Haptics.light()
+        beginInlineResize()
+        withAnimation(.easeOut(duration: 0.2)) {
+            expanded.toggle()
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: isError ? "exclamationmark.triangle.fill" : "bell.fill")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(isError ? LeverTheme.unreadRed : LeverTheme.inkSecondary)
+                    .padding(.top, 2)
+
+                Text(notice.title)
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(LeverTheme.inkPrimary)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Spacer(minLength: 6)
+
+                if let onCopy, !bodyText.isEmpty || !notice.title.isEmpty {
+                    Button {
+                        onCopy(bodyText.isEmpty ? notice.title : bodyText)
+                    } label: {
+                        Image(systemName: "doc.on.doc")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(LeverTheme.inkSecondary)
+                            .frame(width: 26, height: 24)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(L("复制通知内容", "Copy notification"))
+                }
+            }
+
+            if !bodyText.isEmpty {
+                if isLong && !expanded {
+                    Text(bodyText)
+                        .font(.system(size: 13))
+                        .foregroundStyle(LeverTheme.inkSecondary)
+                        .lineSpacing(3)
+                        .lineLimit(3)
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            toggleExpanded()
+                        }
+                } else {
+                    Text(bodyText)
+                        .font(.system(size: 13))
+                        .foregroundStyle(LeverTheme.inkSecondary)
+                        .lineSpacing(3)
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+                }
+
+                if isLong {
+                    Button {
+                        toggleExpanded()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(expanded ? L("收起", "Collapse") : L("展开全文", "Show full notice"))
+                                .font(.system(size: 12, weight: .medium))
+                            Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                                .font(.system(size: 10.5, weight: .semibold))
+                        }
+                        .foregroundStyle(LeverTheme.inkSecondary)
+                        .padding(.vertical, 2)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(LeverTheme.surface)
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(
+                    isError ? LeverTheme.unreadRed.opacity(0.35) : LeverTheme.hairlineStrong,
+                    lineWidth: 0.5
+                )
+        )
+        .onChange(of: isHighlighted) { _, highlighted in
+            if highlighted && !expanded {
+                beginInlineResize()
+                expanded = true
+            }
+        }
     }
 }
 
@@ -1170,6 +1529,7 @@ struct InlineTopicCardView: View, Equatable {
     var store: LeverStore? = nil
     let agentSeed: String
     var foldedCleared: Bool = false
+    var watchSummary: SessionWatchSummary? = nil
     let onOpen: () -> Void
 
     static func == (lhs: InlineTopicCardView, rhs: InlineTopicCardView) -> Bool {
@@ -1180,6 +1540,7 @@ struct InlineTopicCardView: View, Equatable {
             && lhs.deviceId == rhs.deviceId
             && lhs.agentSeed == rhs.agentSeed
             && lhs.foldedCleared == rhs.foldedCleared
+            && lhs.watchSummary == rhs.watchSummary
     }
 
     private var isSending: Bool { topic.status == "sending" }
@@ -1271,6 +1632,12 @@ struct InlineTopicCardView: View, Equatable {
             }
 
             Spacer(minLength: 4)
+
+            if let watchSummary {
+                Image(systemName: "dot.radiowaves.left.and.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(watchSummary.hasError ? LeverTheme.unreadRed : (watchSummary.hasActive ? LeverTheme.runningEmerald : LeverTheme.inkTertiary))
+            }
 
             if topic.replyCount > 0 {
                 Text("\(topic.replyCount)")
@@ -1542,6 +1909,27 @@ struct InlineTopicCardView: View, Equatable {
                             .background(LeverTheme.surfaceInset)
                             .clipShape(Capsule())
                             .transition(.opacity)
+                    }
+
+                    if let watchSummary {
+                        let toneColor: Color = watchSummary.hasError
+                            ? LeverTheme.unreadRed
+                            : (watchSummary.hasActive ? LeverTheme.runningEmerald : LeverTheme.inkTertiary)
+                        let toneBg: Color = watchSummary.hasError
+                            ? LeverTheme.unreadRed.opacity(0.11)
+                            : (watchSummary.hasActive ? LeverTheme.runningEmeraldSoft : LeverTheme.surfaceInset)
+                        HStack(spacing: 3.5) {
+                            Image(systemName: "dot.radiowaves.left.and.right")
+                                .font(.system(size: 9.5, weight: .semibold))
+                            Text(L("盯盘 · \(SessionWatchFormatting.compactStatusLabel(for: watchSummary))", "Watch · \(SessionWatchFormatting.compactStatusLabel(for: watchSummary))"))
+                                .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(toneColor)
+                        .padding(.horizontal, 6.5)
+                        .padding(.vertical, 2)
+                        .background(toneBg)
+                        .clipShape(Capsule())
                     }
 
                     if let delSource = topic.delegationSource {
@@ -2529,15 +2917,18 @@ struct DiffSummaryBadge: View {
             Text(files > 0 ? L("\(files) 个文件变更", files == 1 ? "1 file changed" : "\(files) files changed") : L("文件变更", "Changes"))
                 .font(.system(size: 11.5, weight: .medium))
                 .foregroundStyle(LeverTheme.inkSecondary)
+                .lineLimit(1)
             if additions > 0 {
                 Text("+\(additions)")
                     .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
                     .foregroundStyle(LeverTheme.runningEmerald)
+                    .lineLimit(1)
             }
             if deletions > 0 {
                 Text("-\(deletions)")
                     .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
                     .foregroundStyle(LeverTheme.unreadRed)
+                    .lineLimit(1)
             }
         }
         .padding(.horizontal, 9)

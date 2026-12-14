@@ -62,6 +62,7 @@ def copy_icon() -> None:
         shutil.copy2(src, dst)
     sync_desktop_provider_icons()
     sync_desktop_conversation_icons()
+    sync_desktop_oauth_icons()
 
 
 def write_vector_imageset(assets_dir: Path, name: str, svg_text: str, template: bool) -> None:
@@ -336,6 +337,50 @@ def sync_desktop_conversation_icons() -> None:
     write_vector_imageset(assets_dir, "IconChatFilled", filled_svg, template=True)
 
 
+def sync_desktop_oauth_icons() -> None:
+    """Reuse Lever Web's exact official Apple / Google (4-color) / GitHub SVG marks from OAuthProviderButtons.tsx."""
+    repo_root = IOS_DIR.parent.parent
+    oauth_tsx = repo_root / "web" / "src" / "cloud" / "OAuthProviderButtons.tsx"
+    assets_dir = APP_DIR / "Resources" / "Assets.xcassets"
+    if not oauth_tsx.exists():
+        return
+    src = oauth_tsx.read_text(encoding="utf-8")
+
+    def extract_svg_inner(provider: str) -> str:
+        m = re.search(
+            rf'case\s+"{re.escape(provider)}"\s*:\s*return\s*\(\s*<svg[^>]*>(.*?)</svg>\s*\)\s*;',
+            src,
+            re.S,
+        )
+        if not m:
+            return ""
+        inner = m.group(1).strip()
+        inner = inner.replace("fillRule=", "fill-rule=").replace("clipRule=", "clip-rule=")
+        inner = re.sub(
+            r'd="([^"]+)"',
+            lambda dm: f'd="{_normalize_svg_path(dm.group(1))}"',
+            inner,
+        )
+        return inner
+
+    specs = [
+        ("OAuthApple", "apple", True),
+        ("OAuthGoogle", "google", False),
+        ("OAuthGitHub", "github", True),
+    ]
+    for asset_name, provider_key, is_template in specs:
+        inner = extract_svg_inner(provider_key)
+        if not inner:
+            continue
+        fill_attr = ' fill="#000000"' if is_template else ""
+        svg = (
+            f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24"{fill_attr}>\n'
+            f'  {inner}\n'
+            '</svg>\n'
+        )
+        write_vector_imageset(assets_dir, asset_name, svg, template=is_template)
+
+
 def sync_mermaid_bundle() -> bool:
     """Copy Lever Web's exact Mermaid bundle into iOS app resources for offline diagram rendering."""
     repo_root = IOS_DIR.parent.parent
@@ -506,18 +551,29 @@ def generate() -> None:
     nse_configs = uid("configlist:nse")
     nse_dependency = uid("dependency:nse")
     nse_proxy = uid("proxy:nse")
+    share = uid("target:share")
+    share_product = uid("product:share")
+    share_sources = uid("phase:share-sources")
+    share_configs = uid("configlist:share")
+    share_dependency = uid("dependency:share")
+    share_proxy = uid("proxy:share")
     embed_phase, embed_build = uid("phase:embed"), uid("buildfile:embed")
     embed_nse_build = uid("buildfile:embed-nse")
+    embed_share_build = uid("buildfile:embed-share")
     widget_entries = []
     nse_entries = []
+    share_entries = []
     widget_dir = IOS_DIR / "LeverLiveActivity"
     nse_dir = IOS_DIR / "LeverNotificationService"
+    share_dir = IOS_DIR / "LeverShareExtension"
     shared = IOS_DIR / "Shared"
-    swift_files += sorted(p.relative_to(IOS_DIR).as_posix() for root in (shared, widget_dir, nse_dir) for p in root.glob("*.swift"))
+    swift_files += sorted(p.relative_to(IOS_DIR).as_posix() for root in (shared, widget_dir, nse_dir, share_dir) for p in root.glob("*.swift"))
     file_refs.append(f'		{widget_product} = {{isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; path = LeverLiveActivityExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; }};')
     file_refs.append(f'		{nse_product} = {{isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; path = LeverNotificationServiceExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; }};')
+    file_refs.append(f'		{share_product} = {{isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; path = LeverShareExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; }};')
     build_files.append(f'		{embed_build} = {{isa = PBXBuildFile; fileRef = {widget_product}; settings = {{ATTRIBUTES = (RemoveHeadersOnCopy, ); }}; }};')
     build_files.append(f'		{embed_nse_build} = {{isa = PBXBuildFile; fileRef = {nse_product}; settings = {{ATTRIBUTES = (RemoveHeadersOnCopy, ); }}; }};')
+    build_files.append(f'		{embed_share_build} = {{isa = PBXBuildFile; fileRef = {share_product}; settings = {{ATTRIBUTES = (RemoveHeadersOnCopy, ); }}; }};')
 
     for rel in swift_files:
         name = Path(rel).name
@@ -537,7 +593,11 @@ def generate() -> None:
             nse_build = uid(f"nse-build:{rel}")
             build_files.append(f"		{nse_build} = {{isa = PBXBuildFile; fileRef = {f_id}; }};")
             nse_entries.append(nse_build)
-        if not rel.startswith(("LeverLiveActivity/", "LeverNotificationService/")):
+        if rel.startswith("LeverShareExtension/") or rel in ("Shared/LeverSharedInbox.swift", "Shared/AppLocalization.swift"):
+            share_build = uid(f"share-build:{rel}")
+            build_files.append(f"		{share_build} = {{isa = PBXBuildFile; fileRef = {f_id}; }};")
+            share_entries.append(share_build)
+        if not rel.startswith(("LeverLiveActivity/", "LeverNotificationService/", "LeverShareExtension/")):
             source_build_entries.append(f"\t\t\t\t{b_id} /* {name} in Sources */,")
         source_group_children.append(f"\t\t\t\t{f_id} /* {name} */,")
 
@@ -627,6 +687,27 @@ def generate() -> None:
         for name, config in zip(("Debug", "Release"), nse_config_ids)
     ]
 
+    share_settings = f"""
+        APPLICATION_EXTENSION_API_ONLY = YES;
+        CODE_SIGN_ENTITLEMENTS = LeverShareExtension/LeverShareExtension.entitlements;
+        CODE_SIGN_STYLE = Automatic;
+        CURRENT_PROJECT_VERSION = {build_number};
+        DEVELOPMENT_TEAM = "";
+        IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+        MARKETING_VERSION = {marketing_version};
+        INFOPLIST_FILE = LeverShareExtension/Info.plist;
+        PRODUCT_BUNDLE_IDENTIFIER = "app.lever.mobile.share";
+        PRODUCT_NAME = LeverShareExtension;
+        SKIP_INSTALL = YES;
+        SWIFT_VERSION = 5.0;
+        TARGETED_DEVICE_FAMILY = "1,2";
+    """
+    share_config_ids = [uid(f"share-config:{name}") for name in ("Debug", "Release")]
+    share_config_objects = [
+        f"{config} = {{isa = XCBuildConfiguration; buildSettings = {{{share_settings}}}; name = {name}; }};"
+        for name, config in zip(("Debug", "Release"), share_config_ids)
+    ]
+
     pbxproj = f"""// !$*UTF8*$!
 {{
 	archiveVersion = 1;
@@ -657,7 +738,18 @@ def generate() -> None:
         {nse_sources} = {{isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = ({', '.join(nse_entries)}); runOnlyForDeploymentPostprocessing = 0; }};
         {nse_proxy} = {{isa = PBXContainerItemProxy; containerPortal = {ID_PROJECT}; proxyType = 1; remoteGlobalIDString = {nse}; remoteInfo = LeverNotificationServiceExtension; }};
         {nse_dependency} = {{isa = PBXTargetDependency; target = {nse}; targetProxy = {nse_proxy}; }};
-        {embed_phase} = {{isa = PBXCopyFilesBuildPhase; buildActionMask = 2147483647; dstPath = ""; dstSubfolderSpec = 13; files = ({embed_build}, {embed_nse_build}, ); name = "Embed App Extensions"; runOnlyForDeploymentPostprocessing = 0; }};
+        {share} /* LeverShareExtension */ = {{
+            isa = PBXNativeTarget; buildConfigurationList = {share_configs};
+            buildPhases = ({share_sources}, ); buildRules = (); dependencies = ();
+            name = LeverShareExtension; productReference = {share_product};
+            productType = "com.apple.product-type.app-extension";
+        }};
+        {share_configs} = {{isa = XCConfigurationList; buildConfigurations = ({', '.join(share_config_ids)}, ); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; }};
+        {chr(10).join(share_config_objects)}
+        {share_sources} = {{isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = ({', '.join(share_entries)}); runOnlyForDeploymentPostprocessing = 0; }};
+        {share_proxy} = {{isa = PBXContainerItemProxy; containerPortal = {ID_PROJECT}; proxyType = 1; remoteGlobalIDString = {share}; remoteInfo = LeverShareExtension; }};
+        {share_dependency} = {{isa = PBXTargetDependency; target = {share}; targetProxy = {share_proxy}; }};
+        {embed_phase} = {{isa = PBXCopyFilesBuildPhase; buildActionMask = 2147483647; dstPath = ""; dstSubfolderSpec = 13; files = ({embed_build}, {embed_nse_build}, {embed_share_build}, ); name = "Embed App Extensions"; runOnlyForDeploymentPostprocessing = 0; }};
 
 /* Begin PBXBuildFile section */
 {chr(10).join(build_files)}
@@ -713,6 +805,7 @@ def generate() -> None:
 				{ID_PRODUCT_APP} /* Lever.app */,
                 {widget_product},
                 {nse_product},
+                {share_product},
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -734,6 +827,7 @@ def generate() -> None:
 			dependencies = (
                 {widget_dependency},
                 {nse_dependency},
+                {share_dependency},
 			);
 			name = Lever;
 			packageProductDependencies = (
@@ -773,6 +867,7 @@ def generate() -> None:
 				{ID_TARGET} /* Lever */,
                 {widget},
                 {nse},
+                {share},
 			);
 		}};
 /* End PBXProject section */

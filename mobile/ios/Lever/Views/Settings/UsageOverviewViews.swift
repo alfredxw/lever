@@ -168,15 +168,373 @@ enum UsageDisplay {
         return f.string(from: date)
     }
 
+    /// Select the primary window pool for compact subscription summaries.
+    /// Antigravity reports separate model groups without an overall ungrouped bucket;
+    /// prioritize the Gemini group so compact previews stay anchored to Gemini.
+    static func summaryWindows(for sub: PeerProviderUsage, now: Date) -> [UsageWindow] {
+        let live = sub.liveWindows(at: now)
+        guard !live.isEmpty else { return [] }
+        let providerKey = (sub.type.isEmpty ? sub.providerId : sub.type).lowercased()
+        if providerKey == "antigravity" {
+            let gemini = live.filter {
+                $0.group?.localizedCaseInsensitiveContains("gemini") == true
+            }
+            if !gemini.isEmpty { return gemini }
+            let ungrouped = live.filter {
+                ($0.group?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "").isEmpty
+            }
+            if !ungrouped.isEmpty { return ungrouped }
+            if let firstGroup = live.first(where: {
+                !($0.group?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "").isEmpty
+            })?.group {
+                return live.filter { $0.group == firstGroup }
+            }
+        }
+        return live
+    }
+
     /// Pick the most urgent / primary live window for single-line compact previews.
     static func leadWindow(for sub: PeerProviderUsage, now: Date) -> UsageWindow? {
-        let live = sub.liveWindows(at: now)
-        guard !live.isEmpty else { return nil }
+        let pool = summaryWindows(for: sub, now: now)
+        guard !pool.isEmpty else { return nil }
         // Prefer the first window (e.g. 5h) unless another window is critically tight (>= 85% used).
-        if let urgent = live.max(by: { $0.usedPercent < $1.usedPercent }), urgent.usedPercent >= 85 {
+        if let urgent = pool.max(by: { $0.usedPercent < $1.usedPercent }), urgent.usedPercent >= 85 {
             return urgent
         }
-        return live.first
+        return pool.first
+    }
+}
+
+// MARK: - Cross-Host Subscription Deduplication (Mirrors web Proposal A)
+
+struct DeduplicatedHostSubscription: Identifiable {
+    let id: String
+    var subscription: PeerProviderUsage
+    var hosts: [DeviceInfo]
+}
+
+struct UsageHostStatusIssue: Identifiable {
+    enum Kind: Equatable {
+        case offline
+        case unsupported
+        case error
+        case readFailed
+        case loading
+    }
+
+    let id: String
+    let host: DeviceInfo
+    let kind: Kind
+    let cachedSubscriptions: [PeerProviderUsage]
+    let errorMessage: String?
+    let failedProviderName: String?
+    let lastUpdatedAt: Date?
+}
+
+enum UsageDeduplication {
+    private static let usedTolerancePct: Double = 2.0
+    private static let resetToleranceSec: TimeInterval = 5.0
+
+    private static func canonicalType(_ sub: PeerProviderUsage) -> String {
+        let raw = sub.type.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !raw.isEmpty { return raw.lowercased() }
+        return sub.providerId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    private static func isStale(_ sub: PeerProviderUsage) -> Bool {
+        sub.stale == true || sub.notice == "last_reading"
+    }
+
+    private static func isHighEntropyReset(_ date: Date) -> Bool {
+        Int(floor(date.timeIntervalSince1970)) % 60 != 0
+    }
+
+    private static func windowSignature(_ win: UsageWindow) -> String {
+        let grp = (win.group ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let mins = win.minutes ?? 0
+        return "\(grp)::\(win.id.lowercased())::\(mins)"
+    }
+
+    /// Two live subscriptions belong to the same underlying account pool when:
+    /// 1) Both carry a privacy-preserving `accountKey` and the keys match (mismatch -> strictly false).
+    /// 2) Otherwise (e.g. one peer runs an older Lever build without `accountKey`), fall back
+    ///    conservatively for non-Claude CLIs when every live window matches and at least one active
+    ///    window shares an exact-second (non-whole-minute) reset timestamp within 5s.
+    static func isSameSubscriptionPool(_ lhs: PeerProviderUsage, _ rhs: PeerProviderUsage, now: Date) -> Bool {
+        let lhsType = canonicalType(lhs)
+        let rhsType = canonicalType(rhs)
+        guard !lhsType.isEmpty, lhsType == rhsType else { return false }
+
+        let lhsKey = lhs.accountKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let rhsKey = rhs.accountKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !lhsKey.isEmpty && !rhsKey.isEmpty {
+            return lhsKey == rhsKey
+        }
+
+        // Layer 2 conservative fallback: disabled for Claude (rounded whole-hour resets).
+        if lhsType == "claude" {
+            return false
+        }
+
+        let lhsLive = lhs.liveWindows(at: now)
+        let rhsLive = rhs.liveWindows(at: now)
+        guard !lhsLive.isEmpty, lhsLive.count == rhsLive.count else { return false }
+
+        var rhsBySig: [String: UsageWindow] = [:]
+        rhsBySig.reserveCapacity(rhsLive.count)
+        for win in rhsLive {
+            let sig = windowSignature(win)
+            if rhsBySig[sig] != nil { return false }
+            rhsBySig[sig] = win
+        }
+
+        var hasHighEntropyAnchor = false
+        for winA in lhsLive {
+            guard let winB = rhsBySig[windowSignature(winA)] else { return false }
+            if abs(winA.usedPercent - winB.usedPercent) > usedTolerancePct {
+                return false
+            }
+            switch (winA.resetDate, winB.resetDate) {
+            case let (dateA?, dateB?):
+                if abs(dateA.timeIntervalSince(dateB)) > resetToleranceSec {
+                    return false
+                }
+                if winA.usedPercent > 0 && winB.usedPercent > 0
+                    && isHighEntropyReset(dateA) && isHighEntropyReset(dateB) {
+                    hasHighEntropyAnchor = true
+                }
+            case (nil, nil):
+                continue
+            default:
+                return false
+            }
+        }
+        return hasHighEntropyAnchor
+    }
+
+    private static func pickRepresentative(
+        _ current: PeerProviderUsage,
+        candidate: PeerProviderUsage
+    ) -> PeerProviderUsage {
+        let currentStale = isStale(current)
+        let candidateStale = isStale(candidate)
+        if currentStale != candidateStale {
+            return candidateStale ? current : candidate
+        }
+        let currentTime = current.sampledDate?.timeIntervalSince1970 ?? 0
+        let candidateTime = candidate.sampledDate?.timeIntervalSince1970 ?? 0
+        return candidateTime > currentTime ? candidate : current
+    }
+
+    @MainActor
+    static func aggregate(
+        hosts: [DeviceInfo],
+        store: LeverStore,
+        now: Date
+    ) -> (subscriptions: [DeduplicatedHostSubscription], issues: [UsageHostStatusIssue]) {
+        let orderedHosts = hosts.sorted { lhs, rhs in
+            if lhs.online != rhs.online { return lhs.online && !rhs.online }
+            if lhs.isDesktopActive != rhs.isDesktopActive { return lhs.isDesktopActive && !rhs.isDesktopActive }
+            return false
+        }
+
+        var deduplicated: [DeduplicatedHostSubscription] = []
+        var issues: [UsageHostStatusIssue] = []
+
+        for host in orderedHosts {
+            let overview = store.usageOverviewByDevice[host.id]
+            let errText = store.usageErrorByDevice[host.id]
+            let isLoading = store.usageLoadingDevices.contains(host.id)
+            let lastUpdated = overview?.fetchedDate
+                ?? overview?.subscriptions.compactMap(\.sampledDate).max()
+
+            if !host.online {
+                let cachedLive = (overview?.subscriptions ?? []).filter { !$0.liveWindows(at: now).isEmpty }
+                issues.append(UsageHostStatusIssue(
+                    id: "\(host.id):offline",
+                    host: host,
+                    kind: .offline,
+                    cachedSubscriptions: cachedLive,
+                    errorMessage: nil,
+                    failedProviderName: nil,
+                    lastUpdatedAt: lastUpdated
+                ))
+                continue
+            }
+
+            if !store.deviceSupportsUsage(host.id) {
+                issues.append(UsageHostStatusIssue(
+                    id: "\(host.id):unsupported",
+                    host: host,
+                    kind: .unsupported,
+                    cachedSubscriptions: [],
+                    errorMessage: nil,
+                    failedProviderName: nil,
+                    lastUpdatedAt: nil
+                ))
+                continue
+            }
+
+            if let errText, !errText.isEmpty, overview == nil {
+                issues.append(UsageHostStatusIssue(
+                    id: "\(host.id):error",
+                    host: host,
+                    kind: .error,
+                    cachedSubscriptions: [],
+                    errorMessage: errText,
+                    failedProviderName: nil,
+                    lastUpdatedAt: lastUpdated
+                ))
+                continue
+            }
+
+            guard let overview else {
+                if isLoading {
+                    issues.append(UsageHostStatusIssue(
+                        id: "\(host.id):loading",
+                        host: host,
+                        kind: .loading,
+                        cachedSubscriptions: [],
+                        errorMessage: nil,
+                        failedProviderName: nil,
+                        lastUpdatedAt: nil
+                    ))
+                }
+                continue
+            }
+
+            let liveSubs = overview.subscriptions.filter {
+                !$0.liveWindows(at: now).isEmpty && $0.notice != "read_failed"
+            }
+            let failedSubs = overview.subscriptions.filter { $0.notice == "read_failed" }
+
+            if let errText, !errText.isEmpty {
+                // Keep errored host isolated with its cached readings instead of merging stale data.
+                issues.append(UsageHostStatusIssue(
+                    id: "\(host.id):error",
+                    host: host,
+                    kind: .error,
+                    cachedSubscriptions: liveSubs,
+                    errorMessage: errText,
+                    failedProviderName: nil,
+                    lastUpdatedAt: lastUpdated
+                ))
+                continue
+            }
+
+            for sub in liveSubs {
+                if let matchIdx = deduplicated.firstIndex(where: {
+                    isSameSubscriptionPool($0.subscription, sub, now: now)
+                }) {
+                    deduplicated[matchIdx].subscription = pickRepresentative(
+                        deduplicated[matchIdx].subscription,
+                        candidate: sub
+                    )
+                    if !deduplicated[matchIdx].hosts.contains(where: { $0.id == host.id }) {
+                        deduplicated[matchIdx].hosts.append(host)
+                    }
+                } else {
+                    let keyPart = sub.accountKey?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let groupId = (keyPart?.isEmpty == false)
+                        ? "\(canonicalType(sub))::\(keyPart!)"
+                        : "\(canonicalType(sub))::\(host.id)::\(sub.providerId)"
+                    deduplicated.append(DeduplicatedHostSubscription(
+                        id: groupId,
+                        subscription: sub,
+                        hosts: [host]
+                    ))
+                }
+            }
+
+            if let firstFailed = failedSubs.first {
+                issues.append(UsageHostStatusIssue(
+                    id: "\(host.id):read_failed:\(firstFailed.providerId)",
+                    host: host,
+                    kind: .readFailed,
+                    cachedSubscriptions: [],
+                    errorMessage: nil,
+                    failedProviderName: firstFailed.name,
+                    lastUpdatedAt: lastUpdated
+                ))
+            }
+        }
+
+        return (deduplicated, issues)
+    }
+}
+
+private struct UsageHostPillsFlowLayout: Layout {
+    var horizontalSpacing: CGFloat = 5
+    var verticalSpacing: CGFloat = 5
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        var maxUsedWidth: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if x > 0 && x + size.width > maxWidth {
+                y += rowHeight + verticalSpacing
+                x = 0
+                rowHeight = 0
+            }
+            maxUsedWidth = max(maxUsedWidth, x + size.width)
+            rowHeight = max(rowHeight, size.height)
+            x += size.width + horizontalSpacing
+        }
+        return CGSize(width: min(maxWidth, maxUsedWidth), height: y + rowHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var x = bounds.minX
+        var y = bounds.minY
+        var rowHeight: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if x > bounds.minX && x + size.width > bounds.maxX {
+                y += rowHeight + verticalSpacing
+                x = bounds.minX
+                rowHeight = 0
+            }
+            subview.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
+            rowHeight = max(rowHeight, size.height)
+            x += size.width + horizontalSpacing
+        }
+    }
+}
+
+private struct UsageHostPillsView: View {
+    let hosts: [DeviceInfo]
+
+    var body: some View {
+        UsageHostPillsFlowLayout(horizontalSpacing: 5, verticalSpacing: 5) {
+            ForEach(hosts) { host in
+                HStack(spacing: 4) {
+                    Image(systemName: host.platform.lowercased() == "darwin" ? "laptopcomputer" : "desktopcomputer")
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundStyle(LeverTheme.inkSecondary)
+
+                    Text(host.name)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(LeverTheme.inkSecondary)
+                        .lineLimit(1)
+
+                    if host.route?.lowercased() == "ssh" {
+                        Text("SSH")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(LeverTheme.inkTertiary)
+                    }
+                }
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(LeverTheme.surfaceInset)
+                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+            }
+        }
     }
 }
 
@@ -222,12 +580,11 @@ struct SettingsUsagePreviewRow: View {
     let action: () -> Void
 
     private struct CompactLimitItem: Identifiable {
-        let deviceId: String
-        let deviceName: String
+        let id: String
+        let hostTag: String?
         let sub: PeerProviderUsage
         let window: UsageWindow
         let pace: UsageWindowPace
-        var id: String { "\(deviceId):\(sub.providerId):\(window.id)" }
     }
 
     var body: some View {
@@ -236,7 +593,7 @@ struct SettingsUsagePreviewRow: View {
             let items = collectPreviewItems(now: now)
             let shown = Array(items.prefix(3))
             let overflow = max(0, items.count - shown.count)
-            let showDeviceTag = Set(items.map(\.deviceId)).count > 1
+            let showDeviceTag = store.hostDevices.count > 1
             let warningColor = tightestWarningColor(items: items)
             let summary = trailingSummaryText(itemsCount: items.count)
 
@@ -303,8 +660,8 @@ struct SettingsUsagePreviewRow: View {
                                             .font(.system(size: 11.5))
                                             .foregroundStyle(LeverTheme.inkTertiary)
                                             .lineLimit(1)
-                                        if showDeviceTag {
-                                            Text("· \(item.deviceName)")
+                                        if showDeviceTag, let hostTag = item.hostTag, !hostTag.isEmpty {
+                                            Text("· \(hostTag)")
                                                 .font(.system(size: 11))
                                                 .foregroundStyle(LeverTheme.inkTertiary)
                                                 .lineLimit(1)
@@ -343,24 +700,45 @@ struct SettingsUsagePreviewRow: View {
     }
 
     private func collectPreviewItems(now: Date) -> [CompactLimitItem] {
-        // Order online hosts first so active devices appear at the top.
-        let orderedHosts = store.hostDevices.sorted { lhs, rhs in
-            if lhs.online != rhs.online { return lhs.online && !rhs.online }
-            return false
-        }
+        let aggregated = UsageDeduplication.aggregate(
+            hosts: store.hostDevices,
+            store: store,
+            now: now
+        )
         var out: [CompactLimitItem] = []
-        for host in orderedHosts {
-            guard let overview = store.usageOverviewByDevice[host.id] else { continue }
-            for sub in overview.subscriptions {
-                guard let lead = UsageDisplay.leadWindow(for: sub, now: now) else { continue }
-                let pace = UsageWindowPace.compute(for: lead, now: now)
-                out.append(CompactLimitItem(
-                    deviceId: host.id,
-                    deviceName: host.name,
-                    sub: sub,
-                    window: lead,
-                    pace: pace
-                ))
+
+        for item in aggregated.subscriptions {
+            guard let lead = UsageDisplay.leadWindow(for: item.subscription, now: now) else { continue }
+            let pace = UsageWindowPace.compute(for: lead, now: now)
+            let hostTag: String?
+            if item.hosts.count > 1 {
+                hostTag = L("\(item.hosts.count) 台主机", "\(item.hosts.count) hosts")
+            } else {
+                hostTag = item.hosts.first?.name
+            }
+            out.append(CompactLimitItem(
+                id: "\(item.id):\(lead.id)",
+                hostTag: hostTag,
+                sub: item.subscription,
+                window: lead,
+                pace: pace
+            ))
+        }
+
+        // If no online hosts report live subscriptions, surface cached offline/error readings (strictly per host).
+        if out.isEmpty {
+            for issue in aggregated.issues {
+                for sub in issue.cachedSubscriptions {
+                    guard let lead = UsageDisplay.leadWindow(for: sub, now: now) else { continue }
+                    let pace = UsageWindowPace.compute(for: lead, now: now)
+                    out.append(CompactLimitItem(
+                        id: "\(issue.host.id):\(sub.providerId):\(lead.id)",
+                        hostTag: issue.host.name,
+                        sub: sub,
+                        window: lead,
+                        pace: pace
+                    ))
+                }
             }
         }
         return out
@@ -454,10 +832,6 @@ struct UsageOverviewView: View {
         TimelineView(.periodic(from: .now, by: 60)) { context in
             let now = context.date
             List {
-                if store.hostDevices.count > 1 {
-                    devicePickerSection
-                }
-
                 subscriptionLimitsSections(now: now)
                 localOverviewSection
             }
@@ -471,29 +845,30 @@ struct UsageOverviewView: View {
         .floatingTopBar {
             LiquidGlassNavHeader(
                 title: L("用量与额度", "Usage & Limits"),
-                subtitle: store.hostDevices.count == 1 ? store.hostDevices.first?.name : nil,
+                subtitle: activeSelectedDeviceId.flatMap { id in store.hostDevices.first(where: { $0.id == id })?.name }
+                    ?? (store.hostDevices.count == 1 ? store.hostDevices.first?.name : nil),
                 onBack: { dismiss() }
             ) {
-                Button {
-                    Haptics.light()
-                    Task { await refreshScoped(force: true) }
-                } label: {
-                    Group {
-                        if isAnyLoading {
-                            ProgressView()
-                                .controlSize(.small)
-                        } else {
-                            Image(systemName: "arrow.clockwise")
-                                .font(.system(size: 14, weight: .semibold))
-                                .foregroundStyle(LeverTheme.inkPrimary)
-                        }
+                HStack(spacing: 8) {
+                    if store.hostDevices.count > 1 {
+                        LiquidGlassDeviceFilterMenu(
+                            hosts: store.hostDevices,
+                            selectedDeviceId: $selectedDeviceId,
+                            size: 38
+                        )
                     }
-                    .frame(width: 34, height: 34)
-                    .contentShape(Circle())
+
+                    LiquidGlassIconButton(
+                        systemImage: "arrow.clockwise",
+                        accessibilityLabel: L("刷新用量与额度", "Refresh Usage & Limits"),
+                        size: 38,
+                        iconSize: 15,
+                        isLoading: isAnyLoading
+                    ) {
+                        Task { await refreshScoped(force: true) }
+                    }
+                    .disabled(isAnyLoading)
                 }
-                .buttonStyle(.plain)
-                .disabled(isAnyLoading)
-                .accessibilityLabel(L("刷新用量与额度", "Refresh Usage & Limits"))
             }
         }
         .background(InteractivePopEnabler())
@@ -515,53 +890,6 @@ struct UsageOverviewView: View {
         } else {
             await store.loadAllUsageOverviews(force: force)
         }
-    }
-
-    // MARK: - Multi-Device Filter Strip
-
-    private var devicePickerSection: some View {
-        Section {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    deviceChip(id: nil, title: L("全部设备", "All Devices"), online: nil)
-                    ForEach(store.hostDevices) { host in
-                        deviceChip(id: host.id, title: host.name, online: host.online)
-                    }
-                }
-                .padding(.vertical, 2)
-            }
-            .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
-            .listRowBackground(Color.clear)
-        }
-    }
-
-    private func deviceChip(id: String?, title: String, online: Bool?) -> some View {
-        let active = activeSelectedDeviceId == id
-        return Button {
-            guard activeSelectedDeviceId != id else { return }
-            Haptics.light()
-            selectedDeviceId = id
-        } label: {
-            HStack(spacing: 5) {
-                if let online {
-                    Circle()
-                        .fill(online ? LeverTheme.runningEmerald : LeverTheme.inkTertiary.opacity(0.6))
-                        .frame(width: 5.5, height: 5.5)
-                }
-                Text(title)
-                    .font(.system(size: 13, weight: active ? .semibold : .medium))
-                    .foregroundStyle(active ? LeverTheme.canvas : LeverTheme.inkPrimary)
-                    .lineLimit(1)
-            }
-            .padding(.horizontal, 12)
-            .frame(height: 32)
-            .background(
-                Capsule()
-                    .fill(active ? LeverTheme.inkPrimary : LeverTheme.surface)
-                    .overlay(Capsule().strokeBorder(active ? Color.clear : LeverTheme.hairline, lineWidth: 0.5))
-            )
-        }
-        .buttonStyle(.plain)
     }
 
     // MARK: - Section 1: Subscription Limits
@@ -597,22 +925,53 @@ struct UsageOverviewView: View {
                 }
             }
         } else {
-            ForEach(Array(scopedDevices.enumerated()), id: \.element.id) { idx, host in
+            let aggregated = UsageDeduplication.aggregate(
+                hosts: scopedDevices,
+                store: store,
+                now: now
+            )
+
+            if !aggregated.subscriptions.isEmpty || aggregated.issues.isEmpty {
                 Section {
-                    deviceSubscriptionRows(for: host, now: now)
+                    if aggregated.subscriptions.isEmpty {
+                        Text(L("当前未检测到支持订阅额度查询的 Provider", "No quota-reporting providers detected"))
+                            .font(.system(size: 13))
+                            .foregroundStyle(LeverTheme.inkTertiary)
+                            .padding(.vertical, 2)
+                    } else {
+                        ForEach(aggregated.subscriptions) { item in
+                            providerLimitBlock(
+                                sub: item.subscription,
+                                sharedHosts: item.hosts,
+                                hostOnline: true,
+                                now: now
+                            )
+                        }
+                    }
                 } header: {
-                    HStack(spacing: 6) {
-                        Circle()
-                            .fill(host.online ? LeverTheme.runningEmerald : LeverTheme.inkTertiary.opacity(0.6))
-                            .frame(width: 6, height: 6)
-                        Text(host.name)
-                        if !host.online {
-                            Text(L("离线", "Offline"))
+                    HStack {
+                        Text(L("订阅额度", "Subscription Limits"))
+                        Spacer()
+                        if anyPaceTick {
+                            Text(L("竖线 = 时间进度", "Tick = time elapsed"))
                                 .font(.system(size: 11))
                                 .foregroundStyle(LeverTheme.inkTertiary)
+                                .textCase(nil)
                         }
+                    }
+                }
+            }
+
+            if !aggregated.issues.isEmpty {
+                Section {
+                    ForEach(aggregated.issues) { issue in
+                        hostStatusIssueBlock(issue: issue, now: now)
+                    }
+                } header: {
+                    HStack {
+                        Text(L("主机状态", "Host Status"))
                         Spacer()
-                        if idx == 0 && anyPaceTick {
+                        if aggregated.subscriptions.isEmpty && anyPaceTick {
                             Text(L("竖线 = 时间进度", "Tick = time elapsed"))
                                 .font(.system(size: 11))
                                 .foregroundStyle(LeverTheme.inkTertiary)
@@ -622,6 +981,151 @@ struct UsageOverviewView: View {
                 }
             }
         }
+    }
+
+    @ViewBuilder
+    private func hostStatusIssueBlock(issue: UsageHostStatusIssue, now: Date) -> some View {
+        let host = issue.host
+        let isSsh = host.route?.lowercased() == "ssh"
+        let dotColor: Color = {
+            switch issue.kind {
+            case .offline: return LeverTheme.inkTertiary.opacity(0.6)
+            case .unsupported: return LeverTheme.approvalAmber
+            case .error, .readFailed: return LeverTheme.unreadRed
+            case .loading: return LeverTheme.runningEmerald
+            }
+        }()
+        let badgeText: String = {
+            switch issue.kind {
+            case .offline: return L("离线", "Offline")
+            case .unsupported: return L("需升级", "Update")
+            case .error, .readFailed: return L("异常", "Error")
+            case .loading: return L("读取中", "Loading")
+            }
+        }()
+        let isHostLoading = store.usageLoadingDevices.contains(host.id)
+
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(dotColor)
+                    .frame(width: 6, height: 6)
+
+                Image(systemName: host.platform.lowercased() == "darwin" ? "laptopcomputer" : "desktopcomputer")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(LeverTheme.inkSecondary)
+
+                Text(host.name)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(LeverTheme.inkPrimary)
+                    .lineLimit(1)
+
+                if isSsh {
+                    Text("SSH")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(LeverTheme.inkSecondary)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(LeverTheme.surfaceInset)
+                        .clipShape(Capsule())
+                }
+
+                Text("· \(badgeText)")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(LeverTheme.inkTertiary)
+
+                Spacer(minLength: 6)
+
+                if (issue.kind == .error || issue.kind == .readFailed) && host.online {
+                    Button {
+                        Haptics.light()
+                        Task { await store.loadUsageOverview(deviceId: host.id, force: true) }
+                    } label: {
+                        HStack(spacing: 4) {
+                            if isHostLoading {
+                                ProgressView()
+                                    .scaleEffect(0.65)
+                            } else {
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                            }
+                            Text(L("重试", "Retry"))
+                                .font(.system(size: 11.5, weight: .medium))
+                        }
+                        .foregroundStyle(LeverTheme.inkPrimary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(LeverTheme.surfaceInset)
+                        .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isHostLoading)
+                }
+            }
+
+            switch issue.kind {
+            case .offline:
+                if !issue.cachedSubscriptions.isEmpty {
+                    let timeDesc = issue.lastUpdatedAt.map {
+                        L("已离线 · 上次更新于 \(UsageDisplay.formatShortTime($0))（暂不可用）",
+                          "Offline · Last updated \(UsageDisplay.formatShortTime($0))")
+                    } ?? L("已离线 · 显示上次缓存快照（暂不可用）", "Offline · Showing cached snapshot")
+                    Text(timeDesc)
+                        .font(.system(size: 12))
+                        .foregroundStyle(LeverTheme.approvalAmber)
+                } else {
+                    Text(L("设备当前离线，暂无可用额度缓存", "Device is offline. No cached limits available."))
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(LeverTheme.inkTertiary)
+                }
+            case .unsupported:
+                Text(L("请升级「\(host.name)」上的桌面端 Lever 以查看订阅额度", "Update Lever Desktop on \(host.name) to view subscription limits"))
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(LeverTheme.inkSecondary)
+            case .loading:
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(L("正在读取订阅额度…", "Reading subscription limits…"))
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(LeverTheme.inkSecondary)
+                }
+            case .readFailed:
+                let name = issue.failedProviderName ?? "CLI"
+                Text(L("\(name) 暂时无法读取实时额度，请稍后重试", "Unable to read live quota for \(name). Try again later."))
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(LeverTheme.inkSecondary)
+            case .error:
+                if !issue.cachedSubscriptions.isEmpty {
+                    let timeDesc = issue.lastUpdatedAt.map {
+                        L("查询失败 · 展示上次缓存（\(UsageDisplay.formatShortTime($0))）",
+                          "Query failed · Cached snapshot (\(UsageDisplay.formatShortTime($0)))")
+                    } ?? L("查询失败 · 展示上次缓存快照", "Query failed · Showing cached snapshot")
+                    Text(timeDesc)
+                        .font(.system(size: 12))
+                        .foregroundStyle(LeverTheme.approvalAmber)
+                } else {
+                    Text(L("读取失败：\(issue.errorMessage ?? L("暂不可用", "Unavailable"))", "Failed to read: \(issue.errorMessage ?? "Unavailable")"))
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(LeverTheme.inkSecondary)
+                }
+            }
+
+            if !issue.cachedSubscriptions.isEmpty {
+                VStack(alignment: .leading, spacing: 10) {
+                    ForEach(issue.cachedSubscriptions) { sub in
+                        providerLimitBlock(
+                            sub: sub,
+                            sharedHosts: nil,
+                            hostOnline: false,
+                            showNotice: false,
+                            now: now
+                        )
+                    }
+                }
+                .opacity(0.65)
+            }
+        }
+        .padding(.vertical, 4)
     }
 
     @ViewBuilder
@@ -673,9 +1177,17 @@ struct UsageOverviewView: View {
         }
     }
 
-    private func providerLimitBlock(sub: PeerProviderUsage, hostOnline: Bool, now: Date) -> some View {
+    private func providerLimitBlock(
+        sub: PeerProviderUsage,
+        sharedHosts: [DeviceInfo]? = nil,
+        hostOnline: Bool,
+        showNotice: Bool = true,
+        now: Date
+    ) -> some View {
         let windows = sub.liveWindows(at: now)
-        let leadPace = windows.first.map { UsageWindowPace.compute(for: $0, now: now) }
+        let leadPace = UsageDisplay.summaryWindows(for: sub, now: now).first.map {
+            UsageWindowPace.compute(for: $0, now: now)
+        }
         let badge = leadPace.flatMap(UsageDisplay.paceBadgeText(for:))
 
         return VStack(alignment: .leading, spacing: 9) {
@@ -706,7 +1218,11 @@ struct UsageOverviewView: View {
                 }
             }
 
-            if let notice = providerNoticeText(sub: sub, hostOnline: hostOnline) {
+            if let sharedHosts, !sharedHosts.isEmpty {
+                UsageHostPillsView(hosts: sharedHosts)
+            }
+
+            if showNotice, let notice = providerNoticeText(sub: sub, hostOnline: hostOnline) {
                 Text(notice)
                     .font(.system(size: 11.5))
                     .foregroundStyle(LeverTheme.inkTertiary)

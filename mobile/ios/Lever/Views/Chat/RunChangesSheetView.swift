@@ -1,7 +1,16 @@
 import SwiftUI
 
 struct RunChangesSheetView: View {
-    struct Review: Decodable { let changes: [Group] }
+    struct TurnPatch: Decodable {
+        let root: Group.Root
+        let reported: Bool
+        let files: [File]?
+        let error: String?
+    }
+    struct Review: Decodable {
+        let turnDiff: TurnPatch?
+        let changes: [Group]
+    }
     struct Group: Decodable {
         struct Root: Decodable { let id: String }
         let root: Root
@@ -144,7 +153,15 @@ struct RunChangesSheetView: View {
                         resolvedRoots = fetched.roots
                     }
                     let review = try await reviewTask
-                    groups = review.changes
+                    if let native = review.turnDiff {
+                        if native.reported && (native.error ?? "").isEmpty {
+                            groups = [Group(root: native.root, files: native.files)]
+                        } else {
+                            groups = []
+                        }
+                    } else {
+                        groups = review.changes
+                    }
                 } catch { self.error = error.localizedDescription }
             }
         }

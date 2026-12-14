@@ -199,7 +199,8 @@ extension LeverStore {
                     return nil
                 }()
                 let activeDeviceRecovered = activeDeviceId.map { devId in
-                    initialIndex.failedHostIds.contains(devId) && latestHosts.contains { $0.id == devId && $0.online }
+                    (initialIndex.failedHostIds.contains(devId) || hasActiveConversationLoadError)
+                        && latestHosts.contains { $0.id == devId && $0.online }
                 } ?? false
 
                 // If the user switched conversations while in flight, or the active conversation's
@@ -371,6 +372,7 @@ extension LeverStore {
             agentUnreadSignalsByKey = agentUnreadSignalsByKey.filter { !$0.key.hasPrefix(agentTopicsPrefix) }
             unreadTopicIdsByAgent = unreadTopicIdsByAgent.filter { !$0.key.hasPrefix(agentTopicsPrefix) }
             unreadMainChatIdsByAgent = unreadMainChatIdsByAgent.filter { !$0.key.hasPrefix(agentTopicsPrefix) }
+            activeWatchedSessionIdsByDevice.removeValue(forKey: removedId)
             deviceDataSignalsById.removeValue(forKey: removedId)
             agentTopicsSnapshotCache = agentTopicsSnapshotCache.filter { !$0.key.hasPrefix(agentTopicsPrefix) }
             remoteTargetsByDevice.removeValue(forKey: removedId)
@@ -922,6 +924,57 @@ extension LeverStore {
         foregroundSyncRevealTask = nil
         if isForegroundSyncing { isForegroundSyncing = false }
         if showForegroundSyncIndicator { showForegroundSyncIndicator = false }
+    }
+
+    var hasActiveConversationLoadError: Bool {
+        if let agentKey = activeAgentTopicsKey, activeTopicId == nil {
+            return agentTopicsLoadErrorByKey[agentKey] != nil
+        }
+        if let key = activeChatKey {
+            if let tid = activeTopicId {
+                return chatLoadErrorByKey[topicPageKey(chatKey: key, topicId: tid)] != nil
+            }
+            return chatLoadErrorByKey[key] != nil
+        }
+        return false
+    }
+
+    /// Resets stale sockets/cooldowns, attempts immediate sync (allowing Go's on-demand
+    /// LAN probe / Hub-to-LAN failover to recover in 1 RTT), and refreshes `/devices` once
+    /// if the retry still fails (e.g. cold-start unknown device or rotated Hub LAN hints).
+    func retryManualSync(
+        deviceId: String,
+        load: () async -> Void,
+        hasError: () -> Bool
+    ) async {
+        guard isPaired else { return }
+        let revision = workspaceRevision
+        await bridge.prepareReconnect(forceRestart: true)
+        guard revision == workspaceRevision else { return }
+
+        if spacePath == nil {
+            await refreshAll(silent: true, forceReconnect: false)
+            guard revision == workspaceRevision else { return }
+        }
+
+        await load()
+        guard revision == workspaceRevision else { return }
+
+        if hasError(), let sPath = spacePath {
+            if let fetched: [DeviceInfo] = try? await bridge.request("GET", path: "\(sPath)/devices"),
+               revision == workspaceRevision {
+                if applyFetchedDevices(fetched) {
+                    invalidateAllProjections()
+                }
+                syncActiveChatWatch(forceRestart: true)
+                scheduleDurableOutboxDrain()
+                await load()
+            }
+        } else if hostDevices.first(where: { $0.id == deviceId })?.online != true {
+            Task { @MainActor [weak self] in
+                await self?.refreshAll(silent: true)
+            }
+        }
     }
 
     func prepareReconnectCoalesced(forceRestart: Bool) async {
@@ -4643,6 +4696,15 @@ extension LeverStore {
             scheduleCoalescedRefresh()
             return
         }
+        if type == "provider-usage" {
+            if let nodeId = signal.nodeId, !nodeId.isEmpty {
+                usageLastFetchedAt.removeValue(forKey: nodeId)
+                Task { @MainActor [weak self] in
+                    await self?.loadUsageOverview(deviceId: nodeId, force: false)
+                }
+            }
+            return
+        }
         if type == "script-notification", let notice = signal.scriptNotification {
             handleScriptNotification(
                 deviceId: signal.nodeId,
@@ -5115,8 +5177,10 @@ extension LeverStore {
                 // Centrifuge provides continuous real-time push + automatic (offset, epoch)
                 // recovery; keep polling purely as a low-frequency safety net.
                 let intervalNs: UInt64
-                if self.hostDevices.isEmpty || self.hostDevices.allSatisfy({ !$0.online }) {
-                    intervalNs = 10_000_000_000
+                if self.hostDevices.isEmpty || self.hostDevices.allSatisfy({ !$0.online }) || self.hasActiveConversationLoadError {
+                    intervalNs = 5_000_000_000
+                } else if self.hostDevices.contains(where: { !$0.online }) {
+                    intervalNs = 15_000_000_000
                 } else if self.cachedTotalRunning > 0 || self.cachedTotalPending > 0 {
                     intervalNs = 30_000_000_000
                 } else {

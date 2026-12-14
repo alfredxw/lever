@@ -7,10 +7,13 @@ extension LeverStore {
         guard let dev = hostDevices.first(where: { $0.id == deviceId }) else {
             return false
         }
-        if let node = dev.node {
-            return node.supportsUsage && !usageUnsupportedDevices.contains(deviceId)
+        if usageUnsupportedDevices.contains(deviceId) {
+            return false
         }
-        return !usageUnsupportedDevices.contains(deviceId)
+        if dev.online, let node = dev.node, !node.features.isEmpty {
+            return node.supportsUsage
+        }
+        return true
     }
 
     func deviceLiveSubscriptions(_ deviceId: String, now: Date = Date()) -> [PeerProviderUsage] {
@@ -49,14 +52,14 @@ extension LeverStore {
     func loadUsageOverview(deviceId: String, force: Bool = false) async {
         guard let sPath = spacePath, !deviceId.isEmpty else { return }
         guard let dev = hostDevices.first(where: { $0.id == deviceId }) else { return }
-        if let node = dev.node {
+        guard dev.online else { return }
+        if let node = dev.node, !node.features.isEmpty {
             if !node.supportsUsage {
                 usageUnsupportedDevices.insert(deviceId)
                 return
             }
             usageUnsupportedDevices.remove(deviceId)
         }
-        guard dev.online else { return }
         if usageLoadingDevices.contains(deviceId) { return }
         if !force,
            let last = usageLastFetchedAt[deviceId],
@@ -108,7 +111,7 @@ extension LeverStore {
     func loadAllUsageOverviews(force: Bool = false) async {
         let targets = hostDevices.filter { host in
             guard host.online else { return false }
-            if let node = host.node, !node.supportsUsage {
+            if let node = host.node, !node.features.isEmpty, !node.supportsUsage {
                 usageUnsupportedDevices.insert(host.id)
                 return false
             }

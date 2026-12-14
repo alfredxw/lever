@@ -15,25 +15,38 @@ struct QuotedMessageBannerView: View {
         return trimmed.isEmpty ? L("助手", "Assistant") : trimmed
     }
 
-    var body: some View {
-        HStack(alignment: .center, spacing: 8) {
-            RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                .fill(isOnUserBubble ? LeverTheme.userBubbleInk.opacity(0.45) : LeverTheme.inkTertiary)
-                .frame(width: 2.5)
-                .padding(.vertical, 2)
+    private var previewText: String {
+        quote.text
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+    }
 
+    var body: some View {
+        let barColor = isOnUserBubble ? LeverTheme.userBubbleInk.opacity(0.45) : LeverTheme.inkTertiary
+        let content = HStack(alignment: .center, spacing: 8) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(L("回复 \(authorLabel)", "Reply to \(authorLabel)"))
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(isOnUserBubble ? LeverTheme.userBubbleInk.opacity(0.75) : LeverTheme.inkSecondary)
                     .lineLimit(1)
-                Text(quote.text)
-                    .font(.system(size: 12))
-                    .foregroundStyle(isOnUserBubble ? LeverTheme.userBubbleInk.opacity(0.82) : LeverTheme.inkTertiary)
-                    .lineLimit(2)
-                    .multilineTextAlignment(.leading)
+                if !previewText.isEmpty {
+                    Text(previewText)
+                        .font(.system(size: 12))
+                        .foregroundStyle(isOnUserBubble ? LeverTheme.userBubbleInk.opacity(0.82) : LeverTheme.inkTertiary)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: isOnUserBubble ? nil : .infinity, alignment: .leading)
+            .padding(.leading, 10.5)
+            .overlay(alignment: .leading) {
+                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                    .fill(barColor)
+                    .frame(width: 2.5)
+                    .padding(.vertical, 1.5)
+            }
 
             if let onRemove {
                 Button {
@@ -44,26 +57,30 @@ struct QuotedMessageBannerView: View {
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(LeverTheme.inkTertiary)
                         .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(L("取消引用", "Cancel quote"))
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
-        .background(
-            isOnUserBubble
-                ? LeverTheme.userBubbleInk.opacity(0.08)
-                : LeverTheme.surfaceInset,
-            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(
-                    isOnUserBubble ? LeverTheme.userBubbleInk.opacity(0.12) : LeverTheme.hairline,
-                    lineWidth: 0.5
+        .fixedSize(horizontal: false, vertical: true)
+
+        if isOnUserBubble {
+            content
+                .padding(.vertical, 1)
+        } else {
+            content
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(
+                    LeverTheme.surfaceInset,
+                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
                 )
-        )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(LeverTheme.hairline, lineWidth: 0.5)
+                )
+        }
     }
 }
 
@@ -189,6 +206,15 @@ struct AutoRetryNoticeView: View {
 
 // MARK: - Session Watch Bar (Active Automation Watching This Session)
 
+private struct InspectingSessionWatch: Identifiable, Equatable {
+    let id: String
+    let fallback: Automation
+
+    static func == (lhs: InspectingSessionWatch, rhs: InspectingSessionWatch) -> Bool {
+        lhs.id == rhs.id
+    }
+}
+
 struct SessionWatchBarView: View {
     let deviceId: String
     let watches: [Automation]
@@ -197,114 +223,162 @@ struct SessionWatchBarView: View {
     var onOpenAutomation: ((PlanRoute) -> Void)? = nil
 
     @State private var busyIds: Set<String> = []
+    @State private var inspectingWatch: InspectingSessionWatch? = nil
+    @State private var confirmStopWatch: Automation? = nil
 
-    private func formatRemaining(targetSec: Int64, now: Date) -> String {
-        let diffSec = max(0, Int(round(TimeInterval(targetSec) - now.timeIntervalSince1970)))
-        if diffSec < 60 { return "\(diffSec)s" }
-        let mins = diffSec / 60
-        if mins < 60 { return "\(mins)m" }
-        let hours = mins / 60
-        let remMins = mins % 60
-        return remMins > 0 ? "\(hours)h \(remMins)m" : "\(hours)h"
+    private var canControl: Bool {
+        !readOnly && works.isOnline(deviceId)
     }
 
-    private func isExpired(_ plan: Automation, now: Date) -> Bool {
-        if let exp = plan.trigger.schedule?.expiresAt, exp > 0 {
-            return TimeInterval(exp) <= now.timeIntervalSince1970 && !plan.enabled
+    private func latestRun(for watch: Automation) -> AutomationRun? {
+        works.runsForPlan(deviceId, watch.id).first
+    }
+
+    private func pulseRuns(for watch: Automation) -> [AutomationRunSummary] {
+        if let recent = watch.recentRuns, !recent.isEmpty {
+            return recent
         }
-        return false
+        return Array(works.runsForPlan(deviceId, watch.id).prefix(5)).map { run in
+            AutomationRunSummary(
+                runId: run.execution?.runId ?? run.id,
+                targetId: run.targetId,
+                agentId: run.agentId,
+                status: run.status,
+                done: run.done,
+                createdAt: run.createdAt
+            )
+        }
     }
 
     var body: some View {
         if !watches.isEmpty {
             TimelineView(.periodic(from: .now, by: 10.0)) { context in
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(watches) { watch in
-                            watchChip(watch, now: context.date)
+                Group {
+                    if watches.count == 1, let only = watches.first {
+                        watchPill(only, now: context.date, fillsWidth: true)
+                            .padding(.horizontal, 12)
+                            .padding(.top, 2)
+                            .padding(.bottom, 6)
+                    } else {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(watches) { watch in
+                                    watchPill(watch, now: context.date, fillsWidth: false)
+                                }
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.top, 2)
+                            .padding(.bottom, 6)
                         }
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
                 }
-                .background(LeverTheme.surfaceInset.opacity(0.75))
-                .overlay(alignment: .bottom) {
-                    Rectangle().fill(LeverTheme.hairline).frame(height: 0.5)
+            }
+            .sheet(item: $inspectingWatch) { item in
+                SessionWatchInspectorSheet(
+                    deviceId: deviceId,
+                    watchId: item.id,
+                    fallbackWatch: item.fallback,
+                    readOnly: readOnly,
+                    works: works,
+                    onOpenAutomation: onOpenAutomation
+                )
+            }
+            .alert(
+                L("停止此会话盯盘？", "Stop this session watch?"),
+                isPresented: Binding(
+                    get: { confirmStopWatch != nil },
+                    set: { if !$0 { confirmStopWatch = nil } }
+                ),
+                presenting: confirmStopWatch
+            ) { watch in
+                Button(L("停止盯盘", "Stop Watch"), role: .destructive) {
+                    stopWatch(watch)
                 }
+                Button(L("取消", "Cancel"), role: .cancel) {}
+            } message: { watch in
+                Text(L("将归档「\(watch.name)」并停止后续自动巡检，已有对话记录会保留。", "This archives “\(watch.name)” and stops future checks. Existing chat history will be kept."))
             }
         }
     }
 
-    private func watchChip(_ watch: Automation, now: Date) -> some View {
-        let expired = isExpired(watch, now: now)
+    @ViewBuilder
+    private func watchPill(_ watch: Automation, now: Date, fillsWidth: Bool) -> some View {
+        let expired = watch.isExpired(at: now)
         let busy = busyIds.contains(watch.id)
-        var parts: [String] = []
-        if let interval = watch.trigger.schedule?.intervalMinutes, interval > 0 {
-            parts.append(L("每 \(interval)m", "Every \(interval)m"))
-        }
-        if watch.enabled, let nextAt = watch.nextAt, nextAt > 0 {
-            parts.append(L("\(formatRemaining(targetSec: nextAt, now: now)) 后", "in \(formatRemaining(targetSec: nextAt, now: now))"))
-        } else if expired {
-            parts.append(L("已到期", "Expired"))
-        } else if !watch.enabled {
-            parts.append(L("已暂停", "Paused"))
-        }
-        if watch.enabled, let exp = watch.trigger.schedule?.expiresAt, TimeInterval(exp) > now.timeIntervalSince1970 {
-            parts.append(L("剩余 \(formatRemaining(targetSec: exp, now: now))", "ends \(formatRemaining(targetSec: exp, now: now))"))
-        }
-        let meta = parts.joined(separator: " · ")
+        let latest = latestRun(for: watch)
+        let hasError = !(watch.error ?? "").isEmpty || !(watch.sourceError ?? "").isEmpty || latest?.status == "failed"
+        let isRunning = watch.enabled && (latest.map { isActiveRunStatus($0.status) } == true
+            || (watch.recentRuns ?? []).contains(where: { isActiveRunStatus($0.status) }))
+        let meta = SessionWatchFormatting.barStatusMeta(for: watch, latestRun: latest, now: now)
+        let pulses = pulseRuns(for: watch)
+        let iconColor: Color = hasError
+            ? LeverTheme.unreadRed
+            : (watch.enabled ? LeverTheme.runningEmerald : LeverTheme.inkTertiary)
 
-        return HStack(spacing: 6) {
+        let pillInner = HStack(spacing: 6) {
             Button {
                 Haptics.light()
-                onOpenAutomation?(PlanRoute(deviceId: deviceId, planId: watch.id))
+                inspectingWatch = InspectingSessionWatch(id: watch.id, fallback: watch)
             } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: "dot.radiowaves.left.and.right")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(watch.enabled ? LeverTheme.runningEmerald : LeverTheme.inkTertiary)
+                HStack(spacing: 6) {
+                    if isRunning {
+                        Image(systemName: "dot.radiowaves.left.and.right")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(iconColor)
+                            .symbolEffect(.pulse)
+                    } else {
+                        Image(systemName: "dot.radiowaves.left.and.right")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(iconColor)
+                    }
+
                     Text(watch.name)
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(LeverTheme.inkPrimary)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(watch.enabled ? LeverTheme.inkPrimary : LeverTheme.inkSecondary)
                         .lineLimit(1)
+
                     if !meta.isEmpty {
                         Text(meta)
-                            .font(.system(size: 11))
-                            .foregroundStyle(LeverTheme.inkTertiary)
+                            .font(.system(size: 11.5, weight: .regular))
+                            .foregroundStyle(hasError ? LeverTheme.unreadRed : LeverTheme.inkSecondary)
                             .monospacedDigit()
                             .lineLimit(1)
+                            .truncationMode(.tail)
                     }
-                    if onOpenAutomation != nil {
-                        Image(systemName: "arrow.up.right")
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(LeverTheme.inkTertiary)
+
+                    if fillsWidth {
+                        Spacer(minLength: 4)
+                    }
+
+                    if !pulses.isEmpty {
+                        AutomationPulseDots(
+                            runs: pulses,
+                            maxSlots: 5,
+                            dotWidth: 3.5,
+                            dotHeight: 10.5,
+                            emptyHeight: 6,
+                            spacing: 2.5
+                        )
                     }
                 }
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
 
-            if !readOnly {
+            if canControl {
                 Rectangle()
-                    .fill(LeverTheme.hairline)
+                    .fill(LeverTheme.hairlineStrong)
                     .frame(width: 0.5, height: 14)
 
                 if !expired {
                     Button {
-                        Haptics.light()
-                        busyIds.insert(watch.id)
-                        Task {
-                            defer { busyIds.remove(watch.id) }
-                            do {
-                                try await works.setPlanEnabled(deviceId, watch, !watch.enabled)
-                            } catch {
-                                works.store.errorMessage = error.localizedDescription
-                            }
-                        }
+                        togglePause(watch)
                     } label: {
                         Image(systemName: watch.enabled ? "pause.fill" : "play.fill")
                             .font(.system(size: 10.5, weight: .semibold))
                             .foregroundStyle(LeverTheme.inkSecondary)
-                            .frame(width: 22, height: 22)
+                            .frame(width: 24, height: 24)
+                            .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
                     .disabled(busy)
@@ -312,35 +386,514 @@ struct SessionWatchBarView: View {
                 }
 
                 Button {
-                    Haptics.medium()
-                    busyIds.insert(watch.id)
-                    Task {
-                        defer { busyIds.remove(watch.id) }
-                        do {
-                            try await works.archivePlan(deviceId, watch)
-                            works.store.showBanner(L("已停止会话盯盘", "Stopped session watch"))
-                        } catch {
-                            works.store.errorMessage = error.localizedDescription
-                        }
-                    }
+                    Haptics.light()
+                    confirmStopWatch = watch
                 } label: {
                     Image(systemName: "stop.fill")
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(.system(size: 9.5, weight: .semibold))
                         .foregroundStyle(LeverTheme.inkSecondary)
-                        .frame(width: 22, height: 22)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .disabled(busy)
                 .accessibilityLabel(L("停止盯盘", "Stop watch"))
             }
         }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 5)
-        .background(LeverTheme.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .padding(.leading, 11)
+        .padding(.trailing, canControl ? 6 : 11)
+        .frame(minHeight: 34)
+        .frame(maxWidth: fillsWidth ? .infinity : nil, alignment: .leading)
+
+        if #available(iOS 26.0, *) {
+            pillInner
+                .glassEffect(.regular.interactive(), in: Capsule())
+        } else {
+            pillInner
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(
+                    Capsule()
+                        .strokeBorder(hasError ? LeverTheme.unreadRed.opacity(0.35) : LeverTheme.hairline, lineWidth: 0.5)
+                )
+        }
+    }
+
+    private func togglePause(_ watch: Automation) {
+        Haptics.light()
+        let nextEnabled = !watch.enabled
+        busyIds.insert(watch.id)
+        Task {
+            defer { busyIds.remove(watch.id) }
+            do {
+                try await works.setPlanEnabled(deviceId, watch, nextEnabled)
+                works.store.showBanner(nextEnabled ? L("已恢复会话盯盘", "Resumed session watch") : L("已暂停会话盯盘", "Paused session watch"))
+            } catch {
+                works.store.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func stopWatch(_ watch: Automation) {
+        Haptics.medium()
+        busyIds.insert(watch.id)
+        Task {
+            defer { busyIds.remove(watch.id) }
+            do {
+                try await works.archivePlan(deviceId, watch)
+                works.store.showBanner(L("已停止会话盯盘", "Stopped session watch"))
+            } catch {
+                works.store.errorMessage = error.localizedDescription
+            }
+        }
+    }
+}
+
+// MARK: - Session Watch Half-Sheet Inspector (Scheme A)
+
+private struct SessionWatchInspectorSheet: View {
+    let deviceId: String
+    let watchId: String
+    let fallbackWatch: Automation
+    let readOnly: Bool
+    @Bindable var works: WorksStore
+    var onOpenAutomation: ((PlanRoute) -> Void)? = nil
+
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var loadingHistory = false
+    @State private var runningNow = false
+    @State private var togglingPause = false
+    @State private var stopping = false
+    @State private var showStopConfirm = false
+
+    private var watch: Automation {
+        works.plan(deviceId, watchId) ?? fallbackWatch
+    }
+
+    private var canControl: Bool {
+        !readOnly && works.isOnline(deviceId)
+    }
+
+    private var runs: [AutomationRun] {
+        works.runsForPlan(deviceId, watchId)
+    }
+
+    private var pulseRuns: [AutomationRunSummary] {
+        if let recent = watch.recentRuns, !recent.isEmpty {
+            return recent
+        }
+        return Array(runs.prefix(7)).map { run in
+            AutomationRunSummary(
+                runId: run.execution?.runId ?? run.id,
+                targetId: run.targetId,
+                agentId: run.agentId,
+                status: run.status,
+                done: run.done,
+                createdAt: run.createdAt
+            )
+        }
+    }
+
+    private var boundTargetLabel: String {
+        if let target = works.boundSessionTarget(device: deviceId, plan: watch) {
+            return target.isTopic
+                ? L("绑定至当前话题", "Bound to this topic")
+                : L("绑定至当前主对话", "Bound to this main chat")
+        }
+        return L("绑定至当前会话", "Bound to this session")
+    }
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 10.0)) { context in
+            let now = context.date
+            let expired = watch.isExpired(at: now)
+            let scheduleLine = SessionWatchFormatting.scheduleDetailLine(
+                for: watch,
+                notifyPolicy: works.notifyPolicy(of: watch),
+                now: now
+            )
+
+            VStack(spacing: 0) {
+                // Header
+                HStack(alignment: .top, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "dot.radiowaves.left.and.right")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(headerAccentColor)
+                            Text(watch.name)
+                                .font(.system(size: 17, weight: .bold))
+                                .foregroundStyle(LeverTheme.inkPrimary)
+                                .lineLimit(2)
+                        }
+                        Text("\(boundTargetLabel) · \(scheduleLine)")
+                            .font(.system(size: 12))
+                            .foregroundStyle(LeverTheme.inkSecondary)
+                            .monospacedDigit()
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 6)
+                    LiquidGlassIconButton(
+                        systemImage: "xmark",
+                        accessibilityLabel: L("关闭", "Close"),
+                        size: 30,
+                        iconSize: 12
+                    ) {
+                        dismiss()
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 18)
+                .padding(.bottom, 12)
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        // 7-dot pulse overview card
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(L("近 7 次巡检脉搏", "Recent 7-Run Pulse"))
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .foregroundStyle(LeverTheme.inkPrimary)
+                                Text(pulseCaptionText)
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(LeverTheme.inkTertiary)
+                            }
+                            Spacer(minLength: 8)
+                            AutomationPulseDots(runs: pulseRuns)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .background(LeverTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(LeverTheme.hairline, lineWidth: 0.5)
+                        )
+
+                        // Optional preRunHook preview
+                        if let hook = watch.preRunHook, hook.isActive {
+                            VStack(alignment: .leading, spacing: 5) {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "terminal")
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                        .foregroundStyle(LeverTheme.inkSecondary)
+                                    Text(L("前置检查脚本（无变化零 Token 跳过）", "Pre-run Check (Zero-Token Skip)"))
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundStyle(LeverTheme.inkSecondary)
+                                    Spacer(minLength: 4)
+                                    if let sec = hook.timeoutSeconds, sec > 0 {
+                                        Text("\(sec)s")
+                                            .font(.system(size: 10.5).monospacedDigit())
+                                            .foregroundStyle(LeverTheme.inkTertiary)
+                                    }
+                                }
+                                Text(verbatim: hook.trimmedCommand)
+                                    .font(.system(size: 11.5, design: .monospaced))
+                                    .foregroundStyle(LeverTheme.inkPrimary)
+                                    .lineLimit(3)
+                                    .textSelection(.enabled)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 9)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(LeverTheme.surfaceInset, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(LeverTheme.hairline, lineWidth: 0.5)
+                            )
+                        }
+
+                        // Plan-level error banner
+                        if let err = activePlanError {
+                            HStack(alignment: .top, spacing: 8) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(LeverTheme.unreadRed)
+                                    .padding(.top, 1)
+                                Text(err)
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(LeverTheme.unreadRed)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 9)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(LeverTheme.unreadRed.opacity(0.09), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+
+                        // Offline / Read-only notice
+                        if !canControl {
+                            HStack(spacing: 6) {
+                                Image(systemName: works.isOnline(deviceId) ? "lock.fill" : "wifi.slash")
+                                    .font(.system(size: 11))
+                                Text(
+                                    works.isOnline(deviceId)
+                                        ? L("当前设备为只读权限，仅可查看盯盘记录", "Read-only access on this host; watch controls disabled")
+                                        : L("宿主当前离线，正展示本地缓存的盯盘记录", "Host offline; showing cached watch history")
+                                )
+                                .font(.system(size: 11.5))
+                            }
+                            .foregroundStyle(LeverTheme.inkTertiary)
+                            .padding(.horizontal, 2)
+                        }
+
+                        // Run history list
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                Text(L("最近巡检记录", "Recent Checks"))
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(LeverTheme.inkTertiary)
+                                Spacer()
+                                if loadingHistory {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                        .tint(LeverTheme.inkTertiary)
+                                }
+                            }
+
+                            if runs.isEmpty && !loadingHistory {
+                                Text(L("尚未触发巡检，到达下次计划时间或点击「立即巡检」后会在此展示记录。", "No checks yet. Runs will appear here on schedule or after tapping Run Now."))
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(LeverTheme.inkTertiary)
+                                    .padding(.vertical, 14)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            } else {
+                                ForEach(runs.prefix(12)) { run in
+                                    watchRunRow(run)
+                                }
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 16)
+                }
+
+                // Bottom Liquid Glass Action Bar
+                Divider().overlay(LeverTheme.hairline)
+
+                LiquidGlassGroup(spacing: 8) {
+                    HStack(spacing: 8) {
+                        if canControl {
+                            LiquidGlassProminentButton(
+                                title: L("立即巡检", "Run Now"),
+                                systemImage: "play.fill",
+                                size: .sm,
+                                isLoading: runningNow,
+                                fullWidth: true
+                            ) {
+                                triggerRunNow()
+                            }
+                            .disabled(runningNow || togglingPause || stopping)
+
+                            if !expired {
+                                LiquidGlassCapsuleButton(
+                                    title: watch.enabled ? L("暂停", "Pause") : L("恢复", "Resume"),
+                                    systemImage: watch.enabled ? "pause.fill" : "play.fill",
+                                    size: .sm,
+                                    isLoading: togglingPause
+                                ) {
+                                    triggerTogglePause()
+                                }
+                                .disabled(runningNow || togglingPause || stopping)
+                            }
+
+                            LiquidGlassCapsuleButton(
+                                title: L("停止", "Stop"),
+                                systemImage: "stop.fill",
+                                size: .sm,
+                                role: .destructive,
+                                isLoading: stopping
+                            ) {
+                                showStopConfirm = true
+                            }
+                            .disabled(runningNow || togglingPause || stopping)
+                        }
+
+                        if let onOpenAutomation {
+                            LiquidGlassCapsuleButton(
+                                title: L("配置", "Details"),
+                                systemImage: "arrow.up.right",
+                                size: .sm,
+                                fullWidth: !canControl
+                            ) {
+                                let route = PlanRoute(deviceId: deviceId, planId: watch.id)
+                                dismiss()
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                                    onOpenAutomation(route)
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+            }
+            .background(LeverTheme.canvas.ignoresSafeArea())
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+        .task(id: watchId) {
+            guard works.isOnline(deviceId) else { return }
+            loadingHistory = true
+            await works.loadPlanHistory(deviceId, watchId)
+            loadingHistory = false
+        }
+        .alert(L("停止此会话盯盘？", "Stop this session watch?"), isPresented: $showStopConfirm) {
+            Button(L("停止盯盘", "Stop Watch"), role: .destructive) {
+                triggerStop()
+            }
+            Button(L("取消", "Cancel"), role: .cancel) {}
+        } message: {
+            Text(L("将归档「\(watch.name)」并停止后续自动巡检，已有对话记录会保留。", "This archives “\(watch.name)” and stops future checks. Existing chat history will be kept."))
+        }
+    }
+
+    private var activePlanError: String? {
+        if let err = watch.error, !err.isEmpty { return err }
+        if let sErr = watch.sourceError, !sErr.isEmpty { return sErr }
+        return nil
+    }
+
+    private var headerAccentColor: Color {
+        if activePlanError != nil || runs.first?.status == "failed" {
+            return LeverTheme.unreadRed
+        }
+        return watch.enabled ? LeverTheme.runningEmerald : LeverTheme.inkTertiary
+    }
+
+    private var pulseCaptionText: String {
+        if pulseRuns.isEmpty {
+            return L("暂无历史记录", "No history yet")
+        }
+        let ok = pulseRuns.filter { $0.status == "completed" }.count
+        let skipped = pulseRuns.filter { $0.status == "skipped" }.count
+        let failed = pulseRuns.filter { $0.status == "failed" }.count
+        var parts: [String] = []
+        if ok > 0 { parts.append(L("\(ok) 正常", "\(ok) OK")) }
+        if skipped > 0 { parts.append(L("\(skipped) 跳过", "\(skipped) skipped")) }
+        if failed > 0 { parts.append(L("\(failed) 异常", "\(failed) failed")) }
+        return parts.isEmpty ? L("运行中", "Active") : parts.joined(separator: " · ")
+    }
+
+    private func watchRunRow(_ run: AutomationRun) -> some View {
+        let dotColor: Color = {
+            switch run.status {
+            case "failed": return LeverTheme.unreadRed
+            case "waiting_user": return LeverTheme.approvalAmber
+            case "skipped": return LeverTheme.inkTertiary
+            case "running", "starting", "queued": return LeverTheme.syncBlue
+            case "completed": return LeverTheme.runningEmerald
+            default: return LeverTheme.inkTertiary
+            }
+        }()
+        let titleText: String = {
+            switch run.status {
+            case "skipped":
+                return L("无变化跳过（零 Token）", "Skipped · No Change")
+            case "failed":
+                return L("巡检异常", "Check Failed")
+            case "waiting_user":
+                return L("等待确认 / 审批", "Waiting for Approval")
+            case "running", "starting", "queued":
+                return L("正在巡检…", "Checking…")
+            case "completed":
+                let hasSummary = !(run.summary ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                return hasSummary ? L("巡检完成", "Check Completed") : L("静默巡检完成", "Quiet Check Completed")
+            default:
+                return run.status
+            }
+        }()
+        let detailText: String? = {
+            if let err = run.error?.trimmingCharacters(in: .whitespacesAndNewlines), !err.isEmpty {
+                return err
+            }
+            if let summary = run.summary?.trimmingCharacters(in: .whitespacesAndNewlines), !summary.isEmpty {
+                return summary
+            }
+            if run.status == "skipped" {
+                return L("前置检查脚本未触发变化，未调用模型。", "Pre-run hook reported no change; model was not invoked.")
+            }
+            return nil
+        }()
+
+        return HStack(alignment: .top, spacing: 9) {
+            Circle()
+                .fill(dotColor)
+                .frame(width: 7, height: 7)
+                .padding(.top, 5)
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(titleText)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(run.status == "failed" ? LeverTheme.unreadRed : LeverTheme.inkPrimary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Text(LeverDate.compact(run.createdAt))
+                        .font(.system(size: 11).monospacedDigit())
+                        .foregroundStyle(LeverTheme.inkTertiary)
+                }
+                if let detailText {
+                    Text(detailText)
+                        .font(.system(size: 12))
+                        .foregroundStyle(run.status == "failed" ? LeverTheme.unreadRed.opacity(0.9) : LeverTheme.inkSecondary)
+                        .lineLimit(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 9)
+        .background(LeverTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(LeverTheme.hairline, lineWidth: 0.5)
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(run.status == "failed" ? LeverTheme.unreadRed.opacity(0.28) : LeverTheme.hairline, lineWidth: 0.5)
         )
+    }
+
+    private func triggerRunNow() {
+        guard !runningNow else { return }
+        runningNow = true
+        Task {
+            defer { runningNow = false }
+            do {
+                try await works.runNow(deviceId, watch)
+                works.store.showBanner(L("已触发「\(watch.name)」立即巡检", "Triggered check for “\(watch.name)”"))
+                await works.loadPlanHistory(deviceId, watchId)
+            } catch {
+                works.store.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func triggerTogglePause() {
+        guard !togglingPause else { return }
+        let target = watch
+        let nextEnabled = !target.enabled
+        togglingPause = true
+        Task {
+            defer { togglingPause = false }
+            do {
+                try await works.setPlanEnabled(deviceId, target, nextEnabled)
+                works.store.showBanner(nextEnabled ? L("已恢复会话盯盘", "Resumed session watch") : L("已暂停会话盯盘", "Paused session watch"))
+            } catch {
+                works.store.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func triggerStop() {
+        guard !stopping else { return }
+        stopping = true
+        Task {
+            defer { stopping = false }
+            do {
+                try await works.archivePlan(deviceId, watch)
+                works.store.showBanner(L("已停止会话盯盘", "Stopped session watch"))
+                dismiss()
+            } catch {
+                works.store.errorMessage = error.localizedDescription
+            }
+        }
     }
 }
 

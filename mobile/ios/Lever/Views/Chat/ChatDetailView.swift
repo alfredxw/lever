@@ -1061,6 +1061,7 @@ struct ChatDetailView: View {
             RightEdgeDrawerOverlay(
                 controller: drawerController,
                 store: store,
+                works: works,
                 deviceId: route.deviceId,
                 agentId: route.agentId,
                 agentName: agentName,
@@ -1085,6 +1086,7 @@ struct ChatDetailView: View {
                         applyInPlaceAllTopicsSwitch()
                     }
                 },
+                onOpenAutomationPlan: onOpenAutomationPlan,
                 onSelectTopic: { item in
                     persistCurrentDraft(immediate: false)
                     store.prepareTopicForOpen(
@@ -1194,6 +1196,7 @@ struct ChatDetailView: View {
             if !isAllTopicsMode {
                 scheduleDeferredMarkMainSessionRead()
             }
+            consumePendingSharedIntakeIfNeeded()
         }
         .task(id: activeChatTaskKey) {
             let scope = currentScope
@@ -1357,6 +1360,9 @@ struct ChatDetailView: View {
             let batch = items
             pickedPhotos = []
             handlePickedPhotos(batch)
+        }
+        .onChange(of: store.pendingSharedIntake?.id, initial: true) { _, _ in
+            consumePendingSharedIntakeIfNeeded()
         }
         .photosPicker(
             isPresented: $showPhotoPicker,
@@ -1653,6 +1659,7 @@ struct ChatDetailView: View {
         let showFilterStrip = isAllTopicsMode
             && agentTopicsSnap.counts.all > 0
             && (agentTopicsSnap.counts.cleared > 0
+                || agentTopicsSnap.counts.watching > 0
                 || agentTopicsSnap.counts.running > 0
                 || agentTopicsSnap.counts.all >= 4
                 || topicFilter != .all)
@@ -1677,6 +1684,9 @@ struct ChatDetailView: View {
                 },
                 onOpenDrawer: {
                     openDrawer()
+                },
+                onSendTerminalReference: { ref in
+                    appendReference(ref, replacingRange: nil, refocusInline: true)
                 }
             ) {
                 scopeMenuContent
@@ -1687,8 +1697,15 @@ struct ChatDetailView: View {
             }
 
             if isAllTopicsMode,
-               (!agentTopicsSnap.unreadMainChats.isEmpty || !agentTopicsSnap.runningMainChats.isEmpty) {
+               (!agentTopicsSnap.unreadMainChats.isEmpty
+                || !agentTopicsSnap.runningMainChats.isEmpty
+                || !agentTopicsSnap.watchedMainChats.isEmpty) {
                 mainSessionAttentionBar
+            }
+
+            if isAllTopicsMode,
+               let unreadTopic = buriedUnreadTopicInAllTopics {
+                unreadTopicJumpBar(unreadTopic)
             }
 
             if !isAllTopicsMode,
@@ -1818,6 +1835,8 @@ struct ChatDetailView: View {
             meta.append(L("待审批", "Approval"))
         } else if item.mainIsRunning {
             meta.append(L("运行中", "Running"))
+        } else if item.mainHasActiveWatch {
+            meta.append(L("主对话盯盘中", "Main Watch"))
         } else if item.activeTopicCount > 0 {
             meta.append(L("\(item.activeTopicCount) 活跃", "\(item.activeTopicCount) active"))
         }
@@ -1839,10 +1858,14 @@ struct ChatDetailView: View {
         let counts = agentTopicsSnap.counts
         let showFoldToggle = topicFilter == .all && counts.cleared > 0
 
+        let visibleFilterOptions = TopicStatusFilter.allCases.filter { option in
+            option != .watching || counts.watching > 0 || topicFilter == .watching
+        }
+
         return HStack(spacing: 6) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 5) {
-                    ForEach(TopicStatusFilter.allCases) { option in
+                    ForEach(visibleFilterOptions) { option in
                         let selected = topicFilter == option
                         let count = counts.count(for: option)
                         Button {
@@ -1853,6 +1876,11 @@ struct ChatDetailView: View {
                             }
                         } label: {
                             HStack(spacing: 3.5) {
+                                if option == .watching {
+                                    Image(systemName: "dot.radiowaves.left.and.right")
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundStyle(selected ? LeverTheme.surface : LeverTheme.runningEmerald)
+                                }
                                 Text(option.label)
                                     .font(.system(size: 12, weight: selected ? .semibold : .medium))
                                 if count > 0 || option == .all {
@@ -1907,30 +1935,121 @@ struct ChatDetailView: View {
         .padding(.bottom, 4)
     }
 
+    /// Surfaces an unread topic that sits earlier in chronological order (above the newest 2 cards)
+    /// so an older watched topic receiving a new alert never stays hidden off-screen.
+    private var buriedUnreadTopicInAllTopics: TopicSummary? {
+        guard isAllTopicsMode, topicFilter == .all else { return nil }
+        let topicCards = agentTopicsSnap.entries.compactMap { entry -> TopicSummary? in
+            if case .topicCard(let t) = entry { return t }
+            return nil
+        }
+        guard topicCards.count > 2 else { return nil }
+        let tailIds = Set(topicCards.suffix(2).map(\.id))
+        return topicCards.reversed().first { $0.isUnread && !tailIds.contains($0.id) }
+    }
+
+    private func unreadTopicJumpBar(_ topic: TopicSummary) -> some View {
+        let unreadCount = agentTopicsSnap.topics.filter(\.isUnread).count
+        let label = unreadCount > 1
+            ? L("有 \(unreadCount) 个未读话题 · 「\(topic.title)」", "\(unreadCount) unread topics · “\(topic.title)”")
+            : L("较早话题「\(topic.title)」有未读更新", "Unread update in earlier topic “\(topic.title)”")
+        return Button {
+            Haptics.light()
+            dismissKeyboardOnNavigation()
+            persistCurrentDraft(immediate: false)
+            onOpenTopic(TopicRoute(
+                deviceId: route.deviceId,
+                agentId: route.agentId,
+                chatId: topic.chatId,
+                isPrivate: topic.isPrivateChat,
+                topicId: topic.id
+            ))
+        } label: {
+            HStack(spacing: 6) {
+                if topic.hasActiveWatch {
+                    Image(systemName: "dot.radiowaves.left.and.right")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(LeverTheme.unreadRed)
+                } else {
+                    Circle()
+                        .fill(LeverTheme.unreadRed)
+                        .frame(width: 6, height: 6)
+                }
+                Text(label)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(LeverTheme.inkPrimary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Text(L("前往", "Open"))
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(LeverTheme.inkSecondary)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(LeverTheme.inkTertiary)
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 6)
+            .background(LeverTheme.surfaceElevated, in: Capsule())
+            .overlay(
+                Capsule()
+                    .strokeBorder(LeverTheme.hairline, lineWidth: 0.5)
+            )
+            .padding(.horizontal, 14)
+            .padding(.bottom, 4)
+        }
+        .buttonStyle(.plain)
+    }
+
     @ViewBuilder
     private var mainSessionAttentionBar: some View {
         let unread = agentTopicsSnap.unreadMainChats
         let running = agentTopicsSnap.runningMainChats.filter { chat in
             !unread.contains(where: { $0.id == chat.id })
         }
-        let targets = unread + running
+        let watched = agentTopicsSnap.watchedMainChats.filter { chat in
+            !unread.contains(where: { $0.id == chat.id }) && !running.contains(where: { $0.id == chat.id })
+        }
+        let targets = unread + running + watched
         let hasUnread = !unread.isEmpty
         let hasPending = targets.contains { $0.mainPendingCount > 0 }
+        let hasRunning = !running.isEmpty || targets.contains { $0.mainIsRunning }
+        let isWatchOnly = !hasUnread && !hasPending && !hasRunning && !watched.isEmpty
+        let primaryWatchSummary = targets.first?.mainSessionId.flatMap {
+            works?.sessionWatchSummary(device: route.deviceId, sessionId: $0)
+        }
         let labelText: String = {
             if unread.count == 1 {
+                if unread[0].mainHasActiveWatch {
+                    return L("主对话「\(unread[0].title)」有盯盘未读", "Watch alert in Main Chat “\(unread[0].title)”")
+                }
                 return L("主对话「\(unread[0].title)」有未读消息", "Unread messages in Main Chat “\(unread[0].title)”")
             } else if unread.count > 1 {
                 return L("\(unread.count) 个对话有未读主消息", "\(unread.count) Main Chats have unread messages")
-            } else if targets.count == 1 {
-                return hasPending ? L("主对话「\(targets[0].title)」等你审批", "Main Chat “\(targets[0].title)” needs approval") : L("主对话「\(targets[0].title)」运行中", "Main Chat “\(targets[0].title)” is running")
+            } else if !running.isEmpty {
+                if running.count == 1 {
+                    return hasPending ? L("主对话「\(running[0].title)」等你审批", "Main Chat “\(running[0].title)” needs approval") : L("主对话「\(running[0].title)」运行中", "Main Chat “\(running[0].title)” is running")
+                }
+                return hasPending ? L("\(running.count) 个主对话待处理", "\(running.count) Main Chats need attention") : L("\(running.count) 个主对话运行中", "\(running.count) Main Chats running")
+            } else if watched.count == 1 {
+                if let primaryWatchSummary {
+                    let status = SessionWatchFormatting.compactStatusLabel(for: primaryWatchSummary)
+                    return L("主对话「\(watched[0].title)」盯盘中 · \(status)", "Main Chat “\(watched[0].title)” watching · \(status)")
+                }
+                return L("主对话「\(watched[0].title)」正在盯盘", "Main Chat “\(watched[0].title)” has an active watch")
             } else {
-                return hasPending ? L("\(targets.count) 个主对话待处理", "\(targets.count) Main Chats need attention") : L("\(targets.count) 个主对话运行中", "\(targets.count) Main Chats running")
+                return L("\(watched.count) 个主对话正在盯盘", "\(watched.count) Main Chats watching")
             }
         }()
         let pillContent = HStack(spacing: 6) {
-            Circle()
-                .fill(hasPending ? LeverTheme.approvalAmberDot : (hasUnread ? LeverTheme.unreadRed : LeverTheme.runningEmerald))
-                .frame(width: 6, height: 6)
+            if isWatchOnly || (unread.count == 1 && unread[0].mainHasActiveWatch) {
+                Image(systemName: "dot.radiowaves.left.and.right")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(hasUnread ? LeverTheme.unreadRed : (primaryWatchSummary?.hasError == true ? LeverTheme.unreadRed : LeverTheme.runningEmerald))
+            } else {
+                Circle()
+                    .fill(hasPending ? LeverTheme.approvalAmberDot : (hasUnread ? LeverTheme.unreadRed : LeverTheme.runningEmerald))
+                    .frame(width: 6, height: 6)
+            }
             Text(labelText)
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(LeverTheme.inkPrimary)
@@ -2015,6 +2134,10 @@ struct ChatDetailView: View {
                 isSessionCleared: item.isSessionCleared,
                 canRetry: item.canRetry,
                 canEditSent: agentRecord?.archived != true && activeMainRun == nil && store.hasNativeOwner(route.deviceId),
+                automationName: works?.planName(device: route.deviceId, automationId: run.automationId),
+                onOpenAutomation: onOpenAutomationPlan.map { handler in
+                    { aid in handler(PlanRoute(deviceId: route.deviceId, planId: aid)) }
+                },
                 syncTransition: item.syncTransition,
                 lazySteps: item.lazySteps,
                 isLoadingSteps: item.isLoadingSteps,
@@ -2203,6 +2326,7 @@ struct ChatDetailView: View {
             let topicIsPrivate = isAllTopicsMode ? topic.isPrivateChat : currentIsPrivate
             let isPendingTopic = topic.status == "sending" || topicChatId.isEmpty
             let shouldFoldCleared = isAllTopicsMode && topicFilter == .all && store.foldClearedTopics
+            let topicWatchSummary = works?.sessionWatchSummary(device: route.deviceId, sessionId: topic.id)
             InlineTopicCardView(
                 topic: topic,
                 agentName: item.agentName,
@@ -2212,6 +2336,7 @@ struct ChatDetailView: View {
                 store: store,
                 agentSeed: agentSeed,
                 foldedCleared: shouldFoldCleared,
+                watchSummary: topicWatchSummary,
                 onOpen: {
                     guard !isPendingTopic else { return }
                     Haptics.light()
@@ -2247,6 +2372,13 @@ struct ChatDetailView: View {
                         ))
                     } label: {
                         Label(L("打开话题", "Open Topic"), systemImage: "arrow.up.right.square")
+                    }
+                    if let watch = topicWatchSummary?.primaryWatch, let onOpenAutomationPlan {
+                        Button {
+                            onOpenAutomationPlan(PlanRoute(deviceId: route.deviceId, planId: watch.id))
+                        } label: {
+                            Label(L("查看盯盘自动化", "View Watch Automation"), systemImage: "dot.radiowaves.left.and.right")
+                        }
                     }
                     if isAllTopicsMode, !topicChatId.isEmpty {
                         Button {
@@ -2682,8 +2814,17 @@ struct ChatDetailView: View {
                 .padding(.horizontal, 24)
             Button {
                 Haptics.light()
+                let isPrivate = currentIsPrivate
                 Task {
-                    await store.loadChat(deviceId: route.deviceId, chatId: chatId, isPrivate: currentIsPrivate)
+                    await store.retryManualSync(
+                        deviceId: route.deviceId,
+                        load: {
+                            await store.loadChat(deviceId: route.deviceId, chatId: chatId, isPrivate: isPrivate)
+                        },
+                        hasError: {
+                            store.chatLoadError(deviceId: route.deviceId, chatId: chatId, isPrivate: isPrivate) != nil
+                        }
+                    )
                 }
             } label: {
                 Text(L("重新加载", "Reload"))
@@ -2710,8 +2851,17 @@ struct ChatDetailView: View {
             Spacer()
             Button(L("重试", "Retry")) {
                 Haptics.light()
+                let isPrivate = currentIsPrivate
                 Task {
-                    await store.loadChat(deviceId: route.deviceId, chatId: chatId, isPrivate: currentIsPrivate)
+                    await store.retryManualSync(
+                        deviceId: route.deviceId,
+                        load: {
+                            await store.loadChat(deviceId: route.deviceId, chatId: chatId, isPrivate: isPrivate)
+                        },
+                        hasError: {
+                            store.chatLoadError(deviceId: route.deviceId, chatId: chatId, isPrivate: isPrivate) != nil
+                        }
+                    )
                 }
             }
             .font(.system(size: 12, weight: .semibold))
@@ -2791,7 +2941,15 @@ struct ChatDetailView: View {
             Button {
                 Haptics.light()
                 Task {
-                    await store.loadAgentTopics(deviceId: route.deviceId, agentId: route.agentId)
+                    await store.retryManualSync(
+                        deviceId: route.deviceId,
+                        load: {
+                            await store.loadAgentTopics(deviceId: route.deviceId, agentId: route.agentId)
+                        },
+                        hasError: {
+                            store.agentTopicsLoadError(deviceId: route.deviceId, agentId: route.agentId) != nil
+                        }
+                    )
                 }
             } label: {
                 Text(L("重新加载", "Reload"))
@@ -2819,7 +2977,15 @@ struct ChatDetailView: View {
             Button(L("重试", "Retry")) {
                 Haptics.light()
                 Task {
-                    await store.loadAgentTopics(deviceId: route.deviceId, agentId: route.agentId)
+                    await store.retryManualSync(
+                        deviceId: route.deviceId,
+                        load: {
+                            await store.loadAgentTopics(deviceId: route.deviceId, agentId: route.agentId)
+                        },
+                        hasError: {
+                            store.agentTopicsLoadError(deviceId: route.deviceId, agentId: route.agentId) != nil
+                        }
+                    )
                 }
             }
             .font(.system(size: 12, weight: .semibold))
@@ -3662,30 +3828,109 @@ struct ChatDetailView: View {
     }
 
     private func retryDraftAttachment(_ id: UUID) {
-        guard let item = draftAttachments.first(where: { $0.id == id }),
-              let fileURL = item.retryFileURL else { return }
-        let fileSize = item.fileSize
-            ?? ((try? FileManager.default.attributesOfItem(atPath: fileURL.path)[.size] as? NSNumber)?.int64Value ?? 0)
-        if let budgetError = validateAttachmentBudget(adding: fileSize, isImage: item.isImage, excluding: id) {
+        guard let item = draftAttachments.first(where: { $0.id == id }) else { return }
+        if let fileURL = item.retryFileURL {
+            let fileSize = item.fileSize
+                ?? ((try? FileManager.default.attributesOfItem(atPath: fileURL.path)[.size] as? NSNumber)?.int64Value ?? 0)
+            if let budgetError = validateAttachmentBudget(adding: fileSize, isImage: item.isImage, excluding: id) {
+                updateDraftAttachment(id) { $0.error = budgetError }
+                return
+            }
+            updateDraftAttachment(id) {
+                $0.isUploading = true
+                $0.error = nil
+                $0.progress = 0
+            }
+            startFileAttachmentUpload(
+                draftId: id,
+                fileName: item.fileName,
+                fileURL: fileURL,
+                fileSize: fileSize,
+                isImage: item.isImage,
+                isVideo: item.isVideo,
+                targetChatId: effectiveSendChatId,
+                targetAgentId: route.agentId,
+                originDraftKey: activeDraftKey
+            )
+            return
+        }
+        guard item.isImage, let previewData = item.localPreviewData, !previewData.isEmpty else { return }
+        let byteSize = Int64(previewData.count)
+        if byteSize > AttachmentLimits.maxImageBytes {
+            updateDraftAttachment(id) { $0.error = L("图片超过 5 MB 限制", "Image exceeds 5 MB limit") }
+            return
+        }
+        if let budgetError = validateAttachmentBudget(adding: byteSize, isImage: true, excluding: id) {
             updateDraftAttachment(id) { $0.error = budgetError }
             return
         }
+        let fileName = item.fileName
+        let devId = route.deviceId
+        let targetChatId = effectiveSendChatId
+        let targetAgentId = route.agentId
+        let originDraftKey = activeDraftKey
         updateDraftAttachment(id) {
             $0.isUploading = true
             $0.error = nil
-            $0.progress = 0
+            $0.progress = nil
         }
-        startFileAttachmentUpload(
-            draftId: id,
-            fileName: item.fileName,
-            fileURL: fileURL,
-            fileSize: fileSize,
-            isImage: item.isImage,
-            isVideo: item.isVideo,
-            targetChatId: effectiveSendChatId,
-            targetAgentId: route.agentId,
-            originDraftKey: activeDraftKey
-        )
+        let task = Task {
+            defer { attachmentUploadTasks.removeValue(forKey: id) }
+            do {
+                let ref = try await store.uploadAttachment(
+                    deviceId: devId,
+                    chatId: targetChatId,
+                    agentId: targetAgentId,
+                    fileName: fileName,
+                    data: previewData
+                )
+                let persisted = PersistedDraftAttachment(
+                    id: id,
+                    fileName: fileName,
+                    isImage: true,
+                    uploaded: ref
+                )
+                if isVisible && activeDraftKey == originDraftKey {
+                    if draftAttachments.contains(where: { $0.id == id }) {
+                        let cached = store.media.storeAttachment(
+                            data: previewData,
+                            space: store.activeSpace?.id,
+                            device: devId,
+                            id: ref.id
+                        )
+                        updateDraftAttachment(id) {
+                            $0.uploaded = ref
+                            $0.isUploading = false
+                            $0.fileSize = ref.size ?? byteSize
+                            if cached {
+                                $0.localPreviewData = nil
+                            }
+                        }
+                        persistCurrentDraft(immediate: true)
+                    } else {
+                        await store.deleteAttachment(deviceId: devId, attachmentId: ref.id)
+                    }
+                } else {
+                    store.media.storeAttachment(
+                        data: previewData,
+                        space: store.activeSpace?.id,
+                        device: devId,
+                        id: ref.id
+                    )
+                    store.appendUploadedAttachmentToDraft(persisted, forKey: originDraftKey, isChatComposer: true)
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                if activeDraftKey == originDraftKey {
+                    updateDraftAttachment(id) {
+                        $0.isUploading = false
+                        $0.error = error.localizedDescription
+                    }
+                }
+            }
+        }
+        attachmentUploadTasks[id] = task
     }
 
     private func handlePickedPhotos(_ items: [PhotosPickerItem]) {
@@ -3942,6 +4187,276 @@ struct ChatDetailView: View {
         if let idx = draftAttachments.firstIndex(where: { $0.id == id }) {
             mutate(&draftAttachments[idx])
         }
+    }
+
+    private func consumePendingSharedIntakeIfNeeded() {
+        guard let intake = store.pendingSharedIntake,
+              intake.deviceId == route.deviceId,
+              intake.agentId == route.agentId else {
+            return
+        }
+        store.pendingSharedIntake = nil
+        ingestSharedIntake(intake)
+    }
+
+    private func ingestSharedIntake(_ intake: PendingSharedIntake) {
+        if editingQueuedRun != nil {
+            cancelEditingQueuedRun()
+        }
+
+        let cleanText = (intake.sharedText ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        var addedText = false
+        if !cleanText.isEmpty {
+            if composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                composerText = cleanText
+            } else {
+                composerText += "\n\n" + cleanText
+            }
+            addedText = true
+            persistCurrentDraft(immediate: true)
+        }
+
+        let targetChatId = effectiveSendChatId
+        let targetAgentId = route.agentId
+        let originDraftKey = activeDraftKey
+        let devId = route.deviceId
+
+        let availableSlots = max(0, AttachmentLimits.maxCount - draftAttachments.count)
+        let accepted = Array(intake.items.prefix(availableSlots))
+        let skippedByCapacity = intake.items.count - accepted.count
+
+        if accepted.isEmpty {
+            LeverSharedInboxStore.deleteBatch(id: intake.batchId)
+            if skippedByCapacity > 0 {
+                store.showBanner(
+                    L(
+                        "当前输入框已有 \(AttachmentLimits.maxCount) 个附件，无法继续添加",
+                        "Composer already has \(AttachmentLimits.maxCount) attachments"
+                    ),
+                    actionLabel: nil,
+                    tone: .info,
+                    action: nil
+                )
+            } else if addedText {
+                store.showBanner(L("已带入分享内容到输入框", "Added shared content to composer"))
+            }
+            return
+        }
+
+        let batchId = intake.batchId
+        var remainingReads = accepted.count
+        let markOneReadFinished: @MainActor () -> Void = {
+            remainingReads -= 1
+            if remainingReads <= 0 {
+                LeverSharedInboxStore.deleteBatch(id: batchId)
+            }
+        }
+
+        for (idx, item) in accepted.enumerated() {
+            guard let sourceURL = LeverSharedInboxStore.fileURL(batchId: batchId, storedFileName: item.storedFileName) else {
+                markOneReadFinished()
+                continue
+            }
+            let draftId = UUID()
+            draftAttachments.append(DraftAttachmentItem(
+                id: draftId,
+                fileName: item.fileName,
+                isImage: item.isImage,
+                thumbnail: nil,
+                uploaded: nil,
+                isUploading: true,
+                error: nil,
+                isVideo: item.isVideo,
+                fileSize: item.fileSize
+            ))
+
+            if item.isImage {
+                let task = Task {
+                    defer { attachmentUploadTasks.removeValue(forKey: draftId) }
+                    let prepared = await ComposerMediaHelper.prepareImageFile(
+                        url: sourceURL,
+                        preferredName: item.fileName,
+                        index: idx + 1
+                    )
+                    markOneReadFinished()
+                    guard !Task.isCancelled else { return }
+                    guard let prepared else {
+                        if activeDraftKey == originDraftKey {
+                            updateDraftAttachment(draftId) {
+                                $0.isUploading = false
+                                $0.error = L("读取图片失败", "Failed to read image")
+                            }
+                        }
+                        return
+                    }
+                    let byteSize = Int64(prepared.data.count)
+                    if byteSize > AttachmentLimits.maxImageBytes {
+                        if activeDraftKey == originDraftKey {
+                            updateDraftAttachment(draftId) {
+                                $0.thumbnail = prepared.thumbnail
+                                $0.fileName = prepared.fileName
+                                $0.localPreviewData = prepared.data
+                                $0.isUploading = false
+                                $0.error = L("图片超过 5 MB 限制", "Image exceeds 5 MB limit")
+                            }
+                        }
+                        return
+                    }
+                    if activeDraftKey == originDraftKey {
+                        if let budgetError = validateAttachmentBudget(adding: byteSize, isImage: true, excluding: draftId) {
+                            updateDraftAttachment(draftId) {
+                                $0.thumbnail = prepared.thumbnail
+                                $0.fileName = prepared.fileName
+                                $0.localPreviewData = prepared.data
+                                $0.isUploading = false
+                                $0.error = budgetError
+                            }
+                            return
+                        }
+                        updateDraftAttachment(draftId) {
+                            $0.thumbnail = prepared.thumbnail
+                            $0.fileName = prepared.fileName
+                            $0.fileSize = byteSize
+                            $0.localPreviewData = prepared.data
+                        }
+                    }
+                    do {
+                        let ref = try await store.uploadAttachment(
+                            deviceId: devId,
+                            chatId: targetChatId,
+                            agentId: targetAgentId,
+                            fileName: prepared.fileName,
+                            data: prepared.data
+                        )
+                        let persisted = PersistedDraftAttachment(
+                            id: draftId,
+                            fileName: prepared.fileName,
+                            isImage: true,
+                            uploaded: ref
+                        )
+                        if isVisible && activeDraftKey == originDraftKey {
+                            if draftAttachments.contains(where: { $0.id == draftId }) {
+                                let cached = store.media.storeAttachment(
+                                    data: prepared.data,
+                                    space: store.activeSpace?.id,
+                                    device: devId,
+                                    id: ref.id
+                                )
+                                updateDraftAttachment(draftId) {
+                                    $0.uploaded = ref
+                                    $0.isUploading = false
+                                    $0.fileSize = ref.size ?? byteSize
+                                    if cached {
+                                        $0.localPreviewData = nil
+                                    }
+                                }
+                                persistCurrentDraft(immediate: true)
+                            } else {
+                                await store.deleteAttachment(deviceId: devId, attachmentId: ref.id)
+                            }
+                        } else {
+                            store.media.storeAttachment(
+                                data: prepared.data,
+                                space: store.activeSpace?.id,
+                                device: devId,
+                                id: ref.id
+                            )
+                            store.appendUploadedAttachmentToDraft(persisted, forKey: originDraftKey, isChatComposer: true)
+                        }
+                    } catch is CancellationError {
+                        return
+                    } catch {
+                        if activeDraftKey == originDraftKey {
+                            updateDraftAttachment(draftId) {
+                                $0.isUploading = false
+                                $0.error = error.localizedDescription
+                            }
+                        }
+                    }
+                }
+                attachmentUploadTasks[draftId] = task
+            } else {
+                let task = Task {
+                    var readAccounted = false
+                    let finishReadOnce = {
+                        if !readAccounted {
+                            readAccounted = true
+                            markOneReadFinished()
+                        }
+                    }
+                    do {
+                        let prepared = try await ComposerMediaHelper.prepareFileURL(url: sourceURL)
+                        finishReadOnce()
+                        try Task.checkCancellation()
+                        if activeDraftKey == originDraftKey {
+                            if !draftAttachments.contains(where: { $0.id == draftId }) {
+                                ComposerMediaHelper.cleanupTempFile(prepared.fileURL)
+                                attachmentUploadTasks.removeValue(forKey: draftId)
+                                return
+                            }
+                            if let budgetError = validateAttachmentBudget(adding: prepared.fileSize, isImage: prepared.isImage, excluding: draftId) {
+                                ComposerMediaHelper.cleanupTempFile(prepared.fileURL)
+                                updateDraftAttachment(draftId) {
+                                    $0.fileName = item.fileName
+                                    $0.thumbnail = prepared.thumbnail
+                                    $0.isUploading = false
+                                    $0.error = budgetError
+                                }
+                                attachmentUploadTasks.removeValue(forKey: draftId)
+                                return
+                            }
+                            updateDraftAttachment(draftId) {
+                                $0.fileName = item.fileName
+                                $0.thumbnail = prepared.thumbnail
+                                $0.isVideo = prepared.isVideo || item.isVideo
+                                $0.fileSize = prepared.fileSize
+                                $0.progress = 0
+                            }
+                        }
+                        startFileAttachmentUpload(
+                            draftId: draftId,
+                            fileName: item.fileName,
+                            fileURL: prepared.fileURL,
+                            fileSize: prepared.fileSize,
+                            isImage: prepared.isImage,
+                            isVideo: prepared.isVideo || item.isVideo,
+                            targetChatId: targetChatId,
+                            targetAgentId: targetAgentId,
+                            originDraftKey: originDraftKey
+                        )
+                    } catch is CancellationError {
+                        finishReadOnce()
+                        attachmentUploadTasks.removeValue(forKey: draftId)
+                    } catch {
+                        finishReadOnce()
+                        attachmentUploadTasks.removeValue(forKey: draftId)
+                        if activeDraftKey == originDraftKey {
+                            updateDraftAttachment(draftId) {
+                                $0.isUploading = false
+                                $0.error = error.localizedDescription
+                            }
+                        }
+                    }
+                }
+                attachmentUploadTasks[draftId] = task
+            }
+        }
+
+        let allImages = accepted.allSatisfy(\.isImage)
+        let count = accepted.count
+        let baseMessage: String = allImages
+            ? L("已带入 \(count) 张图片到输入框", count == 1 ? "Added 1 image to composer" : "Added \(count) images to composer")
+            : L("已带入 \(count) 个附件到输入框", count == 1 ? "Added 1 attachment to composer" : "Added \(count) attachments to composer")
+        let isOffline = store.hostDevices.first(where: { $0.id == route.deviceId })?.online == false
+        let suffix: String
+        if skippedByCapacity > 0 || intake.truncatedCount > 0 {
+            suffix = L("（单次最多 \(AttachmentLimits.maxCount) 个附件）", " (max \(AttachmentLimits.maxCount) attachments)")
+        } else if isOffline {
+            suffix = L("（设备当前离线）", " (device offline)")
+        } else {
+            suffix = ""
+        }
+        store.showBanner(baseMessage + suffix)
     }
 
     private func reconcileArrivalState() {

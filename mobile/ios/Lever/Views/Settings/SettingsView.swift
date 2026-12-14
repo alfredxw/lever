@@ -19,7 +19,14 @@ struct SettingsView: View {
     @State private var pairAnother = false
     @State private var reconnectTarget: DeviceInfo?
     @State private var unpairTarget: String?
-    @State private var cloudRelaySummary: String = ""
+    @State private var cloudStatus: MobileCloudStatus?
+    @State private var relayStatus: MobileRelayConfigStatus?
+    @State private var showQuickScanner = false
+    @State private var pendingWebQRLink: String?
+    @State private var pendingWebQRName: String = ""
+    @State private var pendingWebQRIsWeb: Bool = true
+    @State private var scanBannerMessage: String?
+    @State private var scanErrorMessage: String?
 
     private var isPushOn: Bool {
         store.pushSettings.enabled || store.coreStatus.pushEnabled == true
@@ -90,12 +97,53 @@ struct SettingsView: View {
 
     var body: some View {
         List {
-            // Lever Cloud & Self-Hosted Blind Relay
-            Section(L("云端与盲中继", "Cloud & Blind Relay")) {
-                SettingsNavigationRow(
-                    icon: "icloud",
-                    title: L("Lever Cloud 与盲中继", "Lever Cloud & Relay"),
-                    summary: cloudRelaySummary.isEmpty ? L("未配置", "Not configured") : cloudRelaySummary
+            if let banner = scanBannerMessage, !banner.isEmpty {
+                Section {
+                    HStack(spacing: 8) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(LeverTheme.runningEmerald)
+                        Text(banner)
+                            .font(.system(size: 13.5))
+                            .foregroundStyle(LeverTheme.inkPrimary)
+                        Spacer()
+                        Button {
+                            scanBannerMessage = nil
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(LeverTheme.inkTertiary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            if let err = scanErrorMessage, !err.isEmpty {
+                Section {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.circle.fill")
+                            .foregroundStyle(LeverTheme.unreadRed)
+                        Text(err)
+                            .font(.system(size: 13.5))
+                            .foregroundStyle(LeverTheme.unreadRed)
+                        Spacer()
+                        Button {
+                            scanErrorMessage = nil
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(LeverTheme.inkTertiary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            // Scheme A: Lever Cloud Identity Card (Apple Settings Profile Card style)
+            Section {
+                MeAccountIdentityCard(
+                    cloud: cloudStatus,
+                    relay: relayStatus
                 ) {
                     onOpenSettings(.cloudRelay)
                 }
@@ -325,10 +373,18 @@ struct SettingsView: View {
         .background(LeverTheme.canvas)
         .safeAreaInset(edge: .top, spacing: 0) {
             HStack(alignment: .center) {
-                Text(L("设置", "Settings"))
+                Text(L("我", "Me"))
                     .font(.system(size: 27, weight: .bold))
                     .foregroundStyle(LeverTheme.inkPrimary)
                 Spacer()
+                LiquidGlassIconButton(
+                    systemImage: "qrcode.viewfinder",
+                    accessibilityLabel: L("扫一扫", "Scan QR Code"),
+                    size: 36
+                ) {
+                    scanErrorMessage = nil
+                    showQuickScanner = true
+                }
             }
             .padding(.horizontal, 16)
             .padding(.top, 8)
@@ -343,11 +399,61 @@ struct SettingsView: View {
             await refreshDiagnostics()
             await refreshCloudRelaySummary()
         }
+        .onAppear {
+            Task { await refreshCloudRelaySummary() }
+        }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
             Task {
                 await refreshDiagnostics()
                 await refreshCloudRelaySummary()
             }
+        }
+        .sheet(isPresented: $showQuickScanner) {
+            QRScannerSheet(
+                title: L("扫一扫", "Scan QR Code"),
+                hint: cloudStatus?.signedIn == true
+                    ? L("对准网页登录、新设备添加或电脑配对二维码", "Align a web login, device invite, or pairing QR code")
+                    : L("对准已有设备的添加二维码或电脑配对二维码", "Align a cloud invite QR or computer pairing QR code"),
+                validator: { raw in
+                    Self.parseWebQR(from: raw) != nil
+                        || Self.isCloudInviteQR(raw)
+                        || LeverBridge.shared.isValidPairLink(raw)
+                }
+            ) { scanned in
+                showQuickScanner = false
+                handleQuickScannedQR(scanned)
+            }
+        }
+        .alert(
+            pendingWebQRIsWeb
+                ? L("批准临时网页登录？", "Approve Temporary Web Login?")
+                : L("批准新设备登录并背书？", "Approve New Device Login?"),
+            isPresented: Binding(
+                get: { pendingWebQRLink != nil },
+                set: { if !$0 { pendingWebQRLink = nil } }
+            )
+        ) {
+            Button(L("取消", "Cancel"), role: .cancel) { pendingWebQRLink = nil }
+            Button(pendingWebQRIsWeb ? L("批准（7 天有效）", "Approve (7 days)") : L("批准并背书", "Approve & Endorse")) {
+                if let link = pendingWebQRLink {
+                    let isWeb = pendingWebQRIsWeb
+                    let name = pendingWebQRName
+                    pendingWebQRLink = nil
+                    Task { await approveWebQR(link, deviceName: name, isWeb: isWeb) }
+                }
+            }
+        } message: {
+            Text(
+                pendingWebQRIsWeb
+                    ? L(
+                        "将为「\(pendingWebQRName)」签发 7 天自动过期的临时端到端访问权限，期间可随时在云端设备列表中撤销。",
+                        "Grants 7-day auto-expiring E2EE access to \"\(pendingWebQRName)\". You can revoke it anytime from Cloud Devices."
+                    )
+                    : L(
+                        "将允许「\(pendingWebQRName)」登录你的 Lever Cloud 账号并自动签发端到端背书。",
+                        "Signs \"\(pendingWebQRName)\" into your Lever Cloud account with E2EE endorsement."
+                    )
+            )
         }
         .sheet(isPresented: $pairAnother) {
             PairingView(store: store)
@@ -396,21 +502,87 @@ struct SettingsView: View {
 
     @MainActor
     private func refreshCloudRelaySummary() async {
-        let cloud: MobileCloudStatus? = try? await LeverBridge.shared.request("GET", path: "/native/cloud/status")
-        let relay: MobileRelayConfigStatus? = try? await LeverBridge.shared.request("GET", path: "/native/relay/config")
-        if let cloud, cloud.signedIn {
-            if let email = cloud.email, !email.isEmpty {
-                cloudRelaySummary = cloud.endorsed
-                    ? email
-                    : L("\(email) · 待背书", "\(email) · Pending")
-            } else {
-                cloudRelaySummary = L("已登录 Lever Cloud", "Signed in to Cloud")
-            }
-        } else if relay?.enabled == true {
-            cloudRelaySummary = L("已启用独立盲中继", "Standalone Relay On")
-        } else {
-            cloudRelaySummary = ""
+        cloudStatus = try? await LeverBridge.shared.request("GET", path: "/native/cloud/status")
+        relayStatus = try? await LeverBridge.shared.request("GET", path: "/native/relay/config")
+    }
+
+    private func handleQuickScannedQR(_ raw: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        scanErrorMessage = nil
+        scanBannerMessage = nil
+        if let parsed = Self.parseWebQR(from: trimmed) {
+            pendingWebQRLink = trimmed
+            pendingWebQRName = parsed.name
+            pendingWebQRIsWeb = parsed.isWeb
+            return
         }
+        if Self.isCloudInviteQR(trimmed) {
+            Task {
+                do {
+                    try await LeverBridge.shared.requestVoid("POST", path: "/native/cloud/invite/join", body: ["qrLink": trimmed])
+                    Haptics.success()
+                    await refreshCloudRelaySummary()
+                    await store.refreshAll(silent: false, forceReconnect: true)
+                    scanBannerMessage = L("已通过邀请二维码加入 Lever Cloud 并完成背书", "Joined Lever Cloud and endorsed via invite QR")
+                } catch {
+                    scanErrorMessage = error.localizedDescription
+                }
+            }
+            return
+        }
+        Task {
+            await store.pair(link: trimmed)
+            if let err = store.errorMessage, !err.isEmpty {
+                scanErrorMessage = err
+            } else {
+                Haptics.success()
+                scanBannerMessage = L("已配对新设备", "Paired new device")
+            }
+        }
+    }
+
+    @MainActor
+    private func approveWebQR(_ link: String, deviceName: String, isWeb: Bool) async {
+        do {
+            try await LeverBridge.shared.requestVoid("POST", path: "/native/cloud/web-qr/approve", body: ["qrLink": link])
+            Haptics.success()
+            scanBannerMessage = isWeb
+                ? L("已批准「\(deviceName)」临时登录（7 天自动过期）", "Approved \"\(deviceName)\" (7 days)")
+                : L("已批准「\(deviceName)」登录并完成端到端背书", "Approved & endorsed \"\(deviceName)\"")
+            await refreshCloudRelaySummary()
+        } catch {
+            scanErrorMessage = error.localizedDescription
+        }
+    }
+
+    private static func isCloudInviteQR(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let comps = URLComponents(string: trimmed),
+              comps.scheme?.lowercased() == "leverdevice",
+              comps.host?.lowercased() == "cloud-invite" else {
+            return false
+        }
+        return true
+    }
+
+    private static func parseWebQR(from raw: String) -> (name: String, isWeb: Bool)? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let comps = URLComponents(string: trimmed),
+              comps.scheme?.lowercased() == "leverdevice",
+              comps.host?.lowercased() == "web-auth" else {
+            return nil
+        }
+        let items = comps.queryItems ?? []
+        guard let id = items.first(where: { $0.name == "id" })?.value, !id.isEmpty,
+              let dev = items.first(where: { $0.name == "dev" })?.value, !dev.isEmpty,
+              let pub = items.first(where: { $0.name == "pub" })?.value, !pub.isEmpty else {
+            return nil
+        }
+        let plat = items.first(where: { $0.name == "plat" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let isWeb = plat.isEmpty || plat == "web_ephemeral"
+        let name = items.first(where: { $0.name == "name" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedName = (name?.isEmpty == false) ? name! : (isWeb ? "Web Browser" : "Lever")
+        return (resolvedName, isWeb)
     }
 
     private var activeChannelSummary: String {
@@ -493,6 +665,181 @@ struct SettingsView: View {
         let f = DateFormatter()
         f.dateFormat = "HH:mm:ss"
         return L("已同步 \(f.string(from: ts))", "Synced \(f.string(from: ts))")
+    }
+}
+
+private struct MeAccountIdentityCard: View {
+    let cloud: MobileCloudStatus?
+    let relay: MobileRelayConfigStatus?
+    let action: () -> Void
+
+    private var isSignedIn: Bool {
+        cloud?.signedIn == true
+    }
+
+    private var emailText: String {
+        cloud?.email?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    private var handleText: String {
+        guard !emailText.isEmpty else { return "Lever Cloud" }
+        if let at = emailText.firstIndex(of: "@"), at > emailText.startIndex {
+            return String(emailText[..<at])
+        }
+        return emailText
+    }
+
+    private var initialGlyph: String {
+        guard let first = handleText.first else { return "L" }
+        return String(first).uppercased()
+    }
+
+    private var planLabel: String? {
+        guard let raw = cloud?.entitlements?.plan?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else { return nil }
+        return raw.uppercased()
+    }
+
+    private var activeDeviceCount: Int {
+        (cloud?.devices ?? []).filter { ($0.revokedAt ?? "").isEmpty }.count
+    }
+
+    private var signedInMetaText: String {
+        guard let cloud, cloud.signedIn else { return "" }
+        if !cloud.endorsed {
+            return L("等待已有设备批准背书", "Waiting for device endorsement")
+        }
+        var parts: [String] = [L("在线", "Online")]
+        if activeDeviceCount > 0 {
+            parts.append(L("\(activeDeviceCount) 台设备", "\(activeDeviceCount) devices"))
+        } else {
+            parts.append(cloud.isRoot ? L("根设备", "Root") : L("已背书", "Endorsed"))
+        }
+        if let ent = cloud.entitlements, let cap = ent.monthlyRelayBytes, cap > 0 {
+            let used = max(0, (ent.usedBytesIn ?? 0) + (ent.usedBytesOut ?? 0))
+            parts.append("\(Self.formatCompactBytes(used)) / \(Self.formatCompactBytes(cap))")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private var signedOutSubtitle: String {
+        if relay?.enabled == true {
+            return L("已启用独立盲中继 · 点击管理", "Standalone Relay On · Manage")
+        }
+        return L("跨网端到端直连名下电脑与推送", "Zero-QR E2EE discovery & encrypted push")
+    }
+
+    private static func formatCompactBytes(_ bytes: Int64) -> String {
+        let f = ByteCountFormatter()
+        f.countStyle = .binary
+        return f.string(fromByteCount: max(0, bytes))
+    }
+
+    var body: some View {
+        Button {
+            Haptics.light()
+            action()
+        } label: {
+            HStack(spacing: 12) {
+                avatarView
+
+                VStack(alignment: .leading, spacing: 2.5) {
+                    if isSignedIn {
+                        HStack(spacing: 6) {
+                            Text(handleText)
+                                .font(.system(size: 16.5, weight: .semibold))
+                                .foregroundStyle(LeverTheme.inkPrimary)
+                                .lineLimit(1)
+
+                            if let planLabel {
+                                Text(planLabel)
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .tracking(0.3)
+                                    .foregroundStyle(LeverTheme.inkPrimary)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(LeverTheme.surfacePill)
+                                    .clipShape(Capsule())
+                            }
+                        }
+
+                        if !emailText.isEmpty && emailText != handleText {
+                            Text(emailText)
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(LeverTheme.inkSecondary)
+                                .lineLimit(1)
+                        }
+
+                        Text(signedInMetaText)
+                            .font(.system(size: 11.5, weight: cloud?.endorsed == true ? .regular : .medium))
+                            .monospacedDigit()
+                            .foregroundStyle(cloud?.endorsed == true ? LeverTheme.inkTertiary : LeverTheme.approvalAmber)
+                            .lineLimit(1)
+                            .padding(.top, 1)
+                    } else {
+                        Text(L("登录 Lever Cloud", "Sign in to Lever Cloud"))
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(LeverTheme.inkPrimary)
+                            .lineLimit(1)
+
+                        Text(signedOutSubtitle)
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(LeverTheme.inkSecondary)
+                            .lineLimit(1)
+                    }
+                }
+
+                Spacer(minLength: 6)
+
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(LeverTheme.inkTertiary)
+            }
+            .padding(.vertical, 4)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private var avatarView: some View {
+        if isSignedIn {
+            ZStack(alignment: .bottomTrailing) {
+                Circle()
+                    .fill(LeverTheme.inkPrimary)
+                    .frame(width: 48, height: 48)
+                    .overlay {
+                        Text(initialGlyph)
+                            .font(.system(size: 19, weight: .semibold))
+                            .foregroundStyle(LeverTheme.surface)
+                    }
+
+                Circle()
+                    .fill(cloud?.endorsed == true ? LeverTheme.runningEmerald : LeverTheme.approvalAmber)
+                    .frame(width: 13, height: 13)
+                    .overlay(
+                        Circle()
+                            .strokeBorder(LeverTheme.surface, lineWidth: 2.5)
+                    )
+                    .offset(x: 1, y: 1)
+            }
+        } else {
+            Circle()
+                .fill(LeverTheme.surfaceInset)
+                .frame(width: 48, height: 48)
+                .overlay(
+                    Circle()
+                        .strokeBorder(
+                            LeverTheme.hairlineStrong,
+                            style: StrokeStyle(lineWidth: 1.25, dash: [4, 3])
+                        )
+                )
+                .overlay {
+                    Image(systemName: "icloud")
+                        .font(.system(size: 19, weight: .medium))
+                        .foregroundStyle(LeverTheme.inkSecondary)
+                }
+        }
     }
 }
 
@@ -774,7 +1121,11 @@ struct DirectReconnectSheet: View {
                 QRScannerSheet(
                     title: L("扫描地址码", "Scan Address QR"),
                     hint: L("对准电脑端「设置 → 远程与设备 → 地址码」", "Point at Desktop Settings → Remote & Devices → Address QR"),
-                    unavailableHint: L("请返回上一页直接输入电脑端显示的局域网 IP", "Go back and enter the LAN IP shown on Desktop")
+                    unavailableHint: L("请返回上一页直接输入电脑端显示的局域网 IP", "Go back and enter the LAN IP shown on Desktop"),
+                    validator: { raw in
+                        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                        return lower.hasPrefix("leverdevice://addr?") || LeverBridge.shared.isValidPairLink(raw)
+                    }
                 ) { scanned in
                     showScanner = false
                     Task { await connect(using: scanned) }

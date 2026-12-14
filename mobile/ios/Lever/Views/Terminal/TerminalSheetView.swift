@@ -4,9 +4,12 @@ import SwiftUI
 struct TerminalSheetView: View {
     let device, agent: String
     let session: String?
+    var onSendToChat: ((MessageReference) -> Void)? = nil
     @State private var client = RemoteTerminalClient()
     @State private var bootstrapped = false
     @State private var attempt = 0
+    @State private var capturingSnapshot = false
+    @State private var snapshotNotice: String?
     @State private var presentedWebURL: PresentedWebURL?
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scene
@@ -52,6 +55,23 @@ struct TerminalSheetView: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(L("关闭", "Close")) { dismiss() }
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    if let onSendToChat {
+                        Button {
+                            Haptics.light()
+                            captureAndSend(onSendToChat)
+                        } label: {
+                            if capturingSnapshot {
+                                ProgressView()
+                                    .controlSize(.small)
+                            } else {
+                                Image(systemName: "text.badge.plus")
+                            }
+                        }
+                        .disabled(capturingSnapshot)
+                        .accessibilityLabel(L("发送输出到对话", "Send output to chat"))
+                    }
                 }
                 ToolbarItem(placement: .primaryAction) {
                     Menu {
@@ -109,8 +129,44 @@ struct TerminalSheetView: View {
                     Task { _ = await client.refreshTerminals(device: device, agent: agent, session: session) }
                 }
             }
+            .alert(L("终端输出", "Terminal Output"), isPresented: Binding(get: { snapshotNotice != nil }, set: { if !$0 { snapshotNotice = nil } })) {
+                Button(L("好", "OK")) {}
+            } message: {
+                Text(snapshotNotice ?? "")
+            }
         }
         .inAppWebSheet(url: $presentedWebURL)
+    }
+
+    private func captureAndSend(_ deliver: @escaping (MessageReference) -> Void) {
+        if let selected = client.selectedText() {
+            let cwd = client.terminals.first(where: { $0.id == client.terminalId })?.cwd
+            if let ref = client.buildTerminalReference(text: selected, cwd: cwd) {
+                deliver(ref)
+                dismiss()
+                return
+            }
+        }
+        guard !capturingSnapshot else { return }
+        capturingSnapshot = true
+        Task {
+            defer { capturingSnapshot = false }
+            do {
+                let snap = try await client.fetchSnapshot(device: device, agent: agent, session: session, lines: 80)
+                if snap.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    snapshotNotice = snap.altScreen == true
+                        ? L("当前处于全屏交互界面，请先划选需要的文本再发送", "Terminal is in full-screen mode. Select the lines you want to send.")
+                        : L("当前终端暂无可发送的输出", "No terminal output to send yet.")
+                    return
+                }
+                if let ref = client.buildTerminalReference(from: snap) {
+                    deliver(ref)
+                    dismiss()
+                }
+            } catch {
+                snapshotNotice = error.localizedDescription
+            }
+        }
     }
     private struct Connection: Hashable {
         let bootstrapped: Bool

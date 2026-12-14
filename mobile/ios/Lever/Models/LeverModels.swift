@@ -453,8 +453,19 @@ struct TransferProgressEvent: Codable, Sendable {
     let total: Int64
 }
 
+struct TerminalSnippet: Codable, Sendable, Equatable, Hashable {
+    var terminalId: String? = nil
+    var cwd: String? = nil
+    var command: String? = nil
+    var exitCode: Int? = nil
+    let text: String
+    var lines: Int? = nil
+    var truncated: Bool? = nil
+    var sensitiveHint: Bool? = nil
+}
+
 struct MessageReference: Codable, Sendable, Equatable, Hashable, Identifiable {
-    let kind: String // "topic" | "chat" | "agent" | "skill"
+    let kind: String // "topic" | "chat" | "agent" | "skill" | "terminalOutput"
     let name: String
     let refId: String?
     let path: String?
@@ -465,17 +476,28 @@ struct MessageReference: Codable, Sendable, Equatable, Hashable, Identifiable {
     let end: Int?
     var deviceId: String? = nil
     var deviceName: String? = nil
+    var terminal: TerminalSnippet? = nil
 
     enum CodingKeys: String, CodingKey {
-        case kind, name, path, provider, description, argumentHint, start, end, deviceId, deviceName
+        case kind, name, path, provider, description, argumentHint, start, end, deviceId, deviceName, terminal
         case refId = "id"
     }
 
     var id: String {
+        if kind == "terminalOutput" {
+            return "\(kind):\(terminal?.terminalId ?? name):\(textHash)"
+        }
         if let dev = deviceId, !dev.isEmpty {
             return "\(kind):\(dev):\(refId ?? path ?? name)"
         }
         return "\(kind):\(refId ?? path ?? name)"
+    }
+
+    private var textHash: Int {
+        var hasher = Hasher()
+        hasher.combine(name)
+        hasher.combine(terminal?.text ?? "")
+        return hasher.finalize()
     }
 }
 
@@ -1366,6 +1388,7 @@ struct ArchiveRecord: Codable, Sendable, Equatable, Identifiable {
     var references: [MessageReference]?
     var comparisonId: String?
     var comparison: ComparisonOrigin?
+    var automationId: String? = nil
     var quiet: Bool?
     var queuePaused: Bool?
     var workingCopyId: String?
@@ -1418,6 +1441,7 @@ struct ArchiveRecord: Codable, Sendable, Equatable, Identifiable {
     var localDelegation: Bool?
     var createdAgents: [CreatedAgentRef]?
     var createdTopics: [CreatedTopicRef]? = nil
+    var notifications: [PeerScriptNotification]? = nil
     var opening: TopicOpening? = nil
     var handoffFrom: SessionHandoff? = nil
     var delegationReceipts: [DelegationReceiptSpec]?
@@ -1436,7 +1460,7 @@ struct ArchiveRecord: Codable, Sendable, Equatable, Identifiable {
         case title, status, type, model, effort, fast, speed, provider, models, avatar, avatarSpec, description, permission
         case workspaceRoots, primaryRootId
         case groups, attachments, text, items, stepCount, files, diff, error, truncated, superseded, continued, canSteer, steerPending, canPause, pauseRequested
-        case allowApprovals, permissionMutable, operation, delivery, steerRunId, afterRunIds, waitingOn, scopePaths, references, comparisonId, comparison, quiet
+        case allowApprovals, permissionMutable, operation, delivery, steerRunId, afterRunIds, waitingOn, scopePaths, references, comparisonId, comparison, automationId, quiet
         case queuePaused, workingCopyId, workingCopyName, answeredByUserId
         case unreadSequence, readSequence, clearedSequence, pinnedAt, preview, messageAt, startedAt, finishedAt, activeStatus
         case pendingCount, replyCount, sourceRunId, sequence, createdAt, updatedAt
@@ -1446,7 +1470,7 @@ struct ArchiveRecord: Codable, Sendable, Equatable, Identifiable {
         case taskConcurrency, taskStartIntervalMinutes, taskQueuePaused, localOnly, archived
         case memoryEnabled, memoryIsolateExternal, disableNativeMemory
         case source, channel, delegationSender, backgroundOnly, parentRunId
-        case localDelegation, createdAgents, createdTopics, opening, handoffFrom, delegationReceipts, delegationAgentId, subagentId, evidences
+        case localDelegation, createdAgents, createdTopics, notifications, opening, handoffFrom, delegationReceipts, delegationAgentId, subagentId, evidences
         case quote, autoRetryAt, autoRetryCount, autoRetryReason, clarifications, channelTurn
         case privateFlag = "private"
     }
@@ -1773,6 +1797,7 @@ struct PushSettings: Codable, Sendable, Equatable {
     let enabled: Bool
     let silenceWhenDesktopActive: Bool?
     let notifyRequests: Bool?
+    let notifyAlerts: Bool?
     let notifyResults: Bool?
     let notifyFailures: Bool?
     let liveActivityMode: String?
@@ -1783,6 +1808,7 @@ struct PushSettings: Codable, Sendable, Equatable {
         enabled: Bool,
         silenceWhenDesktopActive: Bool? = true,
         notifyRequests: Bool? = true,
+        notifyAlerts: Bool? = true,
         notifyResults: Bool? = true,
         notifyFailures: Bool? = true,
         liveActivityMode: String? = LiveActivityMode.always.rawValue,
@@ -1792,6 +1818,7 @@ struct PushSettings: Codable, Sendable, Equatable {
         self.enabled = enabled
         self.silenceWhenDesktopActive = silenceWhenDesktopActive
         self.notifyRequests = notifyRequests
+        self.notifyAlerts = notifyAlerts
         self.notifyResults = notifyResults
         self.notifyFailures = notifyFailures
         self.liveActivityMode = liveActivityMode
@@ -1802,6 +1829,7 @@ struct PushSettings: Codable, Sendable, Equatable {
 struct PushPreferencesRequest: Codable, Sendable, Equatable {
     var silenceWhenDesktopActive: Bool? = nil
     var notifyRequests: Bool? = nil
+    var notifyAlerts: Bool? = nil
     var notifyResults: Bool? = nil
     var notifyFailures: Bool? = nil
     var liveActivityMode: String? = nil
@@ -2081,6 +2109,24 @@ enum RunSyncTransition: Equatable, Sendable {
     case refreshingState
 }
 
+struct ActiveMainSessionCue: Equatable, Identifiable {
+    let id: String // sessionId
+    let chatId: String
+    let isPrivate: Bool
+    let title: String
+    let status: String // "approval" | "running" | "syncing" | "unread" | "idle"
+    let pendingCount: Int
+    let isUnread: Bool
+    let unreadSequence: Int64
+    let canClear: Bool
+    let preview: String
+    let updatedText: String
+    let sortTimestamp: TimeInterval
+    var sourceBadge: String? = nil
+    var sourceIconName: String? = nil
+    var hasActiveWatch: Bool = false
+}
+
 struct ActiveTopicCue: Equatable, Identifiable {
     let id: String
     let chatId: String
@@ -2098,6 +2144,7 @@ struct ActiveTopicCue: Equatable, Identifiable {
     var pinnedAt: Int64 = 0
     var draftPreview: String? = nil
     var draftKey: String? = nil
+    var hasActiveWatch: Bool = false
 
     var hasDraft: Bool { draftKey != nil }
 }
@@ -2124,7 +2171,9 @@ struct AgentFeedRow: Identifiable, Equatable {
     let preview: String
     var cleanPreview: String = ""
     let isPrivate: Bool
+    var activeMainSessions: [ActiveMainSessionCue] = []
     let activeTopics: [ActiveTopicCue]
+    var activeWatchCount: Int = 0
     let unreadSessionMarks: [ReadMark]
     let clearableMarks: [ClearMark]
     let clearableReadMarks: [ReadMark]
@@ -2134,6 +2183,10 @@ struct AgentFeedRow: Identifiable, Equatable {
     var chatDraftKey: String? = nil
     var topicDraftPreview: String? = nil
     var draftCount: Int = 0
+
+    var totalVisibleSubRowCount: Int {
+        activeMainSessions.count + activeTopics.count
+    }
 
     static func == (lhs: AgentFeedRow, rhs: AgentFeedRow) -> Bool {
         lhs.id == rhs.id
@@ -2156,7 +2209,9 @@ struct AgentFeedRow: Identifiable, Equatable {
             && lhs.timeText == rhs.timeText
             && lhs.preview == rhs.preview
             && lhs.isPrivate == rhs.isPrivate
+            && lhs.activeMainSessions == rhs.activeMainSessions
             && lhs.activeTopics == rhs.activeTopics
+            && lhs.activeWatchCount == rhs.activeWatchCount
             && lhs.unreadSessionMarks == rhs.unreadSessionMarks
             && lhs.clearableMarks == rhs.clearableMarks
             && lhs.clearableReadMarks == rhs.clearableReadMarks
@@ -2190,12 +2245,14 @@ struct AgentDrawerTopicItem: Identifiable, Equatable {
     var draftPreview: String? = nil
     var draftKey: String? = nil
     var sourceBadge: String? = nil
+    var hasActiveWatch: Bool = false
 
     var hasDraft: Bool { draftKey != nil }
 }
 
 struct AgentDrawerChatItem: Identifiable, Equatable {
     let id: String // chatId
+    var mainSessionId: String? = nil
     let isPrivate: Bool
     let title: String
     let preview: String
@@ -2204,6 +2261,7 @@ struct AgentDrawerChatItem: Identifiable, Equatable {
     let hasMainUnread: Bool
     let mainIsRunning: Bool
     let mainPendingCount: Int
+    var mainHasActiveWatch: Bool = false
     let isHistory: Bool
     let clearMarks: [ClearMark]
     let clearReadMarks: [ReadMark]
@@ -2218,13 +2276,14 @@ struct AgentDrawerChatItem: Identifiable, Equatable {
     var hasAnyPending: Bool = false
     var hasPinnedTopics: Bool = false
     var hasAnyDraft: Bool = false
+    var hasAnyActiveWatch: Bool = false
 
     var hasDraft: Bool { draftKey != nil }
 
-    /// True when clearing `clearMarks` leaves no active, running, pending, pinned, or drafted sessions
+    /// True when clearing `clearMarks` leaves no active, running, pending, pinned, drafted, or watched sessions
     /// so the chat moves cleanly from "活跃对话" to "历史对话".
     var clearsCompletely: Bool {
-        !clearMarks.isEmpty && !hasAnyRunning && !hasAnyPending && !hasPinnedTopics && !hasAnyDraft
+        !clearMarks.isEmpty && !hasAnyRunning && !hasAnyPending && !hasPinnedTopics && !hasAnyDraft && !hasAnyActiveWatch
     }
 }
 
@@ -2237,6 +2296,7 @@ struct AgentDrawerData: Equatable {
     let clearableReadMarks: [ReadMark]
     let hasActiveSessions: Bool
     var hasPinnedTopics: Bool = false
+    var hasActiveWatches: Bool = false
     var newChatDraftPreview: String? = nil
     var newChatDraftKey: String? = nil
     var quietTopics: [AgentDrawerTopicItem] = []
@@ -2381,6 +2441,7 @@ struct ChatRoute: Hashable, Identifiable {
 
 enum TopicStatusFilter: String, CaseIterable, Identifiable, Sendable {
     case all
+    case watching
     case active
     case running
     case cleared
@@ -2390,6 +2451,7 @@ enum TopicStatusFilter: String, CaseIterable, Identifiable, Sendable {
     var label: String {
         switch self {
         case .all: return L("全部", "All")
+        case .watching: return L("盯盘中", "Watching")
         case .active: return L("活跃", "Active")
         case .running: return L("运行中", "Running")
         case .cleared: return L("已清理", "Cleared")
@@ -2399,15 +2461,17 @@ enum TopicStatusFilter: String, CaseIterable, Identifiable, Sendable {
 
 struct TopicFilterCounts: Equatable, Sendable {
     let all: Int
+    let watching: Int
     let active: Int
     let running: Int
     let cleared: Int
 
-    static let zero = TopicFilterCounts(all: 0, active: 0, running: 0, cleared: 0)
+    static let zero = TopicFilterCounts(all: 0, watching: 0, active: 0, running: 0, cleared: 0)
 
     func count(for filter: TopicStatusFilter) -> Int {
         switch filter {
         case .all: return all
+        case .watching: return watching
         case .active: return active
         case .running: return running
         case .cleared: return cleared
@@ -2510,6 +2574,7 @@ struct TopicSummary: Identifiable, Equatable {
     var isPrivateChat: Bool = false
     var draftPreview: String? = nil
     var draftKey: String? = nil
+    var hasActiveWatch: Bool = false
 
     var hasDraft: Bool { draftKey != nil }
 
@@ -2520,6 +2585,7 @@ struct TopicSummary: Identifiable, Equatable {
     func matches(filter: TopicStatusFilter) -> Bool {
         switch filter {
         case .all: return true
+        case .watching: return hasActiveWatch
         case .active: return !isCleared
         case .running: return isRunningLike
         case .cleared: return isCleared
@@ -2575,6 +2641,7 @@ struct AgentTopicsSnapshot: Equatable {
     let defaultSendChatIsPrivate: Bool
     let unreadMainChats: [AgentDrawerChatItem]
     let runningMainChats: [AgentDrawerChatItem]
+    var watchedMainChats: [AgentDrawerChatItem] = []
     let counts: TopicFilterCounts
 
     var hasAnyUnread: Bool {
@@ -2588,6 +2655,7 @@ struct AgentTopicsSnapshot: Equatable {
         defaultSendChatIsPrivate: false,
         unreadMainChats: [],
         runningMainChats: [],
+        watchedMainChats: [],
         counts: .zero
     )
 }
@@ -2788,8 +2856,144 @@ struct RunResponseBreakdown: Equatable, Sendable {
         item.kind != "text" && item.kind != "user" && item.kind != "question"
     }
 
+    static let shortNarrationMaxRunes = 160
+    private static let inlineVisualizationMarker = "\u{E200}visualize\u{E202}"
+
+    private static func hasMarkdownImageSyntax(_ line: String) -> Bool {
+        var rest = line[...]
+        while let start = rest.range(of: "![") {
+            let afterAlt = rest[start.upperBound...]
+            guard let mid = afterAlt.range(of: "](") else { return false }
+            if afterAlt[mid.upperBound...].contains(")") {
+                return true
+            }
+            rest = afterAlt
+        }
+        return false
+    }
+
+    private static func isMarkdownHeadingLine(_ line: String) -> Bool {
+        var idx = line.startIndex
+        var hashes = 0
+        while idx < line.endIndex && hashes < 6 && line[idx] == "#" {
+            idx = line.index(after: idx)
+            hashes += 1
+        }
+        guard hashes > 0, idx < line.endIndex else { return false }
+        let sep = line[idx]
+        guard sep == " " || sep == "\t" else { return false }
+        return line[line.index(after: idx)...].contains { !$0.isWhitespace }
+    }
+
+    private static func isMarkdownCodeFenceLine(_ line: String) -> Bool {
+        line.hasPrefix("```") || line.hasPrefix("~~~")
+    }
+
+    private static func isMarkdownTableRowLine(_ line: String) -> Bool {
+        guard line.count >= 3, line.hasPrefix("|"), line.hasSuffix("|") else { return false }
+        var pipes = 0
+        for ch in line where ch == "|" {
+            pipes += 1
+            if pipes >= 3 { return true }
+        }
+        return false
+    }
+
+    private static func isMarkdownBlockquoteLine(_ line: String) -> Bool {
+        guard line.hasPrefix(">") else { return false }
+        let second = line.index(after: line.startIndex)
+        guard second < line.endIndex else { return false }
+        let sep = line[second]
+        guard sep == " " || sep == "\t" else { return false }
+        return line[line.index(after: second)...].contains { !$0.isWhitespace }
+    }
+
+    private static func isMarkdownListItemLine(_ line: String) -> Bool {
+        guard let first = line.first else { return false }
+        let second = line.index(after: line.startIndex)
+        if (first == "-" || first == "*" || first == "+"), second < line.endIndex {
+            let sep = line[second]
+            if sep == " " || sep == "\t" {
+                return line[line.index(after: second)...].contains { !$0.isWhitespace }
+            }
+        }
+        var idx = line.startIndex
+        var digits = 0
+        while idx < line.endIndex, let ascii = line[idx].asciiValue, ascii >= 48 && ascii <= 57 {
+            idx = line.index(after: idx)
+            digits += 1
+        }
+        guard digits > 0, idx < line.endIndex else { return false }
+        let punct = line[idx]
+        guard punct == "." || punct == ")" else { return false }
+        let afterPunct = line.index(after: idx)
+        guard afterPunct < line.endIndex else { return false }
+        let sep = line[afterPunct]
+        guard sep == " " || sep == "\t" else { return false }
+        return line[line.index(after: afterPunct)...].contains { !$0.isWhitespace }
+    }
+
+    static func isCollapsibleCompletedNarration(_ item: RunItem) -> Bool {
+        if item.isFinalPhase
+            || !(item.citations ?? []).isEmpty
+            || !(item.imageFiles ?? []).isEmpty
+            || !item.displayAttachments.isEmpty {
+            return false
+        }
+        let trimmed = item.displayText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return true
+        }
+        if trimmed.unicodeScalars.count > shortNarrationMaxRunes {
+            return false
+        }
+        if trimmed.contains(inlineVisualizationMarker) {
+            return false
+        }
+
+        let normalized = trimmed
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+
+        var listItems = 0
+        var sawNonBlank = false
+        var sawBlankAfterNonBlank = false
+        for rawLine in normalized.split(separator: "\n", omittingEmptySubsequences: false) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty {
+                if sawNonBlank {
+                    sawBlankAfterNonBlank = true
+                }
+                continue
+            }
+            if sawBlankAfterNonBlank {
+                return false
+            }
+            sawNonBlank = true
+
+            if hasMarkdownImageSyntax(line)
+                || isMarkdownHeadingLine(line)
+                || isMarkdownCodeFenceLine(line)
+                || isMarkdownTableRowLine(line)
+                || isMarkdownBlockquoteLine(line) {
+                return false
+            }
+            if isMarkdownListItemLine(line) {
+                listItems += 1
+                if listItems >= 2 {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
     static func isRetainedCompletedText(_ item: RunItem, isContinued: Bool) -> Bool {
-        item.kind == "text" && hasVisibleContent(item) && (isContinued || item.isFinalPhase)
+        guard item.kind == "text", hasVisibleContent(item) else { return false }
+        if isContinued || item.isFinalPhase {
+            return true
+        }
+        return !isCollapsibleCompletedNarration(item)
     }
 
     static func hasMultipleTextItems(in run: ArchiveRecord) -> Bool {
@@ -2846,7 +3050,7 @@ struct RunResponseBreakdown: Equatable, Sendable {
             let omittedCount = ordinaryIndices.reduce(0) { count, idx in
                 if idx == lastOrdinaryIdx { return count }
                 let item = items[idx]
-                if item.kind == "text" && item.isFinalPhase { return count }
+                if isRetainedCompletedText(item, isContinued: false) { return count }
                 return count + 1
             }
             return omittedCount >= target
@@ -3605,6 +3809,7 @@ struct PeerHistory: Decodable {
         let pauseRequested: Bool?
         let allowApprovals: Bool?
         let permissionMutable: Bool?
+        let automationId: String?
         let quiet: Bool?
         let localDelegation: Bool?
         let operation, delivery, steerRunId, comparisonId: String?
@@ -3616,9 +3821,12 @@ struct PeerHistory: Decodable {
         let references: [MessageReference]?
         let items: [RunItem]?
         let stepCount: Int?
+        let files: [FileStat]?
+        let diff: DiffSummary?
         let selection: ModelSelection?
         let createdAgents: [CreatedAgentRef]?
         let createdTopics: [CreatedTopicRef]?
+        let notifications: [PeerScriptNotification]?
         let delegationReceipts: [DelegationReceiptSpec]?
         let quote: MessageQuote?
         let autoRetryAt: String?
@@ -3635,6 +3843,7 @@ struct PeerHistory: Decodable {
             r.pauseRequested = pauseRequested
             r.allowApprovals = allowApprovals
             r.permissionMutable = permissionMutable
+            r.automationId = automationId
             r.quiet = quiet
             r.localDelegation = localDelegation
             r.operation = operation
@@ -3647,12 +3856,15 @@ struct PeerHistory: Decodable {
             r.text = input
             r.items = items
             r.stepCount = stepCount
+            r.files = files
+            r.diff = diff
             r.sequence = sequence
             r.unreadSequence = unreadSequence
             r.attachments = attachments
             r.references = references
             r.createdAgents = createdAgents
             r.createdTopics = createdTopics
+            r.notifications = notifications
             r.delegationReceipts = delegationReceipts
             r.quote = quote
             r.autoRetryAt = autoRetryAt
@@ -3773,7 +3985,7 @@ struct SyncCursor: Codable, Sendable, Equatable {
     let sequence: Int64
 }
 
-struct PeerScriptNotification: Decodable, Sendable {
+struct PeerScriptNotification: Codable, Sendable, Equatable, Identifiable {
     let id: String
     let title: String
     let body: String?
@@ -3928,6 +4140,7 @@ struct PeerProviderUsage: Codable, Sendable, Equatable, Identifiable {
     let name: String
     let type: String
     let pluginId: String?
+    let accountKey: String?
     let windows: [UsageWindow]
     let sampledAt: String?
     let stale: Bool?

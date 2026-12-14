@@ -11,9 +11,24 @@ struct RemoteTerminalSummary: Decodable, Identifiable, Equatable {
     let rows: Int
     let status: String
     let exitCode: Int?
+    let lastCommand: String?
+    let lastExitCode: Int?
     let viewerCount: Int
     let createdAt: String
     let updatedAt: String
+}
+
+struct RemoteTerminalSnapshot: Decodable, Equatable {
+    let terminalId: String
+    let cwd: String?
+    let status: String
+    let command: String?
+    let exitCode: Int?
+    let text: String
+    let lines: Int
+    let truncated: Bool?
+    let altScreen: Bool?
+    let sensitiveHint: Bool?
 }
 
 enum RemoteTerminalMode: String, Equatable {
@@ -117,6 +132,113 @@ final class RemoteTerminalClient {
         }
         try? await LeverBridge.shared.requestVoid("DELETE", path: path, body: ["ids": [id]])
         _ = await refreshTerminals(device: device, agent: agent, session: session)
+    }
+
+    func fetchSnapshot(device: String, agent: String, session: String?, lines: Int = 80) async throws -> RemoteTerminalSnapshot {
+        let encodedId = terminalId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? terminalId
+        var query: [String] = ["lines=\(max(1, min(lines, 400)))"]
+        if let session, !session.isEmpty,
+           let encoded = session.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
+            query.append("sessionId=\(encoded)")
+        }
+        let path = "/api/nodes/\(device)/agents/\(agent)/terminals/\(encodedId)/snapshot?\(query.joined(separator: "&"))"
+        return try await LeverBridge.shared.request("GET", path: path)
+    }
+
+    func selectedText() -> String? {
+        guard let view, view.selectionActive, let raw = view.getSelection() else { return nil }
+        let cleaned = Self.normalizeSnippetText(raw)
+        return cleaned.isEmpty ? nil : cleaned
+    }
+
+    func buildTerminalReference(from snapshot: RemoteTerminalSnapshot) -> MessageReference? {
+        buildTerminalReference(
+            text: snapshot.text,
+            terminalId: snapshot.terminalId.isEmpty ? terminalId : snapshot.terminalId,
+            cwd: snapshot.cwd,
+            command: snapshot.command,
+            exitCode: snapshot.exitCode,
+            truncated: snapshot.truncated ?? false,
+            sensitiveHint: snapshot.sensitiveHint ?? false
+        )
+    }
+
+    func buildTerminalReference(
+        text rawText: String,
+        terminalId id: String? = nil,
+        cwd: String? = nil,
+        command: String? = nil,
+        exitCode: Int? = nil,
+        truncated initialTruncated: Bool = false,
+        sensitiveHint: Bool = false
+    ) -> MessageReference? {
+        let normalized = Self.normalizeSnippetText(rawText)
+        guard !normalized.isEmpty else { return nil }
+        let (clipped, wasClipped) = Self.clipTailUTF8(normalized, maxBytes: 16 * 1024)
+        let lines = clipped.split(separator: "\n", omittingEmptySubsequences: false).count
+        let trimmedCmd = command?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let label: String
+        if let cmd = trimmedCmd, !cmd.isEmpty {
+            let shortCmd = cmd.count > 30 ? String(cmd.prefix(29)) + "…" : cmd
+            if let code = exitCode, code != 0 {
+                label = "\(shortCmd) · exit \(code)"
+            } else {
+                label = "\(shortCmd) · \(L("\(lines) 行", "\(lines) lines"))"
+            }
+        } else {
+            let dir = cwd.map { ($0 as NSString).lastPathComponent }.flatMap { $0.isEmpty ? nil : $0 }
+            let head = dir ?? L("终端", "Terminal")
+            if let code = exitCode, code != 0 {
+                label = "\(head) · exit \(code)"
+            } else {
+                label = "\(head) · \(L("\(lines) 行", "\(lines) lines"))"
+            }
+        }
+        let snippet = TerminalSnippet(
+            terminalId: id ?? terminalId,
+            cwd: cwd,
+            command: trimmedCmd?.isEmpty == true ? nil : trimmedCmd,
+            exitCode: exitCode,
+            text: clipped,
+            lines: lines,
+            truncated: (initialTruncated || wasClipped) ? true : nil,
+            sensitiveHint: sensitiveHint ? true : nil
+        )
+        return MessageReference(
+            kind: "terminalOutput",
+            name: label,
+            refId: nil,
+            path: "",
+            provider: nil,
+            description: cwd,
+            argumentHint: nil,
+            start: nil,
+            end: nil,
+            terminal: snippet
+        )
+    }
+
+    private static func normalizeSnippetText(_ raw: String) -> String {
+        let unified = raw.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        var lines = unified.split(separator: "\n", omittingEmptySubsequences: false).map { line -> String in
+            var s = String(line)
+            while let last = s.last, last == " " || last == "\t" { s.removeLast() }
+            return s
+        }
+        while let first = lines.first, first.isEmpty { lines.removeFirst() }
+        while let last = lines.last, last.isEmpty { lines.removeLast() }
+        return lines.joined(separator: "\n")
+    }
+
+    private static func clipTailUTF8(_ text: String, maxBytes: Int) -> (String, Bool) {
+        let data = Data(text.utf8)
+        guard data.count > maxBytes else { return (text, false) }
+        var start = data.count - maxBytes
+        while start < data.count && (data[start] & 0xC0) == 0x80 {
+            start += 1
+        }
+        let clipped = String(decoding: data[start...], as: UTF8.self)
+        return (clipped, true)
     }
 
     func setMode(_ next: RemoteTerminalMode) {
