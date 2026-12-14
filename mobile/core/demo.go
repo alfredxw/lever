@@ -52,6 +52,11 @@ type demoVirtualFile struct {
 	Version string
 }
 
+type demoAttachment struct {
+	Meta model.Attachment
+	Data []byte
+}
+
 type demoState struct {
 	mu           sync.Mutex
 	epoch        string
@@ -77,6 +82,8 @@ type demoState struct {
 	notes        []model.TaskNote
 	noteHandover map[string]model.NoteHandover
 	noteAssets   map[string][]byte
+	attachments  map[string]demoAttachment
+	avatars      map[string][]byte
 	views        []model.TaskView
 	sources      []model.TaskSource
 	reminders    model.TaskReminderSettings
@@ -418,13 +425,13 @@ func newDemoState(zh bool) *demoState {
 					Text: tr("Lever 移动端遵循黑白灰阶主视觉，只用局部色彩标示状态与 Agent 头像：\n\n"+
 						"- **黑白灰主基调**：Light / Dark 双主题自适应，阅读长回复不刺眼。\n"+
 						"- **状态色点缀**：翡翠绿表示在线/运行中，琥珀黄提示待审批，红色标示未读与异常。\n"+
-						"- **零配置体验**：扫描配对二维码即可加密直连局域网电脑，或接入自托管 Hub。\n\n"+
-						"```mermaid\nflowchart LR\n  Phone[\"iPhone / Android\"] -->|Scan QR| Pair[\"TLS 1.3 Pinning\"]\n  Pair --> Chat[\"Chats & Approvals\"]\n  Pair --> Works[\"Tasks & Notes\"]\n  Pair --> Auto[\"Automations\"]\n```",
+						"- **零配置体验**：登录 Lever Cloud 即可跨网端到端直连名下电脑，也支持局域网扫码直连与自部署盲中继。\n\n"+
+						"```mermaid\nflowchart LR\n  Phone[\"iPhone / Android\"] -->|Cloud / QR| Pair[\"E2EE Direct & Relay\"]\n  Pair --> Chat[\"Chats & Approvals\"]\n  Pair --> Works[\"Tasks & Notes\"]\n  Pair --> Auto[\"Automations\"]\n```",
 						"Lever Mobile uses a neutral monochrome palette with selective color accents for status indicators and Agent avatars:\n\n"+
 							"- **Neutral canvas**: Adaptive Light and Dark themes keep long conversations comfortable to read.\n"+
 							"- **Status accents**: Emerald for online/running, amber for pending approvals, and red for unread or errors.\n"+
-							"- **Zero-config pairing**: Scan a QR code for TLS-pinned LAN direct connection or connect via your self-hosted Hub.\n\n"+
-							"```mermaid\nflowchart LR\n  Phone[\"iPhone / Android\"] -->|Scan QR| Pair[\"TLS 1.3 Pinning\"]\n  Pair --> Chat[\"Chats & Approvals\"]\n  Pair --> Works[\"Tasks & Notes\"]\n  Pair --> Auto[\"Automations\"]\n```"),
+							"- **Zero-config access**: Sign in to Lever Cloud for cross-network E2EE access, or connect via LAN QR pairing and self-hosted Blind Relay.\n\n"+
+							"```mermaid\nflowchart LR\n  Phone[\"iPhone / Android\"] -->|Cloud / QR| Pair[\"E2EE Direct & Relay\"]\n  Pair --> Chat[\"Chats & Approvals\"]\n  Pair --> Works[\"Tasks & Notes\"]\n  Pair --> Auto[\"Automations\"]\n```"),
 				},
 			},
 			CreatedAt:  ts(-5 * time.Hour),
@@ -623,19 +630,19 @@ func newDemoState(zh bool) *demoState {
 		},
 		{
 			ID:      "note-demo-arch",
-			Title:   tr("LAN 直连与 Hub 切换设计备忘", "LAN Direct & Hub Failover Notes"),
+			Title:   tr("LAN 直连与盲中继切换设计备忘", "LAN Direct & Blind Relay Failover Notes"),
 			Project: "Lever Core",
 			State:   model.TaskNoteActive,
 			Version: "v1",
 			Path:    "sync-notes.md",
-			Markdown: tr("# LAN 直连与 Hub 切换设计备忘\n\n"+
+			Markdown: tr("# LAN 直连与盲中继切换设计备忘\n\n"+
 				"1. **同 Wi-Fi 优先局域网直连**：基于 Bonjour 发现 + Ed25519 公钥钉扎，低延迟直连本机。\n"+
-				"2. **外出自动切换 Hub**：离开局域网后无缝切换到自托管 Lever Hub 隧道，并保留离线缓存与推送通知。\n"+
-				"3. **端到端密钥隔离**：聊天正文与审批命令仅保留在用户自己的设备与 Hub 上。",
-				"# LAN Direct & Hub Failover Notes\n\n"+
+				"2. **外出自动切换盲中继**：离开局域网后通过 Lever Cloud 或自部署 `lever-relay` 自动建立端到端加密通道，并保留离线缓存与推送通知。\n"+
+				"3. **零知识端到端密钥隔离**：中继节点只转发密文，聊天正文与审批命令仅保留在用户自己的设备上。",
+				"# LAN Direct & Blind Relay Failover Notes\n\n"+
 					"1. **LAN-first on the same Wi-Fi**: Bonjour discovery + Ed25519 key pinning for low-latency direct access.\n"+
-					"2. **Seamless Hub failover away from home**: Automatically routes through your self-hosted Lever Hub with offline cache and push alerts.\n"+
-					"3. **End-to-end key isolation**: Prompts and approvals stay strictly on your own devices and Hub."),
+					"2. **Seamless Blind Relay failover away from home**: Automatically routes through Lever Cloud or self-hosted `lever-relay` with offline cache and encrypted push alerts.\n"+
+					"3. **Zero-knowledge E2EE isolation**: Relays only forward ciphertext; prompts and approvals stay strictly on your own devices."),
 		},
 	}
 
@@ -902,6 +909,8 @@ index 4a9e331..71c8024 100644
 		notes:        notes,
 		noteHandover: map[string]model.NoteHandover{},
 		noteAssets:   map[string][]byte{},
+		attachments:  map[string]demoAttachment{},
+		avatars:      map[string][]byte{},
 		views:        views,
 		sources:      []model.TaskSource{},
 		reminders: model.TaskReminderSettings{
@@ -1544,12 +1553,12 @@ func demoAutoReplyText(agentName, prompt string) string {
 		return fmt.Sprintf("已在演示模式收到你的指令：「%s」\n\n"+
 			"- **当前 Agent**：%s（本地离线演示环境）\n"+
 			"- **可继续体验**：你可以切换模型、打开右上角工作区查看文件与 Diff，或在底部「工作」「自动化」标签页新建任务、编辑笔记与触发自动化。\n"+
-			"- **连接真实电脑**：在「设置 → 退出演示模式」后，扫描电脑端 Lever 或 Hub 二维码即可开始真实协作。", trimmed, agentName)
+			"- **连接真实电脑**：在「我 → 登录 Lever Cloud」跨网连接名下电脑，或退出演示模式后扫描电脑端 Lever 二维码开始真实协作。", trimmed, agentName)
 	}
 	return fmt.Sprintf("Received your message in Demo Mode: \"%s\"\n\n"+
 		"- **Active Agent**: %s (Offline Demo Workspace)\n"+
 		"- **What you can explore**: Approve pending requests, browse workspace files & diffs from the top-right folder button, edit tasks/notes in **Works**, or run a plan in **Automations**.\n"+
-		"- **Connect a real computer**: Exit Demo Mode in **Settings** and scan your desktop Lever or Hub QR code anytime.", trimmed, agentName)
+		"- **Connect a real computer**: Sign in to **Lever Cloud** in **Me**, or exit Demo Mode and scan your desktop Lever QR code anytime.", trimmed, agentName)
 }
 
 func (c *core) emitDemoEvents(nodeEvent map[string]any, chatID string, chatEvent map[string]any) {
@@ -1800,8 +1809,20 @@ func (c *core) demoRequest(method, rawPath, body string) (json.RawMessage, strin
 		ps := d.pushSettings
 		d.mu.Unlock()
 		return marshal(ps)
+	case method == http.MethodPost && reqPath == spacePrefix+"/attachments/"+demoNodeID:
+		return c.demoUploadAttachment(d, "", body)
+	case method == http.MethodGet && strings.HasPrefix(reqPath, spacePrefix+"/runs/"+demoNodeID+"/") && strings.HasSuffix(reqPath, "/steps"):
+		runID := strings.TrimSuffix(strings.TrimPrefix(reqPath, spacePrefix+"/runs/"+demoNodeID+"/"), "/steps")
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		for _, r := range d.runs {
+			if r.ID == runID {
+				return marshal(r.Items)
+			}
+		}
+		return json.RawMessage("[]"), "", nil
 	case (method == http.MethodPut || method == http.MethodPost) && (reqPath == "/native/push" || reqPath == "/native/push/test" || reqPath == spacePrefix+"/push" || reqPath == spacePrefix+"/push/test"):
-		return nil, "", errors.New(c.tr("演示模式暂不支持系统远程推送，配对真实电脑或 Hub 后可用", "Remote push notifications are unavailable in Demo Mode. Pair a real computer or Hub to enable them"))
+		return nil, "", errors.New(c.tr("演示模式暂不支持系统远程推送，登录 Lever Cloud 或配对真实电脑后可用", "Remote push notifications are unavailable in Demo Mode. Sign in to Lever Cloud or pair a real computer to enable them"))
 	case strings.HasPrefix(reqPath, "/native/push/live-activity") || strings.HasPrefix(reqPath, spacePrefix+"/push/live-activity"):
 		return json.RawMessage("true"), "", nil
 	case method == http.MethodPost && (reqPath == "/native/workspace/close" || reqPath == "/native/terminal/close"):
@@ -1823,7 +1844,7 @@ func (c *core) demoRequest(method, rawPath, body string) (json.RawMessage, strin
 	// - /api/nodes/demo-macbook/<sub...>
 	sub, ok := extractDemoNodeSubPath(reqPath)
 	if !ok {
-		return nil, "", &p.HTTPError{Status: 404, Message: "demo route not found: " + reqPath}
+		return nil, "", &p.HTTPError{Status: 404, Message: c.tr("演示模式暂不支持该操作，连接真实电脑后可用", "This action is unavailable in Demo Mode. Connect a real computer to use it.")}
 	}
 	return c.demoNodeRequest(d, method, sub, q, body)
 }
@@ -2044,6 +2065,51 @@ func (c *core) demoNodeRequest(d *demoState, method, sub string, q url.Values, b
 
 	case method == http.MethodGet && strings.HasPrefix(sub, "/agents/") && strings.Contains(sub, "/terminals/") && strings.HasSuffix(sub, "/snapshot"):
 		return nil, "", &p.HTTPError{Status: 404, Message: "Terminal session not found"}
+
+	case method == http.MethodGet && sub == "/screen-share":
+		return marshal(model.ScreenShareStatus{
+			Enabled:   false,
+			Listening: false,
+			Port:      5900,
+			OS:        "darwin",
+		})
+
+	case method == http.MethodPost && sub == "/avatars":
+		return c.demoUploadAvatar(d, body)
+
+	case method == http.MethodPost && strings.HasPrefix(sub, "/chats/") && strings.HasSuffix(sub, "/attachments"):
+		chatID := strings.TrimSuffix(strings.TrimPrefix(sub, "/chats/"), "/attachments")
+		return c.demoUploadAttachment(d, chatID, body)
+
+	case method == http.MethodPost && strings.HasPrefix(sub, "/agents/") && strings.HasSuffix(sub, "/attachments"):
+		return c.demoUploadAttachment(d, "", body)
+
+	case method == http.MethodDelete && strings.HasPrefix(sub, "/attachments/"):
+		attID := strings.TrimPrefix(sub, "/attachments/")
+		d.mu.Lock()
+		delete(d.attachments, attID)
+		d.mu.Unlock()
+		return marshal(map[string]bool{"deleted": true})
+
+	case method == http.MethodPatch && strings.HasPrefix(sub, "/agents/") && strings.HasSuffix(sub, "/task-queue"):
+		return json.RawMessage("true"), "", nil
+
+	case method == http.MethodPost && strings.HasPrefix(sub, "/sessions/") && strings.HasSuffix(sub, "/fork"):
+		sessionID := strings.TrimSuffix(strings.TrimPrefix(sub, "/sessions/"), "/fork")
+		return c.demoForkSession(d, sessionID, body)
+
+	case method == http.MethodGet && strings.HasPrefix(sub, "/sessions/") && strings.HasSuffix(sub, "/inherited-runs"):
+		sessionID := strings.TrimSuffix(strings.TrimPrefix(sub, "/sessions/"), "/inherited-runs")
+		return c.demoInheritedRuns(d, sessionID)
+
+	case method == http.MethodPost && (strings.HasPrefix(sub, "/delegations/") || (strings.HasPrefix(sub, "/sessions/") && strings.HasSuffix(sub, "/delegations/stop"))):
+		return marshal(map[string]bool{"ok": true})
+
+	case method == http.MethodPost && strings.HasPrefix(sub, "/script/decisions/"):
+		return marshal(map[string]bool{"ok": true})
+
+	case sub == "/comparisons" || strings.HasPrefix(sub, "/comparisons/"):
+		return nil, "", errors.New(c.tr("演示模式暂不支持多模型对比，连接真实电脑后可用", "Multi-model comparison is unavailable in Demo Mode. Connect a real computer to use it."))
 
 	case method == http.MethodGet && sub == "/ports":
 		return json.RawMessage("[]"), "", nil
@@ -2340,7 +2406,188 @@ func (c *core) demoNodeRequest(d *demoState, method, sub string, q url.Values, b
 		return c.demoHostFilesRequest(d, method, sub, q)
 	}
 
-	return nil, "", &p.HTTPError{Status: 404, Message: "demo peer endpoint not found: " + sub}
+	return nil, "", &p.HTTPError{Status: 404, Message: c.tr("演示模式暂不支持该操作，连接真实电脑后可用", "This action is unavailable in Demo Mode. Connect a real computer to use it.")}
+}
+
+func (c *core) demoUploadAttachment(d *demoState, chatID, body string) (json.RawMessage, string, error) {
+	var in struct {
+		ChatID string `json:"chatId"`
+		Name   string `json:"name"`
+		Data   string `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(body), &in); err != nil {
+		return nil, "", err
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(in.Data))
+	if err != nil {
+		return nil, "", errors.New(c.tr("无效的附件数据", "Invalid attachment payload"))
+	}
+	name := strings.TrimSpace(in.Name)
+	if name == "" {
+		name = "attachment.bin"
+	}
+	if chatID == "" {
+		chatID = strings.TrimSpace(in.ChatID)
+	}
+	mediaType := http.DetectContentType(raw)
+	switch strings.ToLower(path.Ext(name)) {
+	case ".png":
+		mediaType = "image/png"
+	case ".jpg", ".jpeg":
+		mediaType = "image/jpeg"
+	case ".gif":
+		mediaType = "image/gif"
+	case ".webp":
+		mediaType = "image/webp"
+	case ".pdf":
+		mediaType = "application/pdf"
+	case ".md":
+		mediaType = "text/markdown"
+	case ".txt", ".log", ".json", ".swift", ".go", ".ts", ".tsx":
+		mediaType = "text/plain"
+	}
+	d.mu.Lock()
+	attID := fmt.Sprintf("att-demo-%d", d.nextSeqLocked())
+	meta := model.Attachment{
+		ID:        attID,
+		ChatID:    chatID,
+		Name:      name,
+		MediaType: mediaType,
+		Size:      int64(len(raw)),
+	}
+	d.attachments[attID] = demoAttachment{Meta: meta, Data: raw}
+	d.mu.Unlock()
+	b, err := json.Marshal(meta)
+	return b, "", err
+}
+
+func (c *core) demoUploadAvatar(d *demoState, body string) (json.RawMessage, string, error) {
+	var in struct {
+		Data string `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(body), &in); err != nil {
+		return nil, "", err
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(in.Data))
+	if err != nil || len(raw) == 0 {
+		return nil, "", errors.New(c.tr("无效的头像图片数据", "Invalid avatar image data"))
+	}
+	sum := sha256.Sum256(raw)
+	hash := hex.EncodeToString(sum[:12])
+	d.mu.Lock()
+	d.avatars[hash] = raw
+	d.mu.Unlock()
+	b, err := json.Marshal(model.Avatar{Kind: "image", Value: hash})
+	return b, "", err
+}
+
+func (c *core) demoForkSession(d *demoState, sourceSessionID, body string) (json.RawMessage, string, error) {
+	var in model.ForkSessionInput
+	if strings.TrimSpace(body) != "" {
+		_ = json.Unmarshal([]byte(body), &in)
+	}
+	nowISO := time.Now().UTC().Format(time.RFC3339)
+
+	d.mu.Lock()
+	var src *model.Session
+	for i := range d.sessions {
+		if d.sessions[i].ID == sourceSessionID {
+			cp := d.sessions[i]
+			src = &cp
+			break
+		}
+	}
+	if src == nil {
+		d.mu.Unlock()
+		return nil, "", &p.HTTPError{Status: 404, Message: c.tr("未找到源话题", "Source topic not found")}
+	}
+
+	var upToSeq int64
+	upToRunID := strings.TrimSpace(in.UpToRunID)
+	turnCount := 0
+	for _, r := range d.runs {
+		if r.SessionID != src.ID {
+			continue
+		}
+		if upToRunID != "" {
+			turnCount++
+			upToSeq = r.Sequence
+			if r.ID == upToRunID {
+				break
+			}
+		} else {
+			turnCount++
+			if r.Sequence > upToSeq {
+				upToSeq = r.Sequence
+				upToRunID = r.ID
+			}
+		}
+	}
+
+	seq := d.nextSeqLocked()
+	newID := fmt.Sprintf("topic-demo-fork-%d", seq)
+	baseTitle := strings.TrimSpace(src.Title)
+	if baseTitle == "" {
+		baseTitle = c.tr("对话", "Chat")
+	}
+	newSess := model.Session{
+		ID:        newID,
+		ChatID:    src.ChatID,
+		AgentID:   src.AgentID,
+		Kind:      "topic",
+		Title:     baseTitle + c.tr("（分支）", " (Fork)"),
+		Scope:     src.Scope,
+		Selection: src.Selection,
+		HandoffFrom: &model.SessionHandoff{
+			SessionID:    src.ID,
+			Kind:         src.Kind,
+			UpToSequence: upToSeq,
+			UpToRunID:    upToRunID,
+			Mode:         "handoff",
+			TurnCount:    turnCount,
+		},
+		CreatedAt: nowISO,
+	}
+	d.sessions = append(d.sessions, newSess)
+	d.mu.Unlock()
+
+	c.emitDemoEvents(
+		map[string]any{"type": "topic-created", "epoch": d.epoch, "nodeId": demoNodeID, "chatId": newSess.ChatID, "sessionId": newSess.ID, "sequence": seq},
+		newSess.ChatID,
+		map[string]any{"type": "topic-created", "epoch": d.epoch, "chatId": newSess.ChatID, "sessionId": newSess.ID, "sequence": seq, "conversation": newSess},
+	)
+
+	b, err := json.Marshal(struct {
+		Session model.Session `json:"session"`
+	}{Session: newSess})
+	return b, "", err
+}
+
+func (c *core) demoInheritedRuns(d *demoState, sessionID string) (json.RawMessage, string, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	var target *model.Session
+	for i := range d.sessions {
+		if d.sessions[i].ID == sessionID {
+			cp := d.sessions[i]
+			target = &cp
+			break
+		}
+	}
+	if target == nil || target.HandoffFrom == nil {
+		b, err := json.Marshal(model.InheritedRuns{Runs: []model.Run{}, Total: 0})
+		return b, "", err
+	}
+	srcID := target.HandoffFrom.SessionID
+	upToSeq := target.HandoffFrom.UpToSequence
+	inherited := []model.Run{}
+	for _, r := range d.runs {
+		if r.SessionID == srcID && (upToSeq == 0 || r.Sequence <= upToSeq) {
+			inherited = append(inherited, r)
+		}
+	}
+	b, err := json.Marshal(model.InheritedRuns{Runs: inherited, Total: len(inherited)})
+	return b, "", err
 }
 
 func (c *core) demoSaveAgent(d *demoState, agentID, body string) (json.RawMessage, string, error) {
@@ -2554,6 +2801,12 @@ func (c *core) demoSendMessage(d *demoState, body string) (json.RawMessage, stri
 
 	seq := d.nextSeqLocked()
 	runID := fmt.Sprintf("run-demo-%d", seq)
+	runAtts := []model.Attachment{}
+	for _, attID := range in.AttachmentIDs {
+		if att, ok := d.attachments[attID]; ok {
+			runAtts = append(runAtts, att.Meta)
+		}
+	}
 	run := model.Run{
 		ID:             runID,
 		SessionID:      sessionID,
@@ -2563,7 +2816,7 @@ func (c *core) demoSendMessage(d *demoState, body string) (json.RawMessage, stri
 		UnreadSequence: seq,
 		Input:          in.Text,
 		Selection:      agentSelection,
-		Attachments:    []model.Attachment{},
+		Attachments:    runAtts,
 		References:     in.References,
 		Quote:          in.Quote,
 		Status:         "running",
@@ -2718,7 +2971,7 @@ func (c *core) demoRunAction(d *demoState, runID, action, body string) (json.Raw
 	for i := range d.runs {
 		if d.runs[i].ID == runID {
 			switch action {
-			case "stop":
+			case "stop", "cancel-retry":
 				d.runs[i].Status = "interrupted"
 				d.runs[i].FinishedAt = nowISO
 			case "pause":
@@ -3641,9 +3894,41 @@ func (c *core) demoMedia(rawPath string) ([]byte, string, error) {
 	if err != nil {
 		return nil, "", errors.New(c.tr("无效的媒体路径", "Invalid media path"))
 	}
+	spaceAvatarPrefix := "/api/spaces/" + demoSpaceID + "/avatars/" + demoNodeID + "/"
+	if strings.HasPrefix(u.Path, spaceAvatarPrefix) {
+		hash := strings.TrimPrefix(u.Path, spaceAvatarPrefix)
+		d.mu.Lock()
+		data, exists := d.avatars[hash]
+		d.mu.Unlock()
+		if exists {
+			return data, http.DetectContentType(data), nil
+		}
+	}
 	sub, ok := extractDemoNodeSubPath(u.Path)
 	if !ok {
 		return nil, "", errors.New(c.tr("演示资源不可用", "Demo resource unavailable"))
+	}
+	if strings.HasPrefix(sub, "/attachments/") {
+		attID := strings.TrimPrefix(sub, "/attachments/")
+		d.mu.Lock()
+		att, exists := d.attachments[attID]
+		d.mu.Unlock()
+		if exists {
+			ct := att.Meta.MediaType
+			if ct == "" {
+				ct = http.DetectContentType(att.Data)
+			}
+			return att.Data, ct, nil
+		}
+	}
+	if strings.HasPrefix(sub, "/avatars/") {
+		hash := strings.TrimPrefix(sub, "/avatars/")
+		d.mu.Lock()
+		data, exists := d.avatars[hash]
+		d.mu.Unlock()
+		if exists {
+			return data, http.DetectContentType(data), nil
+		}
 	}
 	if strings.HasPrefix(sub, "/tasks/note-assets/") {
 		hash := strings.TrimPrefix(sub, "/tasks/note-assets/")

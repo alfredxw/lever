@@ -1061,11 +1061,11 @@ func (c *core) request(reqID uint64, method, path, body string) (json.RawMessage
 		raw, err := json.Marshal(map[string]string{"html": rendered})
 		return raw, "", err
 	}
-	if c.isDemoMode() {
-		return c.demoRequest(method, path, body)
-	}
 	if raw, ok, rerr := c.handleRelayCloudRequest(reqID, method, path, body); ok {
 		return raw, "", rerr
+	}
+	if c.isDemoMode() {
+		return c.demoRequest(method, path, body)
 	}
 	accounts, err := c.accounts()
 	if err != nil {
@@ -2139,7 +2139,7 @@ func (c *core) handlePushRequest(ctx context.Context, accounts multinode.Account
 			}
 		}
 		if firstErr == nil {
-			firstErr = errors.New(c.tr("当前没有已启用推送的 Hub 或直连主机", "No Hub or direct host has push notifications enabled"))
+			firstErr = errors.New(c.tr("当前没有已启用推送的 Lever Cloud 或直连主机", "No Lever Cloud or direct host push channel is enabled"))
 		}
 		return nil, true, firstErr
 
@@ -2349,7 +2349,7 @@ func (c *core) pushPreference() pushPreference {
 
 func (c *core) registerPushToken(token, environment string) error {
 	if c.isDemoMode() {
-		return errors.New(c.tr("演示模式暂不支持系统远程推送，配对真实电脑或 Hub 后可用", "Remote push notifications are unavailable in Demo Mode. Pair a real computer or Hub to enable them"))
+		return errors.New(c.tr("演示模式暂不支持系统远程推送，登录 Lever Cloud 或配对真实电脑后可用", "Remote push notifications are unavailable in Demo Mode. Sign in to Lever Cloud or pair a real computer to enable them"))
 	}
 	token = strings.TrimSpace(token)
 	if token == "" {
@@ -2484,7 +2484,7 @@ func (c *core) registerPushToken(token, environment string) error {
 	if firstErr != nil {
 		return firstErr
 	}
-	return errors.New(c.tr("当前没有配置系统推送服务的 Hub 或主机", "No Hub or host is configured for push notifications"))
+	return errors.New(c.tr("当前没有配置系统推送服务的 Lever Cloud 或主机", "No Lever Cloud or host is configured for push notifications"))
 }
 
 func (c *core) disablePush() error {

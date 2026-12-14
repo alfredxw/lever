@@ -865,14 +865,14 @@ func (c *core) handleRelayCloudRequest(reqID uint64, method, path, body string) 
 		}
 		req, ok := cloudclient.ParseWebQRAuthLink(in.QRLink)
 		if !ok {
-			return nil, true, errors.New("无效的扫码登录二维码链接")
+			return nil, true, errors.New(c.tr("无效的扫码登录二维码链接", "Invalid login QR code link"))
 		}
 		cfg := c.loadMobileCloudConfig()
 		if cfg.AccessToken == "" || cfg.AccountID == "" || !cfg.Endorsed {
-			return nil, true, errors.New("请先在手机端登录并信任 Lever Cloud 账号")
+			return nil, true, errors.New(c.tr("请先在手机端登录并信任 Lever Cloud 账号", "Sign in and endorse this device on Lever Cloud first"))
 		}
 		if req.ControlPlaneURL != "" && cfg.ControlPlaneURL != "" && !strings.EqualFold(strings.TrimRight(req.ControlPlaneURL, "/"), strings.TrimRight(cfg.ControlPlaneURL, "/")) {
-			return nil, true, errors.New("二维码所属的 Lever Cloud 控制面与当前账号不一致")
+			return nil, true, errors.New(c.tr("二维码所属的 Lever Cloud 控制面与当前账号不一致", "This QR code belongs to a different Lever Cloud control plane"))
 		}
 		cli, err := c.mobileCloudClient(cfg)
 		if err != nil {
@@ -903,7 +903,7 @@ func (c *core) handleRelayCloudRequest(reqID uint64, method, path, body string) 
 		}
 		cfg := c.loadMobileCloudConfig()
 		if cfg.AccessToken == "" || cfg.AccountID == "" || !cfg.Endorsed {
-			return nil, true, errors.New("请先在手机端登录并信任 Lever Cloud 账号")
+			return nil, true, errors.New(c.tr("请先在手机端登录并信任 Lever Cloud 账号", "Sign in and endorse this device on Lever Cloud first"))
 		}
 		cli, err := c.mobileCloudClient(cfg)
 		if err != nil {
@@ -962,7 +962,7 @@ func (c *core) handleRelayCloudRequest(reqID uint64, method, path, body string) 
 		}
 		cfg := c.loadMobileCloudConfig()
 		if cfg.AccessToken == "" || cfg.AccountID == "" || !cfg.Endorsed {
-			return nil, true, errors.New("请先在手机端登录并信任 Lever Cloud 账号")
+			return nil, true, errors.New(c.tr("请先在手机端登录并信任 Lever Cloud 账号", "Sign in and endorse this device on Lever Cloud first"))
 		}
 		c.oauthMu.Lock()
 		active, ok := c.activeCloudInvites[inviteID]
@@ -1000,7 +1000,7 @@ func (c *core) handleRelayCloudRequest(reqID uint64, method, path, body string) 
 				delete(c.activeCloudInvites, inviteID)
 				c.oauthMu.Unlock()
 				_ = cli.CancelDeviceInvite(ctx, inviteID)
-				return nil, true, errors.New("二维码安全校验失败，请重新生成")
+				return nil, true, errors.New(c.tr("二维码安全校验失败，请重新生成", "QR code security verification failed; please regenerate"))
 			}
 			dev, err := cli.ApproveDeviceInvite(ctx, cfg.AccountID, inviteID, *st.Joiner)
 			if err != nil {
@@ -1414,7 +1414,7 @@ type mobileActiveCloudInvite struct {
 func (c *core) joinMobileCloudInvite(ctx context.Context, qrLink, deviceName string) (map[string]any, error) {
 	inv, ok := cloudclient.ParseDeviceInviteLink(qrLink)
 	if !ok {
-		return nil, errors.New("无效的设备邀请二维码链接")
+		return nil, errors.New(c.tr("无效的设备邀请二维码链接", "Invalid device invite QR code link"))
 	}
 	cfg := c.loadMobileCloudConfig()
 	if inv.ControlPlaneURL != "" {
@@ -1496,11 +1496,11 @@ func (c *core) joinMobileCloudInvite(ctx context.Context, qrLink, deviceName str
 			return out, nil
 		}
 		if polled.Status == "expired" {
-			return nil, errors.New("邀请二维码已过期或已取消，请在原设备重新生成")
+			return nil, errors.New(c.tr("邀请二维码已过期或已取消，请在原设备重新生成", "Invite QR code expired or canceled; please regenerate on the existing device"))
 		}
 		select {
 		case <-pollCtx.Done():
-			return nil, errors.New("等待原设备签发背书超时，请保持原设备的二维码弹窗打开后重试")
+			return nil, errors.New(c.tr("等待原设备签发背书超时，请保持原设备的二维码弹窗打开后重试", "Timed out waiting for endorsement; keep the QR sheet open on the existing device and retry"))
 		case <-ticker.C:
 		}
 	}
@@ -1674,6 +1674,9 @@ func (c *core) syncMobileCloudHosts(ctx context.Context) (int, error) {
 	if newlySynced > 0 || hintsChanged {
 		raw, _ := json.Marshal(accounts)
 		_ = c.secretSet(accountKey, raw)
+	}
+	if newlySynced > 0 {
+		c.clearDemoModeLocked()
 	}
 	c.accountMu.Unlock()
 	if newlySynced > 0 {

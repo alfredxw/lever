@@ -172,6 +172,64 @@ func TestDemoModeEndToEnd(t *testing.T) {
 		t.Fatalf("unexpected usage overview: %+v", usage)
 	}
 
+	// 9b. Cloud & Relay status routes must remain accessible in Demo Mode
+	var cloudStatus map[string]any
+	mustReq(http.MethodGet, "/native/cloud/status", "", &cloudStatus)
+	if _, ok := cloudStatus["signedIn"]; !ok {
+		t.Fatalf("expected signedIn field from /native/cloud/status in demo mode, got %+v", cloudStatus)
+	}
+	var relayCfg map[string]any
+	mustReq(http.MethodGet, "/native/relay/config", "", &relayCfg)
+	if _, ok := relayCfg["enabled"]; !ok {
+		t.Fatalf("expected enabled field from /native/relay/config in demo mode, got %+v", relayCfg)
+	}
+
+	// 9c. Topic fork & inherited runs
+	var forked struct {
+		Session model.Session `json:"session"`
+	}
+	mustReq(http.MethodPost, "/api/spaces/"+demoSpaceID+"/nodes/"+demoNodeID+"/sessions/sess-dev-main/fork", `{"upToRunId":"run-dev-1"}`, &forked)
+	if forked.Session.ID == "" || forked.Session.HandoffFrom == nil || forked.Session.HandoffFrom.SessionID != "sess-dev-main" {
+		t.Fatalf("unexpected forked session: %+v", forked.Session)
+	}
+	var inherited model.InheritedRuns
+	mustReq(http.MethodGet, "/api/spaces/"+demoSpaceID+"/nodes/"+demoNodeID+"/sessions/"+forked.Session.ID+"/inherited-runs", "", &inherited)
+	if inherited.Total == 0 || len(inherited.Runs) == 0 {
+		t.Fatalf("expected inherited runs for forked topic, got %+v", inherited)
+	}
+
+	// 9d. Attachment & avatar upload/media + screen-share + friendly comparison notice
+	var att model.Attachment
+	mustReq(http.MethodPost, "/api/spaces/"+demoSpaceID+"/nodes/"+demoNodeID+"/chats/chat-dev/attachments", `{"name":"hello.txt","data":"aGVsbG8="}`, &att)
+	if att.ID == "" || att.Name != "hello.txt" || att.Size != 5 {
+		t.Fatalf("unexpected demo attachment: %+v", att)
+	}
+	attBytes, _, err := c.demoMedia("/api/spaces/" + demoSpaceID + "/nodes/" + demoNodeID + "/attachments/" + att.ID)
+	if err != nil || string(attBytes) != "hello" {
+		t.Fatalf("demo attachment media fetch failed: err=%v data=%q", err, string(attBytes))
+	}
+	mustReq(http.MethodDelete, "/api/spaces/"+demoSpaceID+"/nodes/"+demoNodeID+"/attachments/"+att.ID, "", nil)
+
+	var av model.Avatar
+	mustReq(http.MethodPost, "/api/spaces/"+demoSpaceID+"/nodes/"+demoNodeID+"/avatars", `{"data":"aW1n"}`, &av)
+	if av.Kind != "image" || av.Value == "" {
+		t.Fatalf("unexpected demo avatar: %+v", av)
+	}
+	avBytes, _, err := c.demoMedia("/api/spaces/" + demoSpaceID + "/avatars/" + demoNodeID + "/" + av.Value)
+	if err != nil || string(avBytes) != "img" {
+		t.Fatalf("demo avatar media fetch failed: err=%v data=%q", err, string(avBytes))
+	}
+
+	var screenShare model.ScreenShareStatus
+	mustReq(http.MethodGet, "/api/nodes/"+demoNodeID+"/screen-share", "", &screenShare)
+	if screenShare.Enabled || screenShare.Port != 5900 {
+		t.Fatalf("unexpected demo screen-share status: %+v", screenShare)
+	}
+
+	if _, _, err := c.request(0, http.MethodPost, "/api/spaces/"+demoSpaceID+"/nodes/"+demoNodeID+"/comparisons", `{}`); err == nil || strings.Contains(err.Error(), "not found") {
+		t.Fatalf("expected friendly Demo Mode message for /comparisons, got %v", err)
+	}
+
 	// 10. Exit Demo Mode cleanly
 	if err := c.unpair(""); err != nil {
 		t.Fatalf("unpair demo failed: %v", err)
