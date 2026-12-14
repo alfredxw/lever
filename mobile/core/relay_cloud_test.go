@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -295,9 +296,8 @@ func TestMobileCoreCloudEmailLoginAndLogout(t *testing.T) {
 			_ = json.NewDecoder(r.Body).Decode(&in)
 			w.WriteHeader(http.StatusCreated)
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"device":      cloudclient.Device{ID: in.ID, AccountID: "acc-mob", Name: in.Name, Platform: in.Platform, Role: in.Role, PublicKey: in.PublicKey, IsRoot: true},
-				"endorsed":    true,
-				"recoveryKey": "lvrec_mobile_root_key",
+				"device":   cloudclient.Device{ID: in.ID, AccountID: "acc-mob", Name: in.Name, Platform: in.Platform, Role: in.Role, PublicKey: in.PublicKey, IsRoot: true},
+				"endorsed": true,
 			})
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/me":
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -317,11 +317,10 @@ func TestMobileCoreCloudEmailLoginAndLogout(t *testing.T) {
 			})
 		case r.Method == http.MethodDelete && r.URL.Path == "/v1/devices/peer-mac-1":
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
-		case r.Method == http.MethodPost && r.URL.Path == "/v1/account/recover-root":
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/account/reset-root":
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"device":      cloudclient.Device{ID: "recovered-mob", AccountID: "acc-mob", Name: "Bob iPhone", Platform: "ios", Role: "controller", PublicKey: bytes.Repeat([]byte{9}, 32), IsRoot: true},
-				"endorsed":    true,
-				"recoveryKey": "lvrec_mobile_rotated_key",
+				"device":   cloudclient.Device{ID: "recovered-mob", AccountID: "acc-mob", Name: "Bob iPhone", Platform: "ios", Role: "controller", PublicKey: bytes.Repeat([]byte{9}, 32), IsRoot: true},
+				"endorsed": true,
 			})
 		case r.Method == http.MethodDelete && (r.URL.Path == "/v1/push/live-activity-start" || r.URL.Path == "/v1/push/live-activity"):
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
@@ -343,8 +342,8 @@ func TestMobileCoreCloudEmailLoginAndLogout(t *testing.T) {
 	if err != nil {
 		t.Fatalf("cloud email verify: %v", err)
 	}
-	if !strings.Contains(string(verifyRaw), "lvrec_mobile_root_key") {
-		t.Fatalf("expected recoveryKey in verify response, got: %s", string(verifyRaw))
+	if !strings.Contains(string(verifyRaw), `"isRoot":true`) || strings.Contains(string(verifyRaw), "recoveryKey") {
+		t.Fatalf("expected root registration without recoveryKey, got: %s", string(verifyRaw))
 	}
 	statusRaw, _, err := c.request(0, http.MethodGet, "/native/cloud/status", "")
 	if err != nil {
@@ -359,9 +358,9 @@ func TestMobileCoreCloudEmailLoginAndLogout(t *testing.T) {
 	if _, _, err := c.request(0, http.MethodDelete, "/native/cloud/devices/peer-mac-1", ""); err != nil {
 		t.Fatalf("cloud revoke: %v", err)
 	}
-	recRaw, _, err := c.request(0, http.MethodPost, "/native/cloud/recover-root", `{"recoveryKey":"lvrec_mobile_root_key"}`)
-	if err != nil || !strings.Contains(string(recRaw), "lvrec_mobile_rotated_key") {
-		t.Fatalf("cloud recover-root failed: raw=%s err=%v", string(recRaw), err)
+	recRaw, _, err := c.request(0, http.MethodPost, "/native/cloud/reset-root", `{}`)
+	if err != nil || !strings.Contains(string(recRaw), `"isRoot":true`) || strings.Contains(string(recRaw), "recoveryKey") {
+		t.Fatalf("cloud reset-root failed: raw=%s err=%v", string(recRaw), err)
 	}
 	if _, _, err := c.request(0, http.MethodDelete, "/native/cloud/push/live-activity-start", ""); err != nil {
 		t.Fatalf("delete live-activity-start: %v", err)
@@ -483,9 +482,8 @@ func TestMobileCoreCloudOAuthAndAppleNative(t *testing.T) {
 			_ = json.NewDecoder(r.Body).Decode(&in)
 			w.WriteHeader(http.StatusCreated)
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"device":      cloudclient.Device{ID: in.ID, AccountID: "acc-mob-oauth", Name: in.Name, Platform: in.Platform, Role: in.Role, PublicKey: in.PublicKey, IsRoot: true},
-				"endorsed":    true,
-				"recoveryKey": "lvrec_mobile_oauth_root",
+				"device":   cloudclient.Device{ID: in.ID, AccountID: "acc-mob-oauth", Name: in.Name, Platform: in.Platform, Role: in.Role, PublicKey: in.PublicKey, IsRoot: true},
+				"endorsed": true,
 			})
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/me":
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -527,7 +525,7 @@ func TestMobileCoreCloudOAuthAndAppleNative(t *testing.T) {
 	c.oauthMu.Unlock()
 
 	exRaw, _, err := c.request(0, http.MethodPost, "/native/cloud/oauth/exchange", `{"code":"ex-code-1","loginId":"mob-login-1","deviceName":"Pixel 9"}`)
-	if err != nil || !strings.Contains(string(exRaw), "lvrec_mobile_oauth_root") {
+	if err != nil || !strings.Contains(string(exRaw), `"isRoot":true`) || strings.Contains(string(exRaw), "recoveryKey") {
 		t.Fatalf("oauth exchange failed: raw=%s err=%v", string(exRaw), err)
 	}
 
@@ -544,5 +542,186 @@ func TestMobileCoreCloudOAuthAndAppleNative(t *testing.T) {
 	}
 	if _, _, err := c.request(0, http.MethodDelete, "/native/cloud/identities/apple", ""); err != nil {
 		t.Fatalf("unlink apple failed: %v", err)
+	}
+}
+
+func TestMobileCloudInviteQRPairEndToEnd(t *testing.T) {
+	var (
+		mu         sync.Mutex
+		invID      = "11111111-1111-4111-8111-111111111111"
+		secHash    string
+		status     = "pending"
+		pollSecret = "invite-poll-sec"
+		joiner     cloudclient.DeviceInviteJoiner
+		rootPub    = bytes.Repeat([]byte{0xAA}, 32)
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/auth/device-invite":
+			var in struct {
+				ServerSecretHash string `json:"serverSecretHash"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			secHash = in.ServerSecretHash
+			status = "pending"
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"inviteId":  invID,
+				"expiresAt": time.Now().UTC().Add(5 * time.Minute),
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/auth/device-invite/"+invID+"/claim":
+			var in struct {
+				ServerSecret string `json:"serverSecret"`
+				DeviceID     string `json:"deviceId"`
+				DeviceName   string `json:"deviceName"`
+				Platform     string `json:"platform"`
+				Role         string `json:"role"`
+				PublicKey    []byte `json:"publicKey"`
+				ClaimMAC     []byte `json:"claimMac"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			if secHash == "" {
+				http.Error(w, `{"error":"missing hash"}`, http.StatusBadRequest)
+				return
+			}
+			joiner = cloudclient.DeviceInviteJoiner{
+				DeviceID:   in.DeviceID,
+				DeviceName: in.DeviceName,
+				Platform:   in.Platform,
+				Role:       in.Role,
+				PublicKey:  in.PublicKey,
+				ClaimMAC:   in.ClaimMAC,
+			}
+			status = "claimed"
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"pollSecret": pollSecret,
+				"expiresAt":  time.Now().UTC().Add(5 * time.Minute),
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/auth/device-invite/"+invID:
+			var jp *cloudclient.DeviceInviteJoiner
+			if status == "claimed" {
+				cp := joiner
+				jp = &cp
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"inviteId":  invID,
+				"status":    status,
+				"expiresAt": time.Now().UTC().Add(5 * time.Minute),
+				"joiner":    jp,
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/auth/device-invite/"+invID+"/approve":
+			status = "approved"
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok": true,
+				"device": cloudclient.Device{
+					ID:        joiner.DeviceID,
+					AccountID: "acc-inv",
+					Name:      joiner.DeviceName,
+					Platform:  joiner.Platform,
+					Role:      joiner.Role,
+					PublicKey: joiner.PublicKey,
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/auth/device-invite/"+invID+"/poll":
+			if r.Header.Get("X-Lever-Poll-Secret") != pollSecret {
+				http.Error(w, `{"error":"bad secret"}`, http.StatusUnauthorized)
+				return
+			}
+			if status != "approved" {
+				_ = json.NewEncoder(w).Encode(map[string]any{"status": status})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status":  "approved",
+				"account": cloudclient.Account{ID: "acc-inv", Email: "inv@example.com", Status: "active"},
+				"session": cloudclient.SessionTokens{
+					SessionID:        "sess-inv",
+					AccessToken:      "acc-tok-inv",
+					RefreshToken:     "ref-tok-inv",
+					AccessExpiresAt:  time.Now().UTC().Add(24 * time.Hour),
+					RefreshExpiresAt: time.Now().UTC().Add(720 * time.Hour),
+				},
+				"entitlements": cloudclient.Entitlements{AccountID: "acc-inv", Plan: "pro", Status: "active"},
+				"device": cloudclient.Device{
+					ID:        joiner.DeviceID,
+					AccountID: "acc-inv",
+					Name:      joiner.DeviceName,
+					Platform:  joiner.Platform,
+					Role:      joiner.Role,
+					PublicKey: joiner.PublicKey,
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/devices":
+			_ = json.NewEncoder(w).Encode(map[string]any{"devices": []cloudclient.Device{}, "policyVersion": 1})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/me":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"account":      cloudclient.Account{ID: "acc-inv", Email: "inv@example.com", Status: "active"},
+				"entitlements": cloudclient.Entitlements{AccountID: "acc-inv", Plan: "pro", Status: "active"},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	inviter := newCore()
+	if err := inviter.saveMobileCloudConfig(mobileCloudConfig{
+		Enabled:         true,
+		ControlPlaneURL: srv.URL,
+		Email:           "inv@example.com",
+		AccountID:       "acc-inv",
+		AccessToken:     "inviter-tok",
+		RefreshToken:    "inviter-ref",
+		Registered:      true,
+		IsRoot:          true,
+		Endorsed:        true,
+		PinnedRootPub:   rootPub,
+	}); err != nil {
+		t.Fatalf("save inviter config: %v", err)
+	}
+
+	startRaw, _, err := inviter.request(0, http.MethodPost, "/native/cloud/invite/start", `{"deviceName":"Inviter iPhone"}`)
+	if err != nil {
+		t.Fatalf("invite start: %v", err)
+	}
+	var started struct {
+		InviteID string `json:"inviteId"`
+		QRLink   string `json:"qrLink"`
+	}
+	if err := json.Unmarshal(startRaw, &started); err != nil || !isValidPairLink(started.QRLink) {
+		t.Fatalf("invalid invite start payload: %s err=%v", string(startRaw), err)
+	}
+
+	joinerCore := newCore()
+	joinDone := make(chan error, 1)
+	go func() {
+		joinDone <- joinerCore.pair(started.QRLink, "New iPhone")
+	}()
+
+	// Inviter polls until it observes claim, verifies MAC, and approves.
+	deadline := time.Now().Add(5 * time.Second)
+	approved := false
+	for time.Now().Before(deadline) {
+		pollRaw, _, err := inviter.request(0, http.MethodPost, "/native/cloud/invite/poll", `{"inviteId":"`+started.InviteID+`"}`)
+		if err != nil {
+			t.Fatalf("invite poll: %v", err)
+		}
+		if strings.Contains(string(pollRaw), `"approved"`) {
+			approved = true
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !approved {
+		t.Fatal("inviter never approved claimed invite")
+	}
+	if err := <-joinDone; err != nil {
+		t.Fatalf("joiner pair(cloud-invite) failed: %v", err)
+	}
+	jcfg := joinerCore.loadMobileCloudConfig()
+	if !jcfg.Enabled || !jcfg.Endorsed || jcfg.Email != "inv@example.com" || !bytes.Equal(jcfg.PinnedRootPub, rootPub) {
+		t.Fatalf("unexpected joiner cloud config: %+v", jcfg)
 	}
 }

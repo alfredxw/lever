@@ -558,3 +558,356 @@ func TestHubOnlyPeerUpgradesRealtimeToLANAndFailsBackToHub(t *testing.T) {
 		t.Fatalf("expected Hub realtime to resume chat & overview subscriptions, got chatKey=%q nodeSubs=%d", mrChat, mrSubs)
 	}
 }
+
+func TestHubDirectoryTimeoutFallsBackToCachedLANAndReconcilesRealtime(t *testing.T) {
+	c := newCore()
+	c.hubDirectoryTimeout = 150 * time.Millisecond
+
+	hostID := p.NewID()
+	hubID := p.NewID()
+	spaceID := p.NewID()
+	ctrlID := p.NewID()
+
+	hostPub, hostPriv, _ := ed25519.GenerateKey(rand.Reader)
+	hubPub, hubPriv, _ := ed25519.GenerateKey(rand.Reader)
+	ctrlPub, ctrlPriv, _ := ed25519.GenerateKey(rand.Reader)
+
+	broker, err := realtime.New(realtime.Config{
+		CheckOrigin: func(*http.Request) bool { return true },
+		AuthenticateToken: func(_ context.Context, rawToken string) (string, error) {
+			tok, err := realtime.ParseLANToken(rawToken)
+			if err != nil {
+				return "", err
+			}
+			g, err := p.ParseGrant(tok.Grant)
+			if err != nil || !g.Authentic(p.Identity{ID: hubID, PublicKey: hubPub}, hostID, spaceID) {
+				return "", errors.New("invalid grant")
+			}
+			if !tok.Verify(g.Grant.Controller.PublicKey, time.Now()) {
+				return "", errors.New("invalid sig")
+			}
+			return g.Grant.Controller.ID, nil
+		},
+		Authorize: func(_ context.Context, _, channel string) bool {
+			return strings.HasPrefix(channel, "node:"+hostID+":")
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = broker.Close(ctx)
+		cancel()
+	}()
+
+	sn, _ := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	leaf := x509.Certificate{
+		SerialNumber: sn,
+		NotBefore:    time.Now().Add(-time.Minute),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, _ := x509.CreateCertificate(rand.Reader, &leaf, &leaf, hostPub, hostPriv)
+	tlsLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lanAddr := tlsLn.Addr().String()
+	lanSrv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/peer/v1/realtime" {
+			broker.ServeClient(w, r, "")
+			return
+		}
+		if r.URL.Path == "/host" {
+			_ = json.NewEncoder(w).Encode(p.Device{
+				Identity: p.Identity{ID: hostID, PublicKey: hostPub},
+				SpaceID:  spaceID,
+				Name:     "Office Mac",
+				Platform: "darwin",
+				Role:     p.Workstation,
+				Online:   true,
+				Node: &p.NodeDescriptor{
+					NodeID:                hostID,
+					PublicKey:             hostPub,
+					Name:                  "Office Mac",
+					Platform:              "darwin",
+					ProtocolVersion:       p.Version,
+					MinCompatibleProtocol: p.Version,
+					Features:              []string{p.FeaturePeer, p.FeatureHealth},
+					AccessLevel:           p.AccessWorkspace,
+					Online:                true,
+				},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	})}
+	go lanSrv.Serve(tls.NewListener(tlsLn, &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: hostPriv}},
+	}))
+	defer lanSrv.Close()
+
+	var stallHub atomic.Bool
+	testDone := make(chan struct{})
+	hubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if stallHub.Load() {
+			select {
+			case <-r.Context().Done():
+			case <-testDone:
+			}
+			return
+		}
+		switch r.URL.Path {
+		case "/api/spaces/" + spaceID + "/devices":
+			grant := p.IssueGrant(p.Grant{
+				HubID:      hubID,
+				SpaceID:    spaceID,
+				UserID:     "u1",
+				Controller: p.Identity{ID: ctrlID, PublicKey: ctrlPub},
+				Host:       p.Identity{ID: hostID, PublicKey: hostPub},
+				Policy:     1,
+				Expires:    time.Now().Add(4 * time.Minute).Unix(),
+			}, hubPriv)
+			entry := struct {
+				p.Device
+				LANProof string `json:"lanProof"`
+			}{
+				Device: p.Device{
+					Identity: p.Identity{ID: hostID, PublicKey: hostPub},
+					SpaceID:  spaceID,
+					Name:     "Office Mac",
+					Platform: "darwin",
+					Role:     p.Workstation,
+					Online:   true,
+					Node: &p.NodeDescriptor{
+						NodeID:                hostID,
+						PublicKey:             hostPub,
+						Name:                  "Office Mac",
+						Platform:              "darwin",
+						ProtocolVersion:       p.Version,
+						MinCompatibleProtocol: p.Version,
+						Features:              []string{p.FeaturePeer, p.FeatureHealth},
+						AccessLevel:           p.AccessWorkspace,
+						Online:                true,
+						LANAddrs:              []string{lanAddr},
+					},
+				},
+				LANProof: grant,
+			}
+			_ = json.NewEncoder(w).Encode([]any{entry})
+		case "/api/spaces/" + spaceID + "/nodes/" + hostID + "/health":
+			_, _ = w.Write([]byte("true"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer func() {
+		select {
+		case <-testDone:
+		default:
+			close(testDone)
+		}
+		hubSrv.CloseClientConnections()
+		hubSrv.Close()
+	}()
+
+	acc := multinode.Accounts{
+		ClientState: p.ClientState{
+			Origin: hubSrv.URL,
+			Key:    ctrlPriv,
+			Membership: p.Membership{
+				Hub:      p.Identity{ID: hubID, PublicKey: hubPub},
+				SpaceID:  spaceID,
+				UserID:   "u1",
+				DeviceID: ctrlID,
+				Role:     p.Controller,
+				Token:    strings.Repeat("d", 43),
+			},
+		},
+	}
+	rawAcc, _ := json.Marshal(acc)
+	if err := c.secretSet(accountKey, rawAcc); err != nil {
+		t.Fatal(err)
+	}
+	c.lan.DiscoverAddrs = func(_ context.Context, _ string) ([]string, error) {
+		return nil, errors.New("mdns blocked")
+	}
+
+	// 1. Initial GET /devices seeds lastHubDevices, LANProof, and LANAddrs.
+	if _, _, err := c.request(0, "GET", "/api/spaces/"+spaceID+"/devices", ""); err != nil {
+		t.Fatalf("initial GET /devices failed: %v", err)
+	}
+
+	// Simulate starting watch while Hub is stalling (e.g. foreground resume during Hub outage).
+	stallHub.Store(true)
+	if err := c.watch(true, 1); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.watch(false, 2) }()
+	defer func() {
+		select {
+		case <-testDone:
+		default:
+			close(testDone)
+		}
+		hubSrv.CloseClientConnections()
+	}()
+
+	// 2. Second GET /devices must time out Hub quickly (bounded by hubDirectoryTimeout),
+	// fall back to cachedHub + LAN probe, and reconcile Hub-scoped LAN realtime.
+	start := time.Now()
+	rawDevs, source, err := c.request(0, "GET", "/api/spaces/"+spaceID+"/devices", "")
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("fallback GET /devices failed: %v", err)
+	}
+	if source != "cache" {
+		t.Fatalf("expected source=cache on Hub fallback, got %q", source)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("Hub /devices fallback took too long (%v)", elapsed)
+	}
+	var devs []p.Device
+	if err := json.Unmarshal(rawDevs, &devs); err != nil || len(devs) != 1 || !devs[0].Online || devs[0].Route != "lan" {
+		t.Fatalf("expected online lan route from cachedHub fallback, got %s (err=%v)", rawDevs, err)
+	}
+
+	deadline := time.Now().Add(4 * time.Second)
+	for {
+		c.mu.Lock()
+		dr := c.directRTs[hostID]
+		c.mu.Unlock()
+		if dr != nil && dr.hubScoped && dr.IsConnected() {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("expected Hub-scoped LAN realtime to be reconciled after cachedHub LAN fallback")
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+}
+
+func TestPushProbeErrorsAndTokenRegistrationEOF(t *testing.T) {
+	c := newCore()
+	hubPub, _, _ := ed25519.GenerateKey(rand.Reader)
+	_, ctrlPriv, _ := ed25519.GenerateKey(rand.Reader)
+	ctrlID := p.NewID()
+	spaceID := "space-push-eof"
+
+	var (
+		mode     atomic.Int32 // 0=drop all, 1=available:false, 2=drop first PUT then 200, 3=503
+		putCalls atomic.Int32
+	)
+	dropConn := func(w http.ResponseWriter) {
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			t.Fatal("httptest server does not support hijacking")
+		}
+		conn, _, err := hj.Hijack()
+		if err != nil {
+			t.Fatalf("hijack failed: %v", err)
+		}
+		_ = conn.Close()
+	}
+	hubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/spaces/"+spaceID+"/push" {
+			http.NotFound(w, r)
+			return
+		}
+		switch mode.Load() {
+		case 0:
+			dropConn(w)
+		case 1:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"available":false,"enabled":false}`))
+		case 2:
+			if r.Method == http.MethodPut && putCalls.Add(1) == 1 {
+				dropConn(w)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"available":true,"enabled":true}`))
+		case 3:
+			http.Error(w, "push not configured", http.StatusServiceUnavailable)
+		}
+	}))
+	defer hubSrv.Close()
+
+	acc := multinode.Accounts{
+		ClientState: p.ClientState{
+			Origin: hubSrv.URL,
+			Key:    ctrlPriv,
+			Membership: p.Membership{
+				Hub:      p.Identity{ID: "hub-push", PublicKey: hubPub},
+				SpaceID:  spaceID,
+				UserID:   "user-1",
+				DeviceID: ctrlID,
+				Role:     p.Controller,
+				Token:    strings.Repeat("c", 43),
+			},
+		},
+	}
+	rawAcc, _ := json.Marshal(acc)
+	if err := c.secretSet(accountKey, rawAcc); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. When Hub drops all connections, GET /native/push and /native/push/targets
+	// must return errors instead of clobbering UI state with available:false.
+	mode.Store(0)
+	if _, _, err := c.request(0, http.MethodGet, "/native/push/targets", ""); err == nil {
+		t.Fatal("expected GET /native/push/targets to return error when Hub is unreachable")
+	}
+	if _, _, err := c.request(0, http.MethodGet, "/native/push", ""); err == nil {
+		t.Fatal("expected GET /native/push to return error when Hub is unreachable")
+	}
+
+	// 2. When Hub explicitly reports available:false with HTTP 200, probes succeed.
+	mode.Store(1)
+	rawTargets, _, err := c.request(0, http.MethodGet, "/native/push/targets", "")
+	if err != nil {
+		t.Fatalf("expected GET /native/push/targets 200 to succeed, got %v", err)
+	}
+	if strings.Contains(string(rawTargets), `"hub":true`) {
+		t.Fatalf("expected hub:false when Hub reports unavailable, got %s", rawTargets)
+	}
+	rawSettings, _, err := c.request(0, http.MethodGet, "/native/push", "")
+	if err != nil {
+		t.Fatalf("expected GET /native/push 200 to succeed, got %v", err)
+	}
+	var gotSettings p.PushSettings
+	if err := json.Unmarshal(rawSettings, &gotSettings); err != nil || gotSettings.Available {
+		t.Fatalf("expected available:false settings, got %s (err=%v)", rawSettings, err)
+	}
+
+	// 3. Initial registration failure must not mark push token as enabled locally,
+	// while still persisting the 32-byte seal key.
+	mode.Store(3)
+	if err := c.registerPushToken(strings.Repeat("ab", 32), "production"); err == nil {
+		t.Fatal("expected registerPushToken to fail on 503")
+	}
+	pref := c.pushPreference()
+	if pref.Token != "" {
+		t.Fatalf("expected local token to remain empty after failed registration, got %q", pref.Token)
+	}
+	if len(pref.Key) != 32 || pref.DeviceID != ctrlID {
+		t.Fatalf("expected 32-byte seal key prepared for device %q, got len=%d dev=%q", ctrlID, len(pref.Key), pref.DeviceID)
+	}
+
+	// 4. First PUT hitting EOF retries automatically on a fresh connection and saves token.
+	mode.Store(2)
+	tokenHex := strings.Repeat("cd", 32)
+	if err := c.registerPushToken(tokenHex, "production"); err != nil {
+		t.Fatalf("expected registerPushToken to recover from initial EOF, got %v", err)
+	}
+	if putCalls.Load() != 2 {
+		t.Fatalf("expected 2 PUT attempts (initial EOF + retry), got %d", putCalls.Load())
+	}
+	pref = c.pushPreference()
+	if pref.Token != tokenHex {
+		t.Fatalf("expected persisted token %q after successful registration, got %q", tokenHex, pref.Token)
+	}
+}

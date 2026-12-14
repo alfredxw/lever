@@ -251,6 +251,7 @@ type directPeerRealtime struct {
 	nodeID    string
 	hubScoped bool
 	connected atomic.Bool
+	viaRelay  atomic.Bool
 
 	mu             sync.Mutex
 	closed         bool
@@ -280,6 +281,10 @@ func newDirectPeerRealtime(c *core, st p.ClientState, nodeID string) *directPeer
 
 func (dr *directPeerRealtime) IsConnected() bool {
 	return dr != nil && dr.connected.Load()
+}
+
+func (dr *directPeerRealtime) IsViaRelay() bool {
+	return dr != nil && dr.viaRelay.Load()
 }
 
 func (dr *directPeerRealtime) SetOverviewActive(active bool) {
@@ -403,12 +408,14 @@ func (dr *directPeerRealtime) supervise(ctx context.Context) {
 		target, err := dr.core.lan.DirectRealtimeTarget(dialCtx, dr.st, dr.nodeID)
 		dialCancel()
 		if err != nil {
+			dr.viaRelay.Store(false)
 			wasDisconnected.Store(true)
 			if !dr.waitRetry(ctx, delay) {
 				return
 			}
 			continue
 		}
+		dr.viaRelay.Store(strings.HasPrefix(target.URL, "wss://relay-peer.invalid/"))
 
 		cycleCh := make(chan struct{}, 1)
 		triggerCycle := func() {

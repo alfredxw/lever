@@ -331,6 +331,7 @@ func newDemoState(zh bool) *demoState {
 			CreatedAt:  ts(-2 * time.Hour),
 			StartedAt:  ts(-2 * time.Hour),
 			FinishedAt: ts(-118 * time.Minute),
+			Diff:       &model.RunDiffSummary{Files: 2, Additions: 28, Deletions: 7},
 		},
 		{
 			ID:             "run-dev-perf-1",
@@ -2041,6 +2042,9 @@ func (c *core) demoNodeRequest(d *demoState, method, sub string, q url.Values, b
 	case method == http.MethodGet && strings.HasPrefix(sub, "/agents/") && strings.HasSuffix(sub, "/terminals"):
 		return json.RawMessage("[]"), "", nil
 
+	case method == http.MethodGet && strings.HasPrefix(sub, "/agents/") && strings.Contains(sub, "/terminals/") && strings.HasSuffix(sub, "/snapshot"):
+		return nil, "", &p.HTTPError{Status: 404, Message: "Terminal session not found"}
+
 	case method == http.MethodGet && sub == "/ports":
 		return json.RawMessage("[]"), "", nil
 
@@ -3432,7 +3436,7 @@ func (c *core) demoWorkspaceRequest(d *demoState, method, sub string, q url.Valu
 		return marshal(model.TurnReview{
 			RunID: q.Get("run"),
 			Changes: []model.RunChanges{
-				{Root: model.Root{ID: demoRootID, Path: demoRootPath}, Files: files},
+				{Root: model.Root{ID: demoRootID, Path: demoRootPath}, Available: true, Files: files},
 			},
 		})
 
