@@ -349,6 +349,7 @@ func (s *Server) routes(mux *http.ServeMux) {
 	s.mcpServerRoutes(mux)
 	s.textGenerationRoutes(mux)
 	mux.HandleFunc("GET /api/agents/{id}/terminals", s.listTerminals)
+	mux.HandleFunc("GET /api/agents/{id}/terminals/{terminalId}/snapshot", s.terminalSnapshot)
 	mux.HandleFunc("GET /api/agents/{id}/terminal", s.terminal)
 	mux.HandleFunc("DELETE /api/agents/{id}/terminal", s.closeTerminal)
 	mux.HandleFunc("GET /api/agents/{id}/launch-configs", s.launchConfigs)

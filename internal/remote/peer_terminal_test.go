@@ -124,6 +124,16 @@ func TestPeerTerminalSurvivesDisconnectSharesSpaceAndExplicitDelete(t *testing.T
 	if len(summaries) != 1 || summaries[0].ID != termID || summaries[0].Status != "running" {
 		t.Fatalf("unexpected peer terminal list: %+v", summaries)
 	}
+	// 2b. Snapshot endpoint returns cleaned terminal tail for authorized admin peer and 404 for unknown IDs.
+	snapRaw := callPeer(t, h, actor, http.MethodGet, "/peer/v1/agents/agent-a/terminals/"+termID+"/snapshot?lines=40", nil, http.StatusOK)
+	var snap terminal.Snapshot
+	if err := json.Unmarshal(snapRaw, &snap); err != nil {
+		t.Fatal(err)
+	}
+	if snap.TerminalID != termID || !strings.Contains(snap.Text, "INIT_READY") {
+		t.Fatalf("unexpected peer terminal snapshot: %+v", snap)
+	}
+	callPeer(t, h, actor, http.MethodGet, "/peer/v1/agents/agent-a/terminals/missing-id/snapshot", nil, http.StatusNotFound)
 	// Local Manager.List sees the exact same terminal (no peer/ namespace split).
 	localList := h.App.Terminals.List("agent-a", "")
 	if len(localList) != 1 || localList[0].ID != termID {

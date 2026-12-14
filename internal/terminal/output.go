@@ -170,6 +170,9 @@ func (s *Session) record(data []byte, size Size) bool {
 		}
 		s.size = size
 	}
+	if size.Cols == 0 && len(data) > 0 {
+		s.osc.feed(data)
+	}
 	h := &s.history
 	// Coalesce tiny unread chunks into the tail frame (up to OutputFrameBytes)
 	// so bursts of small writes (e.g. shell loops) neither inflate frame counts

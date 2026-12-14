@@ -48,9 +48,11 @@ type Summary struct {
 	Cwd         string `json:"cwd"`
 	Cols        int    `json:"cols"`
 	Rows        int    `json:"rows"`
-	Status      string `json:"status"`
-	ExitCode    *int   `json:"exitCode,omitempty"`
-	ViewerCount int    `json:"viewerCount"`
+	Status       string `json:"status"`
+	ExitCode     *int   `json:"exitCode,omitempty"`
+	LastCommand  string `json:"lastCommand,omitempty"`
+	LastExitCode *int   `json:"lastExitCode,omitempty"`
+	ViewerCount  int    `json:"viewerCount"`
 	CreatedAt   string `json:"createdAt"`
 	UpdatedAt   string `json:"updatedAt"`
 }
@@ -214,9 +216,11 @@ func (m *Manager) List(agentID, sessionID string) []Summary {
 			Cwd:         it.s.cmd.Dir,
 			Cols:        it.s.size.Cols,
 			Rows:        it.s.size.Rows,
-			Status:      status,
-			ExitCode:    exitCode,
-			ViewerCount: len(it.s.viewers),
+			Status:       status,
+			ExitCode:     exitCode,
+			LastCommand:  it.s.osc.lastCommand,
+			LastExitCode: cloneIntPtr(it.s.osc.lastExitCode),
+			ViewerCount:  len(it.s.viewers),
 			CreatedAt:   it.s.createdAt.UTC().Format(time.RFC3339Nano),
 			UpdatedAt:   it.s.updatedAt.UTC().Format(time.RFC3339Nano),
 		})
@@ -449,6 +453,7 @@ type Session struct {
 	expiryGen     uint64      // guarded by Manager.mu and Session.mu
 	size          Size
 	history       outputHistory
+	osc           oscMetadata
 	changed       chan struct{}
 	updatedAt     time.Time
 	exited        bool

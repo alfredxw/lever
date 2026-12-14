@@ -3,8 +3,10 @@ package remote
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 
 	"lever/internal/app"
@@ -52,6 +54,47 @@ func (q *peerRequest) listTerminals(_ http.ResponseWriter, r *http.Request) (any
 		return nil, os.ErrPermission
 	}
 	return q.host.App.Terminals.List(agent, session), nil
+}
+
+func (q *peerRequest) terminalSnapshot(_ http.ResponseWriter, r *http.Request) (any, error) {
+	agent, session, id := r.PathValue("id"), r.URL.Query().Get("sessionId"), r.PathValue("terminalId")
+	if !validPeerTerminalID(id) {
+		return nil, &app.Error{Status: 400, Message: "Invalid terminal ID"}
+	}
+	if q.policy.readOnly || q.actor.draining {
+		return nil, os.ErrPermission
+	}
+	if session != "" {
+		if _, err := q.target(r.Context(), "session", session); err != nil {
+			return nil, err
+		}
+	}
+	dirs, _, err := q.host.App.UseScope(r.Context(), agent, session, "", false)
+	if err != nil {
+		return nil, err
+	}
+	rootID := r.URL.Query().Get("root")
+	if rootID == "" {
+		rootID = dirs.PrimaryRootID
+	}
+	root, err := workspace.Root(dirs, rootID)
+	dataDir, dirErr := workspace.Canonical(q.host.App.Store.Dir)
+	if err != nil || dirErr != nil || !workspace.PeerAllowsRoot(root, dataDir) {
+		return nil, os.ErrPermission
+	}
+	lines := terminal.DefaultSnapshotLines
+	if rawLines := r.URL.Query().Get("lines"); rawLines != "" {
+		parsed, err := strconv.Atoi(rawLines)
+		if err != nil || parsed <= 0 {
+			return nil, &app.Error{Status: 400, Message: "Invalid lines parameter"}
+		}
+		lines = parsed
+	}
+	snap, err := q.host.App.Terminals.Snapshot(terminal.Key{Agent: agent, Conversation: session, ID: id}, lines, terminal.DefaultSnapshotBytes)
+	if errors.Is(err, terminal.ErrNotFound) {
+		return nil, &app.Error{Status: 404, Message: "Terminal session not found"}
+	}
+	return snap, err
 }
 
 func (q *peerRequest) closeTerminal(_ http.ResponseWriter, r *http.Request) (any, error) {

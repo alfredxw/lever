@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"os"
+	"strconv"
 
 	"lever/internal/app"
 	"lever/internal/device"
@@ -22,6 +23,33 @@ func (s *Server) listTerminals(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	respond(w, s.App.Terminals.List(r.PathValue("id"), r.URL.Query().Get("sessionId")), nil)
+}
+
+func (s *Server) terminalSnapshot(w http.ResponseWriter, r *http.Request) {
+	if _, _, err := s.App.UseScope(r.Context(), r.PathValue("id"), r.URL.Query().Get("sessionId"), "", false); err != nil {
+		respond(w, nil, err)
+		return
+	}
+	id := r.PathValue("terminalId")
+	if id == "" || len(id) > 128 {
+		respond(w, nil, &app.Error{Status: 400, Message: "Invalid terminal ID"})
+		return
+	}
+	lines := terminal.DefaultSnapshotLines
+	if rawLines := r.URL.Query().Get("lines"); rawLines != "" {
+		parsed, err := strconv.Atoi(rawLines)
+		if err != nil || parsed <= 0 {
+			respond(w, nil, &app.Error{Status: 400, Message: "Invalid lines parameter"})
+			return
+		}
+		lines = parsed
+	}
+	snap, err := s.App.Terminals.Snapshot(terminalKey(r, id), lines, terminal.DefaultSnapshotBytes)
+	if errors.Is(err, terminal.ErrNotFound) {
+		respond(w, nil, &app.Error{Status: 404, Message: "Terminal session not found"})
+		return
+	}
+	respond(w, snap, err)
 }
 
 func (s *Server) closeTerminal(w http.ResponseWriter, r *http.Request) {

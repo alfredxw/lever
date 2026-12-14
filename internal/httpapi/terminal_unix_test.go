@@ -406,3 +406,31 @@ func TestTerminalListEndpoint(t *testing.T) {
 		t.Fatalf("expected empty list after close, got %+v", listed)
 	}
 }
+
+func TestTerminalSnapshotEndpoint(t *testing.T) {
+	t.Setenv("SHELL", "/bin/sh")
+	f := newFixture(t)
+	agent := f.agent("codex")
+
+	f.request("GET", "/agents/"+agent.ID+"/terminals/missing/snapshot", nil, 404, nil)
+
+	id := app.ID()
+	conn := terminalConnect(t, f, agent.ID, id, true)
+	terminalReady(t, conn)
+	terminalInput(t, conn, "printf '\\033[31mSNAP_ERR_LINE\\033[0m\\n'\r")
+	terminalUntil(t, conn, "SNAP_ERR_LINE")
+
+	var snap struct {
+		TerminalID string `json:"terminalId"`
+		Cwd        string `json:"cwd"`
+		Status     string `json:"status"`
+		Text       string `json:"text"`
+		Lines      int    `json:"lines"`
+	}
+	f.request("GET", "/agents/"+agent.ID+"/terminals/"+id+"/snapshot?lines=40", nil, 200, &snap)
+	if snap.TerminalID != id || snap.Status != "running" || !strings.Contains(snap.Text, "SNAP_ERR_LINE") || strings.Contains(snap.Text, "\x1b[") {
+		t.Fatalf("unexpected snapshot: %+v", snap)
+	}
+	f.request("GET", "/agents/"+agent.ID+"/terminals/"+id+"/snapshot?lines=0", nil, 400, nil)
+	f.request("DELETE", "/agents/"+agent.ID+"/terminal", map[string][]string{"ids": {id}}, 200, nil)
+}

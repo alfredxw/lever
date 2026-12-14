@@ -149,6 +149,21 @@ func (a *App) validateReferences(ctx context.Context, q store.Queryer, reference
 			if err != nil || (page.Scheme != "https" && page.Scheme != "http") || page.Hostname() == "" || page.User != nil || page.RawQuery != "" || page.Fragment != "" {
 				return invalid("Invalid browser element address")
 			}
+		case "terminalOutput":
+			snippet := ref.Terminal
+			if snippet == nil ||
+				strings.TrimSpace(snippet.Text) == "" ||
+				len(snippet.Text) > model.MaxTerminalSnippetBytes ||
+				strings.ContainsRune(snippet.Text, 0) ||
+				len(snippet.TerminalID) > 128 ||
+				strings.ContainsAny(snippet.TerminalID, "\r\n\x00") ||
+				len(snippet.Cwd) > model.MaxTerminalCwdBytes ||
+				strings.ContainsAny(snippet.Cwd, "\r\n\x00") ||
+				len(snippet.Command) > model.MaxTerminalCommandBytes ||
+				strings.ContainsAny(snippet.Command, "\r\n\x00") ||
+				snippet.Lines < 0 {
+				return invalid("Invalid terminal output reference")
+			}
 		case "file":
 			path, err := filepath.EvalSymlinks(ref.Path)
 			if err != nil || !filepath.IsAbs(path) {

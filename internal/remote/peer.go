@@ -262,6 +262,7 @@ func (h *Host) peerRoutes() http.Handler {
 	handle("POST /peer/v1/agents/{id}/memory/ignored/remove", p.AccessAdmin, "agent", (*peerRequest).removeAgentMemoryIgnored)
 	handle("POST /peer/v1/agents/{id}/memory/auto-update", p.AccessAdmin, "agent", (*peerRequest).actOnAgentMemoryAutoUpdate)
 	handle("GET /peer/v1/agents/{id}/terminals", p.AccessAdmin, "agent", (*peerRequest).listTerminals)
+	handle("GET /peer/v1/agents/{id}/terminals/{terminalId}/snapshot", p.AccessAdmin, "agent", (*peerRequest).terminalSnapshot)
 	handle("GET /peer/v1/agents/{id}/terminal", p.AccessAdmin, "agent", (*peerRequest).terminal)
 	handle("DELETE /peer/v1/agents/{id}/terminal", p.AccessAdmin, "agent", (*peerRequest).closeTerminal)
 	handle("GET /peer/v1/ports", p.AccessChat, "", (*peerRequest).listPorts)
