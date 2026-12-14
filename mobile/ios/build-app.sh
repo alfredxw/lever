@@ -111,17 +111,16 @@ verify_archive_bundle() {
   local expected_build="$3"
   local app="$archive/Products/Applications/Lever.app"
 
-  if [[ ! -f "$app/PrivacyInfo.xcprivacy" ]]; then
-    echo "error: missing PrivacyInfo.xcprivacy in archived Lever.app" >&2
-    exit 1
-  fi
-
   local bundle plist ver bld
   for bundle in \
     "$app" \
     "$app/PlugIns/LeverLiveActivityExtension.appex" \
     "$app/PlugIns/LeverNotificationServiceExtension.appex" \
     "$app/PlugIns/LeverShareExtension.appex"; do
+    if [[ ! -f "$bundle/PrivacyInfo.xcprivacy" ]]; then
+      echo "error: missing PrivacyInfo.xcprivacy in $(basename "$bundle")" >&2
+      exit 1
+    fi
     plist="$bundle/Info.plist"
     ver="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")"
     bld="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$plist")"

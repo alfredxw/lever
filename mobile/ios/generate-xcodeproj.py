@@ -542,18 +542,21 @@ def generate() -> None:
     widget = uid("target:widget")
     widget_product = uid("product:widget")
     widget_sources = uid("phase:widget-sources")
+    widget_resources = uid("phase:widget-resources")
     widget_configs = uid("configlist:widget")
     widget_dependency = uid("dependency:widget")
     widget_proxy = uid("proxy:widget")
     nse = uid("target:nse")
     nse_product = uid("product:nse")
     nse_sources = uid("phase:nse-sources")
+    nse_resources = uid("phase:nse-resources")
     nse_configs = uid("configlist:nse")
     nse_dependency = uid("dependency:nse")
     nse_proxy = uid("proxy:nse")
     share = uid("target:share")
     share_product = uid("product:share")
     share_sources = uid("phase:share-sources")
+    share_resources = uid("phase:share-resources")
     share_configs = uid("configlist:share")
     share_dependency = uid("dependency:share")
     share_proxy = uid("proxy:share")
@@ -563,6 +566,20 @@ def generate() -> None:
     widget_entries = []
     nse_entries = []
     share_entries = []
+    widget_resource_entries = []
+    nse_resource_entries = []
+    share_resource_entries = []
+    if has_privacy_manifest:
+        for ext_name, ext_res in (
+            ("widget", widget_resource_entries),
+            ("nse", nse_resource_entries),
+            ("share", share_resource_entries),
+        ):
+            ext_priv_build = uid(f"{ext_name}-build:PrivacyInfo.xcprivacy")
+            build_files.append(
+                f"\t\t{ext_priv_build} /* PrivacyInfo.xcprivacy in Resources */ = {{isa = PBXBuildFile; fileRef = {ID_PRIVACY_REF} /* PrivacyInfo.xcprivacy */; }};"
+            )
+            ext_res.append(ext_priv_build)
     widget_dir = IOS_DIR / "LeverLiveActivity"
     nse_dir = IOS_DIR / "LeverNotificationService"
     share_dir = IOS_DIR / "LeverShareExtension"
@@ -718,35 +735,38 @@ def generate() -> None:
 
         {widget} /* LeverLiveActivityExtension */ = {{
             isa = PBXNativeTarget; buildConfigurationList = {widget_configs};
-            buildPhases = ({widget_sources}, ); buildRules = (); dependencies = ();
+            buildPhases = ({widget_sources}, {widget_resources}, ); buildRules = (); dependencies = ();
             name = LeverLiveActivityExtension; productReference = {widget_product};
             productType = "com.apple.product-type.app-extension";
         }};
         {widget_configs} = {{isa = XCConfigurationList; buildConfigurations = ({', '.join(widget_config_ids)}, ); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; }};
         {chr(10).join(widget_config_objects)}
         {widget_sources} = {{isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = ({', '.join(widget_entries)}); runOnlyForDeploymentPostprocessing = 0; }};
+        {widget_resources} = {{isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = ({', '.join(widget_resource_entries)}); runOnlyForDeploymentPostprocessing = 0; }};
         {widget_proxy} = {{isa = PBXContainerItemProxy; containerPortal = {ID_PROJECT}; proxyType = 1; remoteGlobalIDString = {widget}; remoteInfo = LeverLiveActivityExtension; }};
         {widget_dependency} = {{isa = PBXTargetDependency; target = {widget}; targetProxy = {widget_proxy}; }};
         {nse} /* LeverNotificationServiceExtension */ = {{
             isa = PBXNativeTarget; buildConfigurationList = {nse_configs};
-            buildPhases = ({nse_sources}, ); buildRules = (); dependencies = ();
+            buildPhases = ({nse_sources}, {nse_resources}, ); buildRules = (); dependencies = ();
             name = LeverNotificationServiceExtension; productReference = {nse_product};
             productType = "com.apple.product-type.app-extension";
         }};
         {nse_configs} = {{isa = XCConfigurationList; buildConfigurations = ({', '.join(nse_config_ids)}, ); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; }};
         {chr(10).join(nse_config_objects)}
         {nse_sources} = {{isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = ({', '.join(nse_entries)}); runOnlyForDeploymentPostprocessing = 0; }};
+        {nse_resources} = {{isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = ({', '.join(nse_resource_entries)}); runOnlyForDeploymentPostprocessing = 0; }};
         {nse_proxy} = {{isa = PBXContainerItemProxy; containerPortal = {ID_PROJECT}; proxyType = 1; remoteGlobalIDString = {nse}; remoteInfo = LeverNotificationServiceExtension; }};
         {nse_dependency} = {{isa = PBXTargetDependency; target = {nse}; targetProxy = {nse_proxy}; }};
         {share} /* LeverShareExtension */ = {{
             isa = PBXNativeTarget; buildConfigurationList = {share_configs};
-            buildPhases = ({share_sources}, ); buildRules = (); dependencies = ();
+            buildPhases = ({share_sources}, {share_resources}, ); buildRules = (); dependencies = ();
             name = LeverShareExtension; productReference = {share_product};
             productType = "com.apple.product-type.app-extension";
         }};
         {share_configs} = {{isa = XCConfigurationList; buildConfigurations = ({', '.join(share_config_ids)}, ); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; }};
         {chr(10).join(share_config_objects)}
         {share_sources} = {{isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = ({', '.join(share_entries)}); runOnlyForDeploymentPostprocessing = 0; }};
+        {share_resources} = {{isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = ({', '.join(share_resource_entries)}); runOnlyForDeploymentPostprocessing = 0; }};
         {share_proxy} = {{isa = PBXContainerItemProxy; containerPortal = {ID_PROJECT}; proxyType = 1; remoteGlobalIDString = {share}; remoteInfo = LeverShareExtension; }};
         {share_dependency} = {{isa = PBXTargetDependency; target = {share}; targetProxy = {share_proxy}; }};
         {embed_phase} = {{isa = PBXCopyFilesBuildPhase; buildActionMask = 2147483647; dstPath = ""; dstSubfolderSpec = 13; files = ({embed_build}, {embed_nse_build}, {embed_share_build}, ); name = "Embed App Extensions"; runOnlyForDeploymentPostprocessing = 0; }};

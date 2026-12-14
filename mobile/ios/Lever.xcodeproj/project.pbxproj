@@ -8,7 +8,7 @@
 
         A5A0AA9F4FB5BC8D9254438A /* LeverLiveActivityExtension */ = {
             isa = PBXNativeTarget; buildConfigurationList = 0F2F9B54D12A43C3DA590081;
-            buildPhases = (63CE7886BFE0F651D1CD249B, ); buildRules = (); dependencies = ();
+            buildPhases = (63CE7886BFE0F651D1CD249B, B47405A05EA438C6AC43B8A7, ); buildRules = (); dependencies = ();
             name = LeverLiveActivityExtension; productReference = 4C47665D1BA4105DF9684DC4;
             productType = "com.apple.product-type.app-extension";
         };
@@ -42,11 +42,12 @@ D8298818B7734E0834D62B26 = {isa = XCBuildConfiguration; buildSettings = {
         TARGETED_DEVICE_FAMILY = "1,2";
     }; name = Release; };
         63CE7886BFE0F651D1CD249B = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (FC97AAE2B8275CF30109D778, A89CF43D782A34B0456E3584, 447A92628F053730F1B611BF); runOnlyForDeploymentPostprocessing = 0; };
+        B47405A05EA438C6AC43B8A7 = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (7003AA2FEA43774FA19C6FFE); runOnlyForDeploymentPostprocessing = 0; };
         0DD22CB6C2E8E29B0AF6C12D = {isa = PBXContainerItemProxy; containerPortal = 98F54143AB4E86B28C3AFEE0; proxyType = 1; remoteGlobalIDString = A5A0AA9F4FB5BC8D9254438A; remoteInfo = LeverLiveActivityExtension; };
         A4C80477431259D93FE11E57 = {isa = PBXTargetDependency; target = A5A0AA9F4FB5BC8D9254438A; targetProxy = 0DD22CB6C2E8E29B0AF6C12D; };
         34F8DEC85A7BBABD0CE37D96 /* LeverNotificationServiceExtension */ = {
             isa = PBXNativeTarget; buildConfigurationList = CADAA94BFCD1B0974E9BD755;
-            buildPhases = (452D9E51004E3A18F35EE280, ); buildRules = (); dependencies = ();
+            buildPhases = (452D9E51004E3A18F35EE280, A69BD541BA683C7CB0C277E7, ); buildRules = (); dependencies = ();
             name = LeverNotificationServiceExtension; productReference = F3DC80A29F5E87E5616CFF0C;
             productType = "com.apple.product-type.app-extension";
         };
@@ -82,11 +83,12 @@ D8298818B7734E0834D62B26 = {isa = XCBuildConfiguration; buildSettings = {
         TARGETED_DEVICE_FAMILY = "1,2";
     }; name = Release; };
         452D9E51004E3A18F35EE280 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (F4BC36C55775E971A2FD46C8, D6B01D543F957C3618981F7D, FF631CE49AC1E9A4BF2EDBCF, 4E9CD1B7AB4D681BBD58EE1A); runOnlyForDeploymentPostprocessing = 0; };
+        A69BD541BA683C7CB0C277E7 = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (9C9186E73DF42DAFAED477B9); runOnlyForDeploymentPostprocessing = 0; };
         18D593ECA8607B91CD292284 = {isa = PBXContainerItemProxy; containerPortal = 98F54143AB4E86B28C3AFEE0; proxyType = 1; remoteGlobalIDString = 34F8DEC85A7BBABD0CE37D96; remoteInfo = LeverNotificationServiceExtension; };
         74739CDB892DD89D25189F47 = {isa = PBXTargetDependency; target = 34F8DEC85A7BBABD0CE37D96; targetProxy = 18D593ECA8607B91CD292284; };
         1A6609CC8685B17F5F513A3B /* LeverShareExtension */ = {
             isa = PBXNativeTarget; buildConfigurationList = 416CBBFE8ED08C7505E56156;
-            buildPhases = (4C846C139B81034FE34B4593, ); buildRules = (); dependencies = ();
+            buildPhases = (4C846C139B81034FE34B4593, 7722D41835DE99BEE93A6E77, ); buildRules = (); dependencies = ();
             name = LeverShareExtension; productReference = E71C90507EE7525A9470A6D9;
             productType = "com.apple.product-type.app-extension";
         };
@@ -122,6 +124,7 @@ D8298818B7734E0834D62B26 = {isa = XCBuildConfiguration; buildSettings = {
         TARGETED_DEVICE_FAMILY = "1,2";
     }; name = Release; };
         4C846C139B81034FE34B4593 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (38A983C634595E77244A8E2F, 0D2EFC2BE7DBBEF1C8BB4A8A, 11FB9978F3D64A696AB5BB3F); runOnlyForDeploymentPostprocessing = 0; };
+        7722D41835DE99BEE93A6E77 = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (BC2B8601E3F995C153F7EA89); runOnlyForDeploymentPostprocessing = 0; };
         991158F1E81F0D6E3C5D00A0 = {isa = PBXContainerItemProxy; containerPortal = 98F54143AB4E86B28C3AFEE0; proxyType = 1; remoteGlobalIDString = 1A6609CC8685B17F5F513A3B; remoteInfo = LeverShareExtension; };
         990E07EB0F23E08E96FCDF37 = {isa = PBXTargetDependency; target = 1A6609CC8685B17F5F513A3B; targetProxy = 991158F1E81F0D6E3C5D00A0; };
         F0AB04EE052351C80F3286E9 = {isa = PBXCopyFilesBuildPhase; buildActionMask = 2147483647; dstPath = ""; dstSubfolderSpec = 13; files = (39F95DEC07F755CBA70D5AF6, E45433C7292B694C4B6ADE6F, D8430356AB4362F2789AFC64, ); name = "Embed App Extensions"; runOnlyForDeploymentPostprocessing = 0; };
@@ -139,6 +142,9 @@ D8298818B7734E0834D62B26 = {isa = XCBuildConfiguration; buildSettings = {
 		A77C733AB7DF8DA2D0A668D8 /* Nuke */ = {isa = PBXBuildFile; productRef = 6AF54ECD60AF548D575E8D7A; };
 		2F02161A13FB528FBCB276C2 /* NukeUI */ = {isa = PBXBuildFile; productRef = EAA4B04DE8834F268B517782; };
 		C95838A45B5E0778E58F2163 /* SwiftTerm */ = {isa = PBXBuildFile; productRef = CD9A37E62C00288810FF0572; };
+		7003AA2FEA43774FA19C6FFE /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 9931E363DE1366E8771C8468 /* PrivacyInfo.xcprivacy */; };
+		9C9186E73DF42DAFAED477B9 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 9931E363DE1366E8771C8468 /* PrivacyInfo.xcprivacy */; };
+		BC2B8601E3F995C153F7EA89 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 9931E363DE1366E8771C8468 /* PrivacyInfo.xcprivacy */; };
 		39F95DEC07F755CBA70D5AF6 = {isa = PBXBuildFile; fileRef = 4C47665D1BA4105DF9684DC4; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		E45433C7292B694C4B6ADE6F = {isa = PBXBuildFile; fileRef = F3DC80A29F5E87E5616CFF0C; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		D8430356AB4362F2789AFC64 = {isa = PBXBuildFile; fileRef = E71C90507EE7525A9470A6D9; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
