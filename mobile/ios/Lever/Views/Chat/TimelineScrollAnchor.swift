@@ -30,6 +30,20 @@ final class TimelineLiveActivityNotifier {
 
 // MARK: - Persistent Per-Conversation Row Height Cache
 
+/// Optional opt-in for timeline items whose stable `id` can switch between distinct vertical
+/// layouts (e.g. a folded single-line cleared topic row vs. a full expanded topic card).
+/// Distinct height keys keep `TimelineHeightStore` measurements isolated per layout variant
+/// and allow `TimelineCollectionViewController` to refresh geometry cleanly across visible
+/// and off-screen rows whenever a variant flips.
+protocol TimelineHeightVaryingItem {
+    var timelineHeightKey: String { get }
+    var timelineEstimatedHeight: CGFloat? { get }
+}
+
+extension TimelineHeightVaryingItem {
+    var timelineEstimatedHeight: CGFloat? { nil }
+}
+
 /// Bounded in-memory cache of exact measured row heights keyed by `(conversationKey, widthBucket)`
 /// so recycling, switching back to a conversation, and upward scrolling have exact row geometry.
 @MainActor
@@ -71,8 +85,11 @@ final class TimelineHeightStore {
         guard !conversationKey.isEmpty else { return }
         let prefix = "\(conversationKey)|"
         for key in Array(heightsByBucketKey.keys) where key.hasPrefix(prefix) {
-            guard var map = heightsByBucketKey[key], map.count > validIDs.count + 64 else { continue }
-            map = map.filter { validIDs.contains($0.key) }
+            guard var map = heightsByBucketKey[key], map.count > validIDs.count * 2 + 64 else { continue }
+            map = map.filter { entryKey, _ in
+                let baseID = entryKey.split(separator: "\u{1F}", maxSplits: 1).first.map(String.init) ?? entryKey
+                return validIDs.contains(baseID)
+            }
             heightsByBucketKey[key] = map
         }
     }
@@ -283,6 +300,8 @@ final class TimelineCollectionLayout: UICollectionViewLayout {
 
     var conversationKey: String = ""
     var itemIDs: [String] = []
+    var itemHeightKeys: [String] = []
+    var itemEstimatedHeights: [CGFloat?] = []
     var topHeaderHeight: CGFloat = 0
 
     let horizontalInset: CGFloat = 15
@@ -310,7 +329,7 @@ final class TimelineCollectionLayout: UICollectionViewLayout {
     private(set) var totalHeight: CGFloat = 0
     private var lastPreparedWidth: CGFloat = 0
     private var lastPreparedBucketKey: String = ""
-    private var measuredItemIDs: Set<String> = []
+    private var measuredItemKeys: Set<String> = []
     private var fallbackHeights: [String: CGFloat] = [:]
     private var unconsumedOffsetAdjustmentY: CGFloat = 0
     private var pendingBottomPinVerification: Bool = false
@@ -348,6 +367,14 @@ final class TimelineCollectionLayout: UICollectionViewLayout {
         clearInlineResize()
     }
 
+    private func heightKey(at index: Int) -> String {
+        index < itemHeightKeys.count ? itemHeightKeys[index] : itemIDs[index]
+    }
+
+    private func estimatedHeight(at index: Int) -> CGFloat {
+        (index < itemEstimatedHeights.count ? itemEstimatedHeights[index] : nil) ?? defaultEstimatedHeight
+    }
+
     private func hasMeasuredVisibleItemBelow(index: Int, visibleBottom: CGFloat) -> Bool {
         let next = index + 1
         guard next < frames.count, frames.count == itemIDs.count else { return false }
@@ -355,7 +382,7 @@ final class TimelineCollectionLayout: UICollectionViewLayout {
             if frames[i].minY >= visibleBottom {
                 break
             }
-            if measuredItemIDs.contains(itemIDs[i]) {
+            if measuredItemKeys.contains(heightKey(at: i)) {
                 return true
             }
         }
@@ -457,16 +484,17 @@ final class TimelineCollectionLayout: UICollectionViewLayout {
         let bucketKey = "\(conversationKey)|\(Int(width.rounded()))"
         if bucketKey != lastPreparedBucketKey {
             lastPreparedBucketKey = bucketKey
-            measuredItemIDs.removeAll(keepingCapacity: true)
+            measuredItemKeys.removeAll(keepingCapacity: true)
             fallbackHeights.removeAll(keepingCapacity: true)
         }
         let bucketMap = heightStore.bucket(conversationKey: conversationKey, width: width)
         for (idx, id) in itemIDs.enumerated() {
-            let cached = bucketMap?[id] ?? fallbackHeights[id]
+            let hKey = heightKey(at: idx)
+            let cached = bucketMap?[hKey] ?? fallbackHeights[hKey]
             if cached != nil {
-                measuredItemIDs.insert(id)
+                measuredItemKeys.insert(hKey)
             }
-            let h = cached ?? defaultEstimatedHeight
+            let h = cached ?? estimatedHeight(at: idx)
             frames.append(CGRect(x: horizontalInset, y: y, width: width, height: h))
             indexByID[id] = idx
             y += h + interItemSpacing
@@ -569,6 +597,7 @@ final class TimelineCollectionLayout: UICollectionViewLayout {
         guard idx >= 0, idx < itemIDs.count, idx < frames.count else { return context }
 
         let id = itemIDs[idx]
+        let hKey = heightKey(at: idx)
         let width = contentWidth
         let oldHeight = frames[idx].height
         let newHeight = ceil(preferredAttributes.size.height)
@@ -576,12 +605,12 @@ final class TimelineCollectionLayout: UICollectionViewLayout {
         guard newHeight > 1, abs(delta) > 0.5 else { return context }
 
         let heightStore = TimelineHeightStore.shared
-        let storedHeight = heightStore.height(for: id, conversationKey: conversationKey, width: width)
-        let wasUnmeasured = (storedHeight == nil) && !measuredItemIDs.contains(id)
-        heightStore.setHeight(newHeight, for: id, conversationKey: conversationKey, width: width)
-        measuredItemIDs.insert(id)
+        let storedHeight = heightStore.height(for: hKey, conversationKey: conversationKey, width: width)
+        let wasUnmeasured = (storedHeight == nil) && !measuredItemKeys.contains(hKey)
+        heightStore.setHeight(newHeight, for: hKey, conversationKey: conversationKey, width: width)
+        measuredItemKeys.insert(hKey)
         if conversationKey.isEmpty {
-            fallbackHeights[id] = newHeight
+            fallbackHeights[hKey] = newHeight
         }
 
         // Update cached frames and total height immediately so multiple self-sizing passes
@@ -1277,11 +1306,31 @@ where Item.ID == String {
         lastLatestToken = config.latestToken
     }
 
+    private func heightKey(for item: Item) -> String {
+        (item as? TimelineHeightVaryingItem)?.timelineHeightKey ?? item.id
+    }
+
+    private func estimatedHeight(for item: Item) -> CGFloat? {
+        (item as? TimelineHeightVaryingItem)?.timelineEstimatedHeight
+    }
+
+    private func heightKeysDiffer(from list: [Item]) -> Bool {
+        guard layout.itemHeightKeys.count == list.count else { return true }
+        for i in list.indices {
+            if heightKey(for: list[i]) != layout.itemHeightKeys[i] {
+                return true
+            }
+        }
+        return false
+    }
+
     private func resetForConversation(_ config: Configuration) {
         conversationKey = config.conversationKey
         layout.conversationKey = config.conversationKey
         items = deduplicated(config.items)
         layout.itemIDs = items.map(\.id)
+        layout.itemHeightKeys = items.map(heightKey(for:))
+        layout.itemEstimatedHeights = items.map(estimatedHeight(for:))
         layout.topHeaderHeight = resolvedHeaderHeight(for: config)
         layout.pendingPrependAnchor = nil
         layout.activeAnchorID = nil
@@ -1379,6 +1428,17 @@ where Item.ID == String {
                 break
             }
             if identicalIDs {
+                if heightKeysDiffer(from: config.items) {
+                    applyLayoutVariantReload(
+                        newItems: config.items,
+                        newIDs: layout.itemIDs,
+                        newHeightKeys: config.items.map(heightKey(for:)),
+                        newEstimatedHeights: config.items.map(estimatedHeight(for:)),
+                        newHeaderHeight: newHeaderHeight,
+                        config: config
+                    )
+                    return
+                }
                 items = config.items
                 let headerChanged = abs(newHeaderHeight - layout.topHeaderHeight) > 0.5
                 if headerChanged {
@@ -1399,6 +1459,8 @@ where Item.ID == String {
         if oldItems.isEmpty && !newItems.isEmpty {
             items = newItems
             layout.itemIDs = newIDs
+            layout.itemHeightKeys = newItems.map(heightKey(for:))
+            layout.itemEstimatedHeights = newItems.map(estimatedHeight(for:))
             layout.topHeaderHeight = newHeaderHeight
             UIView.performWithoutAnimation {
                 CATransaction.begin()
@@ -1426,6 +1488,8 @@ where Item.ID == String {
         if newItems.isEmpty {
             items = []
             layout.itemIDs = []
+            layout.itemHeightKeys = []
+            layout.itemEstimatedHeights = []
             layout.topHeaderHeight = 0
             deferredPrependConfig = nil
             collectionView.reloadData()
@@ -1436,6 +1500,17 @@ where Item.ID == String {
 
         // Fast path: identical IDs (typing in composer, streaming token, lazy steps, header spinner toggle).
         if oldIDs == newIDs {
+            if heightKeysDiffer(from: newItems) {
+                applyLayoutVariantReload(
+                    newItems: newItems,
+                    newIDs: newIDs,
+                    newHeightKeys: newItems.map(heightKey(for:)),
+                    newEstimatedHeights: newItems.map(estimatedHeight(for:)),
+                    newHeaderHeight: newHeaderHeight,
+                    config: config
+                )
+                return
+            }
             items = newItems
             let headerChanged = abs(newHeaderHeight - layout.topHeaderHeight) > 0.5
             if headerChanged {
@@ -1490,6 +1565,28 @@ where Item.ID == String {
 
         // Snapshot previous items by ID so unchanged visible cells stay untouched after batch update.
         let oldByID = Dictionary(uniqueKeysWithValues: oldItems.map { ($0.id, $0) })
+        let newHeightKeys = newItems.map(heightKey(for:))
+        let newEstimatedHeights = newItems.map(estimatedHeight(for:))
+        let survivingHeightKeyChanged = newItems.enumerated().contains { idx, newItem in
+            guard let oldItem = oldByID[newItem.id] else { return false }
+            return heightKey(for: oldItem) != newHeightKeys[idx]
+        }
+
+        if survivingHeightKeyChanged {
+            applyLayoutVariantReload(
+                newItems: newItems,
+                newIDs: newIDs,
+                newHeightKeys: newHeightKeys,
+                newEstimatedHeights: newEstimatedHeights,
+                newHeaderHeight: newHeaderHeight,
+                config: config
+            )
+            TimelineHeightStore.shared.prune(conversationKey: conversationKey, retaining: newIDSet)
+            if isPurePrepend {
+                lastAutoLoadFirstID = nil
+            }
+            return
+        }
 
         let diff = newIDs.difference(from: oldIDs)
         var deletions: [IndexPath] = []
@@ -1511,6 +1608,8 @@ where Item.ID == String {
             if isDisjointReplacement {
                 self.items = newItems
                 self.layout.itemIDs = newIDs
+                self.layout.itemHeightKeys = newHeightKeys
+                self.layout.itemEstimatedHeights = newEstimatedHeights
                 self.layout.topHeaderHeight = newHeaderHeight
                 self.layout.pendingPrependAnchor = nil
                 self.collectionView.reloadData()
@@ -1520,6 +1619,8 @@ where Item.ID == String {
                 self.collectionView.performBatchUpdates({
                     self.items = newItems
                     self.layout.itemIDs = newIDs
+                    self.layout.itemHeightKeys = newHeightKeys
+                    self.layout.itemEstimatedHeights = newEstimatedHeights
                     self.layout.topHeaderHeight = newHeaderHeight
                     if !deletions.isEmpty {
                         self.collectionView.deleteItems(at: deletions)
@@ -1569,6 +1670,90 @@ where Item.ID == String {
             }
         }
         syncFarFromBottomIfNeeded()
+    }
+
+    private func applyLayoutVariantReload(
+        newItems: [Item],
+        newIDs: [String],
+        newHeightKeys: [String],
+        newEstimatedHeights: [CGFloat?],
+        newHeaderHeight: CGFloat,
+        config: Configuration
+    ) {
+        let newIDSet = Set(newIDs)
+        let wasFollowing = following && !config.holdBottomFollow && layout.activeAnchorID == nil
+        let capturedTopAnchor: (id: String, offsetFromTop: CGFloat)? = {
+            guard !wasFollowing, layout.activeAnchorID == nil else { return nil }
+            let visibleTop = collectionView.contentOffset.y + collectionView.adjustedContentInset.top
+            if let top = layout.topmostVisibleItem(visibleTop: visibleTop), newIDSet.contains(top.id) {
+                return (top.id, top.offsetFromTop)
+            }
+            if let shared = items.first(where: { newIDSet.contains($0.id) }),
+               let f = layout.frame(for: shared.id) {
+                return (shared.id, f.minY - visibleTop)
+            }
+            return nil
+        }()
+
+        cancelProgrammaticAnimation()
+        stopDecelerationIfNeeded()
+        layout.clearInlineResize()
+        layout.pendingPrependAnchor = nil
+        layout.resetTransientAdjustments()
+
+        UIView.performWithoutAnimation {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            self.items = newItems
+            self.layout.itemIDs = newIDs
+            self.layout.itemHeightKeys = newHeightKeys
+            self.layout.itemEstimatedHeights = newEstimatedHeights
+            self.layout.topHeaderHeight = newHeaderHeight
+            self.collectionView.reloadData()
+            self.collectionView.layoutIfNeeded()
+
+            if let activeID = self.layout.activeAnchorID {
+                self.applyAnchorOffsetNow(targetID: activeID, offsetFromTop: config.anchorOffsetFromTop)
+            } else if wasFollowing {
+                self.convergeBottomOffsetWithoutAnimation(maxPasses: 8)
+            } else if let anchor = capturedTopAnchor,
+                      let initialFrame = self.layout.frame(for: anchor.id) {
+                let minVisibleOffset = -max(0, initialFrame.height - min(initialFrame.height, 24))
+                let preservedOffset = max(anchor.offsetFromTop, minVisibleOffset)
+                let insetTop = self.collectionView.adjustedContentInset.top
+                for _ in 0..<4 {
+                    guard let latestFrame = self.layout.frame(for: anchor.id) else { break }
+                    let rawY = latestFrame.minY - insetTop - preservedOffset
+                    let targetY = min(self.maxOffsetY, max(self.minOffsetY, rawY))
+                    if abs(self.collectionView.contentOffset.y - targetY) <= 0.5 {
+                        break
+                    }
+                    self.collectionView.contentOffset = CGPoint(x: self.collectionView.contentOffset.x, y: targetY)
+                    self.collectionView.layoutIfNeeded()
+                }
+            } else if self.collectionView.bounds.width > 1 {
+                let clampedY = min(self.maxOffsetY, max(self.minOffsetY, self.collectionView.contentOffset.y))
+                if abs(self.collectionView.contentOffset.y - clampedY) > 0.5 {
+                    self.collectionView.contentOffset = CGPoint(x: self.collectionView.contentOffset.x, y: clampedY)
+                    self.collectionView.layoutIfNeeded()
+                }
+            }
+            CATransaction.commit()
+        }
+
+        if !wasFollowing && layout.activeAnchorID == nil && !config.holdBottomFollow {
+            let fitsOneScreen = maxOffsetY <= minOffsetY + 0.5
+            let atBottom = fitsOneScreen || distanceFromBottom <= TimelineScrollPolicy.flushBottomTolerance
+            if atBottom && !following {
+                following = true
+                layout.isFollowingBottom = true
+                if unseen { unseen = false }
+            }
+        }
+        syncObservedOffset()
+        refreshVisibleTopHeader(config: config)
+        syncFarFromBottomIfNeeded()
+        emitChromeState()
     }
 
     private func flushDeferredPrependIfNeeded(force: Bool) {
@@ -1675,6 +1860,7 @@ where Item.ID == String {
         cell.lastEnvVersion = envVersion
         let env = config.environment
         let itemID = item.id
+        let viewIdentity = heightKey(for: item)
         let rowView = config.rowContent(index, item)
         let beginResize = TimelineInlineResizeAction { [weak self] awaitsAsync in
             self?.beginInlineResize(for: itemID, awaitsAsyncContent: awaitsAsync)
@@ -1682,7 +1868,7 @@ where Item.ID == String {
         cell.contentConfiguration = UIHostingConfiguration {
             rowView
                 .frame(maxWidth: .infinity, alignment: .topLeading)
-                .id(itemID)
+                .id(viewIdentity)
                 .environment(\.openURL, env.openURL)
                 .environment(\.leverPreviewImage, env.leverPreviewImage)
                 .environment(\.leverTimelineBeginInlineResize, beginResize)
@@ -1915,7 +2101,7 @@ where Item.ID == String {
         let start = max(0, items.count - tailCount)
         let store = TimelineHeightStore.shared
         for idx in start..<items.count {
-            if store.height(for: items[idx].id, conversationKey: conversationKey, width: width) == nil {
+            if store.height(for: heightKey(for: items[idx]), conversationKey: conversationKey, width: width) == nil {
                 return true
             }
         }

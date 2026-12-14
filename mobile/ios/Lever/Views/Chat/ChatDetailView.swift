@@ -403,7 +403,7 @@ struct ChatDetailView: View {
         return store.isLoadingOlderChat(deviceId: route.deviceId, chatId: cid, isPrivate: currentIsPrivate)
     }
 
-    private struct DisplayEntry: Identifiable, Equatable {
+    private struct DisplayEntry: Identifiable, Equatable, TimelineHeightVaryingItem {
         let id: String
         let entry: TimelineEntry
         let agentName: String
@@ -413,6 +413,8 @@ struct ChatDetailView: View {
         let primaryRootId: String?
         let isBusy: Bool
         let isSessionCleared: Bool
+        let foldedCleared: Bool
+        let watchSummary: SessionWatchSummary?
         let canRetry: Bool
         let syncTransition: RunSyncTransition?
         let lazySteps: [RunItem]?
@@ -424,6 +426,14 @@ struct ChatDetailView: View {
         let comparisonError: String?
         let shouldAnimate: Bool
         let shouldHighlight: Bool
+
+        var timelineHeightKey: String {
+            foldedCleared ? "\(id)\u{1F}folded" : id
+        }
+
+        var timelineEstimatedHeight: CGFloat? {
+            foldedCleared ? 36 : nil
+        }
     }
 
     private var allTimelineEntries: [TimelineEntry] {
@@ -471,6 +481,7 @@ struct ChatDetailView: View {
         let mainCleared = snapshot.mainSession.map {
             store.isSessionCleared(deviceId: route.deviceId, session: $0)
         } ?? false
+        let shouldFoldCleared = isAllTopicsMode && topicFilter == .all && store.foldClearedTopics
         let outgoingDelegations = snapshot.delegations?.outgoing
         let curAgentName = agentName
         let curAvatar = agentRecord?.avatar
@@ -516,6 +527,8 @@ struct ChatDetailView: View {
                     primaryRootId: curPrimaryRootId,
                     isBusy: isSending,
                     isSessionCleared: mainCleared,
+                    foldedCleared: false,
+                    watchSummary: nil,
                     canRetry: run.id == lastMainRunId,
                     syncTransition: syncTransition,
                     lazySteps: store.runSteps(deviceId: route.deviceId, runId: run.id),
@@ -528,7 +541,7 @@ struct ChatDetailView: View {
                     shouldAnimate: shouldAnimate,
                     shouldHighlight: shouldHighlight
                 )
-            case .topicCard:
+            case .topicCard(let topic):
                 return DisplayEntry(
                     id: viewID,
                     entry: entry,
@@ -539,6 +552,8 @@ struct ChatDetailView: View {
                     primaryRootId: nil,
                     isBusy: false,
                     isSessionCleared: false,
+                    foldedCleared: shouldFoldCleared && topic.isCleared && topic.status != "sending",
+                    watchSummary: works?.sessionWatchSummary(device: route.deviceId, sessionId: topic.id),
                     canRetry: false,
                     syncTransition: nil,
                     lazySteps: nil,
@@ -562,6 +577,8 @@ struct ChatDetailView: View {
                     primaryRootId: nil,
                     isBusy: isSending,
                     isSessionCleared: false,
+                    foldedCleared: false,
+                    watchSummary: nil,
                     canRetry: false,
                     syncTransition: nil,
                     lazySteps: nil,
@@ -2325,8 +2342,8 @@ struct ChatDetailView: View {
             let topicChatId = !topic.chatId.isEmpty ? topic.chatId : (currentChatId ?? "")
             let topicIsPrivate = isAllTopicsMode ? topic.isPrivateChat : currentIsPrivate
             let isPendingTopic = topic.status == "sending" || topicChatId.isEmpty
-            let shouldFoldCleared = isAllTopicsMode && topicFilter == .all && store.foldClearedTopics
-            let topicWatchSummary = works?.sessionWatchSummary(device: route.deviceId, sessionId: topic.id)
+            let isFoldedCleared = item.foldedCleared
+            let topicWatchSummary = item.watchSummary
             InlineTopicCardView(
                 topic: topic,
                 agentName: item.agentName,
@@ -2335,7 +2352,7 @@ struct ChatDetailView: View {
                 deviceId: route.deviceId,
                 store: store,
                 agentSeed: agentSeed,
-                foldedCleared: shouldFoldCleared,
+                foldedCleared: isFoldedCleared,
                 watchSummary: topicWatchSummary,
                 onOpen: {
                     guard !isPendingTopic else { return }
@@ -2355,9 +2372,9 @@ struct ChatDetailView: View {
             .timelineItemEntrance(
                 animate: item.shouldAnimate,
                 anchor: .bottom,
-                highlightCornerRadius: item.shouldHighlight ? (shouldFoldCleared && topic.isCleared ? 11 : 15) : nil
+                highlightCornerRadius: item.shouldHighlight ? (isFoldedCleared ? 11 : 15) : nil
             )
-            .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: shouldFoldCleared && topic.isCleared ? 11 : 15, style: .continuous))
+            .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: isFoldedCleared ? 11 : 15, style: .continuous))
             .contextMenu {
                 if !isPendingTopic {
                     Button {

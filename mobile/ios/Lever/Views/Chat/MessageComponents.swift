@@ -1629,6 +1629,7 @@ struct InlineTopicCardView: View, Equatable {
                 .padding(.vertical, 1.5)
                 .background(LeverTheme.surfaceInset)
                 .clipShape(Capsule())
+                .fixedSize(horizontal: true, vertical: false)
             }
 
             Spacer(minLength: 4)
