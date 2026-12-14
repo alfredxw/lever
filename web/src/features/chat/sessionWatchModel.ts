@@ -10,6 +10,20 @@ export type SessionWatchSummary = {
   primaryWatch: Automation;
 };
 
+export function formatSessionWatchRemaining(
+  targetSec: number,
+  nowMs: number,
+): string | null {
+  const diffSec = Math.round(targetSec - nowMs / 1000);
+  if (diffSec <= 0) return null;
+  if (diffSec < 60) return `${diffSec}s`;
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 60) return `${mins}m`;
+  const hours = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return remMins > 0 ? `${hours}h ${remMins}m` : `${hours}h`;
+}
+
 export function isSessionWatch(plan: Pick<Automation, "sessionBound" | "destination">): boolean {
   return Boolean(
     plan.sessionBound &&

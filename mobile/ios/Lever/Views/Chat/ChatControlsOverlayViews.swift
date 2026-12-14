@@ -235,19 +235,18 @@ struct SessionWatchBarView: View {
     }
 
     private func pulseRuns(for watch: Automation) -> [AutomationRunSummary] {
-        if let recent = watch.recentRuns, !recent.isEmpty {
-            return recent
-        }
-        return Array(works.runsForPlan(deviceId, watch.id).prefix(5)).map { run in
-            AutomationRunSummary(
-                runId: run.execution?.runId ?? run.id,
-                targetId: run.targetId,
-                agentId: run.agentId,
-                status: run.status,
-                done: run.done,
-                createdAt: run.createdAt
-            )
-        }
+        works.resolvedPulseRuns(for: watch, device: deviceId, limit: 5)
+    }
+
+    private var overdueRefreshKey: String {
+        let nextPart = watches
+            .filter { $0.enabled }
+            .compactMap { w -> String? in
+                guard let nextAt = w.nextAt, nextAt > 0 else { return nil }
+                return "\(w.id):\(nextAt)"
+            }
+            .joined(separator: ",")
+        return "\(deviceId)|\(works.isOnline(deviceId))|\(nextPart)"
     }
 
     var body: some View {
@@ -271,6 +270,24 @@ struct SessionWatchBarView: View {
                             .padding(.bottom, 6)
                         }
                     }
+                }
+            }
+            .task(id: overdueRefreshKey) {
+                guard works.isOnline(deviceId) else { return }
+                let earliestNextAt = watches
+                    .filter { $0.enabled }
+                    .compactMap { $0.nextAt }
+                    .filter { $0 > 0 }
+                    .min()
+                guard let earliestNextAt else { return }
+                while !Task.isCancelled {
+                    let waitSec = TimeInterval(earliestNextAt) - Date().timeIntervalSince1970 + 1.0
+                    if waitSec > 0 {
+                        try? await Task.sleep(for: .seconds(waitSec))
+                        guard !Task.isCancelled else { return }
+                    }
+                    await works.refreshAutomations(deviceId, minInterval: 12)
+                    try? await Task.sleep(for: .seconds(12))
                 }
             }
             .sheet(item: $inspectingWatch) { item in
@@ -309,7 +326,7 @@ struct SessionWatchBarView: View {
         let hasError = !(watch.error ?? "").isEmpty || !(watch.sourceError ?? "").isEmpty || latest?.status == "failed"
         let isRunning = watch.enabled && (latest.map { isActiveRunStatus($0.status) } == true
             || (watch.recentRuns ?? []).contains(where: { isActiveRunStatus($0.status) }))
-        let meta = SessionWatchFormatting.barStatusMeta(for: watch, latestRun: latest, now: now)
+        let meta = SessionWatchFormatting.barStatusMeta(for: watch, latestRun: latest, now: now, isOnline: works.isOnline(deviceId))
         let pulses = pulseRuns(for: watch)
         let iconColor: Color = hasError
             ? LeverTheme.unreadRed
@@ -479,19 +496,16 @@ private struct SessionWatchInspectorSheet: View {
     }
 
     private var pulseRuns: [AutomationRunSummary] {
-        if let recent = watch.recentRuns, !recent.isEmpty {
-            return recent
-        }
-        return Array(runs.prefix(7)).map { run in
-            AutomationRunSummary(
-                runId: run.execution?.runId ?? run.id,
-                targetId: run.targetId,
-                agentId: run.agentId,
-                status: run.status,
-                done: run.done,
-                createdAt: run.createdAt
-            )
-        }
+        works.resolvedPulseRuns(for: watch, device: deviceId, limit: 7)
+    }
+
+    private var isRunning: Bool {
+        watch.enabled && (runs.first.map { isActiveRunStatus($0.status) } == true
+            || (watch.recentRuns ?? []).contains(where: { isActiveRunStatus($0.status) }))
+    }
+
+    private var overdueRefreshKey: String {
+        "\(deviceId)|\(watchId)|\(works.isOnline(deviceId))|\(watch.enabled)|\(watch.nextAt ?? 0)"
     }
 
     private var boundTargetLabel: String {
@@ -503,6 +517,14 @@ private struct SessionWatchInspectorSheet: View {
         return L("绑定至当前会话", "Bound to this session")
     }
 
+    private func openAutomationDetails(_ handler: @escaping (PlanRoute) -> Void) {
+        let route = PlanRoute(deviceId: deviceId, planId: watch.id)
+        dismiss()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            handler(route)
+        }
+    }
+
     var body: some View {
         TimelineView(.periodic(from: .now, by: 10.0)) { context in
             let now = context.date
@@ -510,7 +532,9 @@ private struct SessionWatchInspectorSheet: View {
             let scheduleLine = SessionWatchFormatting.scheduleDetailLine(
                 for: watch,
                 notifyPolicy: works.notifyPolicy(of: watch),
-                now: now
+                now: now,
+                isOnline: works.isOnline(deviceId),
+                isRunning: isRunning
             )
 
             VStack(spacing: 0) {
@@ -533,13 +557,27 @@ private struct SessionWatchInspectorSheet: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer(minLength: 6)
-                    LiquidGlassIconButton(
-                        systemImage: "xmark",
-                        accessibilityLabel: L("关闭", "Close"),
-                        size: 30,
-                        iconSize: 12
-                    ) {
-                        dismiss()
+                    LiquidGlassGroup(spacing: 8) {
+                        HStack(spacing: 8) {
+                            if canControl, let onOpenAutomation {
+                                LiquidGlassIconButton(
+                                    systemImage: "slider.horizontal.3",
+                                    accessibilityLabel: L("规则配置", "Settings"),
+                                    size: 30,
+                                    iconSize: 13
+                                ) {
+                                    openAutomationDetails(onOpenAutomation)
+                                }
+                            }
+                            LiquidGlassIconButton(
+                                systemImage: "xmark",
+                                accessibilityLabel: L("关闭", "Close"),
+                                size: 30,
+                                iconSize: 12
+                            ) {
+                                dismiss()
+                            }
+                        }
                     }
                 }
                 .padding(.horizontal, 16)
@@ -668,74 +706,87 @@ private struct SessionWatchInspectorSheet: View {
                 }
 
                 // Bottom Liquid Glass Action Bar
-                Divider().overlay(LeverTheme.hairline)
+                if canControl || onOpenAutomation != nil {
+                    Divider().overlay(LeverTheme.hairline)
 
-                LiquidGlassGroup(spacing: 8) {
-                    HStack(spacing: 8) {
-                        if canControl {
-                            LiquidGlassProminentButton(
-                                title: L("立即巡检", "Run Now"),
-                                systemImage: "play.fill",
-                                size: .sm,
-                                isLoading: runningNow,
-                                fullWidth: true
-                            ) {
-                                triggerRunNow()
-                            }
-                            .disabled(runningNow || togglingPause || stopping)
-
-                            if !expired {
-                                LiquidGlassCapsuleButton(
-                                    title: watch.enabled ? L("暂停", "Pause") : L("恢复", "Resume"),
-                                    systemImage: watch.enabled ? "pause.fill" : "play.fill",
+                    LiquidGlassGroup(spacing: 8) {
+                        HStack(spacing: 8) {
+                            if canControl {
+                                LiquidGlassProminentButton(
+                                    title: L("立即巡检", "Run Now"),
+                                    systemImage: "play.fill",
                                     size: .sm,
-                                    isLoading: togglingPause
+                                    isLoading: runningNow,
+                                    fullWidth: true
                                 ) {
-                                    triggerTogglePause()
+                                    triggerRunNow()
+                                }
+                                .layoutPriority(1)
+                                .disabled(runningNow || togglingPause || stopping)
+
+                                if !expired {
+                                    LiquidGlassCapsuleButton(
+                                        title: watch.enabled ? L("暂停", "Pause") : L("恢复", "Resume"),
+                                        systemImage: watch.enabled ? "pause.fill" : "play.fill",
+                                        size: .sm,
+                                        isLoading: togglingPause
+                                    ) {
+                                        triggerTogglePause()
+                                    }
+                                    .disabled(runningNow || togglingPause || stopping)
+                                }
+
+                                LiquidGlassCapsuleButton(
+                                    title: L("停止", "Stop"),
+                                    systemImage: "stop.fill",
+                                    size: .sm,
+                                    role: .destructive,
+                                    isLoading: stopping
+                                ) {
+                                    showStopConfirm = true
                                 }
                                 .disabled(runningNow || togglingPause || stopping)
-                            }
-
-                            LiquidGlassCapsuleButton(
-                                title: L("停止", "Stop"),
-                                systemImage: "stop.fill",
-                                size: .sm,
-                                role: .destructive,
-                                isLoading: stopping
-                            ) {
-                                showStopConfirm = true
-                            }
-                            .disabled(runningNow || togglingPause || stopping)
-                        }
-
-                        if let onOpenAutomation {
-                            LiquidGlassCapsuleButton(
-                                title: L("配置", "Details"),
-                                systemImage: "arrow.up.right",
-                                size: .sm,
-                                fullWidth: !canControl
-                            ) {
-                                let route = PlanRoute(deviceId: deviceId, planId: watch.id)
-                                dismiss()
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                                    onOpenAutomation(route)
+                            } else if let onOpenAutomation {
+                                LiquidGlassCapsuleButton(
+                                    title: L("规则配置", "Settings"),
+                                    systemImage: "slider.horizontal.3",
+                                    size: .sm,
+                                    fullWidth: true
+                                ) {
+                                    openAutomationDetails(onOpenAutomation)
                                 }
                             }
                         }
                     }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
             }
             .background(LeverTheme.canvas.ignoresSafeArea())
         }
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
-        .task(id: watchId) {
+        .task(id: "\(watchId)|\(works.isOnline(deviceId))") {
             guard works.isOnline(deviceId) else { return }
             loadingHistory = true
-            await works.loadPlanHistory(deviceId, watchId)
+            async let refreshSnap: Bool = works.refreshAutomations(deviceId)
+            async let refreshHist: Void = works.loadPlanHistory(deviceId, watchId)
+            _ = await (refreshSnap, refreshHist)
             loadingHistory = false
+        }
+        .task(id: overdueRefreshKey) {
+            guard works.isOnline(deviceId), watch.enabled, let nextAt = watch.nextAt, nextAt > 0 else { return }
+            while !Task.isCancelled {
+                let waitSec = TimeInterval(nextAt) - Date().timeIntervalSince1970 + 1.0
+                if waitSec > 0 {
+                    try? await Task.sleep(for: .seconds(waitSec))
+                    guard !Task.isCancelled else { return }
+                }
+                if await works.refreshAutomations(deviceId, minInterval: 12) {
+                    await works.loadPlanHistory(deviceId, watchId)
+                }
+                try? await Task.sleep(for: .seconds(12))
+            }
         }
         .alert(L("停止此会话盯盘？", "Stop this session watch?"), isPresented: $showStopConfirm) {
             Button(L("停止盯盘", "Stop Watch"), role: .destructive) {
@@ -858,7 +909,9 @@ private struct SessionWatchInspectorSheet: View {
             do {
                 try await works.runNow(deviceId, watch)
                 works.store.showBanner(L("已触发「\(watch.name)」立即巡检", "Triggered check for “\(watch.name)”"))
-                await works.loadPlanHistory(deviceId, watchId)
+                async let refreshSnap = works.refreshAutomations(deviceId)
+                async let refreshHist: Void = works.loadPlanHistory(deviceId, watchId)
+                _ = await (refreshSnap, refreshHist)
             } catch {
                 works.store.errorMessage = error.localizedDescription
             }

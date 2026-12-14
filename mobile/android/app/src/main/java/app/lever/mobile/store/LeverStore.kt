@@ -293,6 +293,7 @@ class LeverStore(context: Context) {
             }
             "refresh" -> {
                 refreshAll(silent = true)
+                worksStore.refreshAll(silent = true)
             }
             "node_event" -> {
                 val sig = if (event.payload.isNotBlank()) {
@@ -944,6 +945,7 @@ class LeverStore(context: Context) {
         scope.launch {
             runCatching { LeverBridge.setWatch(true) }
             refreshAll(silent = true, forceReconnect = false)
+            worksStore.refreshAll(silent = true)
         }
     }
 
@@ -959,6 +961,7 @@ class LeverStore(context: Context) {
         LeverBridge.networkChanged()
         if (connected) {
             refreshAll(silent = true, forceReconnect = true)
+            worksStore.refreshAll(silent = true)
         }
     }
 

@@ -319,17 +319,27 @@ fun SessionWatchBar(
     if (watches.isEmpty()) return
     val colors = LeverTheme.colors
     val view = LocalView.current
+    val isOnline = worksStore.isDeviceOnline(deviceId)
     var nowSec by remember { mutableLongStateOf(System.currentTimeMillis() / 1000L) }
 
-    LaunchedEffect(watches) {
+    LaunchedEffect(watches, deviceId, isOnline) {
         while (true) {
-            nowSec = System.currentTimeMillis() / 1000L
+            val currentSec = System.currentTimeMillis() / 1000L
+            nowSec = currentSec
+            val hasOverdue = isOnline && watches.any { w ->
+                val nextAt = w.nextAt
+                w.enabled && nextAt != null && nextAt > 0L && nextAt <= currentSec
+            }
+            if (hasOverdue) {
+                worksStore.refreshAutomationsIfOverdue(deviceId)
+            }
             delay(10_000L)
         }
     }
 
-    fun formatRemaining(targetSec: Long): String {
-        val diff = (targetSec - nowSec).coerceAtLeast(0L).toInt()
+    fun formatRemaining(targetSec: Long): String? {
+        val diff = (targetSec - nowSec).toInt()
+        if (diff <= 0) return null
         if (diff < 60) return "${diff}s"
         val mins = diff / 60
         if (mins < 60) return "${mins}m"
@@ -355,13 +365,23 @@ fun SessionWatchBar(
                 if (interval != null && interval > 0) add(L("每 ${interval}m", "Every ${interval}m"))
                 val nextAt = watch.nextAt
                 when {
-                    watch.enabled && nextAt != null && nextAt > 0L ->
-                        add(L("${formatRemaining(nextAt)} 后", "in ${formatRemaining(nextAt)}"))
+                    watch.enabled && nextAt != null && nextAt > 0L -> {
+                        val rem = formatRemaining(nextAt)
+                        if (rem != null) {
+                            add(L("$rem 后", "in $rem"))
+                        } else if (isOnline) {
+                            add(L("即将巡检", "Due soon"))
+                        } else {
+                            add(L("待宿主上线", "Awaiting host"))
+                        }
+                    }
                     expired -> add(L("已到期", "Expired"))
                     !watch.enabled -> add(L("已暂停", "Paused"))
                 }
-                if (watch.enabled && exp != null && exp > nowSec) {
-                    add(L("剩余 ${formatRemaining(exp)}", "ends ${formatRemaining(exp)}"))
+                if (watch.enabled && exp != null) {
+                    formatRemaining(exp)?.let { rem ->
+                        add(L("剩余 $rem", "ends $rem"))
+                    }
                 }
             }
             val meta = parts.joinToString(" · ")

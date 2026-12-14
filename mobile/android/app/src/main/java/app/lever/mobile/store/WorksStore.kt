@@ -64,6 +64,8 @@ class WorksStore(private val parent: LeverStore) {
     val state: StateFlow<WorksUiState> = _state.asStateFlow()
 
     private val outboxChanges = mutableListOf<WorkChange>()
+    private val lastAutomationRefreshMs = mutableMapOf<String, Long>()
+    private val inFlightAutomationRefresh = mutableSetOf<String>()
     private val noteAssetsDir: File = File(parent.appContext.filesDir, "NoteAssets").apply { mkdirs() }
 
     fun bootstrap() {
@@ -141,6 +143,9 @@ class WorksStore(private val parent: LeverStore) {
                                     "/api/nodes/${LeverStore.enc(host.id)}/tasks/automation-snapshot",
                                 )
                             }.getOrNull()?.let { res ->
+                                if (!res.fromCache) {
+                                    lastAutomationRefreshMs[host.id] = System.currentTimeMillis()
+                                }
                                 nextAutos[host.id] = res.value
                                 parent.db.saveKV("automations:${host.id}", res.value)
                             }
@@ -684,6 +689,40 @@ class WorksStore(private val parent: LeverStore) {
                 parent.showBanner(banner ?: L("已停止会话盯盘", "Stopped session watch"))
                 refreshAll(silent = true)
             }.onFailure { parent.showBanner(it.message ?: L("删除失败（需要管理员权限）", "Delete failed (requires Admin permission)")) }
+        }
+    }
+
+    fun isDeviceOnline(deviceId: String): Boolean {
+        return parent.state.value.hostDevices.firstOrNull { it.id == deviceId }?.online == true
+    }
+
+    fun refreshAutomationsIfOverdue(deviceId: String, minIntervalMs: Long = 12_000L) {
+        if (!parent.state.value.isPaired || !isDeviceOnline(deviceId)) return
+        val nowMs = System.currentTimeMillis()
+        val last = lastAutomationRefreshMs[deviceId] ?: 0L
+        if (nowMs - last < minIntervalMs) return
+        if (!inFlightAutomationRefresh.add(deviceId)) return
+        lastAutomationRefreshMs[deviceId] = nowMs
+        parent.scope.launch {
+            try {
+                val res = runCatching {
+                    LeverBridge.requestWithSource<AutomationSnapshot>(
+                        "GET",
+                        "/api/nodes/${LeverStore.enc(deviceId)}/tasks/automation-snapshot",
+                    )
+                }.getOrNull() ?: return@launch
+                if (!res.fromCache || _state.value.automationsByDevice[deviceId] == null) {
+                    parent.db.saveKV("automations:$deviceId", res.value)
+                    _state.update { current ->
+                        val next = current.automationsByDevice.toMutableMap()
+                        next[deviceId] = res.value
+                        current.copy(automationsByDevice = next)
+                    }
+                    rebuildUnifiedTasks()
+                }
+            } finally {
+                inFlightAutomationRefresh.remove(deviceId)
+            }
         }
     }
 

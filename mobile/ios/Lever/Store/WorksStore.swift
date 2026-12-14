@@ -541,6 +541,8 @@ final class WorksStore {
     @ObservationIgnored private var recentDispatch: [String: RecentDispatchMemory] = [:]
     @ObservationIgnored private var indexedNoteMeta: [String: (version: String, plainText: String, updatedAt: Int64)] = [:]
     @ObservationIgnored private var inFlightRunRequestKeys: Set<String> = []
+    @ObservationIgnored private var lastAutomationRefreshAt: [String: Date] = [:]
+    @ObservationIgnored private var inFlightAutomationRefresh: Set<String> = []
 
     // Projection caches (invalidated automatically when underlying state mutates)
     @ObservationIgnored private var worksRevision: Int = 0
@@ -741,6 +743,7 @@ final class WorksStore {
             task.cancel()
         }
         draftTasks.removeAll()
+        store.onWorksRefreshRequested = nil
         store.clearAllActiveWatchedSessions()
     }
 
@@ -786,6 +789,9 @@ final class WorksStore {
             }
         }
         guard eventTask == nil else { return }
+        store.onWorksRefreshRequested = { [weak self] in
+            self?.scheduleCoalescedRefresh(delayMs: 120)
+        }
         let bridge = self.bridge
         eventTask = Task.detached(priority: .utility) { [weak self] in
             let decoder = JSONDecoder()
@@ -1185,6 +1191,9 @@ final class WorksStore {
                     as: AutomationSnapshot.self
                 )
                 if !plansFromCache || automations[device.id] == nil {
+                    if !plansFromCache {
+                        lastAutomationRefreshAt[device.id] = Date()
+                    }
                     commitAutomations(plans, for: device.id, persist: true)
                 }
                 Task { [weak self] in
@@ -3582,6 +3591,55 @@ final class WorksStore {
         return try await savePlan(device, id: plan.id, next)
     }
 
+    @discardableResult
+    func refreshAutomations(_ device: String, minInterval: TimeInterval = 0) async -> Bool {
+        guard isOnline(device), canEditWorks(device) || level(device) == "chat" else { return false }
+        if inFlightAutomationRefresh.contains(device) { return false }
+        if minInterval > 0,
+           let last = lastAutomationRefreshAt[device],
+           Date().timeIntervalSince(last) < minInterval {
+            return false
+        }
+        inFlightAutomationRefresh.insert(device)
+        lastAutomationRefreshAt[device] = Date()
+        defer { inFlightAutomationRefresh.remove(device) }
+        do {
+            let (plans, plansFromCache) = try await bridge.requestWithSource(
+                "GET",
+                path: "/api/nodes/\(device)/tasks/automation-snapshot",
+                as: AutomationSnapshot.self
+            )
+            if !plansFromCache || automations[device] == nil {
+                commitAutomations(plans, for: device, persist: true)
+            }
+            return !plansFromCache
+        } catch {
+            // Keep existing snapshot; full refresh or realtime stream will recover.
+            return false
+        }
+    }
+
+    func resolvedPulseRuns(for plan: Automation, device: String, limit: Int = 7) -> [AutomationRunSummary] {
+        let cap = max(1, limit)
+        let recent = plan.recentRuns ?? []
+        let merged = runsForPlan(device, plan.id)
+        let recentNewest = recent.first?.createdAt ?? ""
+        let mergedNewest = merged.first?.createdAt ?? ""
+        if !merged.isEmpty, (recent.isEmpty || mergedNewest > recentNewest) {
+            return Array(merged.prefix(cap)).map { run in
+                AutomationRunSummary(
+                    runId: run.execution?.runId ?? run.id,
+                    targetId: run.targetId,
+                    agentId: run.agentId,
+                    status: run.status,
+                    done: run.done,
+                    createdAt: run.createdAt
+                )
+            }
+        }
+        return Array(recent.prefix(cap))
+    }
+
     func loadPlanHistory(_ device: String, _ planId: String) async {
         guard var fetched: [AutomationRun] = try? await bridge.request("GET", path: "/api/nodes/\(device)/tasks/automations/\(planId)/history") else {
             return
@@ -3679,21 +3737,7 @@ final class WorksStore {
             || latestRun?.status == "failed"
         let isRunning = allSnapRuns.contains(where: { isActiveRunStatus($0.status) })
             || (primary.recentRuns ?? []).contains(where: { isActiveRunStatus($0.status) })
-        let pulseRuns: [AutomationRunSummary] = {
-            if let recent = primary.recentRuns, !recent.isEmpty {
-                return recent
-            }
-            return Array(primaryHistory.prefix(7)).map { run in
-                AutomationRunSummary(
-                    runId: run.execution?.runId ?? run.id,
-                    targetId: run.targetId,
-                    agentId: run.agentId,
-                    status: run.status,
-                    done: run.done,
-                    createdAt: run.createdAt
-                )
-            }
-        }()
+        let pulseRuns = resolvedPulseRuns(for: primary, device: device, limit: 7)
         return SessionWatchSummary(
             watches: watches,
             activeCount: activeCount,
@@ -3702,6 +3746,7 @@ final class WorksStore {
             hasActive: activeCount > 0,
             hasError: hasError,
             isRunning: isRunning,
+            isOnline: isOnline(device),
             primaryWatch: primary,
             latestRun: latestRun,
             pulseRuns: pulseRuns

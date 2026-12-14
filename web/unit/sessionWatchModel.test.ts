@@ -4,6 +4,7 @@ import type { TFunction } from "i18next";
 import type { Automation } from "../src/api/types.gen.ts";
 import {
   formatSessionWatchLabel,
+  formatSessionWatchRemaining,
   groupSessionWatches,
   isSessionWatch,
   isSessionWatchExpired,
@@ -196,4 +197,17 @@ test("formatSessionWatchLabel summarizes active, paused, and expired watches", (
     'agents.watchExpiredNamed:{"name":"Nightly"}',
   );
   assert.equal(formatSessionWatchLabel(undefined, mockT), "");
+});
+
+test("formatSessionWatchRemaining returns null once target time is reached or passed", () => {
+  const nowSec = Math.floor(NOW / 1000);
+  assert.equal(formatSessionWatchRemaining(nowSec - 540, NOW), null);
+  assert.equal(formatSessionWatchRemaining(nowSec, NOW), null);
+  assert.equal(formatSessionWatchRemaining(nowSec, NOW - 400), null);
+  assert.equal(formatSessionWatchRemaining(nowSec + 1, NOW), "1s");
+  assert.equal(formatSessionWatchRemaining(nowSec + 45, NOW), "45s");
+  assert.equal(formatSessionWatchRemaining(nowSec + 60, NOW), "1m");
+  assert.equal(formatSessionWatchRemaining(nowSec + 21 * 60, NOW), "21m");
+  assert.equal(formatSessionWatchRemaining(nowSec + 2 * 3600, NOW), "2h");
+  assert.equal(formatSessionWatchRemaining(nowSec + 2 * 3600 + 15 * 60, NOW), "2h 15m");
 });

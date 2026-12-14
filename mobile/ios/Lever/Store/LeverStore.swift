@@ -620,6 +620,7 @@ final class LeverStore {
     @ObservationIgnored var liveRunsByDevice: [String: [ArchiveRecord]] = [:]
     @ObservationIgnored var trackedActiveRunsByKey: [String: TrackedRunMeta] = [:]
     @ObservationIgnored var recentTerminalRuns: [RecentTerminalRun] = []
+    @ObservationIgnored var onWorksRefreshRequested: (() -> Void)?
     @ObservationIgnored var activities: LiveActivityCoordinator { .shared }
     @ObservationIgnored private var pendingActivityLink: URL?
     @ObservationIgnored private var pendingPushPayload: String?
@@ -1227,6 +1228,7 @@ final class LeverStore {
                 await bridge.watch(true)
                 syncActiveChatWatch(forceRestart: effectiveNetworkChanged || wasBackgroundedLong)
                 await refreshAll(silent: true)
+                onWorksRefreshRequested?()
                 await refreshDirectPeerEndpoints()
                 startPollingLoop()
                 scheduleForegroundPushSync()
@@ -1392,6 +1394,7 @@ final class LeverStore {
             guard !Task.isCancelled, isPaired, isSatisfied, isSceneActive else { return }
             syncActiveChatWatch(forceRestart: true)
             await refreshAll(silent: true)
+            onWorksRefreshRequested?()
         }
     }
 

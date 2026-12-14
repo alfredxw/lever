@@ -3607,6 +3607,7 @@ export const zhCN: Record<keyof typeof enUS, string> = {
   "automations.deliverToChannelBadge": "回推渠道",
   "chat.watch.interval": "每 {{count}} 分钟",
   "chat.watch.nextIn": "{{time}} 后巡检",
+  "chat.watch.dueSoon": "即将巡检",
   "chat.watch.endsIn": "{{time}} 后过期",
   "chat.watch.paused": "已暂停",
   "chat.watch.expired": "已过期",

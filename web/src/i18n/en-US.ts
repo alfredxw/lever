@@ -3744,6 +3744,7 @@ export const enUS = {
   "automations.deliverToChannelBadge": "Channel alerts",
   "chat.watch.interval": "Every {{count}}m",
   "chat.watch.nextIn": "Next in {{time}}",
+  "chat.watch.dueSoon": "Due soon",
   "chat.watch.endsIn": "Ends in {{time}}",
   "chat.watch.paused": "Paused",
   "chat.watch.expired": "Expired",

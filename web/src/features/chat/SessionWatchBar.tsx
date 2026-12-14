@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { ArrowUpRight, Pause, Play, Radio, Square } from "lucide-react";
 import { useTranslation } from "react-i18next";
@@ -11,21 +11,12 @@ import {
   automationsQuery,
 } from "@/features/automations/automationsQuery";
 import {
+  formatSessionWatchRemaining,
   groupSessionWatches,
   isSessionWatch,
   isSessionWatchExpired,
   type SessionWatchSummary,
 } from "./sessionWatchModel";
-
-function formatRemaining(targetSec: number, nowMs: number): string {
-  const diffSec = Math.max(0, Math.round(targetSec - nowMs / 1000));
-  if (diffSec < 60) return `${diffSec}s`;
-  const mins = Math.floor(diffSec / 60);
-  if (mins < 60) return `${mins}m`;
-  const hours = Math.floor(mins / 60);
-  const remMins = mins % 60;
-  return remMins > 0 ? `${hours}h ${remMins}m` : `${hours}h`;
-}
 
 const emptyWatchesBySession: ReadonlyMap<string, SessionWatchSummary> =
   new Map();
@@ -98,6 +89,7 @@ function SessionWatchBarContent({
   const { t } = useTranslation();
   const host = useHost();
   const [nowMs, setNowMs] = useState(Date.now);
+  const lastOverdueInvalidateRef = useRef(0);
   const hasActive = watches.some((w) => w.enabled);
 
   useEffect(() => {
@@ -105,6 +97,18 @@ function SessionWatchBarContent({
     const timer = window.setInterval(() => setNowMs(Date.now()), 10_000);
     return () => window.clearInterval(timer);
   }, [hasActive]);
+
+  const hasOverdue = watches.some(
+    (w) => w.enabled && Boolean(w.nextAt) && (w.nextAt ?? 0) * 1000 <= nowMs,
+  );
+
+  useEffect(() => {
+    if (!hasOverdue) return;
+    const now = Date.now();
+    if (now - lastOverdueInvalidateRef.current < 15_000) return;
+    lastOverdueInvalidateRef.current = now;
+    void host.client.invalidateQueries({ queryKey: automationsQuery.queryKey });
+  }, [hasOverdue, nowMs, host]);
 
   const toggleMutation = useMutation({
     mutationFn: ({ id, enabled }: { id: string; enabled: boolean }) =>
@@ -146,22 +150,22 @@ function SessionWatchBarContent({
           metaParts.push(t("chat.watch.interval", { count: interval }));
         }
         if (watch.enabled && watch.nextAt) {
+          const nextRem = formatSessionWatchRemaining(watch.nextAt, nowMs);
           metaParts.push(
-            t("chat.watch.nextIn", {
-              time: formatRemaining(watch.nextAt, nowMs),
-            }),
+            nextRem
+              ? t("chat.watch.nextIn", { time: nextRem })
+              : t("chat.watch.dueSoon"),
           );
         } else if (expired) {
           metaParts.push(t("chat.watch.expired"));
         } else if (!watch.enabled) {
           metaParts.push(t("chat.watch.paused"));
         }
-        if (watch.enabled && expiresAt && expiresAt * 1000 > nowMs) {
-          metaParts.push(
-            t("chat.watch.endsIn", {
-              time: formatRemaining(expiresAt, nowMs),
-            }),
-          );
+        if (watch.enabled && expiresAt) {
+          const endsRem = formatSessionWatchRemaining(expiresAt, nowMs);
+          if (endsRem) {
+            metaParts.push(t("chat.watch.endsIn", { time: endsRem }));
+          }
         }
         const metaText = metaParts.join(" · ");
         const summaryContent = (

@@ -585,6 +585,7 @@ struct SessionWatchSummary: Equatable, Hashable {
     let hasActive: Bool
     let hasError: Bool
     let isRunning: Bool
+    let isOnline: Bool
     let primaryWatch: Automation
     let latestRun: AutomationRun?
     let pulseRuns: [AutomationRunSummary]
@@ -602,14 +603,19 @@ struct BoundSessionTarget: Equatable, Hashable {
 }
 
 enum SessionWatchFormatting {
-    static func formatRemaining(targetSec: Int64, now: Date = Date()) -> String {
-        let diffSec = max(0, Int(round(TimeInterval(targetSec) - now.timeIntervalSince1970)))
+    static func formatRemainingIfFuture(targetSec: Int64, now: Date = Date()) -> String? {
+        let diffSec = Int(round(TimeInterval(targetSec) - now.timeIntervalSince1970))
+        guard diffSec > 0 else { return nil }
         if diffSec < 60 { return "\(diffSec)s" }
         let mins = diffSec / 60
         if mins < 60 { return "\(mins)m" }
         let hours = mins / 60
         let remMins = mins % 60
         return remMins > 0 ? "\(hours)h \(remMins)m" : "\(hours)h"
+    }
+
+    static func formatRemaining(targetSec: Int64, now: Date = Date()) -> String {
+        formatRemainingIfFuture(targetSec: targetSec, now: now) ?? "0s"
     }
 
     static func compactStatusLabel(for summary: SessionWatchSummary, now: Date = Date()) -> String {
@@ -621,8 +627,10 @@ enum SessionWatchFormatting {
         }
         if summary.hasActive {
             if let nextAt = summary.primaryWatch.nextAt, nextAt > 0 {
-                let rem = formatRemaining(targetSec: nextAt, now: now)
-                return L("\(rem) 后", "in \(rem)")
+                if let rem = formatRemainingIfFuture(targetSec: nextAt, now: now) {
+                    return L("\(rem) 后", "in \(rem)")
+                }
+                return summary.isOnline ? L("即将巡检", "Due soon") : L("待上线", "Offline")
             }
             return L("盯盘中", "Watching")
         }
@@ -632,32 +640,45 @@ enum SessionWatchFormatting {
         return L("已到期", "Expired")
     }
 
-    static func barStatusMeta(for watch: Automation, latestRun: AutomationRun?, now: Date = Date()) -> String {
-        let remText: String? = (watch.enabled && (watch.nextAt ?? 0) > 0)
-            ? formatRemaining(targetSec: watch.nextAt!, now: now)
-            : nil
+    static func barStatusMeta(for watch: Automation, latestRun: AutomationRun?, now: Date = Date(), isOnline: Bool = true) -> String {
         if watch.enabled {
             if let latestRun, isActiveRunStatus(latestRun.status) {
                 return L("正在巡检…", "Checking…")
             }
+            let nextPart: String? = {
+                guard let nextAt = watch.nextAt, nextAt > 0 else { return nil }
+                if let rem = formatRemainingIfFuture(targetSec: nextAt, now: now) {
+                    return L("\(rem) 后", "in \(rem)")
+                }
+                return isOnline ? L("即将巡检", "due soon") : nil
+            }()
             let hasError = !(watch.error ?? "").isEmpty || !(watch.sourceError ?? "").isEmpty || latestRun?.status == "failed"
             if hasError {
-                if let remText {
-                    return L("上次异常 · \(remText) 后", "Last failed · in \(remText)")
+                if let nextPart {
+                    return L("上次异常 · \(nextPart)", "Last failed · \(nextPart)")
                 }
                 return L("上次异常", "Last failed")
             }
-            if let remText {
-                if latestRun?.status == "skipped" {
-                    return L("上次无变化 · \(remText) 后", "No change · in \(remText)")
+            if latestRun?.status == "skipped" {
+                if let nextPart {
+                    return L("上次无变化 · \(nextPart)", "No change · \(nextPart)")
                 }
-                if latestRun?.status == "completed" {
-                    return L("上次正常 · \(remText) 后", "Last OK · in \(remText)")
+                return L("上次无变化", "No change")
+            }
+            if latestRun?.status == "completed" {
+                if let nextPart {
+                    return L("上次正常 · \(nextPart)", "Last OK · \(nextPart)")
                 }
+                return L("上次正常", "Last OK")
+            }
+            if let nextPart {
                 if let interval = watch.trigger.schedule?.intervalMinutes, interval > 0 {
-                    return L("每 \(interval)m · \(remText) 后", "Every \(interval)m · in \(remText)")
+                    return L("每 \(interval)m · \(nextPart)", "Every \(interval)m · \(nextPart)")
                 }
-                return L("\(remText) 后", "in \(remText)")
+                return nextPart
+            }
+            if !isOnline, let nextAt = watch.nextAt, nextAt > 0 {
+                return L("待宿主上线", "Awaiting host")
             }
             if let interval = watch.trigger.schedule?.intervalMinutes, interval > 0 {
                 return L("每 \(interval)m", "Every \(interval)m")
@@ -667,14 +688,13 @@ enum SessionWatchFormatting {
         if watch.isExpired(at: now) {
             return L("已到期", "Expired")
         }
-        if let exp = watch.trigger.schedule?.expiresAt, TimeInterval(exp) > now.timeIntervalSince1970 {
-            let rem = formatRemaining(targetSec: exp, now: now)
+        if let exp = watch.trigger.schedule?.expiresAt, let rem = formatRemainingIfFuture(targetSec: exp, now: now) {
             return L("已暂停 · 剩余 \(rem)", "Paused · ends \(rem)")
         }
         return L("已暂停", "Paused")
     }
 
-    static func scheduleDetailLine(for watch: Automation, notifyPolicy: String, now: Date = Date()) -> String {
+    static func scheduleDetailLine(for watch: Automation, notifyPolicy: String, now: Date = Date(), isOnline: Bool = true, isRunning: Bool = false) -> String {
         var parts: [String] = []
         if let interval = watch.trigger.schedule?.intervalMinutes, interval > 0 {
             if watch.trigger.schedule?.afterFinish == true {
@@ -683,16 +703,22 @@ enum SessionWatchFormatting {
                 parts.append(L("每 \(interval)m", "Every \(interval)m"))
             }
         }
-        if watch.enabled, let nextAt = watch.nextAt, nextAt > 0 {
-            let rem = formatRemaining(targetSec: nextAt, now: now)
-            parts.append(L("\(rem) 后下次", "next in \(rem)"))
+        if watch.enabled && isRunning {
+            parts.append(L("正在巡检…", "Checking…"))
+        } else if watch.enabled, let nextAt = watch.nextAt, nextAt > 0 {
+            if let rem = formatRemainingIfFuture(targetSec: nextAt, now: now) {
+                parts.append(L("\(rem) 后下次", "next in \(rem)"))
+            } else if isOnline {
+                parts.append(L("即将巡检", "due soon"))
+            } else {
+                parts.append(L("待宿主上线后巡检", "runs when online"))
+            }
         } else if watch.isExpired(at: now) {
             parts.append(L("已到期", "Expired"))
         } else if !watch.enabled {
             parts.append(L("已暂停", "Paused"))
         }
-        if let exp = watch.trigger.schedule?.expiresAt, TimeInterval(exp) > now.timeIntervalSince1970 {
-            let rem = formatRemaining(targetSec: exp, now: now)
+        if let exp = watch.trigger.schedule?.expiresAt, let rem = formatRemainingIfFuture(targetSec: exp, now: now) {
             parts.append(L("剩余 \(rem)", "ends \(rem)"))
         }
         switch notifyPolicy {
