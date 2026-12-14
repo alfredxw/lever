@@ -1,3 +1,3 @@
-"NSCameraUsageDescription" = "Scan pairing QR codes from Lever Desktop or Lever Hub.";
+"NSCameraUsageDescription" = "Scan pairing and device-invite QR codes from Lever Desktop.";
 "NSLocalNetworkUsageDescription" = "Discover and securely connect to Lever computers on your local network.";
 "NSPhotoLibraryAddUsageDescription" = "Save selected images or videos to your photo library.";

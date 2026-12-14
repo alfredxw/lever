@@ -21,16 +21,10 @@ struct NotificationSettingsView: View {
         if store.pushTargets.cloud == true {
             return "Lever Cloud"
         }
-        if store.pushTargets.hub && !store.pushTargets.directHostIds.isEmpty {
-            return L("Lever Hub + 直连主机", "Lever Hub + Direct Host")
-        }
-        if store.pushTargets.hub {
-            return "Lever Hub"
-        }
         if !store.pushTargets.directHostIds.isEmpty {
-            return L("局域网直连主机", "LAN Direct Host")
+            return L("局域网直连主机", "Direct Host")
         }
-        return store.isDirectMode ? L("直连主机", "Direct Host") : "Lever Hub"
+        return "Lever Cloud"
     }
 
     var body: some View {
@@ -115,9 +109,7 @@ struct NotificationSettingsView: View {
                             .foregroundStyle(LeverTheme.inkPrimary)
                         Text(hasPushChannel || isPushOn
                              ? L("通过 \(pushChannelLabel) 发送端到端加密 APNs 推送", "End-to-end encrypted APNs push via \(pushChannelLabel)")
-                             : (store.isDirectMode
-                                ? L("当前直连主机未配置 APNs / Push Relay（数据目录放 push.json 即可启用）", "This direct host has no APNs / Push Relay configured (add push.json in its data directory to enable)")
-                                : L("当前 Hub 尚未配置 APNs 推送服务", "This Hub does not have APNs push configured")))
+                             : L("请先登录 Lever Cloud 以启用端到端加密推送（或为直连主机配置 push.json）", "Sign in to Lever Cloud to enable end-to-end encrypted push (or configure push.json on your host)"))
                             .font(.system(size: 12))
                             .foregroundStyle(LeverTheme.inkTertiary)
                     }
@@ -381,15 +373,9 @@ struct NotificationSettingsView: View {
             return store.liveActivityMode.descriptionText
         }
         if !hasPushChannel {
-            if store.isDirectMode {
-                return L(
-                    "\(store.liveActivityMode.descriptionText)。当前直连主机未配置 APNs / Push Relay，锁屏后台无法实时更新，因此不会创建离线灵动岛；在电脑端数据目录配置 push.json 或连接 Hub 即可启用。",
-                    "\(store.liveActivityMode.descriptionText) This direct host has no APNs / Push Relay configured, so background updates are unavailable. Add push.json in Desktop's data directory or connect via Hub to enable."
-                )
-            }
             return L(
-                "\(store.liveActivityMode.descriptionText)。当前 Hub 尚未配置 APNs 推送服务，灵动岛暂不可用。",
-                "\(store.liveActivityMode.descriptionText) This Hub does not have APNs push configured, so Live Activities are unavailable."
+                "\(store.liveActivityMode.descriptionText)。当前尚未启用推送通道，锁屏后台无法实时更新；请先登录 Lever Cloud（或在直连主机数据目录配置 push.json）即可启用。",
+                "\(store.liveActivityMode.descriptionText) No push channel is active for background updates. Sign in to Lever Cloud (or add push.json in your host's data directory) to enable Live Activities."
             )
         }
         if let err = store.liveActivityDiagnostics.lastError, !err.isEmpty {

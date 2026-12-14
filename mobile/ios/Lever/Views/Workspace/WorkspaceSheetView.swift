@@ -1826,7 +1826,7 @@ private struct RemoteScreenSheet: View {
                         title: forward == nil ? L("远程屏幕已就绪", "Remote Screen Ready") : L("加密 VNC 隧道运行中", "Encrypted VNC Tunnel Active"),
                         detail: forward == nil
                             ? L("将在本机开启临时回环隧道转发至 \(device.name) 的 127.0.0.1:\(status.port)\(status.banner.map { "（\($0)）" } ?? "")。", "Opens a temporary local loopback tunnel forwarding to 127.0.0.1:\(status.port) on \(device.name)\(status.banner.map { " (\($0))" } ?? "").")
-                            : L("保持 Lever 在前台或后台运行，使用任意 VNC 客户端连接下方地址。如需网页直接查看，可在 Hub 浏览器面板切换至「屏幕」。", "Keep Lever running and connect any VNC client to the address below. For browser viewing, switch to Screen in the Lever Hub web panel.")
+                            : L("保持 Lever 在前台或后台运行，使用任意 VNC 客户端连接下方地址即可查看远程桌面。", "Keep Lever running and connect any VNC client to the address below to view the remote desktop.")
                     )
 
                     if let addr = localAddress {

@@ -1754,10 +1754,32 @@ final class LeverStore {
 
     // MARK: - Pairing
 
+    static func isLegacyHubPairLink(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let comps = URLComponents(string: trimmed),
+              comps.scheme?.lowercased() == "leverdevice",
+              comps.host?.lowercased() == "pair" else {
+            return false
+        }
+        let items = comps.queryItems ?? []
+        let hasDemo = items.contains { $0.name == "demo" && ["1", "true"].contains(($0.value ?? "").lowercased()) }
+        if hasDemo { return false }
+        let hasDirect = items.contains { ($0.name == "addr" || $0.name == "lan") && !($0.value ?? "").isEmpty }
+        let hasHub = items.contains { $0.name == "hub" && !($0.value ?? "").isEmpty }
+        return hasHub && !hasDirect
+    }
+
     func pair(link: String) async {
         let trimmed = link.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             errorMessage = L("请输入或扫描配对链接", "Enter or scan a pairing link")
+            return
+        }
+        if Self.isLegacyHubPairLink(trimmed) {
+            errorMessage = L(
+                "当前版本已下线 Lever Hub，请改用 Lever Cloud、独立盲中继或局域网直连配对",
+                "Lever Hub is no longer supported. Use Lever Cloud, Standalone Blind Relay, or LAN direct pairing instead."
+            )
             return
         }
         isPairing = true
@@ -2215,15 +2237,10 @@ final class LeverStore {
             return
         }
         guard pushSettings.available || pushTargets.anyAvailable else {
-            pushErrorMessage = isDirectMode
-                ? L(
-                    "当前直连主机尚未配置 APNs / Push Relay（在电脑端数据目录配置 push.json 后重启即可启用）",
-                    "This direct host has no APNs / Push Relay configured (add push.json in its data directory and restart to enable)"
-                )
-                : L(
-                    "当前 Hub 尚未配置 APNs 推送服务",
-                    "This Hub does not have APNs push configured"
-                )
+            pushErrorMessage = L(
+                "请先登录 Lever Cloud 以启用加密推送（或在直连主机数据目录配置 push.json 后重启）",
+                "Sign in to Lever Cloud to enable encrypted push (or add push.json in your host data directory and restart)"
+            )
             return
         }
         do {

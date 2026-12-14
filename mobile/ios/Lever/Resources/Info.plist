@@ -55,7 +55,7 @@
 	<key>NSSupportsLiveActivitiesFrequentUpdates</key>
 	<true/>
 	<key>NSCameraUsageDescription</key>
-	<string>Scan pairing QR codes from Lever Desktop or Lever Hub.</string>
+	<string>Scan pairing and device-invite QR codes from Lever Desktop.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Discover and securely connect to Lever computers on your local network.</string>
 	<key>UIApplicationSceneManifest</key>

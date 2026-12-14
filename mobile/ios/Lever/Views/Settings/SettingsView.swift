@@ -236,18 +236,6 @@ struct SettingsView: View {
                         .foregroundStyle(LeverTheme.inkSecondary)
                 }
 
-                if let origin = store.coreStatus.origin, !origin.isEmpty {
-                    HStack {
-                        Text(L("Hub 地址", "Hub URL"))
-                            .foregroundStyle(LeverTheme.inkPrimary)
-                        Spacer()
-                        Text(origin)
-                            .font(.system(size: 13, design: .monospaced))
-                            .foregroundStyle(LeverTheme.inkSecondary)
-                            .lineLimit(1)
-                    }
-                }
-
                 HStack {
                     Text(L("状态同步", "Sync Status"))
                         .foregroundStyle(LeverTheme.inkPrimary)
@@ -277,7 +265,7 @@ struct SettingsView: View {
                 } label: {
                     Label(
                         store.isDemoMode
-                            ? L("配对真实电脑或 Hub", "Pair Real Computer or Hub")
+                            ? L("配对真实电脑", "Pair Real Computer")
                             : L("配对另一台设备", "Pair Another Device"),
                         systemImage: "qrcode.viewfinder"
                     )
@@ -362,7 +350,7 @@ struct SettingsView: View {
                     Label(
                         store.isDemoMode
                             ? L("退出演示模式", "Exit Demo Mode")
-                            : (store.isDirectMode ? L("解除当前设备配对", "Unpair This Device") : L("退出当前 Hub 连接", "Disconnect from Hub")),
+                            : L("解除设备配对", "Unpair Devices"),
                         systemImage: store.isDemoMode ? "rectangle.portrait.and.arrow.right" : "link.badge.plus"
                     )
                 }
@@ -464,14 +452,14 @@ struct SettingsView: View {
         .alert(
             store.isDemoMode
                 ? L("退出演示模式？", "Exit Demo Mode?")
-                : (unpairTarget != nil || store.isDirectMode ? L("解除设备配对？", "Unpair Device?") : L("退出当前 Hub 连接？", "Disconnect from Hub?")),
+                : L("解除设备配对？", "Unpair Device?"),
             isPresented: $confirmUnpair
         ) {
             Button(L("取消", "Cancel"), role: .cancel) { unpairTarget = nil }
             Button(
                 store.isDemoMode
                     ? L("退出演示", "Exit Demo")
-                    : (unpairTarget != nil || store.isDirectMode ? L("解除配对", "Unpair") : L("退出连接", "Disconnect")),
+                    : L("解除配对", "Unpair"),
                 role: .destructive
             ) {
                 let id = unpairTarget
@@ -483,10 +471,8 @@ struct SettingsView: View {
                 store.isDemoMode
                     ? L("将退出本地离线演示工作区并清除示例缓存，返回配对页。", "Exits the offline demo workspace, clears sample cache, and returns to pairing.")
                     : (unpairTarget != nil
-                        ? L("将解除与该直连电脑的配对。", "Unpairs this direct LAN computer.")
-                        : store.isDirectMode
-                            ? L("将解除当前电脑直连配对。", "Unpairs the current direct LAN computer.")
-                            : L("将退出当前 Hub 空间连接；其他独立直连的电脑仍保留。", "Disconnects from the current Hub space. Separately paired LAN computers will remain."))
+                        ? L("将解除与该电脑的直连配对。", "Unpairs this connected computer.")
+                        : L("将解除已配对电脑的连接并清除本地缓存，返回配对页。", "Unpairs connected computers, clears local cache, and returns to pairing."))
             )
         }
     }
@@ -595,31 +581,22 @@ struct SettingsView: View {
                 .compactMap { $0.route?.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { !$0.isEmpty }
         )
-        if store.isDirectMode {
-            if activeRoutes.contains("relay") && activeRoutes.contains("lan") {
-                return L("局域网 + 盲中继", "LAN + Relay")
-            }
-            if activeRoutes == ["relay"] {
-                return L("盲中继", "Blind Relay")
-            }
-            return L("局域网直连", "LAN Direct")
-        }
-        if activeRoutes.isEmpty {
-            return "Lever Hub"
-        }
-        if activeRoutes == ["lan"] {
-            return L("局域网直连（Hub 兜底）", "LAN Direct (Hub fallback)")
-        }
-        if activeRoutes == ["hub"] {
-            return L("Hub 转发（未走局域网）", "Hub Relay (LAN inactive)")
-        }
-        if activeRoutes.contains("lan") && activeRoutes.contains("hub") {
-            return L("局域网 + Hub 混合", "LAN + Hub")
+        if activeRoutes.contains("relay") && activeRoutes.contains("lan") {
+            return L("局域网 + 盲中继", "LAN + Blind Relay")
         }
         if activeRoutes.contains("relay") {
-            return L("盲中继 + Hub", "Relay + Hub")
+            return L("盲中继", "Blind Relay")
         }
-        return "Lever Hub"
+        if activeRoutes.contains("lan") {
+            return L("局域网直连", "LAN Direct")
+        }
+        if cloudStatus?.signedIn == true {
+            return "Lever Cloud"
+        }
+        if relayStatus?.enabled == true {
+            return L("独立盲中继", "Standalone Relay")
+        }
+        return L("局域网直连", "LAN Direct")
     }
 
     private func routeBadgeText(route: String?, rttMs: Int64?) -> String? {
@@ -629,10 +606,9 @@ struct SettingsView: View {
         let label: String
         switch raw {
         case "lan": label = L("局域网", "LAN")
-        case "hub": label = "Hub"
         case "relay": label = L("盲中继", "Relay")
         case "ssh": label = "SSH"
-        default: label = raw.uppercased()
+        default: label = L("远程", "Remote")
         }
         if let rtt = rttMs, rtt > 0 {
             return "\(label) \(rtt)ms"
