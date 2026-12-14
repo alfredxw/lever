@@ -25,21 +25,49 @@ import (
 )
 
 const (
-	maxManagedMCPServers    = 64
-	maxProfileMCPServers    = 32
-	maxMCPServerArgs        = 64
-	maxMCPServerEntries     = 64
-	maxMCPProbeToolsStored  = 200
-	mcpProbeTimeout         = 20 * time.Second
-	mcpProbeToolDescMaxRune = 240
-	mcpProbeErrMaxRune      = 400
+	maxManagedMCPServers        = 64
+	maxProfileMCPServers        = 32
+	maxMCPServerArgs            = 64
+	maxMCPServerEntries         = 64
+	maxMCPProbeToolsStored      = 200
+	mcpProbeTimeout             = 20 * time.Second
+	mcpProbeToolDescMaxRune     = 240
+	mcpProbeErrMaxRune          = 400
+	playwrightExtensionTokenEnv = "PLAYWRIGHT_MCP_EXTENSION_TOKEN"
 )
 
 var (
-	mcpServerIDRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
-	mcpEnvKeyRe   = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,127}$`)
-	mcpHeaderRe   = regexp.MustCompile(`^[!#$%&'*+\-.^_` + "`" + `|~0-9A-Za-z]{1,128}$`)
+	mcpServerIDRe           = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
+	mcpEnvKeyRe             = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,127}$`)
+	mcpHeaderRe             = regexp.MustCompile(`^[!#$%&'*+\-.^_` + "`" + `|~0-9A-Za-z]{1,128}$`)
+	playwrightTokenAssignRe = regexp.MustCompile(`(?i)^(?:(?:export|set)\s+|\$env:)?PLAYWRIGHT_MCP_EXTENSION_TOKEN\s*=\s*(.*)$`)
+	playwrightTokenJSONRe   = regexp.MustCompile(`(?i)^["']?PLAYWRIGHT_MCP_EXTENSION_TOKEN["']?\s*:\s*(.*)$`)
 )
+
+func unwrapMatchingQuotes(s string) string {
+	if len(s) >= 2 && ((s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'')) {
+		return strings.TrimSpace(s[1 : len(s)-1])
+	}
+	return s
+}
+
+func normalizePlaywrightExtensionToken(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if m := playwrightTokenAssignRe.FindStringSubmatch(trimmed); m != nil {
+		val := strings.TrimSpace(m[1])
+		val = strings.TrimSpace(strings.TrimSuffix(val, ";"))
+		return unwrapMatchingQuotes(val)
+	}
+	if m := playwrightTokenJSONRe.FindStringSubmatch(trimmed); m != nil {
+		val := strings.TrimSpace(m[1])
+		val = strings.TrimSpace(strings.TrimSuffix(val, ","))
+		return unwrapMatchingQuotes(val)
+	}
+	return unwrapMatchingQuotes(trimmed)
+}
 
 type mcpSecretsFile struct {
 	Env     map[string]string `json:"env,omitempty"`
@@ -184,7 +212,16 @@ func normalizeMCPMap(input map[string]string, isHeader bool) (map[string]string,
 				return nil, invalid(fmt.Sprintf("Invalid environment variable name %q", rawKey))
 			}
 		}
-		if len(val) > 16384 || strings.ContainsAny(val, "\x00\r\n") {
+		if len(val) > 16384 {
+			return nil, invalid(fmt.Sprintf("Invalid value for %q", key))
+		}
+		if !isHeader && key == playwrightExtensionTokenEnv && val != "" {
+			val = normalizePlaywrightExtensionToken(val)
+			if val == "" {
+				return nil, invalid(fmt.Sprintf("Invalid value for %q", key))
+			}
+		}
+		if strings.ContainsAny(val, "\x00\r\n") {
 			return nil, invalid(fmt.Sprintf("Invalid value for %q", key))
 		}
 		out[key] = val
@@ -214,7 +251,16 @@ func mergeMCPSecretMap(prior, incoming, plain map[string]string, clearSet map[st
 				return nil, nil, invalid(fmt.Sprintf("Invalid environment variable name %q", rawKey))
 			}
 		}
-		if len(val) > 16384 || strings.ContainsAny(val, "\x00\r\n") {
+		if len(val) > 16384 {
+			return nil, nil, invalid(fmt.Sprintf("Invalid secret value for %q", key))
+		}
+		if !isHeader && key == playwrightExtensionTokenEnv && val != "" {
+			val = normalizePlaywrightExtensionToken(val)
+			if val == "" {
+				return nil, nil, invalid(fmt.Sprintf("Invalid secret value for %q", key))
+			}
+		}
+		if strings.ContainsAny(val, "\x00\r\n") {
 			return nil, nil, invalid(fmt.Sprintf("Invalid secret value for %q", key))
 		}
 		if val == "" {
@@ -381,7 +427,11 @@ func (a *App) MCPServers(ctx context.Context) ([]model.MCPServer, error) {
 
 // CreateMCPServer registers a new Lever-managed MCP server.
 func (a *App) CreateMCPServer(ctx context.Context, input model.MCPServerInput) (model.MCPServer, error) {
-	return a.saveMCPServer(ctx, input, true)
+	srv, needsCuaRestart, err := a.saveMCPServer(ctx, input, true)
+	if err == nil && needsCuaRestart {
+		a.stopCuaDaemon(ctx)
+	}
+	return srv, err
 }
 
 // UpdateMCPServer updates an existing Lever-managed MCP server.
@@ -400,16 +450,20 @@ func (a *App) UpdateMCPServer(ctx context.Context, id string, input model.MCPSer
 		}
 	}
 	input.ID = normID
-	return a.saveMCPServer(ctx, input, false)
+	srv, needsCuaRestart, err := a.saveMCPServer(ctx, input, false)
+	if err == nil && needsCuaRestart {
+		a.stopCuaDaemon(ctx)
+	}
+	return srv, err
 }
 
-func (a *App) saveMCPServer(ctx context.Context, input model.MCPServerInput, creating bool) (model.MCPServer, error) {
+func (a *App) saveMCPServer(ctx context.Context, input model.MCPServerInput, creating bool) (model.MCPServer, bool, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
 	normID, err := normalizeMCPServerID(input.ID)
 	if err != nil {
-		return model.MCPServer{}, err
+		return model.MCPServer{}, false, err
 	}
 	input.ID = normID
 
@@ -418,35 +472,35 @@ func (a *App) saveMCPServer(ctx context.Context, input model.MCPServerInput, cre
 	existing, err := store.Get[model.MCPServer](ctx, a.Store.DB, "SELECT data FROM mcp_servers WHERE id=?", normID)
 	if err == nil {
 		if creating {
-			return model.MCPServer{}, conflict(fmt.Sprintf("MCP server %q already exists", normID))
+			return model.MCPServer{}, false, conflict(fmt.Sprintf("MCP server %q already exists", normID))
 		}
 		prior = &existing
 		priorSecrets, err = a.readMCPSecrets(normID)
 		if err != nil {
-			return model.MCPServer{}, err
+			return model.MCPServer{}, false, err
 		}
 	} else if !errors.Is(err, sql.ErrNoRows) {
-		return model.MCPServer{}, err
+		return model.MCPServer{}, false, err
 	} else if !creating {
-		return model.MCPServer{}, err
+		return model.MCPServer{}, false, err
 	}
 
 	if creating {
 		var count int
 		if err := a.Store.DB.QueryRowContext(ctx, "SELECT COUNT(*) FROM mcp_servers").Scan(&count); err != nil {
-			return model.MCPServer{}, err
+			return model.MCPServer{}, false, err
 		}
 		if count >= maxManagedMCPServers {
-			return model.MCPServer{}, invalid(fmt.Sprintf("At most %d managed MCP servers are allowed", maxManagedMCPServers))
+			return model.MCPServer{}, false, invalid(fmt.Sprintf("At most %d managed MCP servers are allowed", maxManagedMCPServers))
 		}
 	}
 
 	srv, secrets, connectionChanged, err := prepareMCPServer(input, prior, priorSecrets)
 	if err != nil {
-		return model.MCPServer{}, err
+		return model.MCPServer{}, false, err
 	}
 	if err := a.writeMCPSecrets(normID, secrets); err != nil {
-		return model.MCPServer{}, err
+		return model.MCPServer{}, false, err
 	}
 	err = a.Store.Write(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, "INSERT INTO mcp_servers(id,data) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data", srv.ID, store.JSON(srv)); err != nil {
@@ -460,12 +514,18 @@ func (a *App) saveMCPServer(ctx context.Context, input model.MCPServerInput, cre
 		} else {
 			_ = a.writeMCPSecrets(normID, priorSecrets)
 		}
-		return model.MCPServer{}, err
+		return model.MCPServer{}, false, err
 	}
 	if creating || connectionChanged || (prior != nil && (prior.Enabled != srv.Enabled || effectiveMCPServerAgentScope(*prior) != effectiveMCPServerAgentScope(srv))) {
 		a.evictRuntimeSessionsAsync(provider.EvictFilter{All: true})
 	}
-	return srv, nil
+	needsCuaRestart := false
+	if srv.ID == cuaDriverMCPID {
+		prevGrant := prior != nil && cuaHasExistingProfileGrant(prior.Args)
+		nextGrant := cuaHasExistingProfileGrant(srv.Args)
+		needsCuaRestart = prevGrant != nextGrant
+	}
+	return srv, needsCuaRestart, nil
 }
 
 // SetMCPServerEnabled toggles a Lever-managed MCP server globally.
@@ -608,11 +668,27 @@ func resolveMCPServerWithSecrets(srv model.MCPServer, secrets mcpSecretsFile) (p
 	if srv.Transport == "stdio" {
 		if len(srv.Env)+len(secrets.Env) > 0 {
 			env := make(map[string]string, len(srv.Env)+len(secrets.Env))
-			maps.Copy(env, srv.Env)
+			for k, v := range srv.Env {
+				if k == playwrightExtensionTokenEnv {
+					if norm := normalizePlaywrightExtensionToken(v); norm != "" {
+						v = norm
+					}
+				}
+				env[k] = v
+			}
 			for k, v := range secrets.Env {
+				rawVal := v
+				if k == playwrightExtensionTokenEnv {
+					if norm := normalizePlaywrightExtensionToken(v); norm != "" {
+						v = norm
+					}
+				}
 				env[k] = v
 				if len(v) >= 4 {
 					secretVals = append(secretVals, v)
+				}
+				if rawVal != v && len(rawVal) >= 4 {
+					secretVals = append(secretVals, rawVal)
 				}
 			}
 			resolved.Env = env

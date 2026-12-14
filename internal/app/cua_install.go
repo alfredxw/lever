@@ -72,6 +72,9 @@ type cuaInstallerConfig struct {
 	lookExecutable    func(string) (string, error)
 	dirWritable       func(string) bool
 	baseEnv           func() []string
+	probePermissions  func(context.Context, cuaInstallerConfig) *model.CuaPermissionsReadiness
+	verifyPermissions func(context.Context, cuaInstallerConfig) error
+	stopDaemon        func(context.Context, cuaInstallerConfig) error
 }
 
 func defaultCuaInstallerConfig() cuaInstallerConfig {
@@ -118,6 +121,15 @@ func (a *App) cuaInstallerCfg() cuaInstallerConfig {
 	}
 	if ov.baseEnv != nil {
 		cfg.baseEnv = ov.baseEnv
+	}
+	if ov.probePermissions != nil {
+		cfg.probePermissions = ov.probePermissions
+	}
+	if ov.verifyPermissions != nil {
+		cfg.verifyPermissions = ov.verifyPermissions
+	}
+	if ov.stopDaemon != nil {
+		cfg.stopDaemon = ov.stopDaemon
 	}
 	return cfg
 }

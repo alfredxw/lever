@@ -10,6 +10,7 @@ import {
   formatTrayStatusLine,
   isTrustedOriginURL,
   isValidBrowserTab,
+  macAppBundlePath,
   normalizeTrayPreferences,
   parseBrowserURL,
   stripIpcErrorPrefix,
@@ -31,6 +32,14 @@ import {
   notificationTitleForKind,
   resolveLocalePreference,
 } from "../src/main/locale.ts";
+
+test("macAppBundlePath selects the running bundle, including nested development installs", () => {
+  const dev = "/opt/workspace/Lever Dev/node_modules/.pnpm/electron@35/node_modules/electron/dist/Electron.app";
+  assert.equal(macAppBundlePath(dev + "/Contents/MacOS/Electron"), dev);
+  assert.equal(macAppBundlePath("/Applications/Lever.app/Contents/MacOS/Lever"), "/Applications/Lever.app");
+  assert.equal(macAppBundlePath("/opt/lever"), null);
+  assert.equal(macAppBundlePath("Electron.app/Contents/MacOS/Electron"), null);
+});
 
 test("parseBrowserURL accepts clean HTTP(S) URLs and rejects unsafe schemes or credentials", () => {
   assert.equal(parseBrowserURL("https://example.com/path?a=1#h").hostname, "example.com");

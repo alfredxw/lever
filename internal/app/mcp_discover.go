@@ -13,8 +13,12 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"lever/internal/model"
+	"lever/internal/provider"
+	"lever/internal/store"
 )
 
 var (
@@ -95,21 +99,82 @@ func sanitizeDiscoveredMCPID(raw string) string {
 }
 
 // AutomationEnvironment returns lightweight, non-sensitive host availability
-// signals for browser and desktop control setup guidance.
-func (a *App) AutomationEnvironment() model.AutomationEnvironment {
+// and live readiness signals for browser and desktop control setup guidance.
+func (a *App) AutomationEnvironment(ctx context.Context) model.AutomationEnvironment {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	cfg := a.cuaInstallerCfg()
+	chromeCfg := a.chromePreflightCfg()
 	_, npxErr := cfg.lookExecutable("npx")
 	_, cuaErr := cfg.lookExecutable("cua-driver")
 	installable, reason := cuaInstallCapabilityFor(cfg.goos, cfg.goarch, cfg.lookExecutable, cfg.dirWritable)
 	exePath, _ := os.Executable()
+
+	chromeServer := provider.ManagedMCPServer{
+		ID:        "chrome-devtools",
+		Transport: "stdio",
+		Command:   "npx",
+		Args:      []string{"-y", "chrome-devtools-mcp@latest", "--autoConnect"},
+	}
+	if a != nil && a.Store != nil {
+		if saved, err := store.Get[model.MCPServer](ctx, a.Store.ReadDB(), "SELECT data FROM mcp_servers WHERE id=?", "chrome-devtools"); err == nil {
+			chromeServer = provider.ManagedMCPServer{
+				ID:        saved.ID,
+				Transport: saved.Transport,
+				Command:   saved.Command,
+				Args:      append([]string(nil), saved.Args...),
+			}
+		}
+	}
+
+	var (
+		wg          sync.WaitGroup
+		macHostApp  string
+		macIsDev    bool
+		chromeReady *model.ChromeReadiness
+		cuaPerms    *model.CuaPermissionsReadiness
+	)
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		var ancestors []string
+		if chromeCfg.goos == "darwin" && chromeCfg.ancestorComms != nil {
+			ancestors = chromeCfg.ancestorComms(ctx)
+		}
+		macHostApp, macIsDev = detectMacHostAppDetails(chromeCfg.goos, exePath, os.Getenv("TERM_PROGRAM"), ancestors)
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if r, ok := checkChromeDevToolsReadiness(ctx, chromeServer, chromeCfg); ok {
+			chromeReady = r
+		}
+	}()
+
+	if cuaErr == nil && cfg.goos == "darwin" {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			cuaPerms = probeCuaPermissionsStatus(ctx, cfg)
+		}()
+	}
+
+	wg.Wait()
+
 	return model.AutomationEnvironment{
 		OS:                     cfg.goos,
 		Arch:                   cfg.goarch,
 		NpxAvailable:           npxErr == nil,
-		MacHostApp:             detectMacHostApp(cfg.goos, exePath, os.Getenv("TERM_PROGRAM")),
+		MacHostApp:             macHostApp,
+		MacHostAppIsDev:        macIsDev,
 		CuaDriverAvailable:     cuaErr == nil,
 		CuaDriverInstallable:   installable,
 		CuaDriverInstallReason: reason,
+		Chrome:                 chromeReady,
+		CuaPermissions:         cuaPerms,
 	}
 }
 
@@ -141,6 +206,104 @@ func (a *App) OpenMacPrivacySettings(pane string) error {
 	cmd := exec.Command("open", target)
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("open System Settings: %w", err)
+	}
+	go func() { _ = cmd.Wait() }()
+	return nil
+}
+
+func chromeChannelFromArgs(args []string) string {
+	for i := 0; i < len(args); i++ {
+		arg := strings.TrimSpace(args[i])
+		if arg == "" {
+			continue
+		}
+		flagName, flagVal, hasEq := strings.Cut(arg, "=")
+		if strings.ToLower(flagName) != "--channel" {
+			continue
+		}
+		val := flagVal
+		if !hasEq && i+1 < len(args) {
+			i++
+			val = args[i]
+		}
+		if trimmed := strings.ToLower(strings.TrimSpace(val)); trimmed != "" {
+			return trimmed
+		}
+	}
+	return "stable"
+}
+
+func chromeLaunchCommand(goos, channel string, lookPath func(string) (string, error)) (string, []string, bool) {
+	ch := strings.ToLower(strings.TrimSpace(channel))
+	switch goos {
+	case "darwin":
+		appName := "Google Chrome"
+		switch ch {
+		case "beta":
+			appName = "Google Chrome Beta"
+		case "dev":
+			appName = "Google Chrome Dev"
+		case "canary":
+			appName = "Google Chrome Canary"
+		}
+		return "open", []string{"-a", appName}, true
+	case "linux":
+		var candidates []string
+		switch ch {
+		case "beta":
+			candidates = []string{"google-chrome-beta", "google-chrome"}
+		case "dev":
+			candidates = []string{"google-chrome-unstable", "google-chrome"}
+		case "canary":
+			candidates = []string{"google-chrome-canary", "google-chrome"}
+		default:
+			candidates = []string{"google-chrome", "google-chrome-stable", "chromium", "chromium-browser"}
+		}
+		for _, bin := range candidates {
+			if p, err := lookPath(bin); err == nil && strings.TrimSpace(p) != "" {
+				return p, nil, true
+			}
+		}
+		return "", nil, false
+	case "windows":
+		return "cmd", []string{"/C", "start", "", "chrome"}, true
+	default:
+		return "", nil, false
+	}
+}
+
+// OpenChromeBrowser activates or launches the local Google Chrome application
+// matching the configured chrome-devtools MCP channel. Chromium intentionally
+// blocks external navigation to chrome:// URLs, so the UI copies the inspect
+// URL and brings Chrome to the foreground for immediate paste.
+func (a *App) OpenChromeBrowser(ctx context.Context) error {
+	channel := "stable"
+	if servers, err := a.MCPServers(ctx); err == nil {
+		for _, srv := range servers {
+			if srv.ID == "chrome-devtools" {
+				channel = chromeChannelFromArgs(srv.Args)
+				break
+			}
+		}
+	}
+
+	name, args, ok := chromeLaunchCommand(runtime.GOOS, channel, exec.LookPath)
+	if !ok {
+		return invalid("Google Chrome was not found on this machine")
+	}
+
+	if runtime.GOOS == "darwin" {
+		runCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		if err := exec.CommandContext(runCtx, name, args...).Run(); err != nil {
+			return fmt.Errorf("activate Chrome: %w", err)
+		}
+		return nil
+	}
+
+	cmd := exec.Command(name, args...)
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("launch Chrome: %w", err)
 	}
 	go func() { _ = cmd.Wait() }()
 	return nil

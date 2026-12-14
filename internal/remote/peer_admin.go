@@ -257,7 +257,7 @@ func (q *peerRequest) adminInfo(w http.ResponseWriter, r *http.Request) (any, er
 	case "GET /peer/v1/mcp-servers":
 		return a.MCPServers(ctx)
 	case "GET /peer/v1/automation/environment":
-		return a.AutomationEnvironment(), nil
+		return a.AutomationEnvironment(ctx), nil
 	case "GET /peer/v1/text-generators":
 		return a.TextGenerators(ctx)
 	case "GET /peer/v1/skills":

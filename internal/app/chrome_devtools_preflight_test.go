@@ -357,3 +357,38 @@ func TestDetectMacHostAppAndPrivacyURLs(t *testing.T) {
 		t.Fatal("expected error for unsupported privacy pane")
 	}
 }
+
+func TestChromeChannelAndLaunchCommand(t *testing.T) {
+	if got := chromeChannelFromArgs([]string{"-y", "chrome-devtools-mcp@latest", "--autoConnect"}); got != "stable" {
+		t.Fatalf("default channel = %q, want stable", got)
+	}
+	if got := chromeChannelFromArgs([]string{"--channel=beta"}); got != "beta" {
+		t.Fatalf("inline channel = %q, want beta", got)
+	}
+	if got := chromeChannelFromArgs([]string{"--channel", "Canary"}); got != "canary" {
+		t.Fatalf("split channel = %q, want canary", got)
+	}
+
+	name, args, ok := chromeLaunchCommand("darwin", "stable", nil)
+	if !ok || name != "open" || len(args) != 2 || args[0] != "-a" || args[1] != "Google Chrome" {
+		t.Fatalf("darwin stable = (%q, %v, %v)", name, args, ok)
+	}
+	name, args, ok = chromeLaunchCommand("darwin", "canary", nil)
+	if !ok || name != "open" || len(args) != 2 || args[1] != "Google Chrome Canary" {
+		t.Fatalf("darwin canary = (%q, %v, %v)", name, args, ok)
+	}
+
+	stubLook := func(bin string) (string, error) {
+		if bin == "google-chrome-beta" {
+			return "/usr/bin/google-chrome-beta", nil
+		}
+		return "", os.ErrNotExist
+	}
+	name, args, ok = chromeLaunchCommand("linux", "beta", stubLook)
+	if !ok || name != "/usr/bin/google-chrome-beta" || len(args) != 0 {
+		t.Fatalf("linux beta = (%q, %v, %v)", name, args, ok)
+	}
+	if _, _, ok := chromeLaunchCommand("linux", "stable", func(string) (string, error) { return "", os.ErrNotExist }); ok {
+		t.Fatal("expected linux missing chrome to return ok=false")
+	}
+}

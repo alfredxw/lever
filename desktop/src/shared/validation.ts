@@ -14,6 +14,13 @@ export const TRAY_STATUS_MODES = new Set([
   "today",
 ]);
 
+export function macAppBundlePath(executable: string): string | null {
+  const marker = executable.indexOf(".app/Contents/MacOS/");
+  return executable.startsWith("/") && marker > 0
+    ? executable.slice(0, marker + 4)
+    : null;
+}
+
 export function parseBrowserURL(raw: string): URL {
   if (!raw || raw.length > 8192) {
     throw new Error("expected an HTTP or HTTPS address without credentials");

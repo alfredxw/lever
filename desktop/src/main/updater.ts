@@ -8,7 +8,7 @@ import {
 import { mkdtempSync, rmdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { UpdatePreferences, UpdateState } from "../shared/contract";
-import { formatReleaseNotes } from "../shared/validation";
+import { formatReleaseNotes, macAppBundlePath } from "../shared/validation";
 import { isDesktopRestartBusy } from "./sidecar";
 import { readJsonFile, writeJsonFileAtomic } from "./util";
 
@@ -30,11 +30,8 @@ function resolveInstallParentDir(): string | null {
   const exe = process.execPath;
   if (process.platform === "darwin") {
     if (exe.includes("/AppTranslocation/")) return null;
-    const marker = ".app/Contents/MacOS/";
-    const idx = exe.indexOf(marker);
-    if (idx < 0) return null;
-    const bundlePath = exe.slice(0, idx + 4);
-    return dirname(bundlePath);
+    const bundlePath = macAppBundlePath(exe);
+    return bundlePath ? dirname(bundlePath) : null;
   }
   if (process.platform === "win32") {
     return dirname(exe);

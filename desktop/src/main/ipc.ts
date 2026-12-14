@@ -12,7 +12,7 @@ import {
   type TrayPreferences,
   type UpdatePreferences,
 } from "../shared/contract";
-import { isTrustedOriginURL } from "../shared/validation";
+import { isTrustedOriginURL, macAppBundlePath } from "../shared/validation";
 import type { BrowserService } from "./browser";
 import type { DialogsService } from "./dialogs";
 import type { NotificationsService } from "./notifications";
@@ -98,6 +98,8 @@ export function registerDesktopIpc(deps: IpcHandlersDeps): void {
             Number(args[1]),
             Number(args[2]),
           );
+        case "Dialogs.MacAppBundlePath":
+          return process.platform === "darwin" ? macAppBundlePath(process.execPath) : null;
         case "Dialogs.ShowItemInFolder":
           deps.dialogs.showItemInFolder(String(args[0] ?? ""));
           return undefined;

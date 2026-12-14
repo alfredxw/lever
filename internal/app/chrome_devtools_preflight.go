@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -13,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"lever/internal/model"
 	"lever/internal/provider"
 )
 
@@ -23,20 +25,22 @@ const (
 )
 
 type chromeDevToolsPreflightConfig struct {
-	goos         string
-	homeDir      func() (string, error)
-	localAppData func() string
-	readFile     func(string) ([]byte, error)
-	dialPort     func(ctx context.Context, port int) error
+	goos          string
+	homeDir       func() (string, error)
+	localAppData  func() string
+	readFile      func(string) ([]byte, error)
+	dialPort      func(ctx context.Context, port int) error
+	ancestorComms func(ctx context.Context) []string
 }
 
 func defaultChromeDevToolsPreflightConfig() chromeDevToolsPreflightConfig {
 	return chromeDevToolsPreflightConfig{
-		goos:         runtime.GOOS,
-		homeDir:      os.UserHomeDir,
-		localAppData: func() string { return os.Getenv("LOCALAPPDATA") },
-		readFile:     os.ReadFile,
-		dialPort:     dialLoopbackPort,
+		goos:          runtime.GOOS,
+		homeDir:       os.UserHomeDir,
+		localAppData:  func() string { return os.Getenv("LOCALAPPDATA") },
+		readFile:      os.ReadFile,
+		dialPort:      dialLoopbackPort,
+		ancestorComms: defaultMacAncestorComms,
 	}
 }
 
@@ -60,6 +64,9 @@ func (a *App) chromePreflightCfg() chromeDevToolsPreflightConfig {
 	}
 	if ov.dialPort != nil {
 		cfg.dialPort = ov.dialPort
+	}
+	if ov.ancestorComms != nil {
+		cfg.ancestorComms = ov.ancestorComms
 	}
 	return cfg
 }
@@ -304,44 +311,187 @@ func parseDevToolsActivePort(raw []byte) (int, bool) {
 	return port, true
 }
 
-// preflightChromeDevTools verifies that DevToolsActivePort is readable and
-// actively listening before probing chrome-devtools-mcp --autoConnect so macOS
-// TCC blocks and disabled remote debugging surface immediately instead of
-// falsely succeeding on MCP tools/list.
-func preflightChromeDevTools(ctx context.Context, resolved provider.ManagedMCPServer, cfg chromeDevToolsPreflightConfig) (string, string) {
+// checkChromeDevToolsReadiness performs a non-intrusive live check of Chrome's
+// DevToolsActivePort file and loopback listener when resolved uses --autoConnect.
+// Returns (nil, false) when the server does not use --autoConnect.
+func checkChromeDevToolsReadiness(ctx context.Context, resolved provider.ManagedMCPServer, cfg chromeDevToolsPreflightConfig) (*model.ChromeReadiness, bool) {
 	portPath, ok := chromeAutoConnectPortFile(resolved, cfg)
 	if !ok {
-		return "", ""
+		return nil, false
 	}
 	raw, err := cfg.readFile(portPath)
 	if err != nil {
 		if isPermissionDeniedErr(err) {
 			if cfg.goos == "darwin" {
-				return chromeProbeErrMacPermission,
-					"macOS blocked reading Chrome's DevToolsActivePort. Grant access to Google Chrome in System Settings > Privacy & Security > Files & Folders (or Full Disk Access), then recheck."
+				return &model.ChromeReadiness{
+					Status:  "macos_permission",
+					Message: "macOS blocked reading Chrome's DevToolsActivePort. Grant access to Google Chrome in System Settings > Privacy & Security > Files & Folders (or Full Disk Access), then recheck.",
+				}, true
 			}
-			return "", fmt.Sprintf("Permission denied reading Chrome DevToolsActivePort (%s). Check file permissions on the Chrome profile directory and recheck.", portPath)
+			return &model.ChromeReadiness{
+				Status:  "error",
+				Message: fmt.Sprintf("Permission denied reading Chrome DevToolsActivePort (%s). Check file permissions on the Chrome profile directory and recheck.", portPath),
+			}, true
 		}
 		if errors.Is(err, os.ErrNotExist) {
-			return chromeProbeErrRemoteDebuggingOff,
-				"Chrome remote debugging is not enabled (DevToolsActivePort not found). Open chrome://inspect/#remote-debugging in Chrome, allow remote debugging, and recheck."
+			return &model.ChromeReadiness{
+				Status:  "remote_debugging_off",
+				Message: "Chrome remote debugging is not enabled (DevToolsActivePort not found). Open chrome://inspect/#remote-debugging in Chrome, allow remote debugging, and recheck.",
+			}, true
 		}
-		return "", fmt.Sprintf("Could not read Chrome DevToolsActivePort: %v", err)
+		return &model.ChromeReadiness{
+			Status:  "error",
+			Message: fmt.Sprintf("Could not read Chrome DevToolsActivePort: %v", err),
+		}, true
 	}
 
 	port, valid := parseDevToolsActivePort(raw)
 	if !valid {
-		return chromeProbeErrRemoteDebuggingOff,
-			"Chrome DevToolsActivePort is incomplete or invalid. Re-enable remote debugging at chrome://inspect/#remote-debugging in Chrome and recheck."
+		return &model.ChromeReadiness{
+			Status:  "remote_debugging_off",
+			Message: "Chrome DevToolsActivePort is incomplete or invalid. Re-enable remote debugging at chrome://inspect/#remote-debugging in Chrome and recheck.",
+		}, true
 	}
 
 	if cfg.dialPort != nil {
 		if err := cfg.dialPort(ctx, port); err != nil {
-			return chromeProbeErrRemoteDebuggingOff,
-				fmt.Sprintf("Chrome is not listening on remote debugging port %d. Keep Chrome open with remote debugging enabled at chrome://inspect/#remote-debugging and recheck.", port)
+			return &model.ChromeReadiness{
+				Status:  "remote_debugging_off",
+				Port:    port,
+				Message: fmt.Sprintf("Chrome is not listening on remote debugging port %d. Keep Chrome open with remote debugging enabled at chrome://inspect/#remote-debugging and recheck.", port),
+			}, true
 		}
 	}
-	return "", ""
+	return &model.ChromeReadiness{
+		Status: "ready",
+		Port:   port,
+	}, true
+}
+
+// preflightChromeDevTools verifies that DevToolsActivePort is readable and
+// actively listening before probing chrome-devtools-mcp --autoConnect so macOS
+// TCC blocks and disabled remote debugging surface immediately instead of
+// falsely succeeding on MCP tools/list.
+func preflightChromeDevTools(ctx context.Context, resolved provider.ManagedMCPServer, cfg chromeDevToolsPreflightConfig) (string, string) {
+	readiness, ok := checkChromeDevToolsReadiness(ctx, resolved, cfg)
+	if !ok || readiness == nil || readiness.Status == "ready" {
+		return "", ""
+	}
+	switch readiness.Status {
+	case "macos_permission":
+		return chromeProbeErrMacPermission, readiness.Message
+	case "remote_debugging_off":
+		return chromeProbeErrRemoteDebuggingOff, readiness.Message
+	default:
+		return "", readiness.Message
+	}
+}
+
+func extractMacAppName(path string) string {
+	normalized := filepath.ToSlash(strings.TrimSpace(path))
+	idx := strings.Index(normalized, ".app/Contents/")
+	if idx <= 0 {
+		return ""
+	}
+	prefix := normalized[:idx]
+	if slash := strings.LastIndexByte(prefix, '/'); slash >= 0 {
+		prefix = prefix[slash+1:]
+	}
+	return strings.TrimSpace(prefix)
+}
+
+func defaultMacAncestorComms(ctx context.Context) []string {
+	if runtime.GOOS != "darwin" {
+		return nil
+	}
+	return readMacAncestorComms(ctx, os.Getpid())
+}
+
+// readMacAncestorComms walks the parent process chain from startPID up to PID 1
+// using standard POSIX ps output (no private Apple APIs) so macOS TCC attribution
+// accurately identifies the outermost responsible .app host (e.g. iTerm in dev
+// mode vs Lever when launched as a packaged bundle).
+func readMacAncestorComms(ctx context.Context, startPID int) []string {
+	if startPID <= 1 {
+		return nil
+	}
+	pCtx, cancel := context.WithTimeout(ctx, 1*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(pCtx, "ps", "-axo", "pid=,ppid=,comm=").Output()
+	if err != nil {
+		return nil
+	}
+	return walkPSAncestorComms(string(out), startPID)
+}
+
+func walkPSAncestorComms(psOutput string, startPID int) []string {
+	type procEntry struct {
+		ppid int
+		comm string
+	}
+	procs := make(map[int]procEntry, 128)
+	for _, rawLine := range strings.Split(psOutput, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 3 {
+			continue
+		}
+		pid, err1 := strconv.Atoi(fields[0])
+		ppid, err2 := strconv.Atoi(fields[1])
+		if err1 != nil || err2 != nil || pid <= 0 {
+			continue
+		}
+		// Preserve spaces in macOS app bundle paths like "Visual Studio Code.app".
+		idx1 := strings.Index(line, fields[0])
+		rest := strings.TrimSpace(line[idx1+len(fields[0]):])
+		idx2 := strings.Index(rest, fields[1])
+		comm := strings.TrimSpace(rest[idx2+len(fields[1]):])
+		procs[pid] = procEntry{ppid: ppid, comm: comm}
+	}
+
+	var chain []string
+	seen := make(map[int]bool, 16)
+	cur := startPID
+	for step := 0; step < 32 && cur > 1 && !seen[cur]; step++ {
+		seen[cur] = true
+		entry, ok := procs[cur]
+		if !ok {
+			break
+		}
+		if entry.comm != "" {
+			chain = append(chain, entry.comm)
+		}
+		if entry.ppid <= 1 || entry.ppid == cur {
+			break
+		}
+		cur = entry.ppid
+	}
+	return chain
+}
+
+// detectMacHostAppDetails resolves both the responsible macOS host app name for
+// TCC grants and whether Lever is running outside a packaged Lever.app bundle.
+func detectMacHostAppDetails(goos, exePath, termProgram string, ancestorComms []string) (string, bool) {
+	if goos != "darwin" {
+		return "", false
+	}
+	exeApp := extractMacAppName(exePath)
+	isPackagedLever := strings.EqualFold(exeApp, "Lever")
+
+	outermostApp := ""
+	for _, comm := range ancestorComms {
+		if appName := extractMacAppName(comm); appName != "" {
+			outermostApp = appName
+		}
+	}
+	if outermostApp != "" {
+		return outermostApp, !isPackagedLever || !strings.EqualFold(outermostApp, "Lever")
+	}
+	fallback := detectMacHostApp(goos, exePath, termProgram)
+	return fallback, !isPackagedLever || (fallback != "" && !strings.EqualFold(fallback, "Lever"))
 }
 
 // detectMacHostApp returns the best-effort macOS app name responsible for TCC
@@ -351,15 +501,8 @@ func detectMacHostApp(goos, exePath, termProgram string) string {
 	if goos != "darwin" {
 		return ""
 	}
-	normalized := filepath.ToSlash(strings.TrimSpace(exePath))
-	if idx := strings.Index(normalized, ".app/Contents/"); idx > 0 {
-		prefix := normalized[:idx]
-		if slash := strings.LastIndexByte(prefix, '/'); slash >= 0 {
-			prefix = prefix[slash+1:]
-		}
-		if trimmed := strings.TrimSpace(prefix); trimmed != "" {
-			return trimmed
-		}
+	if appName := extractMacAppName(exePath); appName != "" {
+		return appName
 	}
 	switch strings.TrimSpace(termProgram) {
 	case "iTerm.app":

@@ -73,8 +73,12 @@ func (s *Server) mcpServerRoutes(mux *http.ServeMux) {
 		v, err := a.ImportDiscoveredMCPServer(r.Context(), in)
 		respond(w, v, err)
 	})
-	mux.HandleFunc("GET /api/automation/environment", func(w http.ResponseWriter, _ *http.Request) {
-		respond(w, a.AutomationEnvironment(), nil)
+	mux.HandleFunc("GET /api/automation/environment", func(w http.ResponseWriter, r *http.Request) {
+		respond(w, a.AutomationEnvironment(r.Context()), nil)
+	})
+	mux.HandleFunc("POST /api/automation/cua/verify-permissions", func(w http.ResponseWriter, r *http.Request) {
+		v, err := a.VerifyCuaPermissions(r.Context())
+		respond(w, v, err)
 	})
 	mux.HandleFunc("GET /api/automation/cua/setup", func(w http.ResponseWriter, _ *http.Request) {
 		respond(w, a.CuaDriverSetup(), nil)
@@ -99,6 +103,9 @@ func (s *Server) mcpServerRoutes(mux *http.ServeMux) {
 			return
 		}
 		respond(w, map[string]bool{"opened": true}, a.OpenMacPrivacySettings(in.Pane))
+	})
+	mux.HandleFunc("POST /api/automation/open-chrome", func(w http.ResponseWriter, r *http.Request) {
+		respond(w, map[string]bool{"opened": true}, a.OpenChromeBrowser(r.Context()))
 	})
 	mux.HandleFunc("POST /api/mcp-servers/probe", func(w http.ResponseWriter, r *http.Request) {
 		var in model.MCPServerInput
