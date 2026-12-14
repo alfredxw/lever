@@ -115,6 +115,7 @@ func (h *Hub) handler(level string, next endpoint) http.HandlerFunc {
 func (h *Hub) Handler(assets fs.FS) http.Handler {
 	m := http.NewServeMux()
 	m.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok\n")) })
+	m.HandleFunc("GET /p/{token}/{asset...}", h.servePreview)
 	m.HandleFunc("POST /api/login", h.handler("public", h.login))
 	m.HandleFunc("POST /api/pair", h.handler("public", h.pair))
 	m.HandleFunc("POST /api/push-relay", h.handler("public", h.relayPush))
@@ -186,9 +187,47 @@ func (h *Hub) Handler(assets fs.FS) http.Handler {
 		})
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		previewOrigin, previewHost := h.PreviewOrigin()
+		isPreviewPath := strings.HasPrefix(r.URL.Path, "/p/")
+		if previewHost != "" {
+			if strings.EqualFold(r.Host, previewHost) {
+				if !isPreviewPath {
+					http.NotFound(w, r)
+					return
+				}
+				if r.Method != http.MethodGet && r.Method != http.MethodHead {
+					http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+					return
+				}
+				if r.TLS != nil && h.TLSPin() == "" {
+					w.Header().Set("Strict-Transport-Security", "max-age=31536000")
+				}
+				m.ServeHTTP(w, r)
+				return
+			}
+			if isPreviewPath {
+				http.NotFound(w, r)
+				return
+			}
+		} else if isPreviewPath {
+			if r.Method != http.MethodGet && r.Method != http.MethodHead {
+				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			if r.TLS != nil && h.TLSPin() == "" {
+				w.Header().Set("Strict-Transport-Security", "max-age=31536000")
+			}
+			m.ServeHTTP(w, r)
+			return
+		}
+
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; worker-src 'self' blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'")
+		frameSrc := ""
+		if previewOrigin != "" {
+			frameSrc = "frame-src 'self' " + previewOrigin + "; "
+		}
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; worker-src 'self' blob:; font-src 'self' data:; connect-src 'self'; "+frameSrc+"object-src 'none'; frame-ancestors 'none'; base-uri 'none'")
 		w.Header().Set("Cache-Control", "no-store")
 		if r.TLS != nil && h.TLSPin() == "" {
 			w.Header().Set("Strict-Transport-Security", "max-age=31536000")
@@ -232,6 +271,9 @@ func (h *Hub) authenticate(r *http.Request) (principal, error) {
 	c, err := r.Cookie("lever_hub")
 	if err != nil {
 		return a, unauth
+	}
+	if site := r.Header.Get("Sec-Fetch-Site"); site == "cross-site" || site == "same-site" {
+		return a, denied
 	}
 	err = h.rdb().QueryRowContext(r.Context(), "SELECT id,user_id FROM sessions WHERE token=? AND expires>?", p.Digest([]byte(c.Value)), time.Now().Unix()).Scan(&a.session, &a.user)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -431,7 +473,7 @@ func (h *Hub) login(w http.ResponseWriter, r *http.Request, _ principal) error {
 		return unauth
 	}
 	u := url.URL{Host: r.Host}
-	http.SetCookie(w, &http.Cookie{Name: "lever_hub", Value: token, Path: "/", HttpOnly: true, Secure: r.TLS != nil || !p.Loopback(u.Hostname()), SameSite: http.SameSiteLaxMode, Expires: expires})
+	http.SetCookie(w, &http.Cookie{Name: "lever_hub", Value: token, Path: "/api", HttpOnly: true, Secure: r.TLS != nil || !p.Loopback(u.Hostname()), SameSite: http.SameSiteLaxMode, Expires: expires})
 	return send(w, true)
 }
 func (h *Hub) me(w http.ResponseWriter, r *http.Request, a principal) error {
@@ -466,7 +508,9 @@ func (h *Hub) logout(w http.ResponseWriter, r *http.Request, a principal) error 
 	if err != nil {
 		return err
 	}
+	http.SetCookie(w, &http.Cookie{Name: "lever_hub", Value: "", Path: "/api", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteLaxMode})
 	http.SetCookie(w, &http.Cookie{Name: "lever_hub", Value: "", Path: "/", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteLaxMode})
+	h.revokePreviewSessions(a.session)
 	h.disconnectRealtimeSession(a.session)
 	h.notifyAuth()
 	h.notifyUser(a.user)
@@ -511,6 +555,7 @@ func (h *Hub) revokeSession(w http.ResponseWriter, r *http.Request, a principal)
 	if err != nil {
 		return err
 	}
+	h.revokePreviewSessions(r.PathValue("id"))
 	h.disconnectRealtimeSession(r.PathValue("id"))
 	h.notifyAuth()
 	h.notifyUser(a.user)
@@ -688,6 +733,7 @@ func (h *Hub) revoke(w http.ResponseWriter, r *http.Request, a principal) error 
 	if n == 0 {
 		return sql.ErrNoRows
 	}
+	h.revokePreviewDevice(id)
 	h.disconnect(deviceKey{space, id})
 	h.disconnectRealtimeDevice(id)
 	if h.realtime != nil {

@@ -9,7 +9,7 @@ import (
 	"lever/internal/model"
 )
 
-func skillRoutes(mux *http.ServeMux, a *app.App) {
+func (s *Server) skillRoutes(mux *http.ServeMux, a *app.App) {
 	mux.HandleFunc("PATCH /api/agents/{id}/skills", func(w http.ResponseWriter, r *http.Request) {
 		var input struct {
 			UpdatedAt      string    `json:"updatedAt"`
@@ -134,7 +134,7 @@ func skillRoutes(mux *http.ServeMux, a *app.App) {
 			respond(w, nil, &app.Error{Status: 400, Message: "Enter a skill name or choose an existing directory"})
 		}
 	})
-	fileRoutes(mux, "/api/skills/{id}", func(r *http.Request, write bool) (model.Scope, func(), error) {
+	s.fileRoutes(mux, "/api/skills/{id}", func(r *http.Request, write bool) (model.Scope, func(), error) {
 		dirs, err := a.SkillScope(r.Context(), r.PathValue("id"), write, skillReferenceScope(r))
 		return dirs, func() {}, err
 	}, model.SkillEntry)

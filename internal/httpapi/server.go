@@ -30,6 +30,7 @@ import (
 	"lever/internal/provider"
 	"lever/internal/realtime"
 	"lever/internal/remote"
+	"lever/internal/remoteproto"
 	"lever/internal/store"
 	"lever/internal/workspace"
 )
@@ -132,7 +133,7 @@ func New(a *app.App, address, devOrigin string, assets fs.FS) (*Server, error) {
 			http.Error(w, "Invalid pairing token", 401)
 			return
 		}
-		http.SetCookie(w, &http.Cookie{Name: "lever_session", Value: s.Token, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode})
+		http.SetCookie(w, &http.Cookie{Name: "lever_session", Value: s.Token, Path: "/api", HttpOnly: true, SameSite: http.SameSiteStrictMode})
 		respond(w, map[string]bool{"paired": true}, nil)
 	})
 	api := http.NewServeMux()
@@ -157,7 +158,14 @@ func New(a *app.App, address, devOrigin string, assets fs.FS) (*Server, error) {
 				api.ServeHTTP(w, clone)
 				return
 			}
-			s.Remote.RouteNode(w, r)
+			s.Remote.RouteNodeWithOptions(w, r, remoteproto.PeerProxyOptions{
+				OnHTMLPreviewRedirect: func(peerPrefix, escapedAsset string) (string, bool) {
+					return s.issueHTMLPreviewURL(r, htmlPreviewSession{
+						nodeID:     r.PathValue("node"),
+						peerPrefix: peerPrefix,
+					}, escapedAsset)
+				},
+			})
 		})
 	}
 	s.routes(api)
@@ -251,8 +259,17 @@ func (s *Server) PairURL() string { return s.URL + "/#token=" + s.Token }
 func (s *Server) auth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if c, err := r.Cookie("lever_session"); err == nil && token == "" {
-			token = c.Value
+		if token == "" {
+			if c, err := r.Cookie("lever_session"); err == nil {
+				site := r.Header.Get("Sec-Fetch-Site")
+				renderer := s.renderer.Load()
+				devSameSite := site == "same-site" && renderer != nil && r.Header.Get("Origin") == renderer.origin
+				if site == "cross-site" || (site == "same-site" && !devSameSite) {
+					http.Error(w, "Cross-origin cookie auth rejected", http.StatusForbidden)
+					return
+				}
+				token = c.Value
+			}
 		}
 		if subtle.ConstantTimeCompare([]byte(token), []byte(s.Token)) != 1 {
 			http.Error(w, "Open Lever using the local pairing link", 401)
@@ -336,15 +353,9 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/visualizations", func(w http.ResponseWriter, r *http.Request) {
 		s.serveChatPreview(w, r, r.URL.Query().Get("run"), "visualization")
 	})
-	mux.HandleFunc("GET /api/visualizations/fs/{scopeKey}/{asset...}", s.visualizationPreviewAsset)
 	mux.HandleFunc("GET /api/runs/{run}/preview", s.chatPreview)
-	mux.HandleFunc("GET /api/runs/{run}/preview/fs/{rootKey}/{asset...}", s.chatPreviewAsset(false))
-	mux.HandleFunc("GET /api/runs/{run}/preview/viz/{rootKey}/{asset...}", s.chatPreviewAsset(true))
 	mux.HandleFunc("GET /api/shared-conversations/{provider}/{id}/preview", s.chatPreview)
-	mux.HandleFunc("GET /api/shared-conversations/{provider}/{id}/preview/fs/{rootKey}/{asset...}", s.chatPreviewAsset(false))
-	mux.HandleFunc("GET /api/shared-conversations/{provider}/{id}/preview/viz/{rootKey}/{asset...}", s.chatPreviewAsset(true))
 	mux.HandleFunc("GET /api/attachments/{attachment}/preview", s.chatPreview)
-	mux.HandleFunc("GET /api/attachments/{attachment}/preview/fs/{asset...}", s.attachmentPreviewAsset)
 	s.pluginRoutes(mux)
 	s.mcpServerRoutes(mux)
 	s.textGenerationRoutes(mux)
@@ -1266,9 +1277,9 @@ func (s *Server) routes(mux *http.ServeMux) {
 	})
 	s.workingCopyRoutes(mux, a)
 	s.projectRoutes(mux, a)
-	fileRoutes(mux, "/api/agents/{id}", agentFileScope(a), "")
-	hostFileRoute(mux, a)
-	skillRoutes(mux, a)
+	s.fileRoutes(mux, "/api/agents/{id}", agentFileScope(a), "")
+	s.hostFileRoute(mux, a)
+	s.skillRoutes(mux, a)
 	mux.HandleFunc("GET /api/agents/{id}/git-roots", func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 		defer cancel()

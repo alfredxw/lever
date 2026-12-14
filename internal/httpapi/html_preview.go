@@ -1,8 +1,8 @@
 package httpapi
 
 import (
+	"crypto/rand"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"io"
 	"mime"
@@ -15,8 +15,11 @@ import (
 	"time"
 
 	"lever/internal/app"
+	"lever/internal/remoteproto"
 	"lever/internal/workspace"
 )
+
+const maxLocalPreviewInjectBytes = 16 << 20
 
 func isHTMLAssetPath(name string) bool {
 	ext := filepath.Ext(name)
@@ -36,11 +39,10 @@ func escapePreviewAssetPath(rel string) string {
 	return strings.Join(parts, "/")
 }
 
-// redirectPreviewLocation writes a relative 302 Location header verbatim so the
-// browser resolves it against the request path across local, remote-node, and
-// Hub URL prefixes (unlike http.Redirect, which rewrites relative paths to /...).
-func redirectPreviewLocation(w http.ResponseWriter, relativeLocation string) {
-	w.Header().Set("Location", relativeLocation)
+// redirectPreviewLocation writes a Location header verbatim (unlike
+// http.Redirect, which rewrites relative locations to /...).
+func redirectPreviewLocation(w http.ResponseWriter, location string) {
+	w.Header().Set("Location", location)
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusFound)
 }
@@ -49,6 +51,7 @@ func writePreviewUnavailable(w http.ResponseWriter, r *http.Request, asset strin
 	dest := r.Header.Get("Sec-Fetch-Dest")
 	if isHTMLAssetPath(asset) || dest == "iframe" || dest == "document" || strings.Contains(r.Header.Get("Accept"), "text/html") {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(status)
@@ -58,7 +61,151 @@ func writePreviewUnavailable(w http.ResponseWriter, r *http.Request, asset strin
 	http.Error(w, http.StatusText(status), status)
 }
 
-func servePreviewFileAsset(w http.ResponseWriter, r *http.Request, root, asset string, visualization bool) {
+func newPreviewToken() string {
+	var raw [32]byte
+	if _, err := rand.Read(raw[:]); err == nil {
+		return base64.RawURLEncoding.EncodeToString(raw[:])
+	}
+	return strings.ReplaceAll(app.ID()+app.ID(), "-", "")
+}
+
+func (s *Server) issueHTMLPreviewURL(r *http.Request, entry htmlPreviewSession, escapedAsset string) (string, bool) {
+	pv := s.pluginViews
+	if pv == nil {
+		return "", false
+	}
+	parentOrigin := s.URL
+	if reqOrigin := r.Header.Get("Origin"); reqOrigin != "" && s.allowsOrigin(reqOrigin) {
+		parentOrigin = reqOrigin
+	}
+	now := time.Now()
+	entry.parentOrigin = parentOrigin
+	entry.lastUsed = now
+
+	token := newPreviewToken()
+	pv.mu.Lock()
+	for k, existing := range pv.previews {
+		if now.Sub(existing.lastUsed) > htmlPreviewSessionTTL {
+			delete(pv.previews, k)
+		}
+	}
+	if len(pv.previews) >= maxHTMLPreviewSessions {
+		var oldestKey string
+		var oldestTime time.Time
+		for k, existing := range pv.previews {
+			if oldestKey == "" || existing.lastUsed.Before(oldestTime) {
+				oldestKey, oldestTime = k, existing.lastUsed
+			}
+		}
+		if oldestKey != "" {
+			delete(pv.previews, oldestKey)
+		}
+	}
+	stored := entry
+	pv.previews[token] = &stored
+	pv.mu.Unlock()
+
+	return pv.origin + "/p/" + token + "/" + escapedAsset, true
+}
+
+func (s *Server) serveIsolatedHTMLPreview(w http.ResponseWriter, r *http.Request, pv *pluginViewServer) {
+	token := r.PathValue("token")
+	asset := r.PathValue("asset")
+	now := time.Now()
+
+	pv.mu.Lock()
+	sess, ok := pv.previews[token]
+	var entry htmlPreviewSession
+	if ok {
+		if now.Sub(sess.lastUsed) > htmlPreviewSessionTTL {
+			delete(pv.previews, token)
+			ok = false
+		} else {
+			sess.lastUsed = now
+			entry = *sess
+		}
+	}
+	pv.mu.Unlock()
+	if !ok {
+		writePreviewUnavailable(w, r, asset, http.StatusNotFound)
+		return
+	}
+
+	cfg := remoteproto.IsolatedPreviewConfig{
+		IsolatedOrigin: true,
+		FrameAncestors: s.frameAncestors(entry.parentOrigin),
+	}
+
+	if entry.nodeID != "" {
+		if s.Remote == nil {
+			writePreviewUnavailable(w, r, asset, http.StatusServiceUnavailable)
+			return
+		}
+		s.Remote.ServeIsolatedNodePreview(w, r, entry.nodeID, entry.peerPrefix+asset, cfg)
+		return
+	}
+
+	if entry.singleFile != "" {
+		clean := strings.TrimPrefix(strings.ReplaceAll(asset, "\\", "/"), "/")
+		if clean != entry.singleFile {
+			writePreviewUnavailable(w, r, asset, http.StatusNotFound)
+			return
+		}
+		serveIsolatedLocalPreviewAsset(w, r, entry.rootDir, entry.singleFile, false, cfg)
+		return
+	}
+
+	if entry.hostCheck {
+		s.serveIsolatedHostPreviewAsset(w, r, entry.rootDir, asset, cfg)
+		return
+	}
+
+	serveIsolatedLocalPreviewAsset(w, r, entry.rootDir, asset, entry.visualization, cfg)
+}
+
+func (s *Server) serveIsolatedHostPreviewAsset(w http.ResponseWriter, r *http.Request, hostDir, rawAsset string, cfg remoteproto.IsolatedPreviewConfig) {
+	asset := strings.TrimPrefix(strings.ReplaceAll(rawAsset, "\\", "/"), "/")
+	if asset == "" {
+		asset = "index.html"
+	} else if strings.HasSuffix(asset, "/") {
+		asset += "index.html"
+	}
+	resolved, err := s.App.ResolveHostFile(filepath.Join(hostDir, filepath.FromSlash(asset)))
+	if err != nil {
+		writePreviewUnavailable(w, r, asset, http.StatusNotFound)
+		return
+	}
+	if info, statErr := os.Lstat(resolved); statErr == nil {
+		if workspace.IsCloudOnly(info) {
+			writePreviewUnavailable(w, r, asset, http.StatusConflict)
+			return
+		}
+		if info.IsDir() {
+			if !strings.HasSuffix(r.URL.Path, "/") {
+				redirectPreviewLocation(w, url.PathEscape(path.Base(asset))+"/")
+				return
+			}
+			asset = path.Join(asset, "index.html")
+			resolved, err = s.App.ResolveHostFile(filepath.Join(hostDir, filepath.FromSlash(asset)))
+			if err != nil {
+				writePreviewUnavailable(w, r, asset, http.StatusNotFound)
+				return
+			}
+			if idxInfo, idxErr := os.Lstat(resolved); idxErr == nil && workspace.IsCloudOnly(idxInfo) {
+				writePreviewUnavailable(w, r, asset, http.StatusConflict)
+				return
+			}
+		}
+	}
+	rel, err := filepath.Rel(hostDir, resolved)
+	if err != nil || rel == "." || !filepath.IsLocal(rel) {
+		writePreviewUnavailable(w, r, asset, http.StatusNotFound)
+		return
+	}
+	serveIsolatedLocalPreviewAsset(w, r, hostDir, asset, false, cfg)
+}
+
+func serveIsolatedLocalPreviewAsset(w http.ResponseWriter, r *http.Request, root, asset string, visualization bool, cfg remoteproto.IsolatedPreviewConfig) {
 	asset = strings.TrimPrefix(strings.ReplaceAll(asset, "\\", "/"), "/")
 	if asset == "" {
 		asset = "index.html"
@@ -82,53 +229,53 @@ func servePreviewFileAsset(w http.ResponseWriter, r *http.Request, root, asset s
 
 	ct := workspace.PreviewMediaType(asset, mediaType)
 	w.Header().Set("Content-Type", ct)
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Referrer-Policy", "no-referrer")
-	w.Header().Set("Cache-Control", "no-store")
+	remoteproto.ApplyIsolatedPreviewHeaders(w.Header(), cfg)
 
-	if visualization && isHTMLAssetPath(asset) {
+	if isHTMLAssetPath(asset) {
 		info, statErr := file.Stat()
 		if statErr != nil {
 			writePreviewUnavailable(w, r, asset, http.StatusNotFound)
 			return
 		}
-		if info.Size() > workspace.MaxFileBytes {
-			writePreviewUnavailable(w, r, asset, http.StatusRequestEntityTooLarge)
+		if visualization {
+			if info.Size() > workspace.MaxFileBytes {
+				writePreviewUnavailable(w, r, asset, http.StatusRequestEntityTooLarge)
+				return
+			}
+			data, readErr := io.ReadAll(io.LimitReader(file, workspace.MaxFileBytes+1))
+			if readErr != nil || len(data) > workspace.MaxFileBytes {
+				writePreviewUnavailable(w, r, asset, http.StatusRequestEntityTooLarge)
+				return
+			}
+			doc := make([]byte, 0, len(app.VisualizationHead)+len(data))
+			doc = append(doc, app.VisualizationHead...)
+			doc = append(doc, data...)
+			if r.Method == http.MethodHead {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			_, _ = w.Write(remoteproto.InjectHTMLPreviewRuntime(doc))
 			return
 		}
-		data, readErr := io.ReadAll(io.LimitReader(file, workspace.MaxFileBytes+1))
-		if readErr != nil || len(data) > workspace.MaxFileBytes {
-			writePreviewUnavailable(w, r, asset, http.StatusRequestEntityTooLarge)
+		if info.Size() <= maxLocalPreviewInjectBytes {
+			data, readErr := io.ReadAll(io.LimitReader(file, maxLocalPreviewInjectBytes+1))
+			if readErr != nil {
+				writePreviewUnavailable(w, r, asset, http.StatusNotFound)
+				return
+			}
+			if r.Method == http.MethodHead {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			if len(data) <= maxLocalPreviewInjectBytes {
+				data = remoteproto.InjectHTMLPreviewRuntime(data)
+			}
+			_, _ = w.Write(data)
 			return
 		}
-		_, _ = io.WriteString(w, app.VisualizationHead)
-		_, _ = w.Write(data)
-		return
 	}
 
 	http.ServeContent(w, r, "", time.Time{}, file)
-}
-
-type visualizationPreviewScope struct {
-	Run     string `json:"r,omitempty"`
-	RootKey string `json:"k"`
-}
-
-func encodeVisualizationScope(run, rootKey string) string {
-	raw, _ := json.Marshal(visualizationPreviewScope{Run: run, RootKey: rootKey})
-	return base64.RawURLEncoding.EncodeToString(raw)
-}
-
-func decodeVisualizationScope(encoded string) (visualizationPreviewScope, bool) {
-	var scope visualizationPreviewScope
-	if encoded == "" || len(encoded) > 1024 {
-		return scope, false
-	}
-	raw, err := base64.RawURLEncoding.DecodeString(encoded)
-	if err != nil || json.Unmarshal(raw, &scope) != nil || scope.RootKey == "" {
-		return scope, false
-	}
-	return scope, true
 }
 
 func (s *Server) chatPreview(w http.ResponseWriter, r *http.Request) {
@@ -147,6 +294,7 @@ func (s *Server) serveChatPreview(w http.ResponseWriter, r *http.Request, run, k
 	visualization := kind == "visualization"
 	var root app.PreviewRoot
 	var relative string
+	var singleFile string
 	err := os.ErrNotExist
 
 	if id := r.PathValue("attachment"); id != "" {
@@ -156,7 +304,7 @@ func (s *Server) serveChatPreview(w http.ResponseWriter, r *http.Request, run, k
 			return
 		}
 		root = app.PreviewRoot{Dir: filepath.Dir(s.App.AttachmentPath(file))}
-		relative, err = file.Name, nil
+		relative, singleFile, err = file.Name, file.Name, nil
 	} else if id := r.PathValue("provider"); id != "" {
 		root, relative, err = s.App.ResolveSharedPreview(r.Context(), id, r.PathValue("id"), rawPath, image)
 	} else if run != "" {
@@ -227,75 +375,14 @@ func (s *Server) serveChatPreview(w http.ResponseWriter, r *http.Request, run, k
 	}
 
 	escaped := escapePreviewAssetPath(relative)
-	if r.PathValue("attachment") != "" {
-		redirectPreviewLocation(w, "preview/fs/"+escaped)
-		return
-	}
-	if r.PathValue("run") == "" && r.PathValue("provider") == "" {
-		scopeKey := encodeVisualizationScope(run, root.Key)
-		redirectPreviewLocation(w, "visualizations/fs/"+scopeKey+"/"+escaped)
-		return
-	}
-	prefix := "preview/fs/"
-	if visualization {
-		prefix = "preview/viz/"
-	}
-	redirectPreviewLocation(w, prefix+root.Key+"/"+escaped)
-}
-
-func (s *Server) chatPreviewAsset(visualization bool) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		rootKey := r.PathValue("rootKey")
-		asset := r.PathValue("asset")
-		var rootDir string
-		var err error
-		if providerID := r.PathValue("provider"); providerID != "" {
-			rootDir, err = s.App.SharedPreviewRootByKey(r.Context(), providerID, r.PathValue("id"), rootKey)
-		} else if runID := r.PathValue("run"); runID != "" {
-			if visualization && strings.HasPrefix(rootKey, "v") {
-				rootDir, err = s.App.VisualizationRootByKey(r.Context(), rootKey)
-			} else {
-				rootDir, err = s.App.RunPreviewRootByKey(r.Context(), runID, rootKey)
-			}
-		} else {
-			err = os.ErrNotExist
-		}
-		if err != nil {
-			writePreviewUnavailable(w, r, asset, http.StatusNotFound)
-			return
-		}
-		servePreviewFileAsset(w, r, rootDir, asset, visualization)
-	}
-}
-
-func (s *Server) visualizationPreviewAsset(w http.ResponseWriter, r *http.Request) {
-	asset := r.PathValue("asset")
-	scope, ok := decodeVisualizationScope(r.PathValue("scopeKey"))
+	target, ok := s.issueHTMLPreviewURL(r, htmlPreviewSession{
+		rootDir:       root.Dir,
+		singleFile:    singleFile,
+		visualization: visualization,
+	}, escaped)
 	if !ok {
-		writePreviewUnavailable(w, r, asset, http.StatusNotFound)
+		writePreviewUnavailable(w, r, rawPath, http.StatusServiceUnavailable)
 		return
 	}
-	var rootDir string
-	var err error
-	if scope.Run != "" && !strings.HasPrefix(scope.RootKey, "v") {
-		rootDir, err = s.App.RunPreviewRootByKey(r.Context(), scope.Run, scope.RootKey)
-	} else {
-		rootDir, err = s.App.VisualizationRootByKey(r.Context(), scope.RootKey)
-	}
-	if err != nil {
-		writePreviewUnavailable(w, r, asset, http.StatusNotFound)
-		return
-	}
-	servePreviewFileAsset(w, r, rootDir, asset, true)
-}
-
-func (s *Server) attachmentPreviewAsset(w http.ResponseWriter, r *http.Request) {
-	asset := strings.TrimPrefix(r.PathValue("asset"), "/")
-	file, err := s.App.Attachment(r.Context(), r.PathValue("attachment"))
-	if err != nil || !isHTMLAssetPath(file.Name) || asset != file.Name {
-		writePreviewUnavailable(w, r, asset, http.StatusNotFound)
-		return
-	}
-	full := s.App.AttachmentPath(file)
-	servePreviewFileAsset(w, r, filepath.Dir(full), file.Name, false)
+	redirectPreviewLocation(w, target)
 }

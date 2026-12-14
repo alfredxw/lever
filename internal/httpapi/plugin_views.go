@@ -23,7 +23,22 @@ var pluginViewBridgeJS []byte
 //go:embed plugin_view_theme.css
 var pluginViewThemeCSS []byte
 
-const maxPluginViewSessions = 512
+const (
+	maxPluginViewSessions = 512
+	maxHTMLPreviewSessions = 512
+	htmlPreviewSessionTTL  = 4 * time.Hour
+)
+
+type htmlPreviewSession struct {
+	rootDir       string
+	singleFile    string
+	hostCheck     bool
+	visualization bool
+	nodeID        string
+	peerPrefix    string
+	parentOrigin  string
+	lastUsed      time.Time
+}
 
 type pluginViewSessionEntry struct {
 	installID    string
@@ -41,6 +56,7 @@ type pluginViewServer struct {
 	host     string
 	mu       sync.Mutex
 	sessions map[string]pluginViewSessionEntry
+	previews map[string]*htmlPreviewSession
 }
 
 var pluginViewAssetTypes = map[string]string{
@@ -66,6 +82,7 @@ func (s *Server) initPluginViews(loopbackHost string) error {
 		origin:   "http://" + l.Addr().String(),
 		host:     l.Addr().String(),
 		sessions: make(map[string]pluginViewSessionEntry),
+		previews: make(map[string]*htmlPreviewSession),
 	}
 	pv.http = &http.Server{
 		Handler:           s.pluginViewHandler(pv),
@@ -190,6 +207,9 @@ func (s *Server) pluginViewHandler(pv *pluginViewServer) http.Handler {
 	})
 	mux.HandleFunc("GET /v/{token}/{asset...}", func(w http.ResponseWriter, r *http.Request) {
 		s.servePluginViewAsset(w, r, pv)
+	})
+	mux.HandleFunc("GET /p/{token}/{asset...}", func(w http.ResponseWriter, r *http.Request) {
+		s.serveIsolatedHTMLPreview(w, r, pv)
 	})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Host != pv.host {

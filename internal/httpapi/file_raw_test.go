@@ -46,7 +46,8 @@ func TestFileRawPreview(t *testing.T) {
 			}
 		})
 	}
-	t.Run("HTML preview serves browser-native static path without sandbox restrictions", func(t *testing.T) {
+	t.Run("HTML preview serves browser-native isolated preview origin", func(t *testing.T) {
+		mainURL, _ := url.Parse(f.s.URL)
 		for _, destination := range []string{"iframe", "document", ""} {
 			req := request("page.html", "&preview=html", true)
 			query := req.URL.Query()
@@ -59,11 +60,12 @@ func TestFileRawPreview(t *testing.T) {
 			}
 			body, err := io.ReadAll(res.Body)
 			res.Body.Close()
-			if err != nil || res.StatusCode != 200 || string(body) != files["page.html"] ||
+			if err != nil || res.StatusCode != 200 || !strings.Contains(string(body), files["page.html"]) ||
 				res.Header.Get("Content-Type") != "text/html; charset=utf-8" ||
-				res.Header.Get("Content-Security-Policy") != "" ||
-				!strings.Contains(res.Request.URL.Path, "/file-preview/") {
-				t.Fatalf("HTML preview (%q) %d url=%s: %q, %v, %v", destination, res.StatusCode, res.Request.URL.Path, body, res.Header, err)
+				res.Header.Get("Content-Security-Policy") != "frame-ancestors 'self' "+f.s.URL ||
+				res.Request.URL.Host == mainURL.Host ||
+				!strings.HasPrefix(res.Request.URL.Path, "/p/") {
+				t.Fatalf("HTML preview (%q) %d url=%s: %q, %v, %v", destination, res.StatusCode, res.Request.URL.String(), body, res.Header, err)
 			}
 		}
 	})

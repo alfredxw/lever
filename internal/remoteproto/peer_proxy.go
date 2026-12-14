@@ -39,22 +39,7 @@ func CopyPeerRequest(dst, src http.Header, path string) {
 }
 
 func isPeerHTMLPreviewParts(parts []string) bool {
-	if len(parts) >= 2 && parts[0] == "host-file-preview" {
-		return true
-	}
-	if len(parts) >= 3 && parts[0] == "visualizations" && parts[1] == "fs" {
-		return true
-	}
-	if len(parts) >= 4 && parts[0] == "agents" && parts[2] == "file-preview" {
-		return true
-	}
-	if len(parts) >= 5 && parts[0] == "runs" && parts[2] == "preview" && (parts[3] == "fs" || parts[3] == "viz") {
-		return true
-	}
-	if len(parts) >= 4 && parts[0] == "attachments" && parts[2] == "preview" && parts[3] == "fs" {
-		return true
-	}
-	return false
+	return peerHTMLPreviewPrefixLen(parts) > 0
 }
 
 func isPeerHTMLPreviewPath(path string) bool {
@@ -114,10 +99,20 @@ type PeerRoundTrip func(*http.Request) (*http.Response, error)
 
 func (f PeerRoundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
+type PeerProxyOptions struct {
+	// OnHTMLPreviewRedirect rewrites a peer's relative HTML preview 302
+	// redirect into an isolated /p/{token}/... preview URL.
+	OnHTMLPreviewRedirect func(peerPrefix, escapedAsset string) (string, bool)
+}
+
 // ProxyPeer streams an Owner response, including SSE flushes and authorized
 // bidirectional PTY upgrades. Neither browser cookies nor peer response headers
 // are allowed to cross transports unchanged.
 func ProxyPeer(w http.ResponseWriter, r *http.Request, route string, transport PeerRoundTrip) {
+	ProxyPeerWithOptions(w, r, route, transport, PeerProxyOptions{})
+}
+
+func ProxyPeerWithOptions(w http.ResponseWriter, r *http.Request, route string, transport PeerRoundTrip, opts PeerProxyOptions) {
 	upgrade := r.Header.Get("Upgrade")
 	socket := r.Method == "GET" && peerWebSocketRoute(route) && strings.EqualFold(upgrade, "websocket")
 	if upgrade != "" && !socket {
@@ -167,24 +162,34 @@ func ProxyPeer(w http.ResponseWriter, r *http.Request, route string, transport P
 					r.URL.Query().Get("kind") == "html" ||
 					r.URL.Query().Get("kind") == "visualization" ||
 					r.URL.Query().Get("kind") == "asset")
-			htmlPreview := htmlPreviewStatic || htmlPreviewEntry
-			if htmlPreview && resp.StatusCode == http.StatusFound {
+			if htmlPreviewEntry && resp.StatusCode == http.StatusFound {
 				if loc := resp.Header.Get("Location"); isSafeRelativeRedirect(loc) {
-					safe.Set("Location", loc)
+					target := loc
+					if opts.OnHTMLPreviewRedirect != nil {
+						peerPrefix, escapedAsset, ok := ParsePeerPreviewRedirect(route, loc)
+						if !ok {
+							return errors.New("invalid preview redirect")
+						}
+						rewritten, ok := opts.OnHTMLPreviewRedirect(peerPrefix, escapedAsset)
+						if !ok {
+							return errors.New("preview redirect unavailable")
+						}
+						target = rewritten
+					}
+					safe.Set("Location", target)
 					safe.Set("Cache-Control", "no-store")
-					w.Header().Del("Content-Security-Policy")
 				} else {
 					return errors.New("invalid preview redirect")
 				}
 			} else {
-				copyPeerHeaders(safe, resp.Header, asset, htmlPreview)
+				// Non-isolated /api/* responses never execute untrusted HTML on
+				// the host origin; browser-executable previews only load from
+				// isolated /p/{token}/ routes via ServeIsolatedPeerPreview.
+				copyPeerHeaders(safe, resp.Header, asset, false)
 				if strings.Contains(strings.ToLower(r.Header.Get("Accept-Encoding")), "gzip") &&
 					strings.EqualFold(strings.TrimSpace(resp.Header.Get("Content-Encoding")), "gzip") {
 					safe.Set("Content-Encoding", "gzip")
 					safe.Set("Vary", "Accept-Encoding")
-				}
-				if htmlPreview {
-					w.Header().Del("Content-Security-Policy")
 				}
 				if resp.StatusCode == http.StatusOK && isImmutableAvatarRoute(parts) {
 					safe.Set("Cache-Control", "private, max-age=31536000, immutable")

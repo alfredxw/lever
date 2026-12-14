@@ -199,13 +199,17 @@ func (h *Hub) peer(w http.ResponseWriter, r *http.Request, a principal) error {
 	if streaming {
 		go h.watchPeerIdentity(ctx, cancel, a)
 	}
-	p.ProxyPeer(w, r.WithContext(ctx), route, func(out *http.Request) (*http.Response, error) {
+	p.ProxyPeerWithOptions(w, r.WithContext(ctx), route, func(out *http.Request) (*http.Response, error) {
 		out.Header.Set("X-Lever-Actor-User", a.user)
 		out.Header.Set("X-Lever-Actor-Node", a.device)
 		if draining {
 			out.Header.Set("X-Lever-Draining", "1")
 		}
 		return transport.RoundTrip(out)
+	}, p.PeerProxyOptions{
+		OnHTMLPreviewRedirect: func(peerPrefix, escapedAsset string) (string, bool) {
+			return h.issuePreviewURL(r, a, space, id, peerPrefix, escapedAsset)
+		},
 	})
 	return nil
 }

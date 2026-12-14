@@ -61,6 +61,7 @@ func run(args []string) error {
 	tlsKey := fs.String("tls-key", os.Getenv("LEVER_HUB_TLS_KEY"), "TLS private key PEM file")
 	tlsSelfSigned := fs.Bool("tls-self-signed", defaultSelfSigned, "serve HTTPS with a persistent self-signed ECDSA certificate and SPKI pin")
 	trustedProxies := fs.String("trusted-proxies", os.Getenv("LEVER_HUB_TRUSTED_PROXIES"), "comma-separated reverse proxy IPs or CIDRs")
+	previewOrigin := fs.String("preview-origin", os.Getenv("LEVER_HUB_PREVIEW_ORIGIN"), "optional dedicated origin for isolated HTML previews (e.g. https://preview.hub.example.com)")
 	listen := fs.String("listen", "", "HTTP bind address (default 127.0.0.1:8090, :8443 for --tls-self-signed, or :443 for TLS)")
 	stdin := fs.Bool("password-stdin", false, "read administrator password from stdin")
 	if err := fs.Parse(args); err != nil {
@@ -157,6 +158,9 @@ func run(args []string) error {
 	}
 	defer h.Close()
 	h.SetTrustedProxies(*trustedProxies)
+	if err := h.SetPreviewOrigin(*previewOrigin); err != nil {
+		return err
+	}
 	var selfSignedGetCert func(*tls.ClientHelloInfo) (*tls.Certificate, error)
 	var selfSignedPin string
 	if *tlsSelfSigned {

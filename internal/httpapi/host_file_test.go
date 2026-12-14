@@ -113,22 +113,24 @@ func TestHostFilePreview(t *testing.T) {
 		}
 	})
 
-	t.Run("serves HTML preview via static host-file-preview path with sibling assets", func(t *testing.T) {
+	t.Run("serves HTML preview via isolated preview origin with sibling assets", func(t *testing.T) {
+		mainURL, _ := url.Parse(f.s.URL)
 		res, body := doGet(f.s.URL+"/api/host-file?preview=html&path="+url.QueryEscape(htmlPath), true, "iframe")
 		if res.StatusCode != http.StatusOK ||
 			res.Header.Get("Content-Type") != "text/html; charset=utf-8" ||
-			res.Header.Get("Content-Security-Policy") != "" ||
-			!strings.Contains(res.Request.URL.Path, "/api/host-file-preview/") ||
+			res.Request.URL.Host == mainURL.Host ||
+			!strings.HasPrefix(res.Request.URL.Path, "/p/") ||
+			res.Header.Get("Content-Security-Policy") != "frame-ancestors 'self' "+f.s.URL ||
 			!strings.Contains(string(body), `<img src="diagram.png">`) {
-			t.Fatalf("unexpected HTML preview: %d url=%s %v %s", res.StatusCode, res.Request.URL.Path, res.Header, body)
+			t.Fatalf("unexpected HTML preview: %d url=%s %v %s", res.StatusCode, res.Request.URL.String(), res.Header, body)
 		}
 		imgURL, err := res.Request.URL.Parse("diagram.png")
 		if err != nil {
 			t.Fatal(err)
 		}
-		imgRes, imgBody := doGet(imgURL.String(), true, "image")
+		imgRes, imgBody := doGet(imgURL.String(), false, "image")
 		if imgRes.StatusCode != http.StatusOK || imgRes.Header.Get("Content-Type") != "image/png" || len(imgBody) == 0 {
-			t.Fatalf("sibling image via host-file-preview failed: %d %v", imgRes.StatusCode, imgRes.Header)
+			t.Fatalf("sibling image via isolated host preview failed: %d %v", imgRes.StatusCode, imgRes.Header)
 		}
 	})
 

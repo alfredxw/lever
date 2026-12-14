@@ -12,6 +12,7 @@ import (
 	"lever/internal/eventstream"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -541,7 +542,7 @@ func (h *Host) followNode(ctx context.Context, n *connectedNode) {
 										}
 										watchCursorMu.Unlock()
 									}
-									if rec.Type != "run-progress" && ev.Type != "run-progress" {
+									if rec.Type != "run-progress" && ev.Type != "run-progress" && ev.Type != "provider-usage" {
 										overviewDirty.Store(true)
 										n.pokeWatch()
 									}
@@ -624,6 +625,10 @@ func (h *Host) Nodes() []NodeView {
 	return out
 }
 func (h *Host) RouteNode(w http.ResponseWriter, r *http.Request) {
+	h.RouteNodeWithOptions(w, r, p.PeerProxyOptions{})
+}
+
+func (h *Host) RouteNodeWithOptions(w http.ResponseWriter, r *http.Request, opts p.PeerProxyOptions) {
 	h.nodesMu.RLock()
 	n := h.nodes[r.PathValue("node")]
 	h.nodesMu.RUnlock()
@@ -641,7 +646,7 @@ func (h *Host) RouteNode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	nodeID := r.PathValue("node")
-	p.ProxyPeer(w, r, r.PathValue("route"), func(out *http.Request) (*http.Response, error) {
+	p.ProxyPeerWithOptions(w, r, r.PathValue("route"), func(out *http.Request) (*http.Response, error) {
 		resp, err := n.router.Open(out.Context(), out.Method, path, body, out.Header)
 		if err != nil && h.relayCloud != nil {
 			var he *p.HTTPError
@@ -666,6 +671,19 @@ func (h *Host) RouteNode(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		return resp, err
-	})
+	}, opts)
+}
 
+func (h *Host) ServeIsolatedNodePreview(w http.ResponseWriter, r *http.Request, nodeID, route string, cfg p.IsolatedPreviewConfig) {
+	h.nodesMu.RLock()
+	n := h.nodes[nodeID]
+	h.nodesMu.RUnlock()
+	if n == nil {
+		http.NotFound(w, r)
+		return
+	}
+	escaped := (&url.URL{Path: "/" + route}).EscapedPath()
+	p.ServeIsolatedPeerPreview(w, r, route, cfg, func(out *http.Request) (*http.Response, error) {
+		return n.router.Open(out.Context(), out.Method, escaped, nil, out.Header)
+	})
 }

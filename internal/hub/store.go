@@ -53,6 +53,10 @@ type Hub struct {
 	limits               map[string]attempts
 	noncesMu         sync.Mutex
 	nonces           map[string]int64
+	previewsMu       sync.Mutex
+	previews         map[string]*hubPreviewSession
+	previewOrigin    string
+	previewHost      string
 	trustedProxies   []netip.Prefix
 	tlsPin           string
 	quicPort         int
@@ -523,6 +527,7 @@ CREATE INDEX IF NOT EXISTS push_due ON push_outbox(due,id);`); err != nil {
 		{"devices", "desktop_active_until", "INTEGER NOT NULL DEFAULT 0"},
 		{"push_devices", "silence_when_desktop_active", "INTEGER NOT NULL DEFAULT 1"},
 		{"push_devices", "notify_requests", "INTEGER NOT NULL DEFAULT 1"},
+		{"push_devices", "notify_alerts", "INTEGER NOT NULL DEFAULT 1"},
 		{"push_devices", "notify_results", "INTEGER NOT NULL DEFAULT 1"},
 		{"push_devices", "notify_failures", "INTEGER NOT NULL DEFAULT 1"},
 		{"push_devices", "live_activity_mode", "TEXT NOT NULL DEFAULT 'always'"},
@@ -534,6 +539,7 @@ CREATE INDEX IF NOT EXISTS push_due ON push_outbox(due,id);`); err != nil {
 		{"live_activity_devices", "apns_env", "TEXT NOT NULL DEFAULT ''"},
 		{"live_activity_devices", "locale", "TEXT NOT NULL DEFAULT ''"},
 		{"webpush_subscriptions", "locale", "TEXT NOT NULL DEFAULT ''"},
+		{"webpush_subscriptions", "notify_alerts", "INTEGER NOT NULL DEFAULT 1"},
 		{"live_activities", "running_count", "INTEGER NOT NULL DEFAULT 0"},
 		{"live_activities", "waiting_count", "INTEGER NOT NULL DEFAULT 0"},
 		{"live_activities", "completed_count", "INTEGER NOT NULL DEFAULT 0"},
@@ -595,7 +601,7 @@ CREATE TRIGGER drain_policy AFTER UPDATE OF draining ON devices WHEN NEW.drainin
 CREATE TRIGGER device_policy AFTER UPDATE OF revoked,role,token ON devices BEGIN UPDATE spaces SET policy=policy+1 WHERE id=NEW.space_id; END;
 CREATE TABLE nonces(token TEXT NOT NULL,nonce TEXT NOT NULL,expires INTEGER NOT NULL,PRIMARY KEY(token,nonce));
 CREATE INDEX nonce_expiry ON nonces(expires);
-CREATE TABLE push_devices(space_id TEXT NOT NULL,device_id TEXT NOT NULL,platform TEXT NOT NULL,token TEXT NOT NULL,seal_key BLOB NOT NULL,silence_when_desktop_active INTEGER NOT NULL DEFAULT 1,notify_requests INTEGER NOT NULL DEFAULT 1,notify_results INTEGER NOT NULL DEFAULT 1,notify_failures INTEGER NOT NULL DEFAULT 1,live_activity_mode TEXT NOT NULL DEFAULT 'always',live_activity_silence INTEGER NOT NULL DEFAULT 0,live_start_token TEXT NOT NULL DEFAULT '',last_start_sent INTEGER NOT NULL DEFAULT 0,apns_env TEXT NOT NULL DEFAULT '',locale TEXT NOT NULL DEFAULT '',PRIMARY KEY(space_id,device_id),UNIQUE(platform,token),FOREIGN KEY(space_id,device_id) REFERENCES devices);
+CREATE TABLE push_devices(space_id TEXT NOT NULL,device_id TEXT NOT NULL,platform TEXT NOT NULL,token TEXT NOT NULL,seal_key BLOB NOT NULL,silence_when_desktop_active INTEGER NOT NULL DEFAULT 1,notify_requests INTEGER NOT NULL DEFAULT 1,notify_alerts INTEGER NOT NULL DEFAULT 1,notify_results INTEGER NOT NULL DEFAULT 1,notify_failures INTEGER NOT NULL DEFAULT 1,live_activity_mode TEXT NOT NULL DEFAULT 'always',live_activity_silence INTEGER NOT NULL DEFAULT 0,live_start_token TEXT NOT NULL DEFAULT '',last_start_sent INTEGER NOT NULL DEFAULT 0,apns_env TEXT NOT NULL DEFAULT '',locale TEXT NOT NULL DEFAULT '',PRIMARY KEY(space_id,device_id),UNIQUE(platform,token),FOREIGN KEY(space_id,device_id) REFERENCES devices);
 CREATE TABLE live_activity_devices(space_id TEXT NOT NULL,device_id TEXT NOT NULL,platform TEXT NOT NULL DEFAULT 'ios',start_token TEXT NOT NULL DEFAULT '',mode TEXT NOT NULL DEFAULT 'always',silence INTEGER NOT NULL DEFAULT 0,last_start_sent INTEGER NOT NULL DEFAULT 0,start_retry_after INTEGER NOT NULL DEFAULT 0,apns_env TEXT NOT NULL DEFAULT '',locale TEXT NOT NULL DEFAULT '',PRIMARY KEY(space_id,device_id),FOREIGN KEY(space_id,device_id) REFERENCES devices(space_id,id) ON DELETE CASCADE);
 CREATE TABLE live_activities(space TEXT NOT NULL,recipient TEXT NOT NULL,activity TEXT NOT NULL,host TEXT NOT NULL,
  session TEXT NOT NULL,run TEXT NOT NULL,token TEXT NOT NULL UNIQUE,last_sent INTEGER NOT NULL DEFAULT 0,expires INTEGER NOT NULL,phase TEXT NOT NULL DEFAULT '',
@@ -618,7 +624,7 @@ CREATE TABLE mailbox(seq INTEGER PRIMARY KEY AUTOINCREMENT,space_id TEXT NOT NUL
 CREATE INDEX mailbox_queue ON mailbox(space_id,node_id,status,seq);
 CREATE TABLE mailbox_assets(space_id TEXT NOT NULL,node_id TEXT NOT NULL,hash TEXT NOT NULL,name TEXT NOT NULL,size INTEGER NOT NULL,used INTEGER NOT NULL DEFAULT 0,expires INTEGER NOT NULL,PRIMARY KEY(space_id,node_id,hash),FOREIGN KEY(space_id,node_id) REFERENCES devices ON DELETE CASCADE);
 CREATE TABLE webpush_vapid(singleton INTEGER PRIMARY KEY CHECK(singleton=1),private_key BLOB NOT NULL,public_key BLOB NOT NULL);
-CREATE TABLE webpush_subscriptions(user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,session_id TEXT NOT NULL,endpoint TEXT NOT NULL,p256dh TEXT NOT NULL,auth TEXT NOT NULL,notify_requests INTEGER NOT NULL DEFAULT 1,notify_results INTEGER NOT NULL DEFAULT 1,notify_failures INTEGER NOT NULL DEFAULT 1,updated_at INTEGER NOT NULL DEFAULT 0,locale TEXT NOT NULL DEFAULT '',PRIMARY KEY(user_id,session_id));
+CREATE TABLE webpush_subscriptions(user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,session_id TEXT NOT NULL,endpoint TEXT NOT NULL,p256dh TEXT NOT NULL,auth TEXT NOT NULL,notify_requests INTEGER NOT NULL DEFAULT 1,notify_alerts INTEGER NOT NULL DEFAULT 1,notify_results INTEGER NOT NULL DEFAULT 1,notify_failures INTEGER NOT NULL DEFAULT 1,updated_at INTEGER NOT NULL DEFAULT 0,locale TEXT NOT NULL DEFAULT '',PRIMARY KEY(user_id,session_id));
 CREATE TABLE webpush_sent(user_id TEXT NOT NULL,host TEXT NOT NULL,kind TEXT NOT NULL,object TEXT NOT NULL,status TEXT NOT NULL,sent_at INTEGER NOT NULL,PRIMARY KEY(user_id,host,kind,object,status));
 `
 
@@ -657,5 +663,5 @@ CREATE TABLE IF NOT EXISTS mailbox(seq INTEGER PRIMARY KEY AUTOINCREMENT,space_i
 CREATE INDEX IF NOT EXISTS mailbox_queue ON mailbox(space_id,node_id,status,seq);
 CREATE TABLE IF NOT EXISTS mailbox_assets(space_id TEXT NOT NULL,node_id TEXT NOT NULL,hash TEXT NOT NULL,name TEXT NOT NULL,size INTEGER NOT NULL,used INTEGER NOT NULL DEFAULT 0,expires INTEGER NOT NULL,PRIMARY KEY(space_id,node_id,hash),FOREIGN KEY(space_id,node_id) REFERENCES devices ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS webpush_vapid(singleton INTEGER PRIMARY KEY CHECK(singleton=1),private_key BLOB NOT NULL,public_key BLOB NOT NULL);
-CREATE TABLE IF NOT EXISTS webpush_subscriptions(user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,session_id TEXT NOT NULL,endpoint TEXT NOT NULL,p256dh TEXT NOT NULL,auth TEXT NOT NULL,notify_requests INTEGER NOT NULL DEFAULT 1,notify_results INTEGER NOT NULL DEFAULT 1,notify_failures INTEGER NOT NULL DEFAULT 1,updated_at INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(user_id,session_id));
+CREATE TABLE IF NOT EXISTS webpush_subscriptions(user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,session_id TEXT NOT NULL,endpoint TEXT NOT NULL,p256dh TEXT NOT NULL,auth TEXT NOT NULL,notify_requests INTEGER NOT NULL DEFAULT 1,notify_alerts INTEGER NOT NULL DEFAULT 1,notify_results INTEGER NOT NULL DEFAULT 1,notify_failures INTEGER NOT NULL DEFAULT 1,updated_at INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(user_id,session_id));
 CREATE TABLE IF NOT EXISTS webpush_sent(user_id TEXT NOT NULL,host TEXT NOT NULL,kind TEXT NOT NULL,object TEXT NOT NULL,status TEXT NOT NULL,sent_at INTEGER NOT NULL,PRIMARY KEY(user_id,host,kind,object,status));`

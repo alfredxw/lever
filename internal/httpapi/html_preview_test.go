@@ -67,12 +67,15 @@ func TestVisualizationPreview(t *testing.T) {
 			return
 		}
 		body, err := io.ReadAll(response.Body)
+		mainURL, _ := url.Parse(f.s.URL)
 		if err != nil || !strings.Contains(string(body), fragment) ||
 			!strings.Contains(string(body), "lever:visualization-height") ||
+			!strings.Contains(string(body), "lever:preview-location") ||
 			response.Header.Get("Content-Type") != "text/html; charset=utf-8" ||
-			response.Header.Get("Content-Security-Policy") != "" ||
-			!strings.Contains(response.Request.URL.Path, "/api/visualizations/fs/") {
-			t.Fatalf("unexpected HTML preview response: url=%s headers=%v readErr=%v", response.Request.URL.Path, response.Header, err)
+			response.Header.Get("Content-Security-Policy") != "frame-ancestors 'self' "+f.s.URL ||
+			response.Request.URL.Host == mainURL.Host ||
+			!strings.HasPrefix(response.Request.URL.Path, "/p/") {
+			t.Fatalf("unexpected HTML preview response: url=%s headers=%v readErr=%v", response.Request.URL.String(), response.Header, err)
 		}
 	}
 	request(artifact, "", true, http.StatusOK)
@@ -193,11 +196,18 @@ func TestChatPreviewFiles(t *testing.T) {
 			t.Fatalf("%s %s: status %d, want %d, read error %v", tc.kind, tc.path, res.StatusCode, tc.status, err)
 		}
 		if tc.status == http.StatusOK {
-			if string(body) != tc.content || res.Header.Get("Content-Type") != tc.mime || res.Header.Get("X-Content-Type-Options") != "nosniff" {
+			bodyOK := string(body) == tc.content
+			if tc.kind == "html" {
+				bodyOK = strings.HasPrefix(string(body), "<!doctype html>") && strings.Contains(string(body), "<button>Preview</button>")
+			}
+			if !bodyOK || res.Header.Get("Content-Type") != tc.mime || res.Header.Get("X-Content-Type-Options") != "nosniff" {
 				t.Fatalf("incorrect %s preview: %s %q", tc.kind, res.Header, body)
 			}
-			if tc.kind == "html" && res.Header.Get("Content-Security-Policy") != "" {
-				t.Fatalf("HTML preview should not send restrictive CSP: %s", res.Header.Get("Content-Security-Policy"))
+			if tc.kind == "html" {
+				mainURL, _ := url.Parse(f.s.URL)
+				if res.Request.URL.Host == mainURL.Host || !strings.HasPrefix(res.Request.URL.Path, "/p/") || res.Header.Get("Content-Security-Policy") != "frame-ancestors 'self' "+f.s.URL {
+					t.Fatalf("HTML preview should run on isolated origin with frame-ancestors CSP: url=%s csp=%q", res.Request.URL.String(), res.Header.Get("Content-Security-Policy"))
+				}
 			}
 			if tc.kind == "image" && !strings.HasPrefix(res.Header.Get("Content-Security-Policy"), "sandbox") {
 				t.Fatalf("image preview should stay sandboxed: %s", res.Header)
@@ -266,16 +276,19 @@ func TestAntigravityHTMLPreview(t *testing.T) {
 				t.Fatalf("download did not return the original file: %v, %q", res.Header, body)
 			}
 		} else {
-			if string(body) != document || res.Header.Get("Content-Type") != "text/html; charset=utf-8" ||
-				res.Header.Get("Content-Security-Policy") != "" || !strings.Contains(res.Request.URL.Path, "/preview/fs/a0/") {
-				t.Fatalf("report preview unexpected: url=%s headers=%v body=%q", res.Request.URL.Path, res.Header, body)
+			mainURL, _ := url.Parse(f.s.URL)
+			if !strings.HasPrefix(string(body), "<!doctype html>") || !strings.Contains(string(body), `<img src="screen.png"><button id="part">Try</button>`) ||
+				res.Header.Get("Content-Type") != "text/html; charset=utf-8" ||
+				res.Header.Get("Content-Security-Policy") != "frame-ancestors 'self' "+f.s.URL ||
+				res.Request.URL.Host == mainURL.Host ||
+				!strings.HasPrefix(res.Request.URL.Path, "/p/") {
+				t.Fatalf("report preview unexpected: url=%s headers=%v body=%q", res.Request.URL.String(), res.Header, body)
 			}
 			imgURL, err := res.Request.URL.Parse("screen.png")
 			if err != nil {
 				t.Fatal(err)
 			}
 			imgReq, _ := http.NewRequest(http.MethodGet, imgURL.String(), nil)
-			imgReq.Header.Set("Authorization", "Bearer "+f.s.Token)
 			imgRes, err := http.DefaultClient.Do(imgReq)
 			if err != nil {
 				t.Fatal(err)
@@ -481,35 +494,51 @@ func TestHTMLPreviewStaticAssetsAndBoundaries(t *testing.T) {
 		return res, string(body)
 	}
 
-	// 1. Run preview emits a relative 302 redirect so it works behind local, node, and Hub prefixes.
+	mainURL, _ := url.Parse(f.s.URL)
+
+	// 1. Run preview emits a 302 redirect to the isolated loopback preview origin.
 	entryURL := f.s.URL + "/api/runs/" + run.ID + "/preview?kind=html&path=" + url.QueryEscape("prototypes/larkx/index.html")
 	redirRes, _ := do(noRedirectClient, entryURL, "iframe")
-	if redirRes.StatusCode != http.StatusFound || redirRes.Header.Get("Location") != "preview/fs/w0/prototypes/larkx/index.html" {
+	locURL, locErr := url.Parse(redirRes.Header.Get("Location"))
+	if redirRes.StatusCode != http.StatusFound || locErr != nil || locURL.Host == "" || locURL.Host == mainURL.Host || !strings.HasPrefix(locURL.Path, "/p/") || !strings.HasSuffix(locURL.Path, "/prototypes/larkx/index.html") {
 		t.Fatalf("unexpected run preview redirect: status=%d location=%q", redirRes.StatusCode, redirRes.Header.Get("Location"))
 	}
 
-	// Following the redirect returns exact HTML without CSP/sandbox restrictions.
+	// Following the redirect returns HTML on the isolated origin with frame-ancestors CSP and injected runtime preserving doctype.
 	res, body := do(http.DefaultClient, entryURL, "iframe")
-	if res.StatusCode != http.StatusOK || body != indexHTML || res.Header.Get("Content-Type") != "text/html; charset=utf-8" || res.Header.Get("Content-Security-Policy") != "" {
-		t.Fatalf("unexpected run preview HTML: status=%d headers=%v body=%q", res.StatusCode, res.Header, body)
+	wantCSP := "frame-ancestors 'self' " + f.s.URL
+	if res.StatusCode != http.StatusOK ||
+		res.Request.URL.Host == mainURL.Host ||
+		!strings.HasPrefix(res.Request.URL.Path, "/p/") ||
+		res.Header.Get("Content-Type") != "text/html; charset=utf-8" ||
+		res.Header.Get("Content-Security-Policy") != wantCSP ||
+		!strings.HasPrefix(body, "<!doctype html><html><head><script>") ||
+		!strings.Contains(body, `<link rel="stylesheet" href="./shared.css">`) ||
+		!strings.Contains(body, "lever:preview-location") {
+		t.Fatalf("unexpected run preview HTML: status=%d url=%s headers=%v body=%q", res.StatusCode, res.Request.URL.String(), res.Header, body)
 	}
 
-	// Relative CSS, JS, JSON, sibling HTML, and subdirectory index.html resolve naturally.
+	// Relative CSS, JS, JSON, sibling HTML, and subdirectory index.html resolve naturally on the isolated origin without auth headers.
 	for _, tc := range []struct {
-		rel, wantCT, wantBody string
+		rel, wantCT, wantSubstr string
+		exact                   bool
 	}{
-		{"./shared.css", "text/css; charset=utf-8", sharedCSS},
-		{"./shared.js", "text/javascript; charset=utf-8", sharedJS},
-		{"./data.json", "application/json; charset=utf-8", dataJSON},
-		{"./option-a.html", "text/html; charset=utf-8", optHTML},
-		{"./sub/", "text/html; charset=utf-8", subIndexHTML},
+		{"./shared.css", "text/css; charset=utf-8", sharedCSS, true},
+		{"./shared.js", "text/javascript; charset=utf-8", sharedJS, true},
+		{"./data.json", "application/json; charset=utf-8", dataJSON, true},
+		{"./option-a.html", "text/html; charset=utf-8", `<h1>方案 A</h1>`, false},
+		{"./sub/", "text/html; charset=utf-8", `<h2>Sub Index</h2>`, false},
 	} {
 		target, err := res.Request.URL.Parse(tc.rel)
 		if err != nil {
 			t.Fatal(err)
 		}
 		assetRes, assetBody := do(http.DefaultClient, target.String(), "")
-		if assetRes.StatusCode != http.StatusOK || assetRes.Header.Get("Content-Type") != tc.wantCT || assetBody != tc.wantBody {
+		bodyOK := assetBody == tc.wantSubstr
+		if !tc.exact {
+			bodyOK = strings.HasPrefix(assetBody, "<!doctype html>") && strings.Contains(assetBody, tc.wantSubstr)
+		}
+		if assetRes.StatusCode != http.StatusOK || assetRes.Header.Get("Content-Type") != tc.wantCT || !bodyOK {
 			t.Fatalf("relative asset %s: status=%d ct=%q body=%q", tc.rel, assetRes.StatusCode, assetRes.Header.Get("Content-Type"), assetBody)
 		}
 	}
@@ -526,17 +555,17 @@ func TestHTMLPreviewStaticAssetsAndBoundaries(t *testing.T) {
 		t.Fatalf("symlink escape status=%d, want 404", escapeRes.StatusCode)
 	}
 
-	// Download preserves original HTML bytes without redirect.
+	// Download preserves original HTML bytes without redirect or runtime injection.
 	dlRes, dlBody := do(noRedirectClient, f.s.URL+"/api/runs/"+run.ID+"/preview?kind=html&download=true&path="+url.QueryEscape("prototypes/larkx/index.html"), "")
 	if dlRes.StatusCode != http.StatusOK || dlBody != indexHTML {
 		t.Fatalf("download altered HTML: status=%d body=%q", dlRes.StatusCode, dlBody)
 	}
 
-	// 2. Workspace file preview endpoint redirects to file-preview and serves sibling CSS/JS.
+	// 2. Workspace file preview endpoint redirects to isolated preview origin and serves sibling CSS/JS.
 	fileURL := f.s.URL + "/api/agents/" + agent.ID + "/file?root=root&preview=html&revision=2&version=v1&path=" + url.QueryEscape("prototypes/larkx/index.html")
 	fileRes, fileBody := do(http.DefaultClient, fileURL, "iframe")
-	if fileRes.StatusCode != http.StatusOK || fileBody != indexHTML || !strings.Contains(fileRes.Request.URL.Path, "/file-preview/") {
-		t.Fatalf("unexpected workspace file preview: status=%d url=%s", fileRes.StatusCode, fileRes.Request.URL.Path)
+	if fileRes.StatusCode != http.StatusOK || !strings.Contains(fileBody, `<script src="./shared.js"></script>`) || fileRes.Request.URL.Host == mainURL.Host || !strings.HasPrefix(fileRes.Request.URL.Path, "/p/") {
+		t.Fatalf("unexpected workspace file preview: status=%d url=%s", fileRes.StatusCode, fileRes.Request.URL.String())
 	}
 	fileCSS, _ := fileRes.Request.URL.Parse("./shared.css")
 	fileCSSRes, fileCSSBody := do(http.DefaultClient, fileCSS.String(), "")
@@ -544,7 +573,7 @@ func TestHTMLPreviewStaticAssetsAndBoundaries(t *testing.T) {
 		t.Fatalf("workspace file preview CSS failed: status=%d ct=%q", fileCSSRes.StatusCode, fileCSSRes.Header.Get("Content-Type"))
 	}
 
-	// 3. Host file preview redirects to host-file-preview, serves sibling CSS, and confines outside files.
+	// 3. Host file preview redirects to isolated preview origin, serves sibling CSS, and confines outside files.
 	hostDir := t.TempDir()
 	hostIndex := filepath.Join(hostDir, "index.html")
 	if err := os.WriteFile(hostIndex, []byte(indexHTML), 0o600); err != nil {
@@ -555,8 +584,8 @@ func TestHTMLPreviewStaticAssetsAndBoundaries(t *testing.T) {
 	}
 	_ = os.Symlink(outside, filepath.Join(hostDir, "escape.txt"))
 	hostRes, hostBody := do(http.DefaultClient, f.s.URL+"/api/host-file?preview=html&path="+url.QueryEscape(hostIndex), "iframe")
-	if hostRes.StatusCode != http.StatusOK || hostBody != indexHTML || !strings.Contains(hostRes.Request.URL.Path, "/api/host-file-preview/") {
-		t.Fatalf("unexpected host file preview: status=%d url=%s", hostRes.StatusCode, hostRes.Request.URL.Path)
+	if hostRes.StatusCode != http.StatusOK || !strings.Contains(hostBody, `<script src="./shared.js"></script>`) || hostRes.Request.URL.Host == mainURL.Host || !strings.HasPrefix(hostRes.Request.URL.Path, "/p/") {
+		t.Fatalf("unexpected host file preview: status=%d url=%s", hostRes.StatusCode, hostRes.Request.URL.String())
 	}
 	hostCSS, _ := hostRes.Request.URL.Parse("./shared.css")
 	hostCSSRes, hostCSSBody := do(http.DefaultClient, hostCSS.String(), "")
@@ -571,8 +600,8 @@ func TestHTMLPreviewStaticAssetsAndBoundaries(t *testing.T) {
 
 	// 4. Visualization preview serves sibling CSS/JS while prepending visualizationHead only to HTML.
 	vizRes, vizBody := do(http.DefaultClient, f.s.URL+"/api/visualizations?run="+run.ID+"&path="+url.QueryEscape("prototypes/larkx/index.html"), "iframe")
-	if vizRes.StatusCode != http.StatusOK || !strings.Contains(vizBody, "lever:visualization-height") || !strings.Contains(vizBody, indexHTML) {
-		t.Fatalf("unexpected visualization preview: status=%d", vizRes.StatusCode)
+	if vizRes.StatusCode != http.StatusOK || !strings.Contains(vizBody, "lever:visualization-height") || !strings.Contains(vizBody, `<script src="./shared.js"></script>`) || vizRes.Request.URL.Host == mainURL.Host {
+		t.Fatalf("unexpected visualization preview: status=%d url=%s", vizRes.StatusCode, vizRes.Request.URL.String())
 	}
 	vizCSS, _ := vizRes.Request.URL.Parse("./shared.css")
 	vizCSSRes, vizCSSBody := do(http.DefaultClient, vizCSS.String(), "")
@@ -583,12 +612,70 @@ func TestHTMLPreviewStaticAssetsAndBoundaries(t *testing.T) {
 	// 5. Attachment preview serves only the uploaded HTML file.
 	att := f.upload(chat.ID, "index.html", []byte(indexHTML))
 	attRes, attBody := do(http.DefaultClient, f.s.URL+"/api/attachments/"+att.ID+"/preview?kind=html&path=index.html", "iframe")
-	if attRes.StatusCode != http.StatusOK || attBody != indexHTML {
-		t.Fatalf("unexpected attachment preview: status=%d", attRes.StatusCode)
+	if attRes.StatusCode != http.StatusOK || !strings.Contains(attBody, `<script src="./shared.js"></script>`) || attRes.Request.URL.Host == mainURL.Host {
+		t.Fatalf("unexpected attachment preview: status=%d url=%s", attRes.StatusCode, attRes.Request.URL.String())
 	}
 	attOther, _ := attRes.Request.URL.Parse("./shared.css")
 	attOtherRes, _ := do(http.DefaultClient, attOther.String(), "")
 	if attOtherRes.StatusCode != http.StatusNotFound {
 		t.Fatalf("attachment preview served non-attachment asset: status=%d", attOtherRes.StatusCode)
+	}
+
+	// 6. Security boundary: lever_session is scoped to Path=/api, and cross-port preview origin cannot access /api/* or terminal.
+	pairReq, _ := http.NewRequest(http.MethodPost, f.s.URL+"/api/pair", strings.NewReader(`{"token":"`+f.s.Token+`"}`))
+	pairReq.Header.Set("Content-Type", "application/json")
+	pairRes, err := http.DefaultClient.Do(pairReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pairRes.Body.Close()
+	var sessionCookie *http.Cookie
+	for _, c := range pairRes.Cookies() {
+		if c.Name == "lever_session" {
+			sessionCookie = c
+		}
+	}
+	if sessionCookie == nil || sessionCookie.Path != "/api" || !sessionCookie.HttpOnly {
+		t.Fatalf("expected lever_session cookie scoped to Path=/api HttpOnly, got %+v", sessionCookie)
+	}
+
+	previewOrigin := res.Request.URL.Scheme + "://" + res.Request.URL.Host
+	// Cross-origin fetch/WebSocket from previewOrigin to main API is rejected by Origin check.
+	crossOriginReq, _ := http.NewRequest(http.MethodGet, f.s.URL+"/api/overview", nil)
+	crossOriginReq.Header.Set("Origin", previewOrigin)
+	crossOriginReq.AddCookie(sessionCookie)
+	crossOriginRes, err := http.DefaultClient.Do(crossOriginReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	crossOriginRes.Body.Close()
+	if crossOriginRes.StatusCode != http.StatusForbidden {
+		t.Fatalf("cross-port Origin API call status=%d, want 403", crossOriginRes.StatusCode)
+	}
+
+	// Even without Origin (e.g. simple navigation/subresource), Sec-Fetch-Site: same-site cookie auth is rejected.
+	sameSiteReq, _ := http.NewRequest(http.MethodGet, f.s.URL+"/api/overview", nil)
+	sameSiteReq.Header.Set("Sec-Fetch-Site", "same-site")
+	sameSiteReq.AddCookie(sessionCookie)
+	sameSiteRes, err := http.DefaultClient.Do(sameSiteReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sameSiteRes.Body.Close()
+	if sameSiteRes.StatusCode != http.StatusForbidden {
+		t.Fatalf("same-site cookie API call status=%d, want 403", sameSiteRes.StatusCode)
+	}
+
+	// Same-origin cookie auth from Lever main origin continues working.
+	sameOriginReq, _ := http.NewRequest(http.MethodGet, f.s.URL+"/api/overview", nil)
+	sameOriginReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	sameOriginReq.AddCookie(sessionCookie)
+	sameOriginRes, err := http.DefaultClient.Do(sameOriginReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sameOriginRes.Body.Close()
+	if sameOriginRes.StatusCode != http.StatusOK {
+		t.Fatalf("same-origin cookie API call status=%d, want 200", sameOriginRes.StatusCode)
 	}
 }

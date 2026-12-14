@@ -8,8 +8,11 @@ import (
 	"strings"
 )
 
-// Documents are only accepted on file and preview routes. HTML preview routes
-// serve browser-compatible static assets without restrictive sandboxing.
+// Documents are only accepted on file and preview routes. Isolated HTML preview
+// routes (htmlPreview=true, served only under /p/{token}/) preserve web asset
+// MIME types so ApplyIsolatedPreviewHeaders can set the isolated preview policy.
+// Direct /api/* responses (htmlPreview=false) always enforce a non-executable
+// sandbox CSP.
 func copyPeerHeaders(dst, src http.Header, asset, htmlPreview bool) {
 	kind, _, _ := mime.ParseMediaType(src.Get("Content-Type"))
 	disposition, params, _ := mime.ParseMediaType(src.Get("Content-Disposition"))

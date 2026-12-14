@@ -221,45 +221,75 @@ func TestHubHTMLPreviewEndToEnd(t *testing.T) {
 
 		entryURL := server.URL + nodeBase + "/runs/" + codexRun.ID + "/preview?kind=html&path=" + url.QueryEscape("prototypes/原型 demo/index.html")
 
-		// 1. Standard browser iframe load (Sec-Fetch-Dest: iframe).
+		// 1. Standard browser iframe load (Sec-Fetch-Dest: iframe) redirects to isolated /p/{token}/ path.
 		redir, _ := do(noRedirectClient, entryURL, map[string]string{"Sec-Fetch-Dest": "iframe"})
-		if redir.StatusCode != http.StatusFound || !strings.HasPrefix(redir.Header.Get("Location"), "preview/fs/w0/") {
+		if redir.StatusCode != http.StatusFound || !strings.HasPrefix(redir.Header.Get("Location"), "/p/") {
 			t.Fatalf("iframe redirect failed: status=%d loc=%q", redir.StatusCode, redir.Header.Get("Location"))
 		}
 		res, body := do(client, entryURL, map[string]string{"Sec-Fetch-Dest": "iframe"})
-		if res.StatusCode != http.StatusOK || body != indexHTML || res.Header.Get("Content-Security-Policy") != "" {
-			t.Fatalf("iframe HTML failed: status=%d csp=%q body=%q", res.StatusCode, res.Header.Get("Content-Security-Policy"), body)
+		if res.StatusCode != http.StatusOK ||
+			!strings.HasPrefix(res.Request.URL.Path, "/p/") ||
+			res.Header.Get("Content-Security-Policy") != p.IsolatedPreviewSandboxCSP ||
+			res.Header.Get("Access-Control-Allow-Origin") != "*" ||
+			!strings.HasPrefix(body, "<!doctype html><script>") ||
+			!strings.Contains(body, `localStorage`) ||
+			!strings.Contains(body, `<link rel="stylesheet" href="./shared.css">`) {
+			t.Fatalf("iframe HTML failed: status=%d url=%s headers=%v body=%q", res.StatusCode, res.Request.URL.String(), res.Header, body)
 		}
 
-		// Relative CSS, JS, sibling HTML, and directory redirect ./sub -> sub/ -> sub/index.html.
+		// Relative CSS, JS (including ES Module / fetch with Origin: null), sibling HTML, and directory redirect ./sub -> sub/ -> sub/index.html.
 		for _, tc := range []struct {
-			rel, wantCT, wantBody string
+			rel, wantCT, wantSubstr string
+			exact                   bool
+			headers                 map[string]string
 		}{
-			{"./shared.css", "text/css; charset=utf-8", sharedCSS},
-			{"./shared.js", "text/javascript; charset=utf-8", sharedJS},
-			{"./option-a.html", "text/html; charset=utf-8", optionHTML},
-			{"./sub", "text/html; charset=utf-8", subIndexHTML},
+			{"./shared.css", "text/css; charset=utf-8", sharedCSS, true, nil},
+			{"./shared.js", "text/javascript; charset=utf-8", sharedJS, true, map[string]string{"Origin": "null"}},
+			{"./option-a.html", "text/html; charset=utf-8", `<h1>Option A</h1>`, false, nil},
+			{"./sub", "text/html; charset=utf-8", `<h1>Sub Page</h1>`, false, nil},
 		} {
 			u, err := res.Request.URL.Parse(tc.rel)
 			if err != nil {
 				t.Fatal(err)
 			}
-			assetRes, assetBody := do(client, u.String(), nil)
-			if assetRes.StatusCode != http.StatusOK || assetRes.Header.Get("Content-Type") != tc.wantCT || assetBody != tc.wantBody || assetRes.Header.Get("Content-Security-Policy") != "" {
-				t.Fatalf("relative asset %s failed: status=%d ct=%q csp=%q body=%q", tc.rel, assetRes.StatusCode, assetRes.Header.Get("Content-Type"), assetRes.Header.Get("Content-Security-Policy"), assetBody)
+			assetRes, assetBody := do(client, u.String(), tc.headers)
+			bodyOK := assetBody == tc.wantSubstr
+			if !tc.exact {
+				bodyOK = strings.HasPrefix(assetBody, "<!doctype html>") && strings.Contains(assetBody, tc.wantSubstr)
+			}
+			if assetRes.StatusCode != http.StatusOK ||
+				assetRes.Header.Get("Content-Type") != tc.wantCT ||
+				!bodyOK ||
+				assetRes.Header.Get("Content-Security-Policy") != p.IsolatedPreviewSandboxCSP ||
+				assetRes.Header.Get("Access-Control-Allow-Origin") != "*" {
+				t.Fatalf("relative asset %s failed: status=%d headers=%v body=%q", tc.rel, assetRes.StatusCode, assetRes.Header, assetBody)
 			}
 		}
 
 		// 2. Plain-HTTP non-localhost browser omits Sec-Fetch-Dest but sends Accept: text/html.
 		httpRedir, _ := do(noRedirectClient, entryURL, map[string]string{"Accept": "text/html,application/xhtml+xml,*/*;q=0.8"})
-		if httpRedir.StatusCode != http.StatusFound || !strings.HasPrefix(httpRedir.Header.Get("Location"), "preview/fs/w0/") {
+		if httpRedir.StatusCode != http.StatusFound || !strings.HasPrefix(httpRedir.Header.Get("Location"), "/p/") {
 			t.Fatalf("plain-HTTP Accept fallback redirect failed: status=%d loc=%q", httpRedir.StatusCode, httpRedir.Header.Get("Location"))
 		}
 
-		// 3. Mobile/API binary fetch sends neither Sec-Fetch-Dest nor Accept: text/html -> direct 200 HTML.
+		// 3. Mobile/API binary fetch sends neither Sec-Fetch-Dest nor Accept: text/html -> direct 200 HTML with strict non-executable CSP.
 		mobileRes, mobileBody := do(noRedirectClient, entryURL, nil)
-		if mobileRes.StatusCode != http.StatusOK || mobileBody != indexHTML {
-			t.Fatalf("mobile direct HTML fetch failed: status=%d body=%q", mobileRes.StatusCode, mobileBody)
+		if mobileRes.StatusCode != http.StatusOK || mobileBody != indexHTML || !strings.Contains(mobileRes.Header.Get("Content-Security-Policy"), "sandbox; default-src 'none'") {
+			t.Fatalf("mobile direct HTML fetch failed: status=%d csp=%q body=%q", mobileRes.StatusCode, mobileRes.Header.Get("Content-Security-Policy"), mobileBody)
+		}
+
+		// 4. Opaque sandbox (Origin: null / Sec-Fetch-Site: cross-site) cannot call Hub /api/*.
+		nullOriginRes, _ := do(client, server.URL+"/api/me", map[string]string{"Origin": "null"})
+		if nullOriginRes.StatusCode != http.StatusForbidden {
+			t.Fatalf("Origin: null on /api/me status=%d, want 403", nullOriginRes.StatusCode)
+		}
+		crossSiteRes, _ := do(client, server.URL+"/api/me", map[string]string{"Sec-Fetch-Site": "cross-site"})
+		if crossSiteRes.StatusCode != http.StatusForbidden {
+			t.Fatalf("Sec-Fetch-Site: cross-site on /api/me status=%d, want 403", crossSiteRes.StatusCode)
+		}
+		sameSiteRes, _ := do(client, server.URL+"/api/me", map[string]string{"Sec-Fetch-Site": "same-site"})
+		if sameSiteRes.StatusCode != http.StatusForbidden {
+			t.Fatalf("Sec-Fetch-Site: same-site on /api/me status=%d, want 403", sameSiteRes.StatusCode)
 		}
 	})
 
@@ -276,8 +306,8 @@ func TestHubHTMLPreviewEndToEnd(t *testing.T) {
 		// Run preview using ~/ home-relative path inside topic's custom scope.
 		runURL := server.URL + nodeBase + "/runs/" + topicRun.ID + "/preview?kind=html&path=" + url.QueryEscape("~/topic-worktree/proto/index.html")
 		res, body := do(client, runURL, map[string]string{"Sec-Fetch-Dest": "iframe"})
-		if res.StatusCode != http.StatusOK || body != topicHTML {
-			t.Fatalf("topic run ~/ preview failed: status=%d body=%q", res.StatusCode, body)
+		if res.StatusCode != http.StatusOK || !strings.Contains(body, `<h1>Topic Worktree</h1>`) || !strings.HasPrefix(res.Request.URL.Path, "/p/") {
+			t.Fatalf("topic run ~/ preview failed: status=%d url=%s body=%q", res.StatusCode, res.Request.URL.Path, body)
 		}
 		cssURL, _ := res.Request.URL.Parse("./style.css")
 		cssRes, cssBody := do(client, cssURL.String(), nil)
@@ -288,7 +318,7 @@ func TestHubHTMLPreviewEndToEnd(t *testing.T) {
 		// Files view HTML preview with sessionId=topicID and empty root (defaults to scope primaryRootId).
 		fileURL := server.URL + nodeBase + "/agents/" + codexAgent.ID + "/file?sessionId=" + url.QueryEscape(topicID) + "&path=" + url.QueryEscape("proto/index.html") + "&preview=html"
 		fileRes, fileBody := do(client, fileURL, map[string]string{"Sec-Fetch-Dest": "iframe"})
-		if fileRes.StatusCode != http.StatusOK || fileBody != topicHTML || !strings.Contains(fileRes.Request.URL.Path, "/file-preview/") {
+		if fileRes.StatusCode != http.StatusOK || !strings.Contains(fileBody, `<h1>Topic Worktree</h1>`) || !strings.HasPrefix(fileRes.Request.URL.Path, "/p/") {
 			t.Fatalf("topic agent file preview failed: status=%d url=%s body=%q", fileRes.StatusCode, fileRes.Request.URL.Path, fileBody)
 		}
 		fileCSSURL, _ := fileRes.Request.URL.Parse("./style.css")
@@ -342,7 +372,7 @@ func TestHubHTMLPreviewEndToEnd(t *testing.T) {
 
 		// Preview HTML + sibling CSS + sibling PNG.
 		res, body := do(client, entryBase+url.QueryEscape(reportPath), map[string]string{"Sec-Fetch-Dest": "iframe"})
-		if res.StatusCode != http.StatusOK || body != reportHTML || !strings.Contains(res.Request.URL.Path, "/preview/fs/a0/") {
+		if res.StatusCode != http.StatusOK || !strings.Contains(body, `<img src="./shot.png">`) || !strings.HasPrefix(res.Request.URL.Path, "/p/") {
 			t.Fatalf("antigravity HTML preview failed: status=%d url=%s body=%q", res.StatusCode, res.Request.URL.Path, body)
 		}
 		cssURL, _ := res.Request.URL.Parse("./app.css")
@@ -399,7 +429,7 @@ func TestHubHTMLPreviewEndToEnd(t *testing.T) {
 		// 1. Standalone /visualizations endpoint.
 		vizURL := server.URL + nodeBase + "/visualizations?path=" + url.QueryEscape(vizPath)
 		res, body := do(client, vizURL, map[string]string{"Sec-Fetch-Dest": "iframe"})
-		if res.StatusCode != http.StatusOK || !strings.Contains(body, "lever:visualization-height") || !strings.Contains(body, vizHTML) || !strings.Contains(res.Request.URL.Path, "/visualizations/fs/") {
+		if res.StatusCode != http.StatusOK || !strings.Contains(body, "lever:visualization-height") || !strings.Contains(body, `<div id="chart">Chart</div>`) || !strings.HasPrefix(res.Request.URL.Path, "/p/") {
 			t.Fatalf("remote /visualizations failed: status=%d url=%s", res.StatusCode, res.Request.URL.Path)
 		}
 		cssURL, _ := res.Request.URL.Parse("./viz.css")
@@ -411,7 +441,7 @@ func TestHubHTMLPreviewEndToEnd(t *testing.T) {
 		// 2. Run-scoped visualization preview.
 		runVizURL := server.URL + nodeBase + "/runs/" + codexRun.ID + "/preview?kind=visualization&path=" + url.QueryEscape(vizPath)
 		runVizRes, runVizBody := do(client, runVizURL, map[string]string{"Sec-Fetch-Dest": "iframe"})
-		if runVizRes.StatusCode != http.StatusOK || !strings.Contains(runVizBody, "lever:visualization-height") || !strings.Contains(runVizBody, vizHTML) || !strings.Contains(runVizRes.Request.URL.Path, "/preview/viz/") {
+		if runVizRes.StatusCode != http.StatusOK || !strings.Contains(runVizBody, "lever:visualization-height") || !strings.Contains(runVizBody, `<div id="chart">Chart</div>`) || !strings.HasPrefix(runVizRes.Request.URL.Path, "/p/") {
 			t.Fatalf("remote run visualization failed: status=%d url=%s", runVizRes.StatusCode, runVizRes.Request.URL.Path)
 		}
 
@@ -419,6 +449,83 @@ func TestHubHTMLPreviewEndToEnd(t *testing.T) {
 		largeRes, _ := do(client, server.URL+nodeBase+"/visualizations?path="+url.QueryEscape(largePath), map[string]string{"Sec-Fetch-Dest": "iframe"})
 		if largeRes.StatusCode != http.StatusRequestEntityTooLarge {
 			t.Fatalf("large visualization status=%d, want 413", largeRes.StatusCode)
+		}
+	})
+
+	t.Run("Dual-domain Hub previewOrigin serves full-capability previews on preview host and isolates routes", func(t *testing.T) {
+		if err := h.SetPreviewOrigin("https://preview.hub.test"); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = h.SetPreviewOrigin("") }()
+
+		// Main Hub shell whitelists previewOrigin in frame-src.
+		shellRes, _ := do(client, server.URL+"/", nil)
+		if !strings.Contains(shellRes.Header.Get("Content-Security-Policy"), "frame-src 'self' https://preview.hub.test;") {
+			t.Fatalf("expected previewOrigin in Hub frame-src CSP, got %q", shellRes.Header.Get("Content-Security-Policy"))
+		}
+
+		entryURL := server.URL + nodeBase + "/runs/" + codexRun.ID + "/preview?kind=html&path=" + url.QueryEscape("prototypes/原型 demo/index.html")
+		redir, _ := do(noRedirectClient, entryURL, map[string]string{"Sec-Fetch-Dest": "iframe"})
+		loc := redir.Header.Get("Location")
+		if redir.StatusCode != http.StatusFound || !strings.HasPrefix(loc, "https://preview.hub.test/p/") {
+			t.Fatalf("dual-domain redirect failed: status=%d loc=%q", redir.StatusCode, loc)
+		}
+		locURL, err := url.Parse(loc)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Requesting /p/... on the main Hub host is rejected when previewOrigin is configured.
+		mainHostRes, _ := do(client, server.URL+locURL.EscapedPath(), nil)
+		if mainHostRes.StatusCode != http.StatusNotFound {
+			t.Fatalf("/p/ on main host status=%d, want 404", mainHostRes.StatusCode)
+		}
+
+		// Requesting /p/... on preview.hub.test serves full-capability HTML (no CSP sandbox, frame-ancestors only).
+		previewReq, _ := http.NewRequest(http.MethodGet, server.URL+locURL.EscapedPath(), nil)
+		previewReq.Host = "preview.hub.test"
+		previewRes, err := noRedirectClient.Do(previewReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		previewBodyBytes, _ := io.ReadAll(previewRes.Body)
+		previewRes.Body.Close()
+		if previewRes.StatusCode != http.StatusOK ||
+			!strings.HasPrefix(previewRes.Header.Get("Content-Security-Policy"), "frame-ancestors 'self' ") ||
+			strings.Contains(previewRes.Header.Get("Content-Security-Policy"), "sandbox") ||
+			previewRes.Header.Get("Access-Control-Allow-Origin") != "" ||
+			!strings.Contains(string(previewBodyBytes), `<link rel="stylesheet" href="./shared.css">`) {
+			t.Fatalf("dual-domain preview host response unexpected: status=%d headers=%v", previewRes.StatusCode, previewRes.Header)
+		}
+
+		// Preview host cannot serve Hub API or shell routes.
+		for _, blockedPath := range []string{"/api/me", "/"} {
+			badReq, _ := http.NewRequest(http.MethodGet, server.URL+blockedPath, nil)
+			badReq.Host = "preview.hub.test"
+			badRes, err := noRedirectClient.Do(badReq)
+			if err != nil {
+				t.Fatal(err)
+			}
+			badRes.Body.Close()
+			if badRes.StatusCode != http.StatusNotFound {
+				t.Fatalf("preview host %s status=%d, want 404", blockedPath, badRes.StatusCode)
+			}
+		}
+	})
+
+	t.Run("Hub logout revokes active HTML preview tokens immediately", func(t *testing.T) {
+		entryURL := server.URL + nodeBase + "/runs/" + codexRun.ID + "/preview?kind=html&path=" + url.QueryEscape("prototypes/原型 demo/index.html")
+		redir, _ := do(noRedirectClient, entryURL, map[string]string{"Sec-Fetch-Dest": "iframe"})
+		previewURL := server.URL + redir.Header.Get("Location")
+		okRes, _ := do(client, previewURL, nil)
+		if okRes.StatusCode != http.StatusOK {
+			t.Fatalf("preview before logout status=%d, want 200", okRes.StatusCode)
+		}
+
+		reqJSON("POST", "/api/logout", map[string]any{}, http.StatusOK, nil)
+		afterRes, _ := do(client, previewURL, nil)
+		if afterRes.StatusCode != http.StatusNotFound {
+			t.Fatalf("preview after logout status=%d, want 404", afterRes.StatusCode)
 		}
 	})
 }
