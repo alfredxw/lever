@@ -36,6 +36,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.put
 import java.io.File
 import java.net.URLEncoder
@@ -113,6 +114,7 @@ data class LeverUiState(
     val usageErrorByDevice: Map<String, String> = emptyMap(),
     val pushSettings: PushSettings = PushSettings(),
     val pushTargets: PushTargets = PushTargets(),
+    val highlightedNoticeId: String? = null,
     val pushDisplayMode: PushDisplayMode = PushDisplayMode.DETAILED,
     val liveProgressMode: LiveProgressMode = LiveProgressMode.ALWAYS,
     val themePreference: AppThemePreference = AppThemePreference.SYSTEM,
@@ -795,6 +797,11 @@ class LeverStore(context: Context) {
         return result
     }
 
+    fun isChannelChat(deviceId: String, chatId: String?): Boolean {
+        if (chatId.isNullOrBlank()) return false
+        return indexByDevice[deviceId].orEmpty().any { it.id == chatId && !it.channel.isNullOrBlank() }
+    }
+
     fun openNoteConversation(
         deviceId: String,
         sessionId: String,
@@ -866,6 +873,34 @@ class LeverStore(context: Context) {
 
     private suspend fun resetAfterUnpair(banner: String?) {
         workspaceRevision++
+        val status = runCatching { LeverBridge.status() }.getOrDefault(CoreStatus())
+        if (status.paired) {
+            // Remaining Cloud / direct peers stay intact after disconnecting Hub:
+            // prune Hub-only caches, reset push state, and resume live sync.
+            val keepPeers = status.directPeerIds.orEmpty().toSet()
+            indexByDevice.keys.retainAll(keepPeers)
+            overviewRequestsByDevice.keys.retainAll(keepPeers)
+            chatRecordsByKey.keys.retainAll { it.substringBefore("|") in keepPeers }
+            queuedRunsByKey.keys.retainAll { it.substringBefore("|") in keepPeers }
+            comparisonsByKey.keys.retainAll { it.substringBefore("|") in keepPeers }
+            hubReadCursors.clear()
+            hubClearedCursors.clear()
+            LeverFirebaseManager.clear(appContext)
+            LiveProgressNotifier.dismiss(appContext)
+            _state.update {
+                it.copy(
+                    coreStatus = status,
+                    account = null,
+                    errorMessage = null,
+                )
+            }
+            runCatching { LeverBridge.setWatch(true) }
+            refreshAll(silent = false)
+            loadPushSettings()
+            worksStore.bootstrap()
+            banner?.let { showBanner(it) }
+            return
+        }
         indexByDevice.clear()
         overviewRequestsByDevice.clear()
         chatRecordsByKey.clear()
@@ -880,7 +915,6 @@ class LeverStore(context: Context) {
         imagePipeline.clear()
         LeverFirebaseManager.clear(appContext)
         LiveProgressNotifier.dismiss(appContext)
-        val status = runCatching { LeverBridge.status() }.getOrDefault(CoreStatus())
         _state.update {
             it.copy(
                 coreStatus = status,
@@ -1183,32 +1217,77 @@ class LeverStore(context: Context) {
         val cKey = chatKey(deviceId, chatId, isPrivate)
         val tKey = "$cKey|$topicId"
         scope.launch {
-            _state.update {
-                it.copy(
-                    loadingChatKeys = if (showLoading) it.loadingChatKeys + tKey else it.loadingChatKeys,
-                    topicErrorByKey = it.topicErrorByKey - tKey,
-                )
-            }
-            runCatching {
-                val path = "$space/nodes/$deviceId/sessions/${enc(topicId)}/runs?limit=30&before=0&steps=lazy"
-                val resp = LeverBridge.request<PeerHistory>("GET", path)
-                val incoming = resp.toRecords()
-                val merged = mergeChatRecords(chatRecordsByKey[cKey].orEmpty(), incoming)
-                chatRecordsByKey[cKey] = merged
-                resp.nextBefore?.let { nextBeforeTopic[tKey] = it }
-                _state.update {
-                    it.copy(hasMoreTopicByKey = it.hasMoreTopicByKey + (tKey to (resp.hasMore == true)))
-                }
-                val incomingKeys = incoming.mapTo(HashSet(incoming.size)) { "${it.kind}:${it.id}" }
-                db.upsertRecords("chat:$cKey", merged.filter { "${it.kind}:${it.id}" in incomingKeys })
-                rebuildActiveTimeline()
-                markSessionReadIfNeeded(deviceId, resp.session?.toRecord())
-            }.onFailure { err ->
-                val message = err.message?.takeIf { it.isNotBlank() } ?: L("连接失败", "Connection failed")
-                _state.update { it.copy(topicErrorByKey = it.topicErrorByKey + (tKey to message)) }
-            }
-            _state.update { it.copy(loadingChatKeys = it.loadingChatKeys - tKey) }
+            fetchTopicOnce(space, deviceId, cKey, tKey, topicId, showLoading)
         }
+    }
+
+    fun retryTopic(deviceId: String, chatId: String, isPrivate: Boolean, topicId: String) {
+        if (!_state.value.isPaired) return
+        val cKey = chatKey(deviceId, chatId, isPrivate)
+        val tKey = "$cKey|$topicId"
+        val rev = workspaceRevision
+        scope.launch {
+            runCatching { LeverBridge.prepareReconnect(true) }
+            if (rev != workspaceRevision) return@launch
+            val space = _state.value.spacePath
+            if (space == null) {
+                refreshAll(silent = true, forceReconnect = false)
+                return@launch
+            }
+            val ok = fetchTopicOnce(space, deviceId, cKey, tKey, topicId, showLoading = true)
+            if (rev != workspaceRevision) return@launch
+            if (!ok) {
+                val refreshed = runCatching {
+                    LeverBridge.request<List<DeviceInfo>>("GET", "$space/devices")
+                }.getOrNull()
+                if (refreshed != null && rev == workspaceRevision) {
+                    db.saveKV("devices", refreshed)
+                    _state.update { it.copy(devices = refreshed) }
+                    syncActiveChatWatch()
+                    scheduleOutboxDrain()
+                    fetchTopicOnce(space, deviceId, cKey, tKey, topicId, showLoading = true)
+                }
+            } else if (_state.value.hostDevices.firstOrNull { it.id == deviceId }?.online != true) {
+                refreshAll(silent = true)
+            }
+        }
+    }
+
+    private suspend fun fetchTopicOnce(
+        space: String,
+        deviceId: String,
+        cKey: String,
+        tKey: String,
+        topicId: String,
+        showLoading: Boolean,
+    ): Boolean {
+        _state.update {
+            it.copy(
+                loadingChatKeys = if (showLoading) it.loadingChatKeys + tKey else it.loadingChatKeys,
+                topicErrorByKey = it.topicErrorByKey - tKey,
+            )
+        }
+        val ok = runCatching {
+            val path = "$space/nodes/$deviceId/sessions/${enc(topicId)}/runs?limit=30&before=0&steps=lazy"
+            val resp = LeverBridge.request<PeerHistory>("GET", path)
+            val incoming = resp.toRecords()
+            val merged = mergeChatRecords(chatRecordsByKey[cKey].orEmpty(), incoming)
+            chatRecordsByKey[cKey] = merged
+            resp.nextBefore?.let { nextBeforeTopic[tKey] = it }
+            _state.update {
+                it.copy(hasMoreTopicByKey = it.hasMoreTopicByKey + (tKey to (resp.hasMore == true)))
+            }
+            val incomingKeys = incoming.mapTo(HashSet(incoming.size)) { "${it.kind}:${it.id}" }
+            db.upsertRecords("chat:$cKey", merged.filter { "${it.kind}:${it.id}" in incomingKeys })
+            rebuildActiveTimeline()
+            markSessionReadIfNeeded(deviceId, resp.session?.toRecord())
+            true
+        }.onFailure { err ->
+            val message = err.message?.takeIf { it.isNotBlank() } ?: L("连接失败", "Connection failed")
+            _state.update { it.copy(topicErrorByKey = it.topicErrorByKey + (tKey to message)) }
+        }.getOrDefault(false)
+        _state.update { it.copy(loadingChatKeys = it.loadingChatKeys - tKey) }
+        return ok
     }
 
     fun loadOlderTopic(deviceId: String, chatId: String, isPrivate: Boolean, topicId: String) {
@@ -1955,7 +2034,12 @@ class LeverStore(context: Context) {
         rebuildProjections()
         scope.launch {
             runCatching {
-                LeverBridge.requestVoidTyped("POST", "$space/pins", PinSyncRequest(deviceId, listOf(PinMark(topicId, nextPinnedAt))))
+                val payload = LeverJson.encodeToString(
+                    buildJsonObject {
+                        put("items", LeverJson.encodeToJsonElement(listOf(PinMark(topicId, nextPinnedAt))))
+                    },
+                )
+                LeverBridge.requestVoid("POST", "$space/nodes/${enc(deviceId)}/sessions/pinned", payload)
             }
         }
     }
@@ -2104,12 +2188,19 @@ class LeverStore(context: Context) {
 
     fun loadPushSettings() {
         scope.launch {
-            val targets = runCatching { LeverBridge.request<PushTargets>("GET", "/native/push/targets") }.getOrDefault(PushTargets())
-            val settings = runCatching { LeverBridge.request<PushSettings>("GET", "/native/push") }.getOrDefault(PushSettings())
-            settings.firebase?.takeIf { it.isValid }?.let {
+            val targets = runCatching { LeverBridge.request<PushTargets>("GET", "/native/push/targets") }.getOrNull()
+            val settings = runCatching { LeverBridge.request<PushSettings>("GET", "/native/push") }.getOrNull()
+            settings?.firebase?.takeIf { it.isValid }?.let {
                 LeverFirebaseManager.configureAndPersist(appContext, it)
             }
-            _state.update { it.copy(pushTargets = targets, pushSettings = settings) }
+            if (targets != null || settings != null) {
+                _state.update { st ->
+                    st.copy(
+                        pushTargets = targets ?: st.pushTargets,
+                        pushSettings = settings ?: st.pushSettings,
+                    )
+                }
+            }
         }
     }
 
@@ -2161,6 +2252,12 @@ class LeverStore(context: Context) {
 
     suspend fun removeDirectPeer(nodeId: String): Result<Unit> = runCatching {
         LeverBridge.requestVoid("DELETE", "/native/direct-peers/${enc(nodeId)}")
+        val status = runCatching { LeverBridge.status() }.getOrDefault(CoreStatus())
+        if (!status.paired) {
+            resetAfterUnpair(L("已移除直连设备", "Direct device removed"))
+            return@runCatching
+        }
+        _state.update { it.copy(coreStatus = status) }
         refreshAll(silent = false)
         showBanner(L("已移除直连设备", "Direct device removed"))
     }
@@ -2609,7 +2706,11 @@ class LeverStore(context: Context) {
                 val agent = uri.getQueryParameter("agent").orEmpty()
                 val chat = uri.getQueryParameter("chat")
                 val topic = uri.getQueryParameter("topic") ?: uri.getQueryParameter("session")
+                val noticeId = uri.getQueryParameter("notice")?.trim()?.ifBlank { null }
                 if (dev.isNotEmpty() && agent.isNotEmpty()) {
+                    if (noticeId != null) {
+                        _state.update { it.copy(highlightedNoticeId = noticeId) }
+                    }
                     openChat(ChatRoute(dev, agent, chat, false, topic))
                 }
             }
@@ -2623,12 +2724,16 @@ class LeverStore(context: Context) {
     fun handlePushPayloadOpen(payload: String) {
         scope.launch {
             val notice = runCatching { LeverBridge.openPush(payload) }.getOrNull() ?: return@launch
+            val noticeId = notice.noticeId?.trim()?.takeIf { it.isNotEmpty() && notice.subKind == "script_notice" }
             val agentId = notice.agentId ?: indexByDevice[notice.deviceId]
                 .orEmpty()
                 .firstOrNull { it.kind == "chat" && it.id == notice.chatId }
                 ?.agentId ?: return@launch
             val topicId = notice.sessionId?.takeIf { sid ->
                 indexByDevice[notice.deviceId].orEmpty().any { it.kind == "session" && it.id == sid && it.type == "topic" }
+            }
+            if (noticeId != null) {
+                _state.update { it.copy(highlightedNoticeId = noticeId) }
             }
             openChat(ChatRoute(notice.deviceId, agentId, notice.chatId, false, topicId))
         }

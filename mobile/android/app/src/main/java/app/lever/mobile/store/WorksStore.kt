@@ -875,7 +875,7 @@ class WorksStore(private val parent: LeverStore) {
 
             val device = parent.deviceById(change.deviceId)
             val rawBody = change.body?.let { LeverJson.encodeToString(JsonElement.serializer(), it) }.orEmpty()
-            if (device?.online == true) {
+            if (device?.online == true || (isDirect && change.assets.isEmpty())) {
                 val result = runCatching {
                     for (h in change.assets) uploadCachedNoteAsset(change.deviceId, h, viaMailbox = false)
                     LeverBridge.requestVoid(change.method, "/api/nodes/${LeverStore.enc(change.deviceId)}${change.path}", rawBody)

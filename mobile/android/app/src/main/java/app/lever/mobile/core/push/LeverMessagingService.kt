@@ -143,6 +143,9 @@ class LeverMessagingService : FirebaseMessagingService() {
             notice.agentId?.let { appendQueryParameter("agent", it) }
             notice.chatId?.let { appendQueryParameter("chat", it) }
             notice.sessionId?.let { appendQueryParameter("session", it) }
+            if (notice.subKind == "script_notice") {
+                notice.noticeId?.takeIf { it.isNotBlank() }?.let { appendQueryParameter("notice", it) }
+            }
         }
         .build()
 

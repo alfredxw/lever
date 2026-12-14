@@ -8,6 +8,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Bookmark
+import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -34,6 +36,10 @@ fun AgentDrawerSheet(
     agentName: String,
     currentChatId: String?,
     currentTopicId: String?,
+    isCurrentTopicPinned: Boolean = false,
+    currentTopicEvidenceCount: Int = 0,
+    onToggleCurrentTopicPin: (() -> Unit)? = null,
+    onPinCurrentTopicEvidence: (() -> Unit)? = null,
     drawer: AgentDrawerData,
     store: LeverStore,
     onDismiss: () -> Unit,
@@ -93,6 +99,102 @@ fun AgentDrawerSheet(
             }
 
             Spacer(Modifier.height(10.dp))
+
+            if (onToggleCurrentTopicPin != null || onPinCurrentTopicEvidence != null) {
+                Text(
+                    text = L("当前话题", "Current Topic"),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = colors.inkTertiary,
+                    modifier = Modifier.padding(bottom = 6.dp),
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (onToggleCurrentTopicPin != null) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(38.dp)
+                                .clip(RoundedCornerShape(11.dp))
+                                .background(if (isCurrentTopicPinned) colors.surfacePill else colors.surface)
+                                .border(
+                                    0.5.dp,
+                                    if (isCurrentTopicPinned) colors.hairlineStrong else colors.hairline,
+                                    RoundedCornerShape(11.dp),
+                                )
+                                .iosPressClickable {
+                                    LeverHaptics.light(view)
+                                    onToggleCurrentTopicPin()
+                                }
+                                .padding(horizontal = 10.dp),
+                        ) {
+                            Icon(
+                                imageVector = if (isCurrentTopicPinned) Icons.Filled.PushPin else Icons.Outlined.PushPin,
+                                contentDescription = if (isCurrentTopicPinned) L("取消置顶话题", "Unpin Topic") else L("置顶话题", "Pin Topic"),
+                                tint = if (isCurrentTopicPinned) colors.inkPrimary else colors.inkSecondary,
+                                modifier = Modifier.size(15.dp),
+                            )
+                            Text(
+                                text = if (isCurrentTopicPinned) L("已置顶", "Pinned") else L("置顶话题", "Pin Topic"),
+                                fontSize = 13.sp,
+                                fontWeight = if (isCurrentTopicPinned) FontWeight.SemiBold else FontWeight.Medium,
+                                color = colors.inkPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+
+                    if (onPinCurrentTopicEvidence != null) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(38.dp)
+                                .clip(RoundedCornerShape(11.dp))
+                                .background(colors.surface)
+                                .border(0.5.dp, colors.hairline, RoundedCornerShape(11.dp))
+                                .iosPressClickable {
+                                    LeverHaptics.light(view)
+                                    onPinCurrentTopicEvidence()
+                                }
+                                .padding(horizontal = 10.dp),
+                        ) {
+                            Icon(
+                                imageVector = if (currentTopicEvidenceCount > 0) Icons.Filled.Bookmark else Icons.Outlined.BookmarkBorder,
+                                contentDescription = L("钉选状态或链接", "Pin status or link"),
+                                tint = if (currentTopicEvidenceCount > 0) colors.inkPrimary else colors.inkSecondary,
+                                modifier = Modifier.size(15.dp),
+                            )
+                            Text(
+                                text = L("钉选状态", "Pin Status"),
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = colors.inkPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (currentTopicEvidenceCount > 0) {
+                                Text(
+                                    text = "$currentTopicEvidenceCount",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = colors.inkSecondary,
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .background(colors.surfaceInset)
+                                        .padding(horizontal = 6.dp, vertical = 1.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
+            }
 
             // Segmented Toggle: Active vs History
             Row(

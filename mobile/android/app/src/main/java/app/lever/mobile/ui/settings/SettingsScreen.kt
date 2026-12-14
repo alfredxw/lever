@@ -2,10 +2,13 @@ package app.lever.mobile.ui.settings
 
 import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
@@ -21,13 +24,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import app.lever.mobile.BuildConfig
+import app.lever.mobile.core.LeverBridge
 import app.lever.mobile.core.push.LiveProgressNotifier
 import app.lever.mobile.core.push.PushDisplayMode
 import app.lever.mobile.i18n.AppLanguagePreference
@@ -42,7 +49,11 @@ import app.lever.mobile.theme.TabularNumberStyle
 import app.lever.mobile.theme.iosPressClickable
 import app.lever.mobile.ui.agents.AgentCollaborationSettingsSheet
 import app.lever.mobile.ui.agents.ArchivedAgentsSheet
+import app.lever.mobile.ui.onboarding.QrScannerFullScreen
 import kotlinx.coroutines.launch
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -61,17 +72,97 @@ fun SettingsScreen(
     var showCloudRelaySheet by remember { mutableStateOf(false) }
     var showAgentCollabSheet by remember { mutableStateOf(false) }
     var showArchivedAgentsSheet by remember { mutableStateOf(false) }
-    var cloudRelaySummary by remember { mutableStateOf("") }
+    var cloudStatus by remember { mutableStateOf<CloudStatusResponse?>(null) }
+    var relayStatus by remember { mutableStateOf<RelayConfigStatus?>(null) }
+    var cloudRefreshTick by remember { mutableIntStateOf(0) }
+    var showQuickScanner by remember { mutableStateOf(false) }
+    var pendingWebQrLink by remember { mutableStateOf<String?>(null) }
+    var pendingWebQrName by remember { mutableStateOf("") }
+    var pendingWebQrIsWeb by remember { mutableStateOf(true) }
     var showUnpairDialog by remember { mutableStateOf(false) }
+    val pendingOAuth by store.pendingOAuthCallback.collectAsState()
 
-    LaunchedEffect(showCloudRelaySheet) {
-        val cloud = runCatching { app.lever.mobile.core.LeverBridge.request<CloudStatusResponse>("GET", "/native/cloud/status") }.getOrNull()
-        val relay = runCatching { app.lever.mobile.core.LeverBridge.request<RelayConfigStatus>("GET", "/native/relay/config") }.getOrNull()
-        cloudRelaySummary = when {
-            cloud?.signedIn == true -> if (cloud.endorsed) cloud.email.ifBlank { L("已登录 Lever Cloud", "Signed in") } else L("${cloud.email} · 待背书", "${cloud.email} · Pending")
-            relay?.enabled == true -> L("已启用独立盲中继", "Standalone Relay On")
-            else -> L("未配置", "Not configured")
+    LaunchedEffect(pendingOAuth) {
+        if (pendingOAuth != null) {
+            showCloudRelaySheet = true
         }
+    }
+
+    LaunchedEffect(showCloudRelaySheet, cloudRefreshTick) {
+        cloudStatus = runCatching { LeverBridge.request<CloudStatusResponse>("GET", "/native/cloud/status") }.getOrNull()
+        relayStatus = runCatching { LeverBridge.request<RelayConfigStatus>("GET", "/native/relay/config") }.getOrNull()
+    }
+
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            showQuickScanner = true
+        } else {
+            store.showBanner(L("需要相机权限以扫描二维码", "Camera permission is required to scan QR codes"))
+        }
+    }
+
+    fun openQuickScanner() {
+        val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        if (granted) showQuickScanner = true
+        else cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+    }
+
+    fun handleQuickScannedQr(raw: String) {
+        val trimmed = raw.trim()
+        val parsedWebQr = parseMeWebQr(trimmed)
+        if (parsedWebQr != null) {
+            pendingWebQrLink = trimmed
+            pendingWebQrName = parsedWebQr.first
+            pendingWebQrIsWeb = parsedWebQr.second
+            return
+        }
+        if (isMeCloudInviteQr(trimmed)) {
+            scope.launch {
+                val body = LeverJson.encodeToString(buildJsonObject { put("qrLink", trimmed) })
+                runCatching { LeverBridge.requestVoid("POST", "/native/cloud/invite/join", body) }
+                    .onSuccess {
+                        LeverHaptics.confirm(view)
+                        cloudRefreshTick += 1
+                        store.refreshAll(silent = false, forceReconnect = true)
+                        store.showBanner(L("已通过邀请二维码加入 Lever Cloud 并完成背书", "Joined Lever Cloud via invite QR"))
+                    }
+                    .onFailure {
+                        LeverHaptics.reject(view)
+                        store.showBanner(it.message ?: L("加入云端账号失败", "Failed to join cloud account"))
+                    }
+            }
+            return
+        }
+        scope.launch {
+            store.pair(trimmed, Build.MODEL.orEmpty().ifBlank { "Android" })
+                .onSuccess {
+                    LeverHaptics.confirm(view)
+                    store.showBanner(L("已配对新设备", "Paired new device"))
+                }
+                .onFailure {
+                    LeverHaptics.reject(view)
+                    store.showBanner(it.message ?: L("扫码配对失败", "QR pairing failed"))
+                }
+        }
+    }
+
+    if (showQuickScanner) {
+        QrScannerFullScreen(
+            onClose = { showQuickScanner = false },
+            hint = if (cloudStatus?.signedIn == true) {
+                L("对准网页登录、新设备添加或电脑配对二维码", "Align a web login, device invite, or pairing QR code")
+            } else {
+                L("对准已有设备的添加二维码或电脑配对二维码", "Align a cloud invite QR or computer pairing QR code")
+            },
+            onScanned = { code ->
+                showQuickScanner = false
+                LeverHaptics.confirm(view)
+                handleQuickScannedQr(code)
+            },
+        )
+        return
     }
     var reconnectPeer by remember { mutableStateOf<DirectPeerEndpoint?>(null) }
     var removePeerTarget by remember { mutableStateOf<DirectPeerEndpoint?>(null) }
@@ -100,33 +191,42 @@ fun SettingsScreen(
             .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        Text(L("设置", "Settings"), style = MaterialTheme.typography.headlineSmall, color = colors.inkPrimary)
-
-        // 0. Lever Cloud & Self-Hosted Blind Relay
-        SettingsSection(title = L("云端与盲中继", "Cloud & Blind Relay")) {
-            Row(
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(L("我", "Me"), style = MaterialTheme.typography.headlineSmall, color = colors.inkPrimary)
+            Box(
+                contentAlignment = Alignment.Center,
                 modifier = Modifier
-                    .fillMaxWidth()
+                    .size(36.dp)
+                    .clip(CircleShape)
+                    .background(colors.surfaceInset)
+                    .border(0.5.dp, colors.hairline, CircleShape)
                     .iosPressClickable {
                         LeverHaptics.light(view)
-                        showCloudRelaySheet = true
-                    }
-                    .padding(horizontal = 14.dp, vertical = 12.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
+                        openQuickScanner()
+                    },
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.weight(1f)) {
-                    Icon(Icons.Outlined.Cloud, contentDescription = null, tint = colors.inkSecondary, modifier = Modifier.size(19.dp))
-                    Column {
-                        Text(L("Lever Cloud 与盲中继", "Lever Cloud & Relay"), style = MaterialTheme.typography.bodyMedium, color = colors.inkPrimary)
-                        if (cloudRelaySummary.isNotBlank()) {
-                            Text(cloudRelaySummary, style = MaterialTheme.typography.bodySmall, color = colors.inkTertiary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                    }
-                }
-                Icon(Icons.Outlined.ChevronRight, contentDescription = null, tint = colors.inkTertiary, modifier = Modifier.size(18.dp))
+                Icon(
+                    imageVector = Icons.Outlined.QrCodeScanner,
+                    contentDescription = L("扫一扫", "Scan QR Code"),
+                    tint = colors.inkPrimary,
+                    modifier = Modifier.size(18.dp),
+                )
             }
         }
+
+        // 0. Scheme A: Lever Cloud Identity Card
+        MeAccountIdentityCard(
+            cloud = cloudStatus,
+            relay = relayStatus,
+            onClick = {
+                LeverHaptics.light(view)
+                showCloudRelaySheet = true
+            },
+        )
 
         // 1. Paired Devices & Connection
         SettingsSection(title = L("已连接设备", "Connected devices")) {
@@ -202,7 +302,7 @@ fun SettingsScreen(
                 Text(
                     text = when {
                         state.isDemoMode -> L("当前为本地离线演示模式 (Demo)", "Local offline demo mode (Demo)")
-                        state.isDirectMode -> L("当前为免 Hub 局域网直连模式", "Direct LAN connection (no Hub)")
+                        state.isDirectMode -> L("已通过 Lever Cloud / 盲中继或局域网直连", "Connected via Lever Cloud, Blind Relay, or Direct LAN")
                         else -> L(
                             "已连接到 ${state.coreStatus.origin ?: "Lever Hub"}",
                             "Connected to ${state.coreStatus.origin ?: "Lever Hub"}",
@@ -301,7 +401,7 @@ fun SettingsScreen(
                 subtitle = if (state.pushSettings.available || state.pushTargets.anyAvailable) {
                     L("待审批、失败与完成结果即时推送", "Instant alerts for approvals, failures, and completed runs")
                 } else {
-                    L("当前模式未配置 Hub/FCM 推送", "Hub/FCM push is not configured in this mode")
+                    L("登录 Lever Cloud 或配置推送服务后可用", "Sign in to Lever Cloud or configure push notifications to enable")
                 },
                 checked = pushEnabled,
                 enabled = !pushBusy,
@@ -352,6 +452,48 @@ fun SettingsScreen(
                 },
             )
             HorizontalDivider(color = colors.hairline, thickness = 0.5.dp)
+
+            if (pushEnabled) {
+                SettingsSwitchRow(
+                    title = L("待审批与提问", "Approvals & questions"),
+                    subtitle = L("Agent 等待你确认命令、权限或回答问题时立即提醒", "Alert immediately when an Agent waits for approval, permission, or input"),
+                    checked = state.pushSettings.notifyRequests != false,
+                    onCheckedChange = { v ->
+                        scope.launch { store.updatePushPreferences(PushPreferencesRequest(notifyRequests = v)) }
+                    },
+                )
+                HorizontalDivider(color = colors.hairline, thickness = 0.5.dp)
+
+                SettingsSwitchRow(
+                    title = L("主动提醒与巡检通知", "Watch & Agent alerts"),
+                    subtitle = L("巡检或 Agent 主动发起 notify 提醒时立即推送，不受「任务运行完成」开关影响", "Alert when a watch or Agent sends an explicit notify alert, independent of Completed Runs"),
+                    checked = state.pushSettings.notifyAlerts != false,
+                    onCheckedChange = { v ->
+                        scope.launch { store.updatePushPreferences(PushPreferencesRequest(notifyAlerts = v)) }
+                    },
+                )
+                HorizontalDivider(color = colors.hairline, thickness = 0.5.dp)
+
+                SettingsSwitchRow(
+                    title = L("任务运行完成", "Completed runs"),
+                    subtitle = L("对话或话题任务执行完成并产出回复时提醒", "Alert when a chat or topic run finishes with a response"),
+                    checked = state.pushSettings.notifyResults != false,
+                    onCheckedChange = { v ->
+                        scope.launch { store.updatePushPreferences(PushPreferencesRequest(notifyResults = v)) }
+                    },
+                )
+                HorizontalDivider(color = colors.hairline, thickness = 0.5.dp)
+
+                SettingsSwitchRow(
+                    title = L("任务运行失败", "Failed runs"),
+                    subtitle = L("任务异常中断、超时或报错时提醒", "Alert when a run fails, errors, or times out"),
+                    checked = state.pushSettings.notifyFailures != false,
+                    onCheckedChange = { v ->
+                        scope.launch { store.updatePushPreferences(PushPreferencesRequest(notifyFailures = v)) }
+                    },
+                )
+                HorizontalDivider(color = colors.hairline, thickness = 0.5.dp)
+            }
 
             SettingsSwitchRow(
                 title = L("任务截止本地定时提醒", "Local task deadline reminders"),
@@ -606,6 +748,72 @@ fun SettingsScreen(
         )
     }
 
+    pendingWebQrLink?.let { qrLink ->
+        val isWeb = pendingWebQrIsWeb
+        val targetName = pendingWebQrName
+        AlertDialog(
+            onDismissRequest = { pendingWebQrLink = null },
+            containerColor = colors.surface,
+            title = {
+                Text(
+                    if (isWeb) L("批准临时网页登录？", "Approve Temporary Web Login?")
+                    else L("批准新设备登录并背书？", "Approve New Device Login?"),
+                    color = colors.inkPrimary,
+                )
+            },
+            text = {
+                Text(
+                    if (isWeb) {
+                        L(
+                            "将为「$targetName」签发 7 天自动过期的临时端到端访问权限，期间可随时在云端设备列表中撤销。",
+                            "Grants 7-day auto-expiring E2EE access to \"$targetName\".",
+                        )
+                    } else {
+                        L(
+                            "将允许「$targetName」登录你的 Lever Cloud 账号并自动签发端到端背书。",
+                            "Signs \"$targetName\" into your Lever Cloud account with E2EE endorsement.",
+                        )
+                    },
+                    color = colors.inkSecondary,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingWebQrLink = null
+                        scope.launch {
+                            val body = LeverJson.encodeToString(buildJsonObject { put("qrLink", qrLink) })
+                            runCatching { LeverBridge.requestVoid("POST", "/native/cloud/web-qr/approve", body) }
+                                .onSuccess {
+                                    LeverHaptics.confirm(view)
+                                    cloudRefreshTick += 1
+                                    store.showBanner(
+                                        if (isWeb) L("已批准「$targetName」临时登录（7 天自动过期）", "Approved \"$targetName\" (7 days)")
+                                        else L("已批准「$targetName」登录并完成端到端背书", "Approved & endorsed \"$targetName\""),
+                                    )
+                                }
+                                .onFailure {
+                                    LeverHaptics.reject(view)
+                                    store.showBanner(it.message ?: L("批准登录失败", "Failed to approve login"))
+                                }
+                        }
+                    },
+                ) {
+                    Text(
+                        if (isWeb) L("批准（7 天有效）", "Approve (7 days)") else L("批准并背书", "Approve & Endorse"),
+                        color = colors.inkPrimary,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingWebQrLink = null }) {
+                    Text(L("取消", "Cancel"), color = colors.inkSecondary)
+                }
+            },
+        )
+    }
+
     if (showUsageSheet) {
         UsageOverviewSheet(state = state, onDismiss = { showUsageSheet = false })
     }
@@ -775,4 +983,231 @@ private fun formatTokens(count: Long): String = when {
     count >= 1_000_000L -> String.format(Locale.US, "%.1fM", count / 1_000_000.0)
     count >= 1_000L -> String.format(Locale.US, "%.1fK", count / 1_000.0)
     else -> count.toString()
+}
+
+private fun formatCloudBytesCompact(bytes: Long): String {
+    if (bytes <= 0L) return "0 B"
+    val units = arrayOf("B", "KB", "MB", "GB", "TB")
+    var value = bytes.toDouble()
+    var idx = 0
+    while (value >= 1024.0 && idx < units.lastIndex) {
+        value /= 1024.0
+        idx += 1
+    }
+    return if (value >= 10.0 || idx == 0) {
+        String.format(Locale.US, "%.0f %s", value, units[idx])
+    } else {
+        String.format(Locale.US, "%.1f %s", value, units[idx])
+    }
+}
+
+private fun isMeCloudInviteQr(raw: String): Boolean {
+    val uri = runCatching { Uri.parse(raw.trim()) }.getOrNull() ?: return false
+    return uri.scheme.equals("leverdevice", ignoreCase = true) && uri.host.equals("cloud-invite", ignoreCase = true)
+}
+
+private fun parseMeWebQr(raw: String): Pair<String, Boolean>? {
+    val uri = runCatching { Uri.parse(raw.trim()) }.getOrNull() ?: return null
+    if (!uri.scheme.equals("leverdevice", ignoreCase = true) || !uri.host.equals("web-auth", ignoreCase = true)) {
+        return null
+    }
+    val id = uri.getQueryParameter("id").orEmpty()
+    val dev = uri.getQueryParameter("dev").orEmpty()
+    val pub = uri.getQueryParameter("pub").orEmpty()
+    if (id.isBlank() || dev.isBlank() || pub.isBlank()) return null
+    val plat = uri.getQueryParameter("plat")?.trim().orEmpty()
+    val isWeb = plat.isEmpty() || plat == "web_ephemeral"
+    val name = uri.getQueryParameter("name")?.trim().orEmpty().ifBlank { if (isWeb) "Web Browser" else "Lever" }
+    return name to isWeb
+}
+
+@Composable
+private fun MeAccountIdentityCard(
+    cloud: CloudStatusResponse?,
+    relay: RelayConfigStatus?,
+    onClick: () -> Unit,
+) {
+    val colors = LeverTheme.colors
+    val isSignedIn = cloud?.signedIn == true
+    val email = cloud?.email?.trim().orEmpty()
+    val handle = when {
+        email.isEmpty() -> "Lever Cloud"
+        email.indexOf('@') > 0 -> email.substringBefore('@')
+        else -> email
+    }
+    val initial = handle.firstOrNull()?.uppercaseChar()?.toString() ?: "L"
+    val planLabel = cloud?.entitlements?.plan?.trim()?.takeIf { it.isNotEmpty() }?.uppercase(Locale.US)
+    val activeDeviceCount = cloud?.devices?.count { it.revokedAt.isNullOrBlank() } ?: 0
+
+    val signedInMeta = remember(cloud, activeDeviceCount) {
+        if (cloud == null || !cloud.signedIn) {
+            ""
+        } else if (!cloud.endorsed) {
+            L("等待已有设备批准背书", "Waiting for device endorsement")
+        } else {
+            buildList {
+                add(L("在线", "Online"))
+                if (activeDeviceCount > 0) {
+                    add(L("$activeDeviceCount 台设备", "$activeDeviceCount devices"))
+                } else {
+                    add(if (cloud.isRoot) L("根设备", "Root") else L("已背书", "Endorsed"))
+                }
+                val ent = cloud.entitlements
+                if (ent != null && ent.monthlyRelayBytes > 0L) {
+                    val used = (ent.usedBytesIn + ent.usedBytesOut).coerceAtLeast(0L)
+                    add("${formatCloudBytesCompact(used)} / ${formatCloudBytesCompact(ent.monthlyRelayBytes)}")
+                }
+            }.joinToString(" · ")
+        }
+    }
+
+    val signedOutSubtitle = if (relay?.enabled == true) {
+        L("已启用独立盲中继 · 点击管理", "Standalone Relay On · Manage")
+    } else {
+        L("跨网端到端直连名下电脑与推送", "Zero-QR E2EE discovery & encrypted push")
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(colors.surface)
+            .border(0.5.dp, colors.hairline, RoundedCornerShape(16.dp))
+            .iosPressClickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 13.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        // 48dp circular monogram avatar with status dot (or dashed cloud icon when signed out)
+        Box(modifier = Modifier.size(48.dp), contentAlignment = Alignment.Center) {
+            if (isSignedIn) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .clip(CircleShape)
+                        .background(colors.inkPrimary),
+                ) {
+                    Text(
+                        text = initial,
+                        fontSize = 19.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.surface,
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .offset(x = 1.dp, y = 1.dp)
+                        .size(13.dp)
+                        .clip(CircleShape)
+                        .background(colors.surface)
+                        .padding(2.dp)
+                        .clip(CircleShape)
+                        .background(if (cloud?.endorsed == true) colors.runningEmerald else colors.approvalAmber),
+                )
+            } else {
+                val dashColor = colors.hairlineStrong
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .clip(CircleShape)
+                        .background(colors.surfaceInset),
+                ) {
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        drawCircle(
+                            color = dashColor,
+                            radius = size.minDimension / 2f - 1.dp.toPx(),
+                            style = Stroke(
+                                width = 1.25.dp.toPx(),
+                                pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 8f), 0f),
+                            ),
+                        )
+                    }
+                    Icon(
+                        imageVector = Icons.Outlined.Cloud,
+                        contentDescription = null,
+                        tint = colors.inkSecondary,
+                        modifier = Modifier.size(21.dp),
+                    )
+                }
+            }
+        }
+
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            if (isSignedIn) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = handle,
+                        fontSize = 16.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.inkPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    if (planLabel != null) {
+                        Text(
+                            text = planLabel,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.inkPrimary,
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(colors.surfacePill)
+                                .padding(horizontal = 6.dp, vertical = 1.5.dp),
+                        )
+                    }
+                }
+                if (email.isNotEmpty() && email != handle) {
+                    Text(
+                        text = email,
+                        fontSize = 12.5.sp,
+                        color = colors.inkSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Text(
+                    text = signedInMeta,
+                    fontSize = 11.5.sp,
+                    fontWeight = if (cloud?.endorsed == true) FontWeight.Normal else FontWeight.Medium,
+                    color = if (cloud?.endorsed == true) colors.inkTertiary else colors.approvalAmber,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    style = TabularNumberStyle,
+                )
+            } else {
+                Text(
+                    text = L("登录 Lever Cloud", "Sign in to Lever Cloud"),
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.inkPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = signedOutSubtitle,
+                    fontSize = 12.5.sp,
+                    color = colors.inkSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+
+        Icon(
+            imageVector = Icons.Outlined.ChevronRight,
+            contentDescription = null,
+            tint = colors.inkTertiary,
+            modifier = Modifier.size(18.dp),
+        )
+    }
 }

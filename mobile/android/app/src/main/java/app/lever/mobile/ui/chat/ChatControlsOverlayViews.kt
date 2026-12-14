@@ -6,8 +6,10 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -89,28 +91,42 @@ fun QuotedMessageBanner(
     } else {
         quote.author.trim().ifEmpty { L("助手", "Assistant") }
     }
+    val previewText = quote.text
+        .lineSequence()
+        .map { it.trim() }
+        .filter { it.isNotEmpty() }
+        .joinToString(" ")
     val barColor = if (isOnUserBubble) colors.userBubbleInk.copy(alpha = 0.45f) else colors.inkTertiary
-    val bgColor = if (isOnUserBubble) colors.userBubbleInk.copy(alpha = 0.08f) else colors.surfaceInset
-    val borderColor = if (isOnUserBubble) colors.userBubbleInk.copy(alpha = 0.14f) else colors.hairline
 
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
-            .background(bgColor)
-            .border(0.5.dp, borderColor, RoundedCornerShape(10.dp))
-            .padding(horizontal = 10.dp, vertical = 7.dp),
+        modifier = if (isOnUserBubble) {
+            Modifier
+                .height(IntrinsicSize.Min)
+                .padding(vertical = 1.dp)
+        } else {
+            Modifier
+                .fillMaxWidth()
+                .height(IntrinsicSize.Min)
+                .clip(RoundedCornerShape(10.dp))
+                .background(colors.surfaceInset)
+                .border(0.5.dp, colors.hairline, RoundedCornerShape(10.dp))
+                .padding(horizontal = 10.dp, vertical = 7.dp)
+        },
     ) {
         Box(
             modifier = Modifier
                 .width(2.5.dp)
-                .height(28.dp)
+                .fillMaxHeight()
+                .padding(vertical = 1.5.dp)
                 .clip(RoundedCornerShape(2.dp))
                 .background(barColor),
         )
-        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+        Column(
+            modifier = if (isOnUserBubble) Modifier else Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(1.dp),
+        ) {
             Text(
                 text = L("回复 $authorLabel", "Reply to $authorLabel"),
                 fontSize = 11.sp,
@@ -119,13 +135,15 @@ fun QuotedMessageBanner(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            Text(
-                text = quote.text,
-                fontSize = 12.sp,
-                color = if (isOnUserBubble) colors.userBubbleInk.copy(alpha = 0.85f) else colors.inkTertiary,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
+            if (previewText.isNotEmpty()) {
+                Text(
+                    text = previewText,
+                    fontSize = 12.sp,
+                    color = if (isOnUserBubble) colors.userBubbleInk.copy(alpha = 0.85f) else colors.inkTertiary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
         if (onRemove != null) {
             Box(

@@ -17,6 +17,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.*
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
@@ -41,10 +42,12 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.webkit.WebViewAssetLoader
 import app.lever.mobile.i18n.L
 import app.lever.mobile.model.LeverJson
+import app.lever.mobile.model.MessageReference
 import app.lever.mobile.theme.LeverHaptics
 import app.lever.mobile.theme.LeverTheme
 import app.lever.mobile.theme.MonoCodeFamily
 import app.lever.mobile.theme.iosPressClickable
+import kotlinx.coroutines.launch
 import kotlinx.serialization.encodeToString
 
 /**
@@ -59,6 +62,7 @@ fun TerminalScreen(
     deviceName: String,
     agentId: String,
     sessionId: String?,
+    onSendToChat: ((MessageReference) -> Unit)? = null,
     onClose: () -> Unit,
 ) {
     val colors = LeverTheme.colors
@@ -66,6 +70,7 @@ fun TerminalScreen(
     val lifecycleOwner = LocalLifecycleOwner.current
     val clipboard = LocalClipboardManager.current
     val keyboard = LocalSoftwareKeyboardController.current
+    val scope = rememberCoroutineScope()
 
     val client = remember { RemoteTerminalClient() }
     val state by client.uiState.collectAsState()
@@ -73,6 +78,8 @@ fun TerminalScreen(
     var fontSizePx by remember { mutableFloatStateOf(13f) }
     var ctrlSticky by remember { mutableStateOf(false) }
     var menuExpanded by remember { mutableStateOf(false) }
+    var capturingSnapshot by remember { mutableStateOf(false) }
+    var snapshotNotice by remember { mutableStateOf<String?>(null) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var surfaceReady by remember { mutableStateOf(false) }
 
@@ -184,6 +191,50 @@ fun TerminalScreen(
                             .padding(horizontal = 8.dp, vertical = 4.dp),
                     )
                 }
+                if (onSendToChat != null) {
+                    IconButton(
+                        enabled = !capturingSnapshot,
+                        onClick = {
+                            LeverHaptics.light(view)
+                            snapshotNotice = null
+                            capturingSnapshot = true
+                            scope.launch {
+                                val res = client.fetchSnapshot(80)
+                                capturingSnapshot = false
+                                res.onSuccess { snap ->
+                                    val ref = client.buildTerminalReference(snap)
+                                    if (ref == null) {
+                                        snapshotNotice = if (snap.altScreen == true) {
+                                            L("当前处于全屏交互界面，退出全屏后可发送输出", "Terminal is in full-screen mode; exit full-screen to capture output")
+                                        } else {
+                                            L("当前终端暂无可发送的输出", "No terminal output to send yet")
+                                        }
+                                    } else {
+                                        onSendToChat(ref)
+                                    }
+                                }.onFailure { err ->
+                                    snapshotNotice = err.message ?: L("获取终端输出失败", "Failed to capture terminal output")
+                                }
+                            }
+                        },
+                        modifier = Modifier.size(32.dp),
+                    ) {
+                        if (capturingSnapshot) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(15.dp),
+                                strokeWidth = 1.8.dp,
+                                color = termFg,
+                            )
+                        } else {
+                            Icon(
+                                Icons.Outlined.AddComment,
+                                contentDescription = L("发送输出到对话", "Send output to chat"),
+                                tint = termFg,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                }
                 IconButton(onClick = { fontSizePx = (fontSizePx - 1f).coerceAtLeast(10f) }, modifier = Modifier.size(30.dp)) {
                     Text("A-", color = termFg, fontSize = 11.5.sp, fontFamily = MonoCodeFamily)
                 }
@@ -234,6 +285,27 @@ fun TerminalScreen(
                             },
                         )
                     }
+                }
+            }
+        }
+
+        if (snapshotNotice != null) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color(0xFF27272A))
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = snapshotNotice.orEmpty(),
+                    color = Color(0xFFE4E4E7),
+                    fontSize = 12.sp,
+                    modifier = Modifier.weight(1f),
+                )
+                IconButton(onClick = { snapshotNotice = null }, modifier = Modifier.size(24.dp)) {
+                    Icon(Icons.Outlined.Close, contentDescription = L("关闭", "Close"), tint = Color(0xFFA1A1AA), modifier = Modifier.size(14.dp))
                 }
             }
         }

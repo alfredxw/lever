@@ -1,9 +1,15 @@
 package app.lever.mobile.ui.settings
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.browser.customtabs.CustomTabsIntent
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
@@ -19,28 +25,36 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
-import java.net.URLEncoder
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import app.lever.mobile.core.LeverBridge
 import app.lever.mobile.i18n.L
 import app.lever.mobile.model.*
 import app.lever.mobile.store.LeverStore
 import app.lever.mobile.theme.LeverHaptics
 import app.lever.mobile.theme.LeverTheme
-import app.lever.mobile.theme.MonoCodeFamily
 import app.lever.mobile.theme.iosPressClickable
+import app.lever.mobile.ui.onboarding.QrScannerFullScreen
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.qrcode.QRCodeWriter
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import java.net.URLEncoder
 import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -71,14 +85,67 @@ fun CloudRelaySheet(
     var otpSent by remember { mutableStateOf(false) }
     var showAdvancedCloud by remember { mutableStateOf(false) }
     var controlPlaneInput by remember { mutableStateOf("") }
-    var recoveryKeyBanner by remember { mutableStateOf("") }
 
-    // Dialogs
-    var showRecoverDialog by remember { mutableStateOf(false) }
-    var recoverKeyInput by remember { mutableStateOf("") }
+    // Dialogs & QR state
+    var showResetRootDialog by remember { mutableStateOf(false) }
     var showWebQrDialog by remember { mutableStateOf(false) }
     var webQrInput by remember { mutableStateOf("") }
     var showDeleteDialog by remember { mutableStateOf(false) }
+    var activeScannerMode by remember { mutableStateOf<String?>(null) } // "join" | "approve"
+    var pendingCameraMode by remember { mutableStateOf<String?>(null) }
+    var showInviteQrDialog by remember { mutableStateOf(false) }
+    var activeInviteId by remember { mutableStateOf<String?>(null) }
+    var activeInviteLink by remember { mutableStateOf("") }
+    var activeInviteExpired by remember { mutableStateOf(false) }
+    var pendingApproveQrLink by remember { mutableStateOf<String?>(null) }
+    var pendingApproveQrName by remember { mutableStateOf("") }
+    var pendingApproveQrIsWeb by remember { mutableStateOf(true) }
+
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        val mode = pendingCameraMode
+        pendingCameraMode = null
+        if (granted && mode != null) {
+            activeScannerMode = mode
+        } else if (!granted) {
+            errorText = L("需要相机权限以扫描二维码", "Camera permission is required to scan QR codes")
+        }
+    }
+
+    fun launchQrScanner(mode: String) {
+        val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            activeScannerMode = mode
+        } else {
+            pendingCameraMode = mode
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    fun parseWebQrLink(raw: String): Pair<String, Boolean>? {
+        val uri = runCatching { Uri.parse(raw.trim()) }.getOrNull() ?: return null
+        if (!uri.scheme.equals("leverdevice", ignoreCase = true) || !uri.host.equals("web-auth", ignoreCase = true)) {
+            return null
+        }
+        val id = uri.getQueryParameter("id").orEmpty()
+        val dev = uri.getQueryParameter("dev").orEmpty()
+        val pub = uri.getQueryParameter("pub").orEmpty()
+        if (id.isBlank() || dev.isBlank() || pub.isBlank()) return null
+        val plat = uri.getQueryParameter("plat")?.trim().orEmpty()
+        val isWeb = plat.isEmpty() || plat == "web_ephemeral"
+        val name = uri.getQueryParameter("name")?.trim().orEmpty().ifBlank { if (isWeb) "Web Browser" else "Lever" }
+        return name to isWeb
+    }
+
+    fun isCloudInviteLink(raw: String): Boolean {
+        val uri = runCatching { Uri.parse(raw.trim()) }.getOrNull() ?: return false
+        if (!uri.scheme.equals("leverdevice", ignoreCase = true) || !uri.host.equals("cloud-invite", ignoreCase = true)) {
+            return false
+        }
+        return !uri.getQueryParameter("id").isNullOrBlank() && !uri.getQueryParameter("k").isNullOrBlank()
+    }
 
     // Standalone blind relay form
     var relayEnabled by remember { mutableStateOf(false) }
@@ -192,14 +259,11 @@ fun CloudRelaySheet(
                     LeverHaptics.confirm(view)
                     loadAll()
                 } else {
-                    if (!res.recoveryKey.isNullOrBlank()) {
-                        recoveryKeyBanner = res.recoveryKey
-                    }
                     bannerText = L("已登录 Lever Cloud", "Signed in to Lever Cloud")
                     LeverHaptics.confirm(view)
                     loadAll()
                     store.reloadAfterCloudOrRelayChange()
-                    if (dismissOnPair && store.state.value.isPaired && recoveryKeyBanner.isBlank()) {
+                    if (dismissOnPair && store.state.value.isPaired) {
                         onDismiss()
                     }
                 }
@@ -209,12 +273,132 @@ fun CloudRelaySheet(
         activeOAuthProvider = null
     }
 
+    LaunchedEffect(showInviteQrDialog, activeInviteId) {
+        val id = activeInviteId
+        if (!showInviteQrDialog || id.isNullOrBlank()) return@LaunchedEffect
+        while (showInviteQrDialog && activeInviteId == id) {
+            delay(1200)
+            if (!showInviteQrDialog || activeInviteId != id) break
+            val body = LeverJson.encodeToString(buildJsonObject { put("inviteId", id) })
+            val res = runCatching { LeverBridge.request<CloudInvitePollResponse>("POST", "/native/cloud/invite/poll", body) }
+            res.onSuccess { polled ->
+                if (polled.status == "approved") {
+                    val label = polled.device?.name?.takeIf { it.isNotBlank() } ?: L("新设备", "New Device")
+                    activeInviteId = null
+                    showInviteQrDialog = false
+                    bannerText = L("已添加并背书「$label」", "Added & endorsed \"$label\"")
+                    LeverHaptics.confirm(view)
+                    loadAll()
+                } else if (polled.status == "expired" || polled.status == "consumed") {
+                    activeInviteId = null
+                    activeInviteExpired = true
+                }
+            }.onFailure {
+                activeInviteId = null
+                activeInviteExpired = true
+                errorText = it.message
+            }
+        }
+    }
+
+    fun startInviteQr() {
+        scope.launch {
+            activeInviteExpired = false
+            activeInviteLink = ""
+            activeInviteId = null
+            showInviteQrDialog = true
+            errorText = null
+            val body = LeverJson.encodeToString(buildJsonObject {
+                put("deviceName", Build.MODEL.orEmpty().ifBlank { "Android" })
+            })
+            runCatching { LeverBridge.request<CloudInviteStartResponse>("POST", "/native/cloud/invite/start", body) }
+                .onSuccess { started ->
+                    activeInviteId = started.inviteId
+                    activeInviteLink = started.qrLink
+                }
+                .onFailure {
+                    activeInviteExpired = true
+                    errorText = it.message
+                }
+        }
+    }
+
+    fun closeInviteQrDialog() {
+        val id = activeInviteId
+        showInviteQrDialog = false
+        activeInviteId = null
+        activeInviteExpired = false
+        if (!id.isNullOrBlank()) {
+            scope.launch {
+                val body = LeverJson.encodeToString(buildJsonObject { put("inviteId", id) })
+                runCatching { LeverBridge.requestVoid("POST", "/native/cloud/invite/cancel", body) }
+            }
+        }
+    }
+
+    fun joinCloudInvite(qrLink: String) {
+        scope.launch {
+            busy = true; errorText = null; bannerText = null
+            val body = LeverJson.encodeToString(buildJsonObject {
+                put("qrLink", qrLink.trim())
+                put("deviceName", Build.MODEL.orEmpty().ifBlank { "Android" })
+            })
+            runCatching { LeverBridge.requestVoid("POST", "/native/cloud/invite/join", body) }
+                .onSuccess {
+                    LeverHaptics.confirm(view)
+                    bannerText = L("已扫码加入账号并完成端到端背书", "Joined account and endorsed")
+                    loadAll()
+                    store.reloadAfterCloudOrRelayChange()
+                    if (dismissOnPair && store.state.value.isPaired) {
+                        onDismiss()
+                    }
+                }
+                .onFailure {
+                    LeverHaptics.reject(view)
+                    errorText = it.message
+                }
+            busy = false
+        }
+    }
+
     val fieldColors = OutlinedTextFieldDefaults.colors(
         focusedBorderColor = colors.inkPrimary,
         unfocusedBorderColor = colors.hairlineStrong,
         focusedTextColor = colors.inkPrimary,
         unfocusedTextColor = colors.inkPrimary,
     )
+
+    val scannerMode = activeScannerMode
+    if (scannerMode != null) {
+        QrScannerFullScreen(
+            onClose = { activeScannerMode = null },
+            hint = if (scannerMode == "join") {
+                L("对准已登录电脑或手机上「生成添加二维码」显示的二维码", "Align the device invite QR code from a signed-in Lever device")
+            } else {
+                L("对准新电脑或网页版 Lever 显示的登录二维码", "Align the login QR code shown on Lever Desktop or Web")
+            },
+            validator = { text ->
+                if (scannerMode == "join") isCloudInviteLink(text) else parseWebQrLink(text) != null
+            },
+            onScanned = { scanned ->
+                activeScannerMode = null
+                LeverHaptics.confirm(view)
+                if (scannerMode == "join") {
+                    joinCloudInvite(scanned)
+                } else {
+                    val parsed = parseWebQrLink(scanned)
+                    if (parsed != null) {
+                        pendingApproveQrLink = scanned
+                        pendingApproveQrName = parsed.first
+                        pendingApproveQrIsWeb = parsed.second
+                    } else {
+                        errorText = L("未识别到有效的扫码登录二维码", "Invalid login QR code")
+                    }
+                }
+            },
+        )
+        return
+    }
 
     ModalBottomSheet(onDismissRequest = onDismiss, containerColor = colors.canvas) {
         Column(
@@ -260,53 +444,6 @@ fun CloudRelaySheet(
                 )
             }
 
-            // One-time Recovery Key Banner
-            if (recoveryKeyBanner.isNotBlank()) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(colors.surface)
-                        .border(0.8.dp, colors.approvalAmber, RoundedCornerShape(14.dp))
-                        .padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Text(
-                        text = L("请立即保存离线恢复密钥（仅显示一次）", "Save Recovery Key Offline (Shown Once)"),
-                        style = MaterialTheme.typography.titleSmall,
-                        color = colors.inkPrimary,
-                    )
-                    Text(
-                        text = L("若所有已背书设备丢失，仅此恢复密钥可在新设备上重建根设备身份；云端不保存明文。", "If all endorsed devices are lost, only this key can recover root trust."),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = colors.inkSecondary,
-                    )
-                    Text(
-                        text = recoveryKeyBanner,
-                        fontFamily = MonoCodeFamily,
-                        fontSize = 12.5.sp,
-                        color = colors.inkPrimary,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(colors.surfaceInset)
-                            .padding(10.dp),
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        OutlinedButton(onClick = {
-                            clipboard.setText(AnnotatedString(recoveryKeyBanner))
-                            LeverHaptics.confirm(view)
-                            bannerText = L("已复制离线恢复密钥", "Recovery key copied")
-                        }) {
-                            Text(L("复制密钥", "Copy Key"))
-                        }
-                        TextButton(onClick = { recoveryKeyBanner = "" }) {
-                            Text(L("我已保存", "Saved"), color = colors.inkSecondary)
-                        }
-                    }
-                }
-            }
-
             // 1. Lever Cloud Card
             Column(
                 modifier = Modifier
@@ -350,7 +487,7 @@ fun CloudRelaySheet(
                     }
 
                     val subText = if (!st.endorsed) {
-                        L("等待已背书设备批准背书，或使用恢复密钥接管根设备。", "Waiting for endorsement from an existing trusted device, or use recovery key.")
+                        L("等待已背书设备批准背书；若旧设备已全部丢失，可重置设备信任。", "Waiting for endorsement from an existing trusted device, or reset device trust if all old devices are lost.")
                     } else {
                         val roleLabel = if (st.isRoot) L("根设备", "Root") else L("已背书", "Endorsed")
                         val ent = st.entitlements
@@ -381,7 +518,7 @@ fun CloudRelaySheet(
                                             } else {
                                                 L("已刷新云端设备状态", "Cloud devices refreshed")
                                             }
-                                            if (dismissOnPair && store.state.value.isPaired && recoveryKeyBanner.isBlank()) {
+                                            if (dismissOnPair && store.state.value.isPaired) {
                                                 onDismiss()
                                             }
                                         }
@@ -400,9 +537,9 @@ fun CloudRelaySheet(
                                     busy = true; errorText = null; bannerText = null
                                     runCatching { LeverBridge.requestVoid("POST", "/native/cloud/logout") }
                                         .onSuccess {
-                                            recoveryKeyBanner = ""
                                             bannerText = L("已退出 Lever Cloud", "Signed out")
                                             loadAll()
+                                            store.reloadAfterCloudOrRelayChange()
                                         }
                                         .onFailure { errorText = it.message }
                                     busy = false
@@ -414,20 +551,45 @@ fun CloudRelaySheet(
                     }
 
                     if (st.endorsed) {
-                        OutlinedButton(
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            OutlinedButton(
+                                enabled = !busy,
+                                onClick = { startInviteQr() },
+                                modifier = Modifier.weight(1f),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                            ) {
+                                Text(L("生成添加二维码", "Add Device QR"), fontSize = 12.5.sp, maxLines = 1)
+                            }
+                            OutlinedButton(
+                                enabled = !busy,
+                                onClick = { launchQrScanner("approve") },
+                                modifier = Modifier.weight(1f),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                            ) {
+                                Text(L("扫码批准登录", "Scan to Approve"), fontSize = 12.5.sp, maxLines = 1)
+                            }
+                        }
+                        TextButton(
                             enabled = !busy,
                             onClick = { showWebQrDialog = true },
-                            modifier = Modifier.fillMaxWidth(),
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
                         ) {
-                            Text(L("授权临时网页登录（7 天自动过期）", "Approve Temporary Web Login (7d)"))
+                            Text(
+                                L("或手动粘贴扫码登录链接", "Or paste login QR link manually"),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = colors.inkSecondary,
+                            )
                         }
                     } else {
                         OutlinedButton(
                             enabled = !busy,
-                            onClick = { showRecoverDialog = true },
+                            onClick = { showResetRootDialog = true },
                             modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Text(L("使用离线恢复密钥接管根设备", "Recover Root with Recovery Key"))
+                            Text(L("重置设备信任（设为新根设备）", "Reset Device Trust (Set as Root)"))
                         }
                     }
 
@@ -617,13 +779,23 @@ fun CloudRelaySheet(
                 } else {
                     Text(
                         text = if (authProviders.isEmpty()) {
-                            L("使用邮箱验证码登录即可跨网端到端自动连接名下电脑，并自动配置推送通知。", "Sign in with email OTP to connect to your computers E2EE across networks with push notifications.")
+                            L("扫码加入已有账号或使用邮箱验证码登录，自动发现名下电脑并启用加密推送。", "Scan an invite QR from a signed-in device or sign in with email OTP.")
                         } else {
-                            L("支持 Google、GitHub、Apple 一键登录或邮箱验证码登录，自动发现名下电脑并启用加密推送。", "Sign in with Google, GitHub, Apple, or email OTP to connect E2EE with push notifications.")
+                            L("扫码加入已有账号、第三方一键登录或邮箱验证码登录，自动发现名下电脑并启用加密推送。", "Scan an invite QR from a signed-in device, or sign in with Google, GitHub, Apple, or email OTP.")
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.inkSecondary,
                     )
+                    Button(
+                        enabled = !busy,
+                        onClick = { launchQrScanner("join") },
+                        modifier = Modifier.fillMaxWidth().height(44.dp),
+                        shape = RoundedCornerShape(10.dp),
+                    ) {
+                        Icon(Icons.Outlined.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(L("扫码加入已有账号（一步登录+背书）", "Scan QR to Join Account"))
+                    }
                     if (authProviders.isNotEmpty()) {
                         Column(
                             modifier = Modifier.fillMaxWidth(),
@@ -698,17 +870,14 @@ fun CloudRelaySheet(
                                             }
                                         })
                                         runCatching { LeverBridge.request<CloudVerifyResponse>("POST", "/native/cloud/email/verify", body) }
-                                            .onSuccess { res ->
+                                            .onSuccess {
                                                 otpSent = false
                                                 codeInput = ""
-                                                if (!res.recoveryKey.isNullOrBlank()) {
-                                                    recoveryKeyBanner = res.recoveryKey
-                                                }
                                                 bannerText = L("已登录 Lever Cloud", "Signed in to Lever Cloud")
                                                 LeverHaptics.confirm(view)
                                                 loadAll()
                                                 store.reloadAfterCloudOrRelayChange()
-                                                if (dismissOnPair && store.state.value.isPaired && recoveryKeyBanner.isBlank()) {
+                                                if (dismissOnPair && store.state.value.isPaired) {
                                                     onDismiss()
                                                 }
                                             }
@@ -904,44 +1073,32 @@ fun CloudRelaySheet(
         }
     }
 
-    if (showRecoverDialog) {
+    if (showResetRootDialog) {
         AlertDialog(
-            onDismissRequest = { showRecoverDialog = false },
+            onDismissRequest = { showResetRootDialog = false },
             containerColor = colors.surface,
-            title = { Text(L("使用恢复密钥接管根设备", "Recover Root Device"), color = colors.inkPrimary) },
+            title = { Text(L("重置设备信任并设为新根设备？", "Reset Device Trust?"), color = colors.inkPrimary) },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        L("输入首次初始化账号时保存的离线恢复密钥（lvrec_...），成功后会生成新密钥。", "Enter your offline recovery key (lvrec_...). A new key will be issued upon success."),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = colors.inkSecondary,
-                    )
-                    OutlinedTextField(
-                        value = recoverKeyInput,
-                        onValueChange = { recoverKeyInput = it },
-                        placeholder = { Text("lvrec_...", color = colors.inkTertiary) },
-                        singleLine = true,
-                        colors = fieldColors,
-                    )
-                }
+                Text(
+                    L("若所有旧设备已丢失，此操作将吊销账号下全部旧设备与会话并立即断开旧中继，仅保留本机作为新根设备。账号与订阅不受影响。", "Revokes all previous devices and sessions, disconnects old relays, and sets this device as the new root. Your account and subscription are unaffected."),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.inkSecondary,
+                )
             },
             confirmButton = {
                 TextButton(
-                    enabled = recoverKeyInput.trim().isNotEmpty() && !busy,
+                    enabled = !busy,
                     onClick = {
-                        val rk = recoverKeyInput.trim()
-                        showRecoverDialog = false
-                        recoverKeyInput = ""
+                        showResetRootDialog = false
                         scope.launch {
                             busy = true; errorText = null; bannerText = null
                             val body = LeverJson.encodeToString(buildJsonObject {
-                                put("recoveryKey", rk)
                                 put("deviceName", Build.MODEL.orEmpty().ifBlank { "Android" })
                             })
-                            runCatching { LeverBridge.request<CloudRecoverResponse>("POST", "/native/cloud/recover-root", body) }
-                                .onSuccess { res ->
-                                    if (!res.recoveryKey.isNullOrBlank()) recoveryKeyBanner = res.recoveryKey
-                                    bannerText = L("已接管为新的根设备", "Recovered as new root device")
+                            runCatching { LeverBridge.requestVoid("POST", "/native/cloud/reset-root", body) }
+                                .onSuccess {
+                                    LeverHaptics.confirm(view)
+                                    bannerText = L("已重置设备信任并将本机设为新根设备", "Reset device trust and set as new root")
                                     loadAll()
                                     store.reloadAfterCloudOrRelayChange()
                                 }
@@ -950,11 +1107,137 @@ fun CloudRelaySheet(
                         }
                     },
                 ) {
-                    Text(L("确认接管", "Recover"))
+                    Text(L("确认重置并接管", "Reset & Take Over"), color = colors.unreadRed)
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showRecoverDialog = false }) {
+                TextButton(onClick = { showResetRootDialog = false }) {
+                    Text(L("取消", "Cancel"), color = colors.inkSecondary)
+                }
+            },
+        )
+    }
+
+    if (showInviteQrDialog) {
+        val qrBitmap = remember(activeInviteLink) {
+            if (activeInviteLink.isNotBlank()) generateQrImageBitmap(activeInviteLink, 512) else null
+        }
+        AlertDialog(
+            onDismissRequest = { closeInviteQrDialog() },
+            containerColor = colors.surface,
+            title = { Text(L("扫码添加新设备", "Add New Device"), color = colors.inkPrimary) },
+            text = {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Text(
+                        L("用新手机或新电脑扫描此二维码（或复制链接），一步完成登录与端到端背书。保持此弹窗打开直至完成。", "Scan with your new device to sign in and endorse in one step. Keep this dialog open until finished."),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.inkSecondary,
+                        textAlign = TextAlign.Center,
+                    )
+                    if (activeInviteExpired) {
+                        Text(L("二维码已过期，请重新生成", "QR code expired"), style = MaterialTheme.typography.bodySmall, color = colors.inkSecondary)
+                        OutlinedButton(onClick = { startInviteQr() }) {
+                            Text(L("重新生成", "Regenerate"))
+                        }
+                    } else if (qrBitmap != null) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(Color.White)
+                                .padding(12.dp),
+                        ) {
+                            Image(
+                                bitmap = qrBitmap,
+                                contentDescription = L("设备邀请二维码", "Device invite QR code"),
+                                modifier = Modifier.size(196.dp),
+                            )
+                        }
+                        Text(
+                            L("等待新设备扫码加入（5 分钟内有效）…", "Waiting for new device (valid 5 min)…"),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.inkTertiary,
+                        )
+                    } else {
+                        CircularProgressIndicator(modifier = Modifier.size(28.dp), strokeWidth = 2.dp, color = colors.inkPrimary)
+                    }
+                }
+            },
+            confirmButton = {
+                if (activeInviteLink.isNotBlank() && !activeInviteExpired) {
+                    TextButton(onClick = {
+                        clipboard.setText(AnnotatedString(activeInviteLink))
+                        LeverHaptics.confirm(view)
+                        bannerText = L("已复制设备邀请链接", "Invite link copied")
+                    }) {
+                        Text(L("复制链接", "Copy Link"))
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { closeInviteQrDialog() }) {
+                    Text(L("关闭", "Close"), color = colors.inkSecondary)
+                }
+            },
+        )
+    }
+
+    val approveLink = pendingApproveQrLink
+    if (approveLink != null) {
+        AlertDialog(
+            onDismissRequest = { pendingApproveQrLink = null },
+            containerColor = colors.surface,
+            title = {
+                Text(
+                    if (pendingApproveQrIsWeb) L("批准临时网页登录？", "Approve Temporary Web Login?")
+                    else L("批准新设备登录并背书？", "Approve New Device Login?"),
+                    color = colors.inkPrimary,
+                )
+            },
+            text = {
+                Text(
+                    if (pendingApproveQrIsWeb) {
+                        L("将为「$pendingApproveQrName」签发 7 天自动过期的临时端到端访问权限。", "Grants 7-day auto-expiring E2EE access to \"$pendingApproveQrName\".")
+                    } else {
+                        L("将允许「$pendingApproveQrName」登录你的 Lever Cloud 账号并自动签发端到端背书。", "Signs \"$pendingApproveQrName\" into your Lever Cloud account with E2EE endorsement.")
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.inkSecondary,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !busy,
+                    onClick = {
+                        val isWeb = pendingApproveQrIsWeb
+                        val targetName = pendingApproveQrName
+                        pendingApproveQrLink = null
+                        scope.launch {
+                            busy = true; errorText = null; bannerText = null
+                            val body = LeverJson.encodeToString(buildJsonObject { put("qrLink", approveLink) })
+                            runCatching { LeverBridge.requestVoid("POST", "/native/cloud/web-qr/approve", body) }
+                                .onSuccess {
+                                    LeverHaptics.confirm(view)
+                                    bannerText = if (isWeb) {
+                                        L("已批准「$targetName」临时网页登录（7 天自动过期）", "Approved \"$targetName\" (7 days)")
+                                    } else {
+                                        L("已批准「$targetName」登录并完成端到端背书", "Approved & endorsed \"$targetName\"")
+                                    }
+                                    loadAll()
+                                }
+                                .onFailure { errorText = it.message }
+                            busy = false
+                        }
+                    },
+                ) {
+                    Text(if (pendingApproveQrIsWeb) L("批准（7 天有效）", "Approve (7 days)") else L("批准并背书", "Approve & Endorse"))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingApproveQrLink = null }) {
                     Text(L("取消", "Cancel"), color = colors.inkSecondary)
                 }
             },
@@ -965,11 +1248,11 @@ fun CloudRelaySheet(
         AlertDialog(
             onDismissRequest = { showWebQrDialog = false },
             containerColor = colors.surface,
-            title = { Text(L("授权临时网页登录", "Approve Temporary Web Login"), color = colors.inkPrimary) },
+            title = { Text(L("批准扫码登录链接", "Approve QR Login Link"), color = colors.inkPrimary) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        L("粘贴陌生电脑网页版 Lever 显示的临时登录链接（或使用首页扫码直接识别），签发 7 天自动过期的临时端到端访问权限。", "Paste the temporary web login link shown in Lever Web (or scan its QR from the Pairing screen) to grant 7-day auto-expiring E2EE access."),
+                        L("粘贴新电脑或网页版 Lever 显示的登录链接，一步批准登录并签发端到端背书。", "Paste the login link from Lever Desktop or Web to approve sign-in and endorse."),
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.inkSecondary,
                     )
@@ -987,6 +1270,7 @@ fun CloudRelaySheet(
                     enabled = webQrInput.trim().isNotEmpty() && !busy,
                     onClick = {
                         val link = webQrInput.trim()
+                        val parsed = parseWebQrLink(link)
                         showWebQrDialog = false
                         webQrInput = ""
                         scope.launch {
@@ -995,7 +1279,11 @@ fun CloudRelaySheet(
                             runCatching { LeverBridge.requestVoid("POST", "/native/cloud/web-qr/approve", body) }
                                 .onSuccess {
                                     LeverHaptics.confirm(view)
-                                    bannerText = L("已批准临时网页登录（7 天自动过期）", "Approved temporary web login (7 days)")
+                                    bannerText = if (parsed?.second != false) {
+                                        L("已批准临时网页登录（7 天自动过期）", "Approved temporary web login (7 days)")
+                                    } else {
+                                        L("已批准新设备登录并完成端到端背书", "Approved & endorsed new device")
+                                    }
                                     loadAll()
                                 }
                                 .onFailure { errorText = it.message }
@@ -1034,9 +1322,9 @@ fun CloudRelaySheet(
                             busy = true; errorText = null; bannerText = null
                             runCatching { LeverBridge.requestVoid("DELETE", "/native/cloud/account") }
                                 .onSuccess {
-                                    recoveryKeyBanner = ""
                                     bannerText = L("已注销 Lever Cloud 账号", "Cloud account deleted")
                                     loadAll()
+                                    store.reloadAfterCloudOrRelayChange()
                                 }
                                 .onFailure { errorText = it.message }
                             busy = false
@@ -1054,6 +1342,17 @@ fun CloudRelaySheet(
         )
     }
 }
+
+private fun generateQrImageBitmap(content: String, sizePx: Int): ImageBitmap? = runCatching {
+    val matrix = QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, sizePx, sizePx)
+    val bmp = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
+    for (x in 0 until sizePx) {
+        for (y in 0 until sizePx) {
+            bmp.setPixel(x, y, if (matrix.get(x, y)) android.graphics.Color.BLACK else android.graphics.Color.WHITE)
+        }
+    }
+    bmp.asImageBitmap()
+}.getOrNull()
 
 private fun cloudProviderLabel(provider: String): String = when (provider.lowercase(Locale.US)) {
     "google" -> "Google"

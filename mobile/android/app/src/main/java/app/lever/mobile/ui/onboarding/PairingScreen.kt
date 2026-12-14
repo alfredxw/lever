@@ -78,8 +78,16 @@ fun PairingScreen(
     var showCloudRelay by remember { mutableStateOf(false) }
     var pendingWebQrLink by remember { mutableStateOf<String?>(null) }
     var pendingWebQrName by remember { mutableStateOf("") }
+    var pendingWebQrIsWeb by remember { mutableStateOf(true) }
+    val pendingOAuth by store.pendingOAuthCallback.collectAsState()
 
-    fun parseWebQrName(raw: String): String? {
+    LaunchedEffect(pendingOAuth) {
+        if (pendingOAuth != null) {
+            showCloudRelay = true
+        }
+    }
+
+    fun parseWebQr(raw: String): Pair<String, Boolean>? {
         val uri = runCatching { Uri.parse(raw.trim()) }.getOrNull() ?: return null
         if (!uri.scheme.equals("leverdevice", ignoreCase = true) || !uri.host.equals("web-auth", ignoreCase = true)) {
             return null
@@ -88,7 +96,10 @@ fun PairingScreen(
         val dev = uri.getQueryParameter("dev").orEmpty()
         val pub = uri.getQueryParameter("pub").orEmpty()
         if (id.isBlank() || dev.isBlank() || pub.isBlank()) return null
-        return uri.getQueryParameter("name")?.trim().orEmpty().ifBlank { "Web Browser" }
+        val plat = uri.getQueryParameter("plat")?.trim().orEmpty()
+        val isWeb = plat.isEmpty() || plat == "web_ephemeral"
+        val name = uri.getQueryParameter("name")?.trim().orEmpty().ifBlank { if (isWeb) "Web Browser" else "Lever" }
+        return name to isWeb
     }
 
     val cameraPermissionLauncher = rememberLauncherForActivityResult(
@@ -104,12 +115,13 @@ fun PairingScreen(
             errorText = L("请输入或扫描配对链接", "Please enter or scan a pairing link")
             return
         }
-        val webName = parseWebQrName(trimmed)
-        if (webName != null) {
+        val parsedWebQr = parseWebQr(trimmed)
+        if (parsedWebQr != null) {
             errorText = null
             successText = null
             pendingWebQrLink = trimmed
-            pendingWebQrName = webName
+            pendingWebQrName = parsedWebQr.first
+            pendingWebQrIsWeb = parsedWebQr.second
             return
         }
         if (!LeverBridge.isValidPairLink(trimmed)) {
@@ -470,10 +482,20 @@ fun PairingScreen(
             AlertDialog(
                 onDismissRequest = { pendingWebQrLink = null },
                 containerColor = colors.surface,
-                title = { Text(L("批准临时网页登录？", "Approve Temporary Web Login?"), color = colors.inkPrimary) },
+                title = {
+                    Text(
+                        if (pendingWebQrIsWeb) L("批准临时网页登录？", "Approve Temporary Web Login?")
+                        else L("批准新设备登录并背书？", "Approve New Device Login?"),
+                        color = colors.inkPrimary,
+                    )
+                },
                 text = {
                     Text(
-                        L("将为「$pendingWebQrName」签发 7 天自动过期的临时端到端访问权限。", "Grants 7-day auto-expiring E2EE access to \"$pendingWebQrName\"."),
+                        if (pendingWebQrIsWeb) {
+                            L("将为「$pendingWebQrName」签发 7 天自动过期的临时端到端访问权限。", "Grants 7-day auto-expiring E2EE access to \"$pendingWebQrName\".")
+                        } else {
+                            L("将允许「$pendingWebQrName」登录你的 Lever Cloud 账号并自动签发端到端背书。", "Signs \"$pendingWebQrName\" into your Lever Cloud account with E2EE endorsement.")
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.inkSecondary,
                     )
@@ -481,6 +503,8 @@ fun PairingScreen(
                 confirmButton = {
                     TextButton(
                         onClick = {
+                            val isWeb = pendingWebQrIsWeb
+                            val targetName = pendingWebQrName
                             pendingWebQrLink = null
                             val body = LeverJson.encodeToString(buildJsonObject { put("qrLink", webQrLink) })
                             scope.launch {
@@ -488,7 +512,11 @@ fun PairingScreen(
                                 runCatching { LeverBridge.requestVoid("POST", "/native/cloud/web-qr/approve", body) }
                                     .onSuccess {
                                         LeverHaptics.confirm(view)
-                                        successText = L("已批准「$pendingWebQrName」临时登录（7 天自动过期）", "Approved \"$pendingWebQrName\" (7 days)")
+                                        successText = if (isWeb) {
+                                            L("已批准「$targetName」临时登录（7 天自动过期）", "Approved \"$targetName\" (7 days)")
+                                        } else {
+                                            L("已批准「$targetName」登录并完成端到端背书", "Approved & endorsed \"$targetName\"")
+                                        }
                                     }
                                     .onFailure {
                                         LeverHaptics.reject(view)
@@ -498,7 +526,7 @@ fun PairingScreen(
                             }
                         },
                     ) {
-                        Text(L("批准（7 天有效）", "Approve (7 days)"))
+                        Text(if (pendingWebQrIsWeb) L("批准（7 天有效）", "Approve (7 days)") else L("批准并背书", "Approve & Endorse"))
                     }
                 },
                 dismissButton = {
@@ -512,9 +540,16 @@ fun PairingScreen(
 }
 
 @Composable
-private fun QrScannerFullScreen(
+internal fun QrScannerFullScreen(
     onClose: () -> Unit,
     onScanned: (String) -> Unit,
+    hint: String = L("将电脑端 Lever 配对二维码置于框内", "Align the Lever Desktop QR code within the frame"),
+    validator: (String) -> Boolean = { text ->
+        LeverBridge.isValidPairLink(text) ||
+            text.trim().startsWith("leverdevice://web-auth?", ignoreCase = true) ||
+            text.trim().startsWith("leverdevice://cloud-invite?", ignoreCase = true) ||
+            text.trim().startsWith("leverdevice://addr?", ignoreCase = true)
+    },
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -555,7 +590,7 @@ private fun QrScannerFullScreen(
                         analysis.setAnalyzer(executor) { proxy ->
                             val text = decodeQrProxy(reader, proxy)
                             proxy.close()
-                            if (text != null && !handled && LeverBridge.isValidPairLink(text)) {
+                            if (text != null && !handled && validator(text)) {
                                 handled = true
                                 ContextCompat.getMainExecutor(ctx).execute { onScanned(text) }
                             }
@@ -623,7 +658,7 @@ private fun QrScannerFullScreen(
         }
 
         Text(
-            text = L("将电脑端 Lever 配对二维码置于框内", "Align the Lever Desktop QR code within the frame"),
+            text = hint,
             color = Color.White.copy(alpha = 0.9f),
             style = MaterialTheme.typography.bodyMedium,
             modifier = Modifier

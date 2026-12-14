@@ -180,6 +180,7 @@ fun AutomationEditorSheet(
     adminDevices: List<DeviceInfo>,
     initialDeviceId: String,
     existing: Automation?,
+    isChannelSession: Boolean = false,
     agentsForDevice: (String) -> List<AgentFeedRow>,
     onCopyToast: (String) -> Unit,
     onDismiss: () -> Unit,
@@ -248,7 +249,10 @@ fun AutomationEditorSheet(
     var showAddTargetPicker by remember { mutableStateOf(false) }
 
     val supportsMemory = existing?.supportsMemory ?: (destinationMode != "session")
+    val showChannelDelivery = (existing?.sessionBound == true || destinationMode == "session") &&
+        (isChannelSession || existing?.deliverToChannel == true)
     var memoryEnabled by remember(existing?.id) { mutableStateOf(existing?.isMemoryEnabled ?: true) }
+    var deliverToChannel by remember(existing?.id) { mutableStateOf(existing?.deliverToChannel == true) }
     var quiet by remember(existing?.id) { mutableStateOf(existing?.quiet == true) }
     var workItem by remember(existing?.id) { mutableStateOf(existing?.workItem != false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
@@ -320,6 +324,7 @@ fun AutomationEditorSheet(
                             deliveryMode = deliveryMode.ifBlank { null },
                             notifyPolicy = notifyPolicy.ifBlank { null },
                             memoryEnabled = if (supportsMemory) memoryEnabled else false,
+                            deliverToChannel = if (showChannelDelivery) deliverToChannel else null,
                             quiet = quiet,
                             workItem = workItem,
                         )
@@ -693,6 +698,19 @@ fun AutomationEditorSheet(
             }
 
             // Switches
+            if (showChannelDelivery) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                        Text(L("同步推送到原渠道", "Deliver Alerts to Channel"), style = MaterialTheme.typography.bodyMedium, color = colors.inkPrimary)
+                        Text(L("默认仅留在 Lever 通知；开启后，仅在触发提醒或异常时回复原渠道", "Stay in Lever by default; when enabled, only alerted or failed runs reply back"), style = MaterialTheme.typography.bodySmall, color = colors.inkTertiary)
+                    }
+                    Switch(checked = deliverToChannel, onCheckedChange = { deliverToChannel = it })
+                }
+            }
             if (supportsMemory) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),

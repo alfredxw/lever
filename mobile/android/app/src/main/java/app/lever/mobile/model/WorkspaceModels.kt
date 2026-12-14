@@ -91,7 +91,10 @@ data class WorkspaceDiffResult(
 @Serializable
 data class TurnReviewGroup(
     val root: RootId,
+    val available: Boolean? = null,
+    val truncated: Boolean? = null,
     val files: List<WorkspaceDiffFile>? = null,
+    val error: String? = null,
 ) {
     @Serializable
     data class RootId(val id: String)
@@ -99,7 +102,18 @@ data class TurnReviewGroup(
 
 @Immutable
 @Serializable
+data class TurnPatchSummary(
+    val root: TurnReviewGroup.RootId,
+    val reported: Boolean = false,
+    val files: List<WorkspaceDiffFile>? = null,
+    val error: String? = null,
+)
+
+@Immutable
+@Serializable
 data class TurnReviewResponse(
+    val runId: String = "",
+    val turnDiff: TurnPatchSummary? = null,
     val changes: List<TurnReviewGroup> = emptyList(),
 )
 

@@ -5,9 +5,13 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.CallSplit
 import androidx.compose.material.icons.automirrored.outlined.Forward
@@ -65,6 +69,7 @@ fun RunTurnView(
     onQuote: ((MessageQuote) -> Unit)? = null,
     onForward: ((MessageQuote) -> Unit)? = null,
     onEditSent: ((ArchiveRecord) -> Unit)? = null,
+    highlightedNoticeId: String? = null,
 ) {
     val colors = LeverTheme.colors
     val view = LocalView.current
@@ -78,12 +83,51 @@ fun RunTurnView(
         // 1. User Prompt Bubble (Inverted Monochrome matching iOS LeverTheme)
         val userText = run.text.orEmpty().trim()
         val userAtts = run.attachments.orEmpty()
-        if (userText.isNotEmpty() || userAtts.isNotEmpty() || run.quote != null) {
+        val terminalRefs = run.references.orEmpty().filter { it.kind == "terminalOutput" && it.terminal != null }
+        var previewTerminalRef by remember { mutableStateOf<MessageReference?>(null) }
+        if (userText.isNotEmpty() || userAtts.isNotEmpty() || terminalRefs.isNotEmpty() || run.quote != null) {
             Column(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalAlignment = Alignment.End,
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
+                if (terminalRefs.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .widthIn(max = 310.dp)
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        terminalRefs.forEach { ref ->
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(colors.surface)
+                                    .border(0.5.dp, colors.hairline, RoundedCornerShape(10.dp))
+                                    .iosPressClickable { previewTerminalRef = ref }
+                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Terminal,
+                                    contentDescription = null,
+                                    tint = colors.inkSecondary,
+                                    modifier = Modifier.size(12.dp),
+                                )
+                                Text(
+                                    text = ref.name,
+                                    fontSize = 11.5.sp,
+                                    color = colors.inkPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.widthIn(max = 180.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+                if (userText.isNotEmpty() || userAtts.isNotEmpty() || run.quote != null) {
                 Column(
                     modifier = Modifier
                         .widthIn(max = 310.dp)
@@ -111,6 +155,71 @@ fun RunTurnView(
                             )
                         }
                     }
+                }
+                }
+                if (previewTerminalRef?.terminal != null) {
+                    val ref = previewTerminalRef!!
+                    val snippet = ref.terminal!!
+                    AlertDialog(
+                        onDismissRequest = { previewTerminalRef = null },
+                        containerColor = colors.surface,
+                        title = {
+                            Text(
+                                text = snippet.command ?: ref.name,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = colors.inkPrimary,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        },
+                        text = {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                if (!snippet.cwd.isNullOrEmpty()) {
+                                    Text(
+                                        text = snippet.cwd,
+                                        fontSize = 11.sp,
+                                        fontFamily = MonoCodeFamily,
+                                        color = colors.inkSecondary,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(max = 260.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(colors.canvas)
+                                        .border(0.5.dp, colors.hairline, RoundedCornerShape(10.dp))
+                                        .verticalScroll(rememberScrollState())
+                                        .padding(10.dp),
+                                ) {
+                                    Text(
+                                        text = snippet.text,
+                                        fontSize = 11.5.sp,
+                                        fontFamily = MonoCodeFamily,
+                                        color = colors.inkPrimary,
+                                    )
+                                }
+                            }
+                        },
+                        confirmButton = {
+                            TextButton(onClick = { previewTerminalRef = null }) {
+                                Text(L("关闭", "Close"), color = colors.inkPrimary)
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(
+                                onClick = {
+                                    clipboard.setText(AnnotatedString(snippet.text))
+                                    previewTerminalRef = null
+                                },
+                            ) {
+                                Text(L("复制", "Copy"), color = colors.inkSecondary)
+                            }
+                        },
+                    )
                 }
                 if (run.status != "sending" && run.status != "queued" && userText.isNotEmpty()) {
                     val showEdit = canEditSent && run.canEditSentMessage && onEditSent != null
@@ -191,7 +300,7 @@ fun RunTurnView(
                 if (idx == nonEmptyOrdinary.lastIndex) {
                     false
                 } else if (item.kind == "text") {
-                    run.continued != true && !item.isFinalPhase
+                    !item.isRetainedCompletedText(run.continued == true)
                 } else {
                     true
                 }
@@ -201,7 +310,7 @@ fun RunTurnView(
         }
         val textItems = if (shouldFoldCommentary) {
             nonEmptyOrdinary.filterIndexed { idx, item ->
-                item.kind == "text" && (idx == nonEmptyOrdinary.lastIndex || run.continued == true || item.isFinalPhase)
+                item.kind == "text" && (idx == nonEmptyOrdinary.lastIndex || item.isRetainedCompletedText(run.continued == true))
             }
         } else {
             allItems.filter { it.kind == "text" && !it.text.isNullOrBlank() }
@@ -356,6 +465,18 @@ fun RunTurnView(
                 AutoRetryNoticeBar(
                     run = run,
                     onCancel = { onCancelAutoRetry(run) },
+                )
+            }
+
+            val runNotifications = run.notifications.orEmpty()
+            if (runNotifications.isNotEmpty()) {
+                RunNotificationsListView(
+                    items = runNotifications,
+                    highlightedNoticeId = highlightedNoticeId,
+                    onCopy = { content ->
+                        clipboard.setText(AnnotatedString(content))
+                        store.showBanner(L("已复制通知内容", "Notification copied"))
+                    },
                 )
             }
 
@@ -1088,6 +1209,180 @@ fun TopicTimelineCard(
 
         if (topic.evidences.isNotEmpty()) {
             SessionEvidenceCompactRow(evidences = topic.evidences, maxVisible = 3)
+        }
+    }
+}
+
+@Composable
+fun RunNotificationsListView(
+    items: List<PeerScriptNotification>,
+    highlightedNoticeId: String? = null,
+    onCopy: (String) -> Unit,
+) {
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        items.forEachIndexed { idx, notice ->
+            key(notice.id.ifBlank { "notice-$idx" }) {
+                RunNotificationCardView(
+                    notice = notice,
+                    highlighted = !highlightedNoticeId.isNullOrBlank() && highlightedNoticeId == notice.id,
+                    onCopy = onCopy,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun RunNotificationCardView(
+    notice: PeerScriptNotification,
+    highlighted: Boolean,
+    onCopy: (String) -> Unit,
+) {
+    val colors = LeverTheme.colors
+    val view = LocalView.current
+    val body = notice.body.orEmpty().trim()
+    val title = notice.title.trim().ifEmpty {
+        if (notice.severity == "error") L("告警通知", "Alert") else L("任务通知", "Notification")
+    }
+    val isError = notice.severity == "error"
+    val isLong = body.isNotEmpty() && (body.length > 240 || body.count { it == '\n' } >= 4)
+    var expanded by remember(notice.id) { mutableStateOf(!isLong || highlighted) }
+    LaunchedEffect(highlighted) {
+        if (highlighted) expanded = true
+    }
+
+    val borderColor = when {
+        isError -> colors.unreadRed.copy(alpha = 0.35f)
+        highlighted -> colors.hairlineStrong
+        else -> colors.hairline
+    }
+    val iconTint = if (isError) colors.unreadRed else colors.inkSecondary
+    val iconBg = if (isError) colors.unreadRedSoft else colors.surfaceInset
+    val copyPayload = body.ifEmpty { title }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(colors.surface)
+            .border(0.5.dp, borderColor, RoundedCornerShape(12.dp))
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.Top,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .padding(top = 1.dp)
+                    .size(24.dp)
+                    .clip(RoundedCornerShape(7.dp))
+                    .background(iconBg),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = if (isError) Icons.Outlined.ErrorOutline else Icons.Outlined.Notifications,
+                    contentDescription = null,
+                    tint = iconTint,
+                    modifier = Modifier.size(14.dp),
+                )
+            }
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = if (isError) L("告警", "Alert") else L("通知", "Notification"),
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = if (isError) colors.unreadRed else colors.inkTertiary,
+                )
+                Text(
+                    text = title,
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.inkPrimary,
+                    lineHeight = 18.sp,
+                )
+            }
+            if (copyPayload.isNotEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .iosPressClickable {
+                            LeverHaptics.light(view)
+                            onCopy(copyPayload)
+                        }
+                        .padding(horizontal = 6.dp, vertical = 4.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.ContentCopy,
+                        contentDescription = L("复制", "Copy"),
+                        tint = colors.inkTertiary,
+                        modifier = Modifier.size(14.dp),
+                    )
+                }
+            }
+        }
+
+        if (body.isNotEmpty()) {
+            if (expanded || !isLong) {
+                SelectionContainer {
+                    Text(
+                        text = body,
+                        fontSize = 13.sp,
+                        lineHeight = 19.sp,
+                        color = colors.inkSecondary,
+                    )
+                }
+            } else {
+                Text(
+                    text = body,
+                    fontSize = 13.sp,
+                    lineHeight = 19.sp,
+                    color = colors.inkSecondary,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .iosPressClickable {
+                            LeverHaptics.light(view)
+                            expanded = true
+                        },
+                )
+            }
+
+            if (isLong) {
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .iosPressClickable {
+                            LeverHaptics.light(view)
+                            expanded = !expanded
+                        }
+                        .padding(vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(
+                        text = if (expanded) L("收起", "Collapse") else L("展开全文", "Show full"),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = colors.inkSecondary,
+                    )
+                    Icon(
+                        imageVector = if (expanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                        contentDescription = null,
+                        tint = colors.inkTertiary,
+                        modifier = Modifier.size(15.dp),
+                    )
+                }
+            }
         }
     }
 }

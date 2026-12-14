@@ -337,6 +337,7 @@ data class AutomationInput(
     val memoryReview: String? = null,
     val memoryEnabled: Boolean? = null,
     val sessionBound: Boolean? = null,
+    val deliverToChannel: Boolean? = null,
     val workItem: Boolean? = null,
     val quiet: Boolean? = null,
 )
@@ -368,6 +369,7 @@ data class Automation(
     val memoryReview: String? = null,
     val memoryEnabled: Boolean? = null,
     val sessionBound: Boolean? = null,
+    val deliverToChannel: Boolean? = null,
     val workItem: Boolean? = null,
     val quiet: Boolean? = null,
     val enabled: Boolean = false,
@@ -403,6 +405,7 @@ data class Automation(
         memoryReview = memoryReview,
         memoryEnabled = memoryEnabled,
         sessionBound = sessionBound,
+        deliverToChannel = deliverToChannel,
         workItem = workItem,
         quiet = quiet,
     )

@@ -4,6 +4,8 @@ import android.util.Base64
 import app.lever.mobile.core.LeverBridge
 import app.lever.mobile.i18n.L
 import app.lever.mobile.model.LeverJson
+import app.lever.mobile.model.MessageReference
+import app.lever.mobile.model.TerminalSnippet
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -45,9 +47,25 @@ data class RemoteTerminalSummary(
     val rows: Int = 24,
     val status: String = "running",
     val exitCode: Int? = null,
+    val lastCommand: String? = null,
+    val lastExitCode: Int? = null,
     val viewerCount: Int = 0,
     val createdAt: String = "",
     val updatedAt: String = "",
+)
+
+@Serializable
+data class RemoteTerminalSnapshot(
+    val terminalId: String = "",
+    val cwd: String? = null,
+    val status: String = "running",
+    val command: String? = null,
+    val exitCode: Int? = null,
+    val text: String = "",
+    val lines: Int = 0,
+    val truncated: Boolean? = null,
+    val altScreen: Boolean? = null,
+    val sensitiveHint: Boolean? = null,
 )
 
 enum class RemoteTerminalMode(val wireValue: String) {
@@ -568,6 +586,80 @@ class RemoteTerminalClient {
         }.getOrElse { emptyList() }
         _uiState.value = _uiState.value.copy(terminals = list)
         return list
+    }
+
+    suspend fun fetchSnapshot(lines: Int = 80): Result<RemoteTerminalSnapshot> = withContext(Dispatchers.IO) {
+        if (deviceId.isEmpty() || agentId.isEmpty() || terminalId.isEmpty()) {
+            return@withContext Result.failure(IllegalStateException(L("终端未连接", "Terminal is not connected")))
+        }
+        val encodedId = URLEncoder.encode(terminalId, "UTF-8")
+        val clamped = lines.coerceIn(1, 400)
+        val params = mutableListOf("lines=$clamped")
+        val sid = sessionId
+        if (!sid.isNullOrEmpty()) {
+            params.add("sessionId=${URLEncoder.encode(sid, "UTF-8")}")
+        }
+        val path = "/api/nodes/$deviceId/agents/$agentId/terminals/$encodedId/snapshot?${params.joinToString("&")}"
+        runCatching {
+            LeverBridge.request<RemoteTerminalSnapshot>("GET", path)
+        }
+    }
+
+    fun buildTerminalReference(snapshot: RemoteTerminalSnapshot): MessageReference? {
+        val cleaned = normalizeSnippetText(snapshot.text)
+        if (cleaned.isEmpty()) return null
+        val (clipped, wasClipped) = clipTailUtf8(cleaned, 16 * 1024)
+        val lines = clipped.split('\n').size
+        val cmd = snapshot.command?.trim()?.takeIf { it.isNotEmpty() }
+        val exitCode = snapshot.exitCode
+        val label = when {
+            cmd != null -> {
+                val shortCmd = if (cmd.length > 30) cmd.take(29) + "…" else cmd
+                if (exitCode != null && exitCode != 0) "$shortCmd · exit $exitCode"
+                else "$shortCmd · ${L("$lines 行", "$lines lines")}"
+            }
+            else -> {
+                val dir = snapshot.cwd?.trimEnd('/', '\\')?.substringAfterLast('/')?.substringAfterLast('\\')?.takeIf { it.isNotEmpty() }
+                val head = dir ?: L("终端", "Terminal")
+                if (exitCode != null && exitCode != 0) "$head · exit $exitCode"
+                else "$head · ${L("$lines 行", "$lines lines")}"
+            }
+        }
+        val snippet = TerminalSnippet(
+            terminalId = snapshot.terminalId.ifEmpty { terminalId },
+            cwd = snapshot.cwd?.takeIf { it.isNotEmpty() },
+            command = cmd,
+            exitCode = exitCode,
+            text = clipped,
+            lines = lines,
+            truncated = if (snapshot.truncated == true || wasClipped) true else null,
+            sensitiveHint = if (snapshot.sensitiveHint == true) true else null,
+        )
+        return MessageReference(
+            kind = "terminalOutput",
+            name = label,
+            path = "",
+            description = snapshot.cwd,
+            terminal = snippet,
+        )
+    }
+
+    private fun normalizeSnippetText(raw: String): String {
+        val unified = raw.replace("\r\n", "\n").replace('\r', '\n')
+        val lines = unified.split('\n').map { it.trimEnd(' ', '\t') }.toMutableList()
+        while (lines.isNotEmpty() && lines.first().isEmpty()) lines.removeAt(0)
+        while (lines.isNotEmpty() && lines.last().isEmpty()) lines.removeAt(lines.lastIndex)
+        return lines.joinToString("\n")
+    }
+
+    private fun clipTailUtf8(text: String, maxBytes: Int): Pair<String, Boolean> {
+        val bytes = text.toByteArray(StandardCharsets.UTF_8)
+        if (bytes.size <= maxBytes) return text to false
+        var start = bytes.size - maxBytes
+        while (start < bytes.size && (bytes[start].toInt() and 0xC0) == 0x80) {
+            start += 1
+        }
+        return String(bytes, start, bytes.size - start, StandardCharsets.UTF_8) to true
     }
 
     private fun buildAgentTerminalPath(leaf: String): String {

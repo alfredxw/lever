@@ -24,8 +24,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -36,6 +38,7 @@ import app.lever.mobile.model.*
 import app.lever.mobile.store.LeverStore
 import app.lever.mobile.theme.LeverHaptics
 import app.lever.mobile.theme.LeverTheme
+import app.lever.mobile.theme.MonoCodeFamily
 import app.lever.mobile.theme.iosPressClickable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -91,12 +94,14 @@ fun ComposerBar(
         text: String,
         composeNewTopic: Boolean,
         attachments: List<AttachmentRef>,
+        references: List<MessageReference>,
         selection: ModelSelection?,
     ) -> Unit,
     onSendWithDelivery: ((
         text: String,
         composeNewTopic: Boolean,
         attachments: List<AttachmentRef>,
+        references: List<MessageReference>,
         selection: ModelSelection?,
         delivery: String?,
         steerRunId: String?,
@@ -105,6 +110,7 @@ fun ComposerBar(
 ) {
     val colors = LeverTheme.colors
     val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
     val view = LocalView.current
     val scope = rememberCoroutineScope()
     val focusRequester = remember { FocusRequester() }
@@ -141,10 +147,19 @@ fun ComposerBar(
     var attachments by remember(draftKey) {
         mutableStateOf(initialDraft?.attachments.orEmpty().map { it.uploaded })
     }
+    var references by remember(draftKey) {
+        mutableStateOf(initialDraft?.references.orEmpty())
+    }
+    var previewTerminalRef by remember { mutableStateOf<MessageReference?>(null) }
     LaunchedEffect(draftKey, initialDraft?.updatedAt) {
-        if (text.isEmpty() && attachments.isEmpty() && initialDraft != null && initialDraft.hasInput) {
-            text = initialDraft.text
-            attachments = initialDraft.attachments.map { it.uploaded }
+        if (initialDraft != null && initialDraft.hasInput) {
+            if (text.isEmpty() && attachments.isEmpty() && references.isEmpty()) {
+                text = initialDraft.text
+                attachments = initialDraft.attachments.map { it.uploaded }
+            }
+            if (initialDraft.references != references && initialDraft.references.isNotEmpty()) {
+                references = initialDraft.references
+            }
         }
     }
     var pendingUploads by remember(draftKey) { mutableStateOf<List<PendingUploadItem>>(emptyList()) }
@@ -181,12 +196,18 @@ fun ComposerBar(
     var preferSteer by remember(draftKey, activeRun?.id) { mutableStateOf(activeRun?.canSteer == true) }
     var showModelSheet by remember { mutableStateOf(false) }
 
-    fun persistDraftNow(nextText: String = text, nextNewTopic: Boolean = composeNewTopic, nextAtts: List<AttachmentRef> = attachments) {
+    fun persistDraftNow(
+        nextText: String = text,
+        nextNewTopic: Boolean = composeNewTopic,
+        nextAtts: List<AttachmentRef> = attachments,
+        nextRefs: List<MessageReference> = references,
+    ) {
         store.saveDraft(
             draftKey,
             ComposerDraft(
                 text = nextText,
                 composeNewTopic = nextNewTopic,
+                references = nextRefs,
                 attachments = nextAtts.map { PersistedDraftAttachment(it.id, it.name, it.isImage, it) },
             ),
         )
@@ -397,8 +418,8 @@ fun ComposerBar(
             }
         }
 
-        // Uploaded & Pending Attachments Strip
-        if (attachments.isNotEmpty() || pendingUploads.isNotEmpty()) {
+        // Uploaded, Pending Attachments & Reference Chips Strip
+        if (attachments.isNotEmpty() || pendingUploads.isNotEmpty() || references.isNotEmpty()) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -406,6 +427,56 @@ fun ComposerBar(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                references.forEach { ref ->
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(colors.surface)
+                            .border(0.5.dp, colors.hairline, RoundedCornerShape(10.dp))
+                            .iosPressClickable {
+                                if (ref.kind == "terminalOutput" && ref.terminal != null) {
+                                    previewTerminalRef = ref
+                                }
+                            }
+                            .padding(horizontal = 8.dp, vertical = 5.dp),
+                    ) {
+                        Icon(
+                            imageVector = if (ref.kind == "terminalOutput") Icons.Outlined.Terminal else Icons.Outlined.AlternateEmail,
+                            contentDescription = null,
+                            tint = colors.inkSecondary,
+                            modifier = Modifier.size(13.dp),
+                        )
+                        Text(
+                            text = if (ref.kind == "terminalOutput") ref.name else "@${ref.name}",
+                            fontSize = 12.sp,
+                            color = colors.inkPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.widthIn(max = 140.dp),
+                        )
+                        if (ref.terminal?.sensitiveHint == true) {
+                            Icon(
+                                imageVector = Icons.Outlined.WarningAmber,
+                                contentDescription = L("可能包含敏感凭据", "May contain credentials"),
+                                tint = colors.approvalAmber,
+                                modifier = Modifier.size(13.dp),
+                            )
+                        }
+                        Icon(
+                            Icons.Outlined.Close,
+                            contentDescription = L("移除", "Remove"),
+                            tint = colors.inkTertiary,
+                            modifier = Modifier
+                                .size(14.dp)
+                                .iosPressClickable {
+                                    references = references.filterNot { it.stableId == ref.stableId }
+                                    persistDraftNow(nextRefs = references)
+                                },
+                        )
+                    }
+                }
                 attachments.forEach { att ->
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -783,7 +854,7 @@ fun ComposerBar(
 
                 Spacer(Modifier.width(8.dp))
 
-                val canSend = (text.trim().isNotEmpty() || attachments.isNotEmpty() || quotedMessage != null) && !hasActiveUpload
+                val canSend = (text.trim().isNotEmpty() || attachments.isNotEmpty() || references.isNotEmpty() || quotedMessage != null) && !hasActiveUpload
                 if (!canSend && !hasActiveUpload && activeRun != null && onStopActiveRun != null) {
                     Box(
                         contentAlignment = Alignment.Center,
@@ -816,8 +887,10 @@ fun ComposerBar(
                                 )
                                 val payloadText = text
                                 val payloadAtts = attachments
+                                val payloadRefs = references
                                 text = ""
                                 attachments = emptyList()
+                                references = emptyList()
                                 store.saveDraft(draftKey, ComposerDraft(composeNewTopic = composeNewTopic))
                                 val useFollowUp = activeRun != null &&
                                     !(isChatComposer && composeNewTopic) &&
@@ -830,9 +903,9 @@ fun ComposerBar(
                                         else -> "queue"
                                     }
                                     val steerId = if (delivery == "steer") activeRun?.id else null
-                                    onSendWithDelivery(payloadText, composeNewTopic, payloadAtts, sel, delivery, steerId)
+                                    onSendWithDelivery(payloadText, composeNewTopic, payloadAtts, payloadRefs, sel, delivery, steerId)
                                 } else {
-                                    onSend(payloadText, composeNewTopic, payloadAtts, sel)
+                                    onSend(payloadText, composeNewTopic, payloadAtts, payloadRefs, sel)
                                 }
                             },
                     ) {
@@ -846,6 +919,78 @@ fun ComposerBar(
                 }
             }
         }
+    }
+
+    if (previewTerminalRef?.terminal != null) {
+        val ref = previewTerminalRef!!
+        val snippet = ref.terminal!!
+        AlertDialog(
+            onDismissRequest = { previewTerminalRef = null },
+            containerColor = colors.surface,
+            title = {
+                Text(
+                    text = snippet.command ?: ref.name,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.inkPrimary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (!snippet.cwd.isNullOrEmpty()) {
+                        Text(
+                            text = snippet.cwd,
+                            fontSize = 11.sp,
+                            fontFamily = MonoCodeFamily,
+                            color = colors.inkSecondary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    if (snippet.sensitiveHint == true) {
+                        Text(
+                            text = L("捕获内容中可能包含令牌或密钥，发送前请确认；关闭后可点击胶囊上的 × 移除。", "Captured output may include a token or secret. Review before sending, or tap × on the chip to remove it."),
+                            fontSize = 11.5.sp,
+                            color = colors.approvalAmber,
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 260.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(colors.canvas)
+                            .border(0.5.dp, colors.hairline, RoundedCornerShape(10.dp))
+                            .verticalScroll(rememberScrollState())
+                            .padding(10.dp),
+                    ) {
+                        Text(
+                            text = snippet.text,
+                            fontSize = 11.5.sp,
+                            fontFamily = MonoCodeFamily,
+                            color = colors.inkPrimary,
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { previewTerminalRef = null }) {
+                    Text(L("关闭", "Close"), color = colors.inkPrimary)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        clipboard.setText(AnnotatedString(snippet.text))
+                        previewTerminalRef = null
+                    },
+                ) {
+                    Text(L("复制", "Copy"), color = colors.inkSecondary)
+                }
+            },
+        )
     }
 
     if (showModelSheet) {

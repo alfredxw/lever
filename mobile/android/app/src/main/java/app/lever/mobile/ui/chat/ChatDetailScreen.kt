@@ -46,7 +46,7 @@ fun ChatDetailScreen(
         primaryRootId: String?,
         destination: InitialWorkspaceDestination?,
     ) -> Unit,
-    onOpenTerminal: (device: DeviceInfo, agentId: String, sessionId: String?) -> Unit,
+    onOpenTerminal: (device: DeviceInfo, agentId: String, sessionId: String?, draftKey: String) -> Unit,
     onOpenAgentProfile: (device: DeviceInfo, agent: ArchiveRecord) -> Unit,
 ) {
     val colors = LeverTheme.colors
@@ -110,7 +110,6 @@ fun ChatDetailScreen(
             isSyncing = isLoading || state.isSyncing,
             device = device,
             showDrawerUnreadDot = state.activeDrawer.activeTopics.any { it.isUnread },
-            isPinned = null,
             onRename = if (canMutatePeer && !route.chatId.isNullOrEmpty()) {
                 { showRenameDialog = true }
             } else {
@@ -129,7 +128,7 @@ fun ChatDetailScreen(
             onOpenTerminal = {
                 val reason = NodeAction.TERMINAL.unavailableReason(device)
                 if (reason != null || device == null) store.showBanner(reason ?: L("无法打开终端", "Unable to open terminal"))
-                else onOpenTerminal(device, route.agentId, timeline.mainSession?.id)
+                else onOpenTerminal(device, route.agentId, timeline.mainSession?.id, draftKey)
             },
         )
 
@@ -200,6 +199,7 @@ fun ChatDetailScreen(
                                     loadedSteps = state.runStepsByKey[stepKey],
                                     isLoadingSteps = stepKey in state.loadingRunStepsKeys,
                                     store = store,
+                                    highlightedNoticeId = state.highlightedNoticeId,
                                     onOpenChanges = { changesRun = it },
                                     onOpenCreatedTopic = { ref ->
                                         val targetCid = ref.chatId.ifBlank { route.chatId.orEmpty() }
@@ -391,7 +391,7 @@ fun ChatDetailScreen(
             defaultPermission = timeline.mainPermission ?: agent?.permission,
             activeRun = timeline.mainActiveRun,
             store = store,
-            onSend = { text, newTopic, attachments, selection ->
+            onSend = { text, newTopic, attachments, references, selection ->
                 scope.launch { anchor.scrollToBottom(animated = true) }
                 val activeSentEdit = editingSentRun
                 val activeQuote = quotedMessage
@@ -405,12 +405,13 @@ fun ChatDetailScreen(
                     mode = if (activeSentEdit != null) SendTargetMode.Main else if (newTopic) SendTargetMode.NewTopic else SendTargetMode.Main,
                     text = text,
                     attachments = attachments,
+                    references = references,
                     quote = activeQuote,
                     selection = selection,
                     replaceRunId = activeSentEdit?.id,
                 )
             },
-            onSendWithDelivery = { text, newTopic, attachments, selection, delivery, steerRunId ->
+            onSendWithDelivery = { text, newTopic, attachments, references, selection, delivery, steerRunId ->
                 scope.launch { anchor.scrollToBottom(animated = true) }
                 val activeSentEdit = editingSentRun
                 val activeQuote = quotedMessage
@@ -424,6 +425,7 @@ fun ChatDetailScreen(
                     mode = if (activeSentEdit != null) SendTargetMode.Main else if (newTopic) SendTargetMode.NewTopic else SendTargetMode.Main,
                     text = text,
                     attachments = attachments,
+                    references = references,
                     quote = activeQuote,
                     selection = selection,
                     delivery = if (activeSentEdit != null) null else delivery,
@@ -523,10 +525,7 @@ fun ConversationTopBar(
     isSyncing: Boolean,
     device: DeviceInfo?,
     showDrawerUnreadDot: Boolean,
-    isPinned: Boolean?,
     onRename: (() -> Unit)? = null,
-    onTogglePin: (() -> Unit)? = null,
-    onPinEvidence: (() -> Unit)? = null,
     onBack: () -> Unit,
     onOpenDrawer: () -> Unit,
     onOpenWorkspace: () -> Unit,
@@ -620,63 +619,25 @@ fun ConversationTopBar(
             }
         }
 
-        if (onPinEvidence != null) {
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .size(38.dp)
-                    .clip(CircleShape)
-                    .background(colors.surface)
-                    .border(0.5.dp, colors.hairline, CircleShape)
-                    .iosPressClickable { onPinEvidence() },
-            ) {
-                Icon(
-                    Icons.Outlined.BookmarkBorder,
-                    contentDescription = L("钉选状态或链接", "Pin status or link"),
-                    tint = colors.inkSecondary,
-                    modifier = Modifier.size(17.dp),
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .size(38.dp)
+                .clip(CircleShape)
+                .background(colors.surface)
+                .border(0.5.dp, colors.hairline, CircleShape)
+                .iosPressClickable { onOpenDrawer() },
+        ) {
+            Icon(Icons.AutoMirrored.Outlined.ViewSidebar, contentDescription = L("话题侧栏", "Topics drawer"), tint = colors.inkPrimary, modifier = Modifier.size(18.dp))
+            if (showDrawerUnreadDot) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(top = 6.dp, end = 6.dp)
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(colors.unreadRed),
                 )
-            }
-        }
-
-        if (isPinned != null && onTogglePin != null) {
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .size(38.dp)
-                    .clip(CircleShape)
-                    .background(colors.surface)
-                    .border(0.5.dp, colors.hairline, CircleShape)
-                    .iosPressClickable { onTogglePin() },
-            ) {
-                Icon(
-                    Icons.Outlined.PushPin,
-                    contentDescription = L("置顶话题", "Pin topic"),
-                    tint = if (isPinned) colors.inkPrimary else colors.inkTertiary,
-                    modifier = Modifier.size(17.dp),
-                )
-            }
-        } else {
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .size(38.dp)
-                    .clip(CircleShape)
-                    .background(colors.surface)
-                    .border(0.5.dp, colors.hairline, CircleShape)
-                    .iosPressClickable { onOpenDrawer() },
-            ) {
-                Icon(Icons.AutoMirrored.Outlined.ViewSidebar, contentDescription = L("话题侧栏", "Topics drawer"), tint = colors.inkPrimary, modifier = Modifier.size(18.dp))
-                if (showDrawerUnreadDot) {
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .padding(top = 6.dp, end = 6.dp)
-                            .size(7.dp)
-                            .clip(CircleShape)
-                            .background(colors.unreadRed),
-                    )
-                }
             }
         }
     }

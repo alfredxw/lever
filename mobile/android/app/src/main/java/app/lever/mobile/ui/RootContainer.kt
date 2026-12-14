@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -52,6 +53,13 @@ private data class WorkspaceModalState(
     val destination: InitialWorkspaceDestination? = null,
 )
 
+private data class TerminalModalState(
+    val device: DeviceInfo,
+    val agentId: String,
+    val sessionId: String? = null,
+    val draftKey: String? = null,
+)
+
 @Composable
 fun RootContainer(store: LeverStore) {
     val state by store.state.collectAsState()
@@ -62,7 +70,7 @@ fun RootContainer(store: LeverStore) {
     var showCreateAgent by remember { mutableStateOf(false) }
     var duplicateAgentTemplate by remember { mutableStateOf<Pair<String, ArchiveRecord>?>(null) }
     var workspaceModal by remember { mutableStateOf<WorkspaceModalState?>(null) }
-    var terminalTarget by remember { mutableStateOf<Triple<DeviceInfo, String, String?>?>(null) }
+    var terminalTarget by remember { mutableStateOf<TerminalModalState?>(null) }
     var profileModal by remember { mutableStateOf<Pair<DeviceInfo, ArchiveRecord>?>(null) }
     var openedNote by remember { mutableStateOf<Pair<String, String>?>(null) }
     var showAddPairing by remember { mutableStateOf(false) }
@@ -89,12 +97,31 @@ fun RootContainer(store: LeverStore) {
                 )
             }
             terminalTarget != null -> {
-                val (dev, aid, sid) = terminalTarget!!
+                val target = terminalTarget!!
                 TerminalScreen(
-                    deviceId = dev.id,
-                    deviceName = dev.name.ifBlank { dev.id },
-                    agentId = aid,
-                    sessionId = sid,
+                    deviceId = target.device.id,
+                    deviceName = target.device.name.ifBlank { target.device.id },
+                    agentId = target.agentId,
+                    sessionId = target.sessionId,
+                    onSendToChat = target.draftKey?.let { key ->
+                        { ref ->
+                            val existing = store.state.value.composerDrafts[key]
+                                ?: ComposerDraft(composeNewTopic = !key.contains("|topic|"))
+                            val nextRefs = if (existing.references.any { it.stableId == ref.stableId }) {
+                                existing.references
+                            } else {
+                                existing.references + ref
+                            }
+                            store.saveDraft(
+                                key,
+                                existing.copy(
+                                    references = nextRefs,
+                                    updatedAt = System.currentTimeMillis().toDouble(),
+                                ),
+                            )
+                            terminalTarget = null
+                        }
+                    },
                     onClose = { terminalTarget = null },
                 )
             }
@@ -116,7 +143,10 @@ fun RootContainer(store: LeverStore) {
                     onOpenWorkspace = { dev, aid, roots, primaryRootId, dest ->
                         workspaceModal = WorkspaceModalState(dev, aid, roots, primaryRootId, dest)
                     },
-                    onOpenTerminal = { dev, aid, sid -> terminalTarget = Triple(dev, aid, sid) },
+                    onOpenTerminal = { dev, aid, sid, draftKey ->
+                        terminalTarget = TerminalModalState(dev, aid, sid, draftKey)
+                    },
+                    onOpenAgentProfile = { dev, agent -> profileModal = dev to agent },
                 )
             }
             state.activeChatRoute != null -> {
@@ -127,7 +157,9 @@ fun RootContainer(store: LeverStore) {
                     onOpenWorkspace = { dev, aid, roots, primaryRootId, dest ->
                         workspaceModal = WorkspaceModalState(dev, aid, roots, primaryRootId, dest)
                     },
-                    onOpenTerminal = { dev, aid, sid -> terminalTarget = Triple(dev, aid, sid) },
+                    onOpenTerminal = { dev, aid, sid, draftKey ->
+                        terminalTarget = TerminalModalState(dev, aid, sid, draftKey)
+                    },
                     onOpenAgentProfile = { dev, agent -> profileModal = dev to agent },
                 )
             }
@@ -297,7 +329,7 @@ private fun MonochromeTabBar(
                     MainTab.CHATS -> Icons.Outlined.ChatBubbleOutline
                     MainTab.WORKS -> Icons.Outlined.CheckBox
                     MainTab.AUTOMATIONS -> Icons.Outlined.Bolt
-                    MainTab.SETTINGS -> Icons.Outlined.Settings
+                    MainTab.SETTINGS -> if (selected) Icons.Filled.AccountCircle else Icons.Outlined.AccountCircle
                 }
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,

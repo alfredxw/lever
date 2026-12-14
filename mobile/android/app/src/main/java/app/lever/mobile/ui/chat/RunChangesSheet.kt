@@ -56,7 +56,16 @@ fun RunChangesSheet(
             val path = WorkspaceAPI.agentPath(device.id, agentId, "changes", listOf("run" to run.id))
             LeverBridge.request<TurnReviewResponse>("GET", path)
         }.onSuccess { resp ->
-            groups = resp.changes
+            val native = resp.turnDiff
+            groups = if (native != null) {
+                if (native.reported && native.error.isNullOrEmpty()) {
+                    listOf(TurnReviewGroup(root = native.root, available = true, files = native.files))
+                } else {
+                    emptyList()
+                }
+            } else {
+                resp.changes
+            }
         }.onFailure { err ->
             error = err.message ?: L("无法读取变更列表", "Failed to load changes")
         }
@@ -222,7 +231,7 @@ private fun ColumnScope.SingleFileDiffPane(
                 device.id,
                 agentId,
                 "diff",
-                listOf("root" to rootId, "mode" to "working", "path" to file.path, "run" to runId),
+                listOf("root" to rootId, "mode" to "turn", "path" to file.path, "run" to runId),
             )
             LeverBridge.request<WorkspaceDiffResult>("GET", path)
         }.onSuccess { res ->

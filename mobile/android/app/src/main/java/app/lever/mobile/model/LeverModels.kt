@@ -316,6 +316,19 @@ data class TransferProgressEvent(
 
 @Immutable
 @Serializable
+data class TerminalSnippet(
+    val terminalId: String? = null,
+    val cwd: String? = null,
+    val command: String? = null,
+    val exitCode: Int? = null,
+    val text: String,
+    val lines: Int? = null,
+    val truncated: Boolean? = null,
+    val sensitiveHint: Boolean? = null,
+)
+
+@Immutable
+@Serializable
 data class MessageReference(
     val kind: String,
     val name: String,
@@ -328,10 +341,14 @@ data class MessageReference(
     val end: Int? = null,
     val deviceId: String? = null,
     val deviceName: String? = null,
+    val terminal: TerminalSnippet? = null,
 ) {
     val stableId: String
-        get() = if (!deviceId.isNullOrEmpty()) "$kind:$deviceId:${refId ?: path ?: name}"
-        else "$kind:${refId ?: path ?: name}"
+        get() = when {
+            kind == "terminalOutput" -> "$kind:${terminal?.terminalId ?: name}:${terminal?.text?.hashCode() ?: 0}"
+            !deviceId.isNullOrEmpty() -> "$kind:$deviceId:${refId ?: path ?: name}"
+            else -> "$kind:${refId ?: path ?: name}"
+        }
 }
 
 @Immutable
@@ -504,6 +521,13 @@ data class SubagentActivity(
 
 @Immutable
 @Serializable
+data class RunItemImageFile(
+    val path: String = "",
+    val name: String? = null,
+)
+
+@Immutable
+@Serializable
 data class RunItem(
     val id: String = "",
     val kind: String = "",
@@ -515,6 +539,7 @@ data class RunItem(
     val message: RunItemMessage? = null,
     val subagent: SubagentActivity? = null,
     val citations: List<Citation>? = null,
+    val imageFiles: List<RunItemImageFile>? = null,
 ) {
     val isFinalPhase: Boolean
         get() = phase == "final"
@@ -524,6 +549,117 @@ data class RunItem(
 
     val displayAttachments: List<AttachmentRef>
         get() = message?.attachments.orEmpty()
+
+    fun isRetainedCompletedText(continued: Boolean): Boolean {
+        if (kind != "text" || displayText.isBlank()) return false
+        if (continued || isFinalPhase) return true
+        return !isCollapsibleCompletedNarration()
+    }
+
+    fun isCollapsibleCompletedNarration(): Boolean {
+        if (isFinalPhase || !citations.isNullOrEmpty() || !imageFiles.isNullOrEmpty() || displayAttachments.isNotEmpty()) {
+            return false
+        }
+        val trimmed = displayText.trim()
+        if (trimmed.isEmpty()) return true
+        if (trimmed.codePointCount(0, trimmed.length) > SHORT_NARRATION_MAX_RUNES) return false
+        if (trimmed.contains(INLINE_VISUALIZATION_MARKER)) return false
+
+        val normalized = trimmed.replace("\r\n", "\n").replace('\r', '\n')
+        var listItems = 0
+        var sawNonBlank = false
+        var sawBlankAfterNonBlank = false
+        for (rawLine in normalized.split('\n')) {
+            val line = rawLine.trim()
+            if (line.isEmpty()) {
+                if (sawNonBlank) sawBlankAfterNonBlank = true
+                continue
+            }
+            if (sawBlankAfterNonBlank) return false
+            sawNonBlank = true
+
+            if (hasMarkdownImageSyntax(line) ||
+                isMarkdownHeadingLine(line) ||
+                isMarkdownCodeFenceLine(line) ||
+                isMarkdownTableRowLine(line) ||
+                isMarkdownBlockquoteLine(line)
+            ) {
+                return false
+            }
+            if (isMarkdownListItemLine(line)) {
+                listItems += 1
+                if (listItems >= 2) return false
+            }
+        }
+        return true
+    }
+
+    companion object {
+        const val SHORT_NARRATION_MAX_RUNES = 160
+        private const val INLINE_VISUALIZATION_MARKER = "\uE200visualize\uE202"
+
+        private fun hasMarkdownImageSyntax(line: String): Boolean {
+            var rest = line
+            while (true) {
+                val start = rest.indexOf("![")
+                if (start < 0) return false
+                val afterAlt = rest.substring(start + 2)
+                val mid = afterAlt.indexOf("](")
+                if (mid < 0) return false
+                if (afterAlt.indexOf(')', mid + 2) >= 0) return true
+                rest = afterAlt
+            }
+        }
+
+        private fun isMarkdownHeadingLine(line: String): Boolean {
+            var hashes = 0
+            while (hashes < line.length && hashes < 6 && line[hashes] == '#') {
+                hashes++
+            }
+            if (hashes == 0 || hashes >= line.length) return false
+            if (line[hashes] != ' ' && line[hashes] != '\t') return false
+            return line.substring(hashes + 1).isNotBlank()
+        }
+
+        private fun isMarkdownCodeFenceLine(line: String): Boolean {
+            return line.startsWith("```") || line.startsWith("~~~")
+        }
+
+        private fun isMarkdownTableRowLine(line: String): Boolean {
+            if (line.length < 3 || !line.startsWith('|') || !line.endsWith('|')) return false
+            var pipes = 0
+            for (ch in line) {
+                if (ch == '|') {
+                    pipes++
+                    if (pipes >= 3) return true
+                }
+            }
+            return false
+        }
+
+        private fun isMarkdownBlockquoteLine(line: String): Boolean {
+            if (line.length < 2 || line[0] != '>') return false
+            if (line[1] != ' ' && line[1] != '\t') return false
+            return line.substring(2).isNotBlank()
+        }
+
+        private fun isMarkdownListItemLine(line: String): Boolean {
+            if (line.length >= 2 &&
+                (line[0] == '-' || line[0] == '*' || line[0] == '+') &&
+                (line[1] == ' ' || line[1] == '\t')
+            ) {
+                return line.substring(2).isNotBlank()
+            }
+            var digits = 0
+            while (digits < line.length && line[digits] in '0'..'9') {
+                digits++
+            }
+            if (digits == 0 || digits + 1 >= line.length) return false
+            if (line[digits] != '.' && line[digits] != ')') return false
+            if (line[digits + 1] != ' ' && line[digits + 1] != '\t') return false
+            return line.substring(digits + 2).isNotBlank()
+        }
+    }
 }
 
 @Immutable
@@ -1241,6 +1377,7 @@ data class ArchiveRecord(
     val localDelegation: Boolean? = null,
     val createdAgents: List<CreatedAgentRef>? = null,
     val createdTopics: List<CreatedTopicRef>? = null,
+    val notifications: List<PeerScriptNotification>? = null,
     val opening: TopicOpening? = null,
     val handoffFrom: SessionHandoff? = null,
     val delegationReceipts: List<DelegationReceiptSpec>? = null,
@@ -1527,6 +1664,7 @@ data class PushSettings(
     val enabled: Boolean = false,
     val silenceWhenDesktopActive: Boolean? = true,
     val notifyRequests: Boolean? = true,
+    val notifyAlerts: Boolean? = true,
     val notifyResults: Boolean? = true,
     val notifyFailures: Boolean? = true,
     val liveActivityMode: String? = LiveProgressMode.ALWAYS.rawValue,
@@ -1538,6 +1676,7 @@ data class PushSettings(
 data class PushPreferencesRequest(
     val silenceWhenDesktopActive: Boolean? = null,
     val notifyRequests: Boolean? = null,
+    val notifyAlerts: Boolean? = null,
     val notifyResults: Boolean? = null,
     val notifyFailures: Boolean? = null,
     val liveActivityMode: String? = null,
@@ -1658,13 +1797,27 @@ data class CloudVerifyResponse(
     val registered: Boolean = false,
     val isRoot: Boolean = false,
     val endorsed: Boolean = false,
-    val recoveryKey: String? = null,
 )
 
 @Immutable
 @Serializable
-data class CloudRecoverResponse(
-    val recoveryKey: String? = null,
+data class CloudInviteStartResponse(
+    val inviteId: String = "",
+    val qrLink: String = "",
+    val expiresAt: String = "",
+)
+
+@Immutable
+@Serializable
+data class CloudInviteDeviceInfo(
+    val name: String = "",
+)
+
+@Immutable
+@Serializable
+data class CloudInvitePollResponse(
+    val status: String = "",
+    val device: CloudInviteDeviceInfo? = null,
 )
 
 @Immutable
@@ -1982,6 +2135,7 @@ data class PeerHistory(
         val selection: ModelSelection? = null,
         val createdAgents: List<CreatedAgentRef>? = null,
         val createdTopics: List<CreatedTopicRef>? = null,
+        val notifications: List<PeerScriptNotification>? = null,
         val delegationReceipts: List<DelegationReceiptSpec>? = null,
         val quote: MessageQuote? = null,
         val autoRetryAt: String? = null,
@@ -2024,6 +2178,7 @@ data class PeerHistory(
             references = references,
             createdAgents = createdAgents,
             createdTopics = createdTopics,
+            notifications = notifications,
             delegationReceipts = delegationReceipts,
             quote = quote,
             autoRetryAt = autoRetryAt,
@@ -2103,6 +2258,7 @@ data class PeerHistory(
     fun toQueuedRecords(): List<ArchiveRecord> = queuedRuns.orEmpty().map { it.toRecord() }
 }
 
+@Immutable
 @Serializable
 data class PeerScriptNotification(
     val id: String = "",
@@ -2333,7 +2489,7 @@ enum class MainTab {
             CHATS -> L("对话", "Chats")
             WORKS -> L("工作", "Works")
             AUTOMATIONS -> L("自动化", "Automations")
-            SETTINGS -> L("设置", "Settings")
+            SETTINGS -> L("我", "Me")
         }
 }
 

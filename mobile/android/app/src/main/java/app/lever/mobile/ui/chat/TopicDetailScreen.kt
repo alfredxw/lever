@@ -21,6 +21,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -29,6 +30,7 @@ import app.lever.mobile.i18n.L
 import app.lever.mobile.model.*
 import app.lever.mobile.store.LeverStore
 import app.lever.mobile.store.LeverUiState
+import app.lever.mobile.theme.LeverHaptics
 import app.lever.mobile.theme.LeverTheme
 import app.lever.mobile.theme.iosPressClickable
 import kotlinx.coroutines.launch
@@ -46,9 +48,11 @@ fun TopicDetailScreen(
         primaryRootId: String?,
         destination: InitialWorkspaceDestination?,
     ) -> Unit,
-    onOpenTerminal: (device: DeviceInfo, agentId: String, sessionId: String?) -> Unit,
+    onOpenTerminal: (device: DeviceInfo, agentId: String, sessionId: String?, draftKey: String) -> Unit,
+    onOpenAgentProfile: (device: DeviceInfo, agent: ArchiveRecord) -> Unit,
 ) {
     val colors = LeverTheme.colors
+    val view = LocalView.current
     val scope = rememberCoroutineScope()
     val device = store.deviceById(route.deviceId)
     val agent = store.agentRecord(route.deviceId, route.agentId)
@@ -97,6 +101,7 @@ fun TopicDetailScreen(
     var editingSentRun by remember(route.deviceId, route.chatId, route.topicId) { mutableStateOf<ArchiveRecord?>(null) }
     var forwardQuote by remember { mutableStateOf<MessageQuote?>(null) }
     var showRenameDialog by remember { mutableStateOf(false) }
+    var showDrawer by remember { mutableStateOf(false) }
     var isLaunchingNewTopic by remember(route.deviceId, route.chatId, route.topicId) { mutableStateOf(false) }
     val worksState by store.worksStore.state.collectAsState()
     val sessionWatches = remember(worksState.automationsByDevice, route.deviceId, route.topicId) {
@@ -149,25 +154,17 @@ fun TopicDetailScreen(
             title = topic?.title ?: L("话题详情", "Topic"),
             isSyncing = isLoading,
             device = device,
-            showDrawerUnreadDot = false,
-            isPinned = topic?.isPinned ?: false,
+            showDrawerUnreadDot = state.activeDrawer.activeTopics.any { it.isUnread && it.id != route.topicId },
             onRename = if (canMutatePeer) {
                 { showRenameDialog = true }
             } else {
                 null
             },
-            onTogglePin = {
-                if (topic != null) {
-                    store.togglePinTopic(route.deviceId, topic.id, topic.isPinned, topic.pinnedAt)
-                }
-            },
-            onPinEvidence = if (canEditEvidences && evidences.isEmpty()) {
-                { showPinEvidence = true }
-            } else {
-                null
-            },
             onBack = { store.closeTopic() },
-            onOpenDrawer = { store.closeTopic() },
+            onOpenDrawer = {
+                LeverHaptics.light(view)
+                showDrawer = true
+            },
             onOpenWorkspace = {
                 val reason = NodeAction.WORKSPACE.unavailableReason(device)
                 if (reason != null || device == null) store.showBanner(reason ?: L("无法打开工作区", "Unable to open workspace"))
@@ -176,7 +173,7 @@ fun TopicDetailScreen(
             onOpenTerminal = {
                 val reason = NodeAction.TERMINAL.unavailableReason(device)
                 if (reason != null || device == null) store.showBanner(reason ?: L("无法打开终端", "Unable to open terminal"))
-                else onOpenTerminal(device, route.agentId, route.topicId)
+                else onOpenTerminal(device, route.agentId, route.topicId, activeDraftKey)
             },
         )
 
@@ -285,7 +282,7 @@ fun TopicDetailScreen(
                                             )
                                             TextButton(
                                                 onClick = {
-                                                    store.refreshTopic(route.deviceId, route.chatId, route.isPrivate, route.topicId, showLoading = true)
+                                                    store.retryTopic(route.deviceId, route.chatId, route.isPrivate, route.topicId)
                                                 },
                                                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                                             ) {
@@ -423,7 +420,7 @@ fun TopicDetailScreen(
                                                 .clip(CircleShape)
                                                 .background(colors.inkPrimary)
                                                 .iosPressClickable {
-                                                    store.refreshTopic(route.deviceId, route.chatId, route.isPrivate, route.topicId, showLoading = true)
+                                                    store.retryTopic(route.deviceId, route.chatId, route.isPrivate, route.topicId)
                                                 }
                                                 .padding(horizontal = 18.dp, vertical = 7.dp),
                                         )
@@ -499,6 +496,7 @@ fun TopicDetailScreen(
                         loadedSteps = state.runStepsByKey[stepKey],
                         isLoadingSteps = stepKey in state.loadingRunStepsKeys,
                         store = store,
+                        highlightedNoticeId = state.highlightedNoticeId,
                         onOpenChanges = { changesRun = it },
                         onOpenCreatedTopic = { ref ->
                             val targetCid = ref.chatId.ifBlank { route.chatId }
@@ -638,7 +636,7 @@ fun TopicDetailScreen(
             defaultPermission = if (isLaunchingNewTopic) agent?.permission else (topic?.permission ?: agent?.permission),
             activeRun = if (isLaunchingNewTopic) null else topic?.activeRun,
             store = store,
-            onSend = { text, _, attachments, selection ->
+            onSend = { text, _, attachments, references, selection ->
                 val activeSentEdit = editingSentRun
                 val activeQuote = quotedMessage
                 editingSentRun = null
@@ -653,6 +651,7 @@ fun TopicDetailScreen(
                         mode = SendTargetMode.TopicReply(route.topicId),
                         text = text,
                         attachments = attachments,
+                        references = references,
                         quote = activeQuote,
                         selection = selection,
                         replaceRunId = activeSentEdit.id,
@@ -670,6 +669,7 @@ fun TopicDetailScreen(
                         mode = SendTargetMode.NewTopic,
                         text = text,
                         attachments = attachments,
+                        references = references,
                         quote = activeQuote,
                         selection = selection,
                         onSent = { createdChatId, createdTopicId ->
@@ -699,6 +699,7 @@ fun TopicDetailScreen(
                                 ComposerDraft(
                                     text = text,
                                     composeNewTopic = true,
+                                    references = references,
                                     attachments = attachments.map { PersistedDraftAttachment(it.id, it.name, it.isImage, it) },
                                 ),
                             )
@@ -714,12 +715,13 @@ fun TopicDetailScreen(
                         mode = SendTargetMode.TopicReply(route.topicId),
                         text = text,
                         attachments = attachments,
+                        references = references,
                         quote = activeQuote,
                         selection = selection,
                     )
                 }
             },
-            onSendWithDelivery = { text, _, attachments, selection, delivery, steerRunId ->
+            onSendWithDelivery = { text, _, attachments, references, selection, delivery, steerRunId ->
                 val activeSentEdit = editingSentRun
                 val activeQuote = quotedMessage
                 editingSentRun = null
@@ -734,6 +736,7 @@ fun TopicDetailScreen(
                         mode = SendTargetMode.TopicReply(route.topicId),
                         text = text,
                         attachments = attachments,
+                        references = references,
                         quote = activeQuote,
                         selection = selection,
                         replaceRunId = activeSentEdit.id,
@@ -751,6 +754,7 @@ fun TopicDetailScreen(
                         mode = SendTargetMode.NewTopic,
                         text = text,
                         attachments = attachments,
+                        references = references,
                         quote = activeQuote,
                         selection = selection,
                         onSent = { createdChatId, createdTopicId ->
@@ -780,6 +784,7 @@ fun TopicDetailScreen(
                                 ComposerDraft(
                                     text = text,
                                     composeNewTopic = true,
+                                    references = references,
                                     attachments = attachments.map { PersistedDraftAttachment(it.id, it.name, it.isImage, it) },
                                 ),
                             )
@@ -795,6 +800,7 @@ fun TopicDetailScreen(
                         mode = SendTargetMode.TopicReply(route.topicId),
                         text = text,
                         attachments = attachments,
+                        references = references,
                         quote = activeQuote,
                         selection = selection,
                         delivery = delivery,
@@ -852,6 +858,60 @@ fun TopicDetailScreen(
                     sessionId = route.topicId,
                     evidenceKey = item.key,
                 )
+            },
+        )
+    }
+
+    if (showDrawer) {
+        AgentDrawerSheet(
+            device = device,
+            agentId = route.agentId,
+            agentName = agentName,
+            currentChatId = route.chatId,
+            currentTopicId = route.topicId,
+            isCurrentTopicPinned = topic?.isPinned == true,
+            currentTopicEvidenceCount = evidences.size,
+            onToggleCurrentTopicPin = if (topic != null) {
+                {
+                    store.togglePinTopic(route.deviceId, topic.id, topic.isPinned, topic.pinnedAt)
+                }
+            } else {
+                null
+            },
+            onPinCurrentTopicEvidence = if (canEditEvidences) {
+                {
+                    showDrawer = false
+                    showPinEvidence = true
+                }
+            } else {
+                null
+            },
+            drawer = state.activeDrawer,
+            store = store,
+            onDismiss = { showDrawer = false },
+            onSelectChat = { newChatId ->
+                store.openChat(ChatRoute(route.deviceId, route.agentId, newChatId, route.isPrivate))
+            },
+            onSelectTopic = { topicItem ->
+                if (topicItem.id == route.topicId && topicItem.chatId == route.chatId && topicItem.isPrivate == route.isPrivate) {
+                    return@AgentDrawerSheet
+                }
+                if (topicItem.chatId.isEmpty() || (topicItem.chatId == route.chatId && topicItem.isPrivate == route.isPrivate)) {
+                    store.openTopic(route.copy(topicId = topicItem.id))
+                } else {
+                    store.openChat(
+                        ChatRoute(
+                            deviceId = route.deviceId,
+                            agentId = route.agentId,
+                            chatId = topicItem.chatId,
+                            isPrivate = topicItem.isPrivate,
+                            initialTopicId = topicItem.id,
+                        ),
+                    )
+                }
+            },
+            onOpenAgentProfile = {
+                if (device != null && agent != null) onOpenAgentProfile(device, agent)
             },
         )
     }

@@ -511,6 +511,22 @@ class LeverCoreLogicTest {
         val record = peerRun.toRecord()
         assertEquals(true, record.continued)
         assertEquals("final", record.items?.last()?.phase)
+
+        // Short unstructured pre-tool narration collapses; substantive prose stays retained.
+        val shortProgress = RunItem(id = "n1", kind = "text", text = "已完成数据抓取，接下来生成日报。")
+        val structuredReport = RunItem(id = "r1", kind = "text", text = "### 投资趋势日报\n\n1. 结论一\n2. 结论二")
+        val longPlain = RunItem(id = "r2", kind = "text", text = "步".repeat(RunItem.SHORT_NARRATION_MAX_RUNES + 1))
+        val imageNote = RunItem(
+            id = "r3",
+            kind = "text",
+            text = "附图如下。",
+            imageFiles = listOf(RunItemImageFile(path = "/tmp/a.png", name = "a.png")),
+        )
+        assertFalse(shortProgress.isRetainedCompletedText(continued = false))
+        assertTrue(shortProgress.isRetainedCompletedText(continued = true))
+        assertTrue(structuredReport.isRetainedCompletedText(continued = false))
+        assertTrue(longPlain.isRetainedCompletedText(continued = false))
+        assertTrue(imageNote.isRetainedCompletedText(continued = false))
     }
 
     @Test
@@ -782,5 +798,52 @@ class LeverCoreLogicTest {
         assertTrue(editJson.contains("\"delegationPolicy\":\"selected\""))
         assertTrue(editJson.contains("\"maxDelegationDepth\":2"))
         assertTrue(editJson.contains("\"delegationWaitMode\":\"auto\""))
+    }
+
+    @Test
+    fun decodesRunNotificationsAndPushNotifyAlerts() {
+        val runJson = """
+            {
+              "id": "run-notify-1",
+              "agentId": "ag-1",
+              "chatId": "chat-1",
+              "sessionId": "sess-1",
+              "status": "completed",
+              "notifications": [
+                {
+                  "id": "n-1",
+                  "title": "Oncall 群草稿",
+                  "body": "(AI代回) 建议先排查主库同步延迟",
+                  "severity": "info",
+                  "createdAt": "2026-12-14T12:27:00Z"
+                }
+              ]
+            }
+        """.trimIndent()
+        val peerRun = LeverJson.decodeFromString(PeerHistory.Run.serializer(), runJson)
+        val record = peerRun.toRecord()
+        assertEquals(1, record.notifications?.size)
+        assertEquals("n-1", record.notifications?.first()?.id)
+        assertEquals("Oncall 群草稿", record.notifications?.first()?.title)
+        assertEquals("(AI代回) 建议先排查主库同步延迟", record.notifications?.first()?.body)
+
+        val legacyPush = LeverJson.decodeFromString(
+            PushSettings.serializer(),
+            """{"available":true,"enabled":true,"notifyRequests":true,"notifyResults":false,"notifyFailures":true}""",
+        )
+        assertEquals(true, legacyPush.notifyAlerts)
+        assertEquals(false, legacyPush.notifyResults)
+
+        val explicitPush = LeverJson.decodeFromString(
+            PushSettings.serializer(),
+            """{"available":true,"enabled":true,"notifyAlerts":false,"notifyResults":false}""",
+        )
+        assertEquals(false, explicitPush.notifyAlerts)
+
+        val patchJson = LeverJson.encodeToString(
+            PushPreferencesRequest.serializer(),
+            PushPreferencesRequest(notifyAlerts = false),
+        )
+        assertTrue(patchJson.contains("\"notifyAlerts\":false"))
     }
 }
