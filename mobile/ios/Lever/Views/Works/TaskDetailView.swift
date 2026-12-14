@@ -221,7 +221,11 @@ struct TaskDetailView: View {
             let src = current.source == "github" ? "GitHub" : (current.source == "lark-todos" ? L("飞书待办", "Lark Tasks") : current.source)
             return current.reference.isEmpty ? src : "\(src) \(current.reference)"
         case "automation": return L("自动化产出", "Automation")
-        default: return current.createdByAgentId != nil ? L("Agent 提议", "Agent Proposal") : L("工作项", "Task")
+        default:
+            if current.createdByAgentId != nil {
+                return current.status == .unconfirmed ? L("Agent 提议", "Agent Proposal") : "Agent"
+            }
+            return L("工作项", "Task")
         }
     }
 

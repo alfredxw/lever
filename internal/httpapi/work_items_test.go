@@ -63,7 +63,8 @@ func TestWorkItemsWithLocalCLIAndUnavailableNotes(t *testing.T) {
 	if err := command(flags, &item); err != nil {
 		t.Fatal(err)
 	}
-	if item.AssigneeAgentID != creator.ID || item.CreatedByAgentID != creator.ID || item.Done || item.Origin != nil {
+	if item.AssigneeAgentID != creator.ID || item.CreatedByAgentID != creator.ID || item.Done || item.Origin != nil ||
+		item.Status != model.IssueStatusTodo || item.BoardStatus != model.IssueBoardStatusTodo {
 		t.Fatalf("unexpected CLI item: %+v", item)
 	}
 	if err := command(flags, &replay); err != nil || replay.ID != item.ID {
@@ -123,11 +124,33 @@ func TestAgentWorkItemRetainsOriginRun(t *testing.T) {
 	}
 	var list []model.Issue
 	f.request("GET", "/tasks/issues", nil, 200, &list)
-	if len(list) != 1 || list[0].CreatedByAgentID != agent.ID || list[0].AssigneeAgentID != agent.ID || list[0].Done {
+	if len(list) != 1 || list[0].CreatedByAgentID != agent.ID || list[0].AssigneeAgentID != agent.ID || list[0].Done ||
+		list[0].Status != model.IssueStatusTodo || list[0].BoardStatus != model.IssueBoardStatusTodo {
 		t.Fatalf("unexpected Agent work items: %+v", list)
 	}
 	if origin := list[0].Origin; origin == nil || origin.ChatID != chat.ID || origin.RunID != run.ID || origin.SessionID != run.SessionID || !origin.Topic {
 		t.Fatalf("unexpected origin: %+v", origin)
+	}
+	// Direct chat can still explicitly request triage plus metadata fields.
+	triageCall := historyCall{Name: "work_item_create", Arguments: map[string]any{
+		"title": "Optional suggestion", "body": "Confirm first", "priority": "high",
+		"project": "lever", "localNote": "Needs sign-off", "status": "triage", "requestKey": "opt-triage",
+	}}
+	_, triageResults, _ := historyTurn(f, chat.ID, "topic", triageCall)
+	if len(triageResults) != 1 || triageResults[0].Error != "" {
+		t.Fatalf("explicit triage work_item_create failed: %+v", triageResults)
+	}
+	f.request("GET", "/tasks/issues", nil, 200, &list)
+	var explicitTriage *model.Issue
+	for i := range list {
+		if list[i].Title == "Optional suggestion" {
+			explicitTriage = &list[i]
+			break
+		}
+	}
+	if explicitTriage == nil || explicitTriage.Status != model.IssueStatusTriage || explicitTriage.BoardStatus != model.IssueBoardStatusTriage ||
+		explicitTriage.Priority != model.WorkItemPriorityHigh || explicitTriage.Project != "lever" || explicitTriage.LocalNote != "Needs sign-off" {
+		t.Fatalf("unexpected explicit triage item: %+v", explicitTriage)
 	}
 	var readOnly model.Run
 	f.request("POST", "/messages", model.SendInput{
@@ -137,8 +160,52 @@ func TestAgentWorkItemRetainsOriginRun(t *testing.T) {
 	}, 200, &readOnly)
 	f.wait(readOnly.ID, "completed")
 	f.request("GET", "/tasks/issues", nil, 200, &list)
-	if len(list) != 1 {
+	if len(list) != 2 {
 		t.Fatal("a read-only execution created a Work Item")
+	}
+
+	// Background automation runs always land proposed work items in triage, even if "status":"todo" is passed.
+	plan := f.createAutomation(model.AutomationInput{
+		Name:         "Scan follow-ups",
+		Prompt:       `[chat-context] [{"name":"work_item_create","arguments":{"title":"Automation proposal","body":"Found in background","status":"todo","requestKey":"auto-prop-1"}}]`,
+		DeliveryMode: "propose",
+		WorkItem:     new(false),
+		Trigger:      model.AutomationTrigger{Kind: "schedule", Schedule: &model.AutomationSchedule{IntervalMinutes: 1440}},
+		Destination:  model.AutomationDestination{Mode: "topic", AgentID: agent.ID},
+	})
+	f.request("POST", "/tasks/automations/"+plan.ID+"/run", map[string]string{"commandId": app.ID()}, 200, nil)
+	autoHistory := f.waitAutomationRuns(plan.ID, 1)
+	autoRun := f.wait(autoHistory[0].Execution.RunID, "completed")
+	f.request("GET", "/tasks/issues", nil, 200, &list)
+	var autoProposal *model.Issue
+	for i := range list {
+		if list[i].Title == "Automation proposal" {
+			autoProposal = &list[i]
+			break
+		}
+	}
+	if autoProposal == nil || autoProposal.Status != model.IssueStatusTriage || autoProposal.BoardStatus != model.IssueBoardStatusTriage ||
+		autoProposal.Origin == nil || autoProposal.Origin.RunID != autoRun.ID {
+		t.Fatalf("expected background automation work item in triage, got: %+v", autoProposal)
+	}
+
+	// Direct user follow-up inside that automation Topic creates a confirmed To-do work item.
+	var followUp model.Run
+	f.request("POST", "/messages", model.SendInput{
+		CommandID: app.ID(), ChatID: autoRun.ChatID, Operation: "topic", SessionID: autoRun.SessionID,
+		Text: `[chat-context] [{"name":"work_item_create","arguments":{"title":"Direct follow-up item","requestKey":"direct-followup-1"}}]`,
+	}, 200, &followUp)
+	f.wait(followUp.ID, "completed")
+	f.request("GET", "/tasks/issues", nil, 200, &list)
+	var directFollowUp *model.Issue
+	for i := range list {
+		if list[i].Title == "Direct follow-up item" {
+			directFollowUp = &list[i]
+			break
+		}
+	}
+	if directFollowUp == nil || directFollowUp.Status != model.IssueStatusTodo || directFollowUp.BoardStatus != model.IssueBoardStatusTodo {
+		t.Fatalf("expected direct user follow-up work item in todo, got: %+v", directFollowUp)
 	}
 }
 

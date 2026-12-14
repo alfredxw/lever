@@ -626,9 +626,41 @@ ON CONFLICT(id) DO UPDATE SET
 	return getIssue(ctx, tx, taskID, true)
 }
 
+func isAutomationOriginRun(ctx context.Context, q store.Queryer, automationID, parentRunID string) bool {
+	if strings.TrimSpace(automationID) != "" {
+		return true
+	}
+	cur := strings.TrimSpace(parentRunID)
+	for depth := 0; depth < model.MaxDelegationHops && cur != ""; depth++ {
+		if strings.HasPrefix(cur, "remote:") {
+			return false
+		}
+		var autoID, nextParent string
+		err := q.QueryRowContext(ctx, `
+SELECT COALESCE(json_extract(r.data,'$.automationId'),''), COALESCE(json_extract(s.data,'$.parentRunId'),'')
+FROM runs r JOIN sessions s ON s.id = r.session_id
+WHERE r.id = ?`, cur).Scan(&autoID, &nextParent)
+		if err != nil {
+			return false
+		}
+		if strings.TrimSpace(autoID) != "" {
+			return true
+		}
+		if nextParent == cur {
+			break
+		}
+		cur = strings.TrimSpace(nextParent)
+	}
+	return false
+}
+
 func (a *App) CreateAgentIssue(ctx context.Context, agentID string, origin *model.RunLocation, input model.WorkItemInput) (model.Issue, error) {
 	input.Title = strings.TrimSpace(input.Title)
 	input.Body = strings.TrimSpace(input.Body)
+	input.LocalNote = strings.TrimSpace(input.LocalNote)
+	input.Project = strings.TrimSpace(input.Project)
+	input.Priority = model.WorkItemPriority(strings.TrimSpace(string(input.Priority)))
+	input.Status = model.IssueStatus(strings.TrimSpace(string(input.Status)))
 	input.RequestKey = strings.TrimSpace(input.RequestKey)
 	var out model.Issue
 	if err := validateWorkItemTitle(input.Title); err != nil {
@@ -636,6 +668,21 @@ func (a *App) CreateAgentIssue(ctx context.Context, agentID string, origin *mode
 	}
 	if err := validateWorkItemBody(input.Body); err != nil {
 		return out, err
+	}
+	if len(input.LocalNote) > maxIssueLocalNoteBytes || strings.ContainsRune(input.LocalNote, 0) {
+		return out, invalid("Keep the local note within 16 KiB")
+	}
+	if input.Project != "" && !validTaskLabel(input.Project) {
+		return out, invalid("Enter a project name up to 100 characters")
+	}
+	if err := validateWorkItemPriority(input.Priority); err != nil {
+		return out, err
+	}
+	if input.Status == "" {
+		input.Status = model.IssueStatusTodo
+	}
+	if input.Status != model.IssueStatusTriage && input.Status != model.IssueStatusTodo {
+		return out, invalid("New issues must start in Triage or To-do")
 	}
 	if len(input.RequestKey) > 100 || strings.ContainsAny(input.RequestKey, "\r\n\x00") {
 		return out, invalid("Use a request key up to 100 bytes")
@@ -680,10 +727,13 @@ func (a *App) CreateAgentIssue(ctx context.Context, agentID string, origin *mode
 		if _, err := tx.ExecContext(ctx, `
 INSERT INTO issues(
   id, source_kind, origin_run_id, origin_json, dedupe_scope, dedupe_key, input_hash,
-  title, body, summary, status, assignee_agent_id, created_by_agent_id, created_at, updated_at
-) VALUES(?, 'manual', ?, ?, ?, ?, ?, ?, ?, ?, 'triage', ?, ?, ?, ?)`,
+  title, body, summary, local_note, project, status, priority, assignee_agent_id, created_by_agent_id,
+  accepted, created_at, updated_at
+) VALUES(?, 'manual', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			id, originRunID, originJSON, scope, dedupeKey, digest,
-			input.Title, input.Body, summaryOf(input.Body), agentID, agentID, ts, ts,
+			input.Title, input.Body, summaryOf(input.Body), input.LocalNote, input.Project,
+			input.Status, input.Priority, agentID, agentID,
+			boolInt(input.Status != model.IssueStatusTriage), ts, ts,
 		); err != nil {
 			return err
 		}
@@ -715,6 +765,9 @@ func (a *App) CreateAgentIssueCLI(ctx context.Context, authHeader string, input 
 	}
 	if strings.TrimSpace(input.RequestKey) == "" {
 		return model.Issue{}, invalid("A requestKey is required")
+	}
+	if isAutomationOriginRun(ctx, a.Store.ReadDB(), owner.run.AutomationID, owner.session.ParentRunID) {
+		input.Status = model.IssueStatusTriage
 	}
 	origin := model.RunLocation{
 		ChatID: owner.run.ChatID, SessionID: owner.run.SessionID, RunID: owner.run.ID, Topic: owner.session.Kind == "topic",
@@ -905,12 +958,12 @@ func (a *App) CreateIssue(ctx context.Context, input model.IssueCreate) (model.I
 INSERT INTO issues(
   id, source_kind, origin_run_id, origin_json, dedupe_scope, dedupe_key, input_hash,
   title, body, summary, local_note, project, status, priority, assignee_agent_id,
-  due_at, due_date, local_due_override, remind_offsets_json, created_at, updated_at
-) VALUES(?, 'manual', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  due_at, due_date, local_due_override, remind_offsets_json, accepted, created_at, updated_at
+) VALUES(?, 'manual', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			id, originRunID, originJSON, scope, dedupeKey, digest,
 			input.Title, input.Body, summaryOf(input.Body), input.LocalNote, input.Project,
 			status, input.Priority, assignee,
-			dueAt, dueDate, boolInt(dueAt > 0), remindRaw, ts, ts,
+			dueAt, dueDate, boolInt(dueAt > 0), remindRaw, boolInt(status != model.IssueStatusTriage), ts, ts,
 		); err != nil {
 			return err
 		}

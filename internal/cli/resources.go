@@ -599,7 +599,7 @@ func runIssues(args []string, dataDir string, out, errOut io.Writer, legacyAlias
 	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
 		fmt.Fprintf(out, "Usage: lever %s list [--source-kind manual|external|note|automation] [--status <status>] [--agent <id>] [--done=true|false] [--archived=true|false] [flags]\n", cmdName)
 		fmt.Fprintf(out, "       lever %s get --id <id> [flags]\n", cmdName)
-		fmt.Fprintf(out, "       lever %s create [--agent <id>] --title <title> [--body <text>] [--local-note <text>] [--project <name>] [--priority urgent|high|medium|low] [--request-key <key>] [flags]\n", cmdName)
+		fmt.Fprintf(out, "       lever %s create [--agent <id>] --title <title> [--body <text>] [--local-note <text>] [--project <name>] [--priority urgent|high|medium|low] [--status todo|triage] [--request-key <key>] [flags]\n", cmdName)
 		fmt.Fprintf(out, "       lever %s update --id <id> [--title ...] [--body ...] [--local-note ...] [--project ...] [--priority ...] [--assignee ...] [--status ...] [--done=true|false] [--archived=true|false] [flags]\n", cmdName)
 		fmt.Fprintf(out, "       lever %s delete --id <id> [flags]\n", cmdName)
 		fmt.Fprintf(out, "       lever %s dispatch --id <id> --agent <id> [--note <text>] [--mode execute|plan|clarify] [--immediate] [--working-copy <id>] [--provider ...] [--model ...] [--effort ...] [--permission ...] [flags]\n", cmdName)
@@ -673,13 +673,14 @@ func runIssues(args []string, dataDir string, out, errOut io.Writer, legacyAlias
 		flags.SetOutput(errOut)
 		flags.StringVar(&dataDir, "data-dir", dataDir, "Lever data directory (or LEVER_DATA_DIR)")
 		var item model.WorkItemInput
-		var agentID, project, priority, localNote string
+		var agentID, project, priority, localNote, status string
 		flags.StringVar(&agentID, "agent", "", "Agent ID from lever agent list")
 		flags.StringVar(&item.Title, "title", "", "Issue title (required)")
 		flags.StringVar(&item.Body, "body", "", "Description for the issue")
 		flags.StringVar(&localNote, "local-note", "", "Optional local annotation")
 		flags.StringVar(&project, "project", "", "Optional project label")
 		flags.StringVar(&priority, "priority", "", "Optional priority (urgent, high, medium, low)")
+		flags.StringVar(&status, "status", "", "Optional initial status (todo, triage)")
 		flags.StringVar(&item.RequestKey, "request-key", "", "Stable key to reuse when retrying a creation")
 		if err := parseFlags(flags, args[1:]); err != nil {
 			if errors.Is(err, flag.ErrHelp) {
@@ -688,6 +689,10 @@ func runIssues(args []string, dataDir string, out, errOut io.Writer, legacyAlias
 			return err
 		}
 		agentID = strings.TrimSpace(agentID)
+		item.LocalNote = localNote
+		item.Project = project
+		item.Priority = model.WorkItemPriority(strings.TrimSpace(priority))
+		item.Status = model.IssueStatus(strings.TrimSpace(status))
 		if strings.TrimSpace(item.Title) == "" {
 			return errors.New("--title is required")
 		}
@@ -711,7 +716,8 @@ func runIssues(args []string, dataDir string, out, errOut io.Writer, legacyAlias
 			Body:            item.Body,
 			LocalNote:       localNote,
 			Project:         project,
-			Priority:        model.WorkItemPriority(strings.TrimSpace(priority)),
+			Priority:        item.Priority,
+			Status:          item.Status,
 			AssigneeAgentID: agentID,
 			RequestKey:      item.RequestKey,
 		}

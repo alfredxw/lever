@@ -176,15 +176,15 @@ func TestBatchEnqueueTasksPerItemAgentsIsolationAndUndo(t *testing.T) {
 	seedTestAgent(t, db, "ag-web", "Web", "claude", dir)
 
 	// Create two unconfirmed agent-proposed issues and one archived issue.
-	w1, err := a.CreateAgentIssue(ctx, "ag-core", nil, model.WorkItemInput{Title: "Item 1", RequestKey: "k1"})
+	w1, err := a.CreateAgentIssue(ctx, "ag-core", nil, model.WorkItemInput{Title: "Item 1", RequestKey: "k1", Status: model.IssueStatusTriage})
 	if err != nil {
 		t.Fatal(err)
 	}
-	w2, err := a.CreateAgentIssue(ctx, "ag-core", nil, model.WorkItemInput{Title: "Item 2", RequestKey: "k2"})
+	w2, err := a.CreateAgentIssue(ctx, "ag-core", nil, model.WorkItemInput{Title: "Item 2", RequestKey: "k2", Status: model.IssueStatusTriage})
 	if err != nil {
 		t.Fatal(err)
 	}
-	wClosed, err := a.CreateAgentIssue(ctx, "ag-core", nil, model.WorkItemInput{Title: "Closed", RequestKey: "k3"})
+	wClosed, err := a.CreateAgentIssue(ctx, "ag-core", nil, model.WorkItemInput{Title: "Closed", RequestKey: "k3", Status: model.IssueStatusTriage})
 	if err != nil {
 		t.Fatal(err)
 	}

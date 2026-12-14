@@ -303,9 +303,13 @@ const (
 )
 
 type WorkItemInput struct {
-	Title      string `json:"title" jsonschema:"A specific follow-up task title"`
-	Body       string `json:"body,omitempty" jsonschema:"Task details and context for a future execution"`
-	RequestKey string `json:"requestKey,omitempty" jsonschema:"Stable key for this task; reuse the key to retry the same creation"`
+	Title      string           `json:"title" jsonschema:"A specific work item title"`
+	Body       string           `json:"body,omitempty" jsonschema:"Task details and context for a future execution"`
+	LocalNote  string           `json:"localNote,omitempty"`
+	Project    string           `json:"project,omitempty"`
+	Priority   WorkItemPriority `json:"priority,omitempty" tstype:"'' | 'urgent' | 'high' | 'medium' | 'low'"`
+	Status     IssueStatus      `json:"status,omitempty"`
+	RequestKey string           `json:"requestKey,omitempty" jsonschema:"Stable key for this task; reuse the key to retry the same creation"`
 }
 
 type RunLocation struct {

@@ -1,6 +1,6 @@
 ---
 name: lever-cli
-description: Quick reference for scoped `lever` CLI commands available to this Agent: request user action, login/OAuth codes, secrets, or free-text input (`lever ask`, triggering Lever's attention card & notifications), manage recurring session watches (`lever watch`) and run notifications (`lever run notify`/`silence`), read chat context or `@` references, manage `MEMORY.md`, propose Board work items, create a new Agent, or transfer files with paired devices. Use whenever asking the user to sign in, paste an auth code/token/password, confirm a manual step, set up recurring monitoring, or perform any of those Lever workspace actions.
+description: Quick reference for scoped `lever` CLI commands available to this Agent: request user action, login/OAuth codes, secrets, or free-text input (`lever ask`, triggering Lever's attention card & notifications), manage recurring session watches (`lever watch`) and run notifications (`lever run notify`/`silence`), read chat context or `@` references, manage `MEMORY.md`, create Board work items, create a new Agent, or transfer files with paired devices. Use whenever asking the user to sign in, paste an auth code/token/password, confirm a manual step, set up recurring monitoring, or perform any of those Lever workspace actions.
 ---
 
 # Lever Agent CLI
@@ -41,8 +41,8 @@ Whenever you need the user to open a sign-in/OAuth link, paste an authorization 
   `lever memory suggest --action add|replace --text "<single sentence>" [--old "<exact>"] [--reason "<why>"] [--session <id>] [--run <id>]`
 
 ## Board tasks & Agents
-- Propose a follow-up task for the user to confirm in Lever's Board (reuse `--request-key` on retry):
-  `lever issues create --title "<title>" --request-key "<key>" [--body "<details>"]` (alias: `lever work-items create`)
+- Create a work item on Lever's Board (reuse `--request-key` on retry; starts directly in To-do during direct chats—pass `--status triage` only when proposing an unconfirmed suggestion; background automations always land in Triage for user confirmation):
+  `lever issues create --title "<title>" --request-key "<key>" [--body "<details>"] [--priority urgent|high|medium|low] [--project "<name>"] [--local-note "<text>"] [--status todo|triage]` (alias: `lever work-items create`)
 - Mark an assigned Lever task complete **only when this turn includes a `<turn-task>` instruction** (never run in ordinary chats/topics or external tasks):
   `lever task complete`
 - Create a persistent Lever Agent inheriting this conversation's directories and runtime (when asked by the user):

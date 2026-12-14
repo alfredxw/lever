@@ -24,6 +24,24 @@ func (f *fixture) taskIssue(id string) model.Issue {
 	return model.Issue{}
 }
 
+func (f *fixture) queuedProposedWorkItem(agent model.Agent, title, body string) model.TaskQueueInput {
+	f.t.Helper()
+	item, err := f.a.CreateAgentIssue(context.Background(), agent.ID, nil, model.WorkItemInput{
+		Title:  title,
+		Body:   body,
+		Status: model.IssueStatusTriage,
+	})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return model.TaskQueueInput{
+		Record: model.TaskRecordWorkItem,
+		TaskDispatch: model.TaskDispatch{
+			TaskID: item.ID, AgentID: agent.ID, CommandID: app.ID(),
+		},
+	}
+}
+
 func (f *fixture) queuedWorkItem(agent model.Agent, title, body string) model.TaskQueueInput {
 	f.t.Helper()
 	item, err := f.a.CreateAgentIssue(context.Background(), agent.ID, nil, model.WorkItemInput{Title: title, Body: body})
@@ -58,10 +76,10 @@ func (f *fixture) waitForTask(id, status string) model.TaskExecution {
 func TestAgentTaskQueueTriageAndOrder(t *testing.T) {
 	f := newFixture(t)
 	agent := f.agent("codex")
-	first := f.queuedWorkItem(agent, "First", "[approval]")
-	second := f.queuedWorkItem(agent, "Second", "[approval]")
-	third := f.queuedWorkItem(agent, "Third", "[approval]")
-	dropped := f.queuedWorkItem(agent, "Withdraw", "")
+	first := f.queuedProposedWorkItem(agent, "First", "[approval]")
+	second := f.queuedProposedWorkItem(agent, "Second", "[approval]")
+	third := f.queuedProposedWorkItem(agent, "Third", "[approval]")
+	dropped := f.queuedProposedWorkItem(agent, "Withdraw", "")
 	patch := func(item model.TaskQueueInput, upd model.IssueUpdate, code int) {
 		f.request("PATCH", "/tasks/issues/"+item.TaskID, upd, code, nil)
 	}

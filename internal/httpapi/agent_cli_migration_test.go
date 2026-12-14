@@ -84,10 +84,18 @@ func TestMigratedAgentCLISubcommandsRoundTrip(t *testing.T) {
 		t.Fatalf("expected explicit --agent read-only memory query to succeed, got out=%q err=%v", explicitMemOut, err)
 	}
 
-	// 3. lever work-items create scopes to current run's agent without --agent.
-	wiOut, err := runAgentCLICmd(t, "", "work-items", "create", "--title", "Follow-up task", "--request-key", "wi-cli-1", "--body", "Check edge cases")
+	// 3. lever work-items create scopes to current run's agent without --agent and starts in todo.
+	wiOut, err := runAgentCLICmd(t, "", "work-items", "create", "--title", "Follow-up task", "--request-key", "wi-cli-1", "--body", "Check edge cases", "--priority", "high", "--project", "lever", "--local-note", "From chat")
 	if err != nil || !strings.Contains(wiOut, "Follow-up task") {
 		t.Fatalf("lever work-items create failed: out=%q err=%v", wiOut, err)
+	}
+	var createdWI model.Issue
+	if err := json.Unmarshal([]byte(wiOut), &createdWI); err != nil {
+		t.Fatalf("failed to parse work-items create JSON %q: %v", wiOut, err)
+	}
+	if createdWI.Status != model.IssueStatusTodo || createdWI.BoardStatus != model.IssueBoardStatusTodo ||
+		createdWI.Priority != model.WorkItemPriorityHigh || createdWI.Project != "lever" || createdWI.LocalNote != "From chat" {
+		t.Fatalf("expected direct agent work item in todo with metadata, got %+v", createdWI)
 	}
 	// Explicit --agent work-item write requires interactive approval in non-full_access mode; declining blocks it.
 	wiErrCh := make(chan error, 1)

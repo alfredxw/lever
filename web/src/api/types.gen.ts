@@ -1160,6 +1160,10 @@ export type TaskRecord = typeof TaskRecordNote | typeof TaskRecordExternal | typ
 export interface WorkItemInput {
   title: string;
   body?: string;
+  localNote?: string;
+  project?: string;
+  priority?: '' | 'urgent' | 'high' | 'medium' | 'low';
+  status?: IssueStatus;
   requestKey?: string;
 }
 export interface RunLocation {
