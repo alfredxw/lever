@@ -24,7 +24,7 @@ CREATE TABLE IF NOT EXISTS remote_pending_peers(hub TEXT NOT NULL,space TEXT NOT
 CREATE TABLE IF NOT EXISTS remote_peers(node_id TEXT PRIMARY KEY, membership TEXT NOT NULL, grant TEXT NOT NULL, address TEXT NOT NULL, name TEXT NOT NULL, platform TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS remote_ssh_peers(node_id TEXT PRIMARY KEY REFERENCES remote_peers(node_id) ON DELETE CASCADE, ssh_host TEXT NOT NULL, remote_bin TEXT NOT NULL DEFAULT '', remote_os TEXT NOT NULL DEFAULT '', remote_arch TEXT NOT NULL DEFAULT '', remote_version TEXT NOT NULL DEFAULT '', last_error TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS remote_mailbox(hub TEXT NOT NULL,space TEXT NOT NULL,id TEXT NOT NULL,result TEXT NOT NULL,PRIMARY KEY(hub,space,id),FOREIGN KEY(hub,space) REFERENCES remote_memberships ON DELETE CASCADE);
-CREATE TABLE IF NOT EXISTS remote_push_devices(hub TEXT NOT NULL,space TEXT NOT NULL,controller TEXT NOT NULL,platform TEXT NOT NULL DEFAULT 'ios',token TEXT NOT NULL,apns_env TEXT NOT NULL DEFAULT '',locale TEXT NOT NULL DEFAULT '',seal_key BLOB NOT NULL,silence_when_desktop_active INTEGER NOT NULL DEFAULT 1,notify_requests INTEGER NOT NULL DEFAULT 1,notify_results INTEGER NOT NULL DEFAULT 1,notify_failures INTEGER NOT NULL DEFAULT 1,PRIMARY KEY(hub,space,controller),FOREIGN KEY(hub,space,controller) REFERENCES remote_trusted_controllers(hub,space,controller) ON DELETE CASCADE);
+CREATE TABLE IF NOT EXISTS remote_push_devices(hub TEXT NOT NULL,space TEXT NOT NULL,controller TEXT NOT NULL,platform TEXT NOT NULL DEFAULT 'ios',token TEXT NOT NULL,apns_env TEXT NOT NULL DEFAULT '',locale TEXT NOT NULL DEFAULT '',seal_key BLOB NOT NULL,silence_when_desktop_active INTEGER NOT NULL DEFAULT 1,notify_requests INTEGER NOT NULL DEFAULT 1,notify_alerts INTEGER NOT NULL DEFAULT 1,notify_results INTEGER NOT NULL DEFAULT 1,notify_failures INTEGER NOT NULL DEFAULT 1,PRIMARY KEY(hub,space,controller),FOREIGN KEY(hub,space,controller) REFERENCES remote_trusted_controllers(hub,space,controller) ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS remote_live_activity_devices(hub TEXT NOT NULL,space TEXT NOT NULL,controller TEXT NOT NULL,platform TEXT NOT NULL DEFAULT 'ios',start_token TEXT NOT NULL DEFAULT '',apns_env TEXT NOT NULL DEFAULT '',locale TEXT NOT NULL DEFAULT '',mode TEXT NOT NULL DEFAULT 'always',silence INTEGER NOT NULL DEFAULT 0,last_start_sent INTEGER NOT NULL DEFAULT 0,start_retry_after INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(hub,space,controller),FOREIGN KEY(hub,space,controller) REFERENCES remote_trusted_controllers(hub,space,controller) ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS remote_live_activities(hub TEXT NOT NULL,space TEXT NOT NULL,controller TEXT NOT NULL,activity TEXT NOT NULL,token TEXT NOT NULL,apns_env TEXT NOT NULL DEFAULT '',lifecycle TEXT NOT NULL DEFAULT 'active',phase TEXT NOT NULL DEFAULT '',running_count INTEGER NOT NULL DEFAULT 0,waiting_count INTEGER NOT NULL DEFAULT 0,completed_count INTEGER NOT NULL DEFAULT 0,failed_count INTEGER NOT NULL DEFAULT 0,started_at INTEGER NOT NULL DEFAULT 0,created_at INTEGER NOT NULL DEFAULT 0,dismiss_at INTEGER NOT NULL DEFAULT 0,last_sent INTEGER NOT NULL DEFAULT 0,last_apns_ts INTEGER NOT NULL DEFAULT 0,alert_pending INTEGER NOT NULL DEFAULT 0,due INTEGER NOT NULL DEFAULT 0,attempts INTEGER NOT NULL DEFAULT 0,revision INTEGER NOT NULL DEFAULT 1,expires INTEGER NOT NULL,PRIMARY KEY(hub,space,controller),FOREIGN KEY(hub,space,controller) REFERENCES remote_trusted_controllers(hub,space,controller) ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS remote_push_outbox(id INTEGER PRIMARY KEY AUTOINCREMENT,hub TEXT NOT NULL,space TEXT NOT NULL,controller TEXT NOT NULL,kind TEXT NOT NULL,object TEXT NOT NULL,status TEXT NOT NULL,due INTEGER NOT NULL,expires INTEGER NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,UNIQUE(hub,space,controller,kind,object),FOREIGN KEY(hub,space,controller) REFERENCES remote_push_devices(hub,space,controller) ON DELETE CASCADE);
@@ -127,6 +127,15 @@ func initRemoteSchemaTx(ctx context.Context, tx *sql.Tx) error {
 			if _, err := tx.ExecContext(ctx, "ALTER TABLE "+table+" ADD COLUMN locale TEXT NOT NULL DEFAULT ''"); err != nil {
 				return err
 			}
+		}
+	}
+	var hasNotifyAlerts bool
+	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('remote_push_devices') WHERE name='notify_alerts')").Scan(&hasNotifyAlerts); err != nil {
+		return err
+	}
+	if !hasNotifyAlerts {
+		if _, err := tx.ExecContext(ctx, "ALTER TABLE remote_push_devices ADD COLUMN notify_alerts INTEGER NOT NULL DEFAULT 1"); err != nil {
+			return err
 		}
 	}
 	return nil

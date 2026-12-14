@@ -286,8 +286,19 @@ func TestPersonalNodeTunnel(t *testing.T) {
 		}
 		body, err := io.ReadAll(resp.Body)
 		resp.Body.Close()
-		if err != nil || resp.StatusCode != 200 || resp.Header.Get("Content-Type") != "text/html; charset=utf-8" || resp.Header.Get("Content-Security-Policy") != "" || string(body) != page {
-			t.Fatalf("scoped preview %d type=%q policy=%q %s", resp.StatusCode, resp.Header.Get("Content-Type"), resp.Header.Get("Content-Security-Policy"), body)
+		if err != nil || resp.StatusCode != 200 || resp.Header.Get("Content-Type") != "text/html" || !strings.Contains(resp.Header.Get("Content-Security-Policy"), "sandbox; default-src 'none'") || string(body) != page {
+			t.Fatalf("direct scoped preview %d type=%q policy=%q %s", resp.StatusCode, resp.Header.Get("Content-Type"), resp.Header.Get("Content-Security-Policy"), body)
+		}
+		iframeReq, _ := http.NewRequest(http.MethodGet, server.URL+base+"runs/"+first.RunID+"/preview?kind=html&path=preview.html", nil)
+		iframeReq.Header.Set("Sec-Fetch-Dest", "iframe")
+		iframeRes, err := client.Do(iframeReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		iframeBody, err := io.ReadAll(iframeRes.Body)
+		iframeRes.Body.Close()
+		if err != nil || iframeRes.StatusCode != 200 || !strings.HasPrefix(iframeRes.Request.URL.Path, "/p/") || iframeRes.Header.Get("Content-Type") != "text/html; charset=utf-8" || iframeRes.Header.Get("Content-Security-Policy") != p.IsolatedPreviewSandboxCSP || !strings.Contains(string(iframeBody), page) {
+			t.Fatalf("isolated scoped preview %d url=%s type=%q policy=%q %s", iframeRes.StatusCode, iframeRes.Request.URL.String(), iframeRes.Header.Get("Content-Type"), iframeRes.Header.Get("Content-Security-Policy"), iframeBody)
 		}
 		var index p.NodeOverview
 		expect("GET", base+"overview", nil, &index)

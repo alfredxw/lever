@@ -36,6 +36,7 @@ type WebPushSubscription struct {
 	P256DH         string `json:"p256dh"`
 	Auth           string `json:"auth"`
 	NotifyRequests bool   `json:"notifyRequests"`
+	NotifyAlerts   bool   `json:"notifyAlerts"`
 	NotifyResults  bool   `json:"notifyResults"`
 	NotifyFailures bool   `json:"notifyFailures"`
 }
@@ -115,13 +116,14 @@ func (h *Hub) webPushSubscription(w http.ResponseWriter, r *http.Request, a prin
 	switch r.Method {
 	case http.MethodGet:
 		var endpoint string
-		var req, res, fail int
-		err := h.db.QueryRowContext(r.Context(), `SELECT endpoint,notify_requests,notify_results,notify_failures
-			FROM webpush_subscriptions WHERE user_id=? AND session_id=?`, a.user, sessionID).Scan(&endpoint, &req, &res, &fail)
+		var req, alert, res, fail int
+		err := h.db.QueryRowContext(r.Context(), `SELECT endpoint,notify_requests,notify_alerts,notify_results,notify_failures
+			FROM webpush_subscriptions WHERE user_id=? AND session_id=?`, a.user, sessionID).Scan(&endpoint, &req, &alert, &res, &fail)
 		if errors.Is(err, sql.ErrNoRows) {
 			return send(w, map[string]any{
 				"enabled":        false,
 				"notifyRequests": true,
+				"notifyAlerts":   true,
 				"notifyResults":  true,
 				"notifyFailures": true,
 			})
@@ -133,6 +135,7 @@ func (h *Hub) webPushSubscription(w http.ResponseWriter, r *http.Request, a prin
 			"enabled":        true,
 			"endpoint":       endpoint,
 			"notifyRequests": req != 0,
+			"notifyAlerts":   alert != 0,
 			"notifyResults":  res != 0,
 			"notifyFailures": fail != 0,
 		})
@@ -145,6 +148,7 @@ func (h *Hub) webPushSubscription(w http.ResponseWriter, r *http.Request, a prin
 			} `json:"keys"`
 			Locale         string `json:"locale,omitempty"`
 			NotifyRequests *bool  `json:"notifyRequests,omitempty"`
+			NotifyAlerts   *bool  `json:"notifyAlerts,omitempty"`
 			NotifyResults  *bool  `json:"notifyResults,omitempty"`
 			NotifyFailures *bool  `json:"notifyFailures,omitempty"`
 		}
@@ -166,9 +170,12 @@ func (h *Hub) webPushSubscription(w http.ResponseWriter, r *http.Request, a prin
 		if err != nil || len(authBytes) != 16 {
 			return invalid("invalid web push auth secret")
 		}
-		reqVal, resVal, failVal := 1, 1, 1
+		reqVal, alertVal, resVal, failVal := 1, 1, 1, 1
 		if in.NotifyRequests != nil {
 			reqVal = boolToInt(*in.NotifyRequests)
+		}
+		if in.NotifyAlerts != nil {
+			alertVal = boolToInt(*in.NotifyAlerts)
 		}
 		if in.NotifyResults != nil {
 			resVal = boolToInt(*in.NotifyResults)
@@ -183,14 +190,14 @@ func (h *Hub) webPushSubscription(w http.ResponseWriter, r *http.Request, a prin
 		nowUnix := time.Now().Unix()
 		if err := write(h.db, func(tx *sql.Tx) error {
 			_, err := tx.ExecContext(r.Context(), `INSERT INTO webpush_subscriptions(
-				user_id,session_id,endpoint,p256dh,auth,locale,notify_requests,notify_results,notify_failures,updated_at
-			) VALUES(?,?,?,?,?,?,?,?,?,?)
+				user_id,session_id,endpoint,p256dh,auth,locale,notify_requests,notify_alerts,notify_results,notify_failures,updated_at
+			) VALUES(?,?,?,?,?,?,?,?,?,?,?)
 			ON CONFLICT(user_id,session_id) DO UPDATE SET
 				endpoint=excluded.endpoint,p256dh=excluded.p256dh,auth=excluded.auth,
 				locale=CASE WHEN excluded.locale<>'' THEN excluded.locale ELSE webpush_subscriptions.locale END,
-				notify_requests=excluded.notify_requests,notify_results=excluded.notify_results,
-				notify_failures=excluded.notify_failures,updated_at=excluded.updated_at`,
-				a.user, sessionID, strings.TrimSpace(in.Endpoint), in.Keys.P256DH, in.Keys.Auth, loc, reqVal, resVal, failVal, nowUnix)
+				notify_requests=excluded.notify_requests,notify_alerts=excluded.notify_alerts,
+				notify_results=excluded.notify_results,notify_failures=excluded.notify_failures,updated_at=excluded.updated_at`,
+				a.user, sessionID, strings.TrimSpace(in.Endpoint), in.Keys.P256DH, in.Keys.Auth, loc, reqVal, alertVal, resVal, failVal, nowUnix)
 			return err
 		}); err != nil {
 			return err
@@ -199,6 +206,7 @@ func (h *Hub) webPushSubscription(w http.ResponseWriter, r *http.Request, a prin
 			"enabled":        true,
 			"endpoint":       strings.TrimSpace(in.Endpoint),
 			"notifyRequests": reqVal != 0,
+			"notifyAlerts":   alertVal != 0,
 			"notifyResults":  resVal != 0,
 			"notifyFailures": failVal != 0,
 		})
@@ -331,22 +339,26 @@ func (h *Hub) DispatchWebPushUserLocalized(userID, kind string, build func(local
 	if userID == "" || build == nil {
 		return
 	}
-	filterCol := "w.notify_results"
+	filterExpr := "w.notify_results=1"
 	switch kind {
 	case "request":
-		filterCol = "w.notify_requests"
+		filterExpr = "w.notify_requests=1"
 	case "failure":
-		filterCol = "w.notify_failures"
+		filterExpr = "w.notify_failures=1"
+	case "alert":
+		filterExpr = "w.notify_alerts=1"
+	case "alert_failure":
+		filterExpr = "(w.notify_alerts=1 OR w.notify_failures=1)"
 	case "script", "notify":
-		filterCol = "1"
+		filterExpr = ""
 	}
 	nowUnix := time.Now().Unix()
 	query := `SELECT w.session_id,w.endpoint,w.p256dh,w.auth,w.locale
 		FROM webpush_subscriptions w
 		JOIN sessions s ON s.id=w.session_id AND s.user_id=w.user_id AND s.expires>?
 		WHERE w.user_id=?`
-	if filterCol != "1" {
-		query += " AND " + filterCol + "=1"
+	if filterExpr != "" {
+		query += " AND " + filterExpr
 	}
 	rows, err := h.rdb().Query(query, nowUnix, userID)
 	if err != nil {

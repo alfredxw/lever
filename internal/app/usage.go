@@ -24,14 +24,16 @@ const (
 type usageKey struct{ id, configDir string }
 
 type savedUsage struct {
-	Windows   []model.UsageWindow `json:"windows"`
-	SampledAt time.Time           `json:"sampledAt"`
+	Windows    []model.UsageWindow `json:"windows"`
+	SampledAt  time.Time           `json:"sampledAt"`
+	AccountKey string              `json:"accountKey,omitempty"`
 }
 
 type usageEntry struct {
 	pluginID    string
 	windows     []model.UsageWindow
 	sampledAt   time.Time
+	accountKey  string
 	confirmed   bool // Value comes from a live probe, stream update, SQLite, or rollout.
 	provisional bool // Seeded from SQLite or rollout and not yet confirmed in this process.
 	refreshFail bool // Latest refresh attempt failed.
@@ -69,7 +71,7 @@ func (a *App) ProviderUsage(ctx context.Context, id string, refresh bool) (*mode
 	entry := a.usageEntryLocked(key, config, now)
 	if !refresh && entry.confirmed && now.Before(entry.expires) {
 		if entry.refreshFail {
-			if snap, ok := usageSnapshot(entry.windows, entry.sampledAt, true, now); ok {
+			if snap, ok := usageSnapshot(entry.windows, entry.sampledAt, entry.accountKey, true, now); ok {
 				a.mu.Unlock()
 				return snap, nil
 			}
@@ -80,14 +82,14 @@ func (a *App) ProviderUsage(ctx context.Context, id string, refresh bool) (*mode
 		if len(entry.windows) == 0 {
 			sampled := formatUsageTime(entry.sampledAt)
 			a.mu.Unlock()
-			return &model.ProviderUsage{Windows: []model.UsageWindow{}, SampledAt: sampled}, nil
+			return &model.ProviderUsage{Windows: []model.UsageWindow{}, SampledAt: sampled, AccountKey: entry.accountKey}, nil
 		}
-		if snap, ok := usageSnapshot(entry.windows, entry.sampledAt, false, now); ok {
+		if snap, ok := usageSnapshot(entry.windows, entry.sampledAt, entry.accountKey, false, now); ok {
 			a.mu.Unlock()
 			return snap, nil
 		}
 	}
-	swr, hasSWR := usageSnapshot(entry.windows, entry.sampledAt, entry.refreshFail, now)
+	swr, hasSWR := usageSnapshot(entry.windows, entry.sampledAt, entry.accountKey, entry.refreshFail, now)
 	tryRollout := !refresh && !hasSWR && !entry.confirmed && config.Type == "codex" && !a.codexSessionsSharedLocked(config)
 	load := entry.loading
 	if load == nil {
@@ -108,7 +110,7 @@ func (a *App) ProviderUsage(ctx context.Context, id string, refresh bool) (*mode
 	if tryRollout {
 		if _, err := provider.Executable(a.ctx, config); !provider.IsExecutableMissing(err) {
 			if windows, sampledAt, ok := provider.CodexRolloutUsage(config, now, usageMaxAge); ok {
-				if snap, ok := usageSnapshot(windows, sampledAt, false, now); ok {
+				if snap, ok := usageSnapshot(windows, sampledAt, "", false, now); ok {
 					a.mu.Lock()
 					if !a.closed && a.usages[key] == entry && !entry.confirmed {
 						entry.windows = windows
@@ -140,6 +142,7 @@ func (a *App) usageEntryLocked(key usageKey, config model.Provider, now time.Tim
 		if live := provider.LiveUsageWindows(saved.Windows, now); len(live) > 0 {
 			entry.windows = live
 			entry.sampledAt = saved.SampledAt.UTC()
+			entry.accountKey = saved.AccountKey
 			entry.confirmed = true
 			entry.provisional = true
 		}
@@ -155,7 +158,9 @@ func (a *App) usageEntryLocked(key usageKey, config model.Provider, now time.Tim
 
 func (a *App) refreshUsage(config model.Provider, key usageKey, entry *usageEntry) (*model.ProviderUsage, error) {
 	startedAt := time.Now()
-	windows, err := provider.Usage(a.ctx, config)
+	report, err := provider.Usage(a.ctx, config)
+	windows := report.Windows
+	accountKey := report.AccountKey
 	finishedAt := time.Now()
 
 	var rolloutWindows []model.UsageWindow
@@ -192,6 +197,7 @@ func (a *App) refreshUsage(config model.Provider, key usageKey, entry *usageEntr
 		notify = len(entry.windows) > 0 || entry.refreshFail
 		entry.windows = nil
 		entry.sampledAt = finishedAt.UTC()
+		entry.accountKey = ""
 		entry.confirmed = true
 		entry.provisional = false
 		entry.refreshFail = false
@@ -206,18 +212,31 @@ func (a *App) refreshUsage(config model.Provider, key usageKey, entry *usageEntr
 		return &model.ProviderUsage{Windows: []model.UsageWindow{}}, nil
 	}
 	// A live stream update pushed after this probe started is fresher; never roll it back
-	// or mark it stale if the slower probe fails.
-	if entry.confirmed && !entry.provisional && !entry.refreshFail && entry.sampledAt.After(startedAt) {
-		if err == nil && len(windows) > 0 {
-			merged := fillMissingUsageWindows(entry.windows, windows, finishedAt)
-			if !slices.Equal(entry.windows, merged) {
-				entry.windows = merged
-				a.saveUsageLocked(key, entry.windows, entry.sampledAt)
+	// or mark it stale if the slower probe fails. If the probe reveals a different
+	// signed-in account, replace instead of merging windows across accounts.
+	accountSwitched := err == nil && accountKey != "" && entry.accountKey != "" && accountKey != entry.accountKey
+	if entry.confirmed && !entry.provisional && !entry.refreshFail && entry.sampledAt.After(startedAt) && !accountSwitched {
+		if err == nil {
+			changed := false
+			if accountKey != "" && entry.accountKey == "" {
+				entry.accountKey = accountKey
+				changed = true
+			}
+			if len(windows) > 0 {
+				merged := fillMissingUsageWindows(entry.windows, windows, finishedAt)
+				if !slices.Equal(entry.windows, merged) {
+					entry.windows = merged
+					changed = true
+				}
+			}
+			if changed {
+				a.saveUsageLocked(key, entry.windows, entry.sampledAt, entry.accountKey)
 				notify = true
 			}
 		}
-		snap, ok := usageSnapshot(entry.windows, entry.sampledAt, false, finishedAt)
+		snap, ok := usageSnapshot(entry.windows, entry.sampledAt, entry.accountKey, false, finishedAt)
 		sampled := formatUsageTime(entry.sampledAt)
+		acctKey := entry.accountKey
 		a.mu.Unlock()
 		if notify {
 			a.notifyProviderUsage()
@@ -225,7 +244,7 @@ func (a *App) refreshUsage(config model.Provider, key usageKey, entry *usageEntr
 		if ok {
 			return snap, nil
 		}
-		return &model.ProviderUsage{Windows: []model.UsageWindow{}, SampledAt: sampled}, nil
+		return &model.ProviderUsage{Windows: []model.UsageWindow{}, SampledAt: sampled, AccountKey: acctKey}, nil
 	}
 	if err != nil {
 		prevWindows := entry.windows
@@ -240,7 +259,7 @@ func (a *App) refreshUsage(config model.Provider, key usageKey, entry *usageEntr
 			entry.windows = rolloutWindows
 			entry.sampledAt = rolloutAt
 		}
-		if snap, ok := usageSnapshot(entry.windows, entry.sampledAt, true, finishedAt); ok {
+		if snap, ok := usageSnapshot(entry.windows, entry.sampledAt, entry.accountKey, true, finishedAt); ok {
 			entry.confirmed = true
 			entry.refreshFail = true
 			entry.lastErr = err
@@ -263,9 +282,10 @@ func (a *App) refreshUsage(config model.Provider, key usageKey, entry *usageEntr
 	}
 
 	live := provider.LiveUsageWindows(windows, finishedAt)
-	notify = entry.provisional || entry.refreshFail || !slices.Equal(entry.windows, live)
+	notify = entry.provisional || entry.refreshFail || entry.accountKey != accountKey || !slices.Equal(entry.windows, live)
 	entry.windows = live
 	entry.sampledAt = finishedAt.UTC()
+	entry.accountKey = accountKey
 	entry.confirmed = true
 	entry.provisional = false
 	entry.refreshFail = false
@@ -273,7 +293,7 @@ func (a *App) refreshUsage(config model.Provider, key usageKey, entry *usageEntr
 	entry.lastErr = nil
 	entry.expires = finishedAt.Add(usageTTL)
 	if len(live) > 0 {
-		a.saveUsageLocked(key, live, entry.sampledAt)
+		a.saveUsageLocked(key, live, entry.sampledAt, entry.accountKey)
 	} else {
 		a.deleteSavedUsageLocked(key)
 	}
@@ -282,11 +302,12 @@ func (a *App) refreshUsage(config model.Provider, key usageKey, entry *usageEntr
 		out = []model.UsageWindow{}
 	}
 	sampled := entry.sampledAt.Format(time.RFC3339)
+	acctKey := entry.accountKey
 	a.mu.Unlock()
 	if notify {
 		a.notifyProviderUsage()
 	}
-	return &model.ProviderUsage{Windows: out, SampledAt: sampled}, nil
+	return &model.ProviderUsage{Windows: out, SampledAt: sampled, AccountKey: acctKey}, nil
 }
 
 // recordProviderUsage folds live rate-limit updates observed during Codex or
@@ -327,7 +348,7 @@ func (a *App) recordProviderUsage(config model.Provider, windows []model.UsageWi
 	entry.lastErr = nil
 	entry.expires = now.Add(usageTTL)
 	if shouldPersist {
-		a.saveUsageLocked(key, merged, entry.sampledAt)
+		a.saveUsageLocked(key, merged, entry.sampledAt, entry.accountKey)
 	}
 	a.mu.Unlock()
 	if changed {
@@ -335,8 +356,8 @@ func (a *App) recordProviderUsage(config model.Provider, windows []model.UsageWi
 	}
 }
 
-func (a *App) saveUsageLocked(key usageKey, windows []model.UsageWindow, sampledAt time.Time) {
-	payload := savedUsage{Windows: windows, SampledAt: sampledAt.UTC()}
+func (a *App) saveUsageLocked(key usageKey, windows []model.UsageWindow, sampledAt time.Time, accountKey string) {
+	payload := savedUsage{Windows: windows, SampledAt: sampledAt.UTC(), AccountKey: accountKey}
 	if _, err := a.Store.DB.ExecContext(a.ctx, `INSERT INTO provider_usage(provider_id,config_dir,data) VALUES(?,?,?)
 ON CONFLICT(provider_id,config_dir) DO UPDATE SET data=excluded.data`, key.id, key.configDir, store.JSON(payload)); err != nil {
 		slog.Warn("save provider usage", "provider", key.id, "error", err)
@@ -422,7 +443,7 @@ func (a *App) notifyProviderUsage() {
 	}
 }
 
-func usageSnapshot(windows []model.UsageWindow, sampledAt time.Time, failed bool, now time.Time) (*model.ProviderUsage, bool) {
+func usageSnapshot(windows []model.UsageWindow, sampledAt time.Time, accountKey string, failed bool, now time.Time) (*model.ProviderUsage, bool) {
 	if sampledAt.IsZero() || now.Sub(sampledAt) > usageMaxAge {
 		return nil, false
 	}
@@ -431,9 +452,10 @@ func usageSnapshot(windows []model.UsageWindow, sampledAt time.Time, failed bool
 		return nil, false
 	}
 	return &model.ProviderUsage{
-		Windows:   live,
-		SampledAt: sampledAt.UTC().Format(time.RFC3339),
-		Stale:     failed || now.Sub(sampledAt) >= usageStaleAge,
+		Windows:    live,
+		SampledAt:  sampledAt.UTC().Format(time.RFC3339),
+		Stale:      failed || now.Sub(sampledAt) >= usageStaleAge,
+		AccountKey: accountKey,
 	}, true
 }
 

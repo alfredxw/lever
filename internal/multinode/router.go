@@ -18,12 +18,14 @@ import (
 )
 
 const (
-	defaultHubLANFastBudget = 600 * time.Millisecond
-	defaultUpgradeSuccesses = 2
-	defaultUpgradeCooldown  = 30 * time.Second
-	defaultHubHealthTimeout = 5 * time.Second
-	defaultHubFailThreshold = 2
-	defaultHubRouteGrace    = 20 * time.Second
+	defaultHubLANFastBudget      = 1000 * time.Millisecond
+	defaultUpgradeSuccesses      = 2
+	defaultUpgradeCooldown       = 30 * time.Second
+	defaultHubHealthTimeout      = 5 * time.Second
+	defaultHubFailThreshold      = 2
+	defaultHubRouteGrace         = 20 * time.Second
+	defaultOnDemandProbeTimeout  = 4 * time.Second
+	defaultOnDemandReprobeMinGap = 1500 * time.Millisecond
 )
 
 type Target struct {
@@ -53,6 +55,10 @@ type Node struct {
 	upgradeCooldown                time.Duration
 	hubHealthTimeout               time.Duration
 	hubFailThreshold               int
+	reprobeMinGap                  time.Duration
+	onRouteChanged                 func()
+	probingDone                    chan struct{}
+	lastProbeFailedAt              time.Time
 }
 
 func New(t Target, lan *lanclient.Client) *Node { return &Node{target: t, lan: lan} }
@@ -62,7 +68,17 @@ func (n *Node) ResetRouteHysteresis() {
 	n.mu.Lock()
 	n.lanDegraded = false
 	n.hubConsecutiveFails = 0
+	n.lastProbeFailedAt = time.Time{}
 	n.mu.Unlock()
+}
+
+func (n *Node) notifyRouteChanged() {
+	n.mu.RLock()
+	fn := n.onRouteChanged
+	n.mu.RUnlock()
+	if fn != nil {
+		fn()
+	}
 }
 
 // Probe is called by the single supervisor for this node. Only a verified LAN
@@ -89,8 +105,41 @@ func isValidLANDevice(direct p.Device, info p.Device) bool {
 }
 
 func (n *Node) Probe(ctx context.Context) {
+	n.probe(ctx, nil)
+}
+
+func (n *Node) probe(ctx context.Context, ownedDone chan struct{}) {
+	if ownedDone != nil {
+		defer func() {
+			n.mu.Lock()
+			if n.probingDone == ownedDone {
+				n.probingDone = nil
+			}
+			n.mu.Unlock()
+			close(ownedDone)
+		}()
+	}
 	n.probeMu.Lock()
 	defer n.probeMu.Unlock()
+	if ownedDone == nil {
+		var localDone chan struct{}
+		n.mu.Lock()
+		if n.probingDone == nil {
+			localDone = make(chan struct{})
+			n.probingDone = localDone
+		}
+		n.mu.Unlock()
+		if localDone != nil {
+			defer func() {
+				n.mu.Lock()
+				if n.probingDone == localDone {
+					n.probingDone = nil
+				}
+				n.mu.Unlock()
+				close(localDone)
+			}()
+		}
+	}
 	n.mu.RLock()
 	t := n.target
 	lastRoute := n.lastRoute
@@ -127,7 +176,7 @@ func (n *Node) Probe(ctx context.Context) {
 		st = t.Hub
 	}
 	isSSH := st != nil && p.IsSSHAddr(st.LANAddr)
-	tryLAN := st != nil && (t.Hub == nil || n.lan.LANAvailable() || isSSH)
+	tryLAN := st != nil && n.lan != nil && (t.Hub == nil || n.lan.LANAvailable() || isSSH)
 	hubCandidate := t.Hub != nil && t.Info.Online && t.Info.Node != nil && t.Info.Node.Supports(p.FeaturePeer)
 	needHubPing := hubCandidate && t.Info.Node.Supports(p.FeatureHealth) &&
 		(lastRoute != "hub" || t.Info.Node.RequireApproval || time.Since(lastPing) >= 30*time.Second)
@@ -158,7 +207,7 @@ func (n *Node) Probe(ctx context.Context) {
 		lanTime = time.Since(start)
 	case tryLAN && !hubCandidate:
 		probe, cancel := context.WithTimeout(ctx, probeTimeout)
-		direct, directErr = n.lan.HostInfo(probe, *st, t.Info.ID)
+		direct, directErr = n.lan.HostInfo(lanclient.WithIgnoreCooldown(probe), *st, t.Info.ID)
 		cancel()
 		lanTime = time.Since(start)
 	default:
@@ -281,6 +330,16 @@ func (n *Node) Probe(ctx context.Context) {
 				hubOK = false
 				lanTime = time.Since(start)
 			}
+			// If Hub /health failed while the initial LAN attempt exited early due to
+			// a prior Hub-online cooldown, retry once ignoring cooldown so same-LAN
+			// hosts can rescue immediately instead of waiting for cooldown expiry.
+			if !hubOK && !isValidLANDevice(direct, t.Info) && ctx.Err() == nil && !isSSH &&
+				errors.Is(directErr, lanclient.ErrDiscoveryCoolingDown) {
+				rescueCtx, rescueCancel := context.WithTimeout(ctx, probeTimeout)
+				direct, directErr = n.lan.HostInfo(lanclient.WithIgnoreCooldown(rescueCtx), *st, t.Info.ID)
+				rescueCancel()
+				lanTime = time.Since(start)
+			}
 		}
 	}
 
@@ -361,8 +420,10 @@ func (n *Node) Probe(ctx context.Context) {
 			n.status.RTT = max(1, lanTime.Milliseconds())
 		}
 		n.status.Online = true
+		n.lastProbeFailedAt = time.Time{}
 		return
 	}
+	n.lastProbeFailedAt = now
 	if errors.As(directErr, &response) && (response.Status == 401 || response.Status == 403) {
 		n.status = Status{Denied: true, Revoked: lanRevoked, NodeDescriptor: p.NodeDescriptor{NodeID: t.Info.ID, Name: t.Info.Name, Platform: t.Info.Platform, PublicKey: t.Info.PublicKey}}
 		return
@@ -379,6 +440,44 @@ func (n *Node) Probe(ctx context.Context) {
 	n.status.Online = now.Sub(n.lastSeen) < 12*time.Second
 }
 
+func (n *Node) reprobeIfOffline(ctx context.Context) (Target, Status, bool) {
+	n.mu.Lock()
+	t, status := n.target, n.status
+	if status.Route != "" || status.Denied || status.Revoked || (t.LAN == nil && t.Hub == nil) {
+		n.mu.Unlock()
+		return t, status, false
+	}
+	done := n.probingDone
+	if done == nil {
+		minGap := n.reprobeMinGap
+		if minGap <= 0 {
+			minGap = defaultOnDemandReprobeMinGap
+		}
+		if !n.lastProbeFailedAt.IsZero() && time.Since(n.lastProbeFailedAt) < minGap {
+			n.mu.Unlock()
+			return t, status, false
+		}
+		done = make(chan struct{})
+		n.probingDone = done
+		go func() {
+			probeCtx, cancel := context.WithTimeout(context.Background(), defaultOnDemandProbeTimeout)
+			defer cancel()
+			n.probe(probeCtx, done)
+		}()
+	}
+	n.mu.Unlock()
+
+	select {
+	case <-done:
+	case <-ctx.Done():
+		return t, status, false
+	}
+	n.mu.RLock()
+	t, status = n.target, n.status
+	n.mu.RUnlock()
+	return t, status, status.Route != ""
+}
+
 func (n *Node) Open(ctx context.Context, method, path string, body []byte, headers http.Header) (*http.Response, error) {
 	u, err := url.ParseRequestURI(path)
 	if err != nil || u.IsAbs() || u.Host != "" || !strings.HasPrefix(u.Path, "/") || strings.ContainsAny(u.Path, "%\\") || strings.Contains(u.Path, "..") {
@@ -388,12 +487,21 @@ func (n *Node) Open(ctx context.Context, method, path string, body []byte, heade
 	t, status := n.target, n.status
 	n.mu.RUnlock()
 	if status.Route == "" {
-		return nil, &p.HTTPError{Status: 503, Message: "target device is offline"}
+		var recovered bool
+		t, status, recovered = n.reprobeIfOffline(ctx)
+		if recovered {
+			n.notifyRouteChanged()
+		}
+		if status.Route == "" {
+			return nil, &p.HTTPError{Status: 503, Message: "target device is offline"}
+		}
 	}
 	if !status.Supports(p.FeaturePeer) {
 		return nil, &p.HTTPError{Status: 426, Message: "target device needs a Lever upgrade"}
 	}
+	cameFromLAN := false
 	if status.Route == "lan" || status.Route == "ssh" || status.Route == "relay" {
+		cameFromLAN = true
 		st := t.LAN
 		if st == nil {
 			st = t.Hub
@@ -407,6 +515,7 @@ func (n *Node) Open(ctx context.Context, method, path string, body []byte, heade
 				n.mu.Lock()
 				n.status.Route = ""
 				n.successes = 0
+				n.lastProbeFailedAt = time.Time{}
 				n.mu.Unlock()
 				return nil, err
 			}
@@ -419,6 +528,7 @@ func (n *Node) Open(ctx context.Context, method, path string, body []byte, heade
 			n.lastSwitch = time.Now()
 			n.successes = 0
 			n.mu.Unlock()
+			n.notifyRouteChanged()
 			if method != http.MethodGet || headers.Get("Upgrade") != "" {
 				return nil, err
 			}
@@ -434,10 +544,53 @@ func (n *Node) Open(ctx context.Context, method, path string, body []byte, heade
 		return nil, err
 	}
 	p.CopyPeerRequest(req.Header, headers, u.Path)
+	var resp *http.Response
 	if req.Header.Get("Upgrade") != "" {
-		return t.Hub.HTTP1StreamingClient().Do(req)
+		resp, err = t.Hub.HTTP1StreamingClient().Do(req)
+	} else {
+		resp, err = t.Hub.StreamingClient().Do(req)
 	}
-	return t.Hub.StreamingClient().Do(req)
+	// If Hub failed or returned 503 (e.g. Host's Hub tunnel briefly disconnected)
+	// on an idempotent GET, transparently fail over to LAN when on the same Wi-Fi.
+	if !cameFromLAN && method == http.MethodGet && headers.Get("Upgrade") == "" && ctx.Err() == nil &&
+		((err != nil) || (resp != nil && resp.StatusCode == http.StatusServiceUnavailable)) {
+		st := t.LAN
+		if st == nil {
+			st = t.Hub
+		}
+		if st != nil && n.lan != nil && (n.lan.LANAvailable() || p.IsSSHAddr(st.LANAddr)) {
+			lanResp, lanErr := n.lan.OpenPeer(lanclient.WithIgnoreCooldown(ctx), *st, t.Info.ID, method, "/peer/v1"+path, body, headers)
+			if lanErr == nil && lanResp != nil && lanResp.StatusCode < http.StatusInternalServerError &&
+				lanResp.StatusCode != http.StatusUnauthorized && lanResp.StatusCode != http.StatusForbidden {
+				if resp != nil {
+					_ = resp.Body.Close()
+				}
+				directRoute := "lan"
+				if p.IsSSHAddr(st.LANAddr) {
+					directRoute = "ssh"
+				} else if p.IsRelayAddr(n.lan.ActiveRouteAddress(*st, t.Info.ID)) {
+					directRoute = "relay"
+				}
+				now := time.Now()
+				n.mu.Lock()
+				n.status.Route = directRoute
+				n.status.Online = true
+				n.lastRoute = directRoute
+				n.lastSwitch = now
+				n.lastSeen = now
+				n.lanDegraded = false
+				n.hubConsecutiveFails = 0
+				n.lastProbeFailedAt = time.Time{}
+				n.mu.Unlock()
+				n.notifyRouteChanged()
+				return lanResp, nil
+			}
+			if lanResp != nil {
+				_ = lanResp.Body.Close()
+			}
+		}
+	}
+	return resp, err
 }
 
 // DelegationScope preserves a shared Chat's membership restriction and gives a

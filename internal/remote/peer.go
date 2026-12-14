@@ -71,6 +71,14 @@ func (h *Host) descriptor(ctx context.Context, m p.Membership) (p.NodeDescriptor
 	features := []string{p.FeaturePeer, p.FeatureFiles, p.FeatureHostFiles, p.FeatureWorkspaceAssets, p.FeatureManage, p.FeatureTerminal, p.FeatureTerminalV2, p.FeatureDelegate, p.FeatureGit, p.FeaturePushNotices, p.FeatureChatControls, p.FeatureHealth, p.FeatureAgentSkills, p.FeatureDelegationTargets, p.FeatureMailbox, p.FeatureLiveRuns, p.FeatureUsage, p.FeatureModelRefresh}
 	n := p.NodeDescriptor{NodeID: h.App.Store.DeviceID, Platform: runtime.GOOS, Online: true, CanControl: m.Role.Controls(), ProtocolVersion: p.Version, MinCompatibleProtocol: p.Version}
 	n.Name, _ = os.Hostname()
+	if id := h.directScopeID(); id != "" && m.Hub.ID == id && m.SpaceID == id {
+		if cloudName := h.cloudDeviceName(); cloudName != "" {
+			n.Name = cloudName
+		}
+		if h.cloudDraining() {
+			n.Draining = true
+		}
+	}
 	n.LeverVersion = h.App.Version
 	if n.LeverVersion == "" {
 		if build, ok := debug.ReadBuildInfo(); ok {
@@ -293,6 +301,11 @@ func (h *Host) peerRoutes() http.Handler {
 }
 
 func (h *Host) servePeer(w http.ResponseWriter, r *http.Request, a peerActor) {
+	if !a.draining {
+		if id := h.directScopeID(); id != "" && a.scope.HubID == id && a.scope.SpaceID == id && h.cloudDraining() {
+			a.draining = true
+		}
+	}
 	h.peerOnce.Do(func() { h.peerMux = h.peerRoutes() })
 	h.peerMux.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), actorContextKey{}, a)))
 }
@@ -1267,6 +1280,10 @@ func (q *peerRequest) pinned(w http.ResponseWriter, r *http.Request) (any, error
 }
 
 func (h *Host) peerEventVisible(ctx context.Context, scope model.SharedScope, allowWorks bool, chat string, e *model.Event) (bool, error) {
+	if chat == "" && e.Type == "provider-usage" {
+		e.NodeID = h.App.Store.DeviceID
+		return true, nil
+	}
 	if allowWorks && e.ChatID == "" && realtime.IsWorksEvent(e.Type) {
 		e.NodeID = h.App.Store.DeviceID
 		return true, nil
@@ -1373,6 +1390,10 @@ func (q *peerRequest) events(w http.ResponseWriter, r *http.Request) (any, error
 					clear(agentVisCache)
 				}
 				agentVisCache[e.AgentID] = cachedVisibility{visible: true, until: now.Add(streamAuthCacheTTL), version: ver}
+				e.NodeID = q.host.App.Store.DeviceID
+				return true, nil
+			}
+			if chat == "" && e.Type == "provider-usage" {
 				e.NodeID = q.host.App.Store.DeviceID
 				return true, nil
 			}

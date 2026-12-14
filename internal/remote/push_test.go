@@ -551,3 +551,118 @@ func TestCollectPushNoticesPaginatesBeyond200Events(t *testing.T) {
 		t.Fatalf("nextSeq = %d, want latestSeq %d", nextSeq, latestSeq)
 	}
 }
+
+func TestDirectPushScriptNoticeDecoupledFromNotifyResultsAndDistinctTags(t *testing.T) {
+	a, err := app.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { a.Close() })
+
+	var delivered []p.PushNotice
+	var collapseIDs []string
+	sealKey := make([]byte, 32)
+	_, _ = rand.Read(sealKey)
+	apns := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		collapseIDs = append(collapseIDs, r.Header.Get("apns-collapse-id"))
+		var body struct {
+			Lever string `json:"lever"`
+		}
+		if json.NewDecoder(r.Body).Decode(&body) == nil && body.Lever != "" {
+			if n, err := p.OpenPush(body.Lever, sealKey); err == nil {
+				delivered = append(delivered, n)
+			}
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer apns.Close()
+
+	h := &Host{App: a, ctx: t.Context(), pushWake: make(chan struct{}, 1)}
+	h.SetPushProviders(&pushclient.Providers{
+		Topic: "app.lever.mobile",
+		Apple: &apns2.Client{Host: apns.URL, HTTPClient: apns.Client()},
+	})
+
+	id := a.Store.DeviceID
+	ctrlID := "ios-phone-alerts"
+	cred := p.Membership{Hub: p.Identity{ID: id}, SpaceID: id, SpaceKind: "personal", UserID: "local", DeviceID: id, Role: p.Workstation}
+	nowISO := time.Now().UTC().Format(time.RFC3339Nano)
+	if err := a.Store.Write(t.Context(), func(tx *sql.Tx) error {
+		if _, err := tx.Exec(`INSERT INTO remote_memberships(hub,space,origin,credential,expose_all,lan,policy,epoch) VALUES(?,?,?,?,1,1,1,'e1')`,
+			id, id, "", store.JSON(cred)); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO remote_access(hub,space,level,read_only,confirm) VALUES(?,?,?,0,0)`, id, id, p.AccessChat); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO remote_trusted_controllers(hub,space,controller,pub,name) VALUES(?,?,?,?,'iPhone')`,
+			id, id, ctrlID, []byte("01234567890123456789012345678901")); err != nil {
+			return err
+		}
+		// notify_results=0, notify_alerts=1: completed runs suppressed, script notices delivered.
+		if _, err := tx.Exec(`INSERT INTO remote_push_devices(hub,space,controller,platform,token,apns_env,locale,seal_key,silence_when_desktop_active,notify_requests,notify_alerts,notify_results,notify_failures)
+			VALUES(?,?,?,'ios',?,'production','zh-CN',?,0,1,1,0,1)`, id, id, ctrlID, strings.Repeat("cd", 32), sealKey); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO agents(id,data) VALUES('agent-1',?)`, store.JSON(model.Agent{ID: "agent-1", Name: "Watcher"})); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO chats(id,agent_id,data) VALUES('chat-1','agent-1',?)`, store.JSON(model.Chat{ID: "chat-1", AgentID: "agent-1", Title: "Oncall"})); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO sessions(id,chat_id,kind,data) VALUES('topic-1','chat-1','topic',?)`, store.JSON(model.Session{ID: "topic-1", ChatID: "chat-1", AgentID: "agent-1", Kind: "topic", Title: "Patrol"})); err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	startSeq, _ := a.Store.LatestEventSequence(t.Context())
+	h.directNoticeSeq.Store(startSeq)
+
+	if err := a.Store.Write(t.Context(), func(tx *sql.Tx) error {
+		for _, nid := range []string{"notice-a", "notice-b"} {
+			if err := store.Event(tx, model.Event{
+				Type:      "script-notification",
+				ChatID:    "chat-1",
+				SessionID: "topic-1",
+				RunID:     "run-same",
+				ScriptNotification: &model.ScriptNotification{
+					ID:        nid,
+					Title:     "Alert " + nid,
+					Body:      "Details for " + nid,
+					Severity:  "info",
+					CreatedAt: nowISO,
+				},
+			}); err != nil {
+				return err
+			}
+		}
+		plainDone := model.Run{
+			ID: "run-plain-done", SessionID: "topic-1", ChatID: "chat-1", AgentID: "agent-1",
+			Status: "completed", CreatedAt: nowISO, FinishedAt: nowISO,
+		}
+		return store.InsertRun(tx, &plainDone, "cmd-plain", "hash-plain")
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := h.scanDirectPushEvents(t.Context(), map[string]bool{}, map[string]int64{}); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		more, err := h.deliverDirectPushNext(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !more {
+			break
+		}
+	}
+	if len(delivered) != 2 {
+		t.Fatalf("expected 2 script_notice deliveries with notify_results=0, got %d (%+v)", len(delivered), delivered)
+	}
+	if len(collapseIDs) != 2 || collapseIDs[0] == "" || collapseIDs[1] == "" || collapseIDs[0] == collapseIDs[1] {
+		t.Fatalf("expected distinct non-empty APNs collapse IDs for two notices in same run, got %+v", collapseIDs)
+	}
+}

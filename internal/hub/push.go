@@ -39,12 +39,15 @@ func clipRunes(s string, maxLen int) string {
 	return string(runes[:maxLen-1]) + "…"
 }
 
+func boolPtr(v bool) *bool { return &v }
+
 func defaultPushSettings(available bool, firebase *p.FirebaseClient) p.PushSettings {
 	return p.PushSettings{
 		Available:                available,
 		Enabled:                  false,
 		SilenceWhenDesktopActive: true,
 		NotifyRequests:           true,
+		NotifyAlerts:             boolPtr(true),
 		NotifyResults:            true,
 		NotifyFailures:           true,
 		LiveActivityMode:         "always",
@@ -54,11 +57,11 @@ func defaultPushSettings(available bool, firebase *p.FirebaseClient) p.PushSetti
 }
 
 func (h *Hub) readPushSettings(ctx context.Context, space, device string, state *p.PushSettings) (bool, error) {
-	var silence, req, res, fail, laSilence bool
+	var silence, req, alert, res, fail, laSilence bool
 	var laMode string
 	foundPush := false
-	err := h.db.QueryRowContext(ctx, `SELECT silence_when_desktop_active,notify_requests,notify_results,notify_failures,live_activity_mode,live_activity_silence
-		FROM push_devices WHERE space_id=? AND device_id=?`, space, device).Scan(&silence, &req, &res, &fail, &laMode, &laSilence)
+	err := h.db.QueryRowContext(ctx, `SELECT silence_when_desktop_active,notify_requests,notify_alerts,notify_results,notify_failures,live_activity_mode,live_activity_silence
+		FROM push_devices WHERE space_id=? AND device_id=?`, space, device).Scan(&silence, &req, &alert, &res, &fail, &laMode, &laSilence)
 	if err == nil {
 		foundPush = true
 		if !validLiveActivityMode(laMode) {
@@ -67,6 +70,7 @@ func (h *Hub) readPushSettings(ctx context.Context, space, device string, state 
 		state.Enabled = true
 		state.SilenceWhenDesktopActive = silence
 		state.NotifyRequests = req
+		state.NotifyAlerts = boolPtr(alert)
 		state.NotifyResults = res
 		state.NotifyFailures = fail
 		state.LiveActivityMode = laMode
@@ -161,8 +165,8 @@ func (h *Hub) pushDevice(w http.ResponseWriter, r *http.Request, a principal) er
 		if in.LiveActivityMode != nil && !validLiveActivityMode(*in.LiveActivityMode) {
 			return invalid("invalid liveActivityMode")
 		}
-		sets := make([]string, 0, 7)
-		args := make([]any, 0, 9)
+		sets := make([]string, 0, 8)
+		args := make([]any, 0, 10)
 		if in.SilenceWhenDesktopActive != nil {
 			sets = append(sets, "silence_when_desktop_active=?")
 			args = append(args, boolToInt(*in.SilenceWhenDesktopActive))
@@ -170,6 +174,10 @@ func (h *Hub) pushDevice(w http.ResponseWriter, r *http.Request, a principal) er
 		if in.NotifyRequests != nil {
 			sets = append(sets, "notify_requests=?")
 			args = append(args, boolToInt(*in.NotifyRequests))
+		}
+		if in.NotifyAlerts != nil {
+			sets = append(sets, "notify_alerts=?")
+			args = append(args, boolToInt(*in.NotifyAlerts))
 		}
 		if in.NotifyResults != nil {
 			sets = append(sets, "notify_results=?")
@@ -242,6 +250,9 @@ func (h *Hub) pushDevice(w http.ResponseWriter, r *http.Request, a principal) er
 			}
 			if in.NotifyRequests != nil {
 				state.NotifyRequests = *in.NotifyRequests
+			}
+			if in.NotifyAlerts != nil {
+				state.NotifyAlerts = boolPtr(*in.NotifyAlerts)
 			}
 			if in.NotifyResults != nil {
 				state.NotifyResults = *in.NotifyResults
@@ -348,13 +359,13 @@ func (h *Hub) registerPush(ctx context.Context, a principal, platform string, in
 			return err
 		}
 	}
-	silenceVal, reqVal, resVal, failVal, laSilenceVal := 1, 1, 1, 1, 0
+	silenceVal, reqVal, alertVal, resVal, failVal, laSilenceVal := 1, 1, 1, 1, 1, 0
 	laMode := "always"
-	var exSilence, exReq, exRes, exFail, exLaSilence int
+	var exSilence, exReq, exAlert, exRes, exFail, exLaSilence int
 	var exLaMode string
-	if tx.QueryRowContext(ctx, `SELECT silence_when_desktop_active,notify_requests,notify_results,notify_failures,live_activity_mode,live_activity_silence
-		FROM push_devices WHERE space_id=? AND device_id=?`, a.space, a.device).Scan(&exSilence, &exReq, &exRes, &exFail, &exLaMode, &exLaSilence) == nil {
-		silenceVal, reqVal, resVal, failVal, laSilenceVal = exSilence, exReq, exRes, exFail, exLaSilence
+	if tx.QueryRowContext(ctx, `SELECT silence_when_desktop_active,notify_requests,notify_alerts,notify_results,notify_failures,live_activity_mode,live_activity_silence
+		FROM push_devices WHERE space_id=? AND device_id=?`, a.space, a.device).Scan(&exSilence, &exReq, &exAlert, &exRes, &exFail, &exLaMode, &exLaSilence) == nil {
+		silenceVal, reqVal, alertVal, resVal, failVal, laSilenceVal = exSilence, exReq, exAlert, exRes, exFail, exLaSilence
 		if validLiveActivityMode(exLaMode) {
 			laMode = exLaMode
 		}
@@ -364,6 +375,9 @@ func (h *Hub) registerPush(ctx context.Context, a principal, platform string, in
 	}
 	if in.NotifyRequests != nil {
 		reqVal = boolToInt(*in.NotifyRequests)
+	}
+	if in.NotifyAlerts != nil {
+		alertVal = boolToInt(*in.NotifyAlerts)
 	}
 	if in.NotifyResults != nil {
 		resVal = boolToInt(*in.NotifyResults)
@@ -377,15 +391,15 @@ func (h *Hub) registerPush(ctx context.Context, a principal, platform string, in
 	if in.LiveActivitySilence != nil {
 		laSilenceVal = boolToInt(*in.LiveActivitySilence)
 	}
-	res, err := tx.ExecContext(ctx, `INSERT INTO push_devices(space_id,device_id,platform,token,seal_key,apns_env,locale,silence_when_desktop_active,notify_requests,notify_results,notify_failures,live_activity_mode,live_activity_silence)
-		SELECT space_id,id,platform,?,?,?,?,?,?,?,?,?,? FROM devices WHERE space_id=? AND id=? AND token=? AND revoked=0
+	res, err := tx.ExecContext(ctx, `INSERT INTO push_devices(space_id,device_id,platform,token,seal_key,apns_env,locale,silence_when_desktop_active,notify_requests,notify_alerts,notify_results,notify_failures,live_activity_mode,live_activity_silence)
+		SELECT space_id,id,platform,?,?,?,?,?,?,?,?,?,?,? FROM devices WHERE space_id=? AND id=? AND token=? AND revoked=0
 		ON CONFLICT(space_id,device_id) DO UPDATE SET token=excluded.token,seal_key=excluded.seal_key,
 		apns_env=CASE WHEN excluded.apns_env<>'' THEN excluded.apns_env WHEN push_devices.token=excluded.token THEN push_devices.apns_env ELSE '' END,
 		locale=CASE WHEN excluded.locale<>'' THEN excluded.locale ELSE push_devices.locale END,
 		silence_when_desktop_active=excluded.silence_when_desktop_active,notify_requests=excluded.notify_requests,
-		notify_results=excluded.notify_results,notify_failures=excluded.notify_failures,
+		notify_alerts=excluded.notify_alerts,notify_results=excluded.notify_results,notify_failures=excluded.notify_failures,
 		live_activity_mode=excluded.live_activity_mode,live_activity_silence=excluded.live_activity_silence`,
-		in.Token, in.Key, in.Environment, in.Locale, silenceVal, reqVal, resVal, failVal, laMode, laSilenceVal, a.space, a.device, a.token)
+		in.Token, in.Key, in.Environment, in.Locale, silenceVal, reqVal, alertVal, resVal, failVal, laMode, laSilenceVal, a.space, a.device, a.token)
 	if err != nil {
 		return err
 	}
@@ -431,7 +445,7 @@ func sanitizePushNoticeEvent(ev p.PushNoticeEvent) (p.PushNoticeEvent, bool) {
 	}
 	ev.AgentName = clipRunes(ev.AgentName, 32)
 	ev.SessionTitle = clipRunes(ev.SessionTitle, 48)
-	ev.Title = clipRunes(ev.Title, 140)
+	ev.Title = clipRunes(ev.Title, 240)
 	return ev, true
 }
 
@@ -473,7 +487,7 @@ func buildPushNotice(ev p.PushNoticeEvent, hubID, spaceID, deviceID, hostName, l
 		switch ev.SubKind {
 		case "script_notice":
 			if title := strings.TrimSpace(ev.Title); title != "" {
-				notice.Summary = clipRunes(title, 140)
+				notice.Summary = clipRunes(title, 240)
 			} else {
 				notice.Summary = trLocale(locale, "收到会话告警，点击查看", "Session alert received. Tap to view")
 			}
@@ -491,7 +505,7 @@ func buildPushNotice(ev p.PushNoticeEvent, hubID, spaceID, deviceID, hostName, l
 	case "result":
 		if ev.SubKind == "script_notice" {
 			if title := strings.TrimSpace(ev.Title); title != "" {
-				notice.Summary = clipRunes(title, 140)
+				notice.Summary = clipRunes(title, 240)
 			} else {
 				notice.Summary = trLocale(locale, "收到会话提醒，点击查看", "Session alert received. Tap to view")
 			}
@@ -531,12 +545,23 @@ func (h *Hub) queuePushNotice(tx *sql.Tx, a principal, ev p.PushNoticeEvent) err
 	if !ok {
 		return nil
 	}
-	filterCol := "p.notify_results"
-	switch ev.Kind {
-	case "request":
-		filterCol = "p.notify_requests"
-	case "failure":
-		filterCol = "p.notify_failures"
+	filterExpr := "p.notify_results=1"
+	webPushKind := ev.Kind
+	if ev.SubKind == "script_notice" {
+		if ev.Kind == "failure" {
+			filterExpr = "(p.notify_alerts=1 OR p.notify_failures=1)"
+			webPushKind = "alert_failure"
+		} else {
+			filterExpr = "p.notify_alerts=1"
+			webPushKind = "alert"
+		}
+	} else {
+		switch ev.Kind {
+		case "request":
+			filterExpr = "p.notify_requests=1"
+		case "failure":
+			filterExpr = "p.notify_failures=1"
+		}
 	}
 	payloadRaw, err := json.Marshal(ev)
 	if err != nil {
@@ -545,7 +570,7 @@ func (h *Hub) queuePushNotice(tx *sql.Tx, a principal, ev p.PushNoticeEvent) err
 	now := time.Now()
 	_, err = tx.Exec(`INSERT INTO push_outbox(space_id,recipient,host,event_id,kind,payload,due,expires)
 		SELECT p.space_id,p.device_id,?,?,?,?,?,? FROM push_devices p JOIN devices d ON d.space_id=p.space_id AND d.id=p.device_id
-		WHERE p.space_id=? AND d.user_id=? AND d.revoked=0 AND d.role='controller' AND `+filterCol+`=1
+		WHERE p.space_id=? AND d.user_id=? AND d.revoked=0 AND d.role='controller' AND `+filterExpr+`
 		ON CONFLICT(space_id,recipient,host,event_id) DO NOTHING`,
 		a.device, ev.EventID, ev.Kind, string(payloadRaw), now.Unix(), now.Add(24*time.Hour).Unix(), a.space, a.user)
 	if err == nil {
@@ -561,7 +586,7 @@ func (h *Hub) queuePushNotice(tx *sql.Tx, a principal, ev p.PushNoticeEvent) err
 			if sentErr == nil {
 				if inserted, _ := res.RowsAffected(); inserted > 0 {
 					tag := fmt.Sprintf("lever:%s:%s", ev.Kind, ev.EventID)
-					h.DispatchWebPushUserLocalized(a.user, ev.Kind, func(locale string) WebPushPayload {
+					h.DispatchWebPushUserLocalized(a.user, webPushKind, func(locale string) WebPushPayload {
 						title := "Lever"
 						body := trLocale(locale, "任务有新状态", "Task status updated")
 						switch ev.Kind {
@@ -622,18 +647,18 @@ func (h *Hub) deliverNext(ctx context.Context) (bool, error) {
 	var kind, payloadRaw, hostName string
 	var expires int64
 	var active bool
-	var silenceWhenDesktopActive, notifyRequests, notifyResults, notifyFailures bool
+	var silenceWhenDesktopActive, notifyRequests, notifyAlerts, notifyResults, notifyFailures bool
 	var desktopActiveUntil int64
 	var sealKey []byte
 	nowUnix := time.Now().Unix()
 	err := h.db.QueryRowContext(ctx, `SELECT q.id,q.attempts,q.expires,q.kind,q.payload,p.platform,p.token,p.apns_env,p.locale,p.seal_key,
-		p.silence_when_desktop_active,p.notify_requests,p.notify_results,p.notify_failures,
+		p.silence_when_desktop_active,p.notify_requests,p.notify_alerts,p.notify_results,p.notify_failures,
 		host.desktop_active_until,host.name,q.recipient,q.space_id,q.host,(host.revoked=0 AND dest.revoked=0)
 		FROM push_outbox q JOIN push_devices p ON p.space_id=q.space_id AND p.device_id=q.recipient
 		JOIN devices host ON host.space_id=q.space_id AND host.id=q.host JOIN devices dest ON dest.space_id=q.space_id AND dest.id=q.recipient
 		WHERE q.due<=? ORDER BY q.due,q.id LIMIT 1`, nowUnix).Scan(
 		&d.id, &d.attempts, &expires, &kind, &payloadRaw, &d.platform, &d.token, &d.apnsEnv, &d.locale, &sealKey,
-		&silenceWhenDesktopActive, &notifyRequests, &notifyResults, &notifyFailures,
+		&silenceWhenDesktopActive, &notifyRequests, &notifyAlerts, &notifyResults, &notifyFailures,
 		&desktopActiveUntil, &hostName, &d.recipient, &d.notice.SpaceID, &d.notice.DeviceID, &active)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
@@ -643,9 +668,14 @@ func (h *Hub) deliverNext(ctx context.Context) (bool, error) {
 	}
 	var ev p.PushNoticeEvent
 	validPayload := json.Unmarshal([]byte(payloadRaw), &ev) == nil && validPushNoticeKind(ev.Kind)
-	allowed := (kind == "request" && notifyRequests) ||
-		(kind == "result" && notifyResults) ||
-		(kind == "failure" && notifyFailures)
+	var allowed bool
+	if ev.SubKind == "script_notice" {
+		allowed = notifyAlerts || (kind == "failure" && notifyFailures)
+	} else {
+		allowed = (kind == "request" && notifyRequests) ||
+			(kind == "result" && notifyResults) ||
+			(kind == "failure" && notifyFailures)
+	}
 	silenced := silenceWhenDesktopActive && desktopActiveUntil > nowUnix
 	if active && validPayload && allowed && !silenced && expires > nowUnix {
 		d.notice = buildPushNotice(ev, h.identity.ID, d.notice.SpaceID, d.notice.DeviceID, hostName, d.locale)

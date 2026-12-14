@@ -602,3 +602,196 @@ func TestDirectRealtimeTargetRenewsExpiringHubGrant(t *testing.T) {
 		t.Fatalf("expected graceful fallback to cached grant when Hub offline, got target=%+v err=%v", fallbackTarget, err)
 	}
 }
+
+func TestOpenPeerRetriesSameAddrAfterPooledSocketReset(t *testing.T) {
+	hostID := p.NewID()
+	_, hostPriv, _ := ed25519.GenerateKey(rand.Reader)
+
+	var reqCount atomic.Int32
+	addr, closeHost := startFakeLANHost(t, hostID, hostPriv, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := reqCount.Add(1)
+		if n == 2 {
+			// Simulate an OS-suspended / reset pooled TCP connection on the exact same IP.
+			if hj, ok := w.(http.Hijacker); ok {
+				if conn, _, err := hj.Hijack(); err == nil {
+					_ = conn.Close()
+					return
+				}
+			}
+		}
+		_, _ = io.WriteString(w, "ok")
+	}))
+	defer closeHost()
+
+	st := makeDirectState(t, hostID, hostPriv, addr)
+	client := &Client{
+		DiscoverAddrs: func(_ context.Context, _ string) ([]string, error) {
+			return nil, errors.New("mdns blocked")
+		},
+	}
+
+	// 1. Prime cached route and pooled connection.
+	resp, err := client.OpenPeer(t.Context(), st, hostID, http.MethodGet, "/peer/v1/overview", nil, nil)
+	if err != nil {
+		t.Fatalf("initial OpenPeer failed: %v", err)
+	}
+	_, _ = io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+
+	// 2. Second GET hits EOF on the hijacked/closed socket on the exact same IP;
+	// OpenPeer must evict the stale transport, re-verify the same IP, and retry once.
+	resp, err = client.OpenPeer(t.Context(), st, hostID, http.MethodGet, "/peer/v1/overview", nil, nil)
+	if err != nil {
+		t.Fatalf("expected OpenPeer GET to recover on same IP after pooled socket reset, got %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if string(body) != "ok" || reqCount.Load() != 3 {
+		t.Fatalf("expected transparent same-IP retry (body=%q reqs=%d)", string(body), reqCount.Load())
+	}
+}
+
+func TestRecordMissProgressiveCooldownAndIgnoreCooldown(t *testing.T) {
+	hubID := p.NewID()
+	hubPub, hubPriv, _ := ed25519.GenerateKey(rand.Reader)
+	hostID := p.NewID()
+	hostPub, hostPriv, _ := ed25519.GenerateKey(rand.Reader)
+	ctrlPub, ctrlPriv, _ := ed25519.GenerateKey(rand.Reader)
+	ctrlID := p.NewID()
+	spaceID := p.NewID()
+
+	liveAddr, closeLive := startFakeLANHost(t, hostID, hostPriv, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(p.Device{
+			Identity: p.Identity{ID: hostID, PublicKey: hostPub},
+			Online:   true,
+			Name:     "rescued-mac",
+		})
+	}))
+	defer closeLive()
+
+	st := p.ClientState{
+		Origin: "https://hub.example.test",
+		Key:    ctrlPriv,
+		Membership: p.Membership{
+			Hub:      p.Identity{ID: hubID, PublicKey: hubPub},
+			SpaceID:  spaceID,
+			UserID:   "u1",
+			DeviceID: ctrlID,
+			Role:     p.Controller,
+		},
+	}
+	grant := p.IssueGrant(p.Grant{
+		HubID:      hubID,
+		SpaceID:    spaceID,
+		UserID:     "u1",
+		Controller: p.Identity{ID: ctrlID, PublicKey: ctrlPub},
+		Host:       p.Identity{ID: hostID, PublicKey: hostPub},
+		Policy:     1,
+		Expires:    time.Now().Add(4 * time.Minute).Unix(),
+	}, hubPriv)
+
+	client := &Client{}
+	client.RememberHost(st, hostID, grant)
+	client.RememberHostAddrs(st, hostID, []string{liveAddr})
+	key := routeKey(st, hostID)
+
+	// Progressive cooldown: 15s -> 30s -> 60s.
+	client.RecordMiss(st, hostID)
+	d1 := time.Until(client.misses[key])
+	if d1 < 12*time.Second || d1 > 16*time.Second {
+		t.Fatalf("1st miss cooldown = %v, want ~15s", d1)
+	}
+	client.RecordMiss(st, hostID)
+	d2 := time.Until(client.misses[key])
+	if d2 < 27*time.Second || d2 > 31*time.Second {
+		t.Fatalf("2nd miss cooldown = %v, want ~30s", d2)
+	}
+	client.RecordMiss(st, hostID)
+	d3 := time.Until(client.misses[key])
+	if d3 < 57*time.Second || d3 > 61*time.Second {
+		t.Fatalf("3rd miss cooldown = %v, want ~60s", d3)
+	}
+
+	// Normal HostInfo respects cooldown.
+	if _, err := client.HostInfo(t.Context(), st, hostID); !errors.Is(err, ErrDiscoveryCoolingDown) {
+		t.Fatalf("expected ErrDiscoveryCoolingDown, got %v", err)
+	}
+
+	// WithIgnoreCooldown bypasses cooldown and resets miss counter on success.
+	dev, err := client.HostInfo(WithIgnoreCooldown(t.Context()), st, hostID)
+	if err != nil || dev.Name != "rescued-mac" {
+		t.Fatalf("expected WithIgnoreCooldown to rescue via LAN, got dev=%+v err=%v", dev, err)
+	}
+	if client.missCounts[key] != 0 || !client.misses[key].IsZero() {
+		t.Fatalf("expected miss state cleared on LAN success, got count=%d until=%v", client.missCounts[key], client.misses[key])
+	}
+}
+
+func TestEnsureHubGrantBoundedWhenHubStalls(t *testing.T) {
+	hubID := p.NewID()
+	hubPub, hubPriv, _ := ed25519.GenerateKey(rand.Reader)
+	hostID := p.NewID()
+	hostPub, hostPriv, _ := ed25519.GenerateKey(rand.Reader)
+	ctrlPub, ctrlPriv, _ := ed25519.GenerateKey(rand.Reader)
+	ctrlID := p.NewID()
+	spaceID := p.NewID()
+
+	liveAddr, closeLive := startFakeLANHost(t, hostID, hostPriv, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(p.Device{
+			Identity: p.Identity{ID: hostID, PublicKey: hostPub},
+			Online:   true,
+		})
+	}))
+	defer closeLive()
+
+	hubLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hubSrv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Stall until client context cancels.
+		<-r.Context().Done()
+	})}
+	go hubSrv.Serve(hubLn)
+	defer hubSrv.Close()
+
+	st := p.ClientState{
+		Origin: "http://" + hubLn.Addr().String(),
+		Key:    ctrlPriv,
+		Membership: p.Membership{
+			Hub:      p.Identity{ID: hubID, PublicKey: hubPub},
+			SpaceID:  spaceID,
+			UserID:   "u1",
+			DeviceID: ctrlID,
+			Role:     p.Controller,
+			Token:    "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG",
+		},
+	}
+	validSoonExpiring := p.IssueGrant(p.Grant{
+		HubID:      hubID,
+		SpaceID:    spaceID,
+		UserID:     "u1",
+		Controller: p.Identity{ID: ctrlID, PublicKey: ctrlPub},
+		Host:       p.Identity{ID: hostID, PublicKey: hostPub},
+		Policy:     1,
+		Expires:    time.Now().Add(10 * time.Second).Unix(),
+	}, hubPriv)
+
+	client := &Client{
+		DiscoverAddrs: func(_ context.Context, _ string) ([]string, error) {
+			return nil, errors.New("mdns blocked")
+		},
+	}
+	client.RememberHost(st, hostID, validSoonExpiring)
+	client.RememberHostAddrs(st, hostID, []string{liveAddr})
+
+	start := time.Now()
+	target, err := client.DirectRealtimeTarget(t.Context(), st, hostID)
+	elapsed := time.Since(start)
+	if err != nil || target.Grant != validSoonExpiring {
+		t.Fatalf("expected fallback to still-valid cached grant, got target=%+v err=%v", target, err)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("expected bounded grant renewal timeout (<2s), took %v", elapsed)
+	}
+}

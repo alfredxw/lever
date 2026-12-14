@@ -419,6 +419,13 @@ func wrapStaticWebWorkbench(relayHandler http.Handler, dir string) http.Handler 
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("X-Frame-Options", "DENY")
+		if p == "/sw.js" {
+			w.Header().Set("Service-Worker-Allowed", "/")
+			w.Header().Set("Cache-Control", "no-cache")
+		}
 		if p != "/" {
 			rel := strings.TrimPrefix(filepath.Clean("/"+p), "/")
 			full := filepath.Join(cleanDir, rel)

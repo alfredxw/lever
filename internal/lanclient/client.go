@@ -22,11 +22,19 @@ import (
 )
 
 const (
-	lanDialTimeout                = 1500 * time.Millisecond
-	defaultLANFastFallbackTimeout = 450 * time.Millisecond
+	lanDialTimeout                 = 1500 * time.Millisecond
+	defaultLANFastFallbackTimeout  = 450 * time.Millisecond
+	defaultRelayLANReprobeInterval = 30 * time.Second
+	hubGrantRenewValidTimeout      = 800 * time.Millisecond
+	hubGrantRenewExpiredTimeout    = 3 * time.Second
+	hubGrantRequiredTimeout        = 4 * time.Second
 )
 
+var ErrDiscoveryCoolingDown = errors.New("LAN discovery cooling down")
+
 type disableRelayFallbackKey struct{}
+type tryLANUpgradeKey struct{}
+type ignoreCooldownKey struct{}
 
 // WithDisableRelayFallback disables automatic Blind Relay fallback for a single
 // LAN probe when an online Hub route is already available as the fast fallback.
@@ -39,10 +47,35 @@ func relayFallbackDisabled(ctx context.Context) bool {
 	return v
 }
 
+// WithTryLANUpgrade allows a cached relay:// route to periodically re-probe
+// direct LAN (bounded by LANFastFallbackTimeout) so devices returning to the
+// same Wi-Fi automatically upgrade off Blind Relay.
+func WithTryLANUpgrade(ctx context.Context) context.Context {
+	return context.WithValue(ctx, tryLANUpgradeKey{}, true)
+}
+
+func shouldTryLANUpgrade(ctx context.Context) bool {
+	v, _ := ctx.Value(tryLANUpgradeKey{}).(bool)
+	return v
+}
+
+// WithIgnoreCooldown bypasses LAN discovery miss cooldown for a single probe
+// (used when no Hub route is available so LAN always gets a chance to rescue
+// the node even after a prior Hub-online fast-budget miss).
+func WithIgnoreCooldown(ctx context.Context) context.Context {
+	return context.WithValue(ctx, ignoreCooldownKey{}, true)
+}
+
+func shouldIgnoreCooldown(ctx context.Context) bool {
+	v, _ := ctx.Value(ignoreCooldownKey{}).(bool)
+	return v
+}
+
 type route struct {
-	address, token string
-	ifaceIndex     int
-	grant          p.SignedGrant
+	address, token    string
+	ifaceIndex        int
+	grant             p.SignedGrant
+	relayReprobeAfter time.Time
 }
 
 type resolvedAddr struct {
@@ -72,11 +105,15 @@ type Client struct {
 	// LANFastFallbackTimeout bounds how long direct LAN probing waits before
 	// failing over to Blind Relay on foreign Wi-Fi networks (default 450ms).
 	LANFastFallbackTimeout time.Duration
-	mu                sync.Mutex
+	// RelayLANReprobeInterval bounds how frequently a cached relay:// route
+	// attempts to upgrade back to direct LAN during HostInfo probes (default 30s).
+	RelayLANReprobeInterval time.Duration
+	mu                      sync.Mutex
 	lanDisabled       bool
 	routes            map[string]route
 	hints             map[string][]string
 	misses            map[string]time.Time
+	missCounts        map[string]int
 	staleSaved        map[string]bool
 	transports        map[string]*http.Transport
 }
@@ -135,7 +172,12 @@ func (c *Client) RememberHostAddrs(st p.ClientState, host string, addrs []string
 	}
 	c.hints[key] = clean
 	delete(c.misses, key)
+	delete(c.missCounts, key)
 	delete(c.staleSaved, key)
+	if r, ok := c.routes[key]; ok && p.IsRelayAddr(r.address) {
+		r.relayReprobeAfter = time.Time{}
+		c.routes[key] = r
+	}
 }
 
 // Forget drops grants, hints, and transports from an explicitly detached pairing.
@@ -152,6 +194,7 @@ func (c *Client) Forget(st p.ClientState) {
 			}
 			delete(c.routes, key)
 			delete(c.misses, key)
+			delete(c.missCounts, key)
 			delete(c.staleSaved, key)
 		}
 	}
@@ -169,6 +212,7 @@ func (c *Client) Forget(st p.ClientState) {
 func (c *Client) NetworkChanged() {
 	c.mu.Lock()
 	clear(c.misses)
+	clear(c.missCounts)
 	clear(c.staleSaved)
 	for key, r := range c.routes {
 		r.address = ""
@@ -202,6 +246,7 @@ func (c *Client) ActiveRouteAddress(st p.ClientState, host string) string {
 func (c *Client) ResetIdle() {
 	c.mu.Lock()
 	clear(c.misses)
+	clear(c.missCounts)
 	clear(c.staleSaved)
 	transports := make([]*http.Transport, 0, len(c.transports))
 	for _, tr := range c.transports {
@@ -219,6 +264,7 @@ func (c *Client) SetLANAvailable(available bool) {
 	c.lanDisabled = !available
 	if available && wasDisabled {
 		clear(c.misses)
+		clear(c.missCounts)
 		clear(c.staleSaved)
 	}
 	c.mu.Unlock()
@@ -234,22 +280,42 @@ func (c *Client) LANAvailable() bool {
 func (c *Client) ClearDiscoveryBackoff() {
 	c.mu.Lock()
 	clear(c.misses)
+	clear(c.missCounts)
 	clear(c.staleSaved)
 	c.mu.Unlock()
 }
 
-// RecordMiss puts host's LAN discovery on cooldown for 60s so foreign Wi-Fi
-// probes do not repeatedly wait for unreachable local addresses when Hub is online.
+func (c *Client) recordMissLocked(key string) {
+	if c.misses == nil {
+		c.misses = map[string]time.Time{}
+	}
+	if c.missCounts == nil {
+		c.missCounts = map[string]int{}
+	}
+	count := c.missCounts[key] + 1
+	c.missCounts[key] = count
+	var cooldown time.Duration
+	switch {
+	case count <= 1:
+		cooldown = 15 * time.Second
+	case count == 2:
+		cooldown = 30 * time.Second
+	default:
+		cooldown = 60 * time.Second
+	}
+	c.misses[key] = time.Now().Add(cooldown)
+}
+
+// RecordMiss puts host's LAN discovery on progressive cooldown (15s -> 30s -> 60s)
+// so foreign Wi-Fi probes do not repeatedly wait for unreachable local addresses
+// when Hub is online, while transient same-LAN wake-ups recover quickly.
 func (c *Client) RecordMiss(st p.ClientState, host string) {
 	if c.Discover != nil || c.DiscoverAddrs != nil {
 		return
 	}
 	key := routeKey(st, host)
 	c.mu.Lock()
-	if c.misses == nil {
-		c.misses = map[string]time.Time{}
-	}
-	c.misses[key] = time.Now().Add(60 * time.Second)
+	c.recordMissLocked(key)
 	c.mu.Unlock()
 }
 
@@ -468,17 +534,17 @@ func (c *Client) resolveAddr(ctx context.Context, key, host string, pub []byte, 
 		}()
 	}
 
-	skipCandidate := skipAddr
-	if skipAddr != "" && skipIface == 0 && len(p.LANInterfaceIndices(skipAddr)) > 0 {
-		// Default-route failure on a local/CGNAT IP may be caused by an active VPN TUN;
-		// allow re-probing the same IP via IP_BOUND_IF while racing Bonjour in parallel.
-		skipCandidate = ""
-	}
-	filtered := make([]string, 0, len(candidates))
+	filtered := make([]string, 0, len(candidates)+1)
 	for _, addr := range candidates {
-		if addr != "" && addr != skipCandidate {
+		if addr != "" && !slices.Contains(filtered, addr) {
 			filtered = append(filtered, addr)
 		}
+	}
+	// Keep the previously active LAN address in the parallel race (even when it
+	// used IP_BOUND_IF or came only from Bonjour): after mobile suspend/resume
+	// a pooled TCP socket can die while the host's LAN IP itself is unchanged.
+	if skipAddr != "" && !p.IsRelayAddr(skipAddr) && !p.IsSSHAddr(skipAddr) && !slices.Contains(filtered, skipAddr) {
+		filtered = append(filtered, skipAddr)
 	}
 	triedCandidatesUpfront := false
 	if len(filtered) > 0 && !staleSaved && (!forceDiscover || skipAddr != "") {
@@ -551,11 +617,21 @@ func (c *Client) resolveAddr(ctx context.Context, key, host string, pub []byte, 
 	}
 }
 
-func (c *Client) ensureHubGrant(ctx context.Context, key string, st p.ClientState, host string, r *route) error {
+func (c *Client) ensureHubGrant(ctx context.Context, key string, st p.ClientState, host string, r *route, renew bool) error {
+	timeout := hubGrantRequiredTimeout
+	if r.token != "" && !renew {
+		if r.grant.Grant.Expires > time.Now().Unix() {
+			timeout = hubGrantRenewValidTimeout
+		} else {
+			timeout = hubGrantRenewExpiredTimeout
+		}
+	}
+	grantCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	var out struct {
 		Grant string `json:"grant"`
 	}
-	if err := st.Do(ctx, "GET", st.SpacePath()+"/devices/"+url.PathEscape(host)+"/lan", nil, &out); err != nil {
+	if err := st.Do(grantCtx, "GET", st.SpacePath()+"/devices/"+url.PathEscape(host)+"/lan", nil, &out); err != nil {
 		return err
 	}
 	s, err := p.ParseGrant(out.Grant)
@@ -652,6 +728,7 @@ func (c *Client) VerifyAndPinDirectAddr(ctx context.Context, st p.ClientState, h
 	}
 	c.routes[key] = r
 	delete(c.misses, key)
+	delete(c.missCounts, key)
 	delete(c.staleSaved, key)
 	c.mu.Unlock()
 	return verified.addr, dev, nil
@@ -677,28 +754,39 @@ func (c *Client) readRoute(ctx context.Context, st p.ClientState, host string, r
 	}
 	if st.IsDirect() && (r.token == "" || renew) {
 		if r.token == "" {
-			return route{}, false, errors.New("缺少局域网直连凭证，请重新扫码配对")
+			return route{}, false, errors.New("缺少直连授权凭证，请重新同步或配对")
 		}
-		return route{}, false, errors.New("电脑端已撤销此设备的局域网授权")
+		return route{}, false, errors.New("电脑端已撤销此设备的访问授权")
 	}
 
+	reprobeInterval := c.RelayLANReprobeInterval
+	if reprobeInterval <= 0 {
+		reprobeInterval = defaultRelayLANReprobeInterval
+	}
+	tryRelayUpgrade := st.IsDirect() && !forceDiscover &&
+		p.IsRelayAddr(r.address) &&
+		shouldTryLANUpgrade(ctx) &&
+		!relayFallbackDisabled(ctx) &&
+		c.LANAvailable() &&
+		!time.Now().Before(r.relayReprobeAfter)
+
 	discovered := false
-	if r.address == "" || forceDiscover {
+	if r.address == "" || forceDiscover || tryRelayUpgrade {
 		discovered = true
 		if st.IsDirect() && p.IsSSHAddr(st.LANAddr) {
 			if c.DialCustom == nil {
 				return route{}, discovered, errors.New("custom peer transport is not configured")
 			}
-			r.address, r.ifaceIndex = strings.TrimSpace(st.LANAddr), 0
+			r.address, r.ifaceIndex, r.relayReprobeAfter = strings.TrimSpace(st.LANAddr), 0, time.Time{}
 		} else if st.IsDirect() {
 			hubProbeOnly := relayFallbackDisabled(ctx)
-			useDirectCooldown := hubProbeOnly && !forceDiscover && c.Discover == nil && c.DiscoverAddrs == nil
+			useDirectCooldown := hubProbeOnly && !forceDiscover && !shouldIgnoreCooldown(ctx) && c.Discover == nil && c.DiscoverAddrs == nil
 			if useDirectCooldown {
 				c.mu.Lock()
 				until := c.misses[key]
 				c.mu.Unlock()
 				if time.Now().Before(until) {
-					return route{}, false, errors.New("LAN discovery cooling down")
+					return route{}, false, ErrDiscoveryCoolingDown
 				}
 			}
 			var saved []string
@@ -741,45 +829,40 @@ func (c *Client) readRoute(ctx context.Context, st p.ClientState, host string, r
 					} else {
 						r.address, r.ifaceIndex = p.RelayAddrPrefix+host, 0
 					}
+					r.relayReprobeAfter = time.Now().Add(reprobeInterval)
 				} else {
-					if useDirectCooldown {
+					if useDirectCooldown && ctx.Err() == nil {
 						c.mu.Lock()
-						if c.misses == nil {
-							c.misses = map[string]time.Time{}
-						}
-						c.misses[key] = time.Now().Add(60 * time.Second)
+						c.recordMissLocked(key)
 						c.mu.Unlock()
 					}
 					return route{}, discovered, err
 				}
 			} else {
-				r.address, r.ifaceIndex = address, ifaceIndex
+				r.address, r.ifaceIndex, r.relayReprobeAfter = address, ifaceIndex, time.Time{}
 			}
 		} else {
-			useCooldown := !forceDiscover && c.Discover == nil && c.DiscoverAddrs == nil
+			useCooldown := !forceDiscover && !shouldIgnoreCooldown(ctx) && c.Discover == nil && c.DiscoverAddrs == nil
 			if useCooldown {
 				c.mu.Lock()
 				until := c.misses[key]
 				c.mu.Unlock()
 				if time.Now().Before(until) {
-					return route{}, false, errors.New("LAN discovery cooling down")
+					return route{}, false, ErrDiscoveryCoolingDown
 				}
 			}
 			recordCooldown := func() {
-				if !useCooldown {
+				if !useCooldown || ctx.Err() != nil {
 					return
 				}
 				c.mu.Lock()
-				if c.misses == nil {
-					c.misses = map[string]time.Time{}
-				}
-				c.misses[key] = time.Now().Add(60 * time.Second)
+				c.recordMissLocked(key)
 				c.mu.Unlock()
 			}
 			if len(hintAddrs) > 0 {
 				needRenew := renew || (r.token != "" && r.grant.Grant.Expires <= time.Now().Unix()+30)
 				if r.token == "" || needRenew {
-					if err := c.ensureHubGrant(ctx, key, st, host, &r); err != nil {
+					if err := c.ensureHubGrant(ctx, key, st, host, &r, renew); err != nil {
 						if r.token == "" || renew {
 							return route{}, discovered, err
 						}
@@ -803,7 +886,7 @@ func (c *Client) readRoute(ctx context.Context, st p.ClientState, host string, r
 				}
 				needRenew := renew || (r.token != "" && r.grant.Grant.Expires <= time.Now().Unix()+30)
 				if r.token == "" || needRenew {
-					if err := c.ensureHubGrant(ctx, key, st, host, &r); err != nil {
+					if err := c.ensureHubGrant(ctx, key, st, host, &r, renew); err != nil {
 						if r.token == "" || renew {
 							return route{}, discovered, err
 						}
@@ -822,7 +905,7 @@ func (c *Client) readRoute(ctx context.Context, st p.ClientState, host string, r
 	if !st.IsDirect() {
 		needRenew := renew || (r.token != "" && r.grant.Grant.Expires <= time.Now().Unix()+30)
 		if r.token == "" || needRenew {
-			if err := c.ensureHubGrant(ctx, key, st, host, &r); err != nil {
+			if err := c.ensureHubGrant(ctx, key, st, host, &r, renew); err != nil {
 				if r.token == "" || renew {
 					return route{}, discovered, err
 				}
@@ -834,6 +917,10 @@ func (c *Client) readRoute(ctx context.Context, st p.ClientState, host string, r
 		c.routes = map[string]route{}
 	}
 	c.routes[key] = r
+	if r.address != "" && !p.IsRelayAddr(r.address) {
+		delete(c.misses, key)
+		delete(c.missCounts, key)
+	}
 	c.mu.Unlock()
 	if discovered && st.IsDirect() && !p.IsSSHAddr(r.address) && !p.IsRelayAddr(r.address) && host == st.Membership.Hub.ID && r.address != "" && r.address != st.LANAddr && c.OnAddressResolved != nil {
 		c.OnAddressResolved(st, host, r.address)
@@ -860,10 +947,11 @@ func (c *Client) exchange(ctx context.Context, st p.ClientState, host, method, p
 	}
 	if err != nil && !errors.As(err, &response) {
 		c.clearRouteAddress(routeKey(st, host), r)
-		// If a saved or cached IP/port failed (e.g. Host restarted on a new port,
-		// changed Wi-Fi IP, or VPN TUN captured default routing), fall back once.
+		// If a saved or cached IP/port failed (e.g. OS-suspended pooled socket after
+		// background resume, Host restarted on a new port, changed Wi-Fi IP, or VPN
+		// TUN captured default routing), re-verify and retry once on a fresh transport.
 		if (st.IsDirect() || method == http.MethodGet) && !p.IsSSHAddr(r.address) && !discovered && ctx.Err() == nil {
-			if fresh, _, discErr := c.readRoute(ctx, st, host, false, true, r.address, r.ifaceIndex); discErr == nil && (fresh.address != r.address || fresh.ifaceIndex != r.ifaceIndex) {
+			if fresh, _, discErr := c.readRoute(ctx, st, host, false, true, r.address, r.ifaceIndex); discErr == nil {
 				r = fresh
 				err = c.direct(ctx, st, r, method, path, body, out)
 				if err == nil {
@@ -880,7 +968,7 @@ func (c *Client) exchange(ctx context.Context, st p.ClientState, host, method, p
 
 func (c *Client) HostInfo(ctx context.Context, st p.ClientState, host string) (p.Device, error) {
 	var d p.Device
-	err := c.exchange(ctx, st, host, http.MethodGet, "/host", nil, &d)
+	err := c.exchange(WithTryLANUpgrade(ctx), st, host, http.MethodGet, "/host", nil, &d)
 	return d, err
 }
 
@@ -1001,7 +1089,7 @@ func (c *Client) OpenPeer(ctx context.Context, st p.ClientState, host, method, p
 	if err != nil && ctx.Err() == nil {
 		c.clearRouteAddress(routeKey(st, host), r)
 		if !discovered && !p.IsSSHAddr(r.address) && method == http.MethodGet && headers.Get("Upgrade") == "" {
-			if fresh, _, discErr := c.readRoute(ctx, st, host, false, true, r.address, r.ifaceIndex); discErr == nil && (fresh.address != r.address || fresh.ifaceIndex != r.ifaceIndex) {
+			if fresh, _, discErr := c.readRoute(ctx, st, host, false, true, r.address, r.ifaceIndex); discErr == nil {
 				resp, err = do(fresh)
 				if err != nil && ctx.Err() == nil {
 					c.clearRouteAddress(routeKey(st, host), fresh)

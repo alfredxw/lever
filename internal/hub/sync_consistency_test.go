@@ -385,6 +385,86 @@ func TestHubDirectPushNoticesSubKindsAndGuardrailDelivery(t *testing.T) {
 	if delivered[1].Kind != "result" || delivered[1].SubKind != "script_notice" || delivered[1].NoticeID != "n-watch-1" || delivered[1].Summary != "CI Passed · all green" || delivered[1].SessionID != "topic-1" {
 		t.Fatalf("unexpected script notice: %+v", delivered[1])
 	}
+
+	// Disabling notifyResults ("Completed Runs") must NOT mute explicit script_notice alerts.
+	delivered = nil
+	off := false
+	var updatedSettings p.PushSettings
+	if err := phone.Do(t.Context(), "PATCH", phone.SpacePath()+"/push", p.PushPreferences{NotifyResults: &off}, &updatedSettings); err != nil {
+		t.Fatal(err)
+	}
+	if updatedSettings.NotifyResults || updatedSettings.NotifyAlerts == nil || !*updatedSettings.NotifyAlerts {
+		t.Fatalf("expected notifyResults=false and notifyAlerts=true, got %+v", updatedSettings)
+	}
+	if err := h.ingestPushNotices(t.Context(), hostPrincipal, []p.PushNoticeEvent{
+		{
+			EventID:      "run:r-plain-done:completed",
+			Kind:         "result",
+			SubKind:      "completed",
+			ChatID:       "chat-1",
+			RunID:        "r-plain-done",
+			AgentName:    "Coder",
+			SessionTitle: "Release",
+		},
+		{
+			EventID:      "notice:n-watch-2",
+			Kind:         "result",
+			SubKind:      "script_notice",
+			ChatID:       "chat-1",
+			SessionID:    "topic-1",
+			RunID:        "r-watch-2",
+			Title:        "Oncall alert · please review draft",
+			AgentName:    "Coder",
+			SessionTitle: "Release",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		more, err := h.deliverNext(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !more {
+			break
+		}
+	}
+	if len(delivered) != 1 || delivered[0].SubKind != "script_notice" || delivered[0].NoticeID != "n-watch-2" {
+		t.Fatalf("expected only script_notice delivered when notifyResults=false, got %+v", delivered)
+	}
+
+	// Disabling notifyAlerts suppresses info script_notice alerts.
+	delivered = nil
+	if err := phone.Do(t.Context(), "PATCH", phone.SpacePath()+"/push", p.PushPreferences{NotifyAlerts: &off}, &updatedSettings); err != nil {
+		t.Fatal(err)
+	}
+	if updatedSettings.NotifyAlerts == nil || *updatedSettings.NotifyAlerts {
+		t.Fatalf("expected notifyAlerts=false after PATCH, got %+v", updatedSettings)
+	}
+	if err := h.ingestPushNotices(t.Context(), hostPrincipal, []p.PushNoticeEvent{
+		{
+			EventID:   "notice:n-watch-3",
+			Kind:      "result",
+			SubKind:   "script_notice",
+			ChatID:    "chat-1",
+			SessionID: "topic-1",
+			Title:     "Muted info notice",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		more, err := h.deliverNext(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !more {
+			break
+		}
+	}
+	if len(delivered) != 0 {
+		t.Fatalf("expected no delivery when notifyAlerts=false, got %+v", delivered)
+	}
 }
 
 func TestHubClearedCursorBidirectionalSync(t *testing.T) {

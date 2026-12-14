@@ -120,17 +120,20 @@ func decodePeerJSON(r *http.Request, out any) error {
 	return nil
 }
 
+func pushBoolPtr(v bool) *bool { return &v }
+
 func (h *Host) readDirectPushSettings(ctx context.Context, controller string, state *p.PushSettings) (bool, error) {
 	id := h.directScopeID()
-	var silence, req, res, fail int
+	var silence, req, alert, res, fail int
 	foundPush := false
-	err := h.App.Store.DB.QueryRowContext(ctx, `SELECT silence_when_desktop_active,notify_requests,notify_results,notify_failures
-		FROM remote_push_devices WHERE hub=? AND space=? AND controller=?`, id, id, controller).Scan(&silence, &req, &res, &fail)
+	err := h.App.Store.DB.QueryRowContext(ctx, `SELECT silence_when_desktop_active,notify_requests,notify_alerts,notify_results,notify_failures
+		FROM remote_push_devices WHERE hub=? AND space=? AND controller=?`, id, id, controller).Scan(&silence, &req, &alert, &res, &fail)
 	if err == nil {
 		foundPush = true
 		state.Enabled = true
 		state.SilenceWhenDesktopActive = silence != 0
 		state.NotifyRequests = req != 0
+		state.NotifyAlerts = pushBoolPtr(alert != 0)
 		state.NotifyResults = res != 0
 		state.NotifyFailures = fail != 0
 	} else if !errors.Is(err, sql.ErrNoRows) {
@@ -166,6 +169,7 @@ func (h *Host) defaultDirectPushSettings(ctx context.Context) p.PushSettings {
 		Enabled:                  false,
 		SilenceWhenDesktopActive: true,
 		NotifyRequests:           true,
+		NotifyAlerts:             pushBoolPtr(true),
 		NotifyResults:            true,
 		NotifyFailures:           true,
 		LiveActivityMode:         "always",
@@ -226,8 +230,11 @@ func (q *peerRequest) putPush(_ http.ResponseWriter, r *http.Request) (any, erro
 			platform = "android"
 		}
 	}
-	if platform != "ios" && platform != "android" {
+	if platform != "ios" && platform != "android" && platform != "web" {
 		return nil, &app.Error{Status: 400, Message: "unsupported push platform"}
+	}
+	if platform == "web" && !cloudPush {
+		return nil, &app.Error{Status: 503, Message: directPushTr(reqLoc, "浏览器推送需要宿主机登录并启用 Lever Cloud", "Browser push requires Lever Cloud to be enabled on this computer")}
 	}
 	if platform == "ios" && isHexToken != nil {
 		return nil, &app.Error{Status: 400, Message: "invalid APNs token"}
@@ -249,14 +256,17 @@ func (q *peerRequest) putPush(_ http.ResponseWriter, r *http.Request) (any, erro
 	id := q.host.directScopeID()
 	ctrl := q.actor.device
 	err := q.host.App.Store.Write(r.Context(), func(tx *sql.Tx) error {
-		sil, nReq, nRes, nFail := 1, 1, 1, 1
-		_ = tx.QueryRow(`SELECT silence_when_desktop_active,notify_requests,notify_results,notify_failures
-			FROM remote_push_devices WHERE hub=? AND space=? AND controller=?`, id, id, ctrl).Scan(&sil, &nReq, &nRes, &nFail)
+		sil, nReq, nAlert, nRes, nFail := 1, 1, 1, 1, 1
+		_ = tx.QueryRow(`SELECT silence_when_desktop_active,notify_requests,notify_alerts,notify_results,notify_failures
+			FROM remote_push_devices WHERE hub=? AND space=? AND controller=?`, id, id, ctrl).Scan(&sil, &nReq, &nAlert, &nRes, &nFail)
 		if in.SilenceWhenDesktopActive != nil {
 			sil = boolToInt(*in.SilenceWhenDesktopActive)
 		}
 		if in.NotifyRequests != nil {
 			nReq = boolToInt(*in.NotifyRequests)
+		}
+		if in.NotifyAlerts != nil {
+			nAlert = boolToInt(*in.NotifyAlerts)
 		}
 		if in.NotifyResults != nil {
 			nRes = boolToInt(*in.NotifyResults)
@@ -264,8 +274,8 @@ func (q *peerRequest) putPush(_ http.ResponseWriter, r *http.Request) (any, erro
 		if in.NotifyFailures != nil {
 			nFail = boolToInt(*in.NotifyFailures)
 		}
-		res, err := tx.Exec(`INSERT INTO remote_push_devices(hub,space,controller,platform,token,apns_env,locale,seal_key,silence_when_desktop_active,notify_requests,notify_results,notify_failures)
-			SELECT hub,space,controller,?,?,?,?,?,?,?,?,? FROM remote_trusted_controllers WHERE hub=? AND space=? AND controller=?
+		res, err := tx.Exec(`INSERT INTO remote_push_devices(hub,space,controller,platform,token,apns_env,locale,seal_key,silence_when_desktop_active,notify_requests,notify_alerts,notify_results,notify_failures)
+			SELECT hub,space,controller,?,?,?,?,?,?,?,?,?,? FROM remote_trusted_controllers WHERE hub=? AND space=? AND controller=?
 			ON CONFLICT(hub,space,controller) DO UPDATE SET
 			platform=excluded.platform,
 			token=excluded.token,
@@ -273,8 +283,8 @@ func (q *peerRequest) putPush(_ http.ResponseWriter, r *http.Request) (any, erro
 			locale=CASE WHEN excluded.locale<>'' THEN excluded.locale ELSE remote_push_devices.locale END,
 			seal_key=excluded.seal_key,
 			silence_when_desktop_active=excluded.silence_when_desktop_active,
-			notify_requests=excluded.notify_requests,notify_results=excluded.notify_results,notify_failures=excluded.notify_failures`,
-			platform, in.Token, apnsEnv, devLocale, in.Key, sil, nReq, nRes, nFail, id, id, ctrl)
+			notify_requests=excluded.notify_requests,notify_alerts=excluded.notify_alerts,notify_results=excluded.notify_results,notify_failures=excluded.notify_failures`,
+			platform, in.Token, apnsEnv, devLocale, in.Key, sil, nReq, nAlert, nRes, nFail, id, id, ctrl)
 		if err != nil {
 			return err
 		}
@@ -321,8 +331,8 @@ func (q *peerRequest) patchPush(_ http.ResponseWriter, r *http.Request) (any, er
 	id := q.host.directScopeID()
 	ctrl := q.actor.device
 	err := q.host.App.Store.Write(r.Context(), func(tx *sql.Tx) error {
-		sets := make([]string, 0, 5)
-		args := make([]any, 0, 8)
+		sets := make([]string, 0, 6)
+		args := make([]any, 0, 9)
 		if in.SilenceWhenDesktopActive != nil {
 			sets = append(sets, "silence_when_desktop_active=?")
 			args = append(args, boolToInt(*in.SilenceWhenDesktopActive))
@@ -330,6 +340,10 @@ func (q *peerRequest) patchPush(_ http.ResponseWriter, r *http.Request) (any, er
 		if in.NotifyRequests != nil {
 			sets = append(sets, "notify_requests=?")
 			args = append(args, boolToInt(*in.NotifyRequests))
+		}
+		if in.NotifyAlerts != nil {
+			sets = append(sets, "notify_alerts=?")
+			args = append(args, boolToInt(*in.NotifyAlerts))
 		}
 		if in.NotifyResults != nil {
 			sets = append(sets, "notify_results=?")
@@ -397,6 +411,9 @@ func (q *peerRequest) patchPush(_ http.ResponseWriter, r *http.Request) (any, er
 		}
 		if in.NotifyRequests != nil {
 			state.NotifyRequests = *in.NotifyRequests
+		}
+		if in.NotifyAlerts != nil {
+			state.NotifyAlerts = pushBoolPtr(*in.NotifyAlerts)
 		}
 		if in.NotifyResults != nil {
 			state.NotifyResults = *in.NotifyResults
@@ -789,7 +806,7 @@ func (h *Host) scanDirectPushEvents(ctx context.Context, seenPendingReqs map[str
 	expires := now.Add(24 * time.Hour).Unix()
 
 	type pendingEv struct {
-		kind, object, status, filterCol string
+		kind, object, status, filterExpr string
 	}
 	var queue []pendingEv
 
@@ -803,7 +820,7 @@ func (h *Host) scanDirectPushEvents(ctx context.Context, seenPendingReqs map[str
 				currentPending[qid] = true
 				if !seenPendingReqs[qid] {
 					seenPendingReqs[qid] = true
-					queue = append(queue, pendingEv{kind: "request", object: qid, status: "pending", filterCol: "notify_requests"})
+					queue = append(queue, pendingEv{kind: "request", object: qid, status: "pending", filterExpr: "notify_requests=1"})
 				}
 			}
 		}
@@ -839,11 +856,11 @@ func (h *Host) scanDirectPushEvents(ctx context.Context, seenPendingReqs map[str
 					continue
 				}
 				seenTerminalRuns[rid] = nowUnix
-				col := "notify_results"
+				filterExpr := "notify_results=1"
 				if status == "failed" || status == "interrupted" || status == "paused" {
-					col = "notify_failures"
+					filterExpr = "notify_failures=1"
 				}
-				queue = append(queue, pendingEv{kind: "run", object: rid, status: status, filterCol: col})
+				queue = append(queue, pendingEv{kind: "run", object: rid, status: status, filterExpr: filterExpr})
 			}
 		}
 		runRows.Close()
@@ -887,11 +904,11 @@ func (h *Host) scanDirectPushEvents(ctx context.Context, seenPendingReqs map[str
 					continue
 				}
 				seenTerminalRuns[seenKey] = nowUnix
-				col := "notify_results"
+				filterExpr := "notify_alerts=1"
 				if sev == "error" {
-					col = "notify_failures"
+					filterExpr = "(notify_alerts=1 OR notify_failures=1)"
 				}
-				queue = append(queue, pendingEv{kind: "notice", object: nid, status: sev, filterCol: col})
+				queue = append(queue, pendingEv{kind: "notice", object: nid, status: sev, filterExpr: filterExpr})
 			}
 		}
 		noticeRows.Close()
@@ -909,7 +926,7 @@ func (h *Host) scanDirectPushEvents(ctx context.Context, seenPendingReqs map[str
 		for _, ev := range queue {
 			if _, err := tx.Exec(`INSERT INTO remote_push_outbox(hub,space,controller,kind,object,status,due,expires)
 				SELECT hub,space,controller,?,?,?,?,? FROM remote_push_devices
-				WHERE hub=? AND space=? AND `+ev.filterCol+`=1
+				WHERE hub=? AND space=? AND `+ev.filterExpr+`
 				ON CONFLICT(hub,space,controller,kind,object) DO UPDATE SET status=excluded.status,due=excluded.due,expires=excluded.expires,attempts=0`,
 				ev.kind, ev.object, ev.status, nowUnix, expires, id, id); err != nil {
 				return err
@@ -932,14 +949,14 @@ func (h *Host) deliverDirectPushNext(ctx context.Context) (bool, error) {
 	var attempts int
 	var controller, kind, object, status, platform, tok, apnsEnv, devLoc string
 	var sealKey []byte
-	var silenceDesktop, nReq, nRes, nFail int
+	var silenceDesktop, nReq, nAlert, nRes, nFail int
 	err := h.App.Store.DB.QueryRowContext(ctx, `SELECT q.id,q.attempts,q.controller,q.kind,q.object,q.status,q.expires,
-		p.platform,p.token,p.apns_env,p.locale,p.seal_key,p.silence_when_desktop_active,p.notify_requests,p.notify_results,p.notify_failures
+		p.platform,p.token,p.apns_env,p.locale,p.seal_key,p.silence_when_desktop_active,p.notify_requests,p.notify_alerts,p.notify_results,p.notify_failures
 		FROM remote_push_outbox q
 		JOIN remote_push_devices p ON (p.hub,p.space,p.controller)=(q.hub,q.space,q.controller)
 		WHERE q.hub=? AND q.space=? AND q.due<=? ORDER BY q.due,q.id LIMIT 1`, id, id, nowUnix).Scan(
 		&rowID, &attempts, &controller, &kind, &object, &status, &expires,
-		&platform, &tok, &apnsEnv, &devLoc, &sealKey, &silenceDesktop, &nReq, &nRes, &nFail)
+		&platform, &tok, &apnsEnv, &devLoc, &sealKey, &silenceDesktop, &nReq, &nAlert, &nRes, &nFail)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -1048,7 +1065,7 @@ func (h *Host) deliverDirectPushNext(ctx context.Context) (bool, error) {
 				  AND json_extract(e.data,'$.scriptNotification.id')=?
 				ORDER BY e.sequence DESC LIMIT 1`, id, id, object).Scan(&chatID, &sessionID, &nRunID, &nTitle, &nBody, &nSev)
 			if err == nil && chatID != "" {
-				if (nSev == "error" && nFail != 0) || (nSev != "error" && nRes != 0) {
+				if nAlert != 0 || (nSev == "error" && nFail != 0) {
 					if nSev == "error" {
 						notice.Kind = "failure"
 					} else {
@@ -1065,7 +1082,7 @@ func (h *Host) deliverDirectPushNext(ctx context.Context) (bool, error) {
 							summary = b
 						}
 					}
-					notice.Summary = clipPushRunes(summary, 140)
+					notice.Summary = clipPushRunes(summary, 240)
 					valid = true
 				}
 			}

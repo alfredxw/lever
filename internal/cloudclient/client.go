@@ -80,6 +80,8 @@ type Entitlements struct {
 	UsedBytesIn        int64      `json:"usedBytesIn"`
 	UsedBytesOut       int64      `json:"usedBytesOut"`
 	MonthKey           string     `json:"monthKey"`
+	CheckoutEnabled    bool       `json:"checkoutEnabled"`
+	PortalEnabled      bool       `json:"portalEnabled"`
 }
 
 type Device struct {
@@ -98,6 +100,7 @@ type Device struct {
 	LANHints       []string   `json:"lanHints,omitempty"`
 	CustomRelayURL string     `json:"customRelayUrl,omitempty"`
 	Online         bool       `json:"online"`
+	Draining       bool       `json:"draining,omitempty"`
 	LastSeenAt     *time.Time `json:"lastSeenAt,omitempty"`
 	RevokedAt      *time.Time `json:"revokedAt,omitempty"`
 	CreatedAt      time.Time  `json:"createdAt"`
@@ -135,6 +138,7 @@ type PushConfig struct {
 	Available bool              `json:"available"`
 	IOS       bool              `json:"ios"`
 	Android   bool              `json:"android"`
+	Web       bool              `json:"web,omitempty"`
 	Firebase  *p.FirebaseClient `json:"firebase,omitempty"`
 }
 
@@ -145,9 +149,8 @@ type AuthResult struct {
 }
 
 type RegisterResult struct {
-	Device      Device `json:"device"`
-	Endorsed    bool   `json:"endorsed"`
-	RecoveryKey string `json:"recoveryKey,omitempty"`
+	Device   Device `json:"device"`
+	Endorsed bool   `json:"endorsed"`
 }
 
 type DevicesResult struct {
@@ -606,7 +609,7 @@ func (c *Client) RegisterDevice(ctx context.Context, accountID, name, platform, 
 	return out, err
 }
 
-func (c *Client) RecoverRoot(ctx context.Context, accountID, recoveryKey, name, platform, role, customRelayURL string) (RegisterResult, error) {
+func (c *Client) ResetRoot(ctx context.Context, accountID, name, platform, role, customRelayURL string) (RegisterResult, error) {
 	var out RegisterResult
 	if c.DeviceID == "" || len(c.DevicePriv) != ed25519.PrivateKeySize {
 		return out, errors.New("device Ed25519 key is required")
@@ -614,8 +617,8 @@ func (c *Client) RecoverRoot(ctx context.Context, accountID, recoveryKey, name, 
 	pub := c.DevicePriv.Public().(ed25519.PublicKey)
 	ts := time.Now().UTC().Unix()
 	proof := ed25519.Sign(c.DevicePriv, DeviceRegisterMessage(accountID, c.DeviceID, pub, role, ts))
-	err := c.do(ctx, http.MethodPost, "/v1/account/recover-root", map[string]any{
-		"recoveryKey":    recoveryKey,
+	err := c.do(ctx, http.MethodPost, "/v1/account/reset-root", map[string]any{
+		"confirm":        true,
 		"id":             c.DeviceID,
 		"name":           name,
 		"platform":       platform,
@@ -647,6 +650,21 @@ func (c *Client) EndorseDevice(ctx context.Context, accountID string, target Dev
 		"signature":        sig,
 		"expiresAt":        expiresAtUnix,
 	}, &out, true, false)
+	return out.Device, err
+}
+
+func (c *Client) UpdateDevice(ctx context.Context, deviceID string, name *string, draining *bool) (Device, error) {
+	payload := map[string]any{}
+	if name != nil {
+		payload["name"] = strings.TrimSpace(*name)
+	}
+	if draining != nil {
+		payload["draining"] = *draining
+	}
+	var out struct {
+		Device Device `json:"device"`
+	}
+	err := c.do(ctx, http.MethodPatch, "/v1/devices/"+url.PathEscape(deviceID), payload, &out, true, false)
 	return out.Device, err
 }
 
@@ -704,6 +722,10 @@ func (c *Client) UpsertPushEndpoint(ctx context.Context, platform, pushToken, ap
 		"pushToken": pushToken,
 		"apnsEnv":   apnsEnv,
 	}, nil, true, true)
+}
+
+func (c *Client) DeletePushEndpoint(ctx context.Context) error {
+	return c.do(ctx, http.MethodDelete, "/v1/push/endpoint", nil, nil, true, true)
 }
 
 func (c *Client) DeliverBlindPush(ctx context.Context, targetDeviceID, locale string, env p.PushEnvelope) (bool, error) {
@@ -778,18 +800,48 @@ func (c *Client) CreateBillingPortal(ctx context.Context, returnURL string) (str
 	return out.URL, err
 }
 
-// --- Ephemeral Web QR Login Approver ---
+// --- Device & Ephemeral Web QR Login ---
 
 type WebQRAuthRequest struct {
 	ControlPlaneURL string            `json:"controlPlaneUrl"`
 	ChallengeID     string            `json:"challengeId"`
 	DeviceID        string            `json:"deviceId"`
 	DeviceName      string            `json:"deviceName"`
+	Platform        string            `json:"platform"`
+	Role            string            `json:"role"`
 	PublicKey       ed25519.PublicKey `json:"publicKey"`
 }
 
+func (r WebQRAuthRequest) IsWebEphemeral() bool {
+	return r.Platform == "" || r.Platform == "web_ephemeral"
+}
+
+type WebQRStartResult struct {
+	ChallengeID string    `json:"challengeId"`
+	PollSecret  string    `json:"pollSecret"`
+	ExpiresAt   time.Time `json:"expiresAt"`
+	QRLink      string    `json:"qrLink"`
+}
+
+type WebQRPollResult struct {
+	Status       string         `json:"status"` // pending | claimed | approved | expired
+	Account      *Account       `json:"account,omitempty"`
+	Session      *SessionTokens `json:"session,omitempty"`
+	Entitlements *Entitlements  `json:"entitlements,omitempty"`
+	Device       *Device        `json:"device,omitempty"`
+}
+
+func WebQRProofMessage(deviceID string, pub ed25519.PublicKey, ts int64) []byte {
+	return []byte(strings.Join([]string{
+		"lever-web-qr-v1",
+		deviceID,
+		base64.RawURLEncoding.EncodeToString(pub),
+		strconv.FormatInt(ts, 10),
+	}, "\n"))
+}
+
 // ParseWebQRAuthLink parses a QR login link of the form:
-// leverdevice://web-auth?cp=...&id=...&dev=...&pub=...&name=...
+// leverdevice://web-auth?cp=...&id=...&dev=...&pub=...&name=...[&plat=...&role=...]
 func ParseWebQRAuthLink(raw string) (WebQRAuthRequest, bool) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -806,41 +858,127 @@ func ParseWebQRAuthLink(raw string) (WebQRAuthRequest, bool) {
 	if id == "" || dev == "" || err != nil || len(pubRaw) != ed25519.PublicKeySize {
 		return WebQRAuthRequest{}, false
 	}
+	plat := strings.TrimSpace(q.Get("plat"))
+	if plat == "" {
+		plat = "web_ephemeral"
+	}
+	role := strings.TrimSpace(q.Get("role"))
+	if role == "" {
+		role = "controller"
+	}
+	if plat == "web_ephemeral" {
+		role = "controller"
+	}
 	name := strings.TrimSpace(q.Get("name"))
 	if name == "" {
-		name = "Web Browser"
+		if plat == "web_ephemeral" {
+			name = "Web Browser"
+		} else {
+			name = "Lever"
+		}
 	}
 	return WebQRAuthRequest{
 		ControlPlaneURL: strings.TrimRight(strings.TrimSpace(q.Get("cp")), "/"),
 		ChallengeID:     id,
 		DeviceID:        dev,
 		DeviceName:      name,
+		Platform:        plat,
+		Role:            role,
 		PublicKey:       ed25519.PublicKey(pubRaw),
 	}, true
 }
 
-func (c *Client) ApproveWebQR(ctx context.Context, accountID, challengeID, browserDeviceID string, browserPub ed25519.PublicKey, expiresAtUnix int64) (Device, error) {
+func (c *Client) StartDeviceQRLogin(ctx context.Context, deviceName, platform, role string) (WebQRStartResult, error) {
+	var out WebQRStartResult
+	if c.DeviceID == "" || len(c.DevicePriv) != ed25519.PrivateKeySize {
+		return out, errors.New("device Ed25519 key is required")
+	}
+	pub := c.DevicePriv.Public().(ed25519.PublicKey)
+	ts := time.Now().UTC().Unix()
+	proof := ed25519.Sign(c.DevicePriv, WebQRProofMessage(c.DeviceID, pub, ts))
+	err := c.do(ctx, http.MethodPost, "/v1/auth/web-qr/start", map[string]any{
+		"deviceId":   c.DeviceID,
+		"deviceName": deviceName,
+		"platform":   platform,
+		"role":       role,
+		"publicKey":  []byte(pub),
+		"timestamp":  ts,
+		"proof":      proof,
+	}, &out, false, false)
+	return out, err
+}
+
+func (c *Client) PollDeviceQRLogin(ctx context.Context, challengeID, pollSecret string) (WebQRPollResult, error) {
+	var out WebQRPollResult
+	base := strings.TrimRight(strings.TrimSpace(c.BaseURL), "/")
+	if base == "" {
+		return out, errors.New("lever-cloud base URL is not configured")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/v1/auth/web-qr/"+url.PathEscape(strings.TrimSpace(challengeID)), nil)
+	if err != nil {
+		return out, err
+	}
+	req.Header.Set("X-Lever-Poll-Secret", strings.TrimSpace(pollSecret))
+	resp, err := c.httpClient().Do(req)
+	if err != nil {
+		return out, err
+	}
+	defer resp.Body.Close()
+	respRaw, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if err != nil {
+		return out, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		var errBody struct {
+			Error string `json:"error"`
+		}
+		_ = json.Unmarshal(respRaw, &errBody)
+		msg := errBody.Error
+		if msg == "" {
+			msg = strings.TrimSpace(string(respRaw))
+		}
+		return out, &APIError{Status: resp.StatusCode, Message: msg}
+	}
+	if err := json.Unmarshal(respRaw, &out); err != nil {
+		return out, fmt.Errorf("decode lever-cloud response: %w", err)
+	}
+	if out.Status == "approved" && out.Session != nil {
+		c.SetTokens(out.Session.AccessToken, out.Session.RefreshToken)
+	}
+	return out, nil
+}
+
+func (c *Client) ApproveWebQR(ctx context.Context, accountID string, req WebQRAuthRequest, expiresAtUnix int64) (Device, error) {
 	if c.DeviceID == "" || len(c.DevicePriv) != ed25519.PrivateKeySize {
 		return Device{}, errors.New("approver device Ed25519 key is required")
 	}
-	if len(browserPub) != ed25519.PublicKeySize {
-		return Device{}, errors.New("invalid browser public key")
+	if len(req.PublicKey) != ed25519.PublicKeySize {
+		return Device{}, errors.New("invalid target public key")
+	}
+	role := req.Role
+	if role == "" {
+		role = "controller"
 	}
 	now := time.Now().UTC()
-	if expiresAtUnix <= now.Unix() {
-		expiresAtUnix = now.Add(7 * 24 * time.Hour).Unix()
+	if req.IsWebEphemeral() {
+		role = "controller"
+		if expiresAtUnix <= now.Unix() {
+			expiresAtUnix = now.Add(7 * 24 * time.Hour).Unix()
+		}
+		maxExp := now.Add(7 * 24 * time.Hour).Unix()
+		if expiresAtUnix > maxExp {
+			expiresAtUnix = maxExp
+		}
+	} else if expiresAtUnix < 0 {
+		expiresAtUnix = 0
 	}
-	maxExp := now.Add(7 * 24 * time.Hour).Unix()
-	if expiresAtUnix > maxExp {
-		expiresAtUnix = maxExp
-	}
-	sig := ed25519.Sign(c.DevicePriv, EndorsementMessage(accountID, browserDeviceID, browserPub, "controller", expiresAtUnix))
+	sig := ed25519.Sign(c.DevicePriv, EndorsementMessage(accountID, req.DeviceID, req.PublicKey, role, expiresAtUnix))
 	var out struct {
 		Device Device `json:"device"`
 	}
-	err := c.do(ctx, http.MethodPost, "/v1/auth/web-qr/"+url.PathEscape(challengeID)+"/approve", map[string]any{
+	err := c.do(ctx, http.MethodPost, "/v1/auth/web-qr/"+url.PathEscape(req.ChallengeID)+"/approve", map[string]any{
 		"endorserDeviceId": c.DeviceID,
-		"publicKey":        []byte(browserPub),
+		"publicKey":        []byte(req.PublicKey),
 		"signature":        sig,
 		"expiresAt":        expiresAtUnix,
 	}, &out, true, true)

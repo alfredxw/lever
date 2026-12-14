@@ -438,3 +438,21 @@ func TestClearHistoryPrefixForcesUnrecoveredResyncAfterZeroClientSkip(t *testing
 		t.Fatal("timed out waiting for post-gap publication")
 	}
 }
+
+func TestRouteRemoteEventRoutesProviderUsageToOverviewWithoutHistory(t *testing.T) {
+	type emitted struct {
+		channel string
+		ev      model.Event
+		retain  bool
+	}
+	var got []emitted
+	RouteRemoteEventTo("node-ssh-1", model.Event{Type: "provider-usage"}, func(channel string, ev model.Event, retain bool) {
+		got = append(got, emitted{channel: channel, ev: ev, retain: retain})
+	})
+	if len(got) != 1 {
+		t.Fatalf("expected 1 routed channel, got %d: %+v", len(got), got)
+	}
+	if got[0].channel != NodeOverviewChannel("node-ssh-1") || got[0].retain || got[0].ev.NodeID != "node-ssh-1" {
+		t.Fatalf("unexpected provider-usage routing: %+v", got[0])
+	}
+}

@@ -106,7 +106,7 @@ func PinnedTransport(pin string) *http.Transport {
 		DialContext:           HubDialContext,
 		MaxIdleConns:          32,
 		MaxIdleConnsPerHost:   12,
-		IdleConnTimeout:       90 * time.Second,
+		IdleConnTimeout:       45 * time.Second,
 		TLSHandshakeTimeout:   8 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
 		TLSClientConfig:       PinnedTLSConfig(pin),

@@ -287,6 +287,10 @@ func RouteRemoteEventTo(nodeID string, e model.Event, emit func(channel string, 
 		emit(NodeWorksChannel(nodeID), e, true)
 		return
 	}
+	if e.Type == "provider-usage" {
+		emit(NodeOverviewChannel(nodeID), e, false)
+		return
+	}
 	if e.ChatID != "" {
 		emit(NodeChatChannel(nodeID, e.ChatID), e, true)
 		emit(NodeOverviewChannel(nodeID), overviewSignal(e), true)

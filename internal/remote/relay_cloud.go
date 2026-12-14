@@ -14,7 +14,6 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"net/http/httptest"
 	"net/url"
 	"os"
 	"runtime"
@@ -24,6 +23,7 @@ import (
 	"time"
 
 	"lever/internal/cloudclient"
+	"lever/internal/model"
 	"lever/internal/relay"
 	p "lever/internal/remoteproto"
 	"lever/internal/store"
@@ -89,11 +89,14 @@ type CloudStatus struct {
 	Registered      bool                      `json:"registered"`
 	IsRoot          bool                      `json:"isRoot"`
 	Endorsed        bool                      `json:"endorsed"`
-	Online          bool                      `json:"online"`
-	Transport       string                    `json:"transport,omitempty"`
-	RelayID         string                    `json:"relayId,omitempty"`
-	RelayEndpoint   string                    `json:"relayEndpoint,omitempty"`
-	Error           string                    `json:"error,omitempty"`
+	Online          bool                       `json:"online"`
+	Transport       string                     `json:"transport,omitempty"`
+	RelayID         string                     `json:"relayId,omitempty"`
+	RelayEndpoint   string                     `json:"relayEndpoint,omitempty"`
+	PreferredRegion string                     `json:"preferredRegion,omitempty"`
+	CustomRelayURL  string                     `json:"customRelayUrl,omitempty"`
+	RelayTLSPin     string                     `json:"relayTlsPin,omitempty"`
+	Error           string                     `json:"error,omitempty"`
 	PolicyVersion   int64                      `json:"policyVersion,omitempty"`
 	Entitlements    *cloudclient.Entitlements  `json:"entitlements,omitempty"`
 	Devices         []CloudDeviceView          `json:"devices,omitempty"`
@@ -159,6 +162,8 @@ type relayCloudManager struct {
 	standaloneErr    string
 
 	cloudOnline        bool
+	cloudDraining      bool
+	cloudDeviceName    string
 	cloudTrans         string
 	cloudRelayID       string
 	cloudRelayEndpoint string
@@ -166,6 +171,13 @@ type relayCloudManager struct {
 	verifiedDevices    map[string]cloudclient.Device
 	cloudHostIDs       map[string]bool
 	lastEntitlements   *cloudclient.Entitlements
+	activeInvites      map[string]activeCloudInvite
+}
+
+type activeCloudInvite struct {
+	InviteID  string
+	MACKey    []byte
+	ExpiresAt time.Time
 }
 
 // cloudTunnelSpec captures only the CloudConfig fields that change the
@@ -202,6 +214,7 @@ func newRelayCloudManager(h *Host) *relayCloudManager {
 		httpClient:      &http.Client{Timeout: 15 * time.Second},
 		verifiedDevices: map[string]cloudclient.Device{},
 		cloudHostIDs:    map[string]bool{},
+		activeInvites:   map[string]activeCloudInvite{},
 	}
 }
 
@@ -578,6 +591,26 @@ func (m *relayCloudManager) runCloudLoop(ctx context.Context) {
 	}
 }
 
+func effectiveRelayQUICPort(customRelayURL string, fallbackPort int) int {
+	if strings.TrimSpace(customRelayURL) == "" {
+		return fallbackPort
+	}
+	u, err := url.Parse(strings.TrimSpace(customRelayURL))
+	if err != nil {
+		return 0
+	}
+	if portStr := u.Port(); portStr != "" {
+		if n, err := strconv.Atoi(portStr); err == nil && n > 0 && n <= 65535 {
+			return n
+		}
+		return 0
+	}
+	if strings.EqualFold(u.Scheme, "https") {
+		return 443
+	}
+	return 0
+}
+
 func (m *relayCloudManager) connectCloudOnce(ctx context.Context, cfg CloudConfig) (time.Time, error) {
 	cli, err := m.cloudClientFor(ctx, cfg)
 	if err != nil {
@@ -594,8 +627,10 @@ func (m *relayCloudManager) connectCloudOnce(ctx context.Context, cfg CloudConfi
 		return time.Time{}, err
 	}
 	endpoint := strings.TrimRight(ticket.Relay.Endpoint, "/")
+	quicPort := ticket.Relay.QUICPort
 	if cfg.CustomRelayURL != "" {
 		endpoint = strings.TrimRight(cfg.CustomRelayURL, "/")
+		quicPort = effectiveRelayQUICPort(cfg.CustomRelayURL, 0)
 	}
 	var tlsCfg *tls.Config
 	if cfg.RelayTLSPin != "" {
@@ -603,7 +638,7 @@ func (m *relayCloudManager) connectCloudOnce(ctx context.Context, cfg CloudConfi
 	}
 	hc, err := relay.DialHost(ctx, relay.DialOptions{
 		Endpoint:  endpoint,
-		QUICPort:  ticket.Relay.QUICPort,
+		QUICPort:  quicPort,
 		Ticket:    ticket.Ticket,
 		DeviceID:  cli.DeviceID,
 		TLSConfig: tlsCfg,
@@ -655,7 +690,7 @@ func (m *relayCloudManager) connectCloudOnce(ctx context.Context, cfg CloudConfi
 	defer hbCancel()
 	go func() {
 		presenceTicker := time.NewTicker(2 * time.Minute)
-		keepaliveTicker := time.NewTicker(45 * time.Second)
+		keepaliveTicker := time.NewTicker(15 * time.Second)
 		defer presenceTicker.Stop()
 		defer keepaliveTicker.Stop()
 
@@ -914,8 +949,10 @@ func (m *relayCloudManager) dialPeerViaRelay(ctx context.Context, targetHostID s
 			ct, err := cli.MintConnectTicket(ctx, targetHostID, relay.ProtocolMTLS)
 			if err == nil {
 				endpoint := strings.TrimRight(ct.Relay.Endpoint, "/")
+				quicPort := ct.Relay.QUICPort
 				if ct.CustomRelayURL != "" {
 					endpoint = strings.TrimRight(ct.CustomRelayURL, "/")
+					quicPort = effectiveRelayQUICPort(ct.CustomRelayURL, 0)
 				}
 				var tlsCfg *tls.Config
 				if ccfg.RelayTLSPin != "" {
@@ -923,7 +960,7 @@ func (m *relayCloudManager) dialPeerViaRelay(ctx context.Context, targetHostID s
 				}
 				return relay.DialConnect(ctx, relay.DialOptions{
 					Endpoint:     endpoint,
-					QUICPort:     ct.Relay.QUICPort,
+					QUICPort:     quicPort,
 					Ticket:       ct.Ticket,
 					DeviceID:     cli.DeviceID,
 					TargetHostID: targetHostID,
@@ -1068,9 +1105,28 @@ func (m *relayCloudManager) SyncCloudDevices(ctx context.Context) ([]CloudDevice
 	m.mu.Lock()
 	m.verifiedDevices = verified
 	m.cloudHostIDs = hostIDs
+	if meVerified {
+		m.cloudDraining = me.Draining
+		m.cloudDeviceName = strings.TrimSpace(me.Name)
+	} else {
+		for _, d := range res.Devices {
+			if d.ID == cli.DeviceID {
+				m.cloudDraining = d.Draining
+				m.cloudDeviceName = strings.TrimSpace(d.Name)
+				break
+			}
+		}
+	}
 	m.mu.Unlock()
 
-	// Sync locally verified cloud controllers into direct scope trusted controllers.
+	// Sync locally verified cloud controllers into direct scope trusted controllers,
+	// and prune any devices explicitly revoked on the Cloud control plane.
+	var revokedIDs []string
+	for _, d := range res.Devices {
+		if d.RevokedAt != nil && d.ID != cli.DeviceID {
+			revokedIDs = append(revokedIDs, d.ID)
+		}
+	}
 	if scope, _, err := m.host.ensureDirectScope(ctx, true); err == nil {
 		_ = m.host.App.Store.Write(ctx, func(tx *sql.Tx) error {
 			for _, d := range verified {
@@ -1084,6 +1140,9 @@ func (m *relayCloudManager) SyncCloudDevices(ctx context.Context) ([]CloudDevice
 			return nil
 		})
 	}
+	for _, revokedID := range revokedIDs {
+		m.purgeRevokedCloudDevice(ctx, revokedID)
+	}
 
 	// Attempt zero-code handshake with verified online cloud hosts so they appear in remote_peers.
 	if cfg.Endorsed {
@@ -1095,6 +1154,39 @@ func (m *relayCloudManager) SyncCloudDevices(ctx context.Context) ([]CloudDevice
 		}
 	}
 	return views, nil
+}
+
+func (m *relayCloudManager) purgeRevokedCloudDevice(ctx context.Context, targetID string) {
+	if targetID == "" || targetID == m.host.App.Store.DeviceID {
+		return
+	}
+	scopeID := m.host.directScopeID()
+	var hadLocal bool
+	_ = m.host.App.Store.Write(ctx, func(tx *sql.Tx) error {
+		if res, err := tx.Exec("DELETE FROM remote_trusted_controllers WHERE hub=? AND space=? AND controller=?", scopeID, scopeID, targetID); err == nil {
+			if n, _ := res.RowsAffected(); n > 0 {
+				hadLocal = true
+			}
+		}
+		if res, err := tx.Exec("DELETE FROM remote_peers WHERE node_id=?", targetID); err == nil {
+			if n, _ := res.RowsAffected(); n > 0 {
+				hadLocal = true
+			}
+		}
+		return nil
+	})
+	m.host.nodesMu.Lock()
+	if n := m.host.nodes[targetID]; n != nil {
+		n.cancel()
+		delete(m.host.nodes, targetID)
+		hadLocal = true
+	}
+	m.host.nodesMu.Unlock()
+	m.host.disconnectPeerRealtime(scopeID, scopeID, targetID)
+	m.host.closeWebE2EESessions(model.SharedScope{HubID: scopeID, SpaceID: scopeID}, targetID, webE2EEGoAwayRevoked, "device revoked")
+	if hadLocal {
+		m.host.reload()
+	}
 }
 
 func (m *relayCloudManager) ensureCloudPeerPaired(parent context.Context, accountID string, target cloudclient.Device) {
@@ -1340,7 +1432,9 @@ func (m *relayCloudManager) drainDropbox(ctx context.Context, endpoint, tlsPin, 
 		if err := json.Unmarshal(plain, &env); err != nil {
 			continue
 		}
-		m.applyDropboxEnvelope(ctx, item.SenderDeviceID, env)
+		if !m.applyDropboxEnvelope(ctx, item.ID, item.SenderDeviceID, env) {
+			continue
+		}
 
 		delReq, err := http.NewRequestWithContext(ctx, http.MethodDelete, strings.TrimRight(endpoint, "/")+"/relay/v1/dropbox/"+url.PathEscape(item.ID), nil)
 		if err == nil {
@@ -1353,7 +1447,7 @@ func (m *relayCloudManager) drainDropbox(ctx context.Context, endpoint, tlsPin, 
 	}
 }
 
-func (m *relayCloudManager) applyDropboxEnvelope(ctx context.Context, senderDeviceID string, env DropboxEnvelope) {
+func (m *relayCloudManager) applyDropboxEnvelope(ctx context.Context, itemID, senderDeviceID string, env DropboxEnvelope) bool {
 	scopeID := m.host.directScopeID()
 	switch env.Kind {
 	case "cursor":
@@ -1363,17 +1457,48 @@ func (m *relayCloudManager) applyDropboxEnvelope(ctx context.Context, senderDevi
 		if len(env.ClearMarks) > 0 && len(env.ClearMarks) <= 500 {
 			_ = m.host.markScopeSessionsCleared(ctx, scopeID, scopeID, senderDeviceID, env.ClearMarks)
 		}
+		return true
 	case "mailbox":
-		if !p.MailboxAllows(env.Method, env.Path) || m.host.works == nil {
-			return
+		if itemID != "" {
+			var existing string
+			if err := m.host.App.Store.DB.QueryRowContext(ctx, "SELECT result FROM remote_mailbox WHERE hub=? AND space=? AND id=?", scopeID, scopeID, itemID).Scan(&existing); err == nil {
+				return true
+			}
 		}
-		req, err := http.NewRequestWithContext(ctx, env.Method, "http://localhost"+env.Path, bytes.NewReader(env.Body))
-		if err != nil {
-			return
+		if !p.MailboxAllows(env.Method, env.Path) {
+			return true
 		}
-		req.Header.Set("Content-Type", "application/json")
-		rec := httptest.NewRecorder()
-		m.host.works.ServeHTTP(rec, req)
+		scope := model.SharedScope{HubID: scopeID, SpaceID: scopeID}
+		actor := peerActor{scope: scope, user: "local", device: senderDeviceID}
+		status, body := m.host.servePeerRecorded(ctx, actor, env.Method, env.Path, env.Body)
+		if status >= 500 {
+			// Keep the encrypted item in the relay dropbox so a transient error can retry.
+			return false
+		}
+		outcome := struct {
+			Status string          `json:"status"`
+			Result p.MailboxResult `json:"result"`
+		}{
+			Status: "rejected",
+			Result: p.MailboxResult{Status: status, Body: body},
+		}
+		switch {
+		case status < 300:
+			outcome.Status = "applied"
+		case status == http.StatusConflict && env.Method == http.MethodPut && bytes.Contains(body, []byte(`"task_note_version"`)):
+			copyID, err := m.host.keepNoteCopy(ctx, itemID, env.Body)
+			if err != nil {
+				return false
+			}
+			outcome.Status = "conflict"
+			outcome.Result.CopyID = copyID
+		}
+		if itemID != "" {
+			_, _ = m.host.App.Store.DB.ExecContext(ctx, "INSERT OR IGNORE INTO remote_mailbox VALUES(?,?,?,?)", scopeID, scopeID, itemID, store.JSON(outcome))
+		}
+		return true
+	default:
+		return true
 	}
 }
 
@@ -1486,6 +1611,26 @@ func (m *relayCloudManager) tryEnqueueOfflineDropbox(ctx context.Context, target
 
 // --- Status & Management Actions ---
 
+func (h *Host) cloudDraining() bool {
+	if h == nil || h.relayCloud == nil {
+		return false
+	}
+	h.relayCloud.mu.RLock()
+	draining := h.relayCloud.cloudDraining
+	h.relayCloud.mu.RUnlock()
+	return draining
+}
+
+func (h *Host) cloudDeviceName() string {
+	if h == nil || h.relayCloud == nil {
+		return ""
+	}
+	h.relayCloud.mu.RLock()
+	name := h.relayCloud.cloudDeviceName
+	h.relayCloud.mu.RUnlock()
+	return name
+}
+
 func (m *relayCloudManager) setStandaloneStatus(online bool, transport, errMsg string) {
 	m.mu.Lock()
 	m.standaloneOnline = online
@@ -1542,6 +1687,9 @@ func (m *relayCloudManager) CloudStatus(ctx context.Context) CloudStatus {
 		Transport:       trans,
 		RelayID:         rid,
 		RelayEndpoint:   rep,
+		PreferredRegion: cfg.PreferredRegion,
+		CustomRelayURL:  cfg.CustomRelayURL,
+		RelayTLSPin:     cfg.RelayTLSPin,
 		Error:           errMsg,
 		PolicyVersion:   cfg.PolicyVersion,
 		Entitlements:    ent,

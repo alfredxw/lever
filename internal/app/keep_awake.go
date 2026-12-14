@@ -225,13 +225,25 @@ WHERE coalesce(json_extract(data,'$.superseded'),0)=0
 	}
 
 	// Remote standby on AC power: keep the host reachable whenever remote
-	// access (Hub executor or LAN listener) is configured and AC power is plugged in.
+	// access (Hub executor, LAN listener, Lever Cloud, or standalone Relay) is
+	// configured and AC power is plugged in.
 	if cfg.Mode == model.KeepAwakeRemoteAC {
 		var hasRemote bool
 		if err := a.Store.ReadDB().QueryRowContext(ctx, `SELECT EXISTS(
 SELECT 1 FROM remote_memberships
 WHERE json_extract(credential,'$.role') IN ('workstation','executor')
   AND (origin<>'' OR lan=1)
+) OR EXISTS(
+SELECT 1 FROM settings
+WHERE key='remote_cloud_config'
+  AND coalesce(json_extract(value,'$.enabled'),0)=1
+  AND coalesce(json_extract(value,'$.registered'),0)=1
+  AND coalesce(json_extract(value,'$.accessToken'),'')<>''
+) OR EXISTS(
+SELECT 1 FROM settings
+WHERE key='remote_relay_config'
+  AND coalesce(json_extract(value,'$.enabled'),0)=1
+  AND coalesce(json_extract(value,'$.endpoint'),'')<>''
 )`).Scan(&hasRemote); err == nil && hasRemote {
 			onAC, known := checkPower(ctx)
 			var onACPtr *bool

@@ -120,4 +120,17 @@ func TestPeerUsageOverviewRoute(t *testing.T) {
 	if out.Local == nil {
 		t.Fatal("expected non-nil local quick summary")
 	}
+
+	// Verify provider-usage events are visible on chat-less peer streams (AccessChat)
+	// and filtered out on chat-scoped streams.
+	ev := model.Event{Type: "provider-usage"}
+	visible, err := host.peerEventVisible(t.Context(), actor.scope, false, "", &ev)
+	if err != nil || !visible || ev.NodeID != host.App.Store.DeviceID {
+		t.Fatalf("expected chat-less provider-usage event to be visible with nodeId, got visible=%t nodeId=%q err=%v", visible, ev.NodeID, err)
+	}
+	chatScopedEv := model.Event{Type: "provider-usage"}
+	visibleScoped, err := host.peerEventVisible(t.Context(), actor.scope, false, "chat-1", &chatScopedEv)
+	if err != nil || visibleScoped {
+		t.Fatalf("expected chat-scoped stream to skip provider-usage, got visible=%t err=%v", visibleScoped, err)
+	}
 }

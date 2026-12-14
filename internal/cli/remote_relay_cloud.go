@@ -113,7 +113,7 @@ func runRemoteRelay(args []string, dir string, in io.Reader, out, errOut io.Writ
 
 func runRemoteCloud(args []string, dir string, out, errOut io.Writer) error {
 	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
-		fmt.Fprintln(out, "lever remote cloud status|providers|login|verify|identities|link|unlink|register|recover-root|devices|endorse|revoke|sync|logout|delete-account|checkout|portal [flags]")
+		fmt.Fprintln(out, "lever remote cloud status|providers|login|verify|identities|link|unlink|register|reset-root|devices|rename|drain|endorse|approve-qr|join-invite|config|revoke|sync|logout|delete-account|checkout|portal [flags]")
 		return nil
 	}
 	sub := args[0]
@@ -259,22 +259,24 @@ func runRemoteCloud(args []string, dir string, out, errOut io.Writer) error {
 			Cloud:  &remote.CloudManageInput{DeviceName: strings.TrimSpace(*name), Role: strings.TrimSpace(*role)},
 		}, out)
 
-	case "recover-root":
-		fs := flag.NewFlagSet("remote cloud recover-root", flag.ContinueOnError)
+	case "reset-root", "recover-root":
+		fs := flag.NewFlagSet("remote cloud reset-root", flag.ContinueOnError)
 		fs.SetOutput(errOut)
 		fs.StringVar(&dir, "data-dir", dir, "Host data directory")
-		recoveryKey := fs.String("recovery-key", "", "offline account recovery key (lvrec_...)")
+		confirm := fs.Bool("yes", false, "confirm revoking all previous devices and resetting root trust")
 		name := fs.String("name", "", "device display name")
 		role := fs.String("role", "workstation", "device role: workstation, executor, or controller")
 		if err := parseFlags(fs, args); err != nil {
 			return err
 		}
+		if !*confirm {
+			return errors.New("pass --yes to confirm revoking all old devices and setting this device as the new root")
+		}
 		return manageRemote(dir, remote.Management{
-			Action: "cloud_recover_root",
+			Action: "cloud_reset_root",
 			Cloud: &remote.CloudManageInput{
-				RecoveryKey: strings.TrimSpace(*recoveryKey),
-				DeviceName:  strings.TrimSpace(*name),
-				Role:        strings.TrimSpace(*role),
+				DeviceName: strings.TrimSpace(*name),
+				Role:       strings.TrimSpace(*role),
 			},
 		}, out)
 
@@ -286,6 +288,44 @@ func runRemoteCloud(args []string, dir string, out, errOut io.Writer) error {
 			return err
 		}
 		return manageRemote(dir, remote.Management{Action: "cloud_sync"}, out)
+
+	case "rename":
+		fs := flag.NewFlagSet("remote cloud rename", flag.ContinueOnError)
+		fs.SetOutput(errOut)
+		fs.StringVar(&dir, "data-dir", dir, "Host data directory")
+		if err := parseFlags(fs, args); err != nil {
+			return err
+		}
+		if fs.NArg() < 2 {
+			return errors.New("usage: lever remote cloud rename DEVICE_ID NEW_NAME")
+		}
+		return manageRemote(dir, remote.Management{
+			Action: "cloud_update_device",
+			Cloud: &remote.CloudManageInput{
+				TargetDeviceID: strings.TrimSpace(fs.Arg(0)),
+				DeviceName:     strings.TrimSpace(strings.Join(fs.Args()[1:], " ")),
+			},
+		}, out)
+
+	case "drain":
+		fs := flag.NewFlagSet("remote cloud drain", flag.ContinueOnError)
+		fs.SetOutput(errOut)
+		fs.StringVar(&dir, "data-dir", dir, "Host data directory")
+		off := fs.Bool("off", false, "disable maintenance draining mode and resume accepting runs")
+		if err := parseFlags(fs, args); err != nil {
+			return err
+		}
+		if fs.NArg() != 1 {
+			return errors.New("usage: lever remote cloud drain [--off] DEVICE_ID")
+		}
+		draining := !*off
+		return manageRemote(dir, remote.Management{
+			Action: "cloud_update_device",
+			Cloud: &remote.CloudManageInput{
+				TargetDeviceID: strings.TrimSpace(fs.Arg(0)),
+				Draining:       &draining,
+			},
+		}, out)
 
 	case "endorse":
 		fs := flag.NewFlagSet("remote cloud endorse", flag.ContinueOnError)
@@ -300,6 +340,61 @@ func runRemoteCloud(args []string, dir string, out, errOut io.Writer) error {
 		return manageRemote(dir, remote.Management{
 			Action: "cloud_endorse",
 			Cloud:  &remote.CloudManageInput{TargetDeviceID: strings.TrimSpace(fs.Arg(0))},
+		}, out)
+
+	case "approve-qr", "approve-web-qr":
+		fs := flag.NewFlagSet("remote cloud approve-qr", flag.ContinueOnError)
+		fs.SetOutput(errOut)
+		fs.StringVar(&dir, "data-dir", dir, "Host data directory")
+		if err := parseFlags(fs, args); err != nil {
+			return err
+		}
+		if fs.NArg() != 1 {
+			return errors.New("usage: lever remote cloud approve-qr 'leverdevice://web-auth?...'")
+		}
+		return manageRemote(dir, remote.Management{
+			Action: "cloud_approve_web_qr",
+			Cloud:  &remote.CloudManageInput{QRLink: strings.TrimSpace(fs.Arg(0))},
+		}, out)
+
+	case "join-invite":
+		fs := flag.NewFlagSet("remote cloud join-invite", flag.ContinueOnError)
+		fs.SetOutput(errOut)
+		fs.StringVar(&dir, "data-dir", dir, "Host data directory")
+		name := fs.String("name", "", "device display name")
+		role := fs.String("role", "workstation", "device role: workstation, executor, or controller")
+		if err := parseFlags(fs, args); err != nil {
+			return err
+		}
+		if fs.NArg() != 1 {
+			return errors.New("usage: lever remote cloud join-invite 'leverdevice://cloud-invite?...'")
+		}
+		return manageRemote(dir, remote.Management{
+			Action: "cloud_invite_join",
+			Cloud: &remote.CloudManageInput{
+				QRLink:     strings.TrimSpace(fs.Arg(0)),
+				DeviceName: strings.TrimSpace(*name),
+				Role:       strings.TrimSpace(*role),
+			},
+		}, out)
+
+	case "config":
+		fs := flag.NewFlagSet("remote cloud config", flag.ContinueOnError)
+		fs.SetOutput(errOut)
+		fs.StringVar(&dir, "data-dir", dir, "Host data directory")
+		region := fs.String("region", "", "preferred relay region (empty to clear)")
+		customRelay := fs.String("custom-relay", "", "optional BYO relay HTTPS endpoint (empty to use Lever Cloud relays)")
+		relayTLSPin := fs.String("relay-tls-pin", "", "optional self-signed relay SPKI pin")
+		if err := parseFlags(fs, args); err != nil {
+			return err
+		}
+		return manageRemote(dir, remote.Management{
+			Action: "cloud_update_settings",
+			Cloud: &remote.CloudManageInput{
+				PreferredRegion: strings.TrimSpace(*region),
+				CustomRelayURL:  strings.TrimSpace(*customRelay),
+				RelayTLSPin:     strings.TrimSpace(*relayTLSPin),
+			},
 		}, out)
 
 	case "revoke":

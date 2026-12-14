@@ -80,7 +80,8 @@ func (s *Server) requireOperatorWriteApproval(w http.ResponseWriter, r *http.Req
 func isReadOnlyRemoteAction(action string) bool {
 	switch strings.TrimSpace(action) {
 	case "status", "diagnostics", "local_info", "devices", "peers", "discover_peers",
-		"browse_roots", "ssh_list", "ssh_test", "inbox", "trusted", "pending_controllers", "login_status":
+		"browse_roots", "ssh_list", "ssh_test", "inbox", "trusted", "pending_controllers", "login_status",
+		"relay_status", "cloud_status", "cloud_providers", "cloud_identities", "cloud_devices":
 		return true
 	default:
 		return false

@@ -3,6 +3,8 @@ package provider
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -49,20 +51,29 @@ func antigravityUsageArgs(version string) []string {
 	return []string{"--print", "/usage", "--output-format", "json"}
 }
 
+// UsageReport bundles live subscription allowance windows with an optional
+// privacy-preserving account fingerprint used to deduplicate shared
+// subscriptions across multiple machines or profiles.
+type UsageReport struct {
+	Windows    []model.UsageWindow
+	AccountKey string
+}
+
 // Usage asks the configured CLI for the signed-in account's allowance without
 // inspecting credentials or sending a prompt. Empty windows with a nil error
 // mean the account has no subscription allowance; errors report probe failures.
-func Usage(ctx context.Context, config model.Provider) ([]model.UsageWindow, error) {
+func Usage(ctx context.Context, config model.Provider) (UsageReport, error) {
 	if !SupportsUsage(config) {
-		return nil, ErrUsageUnsupported
+		return UsageReport{}, ErrUsageUnsupported
 	}
 	probeDir, err := os.MkdirTemp("", "lever-usage-*")
 	if err != nil {
-		return nil, err
+		return UsageReport{}, err
 	}
 	defer os.RemoveAll(probeDir)
 	if config.Type == "antigravity" {
-		return readAntigravityUsage(ctx, config, probeDir)
+		windows, err := readAntigravityUsage(ctx, config, probeDir)
+		return UsageReport{Windows: windows}, err
 	}
 	var probeOpts []string
 	if config.Type == "claude" {
@@ -70,30 +81,116 @@ func Usage(ctx context.Context, config model.Provider) ([]model.UsageWindow, err
 	}
 	d, err := openNativeClient(ctx, config, probeDir, probeOpts, nativeUsageTimeout)
 	if err != nil {
-		return nil, err
+		return UsageReport{}, err
 	}
 	defer d.close()
 	if config.Type == "codex" {
-		if acct, err := d.call("account/read", object{"refreshToken": false}); err == nil {
+		var acct object
+		if readAcct, err := d.call("account/read", object{"refreshToken": false}); err == nil {
+			acct = readAcct
 			kind := str(obj(acct["account"])["type"])
 			if acct["requiresOpenaiAuth"] == false || (acct["account"] == nil && acct["requiresOpenaiAuth"] == true) || (kind != "" && kind != "chatgpt") {
-				return nil, nil
+				return UsageReport{}, nil
 			}
 		}
 		result, err := d.call("account/rateLimits/read", nil)
 		if err != nil {
-			return nil, err
+			return UsageReport{}, err
 		}
-		return codexUsage(result), nil
+		return UsageReport{
+			Windows:    codexUsage(result),
+			AccountKey: codexAccountKey(acct, result),
+		}, nil
 	}
 	result, err := d.call("get_usage", object{"skip_behaviors": true})
 	if err != nil {
-		return nil, err
+		return UsageReport{}, err
 	}
 	if result["rate_limits_available"] == true && obj(result["rate_limits"]) == nil {
-		return nil, errors.New("Claude did not return a usage report")
+		return UsageReport{}, errors.New("Claude did not return a usage report")
 	}
-	return claudeUsage(result), nil
+	return UsageReport{
+		Windows:    claudeUsage(result),
+		AccountKey: claudeAccountKey(d.initial),
+	}, nil
+}
+
+func usageAccountKey(providerType, kind, canonicalID string) string {
+	canonicalID = strings.TrimSpace(canonicalID)
+	if providerType == "" || kind == "" || canonicalID == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte("lever-usage-account-v1\x00" + providerType + "\x00" + kind + "\x00" + canonicalID))
+	return providerType + ":" + kind + ":" + hex.EncodeToString(sum[:12])
+}
+
+func firstNonEmptyString(values ...string) string {
+	for _, value := range values {
+		if trimmed := strings.TrimSpace(value); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
+}
+
+func codexAccountKey(acct, rateLimits object) string {
+	accountObj := obj(acct["account"])
+	routingObj := obj(acct["workspaceRouting"])
+	if accountID := firstNonEmptyString(
+		str(rateLimits["accountId"]),
+		str(routingObj["chatgptAccountId"]),
+		str(accountObj["accountId"]),
+	); accountID != "" {
+		return usageAccountKey("codex", "acct", accountID)
+	}
+	if userID := firstNonEmptyString(
+		str(acct["userId"]),
+		str(accountObj["userId"]),
+	); userID != "" {
+		return usageAccountKey("codex", "user", userID)
+	}
+	if email := strings.ToLower(strings.TrimSpace(str(accountObj["email"]))); email != "" {
+		plan := strings.ToLower(strings.TrimSpace(firstNonEmptyString(
+			str(obj(rateLimits["rateLimits"])["planType"]),
+			str(accountObj["planType"]),
+		)))
+		canonical := email
+		if plan != "" {
+			canonical += "|" + plan
+		}
+		return usageAccountKey("codex", "email", canonical)
+	}
+	return ""
+}
+
+func claudeAccountKey(initial object) string {
+	acct := obj(initial["account"])
+	if acct == nil {
+		return ""
+	}
+	email := strings.ToLower(strings.TrimSpace(firstNonEmptyString(
+		str(acct["email"]),
+		str(acct["emailAddress"]),
+		str(acct["email_address"]),
+	)))
+	user := firstNonEmptyString(
+		str(acct["accountUuid"]),
+		str(acct["userId"]),
+		str(acct["account_uuid"]),
+		str(acct["user_id"]),
+		email,
+	)
+	if user == "" {
+		return ""
+	}
+	org := firstNonEmptyString(
+		str(acct["organizationUuid"]),
+		str(acct["orgId"]),
+		str(acct["organization_uuid"]),
+		str(acct["org_id"]),
+		str(acct["organization"]),
+	)
+	return usageAccountKey("claude", "acct", org+"|"+user)
 }
 
 func readAntigravityUsage(ctx context.Context, config model.Provider, probeDir string) ([]model.UsageWindow, error) {

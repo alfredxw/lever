@@ -247,6 +247,26 @@ func TestStandaloneRelayPairingFallbackAndEncryptedDropbox(t *testing.T) {
 		).Scan(&seq)
 		return qerr == nil && seq == 77
 	})
+
+	// 7. Verify encrypted mailbox replay routes through servePeer -> works with /api prefix.
+	var replayedPath atomic.Value
+	hostA.works = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		replayedPath.Store(r.Method + " " + r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"issue-dropbox-1"}`))
+	})
+	if err := hostB.relayCloud.EnqueueDropbox(ctx, appA.Store.DeviceID, hostAPub, DropboxEnvelope{
+		Kind:   "mailbox",
+		Method: http.MethodPost,
+		Path:   "/tasks/issues",
+		Body:   json.RawMessage(`{"title":"Offline cloud note"}`),
+	}); err != nil {
+		t.Fatalf("EnqueueDropbox mailbox: %v", err)
+	}
+	waitUntil(t, 5*time.Second, "Host A to decrypt and replay mailbox via /api/tasks/issues", func() bool {
+		v, _ := replayedPath.Load().(string)
+		return v == "POST /api/tasks/issues"
+	})
 }
 
 // --- Mock Lever Cloud Control Plane for Full-Stack Cloud E2EE Integration Test ---
@@ -428,9 +448,6 @@ func (cp *mockCloudControlPlane) serveHTTP(w http.ResponseWriter, r *http.Reques
 			"device":   dev,
 			"endorsed": isRoot,
 		}
-		if isRoot {
-			resp["recoveryKey"] = "lvrec_test_offline_recovery_key_123456"
-		}
 		w.WriteHeader(http.StatusCreated)
 		_ = json.NewEncoder(w).Encode(resp)
 
@@ -479,6 +496,31 @@ func (cp *mockCloudControlPlane) serveHTTP(w http.ResponseWriter, r *http.Reques
 
 	case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/v1/devices/") && strings.HasSuffix(r.URL.Path, "/presence"):
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+
+	case r.Method == http.MethodPatch && strings.HasPrefix(r.URL.Path, "/v1/devices/"):
+		targetID := strings.TrimPrefix(r.URL.Path, "/v1/devices/")
+		var in struct {
+			Name     *string `json:"name,omitempty"`
+			Draining *bool   `json:"draining,omitempty"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&in)
+		cp.mu.Lock()
+		dev, ok := cp.devices[targetID]
+		if !ok {
+			cp.mu.Unlock()
+			http.Error(w, `{"error":"device not found"}`, http.StatusNotFound)
+			return
+		}
+		if in.Name != nil {
+			dev.Name = strings.TrimSpace(*in.Name)
+		}
+		if in.Draining != nil {
+			dev.Draining = *in.Draining
+			cp.policyVer++
+		}
+		cp.devices[targetID] = dev
+		cp.mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{"device": dev})
 
 	case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/v1/devices/"):
 		targetID := strings.TrimPrefix(r.URL.Path, "/v1/devices/")
@@ -646,7 +688,7 @@ func TestCloudControlPlaneEndorsementAndZeroCodeHandshake(t *testing.T) {
 	hostB := Start(appB, nil)
 	defer hostB.Close()
 
-	// 4. Sign in Host A via Email OTP -> auto-registered as Root device, gets offline recoveryKey.
+	// 4. Sign in Host A via Email OTP -> auto-registered as Root device (no offline recoveryKey needed).
 	if _, err := hostA.Manage(ctx, Management{
 		Action: "cloud_email_start",
 		Cloud:  &CloudManageInput{Email: "alice@example.com", ControlPlaneURL: cpSrv.URL},
@@ -668,8 +710,8 @@ func TestCloudControlPlaneEndorsementAndZeroCodeHandshake(t *testing.T) {
 		t.Fatalf("hostA cloud_email_verify: %v", err)
 	}
 	mapA, _ := resA.(map[string]any)
-	if rk, _ := mapA["recoveryKey"].(string); !strings.HasPrefix(rk, "lvrec_") {
-		t.Fatalf("expected lvrec_ recoveryKey on root device init, got %#v", mapA["recoveryKey"])
+	if rk, ok := mapA["recoveryKey"]; ok && rk != "" {
+		t.Fatalf("expected no recoveryKey on root device init, got %#v", rk)
 	}
 
 	// Wait for Root Host A to establish its Cloud Blind Relay tunnel.
@@ -789,6 +831,61 @@ func TestCloudControlPlaneEndorsementAndZeroCodeHandshake(t *testing.T) {
 	openedNotice, err := p.OpenPush(lastEnv.Payload, sealKey)
 	if err != nil || openedNotice.Kind != "test" {
 		t.Fatalf("failed to decrypt Cloud blind push envelope: notice=%+v err=%v", openedNotice, err)
+	}
+
+	// 8b2. Verify Cloud Host accepts platform="web" push registration (zero-knowledge browser Web Push)
+	// and cloud_update_device enforces draining + renamed Host name dynamically over E2EE!
+	webPushRegBody, _ := json.Marshal(p.PushRegistration{
+		Token:    "web:" + appB.Store.DeviceID,
+		Key:      sealKey,
+		Platform: "web",
+		Locale:   "zh-CN",
+	})
+	putWebPushResp, err := hostB.lanClient.OpenPeer(ctx, st, appA.Store.DeviceID, http.MethodPut, "/peer/v1/push", webPushRegBody, nil)
+	if err != nil {
+		t.Fatalf("PUT /peer/v1/push (web) failed: %v", err)
+	}
+	putWebPushRaw, _ := io.ReadAll(putWebPushResp.Body)
+	putWebPushResp.Body.Close()
+	if putWebPushResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected Cloud Host to accept web push registration, got %d: %s", putWebPushResp.StatusCode, string(putWebPushRaw))
+	}
+
+	drainingOn := true
+	if _, err := hostA.Manage(ctx, Management{
+		Action: "cloud_update_device",
+		Cloud: &CloudManageInput{
+			TargetDeviceID: appA.Store.DeviceID,
+			DeviceName:     "Studio Host Renamed",
+			Draining:       &drainingOn,
+		},
+	}); err != nil {
+		t.Fatalf("cloud_update_device rename+drain failed: %v", err)
+	}
+	infoRaw, err := readPeerOverview(t, hostB, st, appA.Store.DeviceID)
+	if err != nil {
+		t.Fatalf("GET /peer/v1/overview after drain failed: %v", err)
+	}
+	if !bytes.Contains(infoRaw, []byte(`"Studio Host Renamed"`)) || !bytes.Contains(infoRaw, []byte(`"draining":true`)) {
+		t.Fatalf("expected renamed + draining node descriptor in overview, got: %s", string(infoRaw))
+	}
+	msgResp, err := hostB.lanClient.OpenPeer(ctx, st, appA.Store.DeviceID, http.MethodPost, "/peer/v1/messages", []byte(`{"chatId":"chat-cloud-e2ee","text":"hi"}`), nil)
+	if err != nil {
+		t.Fatalf("POST /peer/v1/messages while draining failed: %v", err)
+	}
+	msgResp.Body.Close()
+	if msgResp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict when host is draining, got %d", msgResp.StatusCode)
+	}
+	drainingOff := false
+	if _, err := hostA.Manage(ctx, Management{
+		Action: "cloud_update_device",
+		Cloud: &CloudManageInput{
+			TargetDeviceID: appA.Store.DeviceID,
+			Draining:       &drainingOff,
+		},
+	}); err != nil {
+		t.Fatalf("cloud_update_device clear drain failed: %v", err)
 	}
 
 	// 8c. Verify event-driven Cloud Live Activity reports active runs in <2s (not 15s polling!).

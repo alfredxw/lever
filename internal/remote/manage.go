@@ -59,11 +59,13 @@ type CloudManageInput struct {
 	ClientType      string `json:"clientType,omitempty"`
 	Intent          string `json:"intent,omitempty"`
 	LoginID         string `json:"loginId,omitempty"`
+	ChallengeID     string `json:"challengeId,omitempty"`
+	InviteID        string `json:"inviteId,omitempty"`
 	PollSecret      string `json:"pollSecret,omitempty"`
 	CodeVerifier    string `json:"codeVerifier,omitempty"`
 	DeviceName      string `json:"deviceName,omitempty"`
+	Draining        *bool  `json:"draining,omitempty"`
 	Role            string `json:"role,omitempty"`
-	RecoveryKey     string `json:"recoveryKey,omitempty"`
 	TargetDeviceID  string `json:"targetDeviceId,omitempty"`
 	TargetHostPub   []byte `json:"targetHostPub,omitempty"`
 	QRLink          string `json:"qrLink,omitempty"`
@@ -81,7 +83,9 @@ func (h *Host) Paired() bool {
 	var paired bool
 	_ = h.App.Store.DB.QueryRow(`SELECT EXISTS(SELECT 1 FROM remote_memberships WHERE origin<>'' OR lan=1)
 		OR EXISTS(SELECT 1 FROM remote_trusted_controllers)
-		OR EXISTS(SELECT 1 FROM remote_peers)`).Scan(&paired)
+		OR EXISTS(SELECT 1 FROM remote_peers)
+		OR EXISTS(SELECT 1 FROM settings WHERE key='remote_cloud_config' AND coalesce(json_extract(value,'$.enabled'),0)=1 AND coalesce(json_extract(value,'$.accessToken'),'')<>'')
+		OR EXISTS(SELECT 1 FROM settings WHERE key='remote_relay_config' AND coalesce(json_extract(value,'$.enabled'),0)=1 AND coalesce(json_extract(value,'$.endpoint'),'')<>'')`).Scan(&paired)
 	return paired
 }
 func (h *Host) Manage(ctx context.Context, in Management) (any, error) {
@@ -197,8 +201,11 @@ func (h *Host) Manage(ctx context.Context, in Management) (any, error) {
 	case "relay_status", "relay_save", "relay_disconnect", "relay_pair",
 		"cloud_status", "cloud_providers", "cloud_email_start", "cloud_email_verify",
 		"cloud_oauth_start", "cloud_oauth_poll", "cloud_identities", "cloud_unlink_identity",
-		"cloud_register", "cloud_recover_root", "cloud_devices", "cloud_endorse", "cloud_approve_web_qr", "cloud_revoke_device",
-		"cloud_sync", "cloud_logout", "cloud_delete_account", "cloud_checkout", "cloud_portal":
+		"cloud_register", "cloud_reset_root", "cloud_recover_root",
+		"cloud_qr_login_start", "cloud_qr_login_poll",
+		"cloud_invite_start", "cloud_invite_poll", "cloud_invite_cancel", "cloud_invite_join",
+		"cloud_devices", "cloud_endorse", "cloud_approve_web_qr", "cloud_approve_qr", "cloud_revoke_device",
+		"cloud_update_device", "cloud_update_settings", "cloud_sync", "cloud_logout", "cloud_delete_account", "cloud_checkout", "cloud_portal":
 		return h.manageRelayCloud(ctx, in)
 	case "bootstrap":
 		return h.bootstrapLocalNode(ctx, in)

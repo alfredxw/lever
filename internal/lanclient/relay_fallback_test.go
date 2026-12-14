@@ -168,3 +168,55 @@ func TestRelayPairedPeerAutoUpgradesToLANWhenBackHome(t *testing.T) {
 		t.Fatalf("expected OnAddressResolved(%q), got %q", lanAddr, resolvedAddr)
 	}
 }
+
+// TestCachedRelayRouteUpgradesBackToLAN verifies that once a peer falls back to
+// relay:// on foreign Wi-Fi, returning to the same LAN upgrades the cached route
+// back to direct LAN once RelayLANReprobeInterval elapses (without requiring a
+// relay error or NetworkChanged).
+func TestCachedRelayRouteUpgradesBackToLAN(t *testing.T) {
+	hostID := p.NewID()
+	hostPub, hostPriv, _ := ed25519.GenerateKey(rand.Reader)
+	lanAddr, closeHost := startPinnedTestHost(t, hostID, "Office Mac", hostPriv)
+	defer closeHost()
+
+	var lanReachable atomic.Bool
+	var relayDialed atomic.Int32
+	c := &Client{
+		LANFastFallbackTimeout:  80 * time.Millisecond,
+		RelayLANReprobeInterval: 60 * time.Millisecond,
+		DiscoverAddrs: func(ctx context.Context, _ string) ([]string, error) {
+			if !lanReachable.Load() {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			return []string{lanAddr}, nil
+		},
+		CanDialRelay: func(h string) bool { return h == hostID },
+		DialCustom: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			relayDialed.Add(1)
+			return (&net.Dialer{}).DialContext(ctx, "tcp", lanAddr)
+		},
+	}
+
+	st := makeRelayDirectState(hostID, hostPub, hostPriv, "192.0.2.99:4779")
+	if _, err := c.HostInfo(t.Context(), st, hostID); err != nil {
+		t.Fatalf("initial relay HostInfo failed: %v", err)
+	}
+	if !p.IsRelayAddr(c.ActiveRouteAddress(st, hostID)) {
+		t.Fatalf("expected relay route initially, got %q", c.ActiveRouteAddress(st, hostID))
+	}
+
+	// Simulate returning to the same Wi-Fi and waiting past the reprobe interval.
+	lanReachable.Store(true)
+	time.Sleep(80 * time.Millisecond)
+	beforeRelay := relayDialed.Load()
+	if _, err := c.HostInfo(t.Context(), st, hostID); err != nil {
+		t.Fatalf("post-return HostInfo failed: %v", err)
+	}
+	if got := c.ActiveRouteAddress(st, hostID); got != lanAddr {
+		t.Fatalf("expected route to upgrade to LAN %q, got %q", lanAddr, got)
+	}
+	if relayDialed.Load() != beforeRelay {
+		t.Fatalf("expected upgraded HostInfo to bypass Relay, relayDialed went %d -> %d", beforeRelay, relayDialed.Load())
+	}
+}

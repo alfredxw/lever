@@ -9,6 +9,7 @@ import (
 
 	"lever/internal/model"
 	"lever/internal/provider"
+	p "lever/internal/remoteproto"
 )
 
 const (
@@ -18,27 +19,8 @@ const (
 	peerUsageLocalRefreshTimeout = 20 * time.Second
 )
 
-// PeerProviderUsage is the sanitized subscription-quota view exposed to paired
-// clients. It intentionally omits executable paths, config paths, and raw CLI errors.
-type PeerProviderUsage struct {
-	ProviderID  string              `json:"providerId"`
-	ProviderIDs []string            `json:"providerIds,omitempty"`
-	Name        string              `json:"name"`
-	Type        string              `json:"type"`
-	PluginID    string              `json:"pluginId,omitempty"`
-	Windows     []model.UsageWindow `json:"windows"`
-	SampledAt   string              `json:"sampledAt,omitempty"`
-	Stale       bool                `json:"stale,omitempty"`
-	Notice      string              `json:"notice,omitempty"` // "last_reading" | "read_failed"
-}
-
-// PeerUsageOverview combines deduplicated subscription quota windows with the
-// host's Today / 7d local usage quick summary in a single peer round-trip.
-type PeerUsageOverview struct {
-	Subscriptions []PeerProviderUsage           `json:"subscriptions"`
-	Local         *model.LocalStatsQuickSummary `json:"local,omitempty"`
-	FetchedAt     string                        `json:"fetchedAt"`
-}
+type PeerProviderUsage = p.PeerProviderUsage
+type PeerUsageOverview = p.PeerUsageOverview
 
 type usageSourceGroup struct {
 	primary     model.ProviderInfo
@@ -84,7 +66,7 @@ func deduplicateUsageSources(items []model.ProviderInfo) []usageSourceGroup {
 	return groups
 }
 
-func (q *peerRequest) usageOverview(_ http.ResponseWriter, r *http.Request) (any, error) {
+func (q *peerRequest) usageOverview(w http.ResponseWriter, r *http.Request) (any, error) {
 	ctx := r.Context()
 	a := q.host.App
 	refreshParam := r.URL.Query().Get("refresh")
@@ -94,6 +76,9 @@ func (q *peerRequest) usageOverview(_ http.ResponseWriter, r *http.Request) (any
 	probeTimeout := peerUsageProbeTimeout
 	localTimeout := peerUsageLocalTimeout
 	if refresh {
+		// Clear the server's default 20s LAN/SSH WriteTimeout so forced CLI probes
+		// can run up to peerUsageProbeRefreshTimeout (25s) without dropping the connection.
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
 		probeTimeout = peerUsageProbeRefreshTimeout
 		localTimeout = peerUsageLocalRefreshTimeout
 	}
@@ -163,6 +148,7 @@ func (q *peerRequest) usageOverview(_ http.ResponseWriter, r *http.Request) (any
 				SampledAt:   usage.SampledAt,
 				Stale:       usage.Stale,
 				Notice:      notice,
+				AccountKey:  usage.AccountKey,
 			}
 		}(i, src)
 	}

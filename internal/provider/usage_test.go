@@ -171,3 +171,67 @@ func TestAntigravityUsageArgsAndHelpers(t *testing.T) {
 		t.Fatalf("stderr detail = %q", got)
 	}
 }
+
+func TestUsageAccountKeyDerivation(t *testing.T) {
+	// Codex prefers authoritative accountId / chatgptAccountId over userId and email,
+	// producing deterministic opaque fingerprints without leaking raw PII.
+	k1 := codexAccountKey(
+		object{
+			"userId":           "user-abc",
+			"account":          object{"type": "chatgpt", "email": "alice@example.com", "planType": "plus"},
+			"workspaceRouting": object{"chatgptAccountId": "acct-personal-1"},
+		},
+		object{"accountId": "acct-personal-1"},
+	)
+	k2 := codexAccountKey(
+		object{
+			"workspaceRouting": object{"chatgptAccountId": "acct-personal-1"},
+		},
+		object{},
+	)
+	kTeam := codexAccountKey(
+		object{
+			"userId":           "user-abc",
+			"account":          object{"type": "chatgpt", "email": "alice@example.com", "planType": "team"},
+			"workspaceRouting": object{"chatgptAccountId": "acct-team-2"},
+		},
+		object{"accountId": "acct-team-2"},
+	)
+	if !strings.HasPrefix(k1, "codex:acct:") || k1 != k2 {
+		t.Fatalf("expected deterministic codex:acct key, got k1=%q k2=%q", k1, k2)
+	}
+	if k1 == kTeam {
+		t.Fatalf("personal and team workspaces under same email must produce distinct keys: %q", k1)
+	}
+	if strings.Contains(k1, "alice") || strings.Contains(k1, "acct-personal-1") {
+		t.Fatalf("accountKey must not leak raw email or account ID: %q", k1)
+	}
+
+	// Email fallback normalizes case and includes planType.
+	kEmailA := codexAccountKey(object{"account": object{"email": "Alice@Example.com", "planType": "Plus"}}, object{})
+	kEmailB := codexAccountKey(object{"account": object{"email": "alice@example.com", "planType": "plus"}}, object{})
+	kEmailTeam := codexAccountKey(object{"account": object{"email": "alice@example.com", "planType": "team"}}, object{})
+	if !strings.HasPrefix(kEmailA, "codex:email:") || kEmailA != kEmailB || kEmailA == kEmailTeam {
+		t.Fatalf("unexpected codex email fallback keys: a=%q b=%q team=%q", kEmailA, kEmailB, kEmailTeam)
+	}
+
+	// Claude derives opaque fingerprint from initialize.account user/org fields,
+	// while refusing to hash generic API-key fields like tokenSource/apiProvider.
+	cApiKey := claudeAccountKey(object{"account": object{"tokenSource": "env", "apiProvider": "firstParty"}})
+	if cApiKey != "" {
+		t.Fatalf("expected empty accountKey for API-key-only Claude account, got %q", cApiKey)
+	}
+	cAliceOrg1 := claudeAccountKey(object{"account": object{"organizationUuid": "org-1", "email": "Alice@Example.com"}})
+	cAliceOrg1Dup := claudeAccountKey(object{"account": object{"orgId": "org-1", "email": "alice@example.com"}})
+	cBobOrg1 := claudeAccountKey(object{"account": object{"organizationUuid": "org-1", "email": "bob@example.com"}})
+	cAliceOrg2 := claudeAccountKey(object{"account": object{"organizationUuid": "org-2", "email": "alice@example.com"}})
+	if !strings.HasPrefix(cAliceOrg1, "claude:acct:") || cAliceOrg1 != cAliceOrg1Dup {
+		t.Fatalf("expected deterministic claude:acct key, got %q vs %q", cAliceOrg1, cAliceOrg1Dup)
+	}
+	if cAliceOrg1 == cBobOrg1 || cAliceOrg1 == cAliceOrg2 {
+		t.Fatalf("distinct Claude seats/orgs must not collide: alice1=%q bob1=%q alice2=%q", cAliceOrg1, cBobOrg1, cAliceOrg2)
+	}
+	if strings.Contains(cAliceOrg1, "alice") || strings.Contains(cAliceOrg1, "org-1") {
+		t.Fatalf("claude accountKey must not leak raw PII: %q", cAliceOrg1)
+	}
+}

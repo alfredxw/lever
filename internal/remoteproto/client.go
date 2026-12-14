@@ -229,6 +229,15 @@ func (s ClientState) Request(ctx context.Context, method, path string, body []by
 	Sign(req, s.Membership.Token, s.Key, body)
 	return req, nil
 }
+func isIdempotentMethod(method string) bool {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodPut, http.MethodDelete, http.MethodOptions:
+		return true
+	default:
+		return false
+	}
+}
+
 func (s ClientState) Do(ctx context.Context, method, path string, body, out any) error {
 	var raw []byte
 	var err error
@@ -238,9 +247,43 @@ func (s ClientState) Do(ctx context.Context, method, path string, body, out any)
 			return err
 		}
 	}
-	req, err := s.Request(ctx, method, path, raw)
-	if err != nil {
-		return err
+	return s.DoRaw(ctx, method, path, raw, nil, out)
+}
+
+// DoRaw sends a signed Hub request with optional extra headers and retries once
+// on a fresh connection when an idempotent request hits a stale-connection
+// transport error (such as io.EOF or ECONNRESET).
+func (s ClientState) DoRaw(ctx context.Context, method, path string, raw []byte, headers http.Header, out any) error {
+	return s.doRaw(ctx, method, path, raw, headers, out, isIdempotentMethod(method))
+}
+
+// DoRawIdempotent behaves like DoRaw, additionally allowing a single
+// fresh-connection retry for idempotent PATCH/POST endpoints.
+func (s ClientState) DoRawIdempotent(ctx context.Context, method, path string, raw []byte, headers http.Header, out any) error {
+	return s.doRaw(ctx, method, path, raw, headers, out, true)
+}
+
+func (s ClientState) doRaw(ctx context.Context, method, path string, raw []byte, headers http.Header, out any, retryOnStale bool) error {
+	sendOnce := func() error {
+		req, err := s.Request(ctx, method, path, raw)
+		if err != nil {
+			return err
+		}
+		for k, vals := range headers {
+			if len(vals) == 0 {
+				continue
+			}
+			req.Header.Del(k)
+			for _, v := range vals {
+				req.Header.Add(k, v)
+			}
+		}
+		return Exchange(s.HTTPClient(), req, out)
 	}
-	return Exchange(s.HTTPClient(), req, out)
+	err := sendOnce()
+	if err != nil && retryOnStale && ctx.Err() == nil && IsRetryableTransportError(err) {
+		s.CloseIdleConnections()
+		return sendOnce()
+	}
+	return err
 }

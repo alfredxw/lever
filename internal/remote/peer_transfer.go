@@ -70,7 +70,7 @@ func serveTransferRead(w http.ResponseWriter, resolvedPath, leverDataDir string)
 	baseName := filepath.Base(resolvedPath)
 	if !info.IsDir() {
 		if info.Size() > maxTransferBytes {
-			return &app.Error{Status: http.StatusRequestEntityTooLarge, Message: "File exceeds 512 MiB transfer limit"}
+			return &app.Error{Status: http.StatusRequestEntityTooLarge, Message: fmt.Sprintf("File exceeds %d MiB transfer limit", maxTransferBytes>>20)}
 		}
 		sum, err := hashFileSHA256(resolvedPath)
 		if err != nil {

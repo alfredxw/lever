@@ -26,10 +26,11 @@ import (
 // MobileDirectory ties the same route state machine used by desktop to the
 // native foreground refresh. The two credential slots stay independent.
 type MobileDirectory struct {
-	OnRevoked func(p.ClientState)
-	mu        sync.RWMutex
-	nodes     map[string]*Node
-	refreshed bool
+	OnRevoked      func(p.ClientState)
+	OnRouteChanged func()
+	mu             sync.RWMutex
+	nodes          map[string]*Node
+	refreshed      bool
 }
 
 func (d *MobileDirectory) Refresh(ctx context.Context, accounts Accounts, lan *lanclient.Client, hub []p.Device) []p.Device {
@@ -64,6 +65,7 @@ func (d *MobileDirectory) Refresh(ctx context.Context, accounts Accounts, lan *l
 			n = New(t, lan)
 			n.upgradeSuccesses = 1
 			n.upgradeCooldown = 15 * time.Second
+			n.onRouteChanged = d.OnRouteChanged
 		} else {
 			n.Update(t)
 		}
@@ -193,13 +195,73 @@ func (d *MobileDirectory) HasOfflineNode() bool {
 	}
 	return false
 }
+// EnsureNode lazily seeds and probes a single target node on cold start
+// (e.g. background push inline approvals before GET /devices has run).
+func (d *MobileDirectory) EnsureNode(ctx context.Context, accounts Accounts, lan *lanclient.Client, id string) bool {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return false
+	}
+	if d.node(id) != nil {
+		return true
+	}
+	var target Target
+	if peer, ok := accounts.DirectPeer(id); ok {
+		pCopy := peer
+		target = Target{
+			Info: p.Device{
+				Identity: pCopy.Membership.Hub,
+				SpaceID:  pCopy.Membership.SpaceID,
+				Name:     pCopy.HostName,
+				Platform: pCopy.HostPlatform,
+				Role:     p.Workstation,
+			},
+			LAN: &pCopy,
+		}
+		if !accounts.IsDirect() && accounts.Origin != "" {
+			hubCopy := accounts.ClientState
+			target.Hub = &hubCopy
+			target.Info.Online = true
+		}
+	} else if !accounts.IsDirect() && accounts.Origin != "" {
+		hubCopy := accounts.ClientState
+		target = Target{
+			Info: p.Device{
+				Identity: p.Identity{ID: id},
+				SpaceID:  accounts.Membership.SpaceID,
+				Role:     p.Workstation,
+				Online:   true,
+			},
+			Hub: &hubCopy,
+		}
+	} else {
+		return false
+	}
+	n := New(target, lan)
+	n.upgradeSuccesses = 1
+	n.upgradeCooldown = 15 * time.Second
+	n.onRouteChanged = d.OnRouteChanged
+	d.mu.Lock()
+	if existing := d.nodes[id]; existing != nil {
+		n = existing
+	} else {
+		if d.nodes == nil {
+			d.nodes = map[string]*Node{}
+		}
+		d.nodes[id] = n
+	}
+	d.mu.Unlock()
+	n.Probe(ctx)
+	return n.Status().Online
+}
+
 func (d *MobileDirectory) node(id string) *Node {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 	return d.nodes[id]
 }
 
-// Route reports the currently verified active transport route ("lan", "hub", or "")
+// Route reports the currently verified active transport route ("lan", "relay", "ssh", "hub", or "")
 // for node id.
 func (d *MobileDirectory) Route(id string) string {
 	n := d.node(id)

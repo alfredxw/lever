@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"math/big"
 	"mime"
@@ -16,6 +17,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -812,5 +814,375 @@ func TestNodeProbeHubTransientTimeoutHoldsRouteUntilThreshold(t *testing.T) {
 	n.Probe(t.Context())
 	if st := n.Status(); st.Route != "" {
 		t.Fatalf("expected definitive HTTP 503 to clear hub route immediately, got %+v", st)
+	}
+}
+
+func TestNodeOpenReprobesOfflineRouteViaLANCoalesced(t *testing.T) {
+	hostID := p.NewID()
+	hostPub, hostPriv, _ := ed25519.GenerateKey(rand.Reader)
+	ctrlPub, ctrlPriv, _ := ed25519.GenerateKey(rand.Reader)
+	ctrlID := p.NewID()
+
+	var hostProbes atomic.Int32
+	sn, _ := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	leaf := x509.Certificate{
+		SerialNumber: sn,
+		NotBefore:    time.Now().Add(-time.Minute),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, _ := x509.CreateCertificate(rand.Reader, &leaf, &leaf, hostPub, hostPriv)
+	tlsLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lanSrv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/host" {
+			hostProbes.Add(1)
+			time.Sleep(40 * time.Millisecond)
+			_ = json.NewEncoder(w).Encode(p.Device{
+				Identity: p.Identity{ID: hostID, PublicKey: hostPub},
+				SpaceID:  hostID,
+				Name:     "Studio Mac",
+				Platform: "darwin",
+				Role:     p.Workstation,
+				Online:   true,
+				Node: &p.NodeDescriptor{
+					NodeID:                hostID,
+					PublicKey:             hostPub,
+					Name:                  "Studio Mac",
+					Platform:              "darwin",
+					ProtocolVersion:       p.Version,
+					MinCompatibleProtocol: p.Version,
+					Features:              []string{p.FeaturePeer},
+					AccessLevel:           p.AccessWorkspace,
+					Online:                true,
+				},
+			})
+			return
+		}
+		if r.URL.Path == "/peer/v1/overview" {
+			_, _ = io.WriteString(w, `{"ok":true}`)
+			return
+		}
+		http.NotFound(w, r)
+	})}
+	go lanSrv.Serve(tls.NewListener(tlsLn, &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: hostPriv}},
+	}))
+	defer lanSrv.Close()
+
+	hostIdent := p.Identity{ID: hostID, PublicKey: hostPub}
+	grant := p.IssueGrant(p.Grant{
+		HubID:      hostID,
+		SpaceID:    hostID,
+		UserID:     "local",
+		Controller: p.Identity{ID: ctrlID, PublicKey: ctrlPub},
+		Host:       hostIdent,
+		Policy:     1,
+		Expires:    time.Now().Unix() - 1,
+	}, hostPriv)
+	directState := p.ClientState{
+		Direct:      true,
+		LANAddr:     tlsLn.Addr().String(),
+		DirectGrant: grant,
+		Key:         ctrlPriv,
+		Membership: p.Membership{
+			Hub:      hostIdent,
+			SpaceID:  hostID,
+			UserID:   "local",
+			DeviceID: ctrlID,
+			Role:     p.Controller,
+		},
+	}
+	lan := &lanclient.Client{
+		DiscoverAddrs: func(_ context.Context, _ string) ([]string, error) {
+			return nil, errors.New("mdns blocked")
+		},
+	}
+	n := New(Target{
+		Info: p.Device{Identity: hostIdent, SpaceID: hostID, Role: p.Workstation},
+		LAN:  &directState,
+	}, lan)
+	var routeChangedCalls atomic.Int32
+	n.onRouteChanged = func() { routeChangedCalls.Add(1) }
+
+	// Status starts with Route == "". 4 concurrent Open() calls must coalesce into
+	// 1 on-demand probe and all succeed over LAN instead of returning HTTP 503.
+	var wg sync.WaitGroup
+	errs := make([]error, 4)
+	for i := range 4 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			resp, err := n.Open(t.Context(), http.MethodGet, "/overview", nil, nil)
+			if err != nil {
+				errs[idx] = err
+				return
+			}
+			body, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if string(body) != `{"ok":true}` {
+				errs[idx] = errors.New("unexpected body: " + string(body))
+			}
+		}(i)
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent Open[%d] failed: %v", i, err)
+		}
+	}
+	if hostProbes.Load() != 1 {
+		t.Fatalf("expected 1 coalesced /host probe, got %d", hostProbes.Load())
+	}
+	if st := n.Status(); !st.Online || st.Route != "lan" {
+		t.Fatalf("expected recovered lan route, got %+v", st)
+	}
+	if routeChangedCalls.Load() == 0 {
+		t.Fatal("expected onRouteChanged callback after on-demand route recovery")
+	}
+}
+
+func TestNodeOpenFailsOverFromHub503ToLAN(t *testing.T) {
+	hostID := p.NewID()
+	hostPub, hostPriv, _ := ed25519.GenerateKey(rand.Reader)
+	hubPub, hubPriv, _ := ed25519.GenerateKey(rand.Reader)
+	ctrlPub, ctrlPriv, _ := ed25519.GenerateKey(rand.Reader)
+	ctrlID := p.NewID()
+	spaceID := "space-failover"
+
+	sn, _ := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	leaf := x509.Certificate{
+		SerialNumber: sn,
+		NotBefore:    time.Now().Add(-time.Minute),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, _ := x509.CreateCertificate(rand.Reader, &leaf, &leaf, hostPub, hostPriv)
+	tlsLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lanSrv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/peer/v1/overview" {
+			_, _ = io.WriteString(w, `{"via":"lan"}`)
+			return
+		}
+		http.NotFound(w, r)
+	})}
+	go lanSrv.Serve(tls.NewListener(tlsLn, &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: hostPriv}},
+	}))
+	defer lanSrv.Close()
+
+	var hubOffline atomic.Bool
+	hubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/spaces/" + spaceID + "/nodes/" + hostID + "/health":
+			_, _ = w.Write([]byte("true"))
+		case "/api/spaces/" + spaceID + "/nodes/" + hostID + "/overview":
+			if hubOffline.Load() {
+				http.Error(w, "target device is offline", http.StatusServiceUnavailable)
+				return
+			}
+			_, _ = io.WriteString(w, `{"via":"hub"}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer hubSrv.Close()
+
+	hubState := p.ClientState{
+		Origin: hubSrv.URL,
+		Key:    ctrlPriv,
+		Membership: p.Membership{
+			Hub:      p.Identity{ID: "hub-1", PublicKey: hubPub},
+			SpaceID:  spaceID,
+			UserID:   "u1",
+			DeviceID: ctrlID,
+			Role:     p.Controller,
+			Token:    "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG",
+		},
+	}
+	grant := p.IssueGrant(p.Grant{
+		HubID:      "hub-1",
+		SpaceID:    spaceID,
+		UserID:     "u1",
+		Controller: p.Identity{ID: ctrlID, PublicKey: ctrlPub},
+		Host:       p.Identity{ID: hostID, PublicKey: hostPub},
+		Policy:     1,
+		Expires:    time.Now().Add(4 * time.Minute).Unix(),
+	}, hubPriv)
+
+	lan := &lanclient.Client{}
+	lan.RememberHost(hubState, hostID, grant)
+	lan.RememberHostAddrs(hubState, hostID, []string{tlsLn.Addr().String()})
+	// Simulate prior Hub-online LAN miss cooldown so initial Probe settles on Hub.
+	lan.RecordMiss(hubState, hostID)
+
+	n := New(Target{
+		Info: p.Device{
+			Identity: p.Identity{ID: hostID, PublicKey: hostPub},
+			SpaceID:  spaceID,
+			Name:     "Work Mac",
+			Platform: "darwin",
+			Role:     p.Workstation,
+			Online:   true,
+			Node: &p.NodeDescriptor{
+				NodeID:                hostID,
+				PublicKey:             hostPub,
+				Name:                  "Work Mac",
+				Platform:              "darwin",
+				ProtocolVersion:       p.Version,
+				MinCompatibleProtocol: p.Version,
+				Features:              []string{p.FeaturePeer, p.FeatureHealth},
+				AccessLevel:           p.AccessWorkspace,
+				Online:                true,
+			},
+		},
+		Hub: &hubState,
+	}, lan)
+	var routeChanged atomic.Int32
+	n.onRouteChanged = func() { routeChanged.Add(1) }
+
+	// 1. Initial probe lands on Hub due to LAN miss cooldown.
+	n.Probe(t.Context())
+	if st := n.Status(); st.Route != "hub" {
+		t.Fatalf("expected initial hub route while LAN cooling down, got %+v", st)
+	}
+
+	// 2. Host's Hub tunnel drops -> Hub returns 503 target device is offline.
+	// Open(GET) must ignore LAN cooldown, fail over to LAN, and promote route to "lan".
+	hubOffline.Store(true)
+	resp, err := n.Open(t.Context(), http.MethodGet, "/overview", nil, nil)
+	if err != nil {
+		t.Fatalf("Open(GET) failed to rescue via LAN on Hub 503: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != `{"via":"lan"}` {
+		t.Fatalf("expected 200 via LAN, got status=%d body=%q", resp.StatusCode, string(body))
+	}
+	if st := n.Status(); !st.Online || st.Route != "lan" {
+		t.Fatalf("expected promoted lan route, got %+v", st)
+	}
+	if routeChanged.Load() == 0 {
+		t.Fatal("expected onRouteChanged callback after Hub->LAN failover")
+	}
+}
+
+func TestNodeProbeHubFailBypassesLANCooldownToRescue(t *testing.T) {
+	hostID := p.NewID()
+	hostPub, hostPriv, _ := ed25519.GenerateKey(rand.Reader)
+	hubPub, hubPriv, _ := ed25519.GenerateKey(rand.Reader)
+	ctrlPub, ctrlPriv, _ := ed25519.GenerateKey(rand.Reader)
+	ctrlID := p.NewID()
+	spaceID := "space-rescue"
+
+	sn, _ := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	leaf := x509.Certificate{
+		SerialNumber: sn,
+		NotBefore:    time.Now().Add(-time.Minute),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, _ := x509.CreateCertificate(rand.Reader, &leaf, &leaf, hostPub, hostPriv)
+	tlsLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lanSrv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(p.Device{
+			Identity: p.Identity{ID: hostID, PublicKey: hostPub},
+			SpaceID:  spaceID,
+			Name:     "Work Mac",
+			Platform: "darwin",
+			Role:     p.Workstation,
+			Online:   true,
+			Node: &p.NodeDescriptor{
+				NodeID:                hostID,
+				PublicKey:             hostPub,
+				Name:                  "Work Mac",
+				Platform:              "darwin",
+				ProtocolVersion:       p.Version,
+				MinCompatibleProtocol: p.Version,
+				Features:              []string{p.FeaturePeer, p.FeatureHealth},
+				AccessLevel:           p.AccessWorkspace,
+				Online:                true,
+			},
+		})
+	})}
+	go lanSrv.Serve(tls.NewListener(tlsLn, &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: hostPriv}},
+	}))
+	defer lanSrv.Close()
+
+	hubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "target device is offline", http.StatusServiceUnavailable)
+	}))
+	defer hubSrv.Close()
+
+	hubState := p.ClientState{
+		Origin: hubSrv.URL,
+		Key:    ctrlPriv,
+		Membership: p.Membership{
+			Hub:      p.Identity{ID: "hub-rescue", PublicKey: hubPub},
+			SpaceID:  spaceID,
+			UserID:   "u1",
+			DeviceID: ctrlID,
+			Role:     p.Controller,
+			Token:    "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG",
+		},
+	}
+	grant := p.IssueGrant(p.Grant{
+		HubID:      "hub-rescue",
+		SpaceID:    spaceID,
+		UserID:     "u1",
+		Controller: p.Identity{ID: ctrlID, PublicKey: ctrlPub},
+		Host:       p.Identity{ID: hostID, PublicKey: hostPub},
+		Policy:     1,
+		Expires:    time.Now().Add(4 * time.Minute).Unix(),
+	}, hubPriv)
+
+	lan := &lanclient.Client{}
+	lan.RememberHost(hubState, hostID, grant)
+	lan.RememberHostAddrs(hubState, hostID, []string{tlsLn.Addr().String()})
+	lan.RecordMiss(hubState, hostID)
+
+	n := New(Target{
+		Info: p.Device{
+			Identity: p.Identity{ID: hostID, PublicKey: hostPub},
+			SpaceID:  spaceID,
+			Name:     "Work Mac",
+			Platform: "darwin",
+			Role:     p.Workstation,
+			Online:   true,
+			Node: &p.NodeDescriptor{
+				NodeID:                hostID,
+				PublicKey:             hostPub,
+				Name:                  "Work Mac",
+				Platform:              "darwin",
+				ProtocolVersion:       p.Version,
+				MinCompatibleProtocol: p.Version,
+				Features:              []string{p.FeaturePeer, p.FeatureHealth},
+				AccessLevel:           p.AccessWorkspace,
+				Online:                true,
+			},
+		},
+		Hub: &hubState,
+	}, lan)
+
+	// Hub /health returns 503 while LAN is under miss cooldown -> Probe must ignore
+	// cooldown and rescue immediately via LAN.
+	n.Probe(t.Context())
+	if st := n.Status(); !st.Online || st.Route != "lan" {
+		t.Fatalf("expected LAN rescue despite active miss cooldown, got %+v", st)
 	}
 }

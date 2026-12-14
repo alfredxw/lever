@@ -262,11 +262,11 @@ func Revoke(ctx context.Context, lan *lanclient.Client, st p.ClientState) error 
 		_ = lan.UnpairDirect(timeout, st, st.Membership.Hub.ID)
 		return nil
 	}
-	timeout, cancel := context.WithTimeout(ctx, 10*time.Second)
+	timeout, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	err := st.Do(timeout, http.MethodDelete, st.SpacePath()+"/devices/"+url.PathEscape(st.Membership.DeviceID), nil, nil)
 	var he *p.HTTPError
-	if errors.As(err, &he) && he.Status == http.StatusUnauthorized {
+	if errors.As(err, &he) && (he.Status == http.StatusUnauthorized || he.Status == http.StatusNotFound) {
 		return nil
 	}
 	return err

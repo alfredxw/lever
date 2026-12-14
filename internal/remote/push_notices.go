@@ -311,7 +311,7 @@ func buildScriptNoticePushEvent(ctx context.Context, db *sql.DB, hubID, spaceID 
 		Kind:      kind,
 		SubKind:   "script_notice",
 		RunID:     ev.RunID,
-		Title:     clipPushRunes(summary, 140),
+		Title:     clipPushRunes(summary, 240),
 		CreatedAt: time.Now().Unix(),
 	}
 	enrichPushNoticeMeta(ctx, db, ev.ChatID, ev.SessionID, &notice)
