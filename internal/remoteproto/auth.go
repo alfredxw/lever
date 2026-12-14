@@ -169,7 +169,7 @@ func HubTransport() *http.Transport {
 		MaxIdleConns:          32,
 		MaxIdleConnsPerHost:   12,
 		IdleConnTimeout:       45 * time.Second,
-		TLSHandshakeTimeout:   8 * time.Second,
+		TLSHandshakeTimeout:   12 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
 		TLSClientConfig:       HubTLSConfig(),
 		HTTP2: &http.HTTP2Config{

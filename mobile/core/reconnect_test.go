@@ -911,3 +911,153 @@ func TestPushProbeErrorsAndTokenRegistrationEOF(t *testing.T) {
 		t.Fatalf("expected persisted token %q after successful registration, got %q", tokenHex, pref.Token)
 	}
 }
+
+func TestHubDevicesEOFRetryAndOfflineRequestRecovery(t *testing.T) {
+	c := newCore()
+	c.hubDirectoryTimeout = 150 * time.Millisecond
+	c.lan.SetLANAvailable(false)
+
+	hostID := p.NewID()
+	hubID := p.NewID()
+	spaceID := p.NewID()
+	ctrlID := p.NewID()
+	hostPub, _, _ := ed25519.GenerateKey(rand.Reader)
+	hubPub, _, _ := ed25519.GenerateKey(rand.Reader)
+	_, ctrlPriv, _ := ed25519.GenerateKey(rand.Reader)
+
+	var (
+		devCalls   atomic.Int32
+		stallDevs  atomic.Bool
+		healthHits atomic.Int32
+	)
+	testDone := make(chan struct{})
+	hubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/spaces/" + spaceID + "/devices":
+			call := devCalls.Add(1)
+			if call == 1 {
+				// Simulate a stale pooled connection returning EOF on foreground resume.
+				hj, ok := w.(http.Hijacker)
+				if !ok {
+					t.Error("httptest server does not support hijacking")
+					return
+				}
+				conn, _, err := hj.Hijack()
+				if err == nil {
+					_ = conn.Close()
+				}
+				return
+			}
+			if stallDevs.Load() {
+				select {
+				case <-r.Context().Done():
+				case <-testDone:
+				}
+				return
+			}
+			entry := struct {
+				p.Device
+			}{
+				Device: p.Device{
+					Identity: p.Identity{ID: hostID, PublicKey: hostPub},
+					SpaceID:  spaceID,
+					Name:     "MacBook",
+					Platform: "darwin",
+					Role:     p.Workstation,
+					Online:   true,
+					Node: &p.NodeDescriptor{
+						NodeID:                hostID,
+						PublicKey:             hostPub,
+						Name:                  "MacBook",
+						Platform:              "darwin",
+						ProtocolVersion:       p.Version,
+						MinCompatibleProtocol: p.Version,
+						Features:              []string{p.FeaturePeer, p.FeatureHealth},
+						AccessLevel:           p.AccessWorkspace,
+						Online:                true,
+					},
+				},
+			}
+			_ = json.NewEncoder(w).Encode([]any{entry})
+		case "/api/spaces/" + spaceID + "/nodes/" + hostID + "/health":
+			healthHits.Add(1)
+			_, _ = w.Write([]byte("true"))
+		case "/api/spaces/" + spaceID + "/nodes/" + hostID + "/overview":
+			_, _ = w.Write([]byte(`{"agents":[],"chats":[],"sessions":[]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer func() {
+		close(testDone)
+		hubSrv.CloseClientConnections()
+		hubSrv.Close()
+	}()
+
+	acc := multinode.Accounts{
+		ClientState: p.ClientState{
+			Origin: hubSrv.URL,
+			Key:    ctrlPriv,
+			Membership: p.Membership{
+				Hub:      p.Identity{ID: hubID, PublicKey: hubPub},
+				SpaceID:  spaceID,
+				UserID:   "u1",
+				DeviceID: ctrlID,
+				Role:     p.Controller,
+				Token:    strings.Repeat("e", 43),
+			},
+		},
+	}
+	rawAcc, _ := json.Marshal(acc)
+	if err := c.secretSet(accountKey, rawAcc); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. First GET /devices hits EOF on stale connection, retries automatically, and succeeds.
+	rawDevs, source, err := c.request(0, "GET", "/api/spaces/"+spaceID+"/devices", "")
+	if err != nil {
+		t.Fatalf("GET /devices should recover from transient EOF: %v", err)
+	}
+	if source != "" {
+		t.Fatalf("expected live source after EOF retry, got %q", source)
+	}
+	if devCalls.Load() != 2 {
+		t.Fatalf("expected 2 /devices calls (EOF + retry), got %d", devCalls.Load())
+	}
+	var devs []p.Device
+	if err := json.Unmarshal(rawDevs, &devs); err != nil || len(devs) != 1 || !devs[0].Online || devs[0].Route != "hub" {
+		t.Fatalf("expected online hub device, got %s (err=%v)", rawDevs, err)
+	}
+
+	// 2. Next GET /devices times out off-LAN, clearing the active route.
+	stallDevs.Store(true)
+	rawDevs, source, err = c.request(0, "GET", "/api/spaces/"+spaceID+"/devices", "")
+	if err != nil || source != "cache" {
+		t.Fatalf("expected cached fallback on /devices timeout, got source=%q err=%v", source, err)
+	}
+	devs = nil
+	if err := json.Unmarshal(rawDevs, &devs); err != nil || len(devs) != 1 || devs[0].Route != "" {
+		t.Fatalf("expected cleared route after off-LAN timeout, got %s (err=%v)", rawDevs, err)
+	}
+	if got := c.directory.Route(hostID); got != "" {
+		t.Fatalf("expected empty directory route after off-LAN timeout, got %q", got)
+	}
+
+	// 3. Even before another GET /devices runs, a live node request must reprobe Hub /health
+	// and succeed immediately instead of returning HTTP 503 target device is offline.
+	stallDevs.Store(false)
+	beforeHealth := healthHits.Load()
+	rawOverview, _, err := c.request(0, "GET", "/api/spaces/"+spaceID+"/nodes/"+hostID+"/overview", "")
+	if err != nil {
+		t.Fatalf("expected node GET to recover immediately via Hub /health, got %v", err)
+	}
+	if !strings.Contains(string(rawOverview), `"agents"`) {
+		t.Fatalf("unexpected overview response: %s", rawOverview)
+	}
+	if healthHits.Load() <= beforeHealth {
+		t.Fatal("expected on-demand /health probe to recover offline Hub route")
+	}
+	if got := c.directory.Route(hostID); got != "hub" {
+		t.Fatalf("expected recovered route=hub, got %q", got)
+	}
+}

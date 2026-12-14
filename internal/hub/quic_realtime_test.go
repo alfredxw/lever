@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -431,5 +432,80 @@ func TestHubRealtimeWorksScopeAccessLevelAndRequireApproval(t *testing.T) {
 	}
 	if h.authorizeRealtime(t.Context(), devUID, realtime.NodeOverviewChannel(key.device)) {
 		t.Fatal("expected team-space node:* subscription to be denied")
+	}
+}
+
+func TestHubServeLinkEvictsSilentHostOnReadTimeout(t *testing.T) {
+	origPulse, origRead := hubPulseInterval, hubLinkReadTimeout
+	hubPulseInterval = 50 * time.Millisecond
+	hubLinkReadTimeout = 180 * time.Millisecond
+	t.Cleanup(func() {
+		hubPulseInterval = origPulse
+		hubLinkReadTimeout = origRead
+	})
+
+	h, _, _, key, _ := setupHubParityFixture(t)
+	var ownerUser, tokenDigest string
+	if err := h.db.QueryRow("SELECT user_id,token FROM devices WHERE space_id=? AND id=?", key.space, key.device).Scan(&ownerUser, &tokenDigest); err != nil {
+		t.Fatal(err)
+	}
+
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	hubSess, err := tunnelmux.NewSMUXClient(c1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hubSess.Close()
+	hostSess, err := tunnelmux.NewSMUXServer(c2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hostSess.Close()
+
+	hostAcceptErr := make(chan error, 1)
+	go func() {
+		st, err := hostSess.Accept()
+		if err != nil {
+			hostAcceptErr <- err
+			return
+		}
+		defer st.Close()
+		ctrl := tunnelmux.NewControlConn(st)
+		// Drain incoming hello + pings without ever replying pong (simulating a
+		// silently blackholed Host whose TCP socket has not yet RST).
+		for {
+			var f p.Frame
+			if err := ctrl.ReadFrame(&f); err != nil {
+				hostAcceptErr <- nil
+				return
+			}
+		}
+	}()
+
+	ctrlStream, err := hubSess.OpenStream(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.serveLink(t.Context(), principal{
+			user:   ownerUser,
+			device: key.device,
+			space:  key.space,
+			token:  tokenDigest,
+			role:   p.Executor,
+		}, hubSess, tunnelmux.NewControlConn(ctrlStream))
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected serveLink to evict silent host promptly on hubLinkReadTimeout")
+	}
+	if h.online(key) {
+		t.Fatal("expected silent host to be removed from h.links after read timeout")
 	}
 }

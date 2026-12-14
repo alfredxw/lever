@@ -80,11 +80,53 @@ type Host struct {
 	loginCheck                func(string) bool
 }
 type connection struct {
-	state    p.ClientState
-	cancel   context.CancelFunc
-	policyCh chan p.Frame
-	online   bool
-	detail   string
+	state         p.ClientState
+	cancel        context.CancelFunc
+	policyCh      chan p.Frame
+	online        bool
+	detail        string
+	quicPort      int
+	quicNextCheck time.Time
+}
+
+var (
+	hubTunnelReadTimeout    = 45 * time.Second
+	hubTunnelMaxRetryDelay  = 15 * time.Second
+	hubQUICProbeCacheTTL    = 5 * time.Minute
+	hubQUICProbeFailBackoff = 1 * time.Minute
+	originProxyFunc         = http.ProxyFromEnvironment
+)
+
+func originUsesHTTPProxy(origin string) bool {
+	req, err := http.NewRequest(http.MethodGet, origin, nil)
+	if err != nil {
+		return false
+	}
+	proxyURL, err := originProxyFunc(req)
+	return err == nil && proxyURL != nil
+}
+
+func resolveHubQUICPort(ctx context.Context, c *connection) int {
+	st := c.state
+	if !strings.HasPrefix(st.Origin, "https://") || originUsesHTTPProxy(st.Origin) {
+		return 0
+	}
+	now := time.Now()
+	if c.quicNextCheck.IsZero() || !now.Before(c.quicNextCheck) {
+		probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		var me struct {
+			QUICPort int `json:"quicPort"`
+		}
+		if st.Do(probeCtx, http.MethodGet, "/api/me", nil, &me) == nil {
+			c.quicPort = me.QUICPort
+			c.quicNextCheck = time.Now().Add(hubQUICProbeCacheTTL)
+		} else {
+			c.quicPort = 0
+			c.quicNextCheck = time.Now().Add(hubQUICProbeFailBackoff)
+		}
+		cancel()
+	}
+	return c.quicPort
 }
 type Binding struct {
 	AccessLevel     p.AccessLevel `json:"accessLevel"`
@@ -504,6 +546,9 @@ func (h *Host) run(ctx context.Context, c *connection) {
 	for ctx.Err() == nil {
 		start := time.Now()
 		err := h.sync(ctx, c)
+		if time.Since(start) > 30*time.Second {
+			retry = time.Second
+		}
 		if err != nil && ctx.Err() == nil {
 			slog.Warn("hub tunnel disconnected", "origin", c.state.Origin, "hub", c.state.Membership.Hub.ID, "retryIn", retry, "error", err)
 		}
@@ -513,31 +558,18 @@ func (h *Host) run(ctx context.Context, c *connection) {
 			c.detail = err.Error()
 		}
 		h.mu.Unlock()
-		if time.Since(start) > 30*time.Second {
-			retry = time.Second
-		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-time.After(retry + time.Duration(rand.IntN(400))*time.Millisecond):
 		}
-		retry = min(retry*2, 30*time.Second)
+		retry = min(retry*2, hubTunnelMaxRetryDelay)
 	}
 }
 func (h *Host) sync(ctx context.Context, c *connection) error {
 	st := c.state
 	m := st.Membership
-	quicPort := 0
-	if strings.HasPrefix(st.Origin, "https://") {
-		probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		var me struct {
-			QUICPort int `json:"quicPort"`
-		}
-		if st.Do(probeCtx, http.MethodGet, "/api/me", nil, &me) == nil {
-			quicPort = me.QUICPort
-		}
-		cancel()
-	}
+	quicPort := resolveHubQUICPort(ctx, c)
 	session, ctrl, err := h.dialHubTunnel(ctx, st, quicPort)
 	if err != nil {
 		return err
@@ -570,13 +602,18 @@ func (h *Host) sync(ctx context.Context, c *connection) error {
 	h.mu.Unlock()
 
 	ch := make(chan p.Frame, 8)
+	readErrCh := make(chan error, 1)
 	readctx, done := context.WithCancel(ctx)
 	defer done()
 	go func() {
 		defer close(ch)
 		for {
+			if hubTunnelReadTimeout > 0 {
+				_ = ctrl.SetReadDeadline(time.Now().Add(hubTunnelReadTimeout))
+			}
 			var f p.Frame
-			if ctrl.ReadFrame(&f) != nil {
+			if rerr := ctrl.ReadFrame(&f); rerr != nil {
+				readErrCh <- rerr
 				return
 			}
 			select {
@@ -764,6 +801,13 @@ func (h *Host) sync(ctx context.Context, c *connection) error {
 			}
 		case f, ok := <-ch:
 			if !ok {
+				select {
+				case rerr := <-readErrCh:
+					if rerr != nil {
+						return fmt.Errorf("Hub disconnected: %w", rerr)
+					}
+				default:
+				}
 				return errors.New("Hub disconnected")
 			}
 			if f.SpaceID != m.SpaceID || f.DeviceID != m.DeviceID {

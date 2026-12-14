@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/quic-go/quic-go"
 	"github.com/xtaci/smux"
 )
@@ -46,11 +47,40 @@ func SessionDialer(s Session) func(context.Context, string, string) (net.Conn, e
 func smuxConfig() *smux.Config {
 	cfg := smux.DefaultConfig()
 	cfg.Version = 2
-	cfg.KeepAliveInterval = 15 * time.Second
-	cfg.KeepAliveTimeout = 45 * time.Second
+	cfg.KeepAliveInterval = 10 * time.Second
+	cfg.KeepAliveTimeout = 30 * time.Second
 	cfg.MaxReceiveBuffer = 8 << 20
 	cfg.MaxStreamBuffer = 2 << 20
 	return cfg
+}
+
+type fastCloseWSConn struct {
+	net.Conn
+	ws     *websocket.Conn
+	cancel context.CancelFunc
+	once   sync.Once
+	err    error
+}
+
+// WebSocketNetConn adapts a binary WebSocket into a net.Conn whose Close aborts
+// the underlying socket via CloseNow rather than blocking up to 10s on an RFC 6455
+// close handshake over an already-stalled tunnel.
+func WebSocketNetConn(ctx context.Context, ws *websocket.Conn) net.Conn {
+	connCtx, cancel := context.WithCancel(ctx)
+	return &fastCloseWSConn{
+		Conn:   websocket.NetConn(connCtx, ws, websocket.MessageBinary),
+		ws:     ws,
+		cancel: cancel,
+	}
+}
+
+func (c *fastCloseWSConn) Close() error {
+	c.once.Do(func() {
+		c.cancel()
+		c.err = c.ws.CloseNow()
+		_ = c.Conn.Close()
+	})
+	return c.err
 }
 
 type smuxSession struct {
@@ -200,7 +230,7 @@ func (c *ControlConn) WriteFrame(v any) error {
 	binary.BigEndian.PutUint32(hdr[:], uint32(len(raw)))
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
-	_ = c.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	_ = c.conn.SetWriteDeadline(time.Now().Add(20 * time.Second))
 	if _, err := c.conn.Write(hdr[:]); err != nil {
 		return err
 	}

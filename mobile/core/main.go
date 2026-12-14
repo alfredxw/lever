@@ -1318,29 +1318,26 @@ func (c *core) request(reqID uint64, method, path, body string) (json.RawMessage
 		hasCached := len(c.lastHubDevices) > 0
 		customTimeout := c.hubDirectoryTimeout
 		c.mu.Unlock()
-		dirTimeout := 10 * time.Second
-		if hasCached || len(accounts.Peers) > 0 {
-			dirTimeout = 5 * time.Second
+		dirTimeout := 12 * time.Second
+		if (hasCached && c.lan.LANAvailable()) || len(accounts.Peers) > 0 {
+			dirTimeout = 8 * time.Second
 		}
 		if customTimeout > 0 {
 			dirTimeout = customTimeout
 		}
 		reqCtx, reqCancel = context.WithTimeout(ctx, dirTimeout)
 	}
-	req, err := st.Request(reqCtx, method, target, []byte(body))
-	if err != nil {
-		if reqCancel != nil {
-			reqCancel()
-		}
-		return nil, "", err
-	}
-	req.Header.Set("Accept-Language", c.currentLocale())
 	var out json.RawMessage
-	httpClient := st.HTTPClient()
 	if requestTimeout(method, path) > 30*time.Second {
-		httpClient = st.StreamingClient()
+		var req *http.Request
+		req, err = st.Request(reqCtx, method, target, []byte(body))
+		if err == nil {
+			req.Header.Set("Accept-Language", c.currentLocale())
+			err = p.Exchange(st.StreamingClient(), req, &out)
+		}
+	} else {
+		err = st.DoRaw(reqCtx, method, target, []byte(body), acceptLanguageHeader(c.currentLocale()), &out)
 	}
-	err = p.Exchange(httpClient, req, &out)
 	if reqCancel != nil {
 		reqCancel()
 	}

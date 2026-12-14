@@ -134,7 +134,7 @@ func (h *Host) dialWSTunnel(ctx context.Context, st p.ClientState) (tunnelmux.Se
 	if err != nil {
 		return nil, nil, err
 	}
-	dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	dialCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	ws, resp, err := websocket.Dial(dialCtx, req.URL.String(), &websocket.DialOptions{
 		HTTPHeader: req.Header,
 		HTTPClient: st.StreamingClient(),
@@ -154,7 +154,7 @@ func (h *Host) dialWSTunnel(ctx context.Context, st p.ClientState) (tunnelmux.Se
 	if err != nil {
 		return nil, nil, err
 	}
-	conn := websocket.NetConn(ctx, ws, websocket.MessageBinary)
+	conn := tunnelmux.WebSocketNetConn(ctx, ws)
 	session, err := tunnelmux.NewSMUXServer(conn)
 	if err != nil {
 		_ = ws.CloseNow()

@@ -14,6 +14,11 @@ import (
 	"lever/internal/tunnelmux"
 )
 
+var (
+	hubPulseInterval   = 15 * time.Second
+	hubLinkReadTimeout = 45 * time.Second
+)
+
 type link struct {
 	ended           chan struct{}
 	session         tunnelmux.Session
@@ -208,6 +213,9 @@ func (h *Hub) serveLink(parent context.Context, a principal, session tunnelmux.S
 	}()
 
 	for {
+		if hubLinkReadTimeout > 0 {
+			_ = ctrl.SetReadDeadline(time.Now().Add(hubLinkReadTimeout))
+		}
 		var f p.Frame
 		if err := ctrl.ReadFrame(&f); err != nil {
 			return
@@ -304,7 +312,7 @@ func (h *Hub) serveLink(parent context.Context, a principal, session tunnelmux.S
 }
 
 func (h *Hub) pulse(ctx context.Context, k deviceKey, l *link, _ p.Role) {
-	tick := time.NewTicker(15 * time.Second)
+	tick := time.NewTicker(hubPulseInterval)
 	defer tick.Stop()
 	for {
 		changed := h.watch(k.space)

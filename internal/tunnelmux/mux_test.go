@@ -9,8 +9,13 @@ import (
 	"io"
 	"math/big"
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/coder/websocket"
 )
 
 func testTLSConfig(t *testing.T) *tls.Config {
@@ -143,5 +148,32 @@ func TestQUICSessionStreams(t *testing.T) {
 	_ = st.Close()
 	if err := <-done; err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestWebSocketNetConnFastCloseOnStalledPeer(t *testing.T) {
+	hold := make(chan struct{})
+	defer close(hold)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer ws.CloseNow()
+		// Never read or reply to a close frame, simulating a half-open dead tunnel.
+		<-hold
+	}))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	ws, _, err := websocket.Dial(t.Context(), wsURL, nil)
+	if err != nil {
+		t.Fatalf("websocket.Dial: %v", err)
+	}
+	conn := WebSocketNetConn(t.Context(), ws)
+	start := time.Now()
+	_ = conn.Close()
+	if elapsed := time.Since(start); elapsed > 1*time.Second {
+		t.Fatalf("WebSocketNetConn.Close() blocked for %v on stalled peer (expected fast abort)", elapsed)
 	}
 }

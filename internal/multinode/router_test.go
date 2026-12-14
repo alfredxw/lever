@@ -1186,3 +1186,106 @@ func TestNodeProbeHubFailBypassesLANCooldownToRescue(t *testing.T) {
 		t.Fatalf("expected LAN rescue despite active miss cooldown, got %+v", st)
 	}
 }
+
+func TestNodeOpenReprobesStaleOfflineHubTarget(t *testing.T) {
+	hostID := p.NewID()
+	hostPub, _, _ := ed25519.GenerateKey(rand.Reader)
+
+	var hostOnline atomic.Bool
+	var healthCalls atomic.Int32
+	hubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/spaces/space-probe/nodes/" + hostID + "/health":
+			healthCalls.Add(1)
+			if !hostOnline.Load() {
+				http.Error(w, "target device is offline", http.StatusServiceUnavailable)
+				return
+			}
+			_, _ = w.Write([]byte("true"))
+		case "/api/spaces/space-probe/nodes/" + hostID + "/overview":
+			if !hostOnline.Load() {
+				http.Error(w, "target device is offline", http.StatusServiceUnavailable)
+				return
+			}
+			_, _ = io.WriteString(w, `{"ok":true}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer hubSrv.Close()
+
+	lan := &lanclient.Client{}
+	lan.SetLANAvailable(false)
+	target := makeHubProbeTarget(t, hostID, hostPub, hubSrv.URL, nil)
+	target.Info.Online = false
+	target.Info.Node.Online = false
+	n := New(target, lan)
+	n.hubHealthTimeout = 300 * time.Millisecond
+	n.onDemandProbeTimeout = 300 * time.Millisecond
+	n.reprobeMinGap = 20 * time.Millisecond
+	var routeChanged atomic.Int32
+	n.onRouteChanged = func() { routeChanged.Add(1) }
+
+	// 1. Background Probe trusts cached Online=false and skips /health.
+	n.Probe(t.Context())
+	if healthCalls.Load() != 0 {
+		t.Fatalf("expected background Probe to skip /health when directory reports offline, got %d calls", healthCalls.Load())
+	}
+	if st := n.Status(); st.Route != "" || st.Online {
+		t.Fatalf("expected offline status, got %+v", st)
+	}
+
+	// 2. On-demand Open() while truly offline probes Hub /health once and returns 503.
+	time.Sleep(30 * time.Millisecond)
+	if _, err := n.Open(t.Context(), http.MethodGet, "/overview", nil, nil); err == nil {
+		t.Fatal("expected 503 while host is truly offline")
+	} else {
+		var he *p.HTTPError
+		if !errors.As(err, &he) || he.Status != http.StatusServiceUnavailable {
+			t.Fatalf("expected HTTP 503, got %v", err)
+		}
+	}
+	if healthCalls.Load() != 1 {
+		t.Fatalf("expected 1 on-demand /health probe while offline, got %d", healthCalls.Load())
+	}
+
+	// 3. Host reconnects on Hub before client refreshes /devices: on-demand Open()
+	// must probe Hub /health despite stale t.Info.Online=false and succeed in 1 RTT.
+	hostOnline.Store(true)
+	time.Sleep(30 * time.Millisecond)
+	resp, err := n.Open(t.Context(), http.MethodGet, "/overview", nil, nil)
+	if err != nil {
+		t.Fatalf("expected Open() to recover Hub route despite stale Online=false, got %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != `{"ok":true}` {
+		t.Fatalf("unexpected overview response: status=%d body=%q", resp.StatusCode, string(body))
+	}
+	if st := n.Status(); !st.Online || st.Route != "hub" {
+		t.Fatalf("expected recovered online hub route, got %+v", st)
+	}
+	if routeChanged.Load() == 0 {
+		t.Fatal("expected onRouteChanged callback after Hub on-demand recovery")
+	}
+
+	// 4. Single transient /health timeout across a 35s polling gap (e.g. mobile 30s-60s
+	// poll cadence) must still hold the established Hub route instead of flapping to 503.
+	n.mu.Lock()
+	n.lastSeen = time.Now().Add(-35 * time.Second)
+	n.lastPing = time.Now().Add(-35 * time.Second)
+	n.mu.Unlock()
+	stallSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	defer stallSrv.Close()
+	stalledTarget := n.target
+	hubCopy := *stalledTarget.Hub
+	hubCopy.Origin = stallSrv.URL
+	stalledTarget.Hub = &hubCopy
+	n.Update(stalledTarget)
+	n.Probe(t.Context())
+	if st := n.Status(); !st.Online || st.Route != "hub" {
+		t.Fatalf("expected hub route to hold across 35s gap on single transient timeout, got %+v", st)
+	}
+}

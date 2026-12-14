@@ -30,7 +30,7 @@ func (h *Hub) tunnel(w http.ResponseWriter, r *http.Request, a principal) error 
 		return nil
 	}
 	defer ws.CloseNow()
-	conn := websocket.NetConn(r.Context(), ws, websocket.MessageBinary)
+	conn := tunnelmux.WebSocketNetConn(r.Context(), ws)
 	session, err := tunnelmux.NewSMUXClient(conn)
 	if err != nil {
 		return nil

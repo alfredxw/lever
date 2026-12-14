@@ -29,7 +29,7 @@ import (
 
 var (
 	nodeHubPollInterval       = 6 * time.Second
-	nodeHubDirectoryTimeout   = 6 * time.Second
+	nodeHubDirectoryTimeout   = 10 * time.Second
 	nodeHubDirectoryMaxFails  = 2
 	nodeOnlineProbeInterval   = 4 * time.Second
 	nodeOfflineBackoffInitial = 4 * time.Second

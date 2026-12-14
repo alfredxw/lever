@@ -21,10 +21,10 @@ const (
 	defaultHubLANFastBudget      = 1000 * time.Millisecond
 	defaultUpgradeSuccesses      = 2
 	defaultUpgradeCooldown       = 30 * time.Second
-	defaultHubHealthTimeout      = 5 * time.Second
+	defaultHubHealthTimeout      = 10 * time.Second
 	defaultHubFailThreshold      = 2
-	defaultHubRouteGrace         = 20 * time.Second
-	defaultOnDemandProbeTimeout  = 4 * time.Second
+	defaultHubRouteGrace         = 75 * time.Second
+	defaultOnDemandProbeTimeout  = 8 * time.Second
 	defaultOnDemandReprobeMinGap = 1500 * time.Millisecond
 )
 
@@ -55,6 +55,7 @@ type Node struct {
 	upgradeCooldown                time.Duration
 	hubHealthTimeout               time.Duration
 	hubFailThreshold               int
+	onDemandProbeTimeout           time.Duration
 	reprobeMinGap                  time.Duration
 	onRouteChanged                 func()
 	probingDone                    chan struct{}
@@ -105,10 +106,10 @@ func isValidLANDevice(direct p.Device, info p.Device) bool {
 }
 
 func (n *Node) Probe(ctx context.Context) {
-	n.probe(ctx, nil)
+	n.probe(ctx, nil, false)
 }
 
-func (n *Node) probe(ctx context.Context, ownedDone chan struct{}) {
+func (n *Node) probe(ctx context.Context, ownedDone chan struct{}, onDemand bool) {
 	if ownedDone != nil {
 		defer func() {
 			n.mu.Lock()
@@ -177,9 +178,14 @@ func (n *Node) probe(ctx context.Context, ownedDone chan struct{}) {
 	}
 	isSSH := st != nil && p.IsSSHAddr(st.LANAddr)
 	tryLAN := st != nil && n.lan != nil && (t.Hub == nil || n.lan.LANAvailable() || isSSH)
-	hubCandidate := t.Hub != nil && t.Info.Online && t.Info.Node != nil && t.Info.Node.Supports(p.FeaturePeer)
+	hubDirectoryOnline := t.Hub != nil && t.Info.Online && t.Info.Node != nil && t.Info.Node.Supports(p.FeaturePeer)
+	// When a live request triggers on-demand recovery for a currently-offline node,
+	// actively verify Hub /health even if the last cached /devices snapshot reported
+	// Online=false (e.g. brief Host tunnel reconnect or a prior /devices timeout).
+	hubCandidate := hubDirectoryOnline ||
+		(onDemand && t.Hub != nil && t.Info.Node != nil && t.Info.Node.Supports(p.FeaturePeer) && t.Info.Node.Supports(p.FeatureHealth))
 	needHubPing := hubCandidate && t.Info.Node.Supports(p.FeatureHealth) &&
-		(lastRoute != "hub" || t.Info.Node.RequireApproval || time.Since(lastPing) >= 30*time.Second)
+		(!hubDirectoryOnline || lastRoute != "hub" || t.Info.Node.RequireApproval || time.Since(lastPing) >= 30*time.Second)
 
 	hubOK := hubCandidate
 	var hubErr error
@@ -368,7 +374,7 @@ func (n *Node) probe(ctx context.Context, ownedDone chan struct{}) {
 	// immediately.
 	holdHubRoute := !lanOK &&
 		hubTransientFailure &&
-		hubCandidate &&
+		hubDirectoryOnline &&
 		n.lastRoute == "hub" &&
 		n.status.Route == "hub" &&
 		!t.Info.Node.RequireApproval &&
@@ -390,7 +396,17 @@ func (n *Node) probe(ctx context.Context, ownedDone chan struct{}) {
 		n.hubConsecutiveFails = 0
 	} else if hubOK {
 		route = "hub"
-		descriptor = t.Info.Node
+		descCopy := *t.Info.Node
+		descCopy.Online = true
+		descriptor = &descCopy
+		if onDemand && !t.Info.Online && n.target.Info.ID == t.Info.ID {
+			n.target.Info.Online = true
+			if n.target.Info.Node != nil {
+				nodeCopy := *n.target.Info.Node
+				nodeCopy.Online = true
+				n.target.Info.Node = &nodeCopy
+			}
+		}
 	} else if holdHubRoute {
 		route = "hub"
 		descriptor = t.Info.Node
@@ -423,7 +439,9 @@ func (n *Node) probe(ctx context.Context, ownedDone chan struct{}) {
 		n.lastProbeFailedAt = time.Time{}
 		return
 	}
-	n.lastProbeFailedAt = now
+	if tryLAN || needHubPing {
+		n.lastProbeFailedAt = now
+	}
 	if errors.As(directErr, &response) && (response.Status == 401 || response.Status == 403) {
 		n.status = Status{Denied: true, Revoked: lanRevoked, NodeDescriptor: p.NodeDescriptor{NodeID: t.Info.ID, Name: t.Info.Name, Platform: t.Info.Platform, PublicKey: t.Info.PublicKey}}
 		return
@@ -457,12 +475,16 @@ func (n *Node) reprobeIfOffline(ctx context.Context) (Target, Status, bool) {
 			n.mu.Unlock()
 			return t, status, false
 		}
+		probeTimeout := n.onDemandProbeTimeout
+		if probeTimeout <= 0 {
+			probeTimeout = defaultOnDemandProbeTimeout
+		}
 		done = make(chan struct{})
 		n.probingDone = done
 		go func() {
-			probeCtx, cancel := context.WithTimeout(context.Background(), defaultOnDemandProbeTimeout)
+			probeCtx, cancel := context.WithTimeout(context.Background(), probeTimeout)
 			defer cancel()
-			n.probe(probeCtx, done)
+			n.probe(probeCtx, done, true)
 		}()
 	}
 	n.mu.Unlock()
