@@ -92,6 +92,7 @@ export interface AutomationInput {
   targets?: AutomationTarget[]; // Optional multi-Agent / multi-Scope execution targets.
   preRunHook?: AutomationPreRunHook; // Optional zero-token shell gate run before dispatching scheduled runs.
   sessionBound?: boolean;
+  deliverToChannel?: boolean; // Opt-in: deliver non-quiet watch results back to the bound messaging channel (default false: Lever only).
   notifyPolicy?: '' | 'always' | 'actionable' | 'silent';
   deliveryMode?: '' | 'deliver' | 'audit' | 'propose' | 'curate';
   memoryReview?: '' | 'review' | 'auto';
@@ -183,6 +184,12 @@ export interface AutomationRun {
   scopePath?: string;
   nextFireSequence?: number /* int64 */;
   replyCount?: number /* int */;
+  latestRunId?: string;
+  latestStatus?: string;
+  latestError?: string;
+  latestSummary?: string;
+  latestFinishedAt?: string;
+  latestActivityAt?: string;
   workItemIds?: string[];
   execution?: TaskExecution;
 }
@@ -493,6 +500,15 @@ export interface ComparisonResult {
   run: Run;
   requests?: Request[];
 }
+
+//////////
+// source: history.go
+
+/**
+ * ShortNarrationMaxRunes bounds the length of brief, unstructured pre-tool
+ * narration that may fold into a completed run's work drawer.
+ */
+export const ShortNarrationMaxRunes = 160;
 
 //////////
 // source: local_stats.go
@@ -1119,6 +1135,7 @@ export interface TaskExecution {
   status: string;
   dispatchedAt?: string;
   activityAt?: string; // Finish, start, or creation time of the selected run.
+  replyCount?: number /* int */;
   done: boolean;
 }
 export interface TaskLocation {
@@ -2206,17 +2223,42 @@ export interface ImportDiscoveredMCPInput {
   description?: string;
 }
 /**
+ * ChromeReadiness summarizes live, non-intrusive host checks for connecting to
+ * the user's running Chrome via DevToolsActivePort (--autoConnect).
+ */
+export interface ChromeReadiness {
+  status: 'ready' | 'macos_permission' | 'remote_debugging_off' | 'error';
+  message?: string;
+  port?: number /* int */;
+}
+/**
+ * CuaPermissionsReadiness summarizes live, read-only permission status reported
+ * by the installed cua-driver binary (without raising macOS consent dialogs).
+ */
+export interface CuaPermissionsReadiness {
+  status: 'ok' | 'unavailable' | 'error';
+  accessibility: boolean;
+  screenRecording: boolean;
+  directCaptureStatus?: 'ready' | 'not_checked' | 'unavailable' | 'blocked_by_screen_recording' | 'probe_failed' | 'timed_out' | '';
+  daemonRunning: boolean;
+  responsibleApp?: string;
+  message?: string;
+}
+/**
  * AutomationEnvironment reports lightweight, non-sensitive host availability
- * signals for browser and desktop automation setup guidance.
+ * and live readiness signals for browser and desktop automation setup guidance.
  */
 export interface AutomationEnvironment {
   os: string;
   arch?: string;
   npxAvailable: boolean;
   macHostApp?: string;
+  macHostAppIsDev?: boolean;
   cuaDriverAvailable: boolean;
   cuaDriverInstallable?: boolean;
   cuaDriverInstallReason?: 'unsupported_platform' | 'applications_not_writable' | 'missing_shell_tools' | '';
+  chrome?: ChromeReadiness;
+  cuaPermissions?: CuaPermissionsReadiness;
 }
 /**
  * CuaDriverSetup is transient host-owned Cua Driver installation progress.
@@ -2289,8 +2331,12 @@ export interface AttachmentUploadSession {
   offset: number /* int64 */;
   expiresAt: string;
 }
+export const MaxTerminalSnippetBytes = 16 << 10;
+export const MaxTerminalCommandBytes = 512;
+export const MaxTerminalCwdBytes = 1024;
+export type MaxTerminal = typeof MaxTerminalSnippetBytes | typeof MaxTerminalCommandBytes | typeof MaxTerminalCwdBytes;
 /**
- * Reference identifies a scoped file or skill, a local Lever object, or a selected webpage element.
+ * Reference identifies a scoped file or skill, a local Lever object, a selected webpage element, or captured terminal output.
  * Chat and Topic references both identify exactly one session. Offsets are UTF-16.
  */
 export interface Reference {
@@ -2304,6 +2350,7 @@ export interface Reference {
   provider?: string;
   description?: string;
   element?: BrowserElement;
+  terminal?: TerminalSnippet;
   start?: number /* int */;
   end?: number /* int */;
 }
@@ -2312,6 +2359,16 @@ export interface BrowserElement {
   tag: string;
   text: string;
   selector: string;
+}
+export interface TerminalSnippet {
+  terminalId?: string;
+  cwd?: string;
+  command?: string;
+  exitCode?: number /* int */;
+  text: string;
+  lines?: number /* int */;
+  truncated?: boolean;
+  sensitiveHint?: boolean;
 }
 export interface RemoteDelegationSource {
   hubId?: string;
@@ -2526,6 +2583,7 @@ export interface Run {
   stepCount?: number /* int */; // Omitted non-text/non-user steps count when projected lazily.
   createdAgents?: CreatedAgent[];
   createdTopics?: CreatedTopic[];
+  notifications?: ScriptNotification[];
   error?: string;
   createdAt: string;
   startedAt?: string;
@@ -2553,6 +2611,7 @@ export interface Run {
   afterRunIds?: string[];
   waitingOn?: RunDependency[];
   scopePaths?: string[];
+  diff?: RunDiffSummary;
   turnDiff?: TurnPatch;
   changes?: RunChanges[];
   channel?: ChannelTurn;
@@ -2570,6 +2629,15 @@ export interface RunDependency {
   title: string;
   status: string;
   blocked?: boolean;
+}
+/**
+ * RunDiffSummary is a path-free aggregate of files edited during a run,
+ * projected onto peer responses when raw TurnDiff/Changes are stripped.
+ */
+export interface RunDiffSummary {
+  files?: number /* int */;
+  additions?: number /* int */;
+  deletions?: number /* int */;
 }
 /**
  * TurnPatch summarizes the native Codex diff. The raw patch is stored separately
@@ -2590,8 +2658,10 @@ export interface TurnReview {
   changes: RunChanges[];
 }
 /**
- * RunChanges pins the workspace before and after one execution, independently
- * of HEAD and the user's staging area. Roots follow the session's scope.
+ * RunChanges summarizes workspace edits for one execution, independently of
+ * HEAD and the user's staging area. Roots follow the session's scope.
+ * Before, After, GitDir, and Relative are legacy fields retained only to read
+ * snapshots recorded by older builds.
  */
 export interface RunChanges {
   gitDir?: string;
@@ -2599,6 +2669,8 @@ export interface RunChanges {
   root: Root;
   before?: string;
   after?: string;
+  available?: boolean;
+  truncated?: boolean;
   files: DiffFile[];
   error?: string;
 }
@@ -2844,6 +2916,7 @@ export interface ProviderUsage {
   windows: UsageWindow[];
   sampledAt?: string;
   stale?: boolean; // The reading is older than the freshness threshold or the latest refresh failed.
+  accountKey?: string;
 }
 /**
  * Plugin installations retain their identity after uninstall so conversations

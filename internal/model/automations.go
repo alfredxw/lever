@@ -86,9 +86,10 @@ type AutomationInput struct {
 	Destination  AutomationDestination `json:"destination"`
 	Selection    *Selection            `json:"selection,omitempty"`  // Optional task-level model/effort/fast/permission override.
 	Targets      []AutomationTarget    `json:"targets,omitempty"`    // Optional multi-Agent / multi-Scope execution targets.
-	PreRunHook   *AutomationPreRunHook `json:"preRunHook,omitempty"` // Optional zero-token shell gate run before dispatching scheduled runs.
-	SessionBound bool                  `json:"sessionBound,omitempty"`
-	NotifyPolicy string                `json:"notifyPolicy,omitempty" tstype:"'' | 'always' | 'actionable' | 'silent'"`
+	PreRunHook       *AutomationPreRunHook `json:"preRunHook,omitempty"` // Optional zero-token shell gate run before dispatching scheduled runs.
+	SessionBound     bool                  `json:"sessionBound,omitempty"`
+	DeliverToChannel bool                  `json:"deliverToChannel,omitempty"` // Opt-in: deliver non-quiet watch results back to the bound messaging channel (default false: Lever only).
+	NotifyPolicy     string                `json:"notifyPolicy,omitempty" tstype:"'' | 'always' | 'actionable' | 'silent'"`
 	DeliveryMode string                `json:"deliveryMode,omitempty" tstype:"'' | 'deliver' | 'audit' | 'propose' | 'curate'"`
 	MemoryReview  string                `json:"memoryReview,omitempty" tstype:"'' | 'review' | 'auto'"`
 	MemoryEnabled *bool                 `json:"memoryEnabled,omitempty"` // Cross-run MEMORY.md; omitted on legacy v0.4.0 automations defaults to false.
@@ -227,6 +228,12 @@ type AutomationRun struct {
 	ScopePath        string                   `json:"scopePath,omitempty"`
 	NextFireSequence int64                    `json:"nextFireSequence,omitempty"`
 	ReplyCount       int                      `json:"replyCount,omitempty"`
+	LatestRunID      string                   `json:"latestRunId,omitempty"`
+	LatestStatus     string                   `json:"latestStatus,omitempty"`
+	LatestError      string                   `json:"latestError,omitempty"`
+	LatestSummary    string                   `json:"latestSummary,omitempty"`
+	LatestFinishedAt string                   `json:"latestFinishedAt,omitempty"`
+	LatestActivityAt string                   `json:"latestActivityAt,omitempty"`
 	WorkItemIDs      []string                 `json:"workItemIds,omitempty"`
 	Execution        *TaskExecution           `json:"execution,omitempty"`
 }

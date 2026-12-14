@@ -750,16 +750,39 @@ type ImportDiscoveredMCPInput struct {
 	Description string `json:"description,omitempty"`
 }
 
+// ChromeReadiness summarizes live, non-intrusive host checks for connecting to
+// the user's running Chrome via DevToolsActivePort (--autoConnect).
+type ChromeReadiness struct {
+	Status  string `json:"status" tstype:"'ready' | 'macos_permission' | 'remote_debugging_off' | 'error'"`
+	Message string `json:"message,omitempty"`
+	Port    int    `json:"port,omitempty"`
+}
+
+// CuaPermissionsReadiness summarizes live, read-only permission status reported
+// by the installed cua-driver binary (without raising macOS consent dialogs).
+type CuaPermissionsReadiness struct {
+	Status              string `json:"status" tstype:"'ok' | 'unavailable' | 'error'"`
+	Accessibility       bool   `json:"accessibility"`
+	ScreenRecording     bool   `json:"screenRecording"`
+	DirectCaptureStatus string `json:"directCaptureStatus,omitempty" tstype:"'ready' | 'not_checked' | 'unavailable' | 'blocked_by_screen_recording' | 'probe_failed' | 'timed_out' | ''"`
+	DaemonRunning       bool   `json:"daemonRunning"`
+	ResponsibleApp      string `json:"responsibleApp,omitempty"`
+	Message             string `json:"message,omitempty"`
+}
+
 // AutomationEnvironment reports lightweight, non-sensitive host availability
-// signals for browser and desktop automation setup guidance.
+// and live readiness signals for browser and desktop automation setup guidance.
 type AutomationEnvironment struct {
-	OS                     string `json:"os"`
-	Arch                   string `json:"arch,omitempty"`
-	NpxAvailable           bool   `json:"npxAvailable"`
-	MacHostApp             string `json:"macHostApp,omitempty"`
-	CuaDriverAvailable     bool   `json:"cuaDriverAvailable"`
-	CuaDriverInstallable   bool   `json:"cuaDriverInstallable,omitempty"`
-	CuaDriverInstallReason string `json:"cuaDriverInstallReason,omitempty" tstype:"'unsupported_platform' | 'applications_not_writable' | 'missing_shell_tools' | ''"`
+	OS                     string                   `json:"os"`
+	Arch                   string                   `json:"arch,omitempty"`
+	NpxAvailable           bool                     `json:"npxAvailable"`
+	MacHostApp             string                   `json:"macHostApp,omitempty"`
+	MacHostAppIsDev        bool                     `json:"macHostAppIsDev,omitempty"`
+	CuaDriverAvailable     bool                     `json:"cuaDriverAvailable"`
+	CuaDriverInstallable   bool                     `json:"cuaDriverInstallable,omitempty"`
+	CuaDriverInstallReason string                   `json:"cuaDriverInstallReason,omitempty" tstype:"'unsupported_platform' | 'applications_not_writable' | 'missing_shell_tools' | ''"`
+	Chrome                 *ChromeReadiness         `json:"chrome,omitempty"`
+	CuaPermissions         *CuaPermissionsReadiness `json:"cuaPermissions,omitempty"`
 }
 
 // CuaDriverSetup is transient host-owned Cua Driver installation progress.
@@ -837,21 +860,28 @@ type AttachmentUploadSession struct {
 	ExpiresAt  string `json:"expiresAt"`
 }
 
-// Reference identifies a scoped file or skill, a local Lever object, or a selected webpage element.
+const (
+	MaxTerminalSnippetBytes = 16 << 10
+	MaxTerminalCommandBytes = 512
+	MaxTerminalCwdBytes     = 1024
+)
+
+// Reference identifies a scoped file or skill, a local Lever object, a selected webpage element, or captured terminal output.
 // Chat and Topic references both identify exactly one session. Offsets are UTF-16.
 type Reference struct {
-	ArgumentHint string          `json:"argumentHint,omitempty"`
-	Kind         string          `json:"kind"`
-	Name         string          `json:"name"`
-	ID           string          `json:"id,omitempty"`
-	DeviceID     string          `json:"deviceId,omitempty"`
-	DeviceName   string          `json:"deviceName,omitempty"`
-	Path         string          `json:"path"`
-	Provider     string          `json:"provider,omitempty"`
-	Description  string          `json:"description,omitempty"`
-	Element      *BrowserElement `json:"element,omitempty"`
-	Start        *int            `json:"start,omitempty"`
-	End          *int            `json:"end,omitempty"`
+	ArgumentHint string           `json:"argumentHint,omitempty"`
+	Kind         string           `json:"kind"`
+	Name         string           `json:"name"`
+	ID           string           `json:"id,omitempty"`
+	DeviceID     string           `json:"deviceId,omitempty"`
+	DeviceName   string           `json:"deviceName,omitempty"`
+	Path         string           `json:"path"`
+	Provider     string           `json:"provider,omitempty"`
+	Description  string           `json:"description,omitempty"`
+	Element      *BrowserElement  `json:"element,omitempty"`
+	Terminal     *TerminalSnippet `json:"terminal,omitempty"`
+	Start        *int             `json:"start,omitempty"`
+	End          *int             `json:"end,omitempty"`
 }
 
 type BrowserElement struct {
@@ -859,6 +889,17 @@ type BrowserElement struct {
 	Tag      string `json:"tag"`
 	Text     string `json:"text"`
 	Selector string `json:"selector"`
+}
+
+type TerminalSnippet struct {
+	TerminalID    string `json:"terminalId,omitempty"`
+	Cwd           string `json:"cwd,omitempty"`
+	Command       string `json:"command,omitempty"`
+	ExitCode      *int   `json:"exitCode,omitempty"`
+	Text          string `json:"text"`
+	Lines         int    `json:"lines,omitempty"`
+	Truncated     bool   `json:"truncated,omitempty"`
+	SensitiveHint bool   `json:"sensitiveHint,omitempty"`
 }
 
 func (ref Reference) RequiresMCP() bool {
@@ -1114,8 +1155,9 @@ type Run struct {
 	Superseded              bool           `json:"superseded,omitempty"` // Excluded from the active conversation.
 	Items                   []Item         `json:"items"`
 	StepCount               int            `json:"stepCount,omitempty"` // Omitted non-text/non-user steps count when projected lazily.
-	CreatedAgents           []CreatedAgent `json:"createdAgents,omitempty"`
-	CreatedTopics           []CreatedTopic `json:"createdTopics,omitempty"`
+	CreatedAgents           []CreatedAgent       `json:"createdAgents,omitempty"`
+	CreatedTopics           []CreatedTopic       `json:"createdTopics,omitempty"`
+	Notifications           []ScriptNotification `json:"notifications,omitempty"`
 	Error                   string         `json:"error,omitempty"`
 	CreatedAt               string         `json:"createdAt"`
 	StartedAt               string         `json:"startedAt,omitempty"`
@@ -1141,6 +1183,7 @@ type Run struct {
 	AfterRunIDs           []string            `json:"afterRunIds,omitempty"`
 	WaitingOn             []RunDependency     `json:"waitingOn,omitempty"`
 	ScopePaths            []string            `json:"scopePaths,omitempty"`
+	Diff                  *RunDiffSummary     `json:"diff,omitempty"`
 	TurnDiff              *TurnPatch          `json:"turnDiff,omitempty"`
 	Changes               []RunChanges        `json:"changes,omitempty"`
 	Channel               *ChannelTurn        `json:"channel,omitempty"`
@@ -1163,6 +1206,14 @@ func (run Run) UserMessage() *Message {
 	return &Message{ID: run.ID, Input: run.Input, Attachments: run.Attachments, References: run.References, Quote: run.Quote, CreatedAt: run.CreatedAt}
 }
 
+// RunDiffSummary is a path-free aggregate of files edited during a run,
+// projected onto peer responses when raw TurnDiff/Changes are stripped.
+type RunDiffSummary struct {
+	Files     int `json:"files,omitempty"`
+	Additions int `json:"additions,omitempty"`
+	Deletions int `json:"deletions,omitempty"`
+}
+
 // TurnPatch summarizes the native Codex diff. The raw patch is stored separately
 // from chat history. Paths in it are relative to the runtime cwd or absolute.
 type TurnPatch struct {
@@ -1179,16 +1230,20 @@ type TurnReview struct {
 	Changes  []RunChanges `json:"changes"`
 }
 
-// RunChanges pins the workspace before and after one execution, independently
-// of HEAD and the user's staging area. Roots follow the session's scope.
+// RunChanges summarizes workspace edits for one execution, independently of
+// HEAD and the user's staging area. Roots follow the session's scope.
+// Before, After, GitDir, and Relative are legacy fields retained only to read
+// snapshots recorded by older builds.
 type RunChanges struct {
-	GitDir   string     `json:"gitDir,omitempty"`
-	Relative string     `json:"relative,omitempty"`
-	Root     Root       `json:"root"`
-	Before   string     `json:"before,omitempty"`
-	After    string     `json:"after,omitempty"`
-	Files    []DiffFile `json:"files"`
-	Error    string     `json:"error,omitempty"`
+	GitDir    string     `json:"gitDir,omitempty"`
+	Relative  string     `json:"relative,omitempty"`
+	Root      Root       `json:"root"`
+	Before    string     `json:"before,omitempty"`
+	After     string     `json:"after,omitempty"`
+	Available bool       `json:"available,omitempty"`
+	Truncated bool       `json:"truncated,omitempty"`
+	Files     []DiffFile `json:"files"`
+	Error     string     `json:"error,omitempty"`
 }
 
 type DiffFile struct {
@@ -1461,9 +1516,10 @@ type UsageWindow struct {
 }
 
 type ProviderUsage struct {
-	Windows   []UsageWindow `json:"windows"`
-	SampledAt string        `json:"sampledAt,omitempty"`
-	Stale     bool          `json:"stale,omitempty"` // The reading is older than the freshness threshold or the latest refresh failed.
+	Windows    []UsageWindow `json:"windows"`
+	SampledAt  string        `json:"sampledAt,omitempty"`
+	Stale      bool          `json:"stale,omitempty"` // The reading is older than the freshness threshold or the latest refresh failed.
+	AccountKey string        `json:"accountKey,omitempty"`
 }
 
 // Plugin installations retain their identity after uninstall so conversations

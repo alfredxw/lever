@@ -15,10 +15,12 @@ packages:
         ComparisonResult,
         Conversation,
         DelegationSettings,
+        LocalStatsQuickSummary,
         PermissionSettings,
         Request,
         Run,
         SyncCursor,
+        UsageWindow,
       } from "./types.gen";
     type_mappings:
       model.Agent: "Agent"
@@ -27,7 +29,9 @@ packages:
       model.ComparisonResult: "ComparisonResult"
       model.Conversation: "Conversation"
       model.DelegationSettings: "DelegationSettings"
+      model.LocalStatsQuickSummary: "LocalStatsQuickSummary"
       model.PermissionSettings: "PermissionSettings"
       model.Request: "Request"
       model.Run: "Run"
       model.SyncCursor: "SyncCursor"
+      model.UsageWindow: "UsageWindow"

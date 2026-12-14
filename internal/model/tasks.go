@@ -275,6 +275,7 @@ type TaskExecution struct {
 	Status       string     `json:"status"`
 	DispatchedAt string     `json:"dispatchedAt,omitempty"`
 	ActivityAt   string     `json:"activityAt,omitempty"` // Finish, start, or creation time of the selected run.
+	ReplyCount   int        `json:"replyCount,omitempty"`
 	Done         bool       `json:"done"`
 }
 

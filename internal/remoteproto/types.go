@@ -329,6 +329,7 @@ type PushSettings struct {
 	Enabled                  bool            `json:"enabled"`
 	SilenceWhenDesktopActive bool            `json:"silenceWhenDesktopActive"`
 	NotifyRequests           bool            `json:"notifyRequests"`
+	NotifyAlerts             *bool           `json:"notifyAlerts,omitempty"`
 	NotifyResults            bool            `json:"notifyResults"`
 	NotifyFailures           bool            `json:"notifyFailures"`
 	LiveActivityMode         string          `json:"liveActivityMode,omitempty"`
@@ -338,6 +339,7 @@ type PushSettings struct {
 type PushPreferences struct {
 	SilenceWhenDesktopActive *bool   `json:"silenceWhenDesktopActive,omitempty"`
 	NotifyRequests           *bool   `json:"notifyRequests,omitempty"`
+	NotifyAlerts             *bool   `json:"notifyAlerts,omitempty"`
 	NotifyResults            *bool   `json:"notifyResults,omitempty"`
 	NotifyFailures           *bool   `json:"notifyFailures,omitempty"`
 	LiveActivityMode         *string `json:"liveActivityMode,omitempty"`

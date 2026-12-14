@@ -6,10 +6,12 @@ import type {
   ComparisonResult,
   Conversation,
   DelegationSettings,
+  LocalStatsQuickSummary,
   PermissionSettings,
   Request,
   Run,
   SyncCursor,
+  UsageWindow,
 } from "./types.gen";
 
 //////////
@@ -48,6 +50,31 @@ export interface NodeOverview {
 export interface PeerComparison {
   results: ComparisonResult[];
   requests: Request[];
+}
+/**
+ * PeerProviderUsage is the sanitized subscription-quota view exposed to paired
+ * clients. It intentionally omits executable paths, config paths, and raw CLI errors.
+ */
+export interface PeerProviderUsage {
+  providerId: string;
+  providerIds?: string[];
+  name: string;
+  type: string;
+  pluginId?: string;
+  windows: UsageWindow[];
+  sampledAt?: string;
+  stale?: boolean;
+  notice?: string; // "last_reading" | "read_failed"
+  accountKey?: string;
+}
+/**
+ * PeerUsageOverview combines deduplicated subscription quota windows with the
+ * host's Today / 7d local usage quick summary in a single peer round-trip.
+ */
+export interface PeerUsageOverview {
+  subscriptions: PeerProviderUsage[];
+  local?: LocalStatsQuickSummary;
+  fetchedAt: string;
 }
 
 //////////
@@ -374,6 +401,7 @@ export interface PushSettings {
   enabled: boolean;
   silenceWhenDesktopActive: boolean;
   notifyRequests: boolean;
+  notifyAlerts?: boolean;
   notifyResults: boolean;
   notifyFailures: boolean;
   liveActivityMode?: string;
@@ -383,6 +411,7 @@ export interface PushSettings {
 export interface PushPreferences {
   silenceWhenDesktopActive?: boolean;
   notifyRequests?: boolean;
+  notifyAlerts?: boolean;
   notifyResults?: boolean;
   notifyFailures?: boolean;
   liveActivityMode?: string;

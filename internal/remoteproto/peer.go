@@ -112,3 +112,26 @@ type PeerComparison struct {
 	Results  []model.ComparisonResult `json:"results"`
 	Requests []model.Request          `json:"requests"`
 }
+
+// PeerProviderUsage is the sanitized subscription-quota view exposed to paired
+// clients. It intentionally omits executable paths, config paths, and raw CLI errors.
+type PeerProviderUsage struct {
+	ProviderID  string              `json:"providerId"`
+	ProviderIDs []string            `json:"providerIds,omitempty"`
+	Name        string              `json:"name"`
+	Type        string              `json:"type"`
+	PluginID    string              `json:"pluginId,omitempty"`
+	Windows     []model.UsageWindow `json:"windows"`
+	SampledAt   string              `json:"sampledAt,omitempty"`
+	Stale       bool                `json:"stale,omitempty"`
+	Notice      string              `json:"notice,omitempty"` // "last_reading" | "read_failed"
+	AccountKey  string              `json:"accountKey,omitempty"`
+}
+
+// PeerUsageOverview combines deduplicated subscription quota windows with the
+// host's Today / 7d local usage quick summary in a single peer round-trip.
+type PeerUsageOverview struct {
+	Subscriptions []PeerProviderUsage           `json:"subscriptions"`
+	Local         *model.LocalStatsQuickSummary `json:"local,omitempty"`
+	FetchedAt     string                        `json:"fetchedAt"`
+}

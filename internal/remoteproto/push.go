@@ -16,6 +16,7 @@ type PushRegistration struct {
 	Locale                   string  `json:"locale,omitempty"`
 	SilenceWhenDesktopActive *bool   `json:"silenceWhenDesktopActive,omitempty"`
 	NotifyRequests           *bool   `json:"notifyRequests,omitempty"`
+	NotifyAlerts             *bool   `json:"notifyAlerts,omitempty"`
 	NotifyResults            *bool   `json:"notifyResults,omitempty"`
 	NotifyFailures           *bool   `json:"notifyFailures,omitempty"`
 	LiveActivityMode         *string `json:"liveActivityMode,omitempty"`
@@ -76,7 +77,11 @@ func SealPush(n PushNotice, key []byte) (PushEnvelope, error) {
 		return PushEnvelope{}, err
 	}
 	sealed := box.Seal(nil, nil, data, []byte("lever-push-v1"))
-	return PushEnvelope{Kind: n.Kind, Tag: Digest([]byte(n.HubID + "/" + n.SpaceID + "/" + n.DeviceID + "/" + n.RunID + "/" + n.RequestID)), Payload: base64.RawURLEncoding.EncodeToString(sealed)}, nil
+	tagKey := n.HubID + "/" + n.SpaceID + "/" + n.DeviceID + "/" + n.RunID + "/" + n.RequestID
+	if n.NoticeID != "" {
+		tagKey += "/" + n.NoticeID
+	}
+	return PushEnvelope{Kind: n.Kind, Tag: Digest([]byte(tagKey)), Payload: base64.RawURLEncoding.EncodeToString(sealed)}, nil
 }
 func OpenPush(payload string, key []byte) (PushNotice, error) {
 	var n PushNotice
