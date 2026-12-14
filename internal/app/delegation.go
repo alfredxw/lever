@@ -1486,58 +1486,7 @@ WHERE child_run_id=? AND auto_wake=1 AND receipt_consumed=0 AND wake_run_id=''`,
 }
 
 func (a *App) lookupDelegationWakeChannel(parentChat model.Chat, parentSessionID string, parentRunIDs []string) *delegationWakeChannel {
-	var runID, bindingID, messageID string
-	// Prefer the most recent triggering parent run that actually originated from a channel.
-	for i := len(parentRunIDs) - 1; i >= 0; i-- {
-		pid := parentRunIDs[i]
-		if pid == "" {
-			continue
-		}
-		if err := a.Store.DB.QueryRowContext(a.ctx, `SELECT run_id, binding_id, message_id FROM channel_deliveries
-WHERE run_id=? AND part='answer' LIMIT 1`, pid).Scan(&runID, &bindingID, &messageID); err == nil && bindingID != "" {
-			break
-		}
-	}
-	// For channel-bound Feishu chats, fall back to the latest channel turn in this session.
-	if bindingID == "" && parentChat.Channel == larkbot.ChannelID {
-		_ = a.Store.DB.QueryRowContext(a.ctx, `SELECT d.run_id, d.binding_id, d.message_id FROM channel_deliveries d
-JOIN runs r ON r.id=d.run_id
-WHERE r.session_id=? AND d.part='answer'
-ORDER BY r.sequence DESC LIMIT 1`, parentSessionID).Scan(&runID, &bindingID, &messageID)
-	}
-	if bindingID == "" {
-		return nil
-	}
-	out := &delegationWakeChannel{
-		bindingID: bindingID,
-		messageID: messageID,
-	}
-	_ = a.Store.DB.QueryRowContext(a.ctx, "SELECT COALESCE(json_extract(data,'$.channelPrompt'),'') FROM runs WHERE id=?", runID).Scan(&out.prompt)
-	if parentChat.Channel == larkbot.ChannelID {
-		if meta, err := store.Get[feishuDeliveryMeta](a.ctx, a.Store.DB, "SELECT data FROM feishu_delivery_meta WHERE run_id=?", runID); err == nil {
-			meta.ReactionAck = false
-			meta.ReactionID = ""
-			meta.StreamCardID = ""
-			meta.StreamMessageID = ""
-			meta.StreamRootID = ""
-			meta.StreamThreadID = ""
-			out.feishuMeta = &meta
-		}
-		return out
-	}
-	var turn personalTurn
-	var replyMode string
-	if err := a.Store.DB.QueryRowContext(a.ctx, `SELECT binding, chat, conversation, thread, command, signature, chat_name, reply_mode
-FROM personal_channel_turns WHERE run_id=?`, runID).Scan(
-		&turn.binding, &turn.remoteChat, &turn.conversation, &turn.thread, &turn.command, &turn.signature, &turn.chatName, &replyMode,
-	); err == nil && turn.binding != "" {
-		turn.replyMode = model.PersonalChannelReplyMode(replyMode)
-		turn.needsContext = false
-		turn.reaction = ""
-		out.personalTurn = &turn
-		return out
-	}
-	return nil
+	return lookupSessionChannelTarget(a.ctx, a.Store.DB, parentChat, parentSessionID, parentRunIDs, parentChat.Channel == larkbot.ChannelID)
 }
 
 func (a *App) deliverPendingDelegationReceiptsLocked(parentSessionID string) {

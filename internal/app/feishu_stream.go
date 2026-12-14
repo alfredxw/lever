@@ -649,20 +649,20 @@ func parseFeishuRunTime(raw string) time.Time {
 
 func feishuRunLiveAnswer(run model.Run, meta feishuDeliveryMeta) string {
 	type replyPart struct {
-		text  string
-		final bool
+		text     string
+		retained bool
 	}
 	var parts []replyPart
 	for _, item := range run.Items {
 		switch item.Kind {
 		case "text":
 			if text := strings.TrimSpace(item.Text); text != "" {
-				parts = append(parts, replyPart{text: text, final: item.Phase == model.ItemPhaseFinal})
+				parts = append(parts, replyPart{text: text, retained: item.RetainsInCompletedRun(run.Continued)})
 			}
 		case "tool":
 			kept := parts[:0]
 			for _, part := range parts {
-				if part.final {
+				if part.retained {
 					kept = append(kept, part)
 				}
 			}
@@ -719,7 +719,7 @@ func feishuRunThinkingProjection(run model.Run, meta feishuDeliveryMeta) ([]stri
 			flushTools()
 			entries = append(entries, text)
 		case "text":
-			if item.Phase == model.ItemPhaseFinal || i >= lastToolIdx {
+			if item.RetainsInCompletedRun(run.Continued) || i >= lastToolIdx {
 				continue
 			}
 			text := strings.TrimSpace(item.Text)

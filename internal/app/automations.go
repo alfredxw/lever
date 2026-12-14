@@ -178,6 +178,9 @@ func (a *App) SaveAutomation(ctx context.Context, id string, input model.Automat
 	if input.Destination.Mode == "session" && len(input.Targets) > 0 {
 		return model.Automation{}, invalid("Session watches support a single target session")
 	}
+	if input.DeliverToChannel && input.Destination.Mode != "session" {
+		return model.Automation{}, invalid("Channel delivery is only available for session watches in a messaging channel")
+	}
 	if len(input.Targets) > maxAutomationTargets {
 		return model.Automation{}, invalid("Use up to 20 execution targets")
 	}
@@ -224,6 +227,18 @@ func (a *App) SaveAutomation(ctx context.Context, id string, input model.Automat
 	} else {
 		if err := a.validateAutomationDestination(ctx, &input.Destination, input.Selection); err != nil {
 			return model.Automation{}, err
+		}
+		if input.DeliverToChannel {
+			chat, err := store.Get[model.Chat](ctx, a.Store.DB, "SELECT data FROM chats WHERE id=?", input.Destination.ChatID)
+			if err != nil {
+				return model.Automation{}, err
+			}
+			if chat.Channel == "" {
+				return model.Automation{}, invalid("Channel delivery is only available for session watches in a messaging channel")
+			}
+			if lookupSessionChannelTarget(ctx, a.Store.DB, chat, input.Destination.SessionID, nil, true) == nil {
+				return model.Automation{}, invalid("This session has no outbound channel reply target")
+			}
 		}
 	}
 	var saved model.Automation
@@ -372,15 +387,12 @@ func (a *App) validateAutomationDestination(ctx context.Context, destination *mo
 		if (destination.ChatID != "" && destination.ChatID != session.ChatID) || (destination.AgentID != "" && destination.AgentID != session.AgentID) {
 			return invalid("The selected Session does not match this Chat or Agent")
 		}
-		chat, err := store.Get[model.Chat](ctx, a.Store.DB, "SELECT data FROM chats WHERE id=?", session.ChatID)
+		_, err = store.Get[model.Chat](ctx, a.Store.DB, "SELECT data FROM chats WHERE id=?", session.ChatID)
 		if errors.Is(err, sql.ErrNoRows) {
 			return invalid("Select an existing Lever Session for a session watch")
 		}
 		if err != nil {
 			return err
-		}
-		if chat.Channel != "" {
-			return invalid("Session watches are currently limited to Lever Chats")
 		}
 		destination.ChatID = session.ChatID
 		destination.AgentID = session.AgentID

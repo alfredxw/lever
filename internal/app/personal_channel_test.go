@@ -162,3 +162,34 @@ func TestChannelReplyRetainsFinalPhaseRepliesAcrossTools(t *testing.T) {
 		t.Fatalf("channelReply() = %q, want %q", got, want)
 	}
 }
+
+func TestChannelAndFeishuRetainSubstantiveNonFinalRepliesAcrossTools(t *testing.T) {
+	run := model.Run{
+		Status: "completed",
+		Items: []model.Item{
+			{ID: "n1", Kind: "text", Text: "已完成抓取，接下来整理日报。", Status: "completed"},
+			{ID: "t1", Kind: "tool", Title: "Read", Status: "completed"},
+			{ID: "report", Kind: "text", Text: "### 投资趋势日报\n\n1. 核心结论 A\n2. 核心结论 B", Status: "completed"},
+			{ID: "t2", Kind: "tool", Title: "Write daily.md", Status: "completed"},
+			{ID: "closing", Kind: "text", Phase: model.ItemPhaseFinal, Text: "所有步骤已完成，日报已保存。", Status: "completed"},
+		},
+	}
+	wantAnswer := "### 投资趋势日报\n\n1. 核心结论 A\n2. 核心结论 B\n\n所有步骤已完成，日报已保存。"
+	if got := channelReply(channelDelivery{part: "answer", run: run}); got != wantAnswer {
+		t.Fatalf("channelReply() = %q, want %q", got, wantAnswer)
+	}
+	if got := feishuRunLiveAnswer(run, feishuDeliveryMeta{}); got != wantAnswer {
+		t.Fatalf("feishuRunLiveAnswer() = %q, want %q", got, wantAnswer)
+	}
+	entries, toolCount := feishuRunThinkingProjection(run, feishuDeliveryMeta{})
+	if toolCount != 2 {
+		t.Fatalf("feishuRunThinkingProjection toolCount = %d, want 2", toolCount)
+	}
+	joined := strings.Join(entries, "\n")
+	if !strings.Contains(joined, "已完成抓取，接下来整理日报。") {
+		t.Fatalf("expected short narration inside thinking projection, got %q", joined)
+	}
+	if strings.Contains(joined, "投资趋势日报") {
+		t.Fatalf("substantive retained report must not duplicate inside thinking projection, got %q", joined)
+	}
+}

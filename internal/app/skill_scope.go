@@ -277,7 +277,7 @@ func (a *App) skillSources(ctx context.Context, q store.Queryer, scope model.Sco
 	return results, ctx.Err()
 }
 
-func (a *App) prepareSkillPlan(ctx context.Context, scope model.Scope, profile model.Profile, config model.Provider, assets string, includeBuiltin bool) (provider.SkillPlan, func(), error) {
+func (a *App) prepareSkillPlan(ctx context.Context, scope model.Scope, profile model.Profile, config model.Provider, assets string, builtinScope builtinSkillScope) (provider.SkillPlan, func(), error) {
 	plan := provider.SkillPlan{Assets: assets, Disabled: slices.Clone(profile.DisabledSkills)}
 	cleanup := func() {}
 	if err := os.MkdirAll(assets, 0700); err != nil {
@@ -336,15 +336,17 @@ func (a *App) prepareSkillPlan(ctx context.Context, scope model.Scope, profile m
 	for _, path := range profile.Skills {
 		bundledSources = append(bundledSources, bundledSource{path: path})
 	}
-	if includeBuiltin {
-		if builtinPaths, bErr := a.ensureBuiltinSkillPaths(); bErr == nil {
+	if builtinScope != builtinSkillsNone {
+		if builtinPaths, bErr := a.ensureBuiltinSkillPaths(builtinScope); bErr == nil {
 			for _, path := range builtinPaths {
 				bundledSources = append(bundledSources, bundledSource{path: path, builtin: true})
 			}
 		}
-		if pluginPaths, pErr := a.ensurePluginSkillPaths(ctx); pErr == nil {
-			for _, path := range pluginPaths {
-				bundledSources = append(bundledSources, bundledSource{path: path, builtin: true})
+		if builtinScope == builtinSkillsFull {
+			if pluginPaths, pErr := a.ensurePluginSkillPaths(ctx); pErr == nil {
+				for _, path := range pluginPaths {
+					bundledSources = append(bundledSources, bundledSource{path: path, builtin: true})
+				}
 			}
 		}
 	}

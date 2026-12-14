@@ -56,6 +56,66 @@ func channelRetryDelay(attempt int) (time.Duration, bool) {
 	return channelRetryDelays[attempt], true
 }
 
+func lookupSessionChannelTarget(ctx context.Context, q store.Queryer, chat model.Chat, sessionID string, preferredRunIDs []string, fallbackToSession bool) *delegationWakeChannel {
+	if chat.Channel == "" {
+		return nil
+	}
+	var runID, bindingID, messageID string
+	for i := len(preferredRunIDs) - 1; i >= 0; i-- {
+		pid := preferredRunIDs[i]
+		if pid == "" {
+			continue
+		}
+		if err := q.QueryRowContext(ctx, `SELECT run_id, binding_id, message_id FROM channel_deliveries
+WHERE run_id=? AND part='answer' LIMIT 1`, pid).Scan(&runID, &bindingID, &messageID); err == nil && bindingID != "" {
+			break
+		}
+	}
+	if bindingID == "" && fallbackToSession && sessionID != "" {
+		_ = q.QueryRowContext(ctx, `SELECT d.run_id, d.binding_id, d.message_id FROM channel_deliveries d
+JOIN runs r ON r.id=d.run_id
+WHERE r.session_id=? AND d.part='answer'
+ORDER BY r.sequence DESC LIMIT 1`, sessionID).Scan(&runID, &bindingID, &messageID)
+	}
+	if bindingID == "" {
+		return nil
+	}
+	out := &delegationWakeChannel{
+		bindingID: bindingID,
+		messageID: messageID,
+	}
+	_ = q.QueryRowContext(ctx, "SELECT COALESCE(json_extract(data,'$.channelPrompt'),'') FROM runs WHERE id=?", runID).Scan(&out.prompt)
+	if chat.Channel == larkbot.ChannelID {
+		if meta, err := store.Get[feishuDeliveryMeta](ctx, q, "SELECT data FROM feishu_delivery_meta WHERE run_id=?", runID); err == nil {
+			meta.ReactionAck = false
+			meta.ReactionID = ""
+			meta.ContextPending = false
+			meta.StreamCardID = ""
+			meta.StreamMessageID = ""
+			meta.StreamRootID = ""
+			meta.StreamThreadID = ""
+			out.feishuMeta = &meta
+		}
+		return out
+	}
+	var turn personalTurn
+	var replyMode string
+	if err := q.QueryRowContext(ctx, `SELECT binding, chat, conversation, thread, command, signature, chat_name, reply_mode
+FROM personal_channel_turns WHERE run_id=?`, runID).Scan(
+		&turn.binding, &turn.remoteChat, &turn.conversation, &turn.thread, &turn.command, &turn.signature, &turn.chatName, &replyMode,
+	); err == nil && turn.binding != "" {
+		turn.replyMode = model.PersonalChannelReplyMode(replyMode)
+		if turn.replyMode == model.PersonalChannelReplyLever {
+			return nil
+		}
+		turn.needsContext = false
+		turn.reaction = ""
+		out.personalTurn = &turn
+		return out
+	}
+	return nil
+}
+
 func requireLocalTurn(ctx context.Context, tx *sql.Tx, runID, reason string) error {
 	var fromChannel bool
 	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM channel_deliveries WHERE run_id=?)", runID).Scan(&fromChannel); err != nil {
@@ -456,22 +516,23 @@ func channelReply(d channelDelivery) string {
 	}
 	switch d.run.Status {
 	case "completed":
-		// Keep completed final-phase replies across tool calls, plus trailing text after the last tool/user/question.
+		// Keep retained replies (final-phase and substantive prose) across tool calls,
+		// plus trailing text after the last tool/user/question.
 		type replyPart struct {
-			text  string
-			final bool
+			text     string
+			retained bool
 		}
 		var parts []replyPart
 		for _, item := range d.run.Items {
 			switch item.Kind {
 			case "text":
 				if text := strings.TrimSpace(item.Text); text != "" {
-					parts = append(parts, replyPart{text: text, final: item.Phase == model.ItemPhaseFinal})
+					parts = append(parts, replyPart{text: text, retained: item.RetainsInCompletedRun(d.run.Continued)})
 				}
 			case "tool":
 				kept := parts[:0]
 				for _, part := range parts {
-					if part.final {
+					if part.retained {
 						kept = append(kept, part)
 					}
 				}

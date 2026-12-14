@@ -759,8 +759,15 @@ func (e *execution) execute() error {
 	// Keep builtin skill bundling strictly session-scoped so turn-level flags
 	// (such as quiet beforeCacheExpires /compact runs or read_only toggles) do
 	// not restart warm residents or invalidate prompt caches.
-	includeBuiltinSkills := e.session.ParentRunID == "" && e.session.DelegatedFrom == nil && !e.isChannelChat()
-	plan, cleanup, err := e.app.prepareSkillPlan(e.ctx, e.session.Scope, e.profile, e.provider, assets, includeBuiltinSkills)
+	builtinScope := builtinSkillsNone
+	if e.session.ParentRunID == "" && e.session.DelegatedFrom == nil {
+		if e.isChannelChat() {
+			builtinScope = builtinSkillsChannel
+		} else {
+			builtinScope = builtinSkillsFull
+		}
+	}
+	plan, cleanup, err := e.app.prepareSkillPlan(e.ctx, e.session.Scope, e.profile, e.provider, assets, builtinScope)
 	defer cleanup()
 	if plan.Changed && e.session.ID != "" {
 		e.app.evictRuntimeSessionsAsync(provider.EvictFilter{SessionID: e.session.ID})
@@ -1043,7 +1050,13 @@ func (e *execution) persistOutcome(ctx context.Context) (bool, error) {
 			return err
 		}
 		saved = run
+		if err := e.app.enqueueWatchChannelDeliveryTx(ctx, tx, run); err != nil {
+			return err
+		}
 		if err := emitTaskTriageEventIfMatchesTx(ctx, tx, run); err != nil {
+			return err
+		}
+		if err := emitLinkedWorkEventsTx(ctx, tx, run); err != nil {
 			return err
 		}
 		task := run.Task

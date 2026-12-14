@@ -14,11 +14,24 @@ import (
 	"lever/internal/app"
 )
 
+func parseWatchDeliver(raw string) (deliver bool, set bool, err error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "":
+		return false, false, nil
+	case "local", "lever":
+		return false, true, nil
+	case "channel":
+		return true, true, nil
+	default:
+		return false, false, fmt.Errorf("invalid --deliver %q (use local or channel)", raw)
+	}
+}
+
 func runWatch(args []string, dataDir string, in io.Reader, out, errOut io.Writer) error {
 	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
 		fmt.Fprintln(out, "Usage: lever watch list [flags]")
-		fmt.Fprintln(out, "       lever watch create --prompt <text|-> [--name <name>] [--interval <minutes>] [--ttl <dur>] [--check <cmd>] [--check-timeout <sec>] [--notify actionable|always|silent] [--after-finish=true|false]")
-		fmt.Fprintln(out, "       lever watch update --id <id> [--name <name>] [--prompt <text|->] [--interval <minutes>] [--ttl <dur>] [--check <cmd> | --clear-check] [--check-timeout <sec>] [--notify actionable|always|silent] [--after-finish=true|false]")
+		fmt.Fprintln(out, "       lever watch create --prompt <text|-> [--name <name>] [--interval <minutes>] [--ttl <dur>] [--check <cmd>] [--check-timeout <sec>] [--notify actionable|always|silent] [--deliver local|channel] [--after-finish=true|false]")
+		fmt.Fprintln(out, "       lever watch update --id <id> [--name <name>] [--prompt <text|->] [--interval <minutes>] [--ttl <dur>] [--check <cmd> | --clear-check] [--check-timeout <sec>] [--notify actionable|always|silent] [--deliver local|channel] [--after-finish=true|false]")
 		fmt.Fprintln(out, "       lever watch pause|resume|stop --id <id> [flags]")
 		return nil
 	}
@@ -40,7 +53,7 @@ func runWatch(args []string, dataDir string, in io.Reader, out, errOut io.Writer
 		flags := flag.NewFlagSet("lever watch create", flag.ContinueOnError)
 		flags.SetOutput(errOut)
 		flags.StringVar(&dataDir, "data-dir", dataDir, "Lever data directory (or LEVER_DATA_DIR)")
-		var name, prompt, checkCmd, notifyPolicy string
+		var name, prompt, checkCmd, notifyPolicy, deliver string
 		var interval, checkTimeout int
 		var ttl time.Duration
 		var expiresAt int64
@@ -53,11 +66,16 @@ func runWatch(args []string, dataDir string, in io.Reader, out, errOut io.Writer
 		flags.StringVar(&checkCmd, "check", "", "Optional zero-token pre-run shell command (exit 0=wake, 2=skip, other=fail; requires user approval)")
 		flags.IntVar(&checkTimeout, "check-timeout", 0, "Pre-run check timeout in seconds (default 30, max 300)")
 		flags.StringVar(&notifyPolicy, "notify", "actionable", "Notification policy: actionable (default), always, or silent")
+		flags.StringVar(&deliver, "deliver", "local", "Alert delivery for channel sessions: local (default, Lever only) or channel (opt-in reply to channel)")
 		flags.Var(&afterFinish, "after-finish", "Measure interval from previous completion (default true)")
 		if err := parseFlags(flags, args[1:]); err != nil {
 			if errors.Is(err, flag.ErrHelp) {
 				return nil
 			}
+			return err
+		}
+		deliverToChannel, _, err := parseWatchDeliver(deliver)
+		if err != nil {
 			return err
 		}
 		promptText, err := readTextArg(prompt, in, 32<<10)
@@ -75,6 +93,7 @@ func runWatch(args []string, dataDir string, in io.Reader, out, errOut io.Writer
 			PreRunCommand:        strings.TrimSpace(checkCmd),
 			PreRunTimeoutSeconds: checkTimeout,
 			NotifyPolicy:         strings.TrimSpace(notifyPolicy),
+			DeliverToChannel:     deliverToChannel,
 		}
 		if ttl > 0 {
 			mins := int((ttl + time.Minute - 1) / time.Minute)
@@ -97,7 +116,7 @@ func runWatch(args []string, dataDir string, in io.Reader, out, errOut io.Writer
 		flags := flag.NewFlagSet("lever watch update", flag.ContinueOnError)
 		flags.SetOutput(errOut)
 		flags.StringVar(&dataDir, "data-dir", dataDir, "Lever data directory (or LEVER_DATA_DIR)")
-		var id, name, prompt, checkCmd, notifyPolicy string
+		var id, name, prompt, checkCmd, notifyPolicy, deliver string
 		var interval, checkTimeout int
 		var ttl time.Duration
 		var expiresAt int64
@@ -113,11 +132,16 @@ func runWatch(args []string, dataDir string, in io.Reader, out, errOut io.Writer
 		flags.BoolVar(&clearCheck, "clear-check", false, "Remove the pre-run check command")
 		flags.IntVar(&checkTimeout, "check-timeout", 0, "Updated pre-run check timeout in seconds")
 		flags.StringVar(&notifyPolicy, "notify", "", "Updated notification policy: actionable, always, or silent")
+		flags.StringVar(&deliver, "deliver", "", "Updated alert delivery for channel sessions: local or channel")
 		flags.Var(&afterFinish, "after-finish", "Measure interval from previous completion (true/false)")
 		if err := parseFlags(flags, args[1:]); err != nil {
 			if errors.Is(err, flag.ErrHelp) {
 				return nil
 			}
+			return err
+		}
+		deliverToChannel, deliverSet, err := parseWatchDeliver(deliver)
+		if err != nil {
 			return err
 		}
 		if id = strings.TrimSpace(id); id == "" {
@@ -167,6 +191,9 @@ func runWatch(args []string, dataDir string, in io.Reader, out, errOut io.Writer
 		if strings.TrimSpace(notifyPolicy) != "" {
 			v := strings.TrimSpace(notifyPolicy)
 			payload.NotifyPolicy = &v
+		}
+		if deliverSet {
+			payload.DeliverToChannel = &deliverToChannel
 		}
 		timeout := 15 * time.Second
 		if payload.PreRunCommand != nil && *payload.PreRunCommand != "" {

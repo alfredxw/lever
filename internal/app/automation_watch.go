@@ -17,6 +17,7 @@ import (
 
 	"lever/internal/device"
 	"lever/internal/model"
+	larkbot "lever/internal/plugin/builtin/lark-bot"
 	"lever/internal/store"
 )
 
@@ -30,6 +31,7 @@ const (
 	defaultSessionWatchTTLMinutes = 4 * 60
 	maxSessionWatchTTLMinutes     = 7 * 24 * 60
 	maxSessionWatchesPerSession   = 8
+	maxRunNotifications           = 32
 	sessionNotifyDedupeTTL        = 24 * time.Hour
 )
 
@@ -164,6 +166,60 @@ func (a *App) onAutomationRunFinishedLocked(run model.Run) {
 	}); err != nil && a.ctx.Err() == nil {
 		slog.Warn("reschedule after-finish automation", "automation", plan.ID, "error", err)
 	}
+}
+
+func (a *App) enqueueWatchChannelDeliveryTx(ctx context.Context, tx *sql.Tx, run model.Run) error {
+	if run.AutomationID == "" || run.ResumeAfterShutdown {
+		return nil
+	}
+	switch run.Status {
+	case "completed":
+		if run.Quiet {
+			return nil
+		}
+	case "failed", "unknown":
+		if run.QuietFailure {
+			return nil
+		}
+	default:
+		return nil
+	}
+	// Read automation input directly so watches stopped/archived during their final
+	// alerting turn still deliver that final alert to the channel.
+	plan, err := store.Get[model.AutomationInput](ctx, tx, "SELECT data FROM automations WHERE id=?", run.AutomationID)
+	if err != nil || !plan.DeliverToChannel || plan.Destination.Mode != "session" {
+		return nil
+	}
+	var exists bool
+	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM channel_deliveries WHERE run_id=? AND part='answer')", run.ID).Scan(&exists); err != nil {
+		return err
+	}
+	if exists {
+		return nil
+	}
+	chat, err := store.Get[model.Chat](ctx, tx, "SELECT data FROM chats WHERE id=?", run.ChatID)
+	if err != nil || chat.Channel == "" {
+		return nil
+	}
+	target := lookupSessionChannelTarget(ctx, tx, chat, run.SessionID, nil, true)
+	if target == nil {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx, "INSERT INTO channel_deliveries(run_id,binding_id,message_id,part) VALUES(?,?,?,'answer')",
+		run.ID, target.bindingID, target.messageID); err != nil {
+		return err
+	}
+	if target.feishuMeta != nil {
+		if _, err := tx.ExecContext(ctx, "INSERT INTO feishu_delivery_meta(run_id,data) VALUES(?,?) ON CONFLICT(run_id) DO UPDATE SET data=excluded.data",
+			run.ID, store.JSON(target.feishuMeta)); err != nil {
+			return err
+		}
+	} else if target.personalTurn != nil {
+		if err := target.personalTurn.record(ctx, tx, run.ID); err != nil {
+			return err
+		}
+	}
+	return store.Event(tx, model.Event{Type: "channel-delivery", ChatID: run.ChatID, SessionID: run.SessionID})
 }
 
 func (a *App) resolveAutomationHookDirLocked(ctx context.Context, fire automationFire) string {
@@ -507,15 +563,16 @@ func (a *App) RunNotifyCLI(ctx context.Context, authHeader string, input RunNoti
 	if title == "" && body == "" {
 		return RunNotifyResult{Notified: true, Promoted: promoted}, nil
 	}
+	var dedupeAt time.Time
 	if key != "" {
-		nowTime := time.Now()
+		dedupeAt = time.Now()
 		a.mu.Lock()
 		if a.sessionNotifyKeys == nil {
 			a.sessionNotifyKeys = map[string]map[string]time.Time{}
 		}
 		seen := a.sessionNotifyKeys[sessionID]
 		for k, ts := range seen {
-			if nowTime.Sub(ts) > sessionNotifyDedupeTTL {
+			if dedupeAt.Sub(ts) > sessionNotifyDedupeTTL {
 				delete(seen, k)
 			}
 		}
@@ -527,7 +584,17 @@ func (a *App) RunNotifyCLI(ctx context.Context, authHeader string, input RunNoti
 			seen = map[string]time.Time{}
 			a.sessionNotifyKeys[sessionID] = seen
 		}
-		seen[key] = nowTime
+		seen[key] = dedupeAt
+		a.mu.Unlock()
+	}
+	rollbackDedupe := func() {
+		if key == "" {
+			return
+		}
+		a.mu.Lock()
+		if seen := a.sessionNotifyKeys[sessionID]; seen != nil && seen[key].Equal(dedupeAt) {
+			delete(seen, key)
+		}
 		a.mu.Unlock()
 	}
 	if title == "" {
@@ -541,14 +608,47 @@ func (a *App) RunNotifyCLI(ctx context.Context, authHeader string, input RunNoti
 	if input.Error {
 		severity = "error"
 	}
-	if _, err := a.sendSessionNotification(ctx, owner.session.ChatID, owner.session.ID, owner.run.ID, title, body, severity); err != nil {
+	notice := model.ScriptNotification{
+		ID:        ID(),
+		Title:     title,
+		Body:      body,
+		Severity:  severity,
+		CreatedAt: now(),
+	}
+
+	owner.mu.Lock()
+	if owner.finished || owner.ctx.Err() != nil {
+		owner.mu.Unlock()
+		rollbackDedupe()
+		return RunNotifyResult{}, conflict("Run is no longer active")
+	}
+	next := owner.run
+	next.CustomNotified = true
+	next.Notifications = append(append([]model.ScriptNotification(nil), owner.run.Notifications...), notice)
+	if len(next.Notifications) > maxRunNotifications {
+		next.Notifications = next.Notifications[len(next.Notifications)-maxRunNotifications:]
+	}
+	err := a.Store.Write(ctx, func(tx *sql.Tx) error {
+		if err := store.SaveRunSnapshot(tx, &next); err != nil {
+			return err
+		}
+		return store.Event(tx, model.Event{
+			Type:               "script-notification",
+			ChatID:             owner.session.ChatID,
+			SessionID:          owner.session.ID,
+			RunID:              owner.run.ID,
+			ScriptNotification: &notice,
+		})
+	})
+	if err != nil {
+		owner.mu.Unlock()
+		rollbackDedupe()
 		return RunNotifyResult{}, err
 	}
-	owner.mu.Lock()
-	if !owner.finished {
-		owner.run.CustomNotified = true
-		owner.dirty = true
-	}
+	owner.run.CustomNotified = true
+	owner.run.Notifications = next.Notifications
+	owner.run.Items = next.Items
+	owner.syncCheckpointsLocked(time.Now())
 	owner.mu.Unlock()
 	return RunNotifyResult{Notified: true, Promoted: promoted}, nil
 }
@@ -582,6 +682,7 @@ type WatchCreateInput struct {
 	PreRunCommand        string `json:"preRunCommand,omitempty"`
 	PreRunTimeoutSeconds int    `json:"preRunTimeoutSeconds,omitempty"`
 	NotifyPolicy         string `json:"notifyPolicy,omitempty"`
+	DeliverToChannel     bool   `json:"deliverToChannel,omitempty"`
 }
 
 type WatchUpdateInput struct {
@@ -595,7 +696,37 @@ type WatchUpdateInput struct {
 	PreRunTimeoutSeconds *int    `json:"preRunTimeoutSeconds,omitempty"`
 	ClearPreRun          bool    `json:"clearPreRun,omitempty"`
 	NotifyPolicy         *string `json:"notifyPolicy,omitempty"`
+	DeliverToChannel     *bool   `json:"deliverToChannel,omitempty"`
 	Enabled              *bool   `json:"enabled,omitempty"`
+}
+
+func (a *App) requireChannelWatchPermission(ctx context.Context, chatID, runID string) error {
+	var channel string
+	if err := a.Store.ReadDB().QueryRowContext(ctx, "SELECT COALESCE(json_extract(data,'$.channel'),'') FROM chats WHERE id=?", chatID).Scan(&channel); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return err
+	}
+	if channel != larkbot.ChannelID {
+		return nil
+	}
+	meta, err := store.Get[feishuDeliveryMeta](ctx, a.Store.ReadDB(), "SELECT data FROM feishu_delivery_meta WHERE run_id=?", runID)
+	if errors.Is(err, sql.ErrNoRows) {
+		// Local or watch-triggered turn inside a Feishu session (already authorized when created).
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	a.mu.Lock()
+	_, cfg := a.findFeishuBotLocked(meta.BotID)
+	allowed := cfg != nil && meta.RemoteUserID != "" && isFeishuAdmin(*cfg, cfg.Settings, meta.RemoteUserID)
+	a.mu.Unlock()
+	if !allowed {
+		return &Error{Status: http.StatusForbidden, Message: "Only bot admins can manage session watches in Feishu chats"}
+	}
+	return nil
 }
 
 func (a *App) requireWritableWatchExecution(ctx context.Context, authHeader string) (*execution, error) {
@@ -605,9 +736,14 @@ func (a *App) requireWritableWatchExecution(ctx context.Context, authHeader stri
 	}
 	owner.mu.Lock()
 	ro := a.isReadOnlyExecutionLocked(ctx, owner)
+	chatID := owner.session.ChatID
+	runID := owner.run.ID
 	owner.mu.Unlock()
 	if ro {
 		return nil, &Error{Status: http.StatusForbidden, Message: "Session watches cannot be modified in read-only mode"}
+	}
+	if err := a.requireChannelWatchPermission(ctx, chatID, runID); err != nil {
+		return nil, err
 	}
 	return owner, nil
 }
@@ -765,10 +901,11 @@ func (a *App) CreateSessionWatchCLI(ctx context.Context, authHeader string, inpu
 			ChatID:    owner.session.ChatID,
 			AgentID:   owner.session.AgentID,
 		},
-		PreRunHook:   hook,
-		SessionBound: true,
-		NotifyPolicy: notifyPolicy,
-		WorkItem:     &noWorkItem,
+		PreRunHook:       hook,
+		SessionBound:     true,
+		DeliverToChannel: input.DeliverToChannel,
+		NotifyPolicy:     notifyPolicy,
+		WorkItem:         &noWorkItem,
 	})
 }
 
@@ -821,6 +958,9 @@ func (a *App) UpdateSessionWatchCLI(ctx context.Context, authHeader, id string, 
 	}
 	if input.NotifyPolicy != nil {
 		next.NotifyPolicy = strings.TrimSpace(*input.NotifyPolicy)
+	}
+	if input.DeliverToChannel != nil {
+		next.DeliverToChannel = *input.DeliverToChannel
 	}
 	wantCmd := input.PreRunCommand != nil && strings.TrimSpace(*input.PreRunCommand) != ""
 	if input.ClearPreRun && wantCmd {

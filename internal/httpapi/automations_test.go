@@ -700,3 +700,168 @@ func (f *fixture) waitAutomationRuns(id string, count int) []model.AutomationRun
 	f.t.Fatalf("automation %s did not trigger %d runs", id, count)
 	return nil
 }
+
+func TestAutomationRunTracksTopicFollowUpAndEmitsRealtimeEvent(t *testing.T) {
+	f := newFixture(t)
+	agent := f.agent("codex")
+	plan := f.createAutomation(model.AutomationInput{
+		Name:   "Follow-up Sync Check",
+		Prompt: "Inspect the repo and summarize findings.",
+		Trigger: model.AutomationTrigger{
+			Kind: "schedule",
+			Schedule: &model.AutomationSchedule{
+				Time:     "09:00",
+				Timezone: "UTC",
+			},
+		},
+		Destination: model.AutomationDestination{Mode: "topic", AgentID: agent.ID},
+		WorkItem:    new(true),
+	})
+
+	// Count automation-runs events before triggering
+	countAutoEvents := func() int {
+		var cnt int
+		if err := f.a.Store.DB.QueryRowContext(
+			f.t.Context(),
+			`SELECT COUNT(*) FROM events WHERE json_extract(data,'$.type')='automation-runs'`,
+		).Scan(&cnt); err != nil {
+			t.Fatal(err)
+		}
+		return cnt
+	}
+
+	beforeTrigger := countAutoEvents()
+	f.request("POST", "/tasks/automations/"+plan.ID+"/run", map[string]any{"commandId": app.ID()}, http.StatusOK, nil)
+	first := f.waitAutomationRuns(plan.ID, 1)[0]
+	f.wait(first.Execution.RunID, "completed")
+
+	// Completing an automation run must emit an additional automation-runs event (beyond the initial fire event).
+	afterFirstDone := countAutoEvents()
+	if afterFirstDone < beforeTrigger+2 {
+		t.Fatalf("expected automation-runs event on both fire and completion: before=%d after=%d", beforeTrigger, afterFirstDone)
+	}
+
+	// Send a follow-up reply inside the automation's Topic
+	var followUp model.Run
+	f.request("POST", "/messages", model.SendInput{
+		CommandID: app.ID(),
+		ChatID:    first.Execution.ChatID,
+		SessionID: first.Execution.SessionID,
+		Operation: "reply",
+		Text:      "Please apply the fix and confirm.",
+	}, http.StatusOK, &followUp)
+	f.wait(followUp.ID, "completed")
+
+	afterFollowUp := countAutoEvents()
+	if afterFollowUp <= afterFirstDone {
+		t.Fatalf("expected automation-runs event on Topic follow-up: before=%d after=%d", afterFirstDone, afterFollowUp)
+	}
+
+	var feed []model.AutomationRun
+	f.request("GET", "/tasks/automation-runs", nil, http.StatusOK, &feed)
+	var updated *model.AutomationRun
+	for i := range feed {
+		if feed[i].ID == first.ID {
+			updated = &feed[i]
+			break
+		}
+	}
+	if updated == nil {
+		t.Fatalf("automation run %s missing from feed", first.ID)
+	}
+	if updated.ReplyCount != 1 {
+		t.Fatalf("expected ReplyCount=1 after follow-up, got %d", updated.ReplyCount)
+	}
+	if updated.LatestRunID != followUp.ID {
+		t.Fatalf("expected LatestRunID=%s, got %q", followUp.ID, updated.LatestRunID)
+	}
+	if updated.LatestStatus != "completed" {
+		t.Fatalf("expected LatestStatus=completed, got %q", updated.LatestStatus)
+	}
+	if strings.TrimSpace(updated.LatestSummary) == "" {
+		t.Fatalf("expected non-empty LatestSummary from follow-up turn")
+	}
+
+	// Verify automation-backed Work item execution also tracks the latest round & replyCount
+	var issues []model.Issue
+	f.request("GET", "/tasks/issues", nil, http.StatusOK, &issues)
+	for _, iss := range issues {
+		if iss.ID == first.ID {
+			if iss.Execution == nil || iss.Execution.RunID != followUp.ID || iss.Execution.ReplyCount != 1 {
+				t.Fatalf("expected automation issue execution to track follow-up run: %+v", iss.Execution)
+			}
+		}
+	}
+}
+
+func TestTopicBoundSessionWatchIsolatesCyclesAndFollowUps(t *testing.T) {
+	f := newFixture(t)
+	agent := f.agent("codex")
+	chat := f.chat(agent)
+
+	// Create a Topic session where a session-bound watch fires multiple times.
+	seed := f.send(chat.ID, "topic", "", "Start oncall watch topic")
+	f.wait(seed.ID, "completed")
+	topicSessionID := seed.SessionID
+
+	plan := f.createAutomation(model.AutomationInput{
+		Name:   "Topic Oncall Watch",
+		Prompt: "Check alerts in this topic.",
+		Trigger: model.AutomationTrigger{
+			Kind: "schedule",
+			Schedule: &model.AutomationSchedule{
+				IntervalMinutes: 30,
+				AfterFinish:     true,
+			},
+		},
+		Destination:  model.AutomationDestination{Mode: "session", ChatID: chat.ID, SessionID: topicSessionID},
+		SessionBound: true,
+		NotifyPolicy: "actionable",
+		WorkItem:     new(false),
+	})
+
+	// Fire cycle 1 (e.g., 16:06 quiet/old alert)
+	f.request("POST", "/tasks/automations/"+plan.ID+"/run", map[string]any{"commandId": app.ID()}, http.StatusOK, nil)
+	after1 := f.waitAutomationRuns(plan.ID, 1)
+	fire1 := after1[0]
+	f.wait(fire1.Execution.RunID, "completed")
+
+	// Fire cycle 2 (e.g., 17:16 new oncall inquiry)
+	f.request("POST", "/tasks/automations/"+plan.ID+"/run", map[string]any{"commandId": app.ID()}, http.StatusOK, nil)
+	after2 := f.waitAutomationRuns(plan.ID, 2)
+	fire2 := after2[0]
+	f.wait(fire2.Execution.RunID, "completed")
+
+	// User replies inside the same Topic after cycle 2 (e.g., "发吧")
+	var followUp model.Run
+	f.request("POST", "/messages", model.SendInput{
+		CommandID: app.ID(),
+		ChatID:    chat.ID,
+		SessionID: topicSessionID,
+		Operation: "reply",
+		Text:      "Send it now",
+	}, http.StatusOK, &followUp)
+	f.wait(followUp.ID, "completed")
+
+	var history []model.AutomationRun
+	f.request("GET", "/tasks/automations/"+plan.ID+"/history", nil, http.StatusOK, &history)
+	if len(history) != 2 {
+		t.Fatalf("expected 2 watch cycles, got %d", len(history))
+	}
+	latest, older := history[0], history[1]
+	if older.ID != fire1.ID || latest.ID != fire2.ID {
+		t.Fatalf("unexpected history ordering: latest=%s older=%s", latest.ID, older.ID)
+	}
+	if older.NextFireSequence <= 0 {
+		t.Fatalf("expected older topic-watch cycle to have NextFireSequence set, got %+v", older)
+	}
+	if older.ReplyCount != 0 || older.LatestRunID != fire1.Execution.RunID {
+		t.Fatalf("older topic-watch cycle bled into later cycle/reply: replyCount=%d latestRunId=%s wantRunId=%s", older.ReplyCount, older.LatestRunID, fire1.Execution.RunID)
+	}
+	if latest.NextFireSequence != 0 {
+		t.Fatalf("expected latest topic-watch cycle NextFireSequence=0, got %d", latest.NextFireSequence)
+	}
+	if latest.ReplyCount != 1 || latest.LatestRunID != followUp.ID {
+		t.Fatalf("latest topic-watch cycle did not track follow-up: replyCount=%d latestRunId=%s wantFollowUp=%s", latest.ReplyCount, latest.LatestRunID, followUp.ID)
+	}
+}

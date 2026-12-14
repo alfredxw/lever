@@ -582,10 +582,11 @@ const automationExecution = `json_object(
   'done',json(CASE ar.done WHEN 1 THEN 'true' ELSE 'false' END))`
 
 type automationRunRow struct {
-	Run     model.AutomationRun `json:"run"`
-	Result  string              `json:"result"`
-	Native  *model.TurnPatch    `json:"native"`
-	Changes []model.RunChanges  `json:"changes"`
+	Run          model.AutomationRun `json:"run"`
+	Result       string              `json:"result"`
+	LatestResult string              `json:"latestResult"`
+	Native       *model.TurnPatch    `json:"native"`
+	Changes      []model.RunChanges  `json:"changes"`
 }
 
 const automationRunSelect = `SELECT json_object(
@@ -606,8 +607,20 @@ const automationRunSelect = `SELECT json_object(
     'nextFireSequence',next_fire.position,
     'replyCount',CASE WHEN r.session_id IS NOT NULL THEN (
       SELECT COUNT(*) FROM runs sr WHERE sr.session_id=r.session_id AND sr.position>r.position
-      AND (next_fire.position IS NULL OR sr.position<next_fire.position) AND NOT COALESCE(json_extract(sr.data,'$.superseded'),0)
+      AND (next_fire.position IS NULL OR sr.position<next_fire.position)
+      AND sr.status NOT IN ('steering','steered','cancelled')
+      AND NOT COALESCE(json_extract(sr.data,'$.superseded'),0)
     ) ELSE 0 END,
+    'latestRunId',NULLIF(COALESCE(lr.id,''),''),
+    'latestStatus',NULLIF(COALESCE(lr.status,''),''),
+    'latestError',NULLIF(COALESCE(json_extract(lr.data,'$.error'),''),''),
+    'latestFinishedAt',NULLIF(COALESCE(json_extract(lr.data,'$.finishedAt'),''),''),
+    'latestActivityAt',NULLIF(COALESCE(
+      NULLIF(json_extract(lr.data,'$.finishedAt'),''),
+      NULLIF(json_extract(lr.data,'$.startedAt'),''),
+      NULLIF(json_extract(lr.data,'$.createdAt'),''),
+      ''
+    ),''),
     'workItemIds',CASE WHEN r.id IS NOT NULL THEN (
       SELECT CASE WHEN COUNT(*)>0 THEN json_group_array(wi.id) END FROM issues wi WHERE wi.source_kind='manual' AND wi.origin_run_id=r.id AND wi.deleted=0
     ) END,
@@ -615,10 +628,25 @@ const automationRunSelect = `SELECT json_object(
   ),
   'result',(SELECT substr(item.value->>'text',1,16385) FROM json_each(r.data,'$.items') item
     WHERE item.value->>'kind'='text' AND trim(item.value->>'text')<>'' ORDER BY item.key DESC LIMIT 1),
+  'latestResult',CASE WHEN lr.id IS NOT NULL AND lr.id<>r.id THEN (
+    SELECT substr(item.value->>'text',1,16385) FROM json_each(lr.data,'$.items') item
+    WHERE item.value->>'kind'='text' AND trim(item.value->>'text')<>'' ORDER BY item.key DESC LIMIT 1
+  ) ELSE '' END,
   'native',json_extract(r.data,'$.turnDiff'), 'changes',json_extract(r.data,'$.changes')
-)` + automationRunJoin + ` LEFT JOIN runs next_fire ON s.kind='main' AND next_fire.id=(
+)` + automationRunJoin + ` LEFT JOIN runs next_fire ON r.session_id IS NOT NULL AND next_fire.id=(
   SELECT sr.id FROM runs sr JOIN automation_runs later ON later.run_id=sr.id
-  WHERE sr.session_id=r.session_id AND sr.position>r.position ORDER BY sr.position LIMIT 1)`
+  WHERE sr.session_id=r.session_id AND sr.position>r.position
+    AND sr.status NOT IN ('steering','steered','cancelled')
+    AND NOT COALESCE(json_extract(sr.data,'$.superseded'),0)
+  ORDER BY sr.position LIMIT 1)
+LEFT JOIN runs lr ON r.session_id IS NOT NULL AND lr.id=(
+  SELECT sr.id FROM runs sr
+  WHERE sr.session_id=r.session_id AND sr.position>=r.position
+    AND (next_fire.position IS NULL OR sr.position<next_fire.position)
+    AND sr.status NOT IN ('steering','steered','cancelled')
+    AND NOT COALESCE(json_extract(sr.data,'$.superseded'),0)
+  ORDER BY CASE WHEN sr.status IN ('starting','running','waiting_user','cancelling','unknown') THEN 0 ELSE 1 END,
+    sr.position DESC LIMIT 1)`
 
 func (a *App) queryAutomationRuns(ctx context.Context, suffix string, args ...any) ([]model.AutomationRun, error) {
 	rows, err := store.List[automationRunRow](ctx, a.Store.DB, automationRunSelect+suffix, args...)
@@ -628,10 +656,56 @@ func (a *App) queryAutomationRuns(ctx context.Context, suffix string, args ...an
 	out := make([]model.AutomationRun, len(rows))
 	for i, row := range rows {
 		summarizeAutomationOutput(&row.Run, row.Result)
+		if row.LatestResult != "" {
+			var latestTmp model.AutomationRun
+			summarizeAutomationOutput(&latestTmp, row.LatestResult)
+			row.Run.LatestSummary = latestTmp.Summary
+		}
 		row.Run.ChangeSummary = automationChangeSummary(row.Native, row.Changes)
 		out[i] = row.Run
 	}
 	return out, nil
+}
+
+// emitLinkedWorkEventsTx broadcasts automation-runs / issues realtime invalidations
+// whenever an automation run finishes OR a follow-up turn starts/finishes in a Topic
+// linked to an automation run or work item. This ensures unified Pending cards appear
+// immediately on completion and stay synchronized with Topic follow-up progress.
+func emitLinkedWorkEventsTx(ctx context.Context, tx *sql.Tx, run model.Run) error {
+	emitAutomations := run.AutomationID != ""
+	if !emitAutomations && run.SessionID != "" {
+		var exists int
+		err := tx.QueryRowContext(ctx, `
+SELECT 1 FROM automation_runs ar
+JOIN runs r ON r.id = ar.run_id
+WHERE r.session_id = ?
+LIMIT 1`, run.SessionID).Scan(&exists)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		emitAutomations = exists == 1
+	}
+	if emitAutomations {
+		if err := store.Event(tx, model.Event{Type: "automation-runs"}); err != nil {
+			return err
+		}
+	}
+	if run.SessionID != "" {
+		var hasIssue int
+		err := tx.QueryRowContext(ctx, `
+SELECT 1 FROM issues
+WHERE session_id = ? AND deleted = 0
+LIMIT 1`, run.SessionID).Scan(&hasIssue)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if hasIssue == 1 {
+			if err := store.Event(tx, model.Event{Type: "issues"}); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (a *App) AutomationRuns(ctx context.Context, id string) ([]model.AutomationRun, error) {

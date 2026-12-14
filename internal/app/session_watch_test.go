@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync/atomic"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"lever/internal/model"
+	larkbot "lever/internal/plugin/builtin/lark-bot"
 	"lever/internal/store"
 )
 
@@ -678,6 +680,27 @@ func TestRunNotifyAndSilenceSemantics(t *testing.T) {
 	if err != nil || len(events) != 1 || events[0].ChatID != sess.ChatID || events[0].SessionID != sess.ID || events[0].RunID != execNotify.run.ID {
 		t.Fatalf("unexpected notification events: %+v err=%v", events, err)
 	}
+	persistedRun, err := store.Get[model.Run](ctx, a.Store.ReadDB(), "SELECT data FROM runs WHERE id=?", execNotify.run.ID)
+	if err != nil {
+		t.Fatalf("load persisted run: %v", err)
+	}
+	if len(persistedRun.Notifications) != 1 ||
+		persistedRun.Notifications[0].ID != events[0].ScriptNotification.ID ||
+		persistedRun.Notifications[0].Title != "Approval needed" ||
+		persistedRun.Notifications[0].Body != "Canary gate waiting" ||
+		persistedRun.Notifications[0].Severity != "error" {
+		t.Fatalf("expected persisted run.Notifications to match script-notification, got %+v", persistedRun.Notifications)
+	}
+	// Completed run lazy step folding must retain persisted Notifications.
+	persistedRun.Status = "completed"
+	persistedRun.Items = []model.Item{
+		{ID: "t1", Kind: "tool", Title: "lever run notify", Status: "completed"},
+		{ID: "txt1", Kind: "text", Text: "Draft attached in notification", Status: "completed"},
+	}
+	persistedRun.DeferCompletedSteps()
+	if persistedRun.StepCount != 1 || len(persistedRun.Notifications) != 1 {
+		t.Fatalf("expected DeferCompletedSteps to keep notifications, got stepCount=%d notifications=%+v", persistedRun.StepCount, persistedRun.Notifications)
+	}
 
 	// On a non-quiet run, RunSilenceCLI requests silence cleanly before completion.
 	execSilence, _ := seedWatchExecution(t, a, "silence", "tok-silence", "auto-2", false)
@@ -740,4 +763,346 @@ func TestLegacyBrowserTextChangedGateReportsActionableError(t *testing.T) {
 		t.Fatalf("legacy run = (%q, %q), want failed with migration guidance", status, reason)
 	}
 	_ = sess
+}
+
+func TestChannelSessionWatchPersonalChannelDefaultAndOptInDelivery(t *testing.T) {
+	a, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	ctx := t.Context()
+
+	// 1. Native Lever chat rejects DeliverToChannel=true.
+	_, _ = seedWatchExecution(t, a, "native", "tok-native", "", false)
+	if _, err := a.CreateSessionWatchCLI(ctx, "Bearer tok-native", WatchCreateInput{
+		Name:             "Invalid native channel deliver",
+		Prompt:           "Check status",
+		IntervalMinutes:  5,
+		DeliverToChannel: true,
+	}); err == nil || !strings.Contains(err.Error(), "messaging channel") {
+		t.Fatalf("expected error for DeliverToChannel on native chat, got %v", err)
+	}
+
+	// 2. Personal channel (Larkx) session with outbound channel history.
+	exec, sess := seedWatchExecution(t, a, "larkx", "tok-larkx", "", false)
+	if err := a.Store.Write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, "UPDATE chats SET data=json_set(data,'$.source','channel','$.channel','larkx') WHERE id=?", sess.ChatID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, "INSERT INTO channel_deliveries(run_id,binding_id,message_id,part,status) VALUES(?,?,?,'answer','sent')",
+			exec.run.ID, "larkx:acct-1", "msg-100"); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `INSERT INTO personal_channel_turns(run_id,binding,chat,conversation,thread,command,signature,context_ready,reaction,reaction_status,chat_name,reply_mode)
+VALUES(?,?,?,?,?,?,?,1,'','off','Project Group','thread')`,
+			exec.run.ID, "larkx:acct-1", "chat-999", "conv-1", "thread-1", "/ai", "AI · Watch")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Default watch creation succeeds with DeliverToChannel=false (Lever-only).
+	watch, err := a.CreateSessionWatchCLI(ctx, "Bearer tok-larkx", WatchCreateInput{
+		Name:            "Larkx case watch",
+		Prompt:          "Check C3 and A2 replies",
+		IntervalMinutes: 15,
+	})
+	if err != nil {
+		t.Fatalf("CreateSessionWatchCLI on personal channel failed: %v", err)
+	}
+	if watch.DeliverToChannel {
+		t.Fatalf("expected DeliverToChannel default false, got true")
+	}
+
+	// Non-quiet completed watch run with DeliverToChannel=false must NOT enqueue channel_deliveries.
+	localRun := model.Run{
+		ID:           "watch-run-local",
+		SessionID:    sess.ID,
+		ChatID:       sess.ChatID,
+		AgentID:      sess.AgentID,
+		AutomationID: watch.ID,
+		Status:       "completed",
+		Quiet:        false,
+		CreatedAt:    now(),
+	}
+	if err := a.Store.Write(ctx, func(tx *sql.Tx) error {
+		if err := store.InsertRun(tx, &localRun, "cmd-watch-local", "h-local"); err != nil {
+			return err
+		}
+		return a.enqueueWatchChannelDeliveryTx(ctx, tx, localRun)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := a.Store.ReadDB().QueryRowContext(ctx, "SELECT COUNT(*) FROM channel_deliveries WHERE run_id=?", localRun.ID).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("expected 0 channel deliveries when DeliverToChannel=false, got count=%d err=%v", count, err)
+	}
+
+	// Enable opt-in channel delivery.
+	optIn := true
+	updated, err := a.UpdateSessionWatchCLI(ctx, "Bearer tok-larkx", watch.ID, WatchUpdateInput{
+		DeliverToChannel: &optIn,
+	})
+	if err != nil || !updated.DeliverToChannel {
+		t.Fatalf("UpdateSessionWatchCLI DeliverToChannel=true = (%+v, %v)", updated, err)
+	}
+
+	// Quiet completed run (no change in actionable mode) must STILL NOT deliver to channel.
+	quietRun := model.Run{
+		ID:           "watch-run-quiet",
+		SessionID:    sess.ID,
+		ChatID:       sess.ChatID,
+		AgentID:      sess.AgentID,
+		AutomationID: watch.ID,
+		Status:       "completed",
+		Quiet:        true,
+		CreatedAt:    now(),
+	}
+	if err := a.Store.Write(ctx, func(tx *sql.Tx) error {
+		if err := store.InsertRun(tx, &quietRun, "cmd-watch-quiet", "h-quiet"); err != nil {
+			return err
+		}
+		return a.enqueueWatchChannelDeliveryTx(ctx, tx, quietRun)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Store.ReadDB().QueryRowContext(ctx, "SELECT COUNT(*) FROM channel_deliveries WHERE run_id=?", quietRun.ID).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("expected 0 channel deliveries for quiet actionable run, got count=%d err=%v", count, err)
+	}
+
+	// Archive/stop the watch before finalizing the alerting run: final alert must STILL deliver.
+	if err := a.ArchiveSessionWatchCLI(ctx, "Bearer tok-larkx", watch.ID); err != nil {
+		t.Fatalf("ArchiveSessionWatchCLI: %v", err)
+	}
+	alertRun := model.Run{
+		ID:           "watch-run-alert",
+		SessionID:    sess.ID,
+		ChatID:       sess.ChatID,
+		AgentID:      sess.AgentID,
+		AutomationID: watch.ID,
+		Status:       "completed",
+		Quiet:        false,
+		CreatedAt:    now(),
+	}
+	if err := a.Store.Write(ctx, func(tx *sql.Tx) error {
+		if err := store.InsertRun(tx, &alertRun, "cmd-watch-alert", "h-alert"); err != nil {
+			return err
+		}
+		return a.enqueueWatchChannelDeliveryTx(ctx, tx, alertRun)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var bindingID, msgID, status string
+	if err := a.Store.ReadDB().QueryRowContext(ctx, "SELECT binding_id, message_id, status FROM channel_deliveries WHERE run_id=? AND part='answer'", alertRun.ID).Scan(&bindingID, &msgID, &status); err != nil {
+		t.Fatalf("expected pending channel delivery for alerted watch run: %v", err)
+	}
+	if bindingID != "larkx:acct-1" || msgID != "msg-100" || status != "pending" {
+		t.Fatalf("unexpected channel delivery row: binding=%q msg=%q status=%q", bindingID, msgID, status)
+	}
+	var remoteChat, thread, replyMode string
+	if err := a.Store.ReadDB().QueryRowContext(ctx, "SELECT chat, thread, reply_mode FROM personal_channel_turns WHERE run_id=?", alertRun.ID).Scan(&remoteChat, &thread, &replyMode); err != nil {
+		t.Fatalf("expected personal_channel_turns row for alerted watch run: %v", err)
+	}
+	if remoteChat != "chat-999" || thread != "thread-1" || replyMode != "thread" {
+		t.Fatalf("unexpected personal turn metadata: chat=%q thread=%q replyMode=%q", remoteChat, thread, replyMode)
+	}
+
+	// 3. Local-only /draft personal channel session (reply_mode='lever', no channel_deliveries):
+	// Lever-only watch succeeds, but DeliverToChannel=true is rejected.
+	draftExec, draftSess := seedWatchExecution(t, a, "larkx-draft", "tok-draft", "", false)
+	if err := a.Store.Write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, "UPDATE chats SET data=json_set(data,'$.source','channel','$.channel','larkx') WHERE id=?", draftSess.ChatID); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `INSERT INTO personal_channel_turns(run_id,binding,chat,conversation,thread,command,signature,context_ready,reaction,reaction_status,chat_name,reply_mode)
+VALUES(?,?,?,?,?,?,?,1,'','off','Draft Chat','lever')`,
+			draftExec.run.ID, "larkx:acct-1", "chat-888", "conv-draft", "", "/draft", "")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.CreateSessionWatchCLI(ctx, "Bearer tok-draft", WatchCreateInput{
+		Name:            "Draft watch",
+		Prompt:          "Monitor thread",
+		IntervalMinutes: 10,
+	}); err != nil {
+		t.Fatalf("expected Lever-only watch to succeed on /draft session: %v", err)
+	}
+	if _, err := a.CreateSessionWatchCLI(ctx, "Bearer tok-draft", WatchCreateInput{
+		Name:             "Draft channel watch",
+		Prompt:           "Monitor thread",
+		IntervalMinutes:  10,
+		DeliverToChannel: true,
+	}); err == nil || !strings.Contains(err.Error(), "outbound channel reply target") {
+		t.Fatalf("expected rejection for DeliverToChannel on /draft session, got %v", err)
+	}
+}
+
+func TestChannelSessionWatchFeishuBotAdminAndDelivery(t *testing.T) {
+	a, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	ctx := t.Context()
+
+	exec, sess := seedWatchExecution(t, a, "feishu-bot", "tok-feishu-admin", "", false)
+	a.mu.Lock()
+	a.feishu.bots = []feishuBotConfig{{
+		ID:      "bot-1",
+		AppID:   "cli_test",
+		Enabled: true,
+		Binding: channelBinding{ID: "bind-1", UserID: "ou_admin", ChatID: "oc_dm"},
+		Settings: model.FeishuBotSettings{
+			Admins: []string{"ou_admin"},
+		},
+	}}
+	a.mu.Unlock()
+
+	if err := a.Store.Write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, "UPDATE chats SET data=json_set(data,'$.source','channel','$.channel',?) WHERE id=?", larkbot.ChannelID, sess.ChatID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, "INSERT INTO channel_deliveries(run_id,binding_id,message_id,part,status) VALUES(?,?,?,'answer','sent')",
+			exec.run.ID, "bot-1", "om_feishu_1"); err != nil {
+			return err
+		}
+		meta := feishuDeliveryMeta{
+			BotID:           "bot-1",
+			RemoteChatID:    "oc_group_1",
+			RemoteUserID:    "ou_guest",
+			ChatType:        "group",
+			ReplyStyle:      "card",
+			ReplyMention:    "requester",
+			HideLocal:       true,
+			ReactionAck:     true,
+			ReactionID:      "react-1",
+			StreamCardID:    "card-1",
+			StreamMessageID: "om_stream",
+		}
+		_, err := tx.ExecContext(ctx, "INSERT INTO feishu_delivery_meta(run_id,data) VALUES(?,?)", exec.run.ID, store.JSON(meta))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Non-admin Feishu sender is blocked with 403 Forbidden.
+	var appErr *Error
+	if _, err := a.CreateSessionWatchCLI(ctx, "Bearer tok-feishu-admin", WatchCreateInput{
+		Name:            "Guest watch attempt",
+		Prompt:          "Poll forever",
+		IntervalMinutes: 5,
+	}); !errors.As(err, &appErr) || appErr.Status != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden for non-admin Feishu user, got %v", err)
+	}
+
+	// Promote sender in meta to admin and set session selection so sendLocked can accept a watch fire.
+	if err := a.Store.Write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, "UPDATE feishu_delivery_meta SET data=json_set(data,'$.remoteUserId','ou_admin') WHERE run_id=?", exec.run.ID); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, "UPDATE sessions SET data=json_set(data,'$.selection',json(?)) WHERE id=?", store.JSON(profileRuntimeSelection(exec.profile)), sess.ID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Regular desktop sends on Feishu chats remain blocked by checkDesktopChat.
+	if _, err := a.Send(ctx, model.SendInput{
+		CommandID: "desktop-feishu-blocked",
+		ChatID:    sess.ChatID,
+		Operation: "main",
+		Text:      "desktop message",
+		Delivery:  "queue",
+	}); err == nil || !strings.Contains(err.Error(), "messaging channel") {
+		t.Fatalf("expected desktop send on Feishu chat to stay blocked, got %v", err)
+	}
+
+	watch, err := a.CreateSessionWatchCLI(ctx, "Bearer tok-feishu-admin", WatchCreateInput{
+		Name:             "Feishu release watch",
+		Prompt:           "Check deploy",
+		IntervalMinutes:  10,
+		DeliverToChannel: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateSessionWatchCLI for Feishu admin failed: %v", err)
+	}
+
+	// Firing the watch via sendAutomationLocked must bypass checkDesktopChat for Feishu chats
+	// and must NOT enqueue an upfront channel delivery before completion.
+	a.mu.Lock()
+	fireErr := a.sendAutomationLocked(ctx, automationFire{
+		id:      ID(),
+		trigger: "schedule",
+		plan:    watch,
+		target:  watch.EffectiveTargets()[0],
+	})
+	a.mu.Unlock()
+	if fireErr != nil {
+		t.Fatalf("sendAutomationLocked on Feishu session watch failed: %v", fireErr)
+	}
+	var firedRunID string
+	if err := a.Store.ReadDB().QueryRowContext(ctx, "SELECT run_id FROM automation_runs WHERE automation_id=? ORDER BY rowid DESC LIMIT 1", watch.ID).Scan(&firedRunID); err != nil || firedRunID == "" {
+		t.Fatalf("expected accepted run for Feishu watch fire: id=%q err=%v", firedRunID, err)
+	}
+	var upfront int
+	if err := a.Store.ReadDB().QueryRowContext(ctx, "SELECT COUNT(*) FROM channel_deliveries WHERE run_id=?", firedRunID).Scan(&upfront); err != nil || upfront != 0 {
+		t.Fatalf("expected 0 upfront channel deliveries for watch fire, got %d err=%v", upfront, err)
+	}
+
+	// Failed watch run with DeliverToChannel=true must enqueue delivery with sanitized feishu_delivery_meta.
+	failedRun := model.Run{
+		ID:           "watch-feishu-fail",
+		SessionID:    sess.ID,
+		ChatID:       sess.ChatID,
+		AgentID:      sess.AgentID,
+		AutomationID: watch.ID,
+		Status:       "failed",
+		Quiet:        true,
+		CreatedAt:    now(),
+	}
+	if err := a.Store.Write(ctx, func(tx *sql.Tx) error {
+		if err := store.InsertRun(tx, &failedRun, "cmd-feishu-fail", "h-feishu-fail"); err != nil {
+			return err
+		}
+		return a.enqueueWatchChannelDeliveryTx(ctx, tx, failedRun)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var bindingID, msgID string
+	if err := a.Store.ReadDB().QueryRowContext(ctx, "SELECT binding_id, message_id FROM channel_deliveries WHERE run_id=? AND part='answer'", failedRun.ID).Scan(&bindingID, &msgID); err != nil {
+		t.Fatalf("expected channel delivery for failed Feishu watch run: %v", err)
+	}
+	if bindingID != "bot-1" || msgID != "om_feishu_1" {
+		t.Fatalf("unexpected Feishu watch delivery target: binding=%q msg=%q", bindingID, msgID)
+	}
+	meta, err := store.Get[feishuDeliveryMeta](ctx, a.Store.ReadDB(), "SELECT data FROM feishu_delivery_meta WHERE run_id=?", failedRun.ID)
+	if err != nil {
+		t.Fatalf("load watch feishu_delivery_meta: %v", err)
+	}
+	if meta.RemoteChatID != "oc_group_1" || !meta.HideLocal || meta.ReactionAck || meta.ReactionID != "" || meta.StreamCardID != "" || meta.StreamMessageID != "" {
+		t.Fatalf("unexpected sanitized feishu_delivery_meta: %+v", meta)
+	}
+}
+
+func TestChannelSessionBuiltinSkillBundling(t *testing.T) {
+	a, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+
+	nonePaths, err := a.ensureBuiltinSkillPaths(builtinSkillsNone)
+	if err != nil || len(nonePaths) != 0 {
+		t.Fatalf("builtinSkillsNone = (%v, %v), want empty", nonePaths, err)
+	}
+	chanPaths, err := a.ensureBuiltinSkillPaths(builtinSkillsChannel)
+	if err != nil || len(chanPaths) != 1 || filepath.Base(chanPaths[0]) != "lever-watch" {
+		t.Fatalf("builtinSkillsChannel = (%v, %v), want only lever-watch", chanPaths, err)
+	}
+	fullPaths, err := a.ensureBuiltinSkillPaths(builtinSkillsFull)
+	if err != nil || len(fullPaths) != 4 {
+		t.Fatalf("builtinSkillsFull = (%v, %v), want 4 skills", fullPaths, err)
+	}
 }

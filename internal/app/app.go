@@ -1231,7 +1231,8 @@ LEFT JOIN channel_deliveries d ON d.run_id=r.id AND d.part='answer' WHERE r.comm
 				chat.SharedTaskRef = &model.SharedTaskRef{SharedScope: origin.remote.scope, TaskID: origin.remote.intent.TaskID, DispatchID: origin.remote.intent.ID}
 			}
 		}
-		if origin.channel == nil && origin.delegationWake == nil {
+		sessionWatchSend := origin.automation != nil && origin.automation.plan.Destination.Mode == "session"
+		if origin.channel == nil && origin.delegationWake == nil && !sessionWatchSend {
 			if err := checkDesktopChat(chat); err != nil {
 				return err
 			}
@@ -1888,6 +1889,8 @@ WHERE id=? AND state='queued' AND error=''`, run.ID, time.Now().UnixMilli(), que
 				if err := store.Event(tx, model.Event{Type: "automation-runs"}); err != nil {
 					return err
 				}
+			} else if err := emitLinkedWorkEventsTx(ctx, tx, run); err != nil {
+				return err
 			}
 			if origin.channel != nil {
 				if origin.personal == nil || origin.personal.deliversToChannel() {

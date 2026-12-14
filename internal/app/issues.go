@@ -45,6 +45,12 @@ non_auto_exec AS (
       'dispatchedAt', ts.dispatched_at,
       'topic', json(IIF(ts.topic,'true','false')),
       'activityAt', COALESCE(NULLIF(json_extract(r.data,'$.finishedAt'),''),NULLIF(json_extract(r.data,'$.startedAt'),''),json_extract(r.data,'$.createdAt')),
+      'replyCount', CASE WHEN ts.session_id <> '' THEN MAX(0, (
+        SELECT COUNT(*) - 1 FROM runs sr
+        WHERE sr.session_id = ts.session_id AND sr.position IS NOT NULL
+          AND sr.status NOT IN ('queued','steering','steered','cancelled')
+          AND NOT COALESCE(json_extract(sr.data,'$.superseded'),0)
+      )) ELSE 0 END,
       'done', json(CASE WHEN i2.status='done' THEN 'true' ELSE 'false' END)
     ) AS exec_json
   FROM task_sess ts
@@ -59,8 +65,36 @@ non_auto_exec AS (
   GROUP BY ts.task_id
 ),
 auto_exec AS (
-  SELECT ar.id AS task_id, ` + automationExecution + ` AS exec_json
+  SELECT ar.id AS task_id, json_object(
+    'automationId', ar.automation_id, 'title', ar.name, 'taskId', ar.id, 'record', 'automation',
+    'topic', json(CASE WHEN s.kind='topic' THEN 'true' ELSE 'false' END),
+    'chatId', COALESCE(lr.chat_id, r.chat_id),
+    'sessionId', COALESCE(lr.session_id, r.session_id),
+    'agentId', COALESCE(lr.agent_id, r.agent_id),
+    'runId', COALESCE(lr.id, r.id),
+    'status', COALESCE(lr.status, r.status),
+    'dispatchedAt', ar.created_at,
+    'activityAt', COALESCE(NULLIF(json_extract(COALESCE(lr.data, r.data),'$.finishedAt'),''),NULLIF(json_extract(COALESCE(lr.data, r.data),'$.startedAt'),''),ar.created_at),
+    'replyCount', CASE WHEN r.session_id IS NOT NULL THEN (
+      SELECT COUNT(*) FROM runs sr WHERE sr.session_id=r.session_id AND sr.position>r.position
+        AND (nf.position IS NULL OR sr.position<nf.position) AND NOT COALESCE(json_extract(sr.data,'$.superseded'),0)
+    ) ELSE 0 END,
+    'done', json(CASE ar.done WHEN 1 THEN 'true' ELSE 'false' END)
+  ) AS exec_json
   ` + automationRunJoin + `
+  LEFT JOIN runs nf ON s.kind='main' AND nf.id=(
+    SELECT sr.id FROM runs sr JOIN automation_runs later ON later.run_id=sr.id
+    WHERE sr.session_id=r.session_id AND sr.position>r.position ORDER BY sr.position LIMIT 1
+  )
+  LEFT JOIN runs lr ON r.session_id IS NOT NULL AND lr.id=(
+    SELECT sr.id FROM runs sr
+    WHERE sr.session_id=r.session_id AND sr.position>=r.position
+      AND (nf.position IS NULL OR sr.position<nf.position)
+      AND sr.status NOT IN ('steering','steered','cancelled')
+      AND NOT COALESCE(json_extract(sr.data,'$.superseded'),0)
+    ORDER BY CASE WHEN sr.status IN ('starting','running','waiting_user','cancelling','unknown') THEN 0 ELSE 1 END,
+      sr.position DESC LIMIT 1
+  )
   WHERE r.id IS NOT NULL AND ar.work_item = 1
 )
 `

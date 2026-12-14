@@ -9,15 +9,35 @@ import (
 	"lever/internal/model"
 )
 
-//go:embed builtin_skills/lever-cli/SKILL.md builtin_skills/lever-topics/SKILL.md builtin_skills/lever-evidence/SKILL.md
+//go:embed builtin_skills/lever-cli/SKILL.md builtin_skills/lever-topics/SKILL.md builtin_skills/lever-evidence/SKILL.md builtin_skills/lever-watch/SKILL.md
 var builtinSkillFiles embed.FS
 
-var builtinSkillNames = []string{"lever-cli", "lever-topics", "lever-evidence"}
+type builtinSkillScope int
 
-func (a *App) ensureBuiltinSkillPaths() ([]string, error) {
+const (
+	builtinSkillsNone builtinSkillScope = iota
+	builtinSkillsChannel
+	builtinSkillsFull
+)
+
+var (
+	builtinSkillNames        = []string{"lever-cli", "lever-topics", "lever-evidence", "lever-watch"}
+	channelBuiltinSkillNames = []string{"lever-watch"}
+)
+
+func (a *App) ensureBuiltinSkillPaths(scope builtinSkillScope) ([]string, error) {
+	var names []string
+	switch scope {
+	case builtinSkillsFull:
+		names = builtinSkillNames
+	case builtinSkillsChannel:
+		names = channelBuiltinSkillNames
+	default:
+		return nil, nil
+	}
 	baseDir := filepath.Join(a.Store.Dir, "tools", "builtin-skills")
-	paths := make([]string, 0, len(builtinSkillNames))
-	for _, name := range builtinSkillNames {
+	paths := make([]string, 0, len(names))
+	for _, name := range names {
 		data, err := builtinSkillFiles.ReadFile("builtin_skills/" + name + "/" + model.SkillEntry)
 		if err != nil {
 			return nil, err

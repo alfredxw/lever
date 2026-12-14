@@ -1,6 +1,6 @@
 ---
 name: lever-cli
-description: Quick reference for scoped `lever` CLI commands available to this Agent: request user action, login/OAuth codes, secrets, or free-text input (`lever ask`, triggering Lever's attention card & notifications), read chat context or `@` references, manage `MEMORY.md`, propose Board work items, create a new Agent, or transfer files with paired devices. Use whenever asking the user to sign in, paste an auth code/token/password, or confirm a manual step—especially while a background CLI command is waiting—or for any of those Lever workspace actions.
+description: Quick reference for scoped `lever` CLI commands available to this Agent: request user action, login/OAuth codes, secrets, or free-text input (`lever ask`, triggering Lever's attention card & notifications), manage recurring session watches (`lever watch`) and run notifications (`lever run notify`/`silence`), read chat context or `@` references, manage `MEMORY.md`, propose Board work items, create a new Agent, or transfer files with paired devices. Use whenever asking the user to sign in, paste an auth code/token/password, confirm a manual step, set up recurring monitoring, or perform any of those Lever workspace actions.
 ---
 
 # Lever Agent CLI
@@ -50,12 +50,13 @@ Whenever you need the user to open a sign-in/OAuth link, paste an authorization 
 
 ## Session watches & notifications (long-running polling)
 Prefer a session watch over `sleep` loops whenever monitoring pipelines, deployments, approvals, or alerts across >10 minutes (works consistently across all runtimes, survives restarts, auto-pauses at `--ttl`, defaults to `actionable` silent-unless-notified mode, and reuses this exact session/tab):
-- Start a watch bound to this session (default: every 3 min after previous finish, 4h TTL):
-  `lever watch create --name "<label>" --interval 3 --ttl 4h --prompt "<what to check & when to notify/stop>" [--check "<zero-token shell command>"] [--notify actionable|always|silent]`
+- Start a watch bound to this session (works in native Lever chats and messaging-channel sessions; default: every 3 min after previous finish, 4h TTL, Lever-only delivery):
+  `lever watch create --name "<label>" --interval 3 --ttl 4h --prompt "<what to check & when to notify/stop>" [--check "<zero-token shell command>"] [--notify actionable|always|silent] [--deliver local|channel]`
   - `--check`: optional shell gate for CLI/API pipelines (`exit 0` = wake & pass stdout, `exit 2` = skip silently with zero tokens, other exit/timeout = fail & alert). Adding/changing `--check` shows an approval card once.
+  - `--deliver`: default `local` (Lever notifications only, never auto-posts to external chats/groups). Pass `--deliver channel` only when the user explicitly asks to push notified/failed alerts back into the bound messaging channel.
 - List, update, pause, resume, or stop watches owned by this session:
   `lever watch list`
-  `lever watch update --id <id> [--interval <min>] [--ttl <dur>] [--prompt "<text>"] [--check "<cmd>" | --clear-check]`
+  `lever watch update --id <id> [--interval <min>] [--ttl <dur>] [--prompt "<text>"] [--check "<cmd>" | --clear-check] [--deliver local|channel]`
   `lever watch pause --id <id>` / `lever watch resume --id <id>` / `lever watch stop --id <id>`
   Always run `lever watch stop --id <id>` once the pipeline/observation window finishes.
 - Control whether the current run notifies the user (fail-safe: errors always notify):
