@@ -107,23 +107,6 @@ func initRemoteSchemaTx(ctx context.Context, tx *sql.Tx) error {
 			return err
 		}
 	}
-	for _, col := range []struct {
-		name string
-		ddl  string
-	}{
-		{"cloud_account_id", "ALTER TABLE remote_trusted_controllers ADD COLUMN cloud_account_id TEXT NOT NULL DEFAULT ''"},
-		{"expires_at", "ALTER TABLE remote_trusted_controllers ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0"},
-	} {
-		var hasCol bool
-		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('remote_trusted_controllers') WHERE name=?)", col.name).Scan(&hasCol); err != nil {
-			return err
-		}
-		if !hasCol {
-			if _, err := tx.ExecContext(ctx, col.ddl); err != nil {
-				return err
-			}
-		}
-	}
 	for _, table := range []string{"remote_push_devices", "remote_live_activity_devices", "remote_live_activities"} {
 		var hasAPNsEnv bool
 		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name='apns_env')", table).Scan(&hasAPNsEnv); err != nil {

@@ -49,7 +49,7 @@ PRAGMA user_version=6;`); err != nil {
 	if err != nil {
 		t.Fatalf("upgrade from v6: %v", err)
 	}
-	if len(steps) != 3 || steps[len(steps)-1].Version != CurrentSchemaVersion {
+	if len(steps) != CurrentSchemaVersion-6 || steps[len(steps)-1].Version != CurrentSchemaVersion {
 		t.Fatalf("unexpected migration progress: %+v", steps)
 	}
 	if _, err := os.Stat(filepath.Join(dir, fmt.Sprintf("lever.db.pre-v%d.bak", CurrentSchemaVersion))); err != nil {
@@ -103,5 +103,37 @@ PRAGMA user_version=8;`); err != nil {
 	}
 	if _, err := Open(dir); !errors.Is(err, sqlitedb.ErrSchemaTooNew) {
 		t.Fatalf("expected ErrSchemaTooNew on future DB, got %v", err)
+	}
+}
+
+func TestUpgradeV9PreservesDirectController(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DB.Exec(`
+ALTER TABLE remote_trusted_controllers DROP COLUMN cloud_account_id;
+ALTER TABLE remote_trusted_controllers DROP COLUMN expires_at;
+INSERT INTO remote_memberships(hub,space,origin,credential,epoch) VALUES('mac','mac','','','');
+INSERT INTO remote_trusted_controllers(hub,space,controller,pub,name) VALUES('mac','mac','phone',x'1234','iPhone');
+DELETE FROM schema_migrations WHERE version >= 10;
+PRAGMA user_version=9;`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	upgraded, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upgraded.Close()
+	var trusted bool
+	err = upgraded.DB.QueryRow(`SELECT EXISTS(SELECT 1 FROM remote_trusted_controllers
+		WHERE hub='mac' AND space='mac' AND controller='phone' AND pub=x'1234'
+		AND name='iPhone' AND cloud_account_id='' AND expires_at=0)`).Scan(&trusted)
+	if err != nil || !trusted {
+		t.Fatalf("direct pairing lost after v9 upgrade: trusted=%v err=%v", trusted, err)
 	}
 }

@@ -13,7 +13,8 @@ import (
 // adds materialized per-root turn diff storage so turn snapshots never write to
 // user Git repositories; version 9 ensures remote_push_devices.notify_alerts
 // exists on databases upgraded before that column was added to v7.
-const CurrentSchemaVersion = 9
+// Version 10 adds cloud account and expiry metadata to trusted controllers.
+const CurrentSchemaVersion = 10
 
 // OpenOptions customizes Store.OpenWithOptions behavior.
 type OpenOptions struct {
@@ -25,7 +26,7 @@ func storeMigrateOptions(dbPath string, onProgress func(sqlitedb.MigrationProgre
 		Label:        "Lever",
 		DBPath:       dbPath,
 		FreshVersion: CurrentSchemaVersion,
-		FreshName:    "init_v9",
+		FreshName:    "init_v10",
 		InitFresh:    initFreshStore,
 		Migrations: []sqlitedb.Migration{
 			{
@@ -48,6 +49,11 @@ func storeMigrateOptions(dbPath string, onProgress func(sqlitedb.MigrationProgre
 				Version: 9,
 				Name:    "v0_6_push_notify_alerts",
 				Up:      migrateV06PushNotifyAlerts,
+			},
+			{
+				Version: 10,
+				Name:    "v0_6_trusted_controller_metadata",
+				Up:      migrateTrustedControllerMetadata,
 			},
 		},
 		OnProgress: onProgress,
@@ -152,6 +158,27 @@ func migrateV06PushNotifyAlerts(ctx context.Context, tx *sql.Tx) error {
 	if !hasNotifyAlerts {
 		if _, err := tx.ExecContext(ctx, "ALTER TABLE remote_push_devices ADD COLUMN notify_alerts INTEGER NOT NULL DEFAULT 1"); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+func migrateTrustedControllerMetadata(ctx context.Context, tx *sql.Tx) error {
+	for _, col := range []struct {
+		name string
+		ddl  string
+	}{
+		{"cloud_account_id", "ALTER TABLE remote_trusted_controllers ADD COLUMN cloud_account_id TEXT NOT NULL DEFAULT ''"},
+		{"expires_at", "ALTER TABLE remote_trusted_controllers ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0"},
+	} {
+		var hasCol bool
+		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('remote_trusted_controllers') WHERE name=?)", col.name).Scan(&hasCol); err != nil {
+			return err
+		}
+		if !hasCol {
+			if _, err := tx.ExecContext(ctx, col.ddl); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
