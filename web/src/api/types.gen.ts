@@ -3354,12 +3354,52 @@ export interface ScriptDecisionAnswer {
   selected?: string;
   note?: string;
 }
+export interface NotificationAction {
+  id: string;
+  label: string;
+  reply?: string;
+  style?: '' | 'primary' | 'default' | 'danger' | 'subtle';
+}
+export interface NotificationPayload {
+  label?: string;
+  text: string;
+  editable?: boolean;
+}
+export interface NotificationActionReceipt {
+  actionId: string;
+  label: string;
+  editedText?: string;
+  note?: string;
+  runId: string;
+  actedAt: string;
+  muted?: boolean;
+}
 export interface ScriptNotification {
   id: string;
   title: string;
   body?: string;
   severity: 'info' | 'error';
   createdAt: string;
+  badge?: string;
+  meta?: string[];
+  payload?: NotificationPayload;
+  actions?: NotificationAction[];
+  acted?: NotificationActionReceipt;
+}
+export interface NotificationActItem {
+  noticeId: string;
+  actionId?: string;
+  editedText?: string;
+  note?: string;
+}
+export interface NotificationActInput {
+  commandId: string;
+  items: NotificationActItem[];
+  note?: string;
+}
+export interface NotificationActResult {
+  run: Run;
+  sourceRun: Run;
 }
 export interface FileTransferRequest {
   sourceNode?: string;

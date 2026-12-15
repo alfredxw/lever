@@ -308,6 +308,30 @@ func SaveRunSnapshot(tx *sql.Tx, snapshot *model.Run) error {
 	if run.UnreadSequence == 0 {
 		run.UnreadSequence = previous.UnreadSequence
 	}
+	if len(previous.Notifications) > 0 && len(run.Notifications) > 0 {
+		actedByID := make(map[string]*model.NotificationActionReceipt, len(previous.Notifications))
+		for _, prev := range previous.Notifications {
+			if prev.ID != "" && prev.Acted != nil {
+				copied := *prev.Acted
+				actedByID[prev.ID] = &copied
+			}
+		}
+		if len(actedByID) > 0 {
+			merged := append([]model.ScriptNotification(nil), run.Notifications...)
+			changed := false
+			for i := range merged {
+				if merged[i].Acted == nil {
+					if acted, ok := actedByID[merged[i].ID]; ok {
+						merged[i].Acted = acted
+						changed = true
+					}
+				}
+			}
+			if changed {
+				run.Notifications = merged
+			}
+		}
+	}
 	run.Channel, run.WaitingOn, run.ScopePaths = nil, nil, nil
 	stored := run
 	if err := offloadRunToolOutputs(tx, &stored); err != nil {

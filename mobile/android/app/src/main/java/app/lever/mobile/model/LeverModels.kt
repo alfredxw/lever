@@ -2260,12 +2260,69 @@ data class PeerHistory(
 
 @Immutable
 @Serializable
+data class PeerNotificationAction(
+    val id: String = "",
+    val label: String = "",
+    val reply: String? = null,
+    val style: String? = null,
+)
+
+@Immutable
+@Serializable
+data class PeerNotificationPayload(
+    val label: String? = null,
+    val text: String = "",
+    val editable: Boolean? = null,
+) {
+    val isEditable: Boolean get() = editable != false
+}
+
+@Immutable
+@Serializable
+data class PeerNotificationActionReceipt(
+    val actionId: String = "",
+    val label: String = "",
+    val editedText: String? = null,
+    val note: String? = null,
+    val runId: String = "",
+    val actedAt: String = "",
+    val muted: Boolean? = null,
+)
+
+@Immutable
+@Serializable
 data class PeerScriptNotification(
     val id: String = "",
     val title: String = "",
     val body: String? = null,
     val severity: String? = null,
     val createdAt: String? = null,
+    val badge: String? = null,
+    val meta: List<String>? = null,
+    val payload: PeerNotificationPayload? = null,
+    val actions: List<PeerNotificationAction>? = null,
+    val acted: PeerNotificationActionReceipt? = null,
+)
+
+@Serializable
+data class NotificationActItemBody(
+    val noticeId: String,
+    val actionId: String? = null,
+    val editedText: String? = null,
+    val note: String? = null,
+)
+
+@Serializable
+data class NotificationActBody(
+    val commandId: String,
+    val items: List<NotificationActItemBody>,
+    val note: String? = null,
+)
+
+@Serializable
+data class NotificationActResponse(
+    val run: PeerHistory.Run,
+    val sourceRun: PeerHistory.Run,
 )
 
 @Serializable

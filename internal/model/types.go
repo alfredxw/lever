@@ -1946,12 +1946,58 @@ type ScriptDecisionAnswer struct {
 	Note     string `json:"note,omitempty"`
 }
 
+type NotificationAction struct {
+	ID    string `json:"id"`
+	Label string `json:"label"`
+	Reply string `json:"reply,omitempty"`
+	Style string `json:"style,omitempty" tstype:"'' | 'primary' | 'default' | 'danger' | 'subtle'"`
+}
+
+type NotificationPayload struct {
+	Label    string `json:"label,omitempty"`
+	Text     string `json:"text"`
+	Editable *bool  `json:"editable,omitempty"`
+}
+
+type NotificationActionReceipt struct {
+	ActionID   string `json:"actionId"`
+	Label      string `json:"label"`
+	EditedText string `json:"editedText,omitempty"`
+	Note       string `json:"note,omitempty"`
+	RunID      string `json:"runId"`
+	ActedAt    string `json:"actedAt"`
+	Muted      bool   `json:"muted,omitempty"`
+}
+
 type ScriptNotification struct {
-	ID        string `json:"id"`
-	Title     string `json:"title"`
-	Body      string `json:"body,omitempty"`
-	Severity  string `json:"severity" tstype:"'info' | 'error'"`
-	CreatedAt string `json:"createdAt"`
+	ID        string                     `json:"id"`
+	Title     string                     `json:"title"`
+	Body      string                     `json:"body,omitempty"`
+	Severity  string                     `json:"severity" tstype:"'info' | 'error'"`
+	CreatedAt string                     `json:"createdAt"`
+	Badge     string                     `json:"badge,omitempty"`
+	Meta      []string                   `json:"meta,omitempty"`
+	Payload   *NotificationPayload       `json:"payload,omitempty"`
+	Actions   []NotificationAction       `json:"actions,omitempty"`
+	Acted     *NotificationActionReceipt `json:"acted,omitempty"`
+}
+
+type NotificationActItem struct {
+	NoticeID   string `json:"noticeId"`
+	ActionID   string `json:"actionId,omitempty"`
+	EditedText string `json:"editedText,omitempty"`
+	Note       string `json:"note,omitempty"`
+}
+
+type NotificationActInput struct {
+	CommandID string                `json:"commandId"`
+	Items     []NotificationActItem `json:"items"`
+	Note      string                `json:"note,omitempty"`
+}
+
+type NotificationActResult struct {
+	Run       Run `json:"run"`
+	SourceRun Run `json:"sourceRun"`
 }
 
 type FileTransferRequest struct {

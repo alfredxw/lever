@@ -325,7 +325,13 @@ export function RunMessages({
             );
           })}
           {wrapBody ? wrapBody(body) : body}
-          <RunNotifications notifications={run.notifications} />
+          <RunNotifications
+            notifications={run.notifications}
+            runId={run.id}
+            chatId={run.chatId}
+            sessionId={session.id}
+            disabled={run.superseded || agent.archived}
+          />
           {run.createdAgents?.map(({ agentId, name }) => {
             const created = agents.find((agent) => agent.id === agentId);
             return (

@@ -3985,12 +3985,60 @@ struct SyncCursor: Codable, Sendable, Equatable {
     let sequence: Int64
 }
 
+struct PeerNotificationAction: Codable, Sendable, Equatable, Identifiable {
+    let id: String
+    let label: String
+    let reply: String?
+    let style: String?
+}
+
+struct PeerNotificationPayload: Codable, Sendable, Equatable {
+    let label: String?
+    let text: String
+    let editable: Bool?
+
+    var isEditable: Bool { editable != false }
+}
+
+struct PeerNotificationActionReceipt: Codable, Sendable, Equatable {
+    let actionId: String
+    let label: String
+    let editedText: String?
+    let note: String?
+    let runId: String
+    let actedAt: String
+    let muted: Bool?
+}
+
 struct PeerScriptNotification: Codable, Sendable, Equatable, Identifiable {
     let id: String
     let title: String
     let body: String?
     let severity: String?
     let createdAt: String?
+    var badge: String? = nil
+    var meta: [String]? = nil
+    var payload: PeerNotificationPayload? = nil
+    var actions: [PeerNotificationAction]? = nil
+    var acted: PeerNotificationActionReceipt? = nil
+}
+
+struct NotificationActItemBody: Encodable, Sendable {
+    let noticeId: String
+    let actionId: String?
+    let editedText: String?
+    let note: String?
+}
+
+struct NotificationActBody: Encodable, Sendable {
+    let commandId: String
+    let items: [NotificationActItemBody]
+    let note: String?
+}
+
+struct NotificationActResponse: Decodable {
+    let run: PeerHistory.Run
+    let sourceRun: PeerHistory.Run
 }
 
 struct PeerSignalConversation: Decodable, Sendable {

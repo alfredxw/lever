@@ -1196,13 +1196,41 @@ struct RunTurnView: View, Equatable {
             }
 
             if !(run.notifications ?? []).isEmpty {
+                let targetDeviceId = deviceId ?? resolvedDevice?.id ?? ""
+                let canActNotices: Bool = {
+                    guard let store, let dev = resolvedDevice, !targetDeviceId.isEmpty, run.superseded != true else { return false }
+                    return dev.online && !dev.revoked && !dev.draining && dev.node?.draining != true && dev.node?.readOnlyFs != true && store.hasNativeOwner(targetDeviceId)
+                }()
+                let noticeReadOnlyHint: String? = {
+                    guard let dev = resolvedDevice else { return L("宿主机离线，暂不可操作", "Host offline — read-only") }
+                    if !dev.online || dev.revoked { return L("宿主机离线，暂不可操作", "Host offline — read-only") }
+                    if dev.draining || dev.node?.draining == true { return L("设备正在下线，暂不可操作", "Device is draining") }
+                    if dev.node?.readOnlyFs == true || targetDeviceId.isEmpty || store?.hasNativeOwner(targetDeviceId) != true { return L("仅查看权限，暂不可操作", "Read-only access") }
+                    return nil
+                }()
                 RunNotificationsListView(
                     items: run.notifications ?? [],
                     highlightedNoticeId: store?.highlightedNoticeId,
+                    canInteract: canActNotices,
+                    readOnlyHint: noticeReadOnlyHint,
                     onCopy: { text in
                         UIPasteboard.general.string = text
                         Haptics.light()
                         store?.showBanner(L("已复制通知内容", "Notification copied"))
+                    },
+                    onAct: { actItems, globalNote in
+                        guard let store, !targetDeviceId.isEmpty else { return }
+                        try await store.actOnRunNotifications(
+                            deviceId: targetDeviceId,
+                            chatId: run.chatId ?? "",
+                            isPrivate: run.isPrivate,
+                            runId: run.id,
+                            items: actItems,
+                            note: globalNote
+                        )
+                    },
+                    onFeedback: { msg in
+                        store?.showBanner(msg)
                     }
                 )
             }
@@ -1262,19 +1290,348 @@ struct RunTurnView: View, Equatable {
     }
 }
 
+private struct NotificationFlowLayout: Layout {
+    var horizontalSpacing: CGFloat = 6
+    var verticalSpacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var rowWidth: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        var totalHeight: CGFloat = 0
+        var widest: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if rowWidth > 0 && rowWidth + horizontalSpacing + size.width > maxWidth {
+                totalHeight += rowHeight + verticalSpacing
+                widest = max(widest, rowWidth)
+                rowWidth = size.width
+                rowHeight = size.height
+            } else {
+                if rowWidth > 0 { rowWidth += horizontalSpacing }
+                rowWidth += size.width
+                rowHeight = max(rowHeight, size.height)
+            }
+        }
+        totalHeight += rowHeight
+        widest = max(widest, rowWidth)
+        return CGSize(width: min(maxWidth, widest), height: totalHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var x = bounds.minX
+        var y = bounds.minY
+        var rowHeight: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if x > bounds.minX && x + size.width > bounds.maxX {
+                x = bounds.minX
+                y += rowHeight + verticalSpacing
+                rowHeight = 0
+            }
+            subview.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
+            x += size.width + horizontalSpacing
+            rowHeight = max(rowHeight, size.height)
+        }
+    }
+}
+
+private struct StagedNoticeChoice: Equatable {
+    let actionId: String
+    let label: String
+}
+
 struct RunNotificationsListView: View {
     let items: [PeerScriptNotification]
     var highlightedNoticeId: String? = nil
+    var canInteract: Bool = false
+    var readOnlyHint: String? = nil
     var onCopy: ((String) -> Void)? = nil
+    var onAct: (([NotificationActItemBody], String?) async throws -> Void)? = nil
+    var onFeedback: ((String) -> Void)? = nil
+
+    @State private var staged: [String: StagedNoticeChoice] = [:]
+    @State private var editedPayloads: [String: String] = [:]
+    @State private var cardNotes: [String: String] = [:]
+    @State private var editingPayloadId: String? = nil
+    @State private var noteOpenId: String? = nil
+    @State private var globalNoteOpen: Bool = false
+    @State private var globalNote: String = ""
+    @State private var submittingKey: String? = nil
+
+    private var multiMode: Bool {
+        items.filter { $0.acted == nil && (!($0.actions ?? []).isEmpty || $0.payload != nil) }.count >= 2
+    }
+
+    private var pendingWithActionsCount: Int {
+        items.filter { $0.acted == nil && !($0.actions ?? []).isEmpty }.count
+    }
+
+    private var stagedEntries: [(notice: PeerScriptNotification, choice: StagedNoticeChoice)] {
+        items.compactMap { notice in
+            guard notice.acted == nil, let choice = staged[notice.id] else { return nil }
+            return (notice, choice)
+        }
+    }
+
+    private var isSubmitting: Bool { submittingKey != nil }
+
+    private func buildActItem(notice: PeerScriptNotification, actionId: String) -> NotificationActItemBody {
+        let trimmedNote = (cardNotes[notice.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let editedRaw = editedPayloads[notice.id]
+        let isFirstAction = (notice.actions?.first?.id == actionId)
+        let modified: Bool = {
+            guard let payload = notice.payload, let editedRaw else { return false }
+            return editedRaw.trimmingCharacters(in: .whitespacesAndNewlines) != payload.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        }()
+        var finalEdited: String? = nil
+        if let payload = notice.payload {
+            if modified {
+                let t = (editedRaw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !t.isEmpty { finalEdited = t }
+            } else if isFirstAction {
+                let t = payload.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !t.isEmpty { finalEdited = t }
+            }
+        }
+        return NotificationActItemBody(
+            noticeId: notice.id,
+            actionId: actionId.isEmpty ? nil : actionId,
+            editedText: finalEdited,
+            note: trimmedNote.isEmpty ? nil : trimmedNote
+        )
+    }
+
+    private func submit(actItems: [NotificationActItemBody], note: String?, key: String, toastLabel: String?) {
+        guard canInteract, !isSubmitting, let onAct, !actItems.isEmpty else { return }
+        submittingKey = key
+        Task {
+            do {
+                try await onAct(actItems, note)
+                await MainActor.run {
+                    let actedIds = Set(actItems.map(\.noticeId))
+                    for id in actedIds { staged.removeValue(forKey: id) }
+                    if let ep = editingPayloadId, actedIds.contains(ep) { editingPayloadId = nil }
+                    if let np = noteOpenId, actedIds.contains(np) { noteOpenId = nil }
+                    globalNote = ""
+                    globalNoteOpen = false
+                    submittingKey = nil
+                    Haptics.light()
+                    if actItems.count > 1 {
+                        onFeedback?(L("已合并发送 \(actItems.count) 项卡片操作", "Sent \(actItems.count) actions together"))
+                    } else if let toastLabel, !toastLabel.isEmpty {
+                        onFeedback?(L("已发送「\(toastLabel)」", "Sent \"\(toastLabel)\""))
+                    } else {
+                        onFeedback?(L("已发送卡片回复", "Reply sent"))
+                    }
+                }
+            } catch {
+                await MainActor.run {
+                    submittingKey = nil
+                    onFeedback?(error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    private func handleSelectAction(notice: PeerScriptNotification, action: PeerNotificationAction) {
+        guard canInteract, !isSubmitting, notice.acted == nil else { return }
+        if !multiMode {
+            let item = buildActItem(notice: notice, actionId: action.id)
+            submit(actItems: [item], note: nil, key: "\(notice.id):\(action.id)", toastLabel: action.label)
+            return
+        }
+        Haptics.light()
+        if staged[notice.id]?.actionId == action.id {
+            staged.removeValue(forKey: notice.id)
+        } else {
+            staged[notice.id] = StagedNoticeChoice(actionId: action.id, label: action.label)
+        }
+    }
+
+    private func autoStagePreferredIfNeeded(_ notice: PeerScriptNotification) {
+        guard multiMode, notice.acted == nil, staged[notice.id] == nil, let actions = notice.actions, !actions.isEmpty else { return }
+        let preferred = actions.first(where: { $0.style == "primary" }) ?? actions[0]
+        staged[notice.id] = StagedNoticeChoice(actionId: preferred.id, label: preferred.label)
+    }
+
+    private func commitBatch() {
+        let entries = stagedEntries
+        guard !entries.isEmpty else { return }
+        let actItems = entries.map { buildActItem(notice: $0.notice, actionId: $0.choice.actionId) }
+        let trimmedGlobal = globalNote.trimmingCharacters(in: .whitespacesAndNewlines)
+        submit(
+            actItems: actItems,
+            note: trimmedGlobal.isEmpty ? nil : trimmedGlobal,
+            key: "batch",
+            toastLabel: entries.count == 1 ? entries[0].choice.label : nil
+        )
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 8) {
             ForEach(items) { notice in
                 RunNotificationCardView(
                     notice: notice,
                     isHighlighted: highlightedNoticeId == notice.id,
-                    onCopy: onCopy
+                    multiMode: multiMode,
+                    canInteract: canInteract && onAct != nil,
+                    readOnlyHint: readOnlyHint,
+                    busy: isSubmitting,
+                    submittingKey: submittingKey,
+                    staged: staged[notice.id],
+                    editedPayload: editedPayloads[notice.id],
+                    note: cardNotes[notice.id] ?? "",
+                    editingPayload: editingPayloadId == notice.id,
+                    noteOpen: noteOpenId == notice.id,
+                    onCopy: onCopy,
+                    onSelectAction: { action in handleSelectAction(notice: notice, action: action) },
+                    onOpenPayloadEdit: { editingPayloadId = notice.id },
+                    onChangePayload: { editedPayloads[notice.id] = $0 },
+                    onResetPayload: { editedPayloads.removeValue(forKey: notice.id) },
+                    onFinishPayloadEdit: {
+                        editingPayloadId = nil
+                        autoStagePreferredIfNeeded(notice)
+                    },
+                    onToggleNote: { open in noteOpenId = open ? notice.id : nil },
+                    onChangeNote: { cardNotes[notice.id] = $0 },
+                    onConfirmNote: {
+                        noteOpenId = nil
+                        if !(cardNotes[notice.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            autoStagePreferredIfNeeded(notice)
+                        }
+                    },
+                    onSubmitPlainReply: {
+                        let trimmed = (cardNotes[notice.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !trimmed.isEmpty else { return }
+                        let item = buildActItem(notice: notice, actionId: "")
+                        submit(actItems: [item], note: nil, key: "\(notice.id):reply", toastLabel: nil)
+                    }
                 )
+            }
+
+            if multiMode && canInteract && onAct != nil {
+                if stagedEntries.isEmpty {
+                    HStack(spacing: 8) {
+                        Text(L("点选各卡片胶囊暂存，选完一次合并发送", "Select capsules across cards, then send once"))
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(LeverTheme.inkTertiary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 4)
+                        if pendingWithActionsCount >= 2 {
+                            LiquidGlassCapsuleButton(
+                                title: L("全选默认建议", "Select Defaults"),
+                                systemImage: "sparkles",
+                                size: .xs
+                            ) {
+                                for n in items where n.acted == nil {
+                                    if let actions = n.actions, !actions.isEmpty {
+                                        let preferred = actions.first(where: { $0.style == "primary" }) ?? actions[0]
+                                        staged[n.id] = StagedNoticeChoice(actionId: preferred.id, label: preferred.label)
+                                    }
+                                }
+                            }
+                            .disabled(isSubmitting)
+                        }
+                    }
+                    .padding(.horizontal, 2)
+                } else {
+                    VStack(alignment: .leading, spacing: 8) {
+                        NotificationFlowLayout(horizontalSpacing: 5, verticalSpacing: 5) {
+                            Text("\(stagedEntries.count)")
+                                .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                                .foregroundStyle(LeverTheme.canvas)
+                                .padding(.horizontal, 7)
+                                .frame(height: 20)
+                                .background(LeverTheme.inkPrimary, in: Capsule())
+
+                            ForEach(stagedEntries, id: \.notice.id) { entry in
+                                let badge = entry.notice.badge?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                                Text(badge.isEmpty ? entry.choice.label : "\(badge) · \(entry.choice.label)")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(LeverTheme.inkPrimary)
+                                    .lineLimit(1)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(LeverTheme.surfaceInset, in: Capsule())
+                            }
+                        }
+
+                        if globalNoteOpen {
+                            HStack(spacing: 6) {
+                                TextField(L("附加一句统一说明（可选）…", "Optional overall note…"), text: $globalNote)
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(LeverTheme.inkPrimary)
+                                    .textFieldStyle(.plain)
+                                    .disabled(isSubmitting)
+                                    .onSubmit { commitBatch() }
+                                Button {
+                                    globalNoteOpen = false
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundStyle(LeverTheme.inkTertiary)
+                                        .frame(width: 24, height: 24)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(LeverTheme.surfaceInset, in: Capsule())
+                        }
+
+                        HStack(spacing: 6) {
+                            LiquidGlassCapsuleButton(
+                                title: globalNote.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                    ? L("统一附言", "Add Note")
+                                    : L("改统一附言", "Edit Note"),
+                                systemImage: "text.bubble",
+                                size: .xs
+                            ) {
+                                globalNoteOpen.toggle()
+                            }
+                            .disabled(isSubmitting)
+
+                            LiquidGlassCapsuleButton(
+                                title: L("清空", "Clear"),
+                                size: .xs
+                            ) {
+                                staged.removeAll()
+                                globalNote = ""
+                                globalNoteOpen = false
+                            }
+                            .disabled(isSubmitting)
+
+                            Spacer(minLength: 4)
+
+                            LiquidGlassProminentButton(
+                                title: stagedEntries.count > 1
+                                    ? L("合并发送（\(stagedEntries.count) 项）", "Send (\(stagedEntries.count))")
+                                    : L("发送已选（1 项）", "Send (1)"),
+                                systemImage: "paperplane.fill",
+                                size: .xs,
+                                isLoading: submittingKey == "batch"
+                            ) {
+                                commitBatch()
+                            }
+                            .disabled(isSubmitting)
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .background(LeverTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(LeverTheme.inkPrimary.opacity(0.24), lineWidth: 0.75)
+                    )
+                }
+            }
+        }
+        .onChange(of: items.map { "\($0.id):\($0.acted?.actedAt ?? "")" }) { _, _ in
+            for notice in items where notice.acted != nil {
+                staged.removeValue(forKey: notice.id)
             }
         }
     }
@@ -1283,7 +1640,26 @@ struct RunNotificationsListView: View {
 private struct RunNotificationCardView: View {
     let notice: PeerScriptNotification
     let isHighlighted: Bool
+    let multiMode: Bool
+    let canInteract: Bool
+    let readOnlyHint: String?
+    let busy: Bool
+    let submittingKey: String?
+    let staged: StagedNoticeChoice?
+    let editedPayload: String?
+    let note: String
+    let editingPayload: Bool
+    let noteOpen: Bool
     var onCopy: ((String) -> Void)? = nil
+    let onSelectAction: (PeerNotificationAction) -> Void
+    let onOpenPayloadEdit: () -> Void
+    let onChangePayload: (String) -> Void
+    let onResetPayload: () -> Void
+    let onFinishPayloadEdit: () -> Void
+    let onToggleNote: (Bool) -> Void
+    let onChangeNote: (String) -> Void
+    let onConfirmNote: () -> Void
+    let onSubmitPlainReply: () -> Void
 
     @Environment(\.leverTimelineBeginInlineResize) private var beginInlineResize
     @State private var expanded: Bool
@@ -1291,11 +1667,49 @@ private struct RunNotificationCardView: View {
     init(
         notice: PeerScriptNotification,
         isHighlighted: Bool,
-        onCopy: ((String) -> Void)? = nil
+        multiMode: Bool,
+        canInteract: Bool,
+        readOnlyHint: String?,
+        busy: Bool,
+        submittingKey: String?,
+        staged: StagedNoticeChoice?,
+        editedPayload: String?,
+        note: String,
+        editingPayload: Bool,
+        noteOpen: Bool,
+        onCopy: ((String) -> Void)? = nil,
+        onSelectAction: @escaping (PeerNotificationAction) -> Void,
+        onOpenPayloadEdit: @escaping () -> Void,
+        onChangePayload: @escaping (String) -> Void,
+        onResetPayload: @escaping () -> Void,
+        onFinishPayloadEdit: @escaping () -> Void,
+        onToggleNote: @escaping (Bool) -> Void,
+        onChangeNote: @escaping (String) -> Void,
+        onConfirmNote: @escaping () -> Void,
+        onSubmitPlainReply: @escaping () -> Void
     ) {
         self.notice = notice
         self.isHighlighted = isHighlighted
+        self.multiMode = multiMode
+        self.canInteract = canInteract
+        self.readOnlyHint = readOnlyHint
+        self.busy = busy
+        self.submittingKey = submittingKey
+        self.staged = staged
+        self.editedPayload = editedPayload
+        self.note = note
+        self.editingPayload = editingPayload
+        self.noteOpen = noteOpen
         self.onCopy = onCopy
+        self.onSelectAction = onSelectAction
+        self.onOpenPayloadEdit = onOpenPayloadEdit
+        self.onChangePayload = onChangePayload
+        self.onResetPayload = onResetPayload
+        self.onFinishPayloadEdit = onFinishPayloadEdit
+        self.onToggleNote = onToggleNote
+        self.onChangeNote = onChangeNote
+        self.onConfirmNote = onConfirmNote
+        self.onSubmitPlainReply = onSubmitPlainReply
         self._expanded = State(initialValue: isHighlighted)
     }
 
@@ -1313,6 +1727,38 @@ private struct RunNotificationCardView: View {
         notice.severity == "error"
     }
 
+    private var actions: [PeerNotificationAction] {
+        notice.actions ?? []
+    }
+
+    private var badgeText: String {
+        notice.badge?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    private var metaItems: [String] {
+        notice.meta ?? []
+    }
+
+    private var payloadText: String {
+        editedPayload ?? notice.payload?.text ?? ""
+    }
+
+    private var isPayloadModified: Bool {
+        guard let payload = notice.payload, let editedPayload else { return false }
+        return editedPayload.trimmingCharacters(in: .whitespacesAndNewlines) != payload.text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func formatReceiptTime(_ raw: String?) -> String {
+        guard let raw, !raw.isEmpty else { return "" }
+        let isoFrac = ISO8601DateFormatter()
+        isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let iso = ISO8601DateFormatter()
+        guard let date = isoFrac.date(from: raw) ?? iso.date(from: raw) else { return "" }
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm"
+        return f.string(from: date)
+    }
+
     private func toggleExpanded() {
         Haptics.light()
         beginInlineResize()
@@ -1323,32 +1769,120 @@ private struct RunNotificationCardView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
+            if !badgeText.isEmpty || !metaItems.isEmpty || (staged != nil && notice.acted == nil) {
+                HStack(alignment: .center, spacing: 6) {
+                    NotificationFlowLayout(horizontalSpacing: 6, verticalSpacing: 4) {
+                        if !badgeText.isEmpty {
+                            Text(badgeText)
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(isError ? LeverTheme.unreadRed : LeverTheme.inkPrimary)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(
+                                    isError ? LeverTheme.unreadRed.opacity(0.12) : LeverTheme.surfaceInset,
+                                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                )
+                        }
+                        if !metaItems.isEmpty {
+                            Text(metaItems.joined(separator: " · "))
+                                .font(.system(size: 11.5).monospacedDigit())
+                                .foregroundStyle(LeverTheme.inkTertiary)
+                                .lineLimit(1)
+                        }
+                        if let staged, notice.acted == nil {
+                            HStack(spacing: 3) {
+                                Image(systemName: "checkmark")
+                                    .font(.system(size: 9.5, weight: .bold))
+                                Text(L("待发送：\(staged.label)", "Staged: \(staged.label)"))
+                                    .font(.system(size: 11, weight: .semibold))
+                            }
+                            .foregroundStyle(LeverTheme.inkPrimary)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(LeverTheme.surfacePill, in: Capsule())
+                        }
+                    }
+
+                    Spacer(minLength: 4)
+
+                    if actions.isEmpty && notice.acted == nil && canInteract {
+                        Button {
+                            Haptics.light()
+                            onToggleNote(!noteOpen)
+                        } label: {
+                            Image(systemName: "arrowshape.turn.up.left")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(noteOpen ? LeverTheme.inkPrimary : LeverTheme.inkSecondary)
+                                .frame(width: 26, height: 24)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(busy)
+                    }
+
+                    if let onCopy, !bodyText.isEmpty || !notice.title.isEmpty || notice.payload != nil {
+                        Button {
+                            let content = notice.payload != nil ? payloadText : (bodyText.isEmpty ? notice.title : bodyText)
+                            onCopy(content)
+                        } label: {
+                            Image(systemName: "doc.on.doc")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(LeverTheme.inkSecondary)
+                                .frame(width: 26, height: 24)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(L("复制通知内容", "Copy notification"))
+                    }
+                }
+            }
+
             HStack(alignment: .top, spacing: 8) {
-                Image(systemName: isError ? "exclamationmark.triangle.fill" : "bell.fill")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(isError ? LeverTheme.unreadRed : LeverTheme.inkSecondary)
-                    .padding(.top, 2)
+                if badgeText.isEmpty && metaItems.isEmpty && (staged == nil || notice.acted != nil) {
+                    Image(systemName: isError ? "exclamationmark.triangle.fill" : "bell.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(isError ? LeverTheme.unreadRed : LeverTheme.inkSecondary)
+                        .padding(.top, 2)
+                }
 
                 Text(notice.title)
-                    .font(.system(size: 13.5, weight: .semibold))
+                    .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(LeverTheme.inkPrimary)
                     .multilineTextAlignment(.leading)
                     .fixedSize(horizontal: false, vertical: true)
 
                 Spacer(minLength: 6)
 
-                if let onCopy, !bodyText.isEmpty || !notice.title.isEmpty {
-                    Button {
-                        onCopy(bodyText.isEmpty ? notice.title : bodyText)
-                    } label: {
-                        Image(systemName: "doc.on.doc")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(LeverTheme.inkSecondary)
-                            .frame(width: 26, height: 24)
-                            .contentShape(Rectangle())
+                if badgeText.isEmpty && metaItems.isEmpty && (staged == nil || notice.acted != nil) {
+                    if actions.isEmpty && notice.acted == nil && canInteract {
+                        Button {
+                            Haptics.light()
+                            onToggleNote(!noteOpen)
+                        } label: {
+                            Image(systemName: "arrowshape.turn.up.left")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(noteOpen ? LeverTheme.inkPrimary : LeverTheme.inkSecondary)
+                                .frame(width: 26, height: 24)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(busy)
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(L("复制通知内容", "Copy notification"))
+
+                    if let onCopy, !bodyText.isEmpty || !notice.title.isEmpty || notice.payload != nil {
+                        Button {
+                            let content = notice.payload != nil ? payloadText : (bodyText.isEmpty ? notice.title : bodyText)
+                            onCopy(content)
+                        } label: {
+                            Image(systemName: "doc.on.doc")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(LeverTheme.inkSecondary)
+                                .frame(width: 26, height: 24)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(L("复制通知内容", "Copy notification"))
+                    }
                 }
             }
 
@@ -1362,9 +1896,7 @@ private struct RunNotificationCardView: View {
                         .multilineTextAlignment(.leading)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .contentShape(Rectangle())
-                        .onTapGesture {
-                            toggleExpanded()
-                        }
+                        .onTapGesture { toggleExpanded() }
                 } else {
                     Text(bodyText)
                         .font(.system(size: 13))
@@ -1392,17 +1924,265 @@ private struct RunNotificationCardView: View {
                     .buttonStyle(.plain)
                 }
             }
+
+            if let payload = notice.payload {
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack(spacing: 6) {
+                        Text(payload.label?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+                             ? (payload.label ?? "")
+                             : L("可编辑内容", "Editable content"))
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(LeverTheme.inkSecondary)
+                        if isPayloadModified {
+                            Text(L("已修改", "Edited"))
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(LeverTheme.approvalAmber)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(LeverTheme.approvalAmber.opacity(0.14), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                        }
+                        Spacer(minLength: 4)
+                        if notice.acted == nil && payload.isEditable && canInteract {
+                            if editingPayload {
+                                if isPayloadModified {
+                                    Button(L("恢复默认", "Reset")) { onResetPayload() }
+                                        .font(.system(size: 11.5, weight: .medium))
+                                        .foregroundStyle(LeverTheme.inkSecondary)
+                                        .buttonStyle(.plain)
+                                        .disabled(busy)
+                                }
+                                Button(L("完成", "Done")) { onFinishPayloadEdit() }
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundStyle(LeverTheme.inkPrimary)
+                                    .buttonStyle(.plain)
+                                    .disabled(busy)
+                            } else {
+                                Button {
+                                    Haptics.light()
+                                    onOpenPayloadEdit()
+                                } label: {
+                                    HStack(spacing: 3) {
+                                        Image(systemName: "pencil")
+                                            .font(.system(size: 10.5, weight: .medium))
+                                        Text(L("本地编辑", "Edit"))
+                                            .font(.system(size: 11.5, weight: .medium))
+                                    }
+                                    .foregroundStyle(LeverTheme.inkSecondary)
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(busy)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(LeverTheme.surfaceInset)
+
+                    if editingPayload {
+                        TextEditor(text: Binding(get: { payloadText }, set: { onChangePayload($0) }))
+                            .font(.system(size: 13))
+                            .foregroundStyle(LeverTheme.inkPrimary)
+                            .frame(minHeight: 72, maxHeight: 160)
+                            .scrollContentBackground(.hidden)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 4)
+                            .disabled(busy)
+                    } else {
+                        let shownText = notice.acted?.editedText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+                            ? (notice.acted?.editedText ?? payloadText)
+                            : payloadText
+                        Text(shownText)
+                            .font(.system(size: 13))
+                            .foregroundStyle(LeverTheme.inkPrimary)
+                            .lineSpacing(3)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                if notice.acted == nil && payload.isEditable && canInteract && !busy {
+                                    Haptics.light()
+                                    onOpenPayloadEdit()
+                                }
+                            }
+                    }
+                }
+                .background(LeverTheme.canvas)
+                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .strokeBorder(editingPayload ? LeverTheme.inkPrimary : LeverTheme.hairlineStrong, lineWidth: editingPayload ? 1 : 0.5)
+                )
+            }
+
+            if notice.acted == nil && noteOpen {
+                HStack(spacing: 6) {
+                    TextField(
+                        L("针对此卡片补充要求或回复内容…", "Add a note or reply…"),
+                        text: Binding(get: { note }, set: { onChangeNote($0) })
+                    )
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(LeverTheme.inkPrimary)
+                    .textFieldStyle(.plain)
+                    .disabled(busy)
+                    .onSubmit {
+                        if actions.isEmpty {
+                            onSubmitPlainReply()
+                        } else {
+                            onConfirmNote()
+                        }
+                    }
+
+                    if actions.isEmpty {
+                        LiquidGlassProminentButton(
+                            title: L("发送", "Send"),
+                            systemImage: "paperplane.fill",
+                            size: .xs,
+                            isLoading: submittingKey == "\(notice.id):reply"
+                        ) {
+                            onSubmitPlainReply()
+                        }
+                        .disabled(busy || note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    } else {
+                        LiquidGlassProminentButton(title: L("确定", "Done"), size: .xs) {
+                            onConfirmNote()
+                        }
+                        .disabled(busy)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(LeverTheme.canvas, in: Capsule())
+                .overlay(Capsule().strokeBorder(LeverTheme.hairlineStrong, lineWidth: 0.75))
+            } else if notice.acted == nil && !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                HStack(spacing: 6) {
+                    Text(L("补充说明：\(note.trimmingCharacters(in: .whitespacesAndNewlines))", "Note: \(note.trimmingCharacters(in: .whitespacesAndNewlines))"))
+                        .font(.system(size: 12))
+                        .foregroundStyle(LeverTheme.inkSecondary)
+                        .lineLimit(2)
+                    Spacer(minLength: 4)
+                    if canInteract {
+                        Button(L("改附言", "Edit")) { onToggleNote(true) }
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(LeverTheme.inkSecondary)
+                            .buttonStyle(.plain)
+                            .disabled(busy)
+                    }
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 6)
+                .background(LeverTheme.surfaceInset, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+
+            if let acted = notice.acted {
+                let isMuted = acted.muted == true
+                let timeLabel = formatReceiptTime(acted.actedAt)
+                let hadEdit = (acted.note?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+                    || (acted.editedText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+                        && acted.editedText?.trimmingCharacters(in: .whitespacesAndNewlines) != notice.payload?.text.trimmingCharacters(in: .whitespacesAndNewlines))
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 11, weight: .semibold))
+                    Text(
+                        (acted.label.isEmpty ? L("已回复", "Replied") : L("已执行「\(acted.label)」", "Ran \"\(acted.label)\""))
+                        + (hadEdit ? L("（含本地修改）", " (edited)") : "")
+                        + (timeLabel.isEmpty ? "" : " · \(timeLabel)")
+                        + L(" · 已防重发", " · Deduplicated")
+                    )
+                    .font(.system(size: 12, weight: .medium))
+                    .lineLimit(2)
+                }
+                .foregroundStyle(isMuted ? LeverTheme.inkSecondary : LeverTheme.runningEmerald)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    isMuted ? LeverTheme.surfaceInset : LeverTheme.runningEmerald.opacity(0.10),
+                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(
+                            isMuted ? LeverTheme.hairline : LeverTheme.runningEmerald.opacity(0.28),
+                            lineWidth: 0.5
+                        )
+                )
+            } else if !actions.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    NotificationFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
+                        ForEach(actions) { action in
+                            let isSelected = staged?.actionId == action.id
+                            let dimmed = staged != nil && !isSelected
+                            let spinning = submittingKey == "\(notice.id):\(action.id)"
+                            let isDanger = action.style == "danger"
+                            let isPrimary = action.style == "primary"
+
+                            if isSelected || (!multiMode && isPrimary) {
+                                LiquidGlassProminentButton(
+                                    title: action.label,
+                                    systemImage: isSelected ? "checkmark" : "paperplane.fill",
+                                    size: .xs,
+                                    tint: isDanger ? LeverTheme.unreadRed : LeverTheme.inkPrimary,
+                                    foreground: isDanger ? .white : LeverTheme.canvas,
+                                    isLoading: spinning
+                                ) {
+                                    onSelectAction(action)
+                                }
+                                .disabled(!canInteract || busy)
+                            } else {
+                                LiquidGlassCapsuleButton(
+                                    title: action.label,
+                                    size: .xs,
+                                    role: isDanger ? .destructive : nil,
+                                    foreground: action.style == "subtle" ? LeverTheme.inkSecondary : nil,
+                                    isLoading: spinning
+                                ) {
+                                    onSelectAction(action)
+                                }
+                                .opacity(dimmed ? 0.55 : 1)
+                                .disabled(!canInteract || busy)
+                            }
+                        }
+
+                        if canInteract {
+                            LiquidGlassCapsuleButton(
+                                title: note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                    ? L("附言", "Note")
+                                    : L("改附言", "Edit Note"),
+                                systemImage: "pencil",
+                                size: .xs,
+                                foreground: LeverTheme.inkSecondary
+                            ) {
+                                onToggleNote(!noteOpen)
+                            }
+                            .disabled(busy)
+                        }
+                    }
+
+                    if !canInteract, let readOnlyHint {
+                        HStack(spacing: 4) {
+                            Image(systemName: "lock.fill")
+                                .font(.system(size: 10))
+                            Text(readOnlyHint)
+                                .font(.system(size: 11.5))
+                        }
+                        .foregroundStyle(LeverTheme.inkTertiary)
+                    }
+                }
+            }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(LeverTheme.surface)
+        .background(staged != nil && notice.acted == nil ? LeverTheme.canvas : LeverTheme.surface)
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(
-                    isError ? LeverTheme.unreadRed.opacity(0.35) : LeverTheme.hairlineStrong,
-                    lineWidth: 0.5
+                    staged != nil && notice.acted == nil
+                        ? LeverTheme.inkPrimary
+                        : (isError ? LeverTheme.unreadRed.opacity(0.35) : LeverTheme.hairlineStrong),
+                    lineWidth: staged != nil && notice.acted == nil ? 1 : 0.5
                 )
         )
         .onChange(of: isHighlighted) { _, highlighted in

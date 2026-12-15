@@ -248,7 +248,7 @@ func runRun(args []string, dataDir string, in io.Reader, out, errOut io.Writer) 
 		fmt.Fprintln(out, "       lever run pause --id <run-id> [flags]")
 		fmt.Fprintln(out, "       lever run resume --id <run-id> [--native-turn <id>] [flags]")
 		fmt.Fprintln(out, "       lever run answer --request <req-id> [--allow=true|false] [--option <id>] [--answers <json>] [flags]")
-		fmt.Fprintln(out, "       lever run notify [--title <title>] [--body <body>] [--key <dedupe-key>] [--error] [flags]")
+		fmt.Fprintln(out, "       lever run notify [--title <title>] [--body <body>] [--badge <tag>] [--meta <item>]... [--payload <text>] [--payload-label <label>] [--payload-readonly] [--action <[style:]label[=reply]>]... [--actions-json <json>] [--key <dedupe-key>] [--error] [flags]")
 		fmt.Fprintln(out, "       lever run silence [flags]")
 		return nil
 	}
@@ -350,8 +350,21 @@ func runRun(args []string, dataDir string, in io.Reader, out, errOut io.Writer) 
 		flags.SetOutput(errOut)
 		flags.StringVar(&dataDir, "data-dir", dataDir, "Lever data directory (or LEVER_DATA_DIR)")
 		var input app.RunNotifyInput
+		var metaFlags stringList
+		var actionFlags stringList
+		var actionsJSON string
+		var payloadText string
+		var payloadLabel string
+		var payloadReadOnly bool
 		flags.StringVar(&input.Title, "title", "", "Optional immediate notification title (for mid-run alerts)")
 		flags.StringVar(&input.Body, "body", "", "Optional immediate notification body")
+		flags.StringVar(&input.Badge, "badge", "", "Optional short category badge (e.g. 'CI', 'Release', 'Feishu')")
+		flags.Var(&metaFlags, "meta", "Optional compact metadata chip (repeatable, max 6)")
+		flags.StringVar(&payloadText, "payload", "", "Optional inline content block (e.g. suggested reply draft, command, or note)")
+		flags.StringVar(&payloadLabel, "payload-label", "", "Optional header label for --payload")
+		flags.BoolVar(&payloadReadOnly, "payload-readonly", false, "Make --payload read-only instead of locally editable")
+		flags.Var(&actionFlags, "action", "Optional custom capsule action '[primary|default|danger|subtle:]Label[=Reply text]' (repeatable, max 6)")
+		flags.StringVar(&actionsJSON, "actions-json", "", "Optional JSON array of NotificationAction objects")
 		flags.StringVar(&input.Key, "key", "", "Optional deduplication key within this session (24h TTL)")
 		flags.BoolVar(&input.Error, "error", false, "Mark immediate alert as error/urgent")
 		if err := parseFlags(flags, args[1:]); err != nil {
@@ -359,6 +372,29 @@ func runRun(args []string, dataDir string, in io.Reader, out, errOut io.Writer) 
 				return nil
 			}
 			return err
+		}
+		input.Meta = metaFlags
+		if strings.TrimSpace(payloadText) != "" || strings.TrimSpace(payloadLabel) != "" {
+			editable := !payloadReadOnly
+			input.Payload = &model.NotificationPayload{
+				Label:    payloadLabel,
+				Text:     payloadText,
+				Editable: &editable,
+			}
+		}
+		if strings.TrimSpace(actionsJSON) != "" {
+			var parsed []model.NotificationAction
+			if err := json.Unmarshal([]byte(actionsJSON), &parsed); err != nil {
+				return fmt.Errorf("invalid --actions-json: %w", err)
+			}
+			input.Actions = append(input.Actions, parsed...)
+		}
+		for _, raw := range actionFlags {
+			act, err := parseNotificationActionSpec(raw)
+			if err != nil {
+				return err
+			}
+			input.Actions = append(input.Actions, act)
 		}
 		return request(dataDir, http.MethodPost, "/run/notify", token, input, out)
 	case "silence":
@@ -589,4 +625,35 @@ func runRequest(args []string, dataDir string, in io.Reader, out, errOut io.Writ
 	}
 	ans := model.Answer{Allow: allow.value || !allow.set, OptionID: strings.TrimSpace(optionID), Answers: answers}
 	return request(dataDir, http.MethodPost, "/requests/"+url.PathEscape(reqID)+"/answer", callerExecutionToken(), ans, out)
+}
+
+// parseNotificationActionSpec parses '[style:]Label[=Reply text]' into a NotificationAction.
+func parseNotificationActionSpec(raw string) (model.NotificationAction, error) {
+	spec := strings.TrimSpace(raw)
+	if spec == "" {
+		return model.NotificationAction{}, errors.New("empty --action value")
+	}
+	labelPart, replyPart, hasEq := strings.Cut(spec, "=")
+	labelPart = strings.TrimSpace(labelPart)
+	replyPart = strings.TrimSpace(replyPart)
+
+	style := ""
+	if prefix, rest, ok := strings.Cut(labelPart, ":"); ok {
+		switch strings.ToLower(strings.TrimSpace(prefix)) {
+		case "primary", "default", "danger", "subtle":
+			style = strings.ToLower(strings.TrimSpace(prefix))
+			labelPart = strings.TrimSpace(rest)
+		}
+	}
+	if labelPart == "" {
+		return model.NotificationAction{}, fmt.Errorf("invalid --action %q: label is required", raw)
+	}
+	act := model.NotificationAction{
+		Label: labelPart,
+		Style: style,
+	}
+	if hasEq {
+		act.Reply = replyPart
+	}
+	return act, nil
 }

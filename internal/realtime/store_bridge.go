@@ -182,6 +182,11 @@ func overviewSignal(e model.Event) model.Event {
 		n := *e.ScriptNotification
 		n.Title = clipOverviewRunes(n.Title, 240)
 		n.Body = clipOverviewRunes(n.Body, 400)
+		n.Badge = clipOverviewRunes(n.Badge, 48)
+		n.Meta = nil
+		n.Payload = nil
+		n.Actions = nil
+		n.Acted = nil
 		out.ScriptNotification = &n
 	}
 	if e.Run != nil && !e.Run.Superseded {

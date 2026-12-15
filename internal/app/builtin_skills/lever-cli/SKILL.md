@@ -60,8 +60,9 @@ Prefer a session watch over `sleep` loops whenever monitoring pipelines, deploym
   `lever watch pause --id <id>` / `lever watch resume --id <id>` / `lever watch stop --id <id>`
   Always run `lever watch stop --id <id>` once the pipeline/observation window finishes.
 - Control whether the current run notifies the user (fail-safe: errors always notify):
-  - Promote an `actionable` watch run so completion alerts the user (or emit an immediate deduplicated mid-run alert across desktop/mobile when `--title`/`--body` is passed):
-    `lever run notify [--title "<short alert>"] [--body "<details>"] [--key "<dedupe-key>"] [--error]`
+  - Promote an `actionable` watch run so completion alerts the user, or emit an immediate deduplicated mid-run notification card (optionally with custom capsule actions & a locally editable payload block so the user can approve/edit/batch-act directly from the card without typing):
+    `lever run notify --title "<short alert>" [--body "<details>"] [--badge "<category>"] [--meta "<chip>"]... [--payload "<editable draft/command/note>"] [--payload-label "<label>"] [--action "primary:<Label>=<Reply instruction>"] [--action "default:<Label>=<Reply>"] [--action "danger:<Label>=<Reply>"] [--action "subtle:<Label>=<Reply>"] [--actions-json '[...]'] [--key "<dedupe-key>"] [--error]`
+    - Prefer attaching `--action` (and `--payload` when proposing a reply draft, command, or release note) whenever user follow-up is expected so the user can click once—or batch multiple cards into one reply—directly on desktop, Hub, and mobile.
   - Explicitly silence a normal no-change scheduled run (only applies when the run completes cleanly without `notify`):
     `lever run silence`
 

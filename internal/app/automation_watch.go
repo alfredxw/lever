@@ -497,11 +497,134 @@ func firstNonEmpty(values ...string) string {
 
 // --- Scoped Agent Run Notification & Silence CLI ---
 
+const (
+	maxNotificationBadgeRunes        = 48
+	maxNotificationMetaItems         = 6
+	maxNotificationMetaItemRunes     = 64
+	maxNotificationActions           = 6
+	maxNotificationActionIDRunes     = 64
+	maxNotificationActionLabelRunes  = 48
+	maxNotificationActionReplyRunes  = 2000
+	maxNotificationPayloadLabelRunes = 80
+	maxNotificationPayloadTextRunes  = 8000
+)
+
 type RunNotifyInput struct {
-	Title string `json:"title,omitempty"`
-	Body  string `json:"body,omitempty"`
-	Key   string `json:"key,omitempty"`
-	Error bool   `json:"error,omitempty"`
+	Title   string                     `json:"title,omitempty"`
+	Body    string                     `json:"body,omitempty"`
+	Key     string                     `json:"key,omitempty"`
+	Error   bool                       `json:"error,omitempty"`
+	Badge   string                     `json:"badge,omitempty"`
+	Meta    []string                   `json:"meta,omitempty"`
+	Payload *model.NotificationPayload `json:"payload,omitempty"`
+	Actions []model.NotificationAction `json:"actions,omitempty"`
+}
+
+func normalizeNotificationMeta(raw []string) ([]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		trimmed := strings.TrimSpace(item)
+		if trimmed == "" {
+			continue
+		}
+		if utf8.RuneCountInString(trimmed) > maxNotificationMetaItemRunes {
+			return nil, invalid("Notification metadata item is too long")
+		}
+		out = append(out, trimmed)
+		if len(out) > maxNotificationMetaItems {
+			return nil, invalid("Too many notification metadata items (max 6)")
+		}
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
+}
+
+func normalizeNotificationPayload(in *model.NotificationPayload) (*model.NotificationPayload, error) {
+	if in == nil {
+		return nil, nil
+	}
+	text := strings.TrimSpace(in.Text)
+	label := strings.TrimSpace(in.Label)
+	if text == "" {
+		if label != "" {
+			return nil, invalid("Notification payload text is required when payload label is set")
+		}
+		return nil, nil
+	}
+	if utf8.RuneCountInString(label) > maxNotificationPayloadLabelRunes {
+		return nil, invalid("Notification payload label is too long")
+	}
+	if utf8.RuneCountInString(text) > maxNotificationPayloadTextRunes {
+		return nil, invalid("Notification payload text is too long")
+	}
+	out := &model.NotificationPayload{
+		Label: label,
+		Text:  text,
+	}
+	if in.Editable != nil {
+		v := *in.Editable
+		out.Editable = &v
+	}
+	return out, nil
+}
+
+func normalizeNotificationActions(raw []model.NotificationAction) ([]model.NotificationAction, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	if len(raw) > maxNotificationActions {
+		return nil, invalid("Too many notification actions (max 6)")
+	}
+	out := make([]model.NotificationAction, 0, len(raw))
+	seen := make(map[string]bool, len(raw))
+	for idx, a := range raw {
+		label := strings.TrimSpace(a.Label)
+		id := strings.TrimSpace(a.ID)
+		reply := strings.TrimSpace(a.Reply)
+		if label == "" && id == "" {
+			continue
+		}
+		if label == "" {
+			label = id
+		}
+		if id == "" {
+			id = fmt.Sprintf("action-%d", idx+1)
+		}
+		if utf8.RuneCountInString(id) > maxNotificationActionIDRunes || strings.ContainsAny(id, "\r\n\x00") {
+			return nil, invalid("Invalid notification action ID")
+		}
+		if utf8.RuneCountInString(label) > maxNotificationActionLabelRunes {
+			return nil, invalid("Notification action label is too long")
+		}
+		if utf8.RuneCountInString(reply) > maxNotificationActionReplyRunes {
+			return nil, invalid("Notification action reply is too long")
+		}
+		if seen[id] {
+			return nil, invalid("Duplicate notification action ID")
+		}
+		seen[id] = true
+		style := strings.ToLower(strings.TrimSpace(a.Style))
+		switch style {
+		case "", "primary", "default", "danger", "subtle":
+		default:
+			return nil, invalid("Notification action style must be primary, default, danger, or subtle")
+		}
+		out = append(out, model.NotificationAction{
+			ID:    id,
+			Label: label,
+			Reply: reply,
+			Style: style,
+		})
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
 }
 
 type RunNotifyResult struct {
@@ -533,14 +656,30 @@ func (a *App) RunNotifyCLI(ctx context.Context, authHeader string, input RunNoti
 	title := strings.TrimSpace(input.Title)
 	body := strings.TrimSpace(input.Body)
 	key := strings.TrimSpace(input.Key)
+	badge := strings.TrimSpace(input.Badge)
 	if utf8.RuneCountInString(title) > maxScriptTitleRunes {
 		return RunNotifyResult{}, invalid("Notification title is too long")
 	}
 	if utf8.RuneCountInString(body) > maxScriptBodyRunes {
 		return RunNotifyResult{}, invalid("Notification body is too long")
 	}
+	if utf8.RuneCountInString(badge) > maxNotificationBadgeRunes {
+		return RunNotifyResult{}, invalid("Notification badge is too long")
+	}
 	if len(key) > 160 || strings.ContainsAny(key, "\r\n\x00") {
 		return RunNotifyResult{}, invalid("Invalid deduplication key")
+	}
+	meta, err := normalizeNotificationMeta(input.Meta)
+	if err != nil {
+		return RunNotifyResult{}, err
+	}
+	payload, err := normalizeNotificationPayload(input.Payload)
+	if err != nil {
+		return RunNotifyResult{}, err
+	}
+	actions, err := normalizeNotificationActions(input.Actions)
+	if err != nil {
+		return RunNotifyResult{}, err
 	}
 
 	owner.mu.Lock()
@@ -560,7 +699,7 @@ func (a *App) RunNotifyCLI(ctx context.Context, authHeader string, input RunNoti
 	sessionTitle := strings.TrimSpace(owner.session.Title)
 	owner.mu.Unlock()
 
-	if title == "" && body == "" {
+	if title == "" && body == "" && payload == nil && len(actions) == 0 {
 		return RunNotifyResult{Notified: true, Promoted: promoted}, nil
 	}
 	var dedupeAt time.Time
@@ -614,6 +753,10 @@ func (a *App) RunNotifyCLI(ctx context.Context, authHeader string, input RunNoti
 		Body:      body,
 		Severity:  severity,
 		CreatedAt: now(),
+		Badge:     badge,
+		Meta:      meta,
+		Payload:   payload,
+		Actions:   actions,
 	}
 
 	owner.mu.Lock()
@@ -628,7 +771,7 @@ func (a *App) RunNotifyCLI(ctx context.Context, authHeader string, input RunNoti
 	if len(next.Notifications) > maxRunNotifications {
 		next.Notifications = next.Notifications[len(next.Notifications)-maxRunNotifications:]
 	}
-	err := a.Store.Write(ctx, func(tx *sql.Tx) error {
+	err = a.Store.Write(ctx, func(tx *sql.Tx) error {
 		if err := store.SaveRunSnapshot(tx, &next); err != nil {
 			return err
 		}

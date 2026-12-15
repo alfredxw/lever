@@ -996,6 +996,7 @@ type sendOrigin struct {
 	personal               *personalTurn
 	automation             *automationFire
 	triage                 *triageOrigin
+	notificationAct        *notificationActHook
 	disableWriteTools      bool
 }
 
@@ -1023,6 +1024,7 @@ func (o sendOrigin) isZero() bool {
 		o.personal == nil &&
 		o.automation == nil &&
 		o.triage == nil &&
+		o.notificationAct == nil &&
 		!o.disableWriteTools
 }
 
@@ -1102,6 +1104,8 @@ func (a *App) sendLocked(ctx context.Context, input model.SendInput, origin send
 		digest = hash(origin.task)
 	} else if origin.triage != nil {
 		digest = hash(origin.triage.commandKey)
+	} else if origin.notificationAct != nil {
+		digest = origin.notificationAct.digest
 	}
 	var taskFiles []model.Attachment
 	var rememberRollback func()
@@ -1340,7 +1344,9 @@ LEFT JOIN channel_deliveries d ON d.run_id=r.id AND d.part='answer' WHERE r.comm
 			}
 		}
 		var quote *model.MessageQuote
-		if origin.retry != nil {
+		if origin.notificationAct != nil && origin.notificationAct.quote != nil {
+			quote = origin.notificationAct.quote
+		} else if origin.retry != nil {
 			quote = origin.retry.Quote
 		} else if replaced.Quote != nil && input.Quote != nil && replaced.Quote.RunID == input.Quote.RunID && replaced.Quote.Role == input.Quote.Role {
 			quote = replaced.Quote
@@ -1990,6 +1996,11 @@ WHERE id=? AND state='queued' AND error=''`, run.ID, time.Now().UnixMilli(), que
 		}
 		if _, err = tx.Exec("UPDATE chats SET data=json_set(data,'$.title',?,'$.updatedAt',?) WHERE id=?", chat.Title, chat.UpdatedAt, chat.ID); err != nil {
 			return err
+		}
+		if origin.notificationAct != nil {
+			if err := origin.notificationAct.apply(ctx, tx, run); err != nil {
+				return err
+			}
 		}
 		fresh = true
 		return store.Event(tx, model.Event{Type: "chats", ChatID: chat.ID})

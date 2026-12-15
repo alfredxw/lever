@@ -144,7 +144,7 @@ func (h *Host) peerRoutes() http.Handler {
 					return
 				}
 			}
-			if a.draining && r.Method != "GET" && (r.URL.Path == "/peer/v1/messages" || r.URL.Path == "/peer/v1/comparisons" || r.URL.Path == "/peer/v1/delegations" || r.PathValue("action") == "retry" || r.PathValue("action") == "resume") {
+			if a.draining && r.Method != "GET" && (r.URL.Path == "/peer/v1/messages" || r.URL.Path == "/peer/v1/comparisons" || r.URL.Path == "/peer/v1/delegations" || strings.HasSuffix(r.URL.Path, "/notifications/act") || r.PathValue("action") == "retry" || r.PathValue("action") == "resume") {
 				http.Error(w, "device is draining", 409)
 				return
 			}
@@ -215,6 +215,7 @@ func (h *Host) peerRoutes() http.Handler {
 	handle("GET /peer/v1/commands/{id}", p.AccessChat, "", (*peerRequest).receipt)
 	handle("POST /peer/v1/runs/{id}/queue", p.AccessChat, "run", (*peerRequest).queueAction)
 	handle("POST /peer/v1/runs/{id}/cancel-retry", p.AccessChat, "run", (*peerRequest).cancelAutoRetry)
+	handle("POST /peer/v1/runs/{id}/notifications/act", p.AccessChat, "run", (*peerRequest).actOnRunNotifications)
 	handle("POST /peer/v1/runs/{id}/{action}", p.AccessChat, "run", (*peerRequest).runAction)
 	handle("POST /peer/v1/requests/{id}/answer", p.AccessChat, "request", (*peerRequest).answer)
 	handle("POST /peer/v1/requests/{id}/cancel-timeout", p.AccessChat, "request", (*peerRequest).cancelRequestTimeout)
@@ -1098,6 +1099,23 @@ func (q *peerRequest) cancelAutoRetry(_ http.ResponseWriter, r *http.Request) (a
 	}
 	peerRun(&run, q.policy.level.Allows(p.AccessWorkspace))
 	return run, nil
+}
+func (q *peerRequest) actOnRunNotifications(w http.ResponseWriter, r *http.Request) (any, error) {
+	if q.actor.draining || q.policy.readOnly {
+		return nil, os.ErrPermission
+	}
+	var in model.NotificationActInput
+	if err := peerBody(w, r, &in); err != nil {
+		return nil, err
+	}
+	res, err := q.host.App.ActOnRunNotifications(r.Context(), r.PathValue("id"), in)
+	if err != nil {
+		return nil, err
+	}
+	includeWorkspace := q.policy.level.Allows(p.AccessWorkspace)
+	peerRun(&res.Run, includeWorkspace)
+	peerRun(&res.SourceRun, includeWorkspace)
+	return res, nil
 }
 func (q *peerRequest) autoRetrySettings(_ http.ResponseWriter, r *http.Request) (any, error) {
 	return q.host.App.AutoRetrySettings(r.Context())

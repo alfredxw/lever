@@ -38,8 +38,9 @@ lever watch stop --id <id>
 
 ## Control notifications during a watch cycle
 
-- Promote an `actionable` cycle so Lever notifies the user (and delivers to the channel if `--deliver channel` is enabled), or emit an immediate deduplicated mid-run alert:
-  `lever run notify [--title "<short alert>"] [--body "<details>"] [--key "<dedupe-key>"] [--error]`
+- Promote an `actionable` cycle so Lever notifies the user (and delivers to the channel if `--deliver channel` is enabled), or emit an immediate deduplicated mid-run interactive card across desktop, Hub, and mobile:
+  `lever run notify --title "<short alert>" [--body "<details>"] [--badge "<category>"] [--meta "<chip>"]... [--payload "<editable draft/command/note>"] [--payload-label "<label>"] [--action "primary:<Label>=<Reply>"] [--action "subtle:<Label>=<Reply>"] [--actions-json '[...]'] [--key "<dedupe-key>"] [--error]`
+  - Whenever a patrol finding expects user confirmation or follow-up (e.g. approving a drafted reply, advancing a rollout, retrying CI, or ignoring an alert), attach 2–4 concise `--action` capsules (plus `--payload` if there is editable text) so the user can act in one click—or batch multiple cards into a single turn—instead of typing manually.
 - Explicitly silence a normal no-change cycle (applies only when completed cleanly without `notify`):
   `lever run silence`
 

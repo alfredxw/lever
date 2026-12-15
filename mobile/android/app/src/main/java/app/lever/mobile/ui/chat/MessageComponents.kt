@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -25,16 +26,19 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.SubcomposeLayout
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
@@ -48,6 +52,8 @@ import app.lever.mobile.theme.*
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 
 @Composable
 fun RunTurnView(
@@ -470,13 +476,45 @@ fun RunTurnView(
 
             val runNotifications = run.notifications.orEmpty()
             if (runNotifications.isNotEmpty()) {
+                val canActNotices = device != null &&
+                    device.online &&
+                    !device.revoked &&
+                    !device.draining &&
+                    device.node?.draining != true &&
+                    device.node?.readOnlyFs != true &&
+                    run.superseded != true
+                val noticeReadOnlyHint = when {
+                    device == null || !device.online || device.revoked ->
+                        L("宿主机离线，暂不可操作", "Host offline — read-only")
+                    device.draining || device.node?.draining == true ->
+                        L("设备正在下线，暂不可操作", "Device is draining")
+                    device.node?.readOnlyFs == true ->
+                        L("仅查看权限，暂不可操作", "Read-only access")
+                    else -> null
+                }
                 RunNotificationsListView(
                     items = runNotifications,
                     highlightedNoticeId = highlightedNoticeId,
+                    canInteract = canActNotices,
+                    readOnlyHint = noticeReadOnlyHint,
                     onCopy = { content ->
                         clipboard.setText(AnnotatedString(content))
                         store.showBanner(L("已复制通知内容", "Notification copied"))
                     },
+                    onAct = { actItems, globalNote ->
+                        val dev = device ?: return@RunNotificationsListView Result.failure(
+                            IllegalStateException(L("当前设备不可用", "Device unavailable"))
+                        )
+                        store.actOnRunNotifications(
+                            deviceId = dev.id,
+                            chatId = run.chatId.orEmpty(),
+                            isPrivate = run.isPrivate,
+                            runId = run.id,
+                            items = actItems,
+                            note = globalNote,
+                        )
+                    },
+                    onFeedback = { msg -> store.showBanner(msg) },
                 )
             }
 
@@ -1213,33 +1251,419 @@ fun TopicTimelineCard(
     }
 }
 
+private data class StagedNoticeChoice(
+    val actionId: String,
+    val label: String,
+)
+
+private val NotificationReceiptTimeFormatter: DateTimeFormatter =
+    DateTimeFormatter.ofPattern("HH:mm").withZone(ZoneId.systemDefault())
+
+private fun formatNotificationReceiptTime(raw: String?): String {
+    if (raw.isNullOrBlank()) return ""
+    return runCatching { NotificationReceiptTimeFormatter.format(Instant.parse(raw)) }.getOrDefault("")
+}
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun RunNotificationsListView(
     items: List<PeerScriptNotification>,
     highlightedNoticeId: String? = null,
+    canInteract: Boolean = false,
+    readOnlyHint: String? = null,
     onCopy: (String) -> Unit,
+    onAct: (suspend (List<NotificationActItemBody>, String?) -> Result<Unit>)? = null,
+    onFeedback: ((String) -> Unit)? = null,
 ) {
+    val colors = LeverTheme.colors
+    val view = LocalView.current
+    val scope = rememberCoroutineScope()
+
+    var staged by remember { mutableStateOf<Map<String, StagedNoticeChoice>>(emptyMap()) }
+    var editedPayloads by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+    var cardNotes by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+    var editingPayloadId by remember { mutableStateOf<String?>(null) }
+    var noteOpenId by remember { mutableStateOf<String?>(null) }
+    var globalNoteOpen by remember { mutableStateOf(false) }
+    var globalNote by remember { mutableStateOf("") }
+    var submittingKey by remember { mutableStateOf<String?>(null) }
+
+    val actedSignature = remember(items) { items.joinToString("|") { "${it.id}:${it.acted?.actedAt.orEmpty()}" } }
+    LaunchedEffect(actedSignature) {
+        val actedIds = items.filter { it.acted != null }.map { it.id }.toSet()
+        if (actedIds.isNotEmpty() && staged.keys.any { it in actedIds }) {
+            staged = staged.filterKeys { it !in actedIds }
+        }
+    }
+
+    val multiMode = remember(items) {
+        items.count { it.acted == null && (!it.actions.isNullOrEmpty() || it.payload != null) } >= 2
+    }
+    val pendingWithActions = remember(items) {
+        items.count { it.acted == null && !it.actions.isNullOrEmpty() }
+    }
+    val stagedEntries = remember(items, staged) {
+        items.mapNotNull { n ->
+            if (n.acted != null) null else staged[n.id]?.let { n to it }
+        }
+    }
+    val isSubmitting = submittingKey != null
+    val effectiveCanInteract = canInteract && onAct != null
+
+    fun buildActItem(notice: PeerScriptNotification, actionId: String): NotificationActItemBody {
+        val trimmedNote = cardNotes[notice.id].orEmpty().trim()
+        val editedRaw = editedPayloads[notice.id]
+        val isFirstAction = notice.actions?.firstOrNull()?.id == actionId
+        val modified = notice.payload != null && editedRaw != null &&
+            editedRaw.trim() != notice.payload.text.trim()
+        val finalEdited = when {
+            notice.payload == null -> null
+            modified -> editedRaw?.trim()?.takeIf { it.isNotEmpty() }
+            isFirstAction -> notice.payload.text.trim().takeIf { it.isNotEmpty() }
+            else -> null
+        }
+        return NotificationActItemBody(
+            noticeId = notice.id,
+            actionId = actionId.takeIf { it.isNotEmpty() },
+            editedText = finalEdited,
+            note = trimmedNote.takeIf { it.isNotEmpty() },
+        )
+    }
+
+    fun submit(actItems: List<NotificationActItemBody>, note: String?, key: String, toastLabel: String?) {
+        val actFn = onAct ?: return
+        if (!effectiveCanInteract || isSubmitting || actItems.isEmpty()) return
+        submittingKey = key
+        scope.launch {
+            val res = actFn(actItems, note)
+            res.onSuccess {
+                val actedIds = actItems.map { it.noticeId }.toSet()
+                staged = staged.filterKeys { it !in actedIds }
+                if (editingPayloadId in actedIds) editingPayloadId = null
+                if (noteOpenId in actedIds) noteOpenId = null
+                globalNote = ""
+                globalNoteOpen = false
+                submittingKey = null
+                LeverHaptics.light(view)
+                val msg = when {
+                    actItems.size > 1 -> L("已合并发送 ${actItems.size} 项卡片操作", "Sent ${actItems.size} actions together")
+                    !toastLabel.isNullOrBlank() -> L("已发送「$toastLabel」", "Sent \"$toastLabel\"")
+                    else -> L("已发送卡片回复", "Reply sent")
+                }
+                onFeedback?.invoke(msg)
+            }.onFailure { err ->
+                submittingKey = null
+                onFeedback?.invoke(err.message ?: L("发送失败", "Failed to send"))
+            }
+        }
+    }
+
+    fun autoStagePreferredIfNeeded(notice: PeerScriptNotification) {
+        if (!multiMode || notice.acted != null || staged.containsKey(notice.id)) return
+        val actions = notice.actions.orEmpty()
+        if (actions.isEmpty()) return
+        val preferred = actions.firstOrNull { it.style == "primary" } ?: actions.first()
+        staged = staged + (notice.id to StagedNoticeChoice(preferred.id, preferred.label))
+    }
+
+    fun commitBatch() {
+        if (stagedEntries.isEmpty()) return
+        val actItems = stagedEntries.map { (notice, choice) -> buildActItem(notice, choice.actionId) }
+        val trimmedGlobal = globalNote.trim().takeIf { it.isNotEmpty() }
+        submit(
+            actItems = actItems,
+            note = trimmedGlobal,
+            key = "batch",
+            toastLabel = if (stagedEntries.size == 1) stagedEntries.first().second.label else null,
+        )
+    }
+
     Column(
         modifier = Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         items.forEachIndexed { idx, notice ->
             key(notice.id.ifBlank { "notice-$idx" }) {
                 RunNotificationCardView(
                     notice = notice,
                     highlighted = !highlightedNoticeId.isNullOrBlank() && highlightedNoticeId == notice.id,
+                    multiMode = multiMode,
+                    canInteract = effectiveCanInteract,
+                    readOnlyHint = readOnlyHint,
+                    busy = isSubmitting,
+                    submittingKey = submittingKey,
+                    staged = staged[notice.id],
+                    editedPayload = editedPayloads[notice.id],
+                    note = cardNotes[notice.id].orEmpty(),
+                    editingPayload = editingPayloadId == notice.id,
+                    noteOpen = noteOpenId == notice.id,
                     onCopy = onCopy,
+                    onSelectAction = { action ->
+                        if (!effectiveCanInteract || isSubmitting || notice.acted != null) return@RunNotificationCardView
+                        if (!multiMode) {
+                            submit(
+                                actItems = listOf(buildActItem(notice, action.id)),
+                                note = null,
+                                key = "${notice.id}:${action.id}",
+                                toastLabel = action.label,
+                            )
+                        } else {
+                            LeverHaptics.light(view)
+                            staged = if (staged[notice.id]?.actionId == action.id) {
+                                staged - notice.id
+                            } else {
+                                staged + (notice.id to StagedNoticeChoice(action.id, action.label))
+                            }
+                        }
+                    },
+                    onOpenPayloadEdit = { editingPayloadId = notice.id },
+                    onChangePayload = { editedPayloads = editedPayloads + (notice.id to it) },
+                    onResetPayload = { editedPayloads = editedPayloads - notice.id },
+                    onFinishPayloadEdit = {
+                        editingPayloadId = null
+                        autoStagePreferredIfNeeded(notice)
+                    },
+                    onToggleNote = { open -> noteOpenId = if (open) notice.id else null },
+                    onChangeNote = { cardNotes = cardNotes + (notice.id to it) },
+                    onConfirmNote = {
+                        noteOpenId = null
+                        if (cardNotes[notice.id].orEmpty().trim().isNotEmpty()) {
+                            autoStagePreferredIfNeeded(notice)
+                        }
+                    },
+                    onSubmitPlainReply = {
+                        val trimmed = cardNotes[notice.id].orEmpty().trim()
+                        if (trimmed.isNotEmpty()) {
+                            submit(
+                                actItems = listOf(buildActItem(notice, "")),
+                                note = null,
+                                key = "${notice.id}:reply",
+                                toastLabel = null,
+                            )
+                        }
+                    },
                 )
+            }
+        }
+
+        if (multiMode && effectiveCanInteract) {
+            if (stagedEntries.isEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = L("点选各卡片胶囊暂存，选完一次合并发送", "Select capsules across cards, then send once"),
+                        fontSize = 11.5.sp,
+                        color = colors.inkTertiary,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (pendingWithActions >= 2) {
+                        Row(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .iosPressClickable(enabled = !isSubmitting) {
+                                    LeverHaptics.light(view)
+                                    val defaults = buildMap {
+                                        items.forEach { n ->
+                                            val actions = n.actions.orEmpty()
+                                            if (n.acted == null && actions.isNotEmpty()) {
+                                                val preferred = actions.firstOrNull { it.style == "primary" } ?: actions.first()
+                                                put(n.id, StagedNoticeChoice(preferred.id, preferred.label))
+                                            }
+                                        }
+                                    }
+                                    staged = defaults
+                                }
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Icon(Icons.Outlined.AutoAwesome, contentDescription = null, tint = colors.inkSecondary, modifier = Modifier.size(12.dp))
+                            Text(L("全选默认建议", "Select Defaults"), fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = colors.inkSecondary)
+                        }
+                    }
+                }
+            } else {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(colors.surface)
+                        .border(0.75.dp, colors.inkPrimary.copy(alpha = 0.24f), RoundedCornerShape(12.dp))
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .height(20.dp)
+                                .clip(CircleShape)
+                                .background(colors.inkPrimary)
+                                .padding(horizontal = 7.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "${stagedEntries.size}",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = colors.canvas,
+                            )
+                        }
+                        stagedEntries.forEach { (notice, choice) ->
+                            val badge = notice.badge.orEmpty().trim()
+                            Box(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(colors.surfaceInset)
+                                    .padding(horizontal = 8.dp, vertical = 3.dp),
+                            ) {
+                                Text(
+                                    text = if (badge.isNotEmpty()) "$badge · ${choice.label}" else choice.label,
+                                    fontSize = 11.5.sp,
+                                    color = colors.inkPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+
+                    if (globalNoteOpen) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(CircleShape)
+                                .background(colors.surfaceInset)
+                                .padding(horizontal = 11.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            BasicTextField(
+                                value = globalNote,
+                                onValueChange = { globalNote = it },
+                                enabled = !isSubmitting,
+                                singleLine = true,
+                                textStyle = TextStyle(fontSize = 12.5.sp, color = colors.inkPrimary),
+                                cursorBrush = SolidColor(colors.inkPrimary),
+                                modifier = Modifier.weight(1f),
+                                decorationBox = { inner ->
+                                    if (globalNote.isEmpty()) {
+                                        Text(L("附加一句统一说明（可选）…", "Optional overall note…"), fontSize = 12.5.sp, color = colors.inkTertiary)
+                                    }
+                                    inner()
+                                },
+                            )
+                            Icon(
+                                imageVector = Icons.Outlined.Close,
+                                contentDescription = L("收起", "Close"),
+                                tint = colors.inkTertiary,
+                                modifier = Modifier
+                                    .size(16.dp)
+                                    .iosPressClickable { globalNoteOpen = false },
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        SmallActionPill(
+                            label = if (globalNote.trim().isEmpty()) L("统一附言", "Add Note") else L("改统一附言", "Edit Note"),
+                            fg = colors.inkSecondary,
+                            bg = colors.surfaceInset,
+                        ) {
+                            if (!isSubmitting) globalNoteOpen = !globalNoteOpen
+                        }
+                        SmallActionPill(
+                            label = L("清空", "Clear"),
+                            fg = colors.inkSecondary,
+                            bg = colors.surfaceInset,
+                        ) {
+                            if (!isSubmitting) {
+                                staged = emptyMap()
+                                globalNote = ""
+                                globalNoteOpen = false
+                            }
+                        }
+                        Spacer(modifier = Modifier.weight(1f))
+                        Row(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(colors.inkPrimary)
+                                .iosPressClickable(enabled = !isSubmitting) {
+                                    LeverHaptics.light(view)
+                                    commitBatch()
+                                }
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            if (submittingKey == "batch") {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(12.dp),
+                                    strokeWidth = 1.6.dp,
+                                    color = colors.canvas,
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Outlined.Send,
+                                    contentDescription = null,
+                                    tint = colors.canvas,
+                                    modifier = Modifier.size(12.dp),
+                                )
+                            }
+                            Text(
+                                text = if (stagedEntries.size > 1) {
+                                    L("合并发送（${stagedEntries.size} 项）", "Send (${stagedEntries.size})")
+                                } else {
+                                    L("发送已选（1 项）", "Send (1)")
+                                },
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = colors.canvas,
+                            )
+                        }
+                    }
+                }
             }
         }
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun RunNotificationCardView(
     notice: PeerScriptNotification,
     highlighted: Boolean,
+    multiMode: Boolean,
+    canInteract: Boolean,
+    readOnlyHint: String?,
+    busy: Boolean,
+    submittingKey: String?,
+    staged: StagedNoticeChoice?,
+    editedPayload: String?,
+    note: String,
+    editingPayload: Boolean,
+    noteOpen: Boolean,
     onCopy: (String) -> Unit,
+    onSelectAction: (PeerNotificationAction) -> Unit,
+    onOpenPayloadEdit: () -> Unit,
+    onChangePayload: (String) -> Unit,
+    onResetPayload: () -> Unit,
+    onFinishPayloadEdit: () -> Unit,
+    onToggleNote: (Boolean) -> Unit,
+    onChangeNote: (String) -> Unit,
+    onConfirmNote: () -> Unit,
+    onSubmitPlainReply: () -> Unit,
 ) {
     val colors = LeverTheme.colors
     val view = LocalView.current
@@ -1254,78 +1678,197 @@ private fun RunNotificationCardView(
         if (highlighted) expanded = true
     }
 
+    val actions = notice.actions.orEmpty()
+    val badge = notice.badge.orEmpty().trim()
+    val meta = notice.meta.orEmpty()
+    val payload = notice.payload
+    val payloadText = editedPayload ?: payload?.text.orEmpty()
+    val payloadModified = payload != null && editedPayload != null && editedPayload.trim() != payload.text.trim()
+    val acted = notice.acted
+    val isStaged = staged != null && acted == null
+    val hasKicker = badge.isNotEmpty() || meta.isNotEmpty() || isStaged
+
     val borderColor = when {
+        isStaged -> colors.inkPrimary
         isError -> colors.unreadRed.copy(alpha = 0.35f)
         highlighted -> colors.hairlineStrong
         else -> colors.hairline
     }
+    val borderWidth = if (isStaged) 1.dp else 0.5.dp
+    val cardBg = if (isStaged) colors.canvas else colors.surface
     val iconTint = if (isError) colors.unreadRed else colors.inkSecondary
     val iconBg = if (isError) colors.unreadRedSoft else colors.surfaceInset
-    val copyPayload = body.ifEmpty { title }
+    val copyPayload = if (payload != null) payloadText else body.ifEmpty { title }
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
-            .background(colors.surface)
-            .border(0.5.dp, borderColor, RoundedCornerShape(12.dp))
+            .background(cardBg)
+            .border(borderWidth, borderColor, RoundedCornerShape(12.dp))
             .padding(horizontal = 12.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(7.dp),
     ) {
+        if (hasKicker) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                FlowRow(
+                    modifier = Modifier.weight(1f),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    if (badge.isNotEmpty()) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(if (isError) colors.unreadRedSoft else colors.surfaceInset)
+                                .padding(horizontal = 7.dp, vertical = 2.dp),
+                        ) {
+                            Text(
+                                text = badge,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (isError) colors.unreadRed else colors.inkPrimary,
+                            )
+                        }
+                    }
+                    if (meta.isNotEmpty()) {
+                        Text(
+                            text = meta.joinToString(" · "),
+                            fontSize = 11.5.sp,
+                            color = colors.inkTertiary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.align(Alignment.CenterVertically),
+                        )
+                    }
+                    if (staged != null && acted == null) {
+                        Row(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(colors.surfacePill)
+                                .padding(horizontal = 7.dp, vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
+                            Icon(Icons.Outlined.Check, contentDescription = null, tint = colors.inkPrimary, modifier = Modifier.size(11.dp))
+                            Text(
+                                text = L("待发送：${staged.label}", "Staged: ${staged.label}"),
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = colors.inkPrimary,
+                            )
+                        }
+                    }
+                }
+                if (actions.isEmpty() && acted == null && canInteract) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .iosPressClickable(enabled = !busy) {
+                                LeverHaptics.light(view)
+                                onToggleNote(!noteOpen)
+                            }
+                            .padding(horizontal = 6.dp, vertical = 4.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Outlined.Reply,
+                            contentDescription = L("回复", "Reply"),
+                            tint = if (noteOpen) colors.inkPrimary else colors.inkTertiary,
+                            modifier = Modifier.size(14.dp),
+                        )
+                    }
+                }
+                if (copyPayload.isNotEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .iosPressClickable {
+                                LeverHaptics.light(view)
+                                onCopy(copyPayload)
+                            }
+                            .padding(horizontal = 6.dp, vertical = 4.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.ContentCopy,
+                            contentDescription = L("复制", "Copy"),
+                            tint = colors.inkTertiary,
+                            modifier = Modifier.size(14.dp),
+                        )
+                    }
+                }
+            }
+        }
+
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.Top,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Box(
-                modifier = Modifier
-                    .padding(top = 1.dp)
-                    .size(24.dp)
-                    .clip(RoundedCornerShape(7.dp))
-                    .background(iconBg),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = if (isError) Icons.Outlined.ErrorOutline else Icons.Outlined.Notifications,
-                    contentDescription = null,
-                    tint = iconTint,
-                    modifier = Modifier.size(14.dp),
-                )
-            }
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
-                Text(
-                    text = if (isError) L("告警", "Alert") else L("通知", "Notification"),
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = if (isError) colors.unreadRed else colors.inkTertiary,
-                )
-                Text(
-                    text = title,
-                    fontSize = 13.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = colors.inkPrimary,
-                    lineHeight = 18.sp,
-                )
-            }
-            if (copyPayload.isNotEmpty()) {
+            if (!hasKicker) {
                 Box(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .iosPressClickable {
-                            LeverHaptics.light(view)
-                            onCopy(copyPayload)
-                        }
-                        .padding(horizontal = 6.dp, vertical = 4.dp),
+                        .padding(top = 1.dp)
+                        .size(24.dp)
+                        .clip(RoundedCornerShape(7.dp))
+                        .background(iconBg),
+                    contentAlignment = Alignment.Center,
                 ) {
                     Icon(
-                        imageVector = Icons.Outlined.ContentCopy,
-                        contentDescription = L("复制", "Copy"),
-                        tint = colors.inkTertiary,
+                        imageVector = if (isError) Icons.Outlined.ErrorOutline else Icons.Outlined.Notifications,
+                        contentDescription = null,
+                        tint = iconTint,
                         modifier = Modifier.size(14.dp),
                     )
+                }
+            }
+            Text(
+                text = title,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = colors.inkPrimary,
+                lineHeight = 19.sp,
+                modifier = Modifier.weight(1f),
+            )
+            if (!hasKicker) {
+                if (actions.isEmpty() && acted == null && canInteract) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .iosPressClickable(enabled = !busy) {
+                                LeverHaptics.light(view)
+                                onToggleNote(!noteOpen)
+                            }
+                            .padding(horizontal = 6.dp, vertical = 4.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Outlined.Reply,
+                            contentDescription = L("回复", "Reply"),
+                            tint = if (noteOpen) colors.inkPrimary else colors.inkTertiary,
+                            modifier = Modifier.size(14.dp),
+                        )
+                    }
+                }
+                if (copyPayload.isNotEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .iosPressClickable {
+                                LeverHaptics.light(view)
+                                onCopy(copyPayload)
+                            }
+                            .padding(horizontal = 6.dp, vertical = 4.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.ContentCopy,
+                            contentDescription = L("复制", "Copy"),
+                            tint = colors.inkTertiary,
+                            modifier = Modifier.size(14.dp),
+                        )
+                    }
                 }
             }
         }
@@ -1381,6 +1924,350 @@ private fun RunNotificationCardView(
                         tint = colors.inkTertiary,
                         modifier = Modifier.size(15.dp),
                     )
+                }
+            }
+        }
+
+        if (payload != null) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(9.dp))
+                    .background(colors.canvas)
+                    .border(
+                        width = if (editingPayload) 1.dp else 0.5.dp,
+                        color = if (editingPayload) colors.inkPrimary else colors.hairlineStrong,
+                        shape = RoundedCornerShape(9.dp),
+                    ),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(colors.surfaceInset)
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = payload.label.orEmpty().trim().ifEmpty { L("可编辑内容", "Editable content") },
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = colors.inkSecondary,
+                    )
+                    if (payloadModified) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(4.dp))
+                                .background(colors.approvalAmberSoft)
+                                .padding(horizontal = 5.dp, vertical = 1.dp),
+                        ) {
+                            Text(
+                                text = L("已修改", "Edited"),
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = colors.approvalAmber,
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.weight(1f))
+                    if (acted == null && payload.isEditable && canInteract) {
+                        if (editingPayload) {
+                            if (payloadModified) {
+                                Text(
+                                    text = L("恢复默认", "Reset"),
+                                    fontSize = 11.5.sp,
+                                    color = colors.inkSecondary,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .iosPressClickable(enabled = !busy) { onResetPayload() }
+                                        .padding(horizontal = 5.dp, vertical = 2.dp),
+                                )
+                            }
+                            Text(
+                                text = L("完成", "Done"),
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = colors.inkPrimary,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .iosPressClickable(enabled = !busy) { onFinishPayloadEdit() }
+                                    .padding(horizontal = 5.dp, vertical = 2.dp),
+                            )
+                        } else {
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .iosPressClickable(enabled = !busy) {
+                                        LeverHaptics.light(view)
+                                        onOpenPayloadEdit()
+                                    }
+                                    .padding(horizontal = 5.dp, vertical = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                            ) {
+                                Icon(Icons.Outlined.Edit, contentDescription = null, tint = colors.inkSecondary, modifier = Modifier.size(12.dp))
+                                Text(L("本地编辑", "Edit"), fontSize = 11.5.sp, color = colors.inkSecondary)
+                            }
+                        }
+                    }
+                }
+                if (editingPayload) {
+                    BasicTextField(
+                        value = payloadText,
+                        onValueChange = onChangePayload,
+                        enabled = !busy,
+                        textStyle = TextStyle(fontSize = 13.sp, lineHeight = 19.sp, color = colors.inkPrimary),
+                        cursorBrush = SolidColor(colors.inkPrimary),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .defaultMinSize(minHeight = 72.dp)
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                    )
+                } else {
+                    val shown = acted?.editedText?.trim()?.takeIf { it.isNotEmpty() } ?: payloadText
+                    Text(
+                        text = shown,
+                        fontSize = 13.sp,
+                        lineHeight = 19.sp,
+                        color = colors.inkPrimary,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .let { mod ->
+                                if (acted == null && payload.isEditable && canInteract && !busy) {
+                                    mod.iosPressClickable {
+                                        LeverHaptics.light(view)
+                                        onOpenPayloadEdit()
+                                    }
+                                } else {
+                                    mod
+                                }
+                            }
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                    )
+                }
+            }
+        }
+
+        if (acted == null && noteOpen) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(CircleShape)
+                    .background(colors.canvas)
+                    .border(0.75.dp, colors.hairlineStrong, CircleShape)
+                    .padding(start = 11.dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                BasicTextField(
+                    value = note,
+                    onValueChange = onChangeNote,
+                    enabled = !busy,
+                    singleLine = true,
+                    textStyle = TextStyle(fontSize = 12.5.sp, color = colors.inkPrimary),
+                    cursorBrush = SolidColor(colors.inkPrimary),
+                    modifier = Modifier.weight(1f),
+                    decorationBox = { inner ->
+                        if (note.isEmpty()) {
+                            Text(L("针对此卡片补充要求或回复内容…", "Add a note or reply…"), fontSize = 12.5.sp, color = colors.inkTertiary)
+                        }
+                        inner()
+                    },
+                )
+                if (actions.isEmpty()) {
+                    val canSend = !busy && note.trim().isNotEmpty()
+                    Row(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(if (canSend) colors.inkPrimary else colors.surfaceInset)
+                            .iosPressClickable(enabled = canSend) { onSubmitPlainReply() }
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        if (submittingKey == "${notice.id}:reply") {
+                            CircularProgressIndicator(modifier = Modifier.size(11.dp), strokeWidth = 1.5.dp, color = colors.canvas)
+                        } else {
+                            Icon(Icons.AutoMirrored.Outlined.Send, contentDescription = null, tint = if (canSend) colors.canvas else colors.inkTertiary, modifier = Modifier.size(11.dp))
+                        }
+                        Text(L("发送", "Send"), fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = if (canSend) colors.canvas else colors.inkTertiary)
+                    }
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(colors.inkPrimary)
+                            .iosPressClickable(enabled = !busy) { onConfirmNote() }
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                    ) {
+                        Text(L("确定", "Done"), fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = colors.canvas)
+                    }
+                }
+            }
+        } else if (acted == null && note.trim().isNotEmpty()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(colors.surfaceInset)
+                    .padding(horizontal = 9.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = L("补充说明：${note.trim()}", "Note: ${note.trim()}"),
+                    fontSize = 12.sp,
+                    color = colors.inkSecondary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (canInteract) {
+                    Text(
+                        text = L("改附言", "Edit"),
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = colors.inkSecondary,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .iosPressClickable(enabled = !busy) { onToggleNote(true) }
+                            .padding(horizontal = 4.dp, vertical = 2.dp),
+                    )
+                }
+            }
+        }
+
+        if (acted != null) {
+            val isMuted = acted.muted == true
+            val timeStr = formatNotificationReceiptTime(acted.actedAt)
+            val hadEdit = !acted.note.isNullOrBlank() ||
+                (!acted.editedText.isNullOrBlank() && acted.editedText.trim() != payload?.text?.trim())
+            val receiptText = buildString {
+                if (acted.label.isNotBlank()) {
+                    append(L("已执行「${acted.label}」", "Ran \"${acted.label}\""))
+                } else {
+                    append(L("已回复", "Replied"))
+                }
+                if (hadEdit) append(L("（含本地修改）", " (edited)"))
+                if (timeStr.isNotEmpty()) append(" · $timeStr")
+                append(L(" · 已防重发", " · Deduplicated"))
+            }
+            val fg = if (isMuted) colors.inkSecondary else colors.runningEmerald
+            val bg = if (isMuted) colors.surfaceInset else colors.runningEmerald.copy(alpha = 0.10f)
+            val stroke = if (isMuted) colors.hairline else colors.runningEmerald.copy(alpha = 0.28f)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(bg)
+                    .border(0.5.dp, stroke, RoundedCornerShape(8.dp))
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Icon(Icons.Outlined.Check, contentDescription = null, tint = fg, modifier = Modifier.size(13.dp))
+                Text(receiptText, fontSize = 12.sp, fontWeight = FontWeight.Medium, color = fg)
+            }
+        } else if (actions.isNotEmpty()) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    actions.forEach { action ->
+                        val isSelected = staged?.actionId == action.id
+                        val dimmed = staged != null && !isSelected
+                        val spinning = submittingKey == "${notice.id}:${action.id}"
+                        val isDanger = action.style == "danger"
+                        val isSubtle = action.style == "subtle"
+                        val isPrimary = action.style == "primary"
+
+                        val pillBg = when {
+                            isSelected && isDanger -> colors.unreadRed
+                            isSelected -> colors.inkPrimary
+                            !multiMode && isPrimary -> colors.inkPrimary
+                            isSubtle -> colors.surfaceInset
+                            else -> colors.canvas
+                        }
+                        val pillFg = when {
+                            isSelected && isDanger -> Color.White
+                            isSelected -> colors.canvas
+                            !multiMode && isPrimary -> colors.canvas
+                            isDanger -> colors.unreadRed
+                            isSubtle -> colors.inkSecondary
+                            else -> colors.inkPrimary
+                        }
+                        val pillBorder = when {
+                            isSelected -> pillBg
+                            !multiMode && isPrimary -> colors.inkPrimary
+                            isDanger -> colors.unreadRed.copy(alpha = 0.38f)
+                            multiMode && isPrimary -> colors.inkPrimary.copy(alpha = 0.65f)
+                            isSubtle -> Color.Transparent
+                            else -> colors.hairlineStrong
+                        }
+
+                        Row(
+                            modifier = Modifier
+                                .alpha(if (!canInteract || busy) 0.45f else if (dimmed) 0.55f else 1f)
+                                .clip(CircleShape)
+                                .background(pillBg)
+                                .border(0.75.dp, pillBorder, CircleShape)
+                                .iosPressClickable(enabled = canInteract && !busy) {
+                                    onSelectAction(action)
+                                }
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            if (spinning) {
+                                CircularProgressIndicator(modifier = Modifier.size(11.dp), strokeWidth = 1.5.dp, color = pillFg)
+                            } else if (isSelected) {
+                                Icon(Icons.Outlined.Check, contentDescription = null, tint = pillFg, modifier = Modifier.size(12.dp))
+                            } else if (!multiMode && isPrimary) {
+                                Icon(Icons.AutoMirrored.Outlined.Send, contentDescription = null, tint = pillFg, modifier = Modifier.size(11.dp))
+                            }
+                            Text(
+                                text = action.label,
+                                fontSize = 12.sp,
+                                fontWeight = if (isSelected || isPrimary) FontWeight.SemiBold else FontWeight.Medium,
+                                color = pillFg,
+                            )
+                        }
+                    }
+
+                    if (canInteract) {
+                        Row(
+                            modifier = Modifier
+                                .alpha(if (busy) 0.45f else 1f)
+                                .clip(CircleShape)
+                                .background(colors.surfaceInset)
+                                .iosPressClickable(enabled = !busy) {
+                                    LeverHaptics.light(view)
+                                    onToggleNote(!noteOpen)
+                                }
+                                .padding(horizontal = 11.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Icon(Icons.Outlined.Edit, contentDescription = null, tint = colors.inkSecondary, modifier = Modifier.size(12.dp))
+                            Text(
+                                text = if (note.trim().isEmpty()) L("附言", "Note") else L("改附言", "Edit Note"),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = colors.inkSecondary,
+                            )
+                        }
+                    }
+                }
+
+                if (!canInteract && !readOnlyHint.isNullOrBlank()) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Icon(Icons.Outlined.Lock, contentDescription = null, tint = colors.inkTertiary, modifier = Modifier.size(12.dp))
+                        Text(readOnlyHint, fontSize = 11.5.sp, color = colors.inkTertiary)
+                    }
                 }
             }
         }

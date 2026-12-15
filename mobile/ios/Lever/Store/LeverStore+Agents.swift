@@ -723,6 +723,35 @@ extension LeverStore {
         await refreshChatByKey(key, forceFresh: true)
     }
 
+    func actOnRunNotifications(
+        deviceId: String,
+        chatId: String,
+        isPrivate: Bool,
+        runId: String,
+        items: [NotificationActItemBody],
+        note: String? = nil
+    ) async throws {
+        guard let sPath = spacePath, hasNativeOwner(deviceId), !runId.isEmpty else {
+            throw LeverCoreError.message(L("当前设备离线或不可写", "Device is offline or read-only"))
+        }
+        guard !items.isEmpty else { return }
+        let trimmedNote = note?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let body = NotificationActBody(
+            commandId: "notif-act:\(UUID().uuidString.lowercased())",
+            items: items,
+            note: (trimmedNote?.isEmpty == false) ? trimmedNote : nil
+        )
+        let result: NotificationActResponse = try await bridge.request(
+            "POST",
+            path: "\(sPath)/nodes/\(deviceId)/runs/\(urlEncode(runId))/notifications/act",
+            body: body
+        )
+        upsertRecordInChatCache(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate, record: result.sourceRun.record)
+        upsertRecordInChatCache(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate, record: result.run.record)
+        let key = chatKey(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate)
+        await refreshChatByKey(key, forceFresh: true)
+    }
+
     func renameConversation(
         deviceId: String,
         chatId: String,

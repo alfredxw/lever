@@ -1890,7 +1890,7 @@ ORDER BY json_extract(c.data,'$.updatedAt') DESC, c.rowid DESC LIMIT ?4`, agentI
 		}
 		var input app.RunNotifyInput
 		if r.ContentLength != 0 {
-			if err := readLimit(w, r, &input, 32<<10); err != nil {
+			if err := readLimit(w, r, &input, 64<<10); err != nil {
 				respond(w, nil, err)
 				return
 			}

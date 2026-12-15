@@ -393,7 +393,14 @@ function LiveSessionMirrorBlock({
           )}
 
           {live.notifications.length > 0 && (
-            <RunNotifications notifications={live.notifications} />
+            <RunNotifications
+              notifications={live.notifications}
+              runId={live.targetRun?.id}
+              chatId={live.targetRun?.chatId}
+              sessionId={sessionId}
+              disabled={!online}
+              inInbox
+            />
           )}
 
           {showTools && <RecentToolsStrip tools={live.recentTools} />}
@@ -558,7 +565,14 @@ export function AutomationDecisionContext({
             </div>
           )}
           {live.notifications.length > 0 && (
-            <RunNotifications notifications={live.notifications} />
+            <RunNotifications
+              notifications={live.notifications}
+              runId={live.targetRun?.id}
+              chatId={item.chatId}
+              sessionId={item.sessionId}
+              disabled={!item.online || !item.canControl}
+              inInbox
+            />
           )}
           <RecentToolsStrip tools={live.recentTools} />
         </div>
@@ -590,7 +604,14 @@ export function AutomationDecisionContext({
             </div>
           )}
           {live.notifications.length > 0 && (
-            <RunNotifications notifications={live.notifications} />
+            <RunNotifications
+              notifications={live.notifications}
+              runId={live.targetRun?.id}
+              chatId={item.chatId}
+              sessionId={item.sessionId}
+              disabled={!item.online || !item.canControl}
+              inInbox
+            />
           )}
         </div>
       ) : hasLiveMirror ? (
@@ -626,7 +647,14 @@ export function AutomationDecisionContext({
                   <ExpandableMarkdown text={live.latestReply} surface="live" />
                 )}
                 {live.notifications.length > 0 && (
-                  <RunNotifications notifications={live.notifications} />
+                  <RunNotifications
+                    notifications={live.notifications}
+                    runId={live.targetRun?.id}
+                    chatId={item.chatId}
+                    sessionId={item.sessionId}
+                    disabled={!item.online || !item.canControl}
+                    inInbox
+                  />
                 )}
                 {(effectiveStatus === "failed" || isFollowUpFailed) && (
                   <RecentToolsStrip tools={live.recentTools} />

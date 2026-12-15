@@ -637,6 +637,32 @@ class LeverStore(context: Context) {
         refreshChat(deviceId, chatId, isPrivate)
     }
 
+    suspend fun actOnRunNotifications(
+        deviceId: String,
+        chatId: String,
+        isPrivate: Boolean,
+        runId: String,
+        items: List<NotificationActItemBody>,
+        note: String? = null,
+    ): Result<Unit> = runCatching {
+        val space = _state.value.spacePath ?: error(L("当前未连接空间", "Not connected to a space"))
+        require(items.isNotEmpty()) { L("请至少选择一项操作", "Select at least one action") }
+        val trimmedNote = note?.trim()?.takeIf { it.isNotEmpty() }
+        val body = NotificationActBody(
+            commandId = "notif-act:${java.util.UUID.randomUUID()}",
+            items = items,
+            note = trimmedNote,
+        )
+        val result = LeverBridge.requestTyped<NotificationActBody, NotificationActResponse>(
+            "POST",
+            "$space/nodes/${enc(deviceId)}/runs/${enc(runId)}/notifications/act",
+            body,
+        )
+        upsertRecordInCaches(deviceId, chatId, isPrivate, result.sourceRun.toRecord())
+        upsertRecordInCaches(deviceId, chatId, isPrivate, result.run.toRecord())
+        refreshChat(deviceId, chatId, isPrivate)
+    }
+
     suspend fun renameConversation(
         deviceId: String,
         chatId: String,

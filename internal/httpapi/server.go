@@ -1168,6 +1168,15 @@ func (s *Server) routes(mux *http.ServeMux) {
 		v, err := a.CancelAutoRetry(r.Context(), r.PathValue("id"))
 		respond(w, v, err)
 	})
+	mux.HandleFunc("POST /api/runs/{id}/notifications/act", func(w http.ResponseWriter, r *http.Request) {
+		var in model.NotificationActInput
+		if err := readLimit(w, r, &in, 256<<10); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		v, err := a.ActOnRunNotifications(r.Context(), r.PathValue("id"), in)
+		respond(w, v, err)
+	})
 	mux.HandleFunc("POST /api/runs/{id}/permission", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
 			Permission string `json:"permission"`

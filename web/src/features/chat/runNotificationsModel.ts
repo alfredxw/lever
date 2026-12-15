@@ -1,0 +1,102 @@
+import type {
+  NotificationActItem,
+  ScriptNotification,
+} from "../../api/types.gen.ts";
+
+export interface StagedNotificationChoice {
+  actionId: string;
+  label: string;
+}
+
+export function isNotificationPayloadEditable(
+  notice: ScriptNotification,
+): boolean {
+  if (!notice.payload) return false;
+  return notice.payload.editable !== false;
+}
+
+export function isNotificationPayloadModified(
+  notice: ScriptNotification,
+  editedText: string | undefined,
+): boolean {
+  if (!notice.payload || editedText === undefined) return false;
+  return editedText.trim() !== notice.payload.text.trim();
+}
+
+/**
+ * Determines whether a run's notification stack should operate in multi-card
+ * batch staging mode (select capsules -> commit once via unified bottom bar)
+ * vs. immediate single-click mode.
+ */
+export function isMultiCardBatchMode(
+  notifications: readonly ScriptNotification[],
+): boolean {
+  let pendingInteractive = 0;
+  for (const n of notifications) {
+    if (n.acted) continue;
+    if ((n.actions?.length ?? 0) > 0 || n.payload != null) {
+      pendingInteractive++;
+    }
+  }
+  return pendingInteractive >= 2;
+}
+
+export function countPendingWithActions(
+  notifications: readonly ScriptNotification[],
+): number {
+  let count = 0;
+  for (const n of notifications) {
+    if (!n.acted && (n.actions?.length ?? 0) > 0) count++;
+  }
+  return count;
+}
+
+export function buildNotificationActItem(params: {
+  notice: ScriptNotification;
+  actionId: string;
+  editedPayload?: string;
+  note?: string;
+}): NotificationActItem {
+  const { notice, actionId, editedPayload, note } = params;
+  const trimmedNote = note?.trim() ?? "";
+  const isFirstAction = Boolean(
+    notice.actions?.length && notice.actions[0].id === actionId,
+  );
+  const modified = isNotificationPayloadModified(notice, editedPayload);
+
+  let finalEditedText = "";
+  if (notice.payload) {
+    if (modified) {
+      finalEditedText = (editedPayload ?? "").trim();
+    } else if (isFirstAction) {
+      finalEditedText = notice.payload.text.trim();
+    }
+  }
+
+  return {
+    noticeId: notice.id,
+    ...(actionId ? { actionId } : {}),
+    ...(finalEditedText ? { editedText: finalEditedText } : {}),
+    ...(trimmedNote ? { note: trimmedNote } : {}),
+  };
+}
+
+export function buildDefaultStagedMap(
+  notifications: readonly ScriptNotification[],
+): Record<string, StagedNotificationChoice> {
+  const next: Record<string, StagedNotificationChoice> = {};
+  for (const n of notifications) {
+    if (n.acted || !n.actions?.length) continue;
+    const preferred =
+      n.actions.find((a) => a.style === "primary") ?? n.actions[0];
+    next[n.id] = { actionId: preferred.id, label: preferred.label };
+  }
+  return next;
+}
+
+export function formatReceiptTime(iso?: string): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
