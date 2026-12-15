@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  accountDisplayName,
+  accountInitial,
   activeCloudDevices,
   canShowCloudBillingPortal,
   canShowCloudUpgrade,
@@ -10,6 +12,10 @@ import {
   emailHandle,
   emailInitial,
   formatCloudBytes,
+  formatSessionLabel,
+  getAccountAvatarColor,
+  isPrivateRelayEmail,
+  isReauthRequiredError,
   type CloudDeviceView,
   type CloudStatus,
 } from "../src/features/cloud/cloudStatusModel.ts";
@@ -150,4 +156,57 @@ test("canShowCloudUpgrade and canShowCloudBillingPortal hide unconfigured billin
   assert.equal(canShowCloudBillingPortal({ plan: "pro", portalEnabled: false }), false);
   assert.equal(canShowCloudBillingPortal({ plan: "pro", portalEnabled: true }), true);
   assert.equal(canShowCloudBillingPortal({ plan: "team", portalEnabled: true }), true);
+});
+
+test("accountDisplayName & accountInitial respect custom name, skip private relay emails, and fall back cleanly", () => {
+  const appleRelay = ["a8f2k9", "privaterelay.appleid.com"].join("@");
+  const githubRelay = ["12345+octocat", "users.noreply.github.com"].join("@");
+  assert.equal(accountDisplayName("  Alex Chen ", "alex@example.com"), "Alex Chen");
+  assert.equal(accountDisplayName("", "alex@example.com"), "alex");
+  assert.equal(accountDisplayName("", appleRelay, "Lever 用户"), "Lever 用户");
+  assert.equal(accountDisplayName("", githubRelay, "Lever User"), "Lever User");
+  assert.equal(accountDisplayName("林深", appleRelay), "林深");
+  assert.equal(isPrivateRelayEmail(appleRelay), true);
+  assert.equal(isPrivateRelayEmail(githubRelay), true);
+  assert.equal(isPrivateRelayEmail("alex@example.com"), false);
+  assert.equal(accountInitial("林深", appleRelay), "林");
+  assert.equal(accountInitial("", appleRelay), "L");
+  assert.equal(accountInitial("", "alex@example.com"), "A");
+});
+
+test("formatSessionLabel produces readable device and user-agent labels", () => {
+  assert.equal(
+    formatSessionLabel({
+      deviceName: "MacBook Pro",
+      devicePlatform: "darwin",
+      userAgent: "Go-http-client/2.0",
+    }),
+    "MacBook Pro · macOS",
+  );
+  assert.equal(
+    formatSessionLabel({
+      userAgent: "Lever-Desktop/1 (darwin)",
+    }),
+    "Lever Desktop (macOS)",
+  );
+  assert.equal(
+    formatSessionLabel({
+      userAgent:
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
+    }),
+    "Chrome · macOS",
+  );
+});
+
+test("isReauthRequiredError detects both structured code and proxied message", () => {
+  assert.equal(isReauthRequiredError({ code: "reauth_required" }), true);
+  assert.equal(
+    isReauthRequiredError(
+      new Error("lever-cloud (403): recent sign-in verification is required"),
+    ),
+    true,
+  );
+  assert.equal(isReauthRequiredError(new Error("network timeout")), false);
+  assert.equal(getAccountAvatarColor("gradient-prism").id, "gradient-prism");
+  assert.equal(getAccountAvatarColor("unknown").id, "default");
 });

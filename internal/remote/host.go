@@ -1,5 +1,3 @@
-// Package remote connects an opted-in Host to its Hub. Only curated archive
-// projections leave the data directory. Local management uses private IPC.
 package remote
 
 import (
@@ -7,15 +5,9 @@ import (
 	"crypto/ed25519"
 	"database/sql"
 	"errors"
-	"fmt"
-	"log/slog"
-	"math/rand/v2"
 	"net/http"
-	"net/url"
 	"os"
 	"runtime"
-	"slices"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -35,8 +27,6 @@ import (
 type Host struct {
 	nodesMu                   sync.RWMutex
 	nodes                     map[string]*connectedNode
-	hubDirectories            map[model.SharedScope][]p.Device
-	hubDirectoryFails         map[model.SharedScope]int
 	nodesChanged              chan struct{}
 	peerOnce                  sync.Once
 	peerMux                   http.Handler
@@ -73,60 +63,10 @@ type Host struct {
 	mu                        sync.Mutex
 	configMu                  sync.Mutex
 	configChanged             chan struct{}
-	clients                   map[model.SharedScope]*connection
 	loginMu                   sync.Mutex
 	loginKnown                bool
 	loginEnabled              bool
 	loginCheck                func(string) bool
-}
-type connection struct {
-	state         p.ClientState
-	cancel        context.CancelFunc
-	policyCh      chan p.Frame
-	online        bool
-	detail        string
-	quicPort      int
-	quicNextCheck time.Time
-}
-
-var (
-	hubTunnelReadTimeout    = 45 * time.Second
-	hubTunnelMaxRetryDelay  = 15 * time.Second
-	hubQUICProbeCacheTTL    = 5 * time.Minute
-	hubQUICProbeFailBackoff = 1 * time.Minute
-	originProxyFunc         = http.ProxyFromEnvironment
-)
-
-func originUsesHTTPProxy(origin string) bool {
-	req, err := http.NewRequest(http.MethodGet, origin, nil)
-	if err != nil {
-		return false
-	}
-	proxyURL, err := originProxyFunc(req)
-	return err == nil && proxyURL != nil
-}
-
-func resolveHubQUICPort(ctx context.Context, c *connection) int {
-	st := c.state
-	if !strings.HasPrefix(st.Origin, "https://") || originUsesHTTPProxy(st.Origin) {
-		return 0
-	}
-	now := time.Now()
-	if c.quicNextCheck.IsZero() || !now.Before(c.quicNextCheck) {
-		probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		var me struct {
-			QUICPort int `json:"quicPort"`
-		}
-		if st.Do(probeCtx, http.MethodGet, "/api/me", nil, &me) == nil {
-			c.quicPort = me.QUICPort
-			c.quicNextCheck = time.Now().Add(hubQUICProbeCacheTTL)
-		} else {
-			c.quicPort = 0
-			c.quicNextCheck = time.Now().Add(hubQUICProbeFailBackoff)
-		}
-		cancel()
-	}
-	return c.quicPort
 }
 type Binding struct {
 	AccessLevel     p.AccessLevel `json:"accessLevel"`
@@ -188,7 +128,7 @@ func readLocalPolicy(ctx context.Context, db *sql.DB) LocalPolicy {
 // Start runs remote access. works serves the local Works API to paired devices.
 func Start(a *app.App, works http.Handler) *Host {
 	ctx, cancel := context.WithCancel(a.Context())
-	h := &Host{works: works, nodes: map[string]*connectedNode{}, nodesChanged: make(chan struct{}, 1), pushWake: make(chan struct{}, 1), App: a, ctx: ctx, cancel: cancel, configChanged: make(chan struct{}, 1), clients: map[model.SharedScope]*connection{}, lanTickets: map[string]int64{}}
+	h := &Host{works: works, nodes: map[string]*connectedNode{}, nodesChanged: make(chan struct{}, 1), pushWake: make(chan struct{}, 1), App: a, ctx: ctx, cancel: cancel, configChanged: make(chan struct{}, 1), lanTickets: map[string]int64{}}
 	h.sshPool = newSSHTunnelPool(h.recordSSHPeerError)
 	h.relayCloud = newRelayCloudManager(h)
 	h.lanClient.DialCustom = h.dialCustomPeer
@@ -249,37 +189,12 @@ func (h *Host) Close() {
 	h.wg.Wait()
 }
 
-func (h *Host) notifyHubPolicy(scope model.SharedScope, controllerID string) {
+func (h *Host) notifyHubPolicy(_ model.SharedScope, _ string) {
 	h.policyVersion.Add(1)
-	h.mu.Lock()
-	c := h.clients[scope]
-	h.mu.Unlock()
-	if c == nil || c.policyCh == nil {
-		return
-	}
-	select {
-	case c.policyCh <- p.Frame{Type: "policy", ControllerID: controllerID}:
-	default:
-	}
 }
 
-func (h *Host) notifyHubPolicyAll(controllerID string) {
+func (h *Host) notifyHubPolicyAll(_ string) {
 	h.policyVersion.Add(1)
-	h.mu.Lock()
-	conns := make([]*connection, 0, len(h.clients))
-	for _, c := range h.clients {
-		conns = append(conns, c)
-	}
-	h.mu.Unlock()
-	for _, c := range conns {
-		if c == nil || c.policyCh == nil {
-			continue
-		}
-		select {
-		case c.policyCh <- p.Frame{Type: "policy", ControllerID: controllerID}:
-		default:
-		}
-	}
 }
 func (h *Host) reload() {
 	h.policyVersion.Add(1)
@@ -381,9 +296,6 @@ func (h *Host) bindings(ctx context.Context, includeLogin bool) ([]Binding, erro
 		if v.Direct {
 			v.Online = v.LAN && h.lanError == "" && h.lanAddr != ""
 			v.Error = v.LANError
-		} else if c := h.clients[v.SharedScope]; c != nil {
-			v.Online = c.online
-			v.Error = c.detail
 		}
 		h.mu.Unlock()
 	}
@@ -462,38 +374,6 @@ func (h *Host) manage() {
 				wantLAN = wantLAN || (v.LAN && v.Role.Executes())
 			}
 			_, _ = h.syncLAN(wantLAN)
-			current := map[model.SharedScope]bool{}
-			for _, v := range bindings {
-				if v.Origin == "" {
-					continue
-				}
-				st, err := stateFor(h.ctx, h.App.Store, v.SharedScope)
-				if err != nil {
-					continue
-				}
-				current[v.SharedScope] = true
-				h.mu.Lock()
-				old := h.clients[v.SharedScope]
-				if old == nil || old.state.Membership.Token != st.Membership.Token {
-					if old != nil {
-						old.cancel()
-					}
-					ctx, cancel := context.WithCancel(h.ctx)
-					c := &connection{state: st, cancel: cancel, policyCh: make(chan p.Frame, 8)}
-					h.clients[v.SharedScope] = c
-					h.wg.Add(1)
-					go h.run(ctx, c)
-				}
-				h.mu.Unlock()
-			}
-			h.mu.Lock()
-			for k, c := range h.clients {
-				if !current[k] {
-					c.cancel()
-					delete(h.clients, k)
-				}
-			}
-			h.mu.Unlock()
 		}
 
 		h.lanMu.Lock()
@@ -540,337 +420,6 @@ func (h *Host) manage() {
 		}
 	}
 }
-func (h *Host) run(ctx context.Context, c *connection) {
-	defer h.wg.Done()
-	retry := time.Second
-	for ctx.Err() == nil {
-		start := time.Now()
-		err := h.sync(ctx, c)
-		if time.Since(start) > 30*time.Second {
-			retry = time.Second
-		}
-		if err != nil && ctx.Err() == nil {
-			slog.Warn("hub tunnel disconnected", "origin", c.state.Origin, "hub", c.state.Membership.Hub.ID, "retryIn", retry, "error", err)
-		}
-		h.mu.Lock()
-		c.online = false
-		if err != nil {
-			c.detail = err.Error()
-		}
-		h.mu.Unlock()
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(retry + time.Duration(rand.IntN(400))*time.Millisecond):
-		}
-		retry = min(retry*2, hubTunnelMaxRetryDelay)
-	}
-}
-func (h *Host) sync(ctx context.Context, c *connection) error {
-	st := c.state
-	m := st.Membership
-	quicPort := resolveHubQUICPort(ctx, c)
-	session, ctrl, err := h.dialHubTunnel(ctx, st, quicPort)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		_ = ctrl.Close()
-		_ = session.Close()
-	}()
-	stop := context.AfterFunc(ctx, func() {
-		_ = ctrl.Close()
-		_ = session.Close()
-	})
-	defer stop()
-
-	_ = ctrl.SetReadDeadline(time.Now().Add(15 * time.Second))
-	var hello p.Frame
-	if err = ctrl.ReadFrame(&hello); err != nil {
-		return err
-	}
-	_ = ctrl.SetReadDeadline(time.Time{})
-	if hello.Type != "hello" || hello.Protocol != p.Version || hello.SpaceID != m.SpaceID || hello.DeviceID != m.DeviceID {
-		return errors.New("Hub protocol or identity mismatch")
-	}
-	if _, err = h.App.Store.DB.ExecContext(ctx, "UPDATE remote_memberships SET policy=? WHERE hub=? AND space=? AND json_extract(credential,'$.token')=?", hello.Policy, m.Hub.ID, m.SpaceID, m.Token); err != nil {
-		return err
-	}
-	h.mu.Lock()
-	c.online = true
-	c.detail = ""
-	h.mu.Unlock()
-
-	ch := make(chan p.Frame, 8)
-	readErrCh := make(chan error, 1)
-	readctx, done := context.WithCancel(ctx)
-	defer done()
-	go func() {
-		defer close(ch)
-		for {
-			if hubTunnelReadTimeout > 0 {
-				_ = ctrl.SetReadDeadline(time.Now().Add(hubTunnelReadTimeout))
-			}
-			var f p.Frame
-			if rerr := ctrl.ReadFrame(&f); rerr != nil {
-				readErrCh <- rerr
-				return
-			}
-			select {
-			case ch <- f:
-			case <-readctx.Done():
-				return
-			}
-		}
-	}()
-
-	mailbox := make(chan struct{}, 1)
-	if m.Role.Executes() {
-		var reports sync.WaitGroup
-		reports.Add(1)
-		go func() {
-			defer reports.Done()
-			h.serveTunnelPeer(readctx, st, session)
-		}()
-		if slices.Contains(hello.Features, p.FeatureMailbox) {
-			reports.Add(1)
-			go func() { defer reports.Done(); h.serveMailbox(readctx, st, mailbox) }()
-		}
-		defer func() {
-			done()
-			_ = session.Close()
-			reports.Wait()
-		}()
-	}
-
-	storeChanged, unsubStore := h.App.Store.Subscribe()
-	defer unsubStore()
-
-	tick := time.NewTicker(2 * time.Second)
-	defer tick.Stop()
-	send := func(f p.Frame) error {
-		f.SpaceID = m.SpaceID
-		f.DeviceID = m.DeviceID
-		return ctrl.WriteFrame(f)
-	}
-	lastPresenceSent := false
-	lastPresenceAt := time.Time{}
-	lastDescriptor := ""
-	var lastNode p.NodeDescriptor
-	var checkedDescriptorAt time.Time
-	supportsLiveRuns := slices.Contains(hello.Features, p.FeatureLiveRuns)
-	supportsClearSync := slices.Contains(hello.Features, p.FeatureClearSync)
-	supportsPushNotices := slices.Contains(hello.Features, p.FeaturePushNotices)
-	clearSyncReady := false
-	var lastClearEventSeq int64
-	lastLiveRunsDigest := ""
-	lastLiveRunsEmpty := true
-	var checkedLiveRunsAt time.Time
-	var lastNoticeSeq int64
-	var inFlightNoticeSeq int64
-	var inFlightSentAt time.Time
-	if supportsPushNotices && m.Role.Executes() {
-		_ = h.App.Store.ReadDB().QueryRowContext(ctx, "SELECT last_notice_seq FROM remote_memberships WHERE hub=? AND space=?", m.Hub.ID, m.SpaceID).Scan(&lastNoticeSeq)
-	}
-	saveNoticeSeq := func(seq int64) {
-		if seq <= lastNoticeSeq {
-			return
-		}
-		lastNoticeSeq = seq
-		_, _ = h.App.Store.DB.ExecContext(ctx, "UPDATE remote_memberships SET last_notice_seq=? WHERE hub=? AND space=? AND last_notice_seq<?", seq, m.Hub.ID, m.SpaceID, seq)
-	}
-	storeDirty := true
-	sendPresence := func(force bool) error {
-		if !m.Role.Executes() {
-			return nil
-		}
-		dirty := force || storeDirty
-		if force || time.Since(checkedDescriptorAt) >= 2*time.Second {
-			checkedDescriptorAt = time.Now()
-			node, err := h.descriptor(ctx, m)
-			if err != nil {
-				return err
-			}
-			lastNode = node
-			if data := store.JSON(node); node.Supports(p.FeaturePeer) && data != lastDescriptor {
-				if err = send(p.Frame{Type: "node", Node: &node}); err != nil {
-					return err
-				}
-				lastDescriptor = data
-			}
-		}
-		var pendingNotices []p.PushNoticeEvent
-		var pendingNoticeSeq int64
-		if supportsPushNotices {
-			if inFlightNoticeSeq > 0 && time.Since(inFlightSentAt) > 30*time.Second {
-				inFlightNoticeSeq = 0
-				dirty = true
-			}
-			if inFlightNoticeSeq == 0 && dirty {
-				canEmit := m.SpaceKind == "personal" && lastNode.AccessLevel.Allows(p.AccessChat) && !lastNode.RequireApproval
-				if !canEmit {
-					if latest, err := h.App.Store.LatestEventSequence(ctx); err == nil && latest > lastNoticeSeq {
-						saveNoticeSeq(latest)
-					}
-				} else if notices, nextSeq, err := collectPushNoticesSince(ctx, h.App.Store.ReadDB(), m.Hub.ID, m.SpaceID, lastNoticeSeq); err == nil {
-					if len(notices) > 0 {
-						pendingNotices = notices
-						pendingNoticeSeq = nextSeq
-					} else if nextSeq > lastNoticeSeq {
-						saveNoticeSeq(nextSeq)
-					}
-				}
-			}
-		}
-		if supportsLiveRuns {
-			if dirty || (!lastLiveRunsEmpty && time.Since(checkedLiveRunsAt) >= 5*time.Second) {
-				checkedLiveRunsAt = time.Now()
-				if items, err := liveRunsSnapshot(ctx, h.App.Store.ReadDB(), m.Hub.ID, m.SpaceID); err == nil {
-					digest := store.JSON(items)
-					if force || digest != lastLiveRunsDigest {
-						if err = send(p.Frame{Type: "live_runs", LiveRuns: items}); err != nil {
-							return err
-						}
-						lastLiveRunsDigest = digest
-						lastLiveRunsEmpty = len(items) == 0
-					}
-				}
-			}
-		}
-		if supportsClearSync && clearSyncReady && dirty {
-			marks, nextSeq, err := h.scopeClearedEventsSince(ctx, m.Hub.ID, m.SpaceID, lastClearEventSeq)
-			if err != nil {
-				return err
-			}
-			lastClearEventSeq = nextSeq
-			if len(marks) > 0 {
-				if err = send(p.Frame{Type: "cleared_state", ClearMarks: marks}); err != nil {
-					return err
-				}
-			}
-		}
-		storeDirty = false
-		var active bool
-		if len(pendingNotices) > 0 {
-			active = h.App.DesktopActiveFresh()
-		} else {
-			active = h.App.DesktopActive()
-		}
-		if force || active != lastPresenceSent || (active && time.Since(lastPresenceAt) >= 20*time.Second) {
-			if err = send(p.Frame{Type: "desktop_presence", DesktopActive: active}); err != nil {
-				return err
-			}
-			lastPresenceSent = active
-			lastPresenceAt = time.Now()
-		}
-		if len(pendingNotices) > 0 {
-			if err = send(p.Frame{Type: "push_notices", PushNotices: pendingNotices, Version: pendingNoticeSeq}); err != nil {
-				return err
-			}
-			inFlightNoticeSeq = pendingNoticeSeq
-			inFlightSentAt = time.Now()
-		}
-		return nil
-	}
-	if err = sendPresence(true); err != nil {
-		return err
-	}
-	for {
-		if err = sendPresence(false); err != nil {
-			return err
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-session.CloseChan():
-			return errors.New("Hub tunnel closed")
-		case <-storeChanged:
-			storeDirty = true
-		case <-tick.C:
-		case pf := <-c.policyCh:
-			if m.Role.Executes() {
-				if node, err := h.descriptor(ctx, m); err == nil && node.Supports(p.FeaturePeer) {
-					lastNode = node
-					pf.Node = &node
-					lastDescriptor = store.JSON(node)
-					checkedDescriptorAt = time.Now()
-				}
-				if err = send(pf); err != nil {
-					return err
-				}
-			}
-		case f, ok := <-ch:
-			if !ok {
-				select {
-				case rerr := <-readErrCh:
-					if rerr != nil {
-						return fmt.Errorf("Hub disconnected: %w", rerr)
-					}
-				default:
-				}
-				return errors.New("Hub disconnected")
-			}
-			if f.SpaceID != m.SpaceID || f.DeviceID != m.DeviceID {
-				return errors.New("unexpected scope")
-			}
-			switch f.Type {
-			case "ping":
-				if err = send(p.Frame{Type: "pong"}); err != nil {
-					return err
-				}
-			case "push_notices_ack":
-				if f.AckSeq > lastNoticeSeq {
-					saveNoticeSeq(f.AckSeq)
-				}
-				if inFlightNoticeSeq > 0 && f.AckSeq >= inFlightNoticeSeq {
-					inFlightNoticeSeq = 0
-					storeDirty = true
-				}
-			case "mailbox":
-				select {
-				case mailbox <- struct{}{}:
-				default:
-				}
-			case "refresh":
-				h.lanClient.ClearDiscoveryBackoff()
-				if _, err = h.App.Store.DB.ExecContext(ctx, "UPDATE remote_memberships SET policy=? WHERE hub=? AND space=? AND json_extract(credential,'$.token')=? AND policy<>?", f.Policy, m.Hub.ID, m.SpaceID, m.Token, f.Policy); err != nil {
-					return err
-				}
-				select {
-				case h.nodesChanged <- struct{}{}:
-				default:
-				}
-			case "mark_read":
-				if m.Role.Executes() && len(f.ReadMarks) > 0 && len(f.ReadMarks) <= 500 {
-					_ = h.markScopeSessionsRead(ctx, m.Hub.ID, m.SpaceID, "", f.ReadMarks)
-				}
-			case "mark_cleared":
-				if m.Role.Executes() && len(f.ClearMarks) > 0 && len(f.ClearMarks) <= 500 {
-					_ = h.markScopeSessionsCleared(ctx, m.Hub.ID, m.SpaceID, "", f.ClearMarks)
-					if supportsClearSync {
-						if actual, err := h.scopeSessionClearedMarks(ctx, m.Hub.ID, m.SpaceID, f.ClearMarks); err == nil && len(actual) > 0 {
-							if err = send(p.Frame{Type: "cleared_state", Base: f.Version, ClearMarks: actual}); err != nil {
-								return err
-							}
-						}
-					}
-				}
-			case "cleared_sync_done":
-				if m.Role.Executes() && supportsClearSync {
-					marks, seq, err := h.scopeClearedSnapshot(ctx, m.Hub.ID, m.SpaceID)
-					if err != nil {
-						return err
-					}
-					if err = send(p.Frame{Type: "cleared_state", Full: true, Base: f.Version, ClearMarks: marks}); err != nil {
-						return err
-					}
-					lastClearEventSeq = seq
-					clearSyncReady = true
-				}
-			}
-		}
-	}
-}
 
 type PairConfig struct {
 	reciprocal *p.DirectPairReceipt
@@ -879,8 +428,6 @@ type PairConfig struct {
 	ExposeAll  *bool         `json:"exposeAll,omitempty"`
 	AgentIDs   []string      `json:"agentIds,omitempty"`
 	NoControl  bool          `json:"noControl,omitempty"`
-	Hub        string        `json:"hub"`
-	TLSPin     string        `json:"tlsPin,omitempty"`
 	Code       string        `json:"code"`
 	Role       p.Role        `json:"role"`
 	Name       string        `json:"name,omitempty"`
@@ -911,123 +458,63 @@ func PairStore(ctx context.Context, s *store.Store, in PairConfig) (model.Shared
 	}
 	priv := ed25519.PrivateKey(key)
 	pi := p.PairInput{Code: in.Code, Name: in.Name, Platform: runtime.GOOS, Role: in.Role, Identity: p.Identity{ID: s.DeviceID, PublicKey: priv.Public().(ed25519.PublicKey)}}
-	if in.Link != "" {
-		params, direct, err := p.ParseDirectPairLink(in.Link)
-		if err != nil {
-			return scope, err
-		}
-		if direct {
-			if in.NoControl || in.Role == p.Executor {
-				return scope, errors.New("direct pairing requires a controller or workstation")
-			}
-			if params.HostID == s.DeviceID {
-				return scope, errors.New("cannot pair this device with itself")
-			}
-			pi.Role = p.Controller
-			pi.Reciprocal = in.reciprocal
-			if params.HostID != "" {
-				params.DiscoverAddrs = bonjour.DiscoverAddrs
-			}
-			st, receipt, err := p.PairDirect(ctx, params, pi, priv)
-			if err != nil {
-				return scope, err
-			}
-			m := st.Membership
-			receipt.LANAddr = st.LANAddr
-			err = s.Write(ctx, func(tx *sql.Tx) error {
-				if err := savePeer(tx, receipt); err != nil {
-					return err
-				}
-				if in.reciprocal != nil {
-					localScope := model.SharedScope{HubID: s.DeviceID, SpaceID: s.DeviceID}
-					if err := saveLANController(tx, localScope, m.Hub, st.HostName, false); err != nil {
-						return err
-					}
-					if explicitAccess {
-						if _, err := tx.Exec("INSERT INTO remote_access(hub,space,level,confirm) VALUES(?,?,?,0) ON CONFLICT(hub,space) DO UPDATE SET level=excluded.level", localScope.HubID, localScope.SpaceID, in.Access); err != nil {
-							return err
-						}
-					}
-					if in.ExposeAll != nil {
-						if _, err := tx.Exec("UPDATE remote_memberships SET expose_all=? WHERE hub=? AND space=?", *in.ExposeAll, localScope.HubID, localScope.SpaceID); err != nil {
-							return err
-						}
-					}
-					for _, id := range in.AgentIDs {
-						if _, err := tx.Exec("INSERT OR IGNORE INTO hub_exposed_agents SELECT ?,?,id FROM agents WHERE id=?", localScope.HubID, localScope.SpaceID, id); err != nil {
-							return err
-						}
-					}
-				}
-				return nil
-			})
-			return model.SharedScope{HubID: m.Hub.ID, SpaceID: m.SpaceID}, err
-		}
-		hubParams, err := p.ParseHubPairLink(in.Link)
-		if err != nil {
-			return scope, err
-		}
-		in.Hub, pi.Code = hubParams.Origin, hubParams.Code
-		if hubParams.TLSPin != "" {
-			in.TLSPin = hubParams.TLSPin
-		}
-	}
-	state, err := p.PairWithPin(ctx, in.Hub, in.TLSPin, pi, priv)
+	params, direct, err := p.ParseDirectPairLink(in.Link)
 	if err != nil {
 		return scope, err
 	}
-	m := state.Membership
-	scope = model.SharedScope{HubID: m.Hub.ID, SpaceID: m.SpaceID}
+	if !direct {
+		return scope, errors.New("unsupported pairing link: use Lever Cloud, Blind Relay, or direct LAN pairing")
+	}
+	if in.NoControl || in.Role == p.Executor {
+		return scope, errors.New("direct pairing requires a controller or workstation")
+	}
+	if params.HostID == s.DeviceID {
+		return scope, errors.New("cannot pair this device with itself")
+	}
+	pi.Role = p.Controller
+	pi.Reciprocal = in.reciprocal
+	if params.HostID != "" {
+		params.DiscoverAddrs = bonjour.DiscoverAddrs
+	}
+	st, receipt, err := p.PairDirect(ctx, params, pi, priv)
+	if err != nil {
+		return scope, err
+	}
+	m := st.Membership
+	receipt.LANAddr = st.LANAddr
 	err = s.Write(ctx, func(tx *sql.Tx) error {
-		personalExec := m.SpaceKind == "personal" && m.Role.Executes()
-		expose := personalExec && existing.ExposeAll
-		if in.ExposeAll != nil {
-			expose = *in.ExposeAll && m.Role.Executes()
-		}
-		allowDelegation := personalExec && existing.AllowDelegation
-		var hasPersonalHub bool
-		_ = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM remote_memberships
-			WHERE origin<>'' AND coalesce(json_extract(credential,'$.spaceKind'),'personal')='personal'
-			AND json_extract(credential,'$.role') IN ('workstation','executor'))`).Scan(&hasPersonalHub)
-		enableLAN := personalExec && (existing.LAN || !hasPersonalHub)
-		result, err := tx.Exec(`INSERT INTO remote_memberships(hub,space,origin,credential,epoch,expose_all,allow_delegation,lan,last_notice_seq) VALUES(?,?,?,?,?,?,?,?,COALESCE((SELECT MAX(sequence) FROM events),0))
-			ON CONFLICT(hub,space) DO UPDATE SET origin=excluded.origin,credential=excluded.credential,epoch=excluded.epoch
-			WHERE json_extract(remote_memberships.credential,'$.hub.publicKey')=json_extract(excluded.credential,'$.hub.publicKey') AND json_extract(remote_memberships.credential,'$.userId')=json_extract(excluded.credential,'$.userId')`, scope.HubID, scope.SpaceID, state.Origin, store.JSON(m), p.NewID(), expose, allowDelegation, enableLAN)
-		if err != nil {
+		if err := savePeer(tx, receipt); err != nil {
 			return err
 		}
-		if n, _ := result.RowsAffected(); n != 1 {
-			return errors.New("paired Hub identity or owner changed")
-		}
-		agentIDs := in.AgentIDs
-		if in.ExposeAll == nil && len(agentIDs) == 0 && personalExec {
-			agentIDs = existing.Agents
-		}
-		if !expose && m.Role.Executes() {
-			for _, id := range agentIDs {
-				if _, err = tx.Exec("INSERT OR IGNORE INTO hub_exposed_agents SELECT ?,?,id FROM agents WHERE id=?", scope.HubID, scope.SpaceID, id); err != nil {
+		if in.reciprocal != nil {
+			localScope := model.SharedScope{HubID: s.DeviceID, SpaceID: s.DeviceID}
+			if err := saveLANController(tx, localScope, m.Hub, st.HostName, false); err != nil {
+				return err
+			}
+			if explicitAccess {
+				if _, err := tx.Exec("INSERT INTO remote_access(hub,space,level,confirm) VALUES(?,?,?,0) ON CONFLICT(hub,space) DO UPDATE SET level=excluded.level", localScope.HubID, localScope.SpaceID, in.Access); err != nil {
+					return err
+				}
+			}
+			if in.ExposeAll != nil {
+				if _, err := tx.Exec("UPDATE remote_memberships SET expose_all=? WHERE hub=? AND space=?", *in.ExposeAll, localScope.HubID, localScope.SpaceID); err != nil {
+					return err
+				}
+			}
+			for _, id := range in.AgentIDs {
+				if _, err := tx.Exec("INSERT OR IGNORE INTO hub_exposed_agents SELECT ?,?,id FROM agents WHERE id=?", localScope.HubID, localScope.SpaceID, id); err != nil {
 					return err
 				}
 			}
 		}
-		confirm := m.SpaceKind != "personal" || existing.RequireApproval
-		_, err = tx.Exec(`INSERT INTO remote_access(hub,space,level,read_only,confirm) VALUES(?,?,?,?,?)
-			ON CONFLICT(hub,space) DO UPDATE SET level=CASE WHEN ?=1 THEN excluded.level ELSE remote_access.level END`, scope.HubID, scope.SpaceID, in.Access, personalExec && existing.ReadOnlyFS, confirm, explicitAccess)
-		return err
+		return nil
 	})
-	return scope, err
+	return model.SharedScope{HubID: m.Hub.ID, SpaceID: m.SpaceID}, err
 }
 func (h *Host) Unpair(ctx context.Context, scope model.SharedScope) error {
 	st, err := stateFor(ctx, h.App.Store, scope)
 	if err != nil {
 		return err
-	}
-	if st.Origin != "" {
-		err = st.Do(ctx, "DELETE", st.SpacePath()+"/devices/"+url.PathEscape(st.Membership.DeviceID), nil, nil)
-		var httpErr *p.HTTPError
-		if err != nil && !(errors.As(err, &httpErr) && httpErr.Status == 401) {
-			return fmt.Errorf("revoking Hub credential: %w", err)
-		}
 	}
 	h.lanClient.Forget(st)
 	err = h.App.Store.Write(ctx, func(tx *sql.Tx) error {

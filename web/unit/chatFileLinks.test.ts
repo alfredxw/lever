@@ -596,10 +596,9 @@ test("disambiguateHtmlPreviews deduplicates by src and expands colliding sibling
   ]);
 });
 
-test("parseHtmlPreviewURL accepts Hub node/space prefixes and visualization endpoints", () => {
+test("parseHtmlPreviewURL accepts node prefixes and visualization endpoints", () => {
   for (const endpoint of [
     "/api/nodes/node-1/runs/run-1/preview",
-    "/api/spaces/space-1/nodes/node-1/runs/run-1/preview",
     "/api/nodes/node-1/shared-conversations/claude/conv-1/preview",
   ]) {
     const src = chatPreviewURL(endpoint, "html", "prototypes/index.html", "#top");
@@ -631,11 +630,10 @@ test("parseHtmlPreviewURL accepts Hub node/space prefixes and visualization endp
     null,
   );
 
-  // Standalone visualization URLs (local and Hub node/space-scoped).
+  // Standalone visualization URLs (local and node-scoped).
   for (const base of [
     "/api/visualizations",
     "/api/nodes/node-1/visualizations",
-    "/api/spaces/space-1/nodes/node-1/visualizations",
   ]) {
     const src = `${base}?path=chart.html&run=run-1#sec`;
     const viewer = htmlViewerURL(src);
@@ -645,11 +643,13 @@ test("parseHtmlPreviewURL accepts Hub node/space prefixes and visualization endp
     });
   }
 
-  // Invalid visualization or prefix variants are rejected.
+  // Invalid visualization or retired space prefix variants are rejected.
   for (const href of [
     "/view/nodes/node-1/visualizations?kind=html&path=chart.html",
     "/view/nodes/node-1/visualizations?path=chart.png",
     "/view/spaces/space-1/runs/run-1/preview?kind=html&path=a.html",
+    "/view/spaces/space-1/nodes/node-1/runs/run-1/preview?kind=html&path=a.html",
+    "/view/spaces/space-1/nodes/node-1/visualizations?path=chart.html",
   ]) {
     assert.equal(parseHtmlPreviewURL(href, origin), null);
   }

@@ -546,8 +546,35 @@ func saveLANController(tx *sql.Tx, scope model.SharedScope, controller p.Identit
 	if n, _ := result.RowsAffected(); n == 1 {
 		return nil
 	}
-	result, err = tx.Exec("INSERT INTO "+table+" VALUES(?,?,?,?,?) ON CONFLICT(hub,space,controller) DO NOTHING",
+	result, err = tx.Exec("INSERT INTO "+table+"(hub,space,controller,pub,name) VALUES(?,?,?,?,?) ON CONFLICT(hub,space,controller) DO NOTHING",
 		scope.HubID, scope.SpaceID, controller.ID, []byte(controller.PublicKey), name)
+	if err != nil {
+		return err
+	}
+	if n, _ := result.RowsAffected(); n != 1 {
+		return errors.New("paired controller public key changed")
+	}
+	return nil
+}
+
+// saveCloudController upserts a Lever Cloud-managed controller into
+// remote_trusted_controllers tagged with cloudAccountID and optional expiresAt
+// (0 = long-lived until revoked, >0 = Unix timestamp expiry for temporary web).
+func saveCloudController(tx *sql.Tx, scope model.SharedScope, controller p.Identity, name, cloudAccountID string, expiresAt int64) error {
+	result, err := tx.Exec(
+		"UPDATE remote_trusted_controllers SET name=?, cloud_account_id=?, expires_at=? WHERE hub=? AND space=? AND controller=? AND pub=?",
+		name, cloudAccountID, expiresAt, scope.HubID, scope.SpaceID, controller.ID, []byte(controller.PublicKey),
+	)
+	if err != nil {
+		return err
+	}
+	if n, _ := result.RowsAffected(); n == 1 {
+		return nil
+	}
+	result, err = tx.Exec(
+		"INSERT INTO remote_trusted_controllers(hub,space,controller,pub,name,cloud_account_id,expires_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(hub,space,controller) DO NOTHING",
+		scope.HubID, scope.SpaceID, controller.ID, []byte(controller.PublicKey), name, cloudAccountID, expiresAt,
+	)
 	if err != nil {
 		return err
 	}
@@ -637,7 +664,7 @@ func (h *Host) ServeLAN(w http.ResponseWriter, r *http.Request) {
 		if err == nil {
 			if g.Expires <= now.Unix() {
 				var trusted bool
-				if err = h.App.Store.ReadDB().QueryRowContext(r.Context(), "SELECT EXISTS(SELECT 1 FROM remote_trusted_controllers WHERE hub=? AND space=? AND controller=? AND pub=?)", g.HubID, g.SpaceID, g.Controller.ID, g.Controller.PublicKey).Scan(&trusted); err == nil && (!trusted || m.UserID != g.UserID) {
+				if err = h.App.Store.ReadDB().QueryRowContext(r.Context(), "SELECT EXISTS(SELECT 1 FROM remote_trusted_controllers WHERE hub=? AND space=? AND controller=? AND pub=? AND (expires_at=0 OR expires_at>?))", g.HubID, g.SpaceID, g.Controller.ID, g.Controller.PublicKey, now.Unix()).Scan(&trusted); err == nil && (!trusted || m.UserID != g.UserID) {
 					var pending bool
 					if isDirect && m.UserID == g.UserID {
 						_ = h.App.Store.ReadDB().QueryRowContext(r.Context(), "SELECT EXISTS(SELECT 1 FROM remote_pending_controllers WHERE hub=? AND space=? AND controller=? AND pub=?)", g.HubID, g.SpaceID, g.Controller.ID, g.Controller.PublicKey).Scan(&pending)

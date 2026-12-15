@@ -2,6 +2,7 @@ import { Maximize2 } from "lucide-react";
 import { useContext, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Block, type BlockProps } from "streamdown";
+import { hasNodeBlobFetcher } from "@/api/client";
 import { useHost } from "@/api/hostContext";
 import { ToolbarButton } from "@/components/ui/toolbar-button";
 import {
@@ -103,7 +104,7 @@ function VisualizationPreview({
         </span>
         {actions ? (
           <HtmlPreviewActions preview={preview} />
-        ) : (
+        ) : !hasNodeBlobFetcher() ? (
           <ToolbarButton
             type="button"
             label={t("chat.htmlPreviewQuick")}
@@ -117,7 +118,7 @@ function VisualizationPreview({
           >
             <Maximize2 />
           </ToolbarButton>
-        )}
+        ) : null}
       </HtmlPreviewHeader>
       <HtmlFrame
         key={revision}

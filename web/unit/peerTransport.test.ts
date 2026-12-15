@@ -40,7 +40,7 @@ test("peerRealtimeConfig uses local /api/realtime when spaceId is empty (Desktop
   );
 });
 
-test("peerRealtimeConfig uses space realtime endpoint when spaceId is set (Hub mode)", () => {
+test("peerRealtimeConfig uses space realtime endpoint when spaceId is set (Cloud E2EE per-host realtime pool)", () => {
   const peer = {
     nodeId: sampleNode.nodeId,
     node: sampleNode,

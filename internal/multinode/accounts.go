@@ -7,8 +7,6 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
-	"net/http"
-	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -35,15 +33,8 @@ func (a *Accounts) PairWithDiscover(ctx context.Context, link, name, platform st
 	if err != nil {
 		return err
 	}
-	var hubParams p.HubPairParams
 	if !direct {
-		hubParams, err = p.ParseHubPairLink(link)
-		if err != nil {
-			return err
-		}
-		if a.Origin != "" && a.Origin != hubParams.Origin {
-			return errors.New("已有 Hub 连接，请先解除该 Hub 配对")
-		}
+		return errors.New("unsupported pairing link: use Lever Cloud, Blind Relay, or direct LAN pairing")
 	}
 	key := a.Key
 	id := a.Membership.DeviceID
@@ -58,66 +49,15 @@ func (a *Accounts) PairWithDiscover(ctx context.Context, link, name, platform st
 		return errors.New("invalid controller identity")
 	}
 	in := p.PairInput{Identity: p.Identity{ID: id, PublicKey: key.Public().(ed25519.PublicKey)}, Role: p.Controller, Name: name, Platform: platform}
-	var st p.ClientState
-	if direct {
-		if discoverAddrs != nil && params.HostID != "" {
-			params.DiscoverAddrs = discoverAddrs
-		}
-		var receipt p.DirectPairReceipt
-		st, receipt, err = p.PairDirect(ctx, params, in, key)
-		if err != nil {
-			return err
-		}
-		st.DirectGrant = receipt.Grant
-	} else {
-		in.Code = hubParams.Code
-		st, err = p.PairWithPin(ctx, hubParams.Origin, hubParams.TLSPin, in, key)
-		if err != nil {
-			return err
-		}
-		if a.Origin == hubParams.Origin && len(a.Membership.Hub.PublicKey) > 0 && !bytes.Equal(a.Membership.Hub.PublicKey, st.Membership.Hub.PublicKey) {
-			return errors.New("Hub 身份公钥已变更，请先解除旧配对")
-		}
+	if discoverAddrs != nil && params.HostID != "" {
+		params.DiscoverAddrs = discoverAddrs
 	}
-	targetID := st.Membership.Hub.ID
-	switch {
-	case direct && a.IsDirect() && a.Membership.Hub.ID == targetID:
-		if len(a.Membership.Hub.PublicKey) > 0 && !bytes.Equal(a.Membership.Hub.PublicKey, st.Membership.Hub.PublicKey) {
-			return errors.New("该设备公钥已变更，请先解除旧配对")
-		}
-		st.MergeLANAddrs(a.ClientState.SavedLANAddrs())
-		a.ClientState = st
-	case direct:
-		replaced := false
-		for i, saved := range a.Peers {
-			if saved.Membership.Hub.ID == targetID {
-				if len(saved.Membership.Hub.PublicKey) > 0 && !bytes.Equal(saved.Membership.Hub.PublicKey, st.Membership.Hub.PublicKey) {
-					return errors.New("该设备公钥已变更，请先解除旧配对")
-				}
-				st.MergeLANAddrs(saved.SavedLANAddrs())
-				a.Peers[i] = st
-				replaced = true
-				break
-			}
-		}
-		if !replaced {
-			if a.Membership.DeviceID == "" {
-				a.ClientState = st
-			} else {
-				a.Peers = append(a.Peers, st)
-			}
-		}
-	case !direct && a.Origin == hubParams.Origin:
-		a.ClientState = st
-	case id == a.Membership.DeviceID && !direct:
-		a.Peers = append([]p.ClientState{a.ClientState}, a.Peers...)
-		a.ClientState = st
-	case a.Membership.DeviceID == "":
-		a.ClientState = st
-	default:
-		a.Peers = append(a.Peers, st)
+	st, receipt, err := p.PairDirect(ctx, params, in, key)
+	if err != nil {
+		return err
 	}
-	return nil
+	st.DirectGrant = receipt.Grant
+	return a.UpsertDirectPeer(st)
 }
 
 // UpsertDirectPeer saves or refreshes a direct (LAN or Blind Relay) Host
@@ -256,20 +196,10 @@ func (a Accounts) SelectForRemoval(id string) (p.ClientState, error) {
 // Revoke first and then compare credentials during the local commit. A slow
 // reply from an old session must never remove a newly paired account.
 func Revoke(ctx context.Context, lan *lanclient.Client, st p.ClientState) error {
-	if st.IsDirect() {
-		timeout, cancel := context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
-		_ = lan.UnpairDirect(timeout, st, st.Membership.Hub.ID)
-		return nil
-	}
 	timeout, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	err := st.Do(timeout, http.MethodDelete, st.SpacePath()+"/devices/"+url.PathEscape(st.Membership.DeviceID), nil, nil)
-	var he *p.HTTPError
-	if errors.As(err, &he) && (he.Status == http.StatusUnauthorized || he.Status == http.StatusNotFound) {
-		return nil
-	}
-	return err
+	_ = lan.UnpairDirect(timeout, st, st.Membership.Hub.ID)
+	return nil
 }
 func (a *Accounts) Remove(st p.ClientState) (removed, remaining bool) {
 	same := func(v p.ClientState) bool {
@@ -329,7 +259,7 @@ func (a Accounts) Resolve(method, path, body string) (p.ClientState, string, boo
 	return a.ClientState, path, false
 }
 
-func (a Accounts) Devices(ctx context.Context, lan *lanclient.Client, base []p.Device) []p.Device {
+func (a Accounts) Devices(ctx context.Context, lan *lanclient.Client) []p.Device {
 	peers := a.direct()
 	probed := make([]p.Device, len(peers))
 	var wg sync.WaitGroup
@@ -348,18 +278,5 @@ func (a Accounts) Devices(ctx context.Context, lan *lanclient.Client, base []p.D
 		}()
 	}
 	wg.Wait()
-	seen := map[string]int{}
-	for i, d := range base {
-		seen[d.ID] = i
-	}
-	for _, d := range probed {
-		if i, ok := seen[d.ID]; ok {
-			if d.Online && bytes.Equal(base[i].PublicKey, d.PublicKey) {
-				base[i] = d
-			}
-		} else {
-			base = append(base, d)
-		}
-	}
-	return base
+	return probed
 }

@@ -6,7 +6,7 @@
   "packageManager": "pnpm@11.15.1",
   "scripts": {
     "dev": "vite --host 127.0.0.1",
-    "build": "tsc -b && vite build && vite build --mode hub",
+    "build": "tsc -b && vite build",
     "build:cloud": "tsc -b && vite build --mode cloud",
     "typecheck": "tsc -b",
     "test:unit": "node --test unit/*.test.ts",

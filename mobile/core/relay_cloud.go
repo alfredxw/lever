@@ -60,19 +60,32 @@ type mobileRelayConfig struct {
 }
 
 type mobileCloudConfig struct {
-	Enabled          bool      `json:"enabled"`
-	ControlPlaneURL  string    `json:"controlPlaneUrl"`
-	Email            string    `json:"email,omitempty"`
-	AccountID        string    `json:"accountId,omitempty"`
-	AccessToken      string    `json:"accessToken,omitempty"`
-	RefreshToken     string    `json:"refreshToken,omitempty"`
-	AccessExpiresAt  time.Time `json:"accessExpiresAt,omitempty"`
-	RefreshExpiresAt time.Time `json:"refreshExpiresAt,omitempty"`
-	Registered       bool      `json:"registered"`
-	IsRoot           bool      `json:"isRoot"`
-	Endorsed         bool      `json:"endorsed"`
-	PinnedRootPub    []byte    `json:"pinnedRootPub,omitempty"`
-	RelayTLSPin      string    `json:"relayTlsPin,omitempty"`
+	Enabled          bool                       `json:"enabled"`
+	ControlPlaneURL  string                     `json:"controlPlaneUrl"`
+	Email            string                     `json:"email,omitempty"`
+	DisplayName      string                     `json:"displayName,omitempty"`
+	Avatar           *cloudclient.AccountAvatar `json:"avatar,omitempty"`
+	CreatedAt        time.Time                  `json:"createdAt,omitempty"`
+	AccountID        string                     `json:"accountId,omitempty"`
+	AccessToken      string                     `json:"accessToken,omitempty"`
+	RefreshToken     string                     `json:"refreshToken,omitempty"`
+	AccessExpiresAt  time.Time                  `json:"accessExpiresAt,omitempty"`
+	RefreshExpiresAt time.Time                  `json:"refreshExpiresAt,omitempty"`
+	Registered       bool                       `json:"registered"`
+	IsRoot           bool                       `json:"isRoot"`
+	Endorsed         bool                       `json:"endorsed"`
+	PinnedRootPub    []byte                     `json:"pinnedRootPub,omitempty"`
+	RelayTLSPin      string                     `json:"relayTlsPin,omitempty"`
+}
+
+func mobileAvatarEqual(a, b *cloudclient.AccountAvatar) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return a.Kind == b.Kind && a.Color == b.Color && a.Value == b.Value
 }
 
 func (c *core) loadOrCreateMobileIdentity() (mobileDeviceIdentity, error) {
@@ -179,12 +192,17 @@ func (c *core) mobileCloudClient(cfg mobileCloudConfig) (*cloudclient.Client, er
 	if c.cloudCli != nil && c.cloudCliBase == base && c.cloudCliDevID == id.ID {
 		return c.cloudCli, nil
 	}
+	plat := c.clientPlatform()
+	if plat == "" {
+		plat = "mobile"
+	}
 	cli := &cloudclient.Client{
 		BaseURL:      base,
 		DeviceID:     id.ID,
 		DevicePriv:   ed25519.PrivateKey(id.PrivateKey),
 		AccessToken:  cfg.AccessToken,
 		RefreshToken: cfg.RefreshToken,
+		UserAgent:    "Lever-Mobile/1 (" + plat + ")",
 		OnTokensRefreshed: func(acc cloudclient.Account, toks cloudclient.SessionTokens) {
 			c.cloudCfgMu.Lock()
 			cur := c.loadMobileCloudConfigLocked()
@@ -194,6 +212,16 @@ func (c *core) mobileCloudClient(cfg mobileCloudConfig) (*cloudclient.Client, er
 			cur.RefreshExpiresAt = toks.RefreshExpiresAt
 			if acc.ID != "" {
 				cur.AccountID = acc.ID
+			}
+			if acc.Email != "" {
+				cur.Email = acc.Email
+			}
+			if acc.ID != "" {
+				cur.DisplayName = acc.DisplayName
+				cur.Avatar = acc.Avatar
+				if !acc.CreatedAt.IsZero() {
+					cur.CreatedAt = acc.CreatedAt
+				}
 			}
 			raw, _ := json.Marshal(cur)
 			_ = c.secretSet(mobileCloudConfigKey, raw)
@@ -241,9 +269,16 @@ func mobileRelayQUICPort(customRelayURL string, fallbackPort int) int {
 }
 
 func extractNodeRouteFromPath(spacePath, path string) (string, string) {
-	suffix, matched := strings.CutPrefix(path, spacePath+"/nodes/")
+	suffix, matched := strings.CutPrefix(path, "/api/nodes/")
+	if !matched && spacePath != "" {
+		suffix, matched = strings.CutPrefix(path, spacePath+"/nodes/")
+	}
 	if !matched {
-		suffix, matched = strings.CutPrefix(path, "/api/nodes/")
+		if rest, ok := strings.CutPrefix(path, "/api/spaces/"); ok {
+			if _, afterSpace, hasSlash := strings.Cut(rest, "/"); hasSlash {
+				suffix, matched = strings.CutPrefix(afterSpace, "nodes/")
+			}
+		}
 	}
 	if !matched {
 		return "", ""
@@ -471,29 +506,42 @@ func (c *core) handleRelayCloudRequest(reqID uint64, method, path, body string) 
 			"signedIn":        cfg.AccessToken != "",
 			"controlPlaneUrl": cfg.ControlPlaneURL,
 			"email":           cfg.Email,
+			"displayName":     cfg.DisplayName,
 			"accountId":       cfg.AccountID,
 			"deviceId":        id.ID,
 			"registered":      cfg.Registered,
 			"isRoot":          cfg.IsRoot,
 			"endorsed":        cfg.Endorsed,
 		}
+		if cfg.Avatar != nil {
+			out["avatar"] = cfg.Avatar
+		}
+		if !cfg.CreatedAt.IsZero() {
+			out["createdAt"] = cfg.CreatedAt
+		}
 		if cfg.Enabled && cfg.AccessToken != "" {
 			if cli, err := c.mobileCloudClient(cfg); err == nil {
 				var (
-					wg      sync.WaitGroup
-					ent     cloudclient.Entitlements
-					entOK   bool
-					devRes  cloudclient.DevicesResult
-					devOK   bool
-					ids     []cloudclient.AuthIdentity
-					idsOK   bool
+					wg       sync.WaitGroup
+					meAcc    cloudclient.Account
+					ent      cloudclient.Entitlements
+					meSess   *cloudclient.MeSessionMeta
+					meOK     bool
+					devRes   cloudclient.DevicesResult
+					devOK    bool
+					ids      []cloudclient.AuthIdentity
+					idsOK    bool
+					sessions []cloudclient.SessionInfo
+					sessOK   bool
 				)
-				wg.Add(3)
+				wg.Add(4)
 				go func() {
 					defer wg.Done()
-					if _, e, err := cli.Me(ctx); err == nil {
+					if acc, e, sess, err := cli.MeFull(ctx); err == nil {
+						meAcc = acc
 						ent = e
-						entOK = true
+						meSess = sess
+						meOK = true
 					}
 				}()
 				go func() {
@@ -510,9 +558,51 @@ func (c *core) handleRelayCloudRequest(reqID uint64, method, path, body string) 
 						idsOK = true
 					}
 				}()
+				go func() {
+					defer wg.Done()
+					if res, err := cli.ListSessions(ctx); err == nil {
+						sessions = res
+						sessOK = true
+					}
+				}()
 				wg.Wait()
-				if entOK {
+				if meOK {
 					out["entitlements"] = ent
+					if meAcc.Email != "" {
+						out["email"] = meAcc.Email
+					}
+					out["displayName"] = meAcc.DisplayName
+					if meAcc.Avatar != nil {
+						out["avatar"] = meAcc.Avatar
+					} else {
+						delete(out, "avatar")
+					}
+					if !meAcc.CreatedAt.IsZero() {
+						out["createdAt"] = meAcc.CreatedAt
+					}
+					if meSess != nil {
+						out["freshPrimaryAuth"] = meSess.FreshPrimaryAuth
+						out["ephemeral"] = meSess.Ephemeral
+					}
+					profileChanged := (meAcc.Email != "" && meAcc.Email != cfg.Email) ||
+						meAcc.DisplayName != cfg.DisplayName ||
+						!mobileAvatarEqual(meAcc.Avatar, cfg.Avatar) ||
+						(!meAcc.CreatedAt.IsZero() && !meAcc.CreatedAt.Equal(cfg.CreatedAt))
+					if profileChanged {
+						c.cloudCfgMu.Lock()
+						cur := c.loadMobileCloudConfigLocked()
+						if meAcc.Email != "" {
+							cur.Email = meAcc.Email
+						}
+						cur.DisplayName = meAcc.DisplayName
+						cur.Avatar = meAcc.Avatar
+						if !meAcc.CreatedAt.IsZero() {
+							cur.CreatedAt = meAcc.CreatedAt
+						}
+						_ = c.saveMobileCloudConfigLocked(cur)
+						cfg = cur
+						c.cloudCfgMu.Unlock()
+					}
 				}
 				if devOK {
 					verified := cloudclient.VerifyEndorsementChain(cfg.AccountID, devRes.Devices, ed25519.PublicKey(cfg.PinnedRootPub), time.Now().UTC())
@@ -522,6 +612,13 @@ func (c *core) handleRelayCloudRequest(reqID uint64, method, path, body string) 
 						_ = c.saveMobileCloudConfig(cfg)
 						out["endorsed"] = true
 						out["isRoot"] = me.IsRoot
+					} else if cfg.Registered && len(verified) > 0 {
+						cfg.Endorsed = false
+						cfg.IsRoot = false
+						_ = c.saveMobileCloudConfig(cfg)
+						out["endorsed"] = false
+						out["isRoot"] = false
+						c.purgeCloudAccountPeers(cfg.AccountID, nil, false)
 					}
 					type mobileCloudDeviceView struct {
 						cloudclient.Device
@@ -541,6 +638,9 @@ func (c *core) handleRelayCloudRequest(reqID uint64, method, path, body string) 
 				}
 				if idsOK {
 					out["identities"] = ids
+				}
+				if sessOK {
+					out["sessions"] = sessions
 				}
 			}
 		}
@@ -581,7 +681,7 @@ func (c *core) handleRelayCloudRequest(reqID uint64, method, path, body string) 
 			intent = "login"
 		}
 		cfg := c.loadMobileCloudConfig()
-		if intent == "link" {
+		if intent == "link" || intent == "reauth" {
 			if cfg.AccessToken == "" || cfg.AccountID == "" {
 				return nil, true, errors.New("sign in to Lever Cloud first")
 			}
@@ -656,12 +756,17 @@ func (c *core) handleRelayCloudRequest(reqID uint64, method, path, body string) 
 		if err != nil {
 			return nil, true, err
 		}
-		if res.Intent == "link" || pending.Intent == "link" {
+		if res.Intent == "link" || pending.Intent == "link" || res.Intent == "reauth" || pending.Intent == "reauth" {
+			resolvedIntent := res.Intent
+			if resolvedIntent == "" {
+				resolvedIntent = pending.Intent
+			}
 			raw, err := json.Marshal(map[string]any{
-				"ok":       true,
-				"intent":   "link",
-				"provider": res.Provider,
-				"email":    res.Email,
+				"ok":               true,
+				"intent":           resolvedIntent,
+				"provider":         res.Provider,
+				"email":            res.Email,
+				"freshPrimaryAuth": resolvedIntent == "reauth",
 			})
 			return raw, true, err
 		}
@@ -684,6 +789,7 @@ func (c *core) handleRelayCloudRequest(reqID uint64, method, path, body string) 
 			RawNonce          string `json:"rawNonce"`
 			ControlPlaneURL   string `json:"controlPlaneUrl,omitempty"`
 			DeviceName        string `json:"deviceName,omitempty"`
+			DisplayName       string `json:"displayName,omitempty"`
 			Intent            string `json:"intent,omitempty"`
 		}
 		if err := json.Unmarshal([]byte(body), &in); err != nil {
@@ -694,7 +800,7 @@ func (c *core) handleRelayCloudRequest(reqID uint64, method, path, body string) 
 			intent = "login"
 		}
 		cfg := c.loadMobileCloudConfig()
-		if intent == "link" {
+		if intent == "link" || intent == "reauth" {
 			if cfg.AccessToken == "" || cfg.AccountID == "" {
 				return nil, true, errors.New("sign in to Lever Cloud first")
 			}
@@ -705,12 +811,17 @@ func (c *core) handleRelayCloudRequest(reqID uint64, method, path, body string) 
 		if err != nil {
 			return nil, true, err
 		}
-		authRes, err := cli.OAuthAppleNative(ctx, in.IDToken, in.AuthorizationCode, in.RawNonce, intent)
+		authRes, err := cli.OAuthAppleNativeWithName(ctx, in.IDToken, in.AuthorizationCode, in.RawNonce, intent, strings.TrimSpace(in.DisplayName))
 		if err != nil {
 			return nil, true, err
 		}
-		if intent == "link" {
-			raw, err := json.Marshal(map[string]any{"ok": true, "intent": "link", "provider": "apple"})
+		if intent == "link" || intent == "reauth" {
+			raw, err := json.Marshal(map[string]any{
+				"ok":               true,
+				"intent":           intent,
+				"provider":         "apple",
+				"freshPrimaryAuth": intent == "reauth",
+			})
 			return raw, true, err
 		}
 		return c.completeMobileCloudSignIn(ctx, cfg, cli, in.DeviceName, authRes)
@@ -813,6 +924,7 @@ func (c *core) handleRelayCloudRequest(reqID uint64, method, path, body string) 
 		var in struct {
 			TargetDeviceID string `json:"targetDeviceId"`
 			ExpiresAt      int64  `json:"expiresAt,omitempty"`
+			Persistent     bool   `json:"persistent,omitempty"`
 		}
 		if err := json.Unmarshal([]byte(body), &in); err != nil {
 			return nil, true, err
@@ -844,21 +956,26 @@ func (c *core) handleRelayCloudRequest(reqID uint64, method, path, body string) 
 			return nil, true, errors.New("target device not found in Lever Cloud account")
 		}
 		exp := in.ExpiresAt
-		if target.Platform == "web_ephemeral" && exp == 0 {
-			exp = time.Now().UTC().Add(7 * 24 * time.Hour).Unix()
+		if cloudclient.IsWebPlatform(target.Platform) {
+			if in.Persistent {
+				exp = 0
+			} else if exp <= time.Now().UTC().Unix() {
+				exp = time.Now().UTC().Add(7 * 24 * time.Hour).Unix()
+			}
 		}
 		endorsed, err := cli.EndorseDevice(ctx, cfg.AccountID, *target, exp)
 		if err != nil {
 			return nil, true, err
 		}
 		_, _ = c.syncMobileCloudHosts(ctx)
-		raw, err := json.Marshal(map[string]any{"device": endorsed})
+		raw, err := json.Marshal(map[string]any{"device": endorsed, "persistent": exp == 0})
 		return raw, true, err
 
 	case method == http.MethodPost && path == "/native/cloud/web-qr/approve":
 		var in struct {
-			QRLink    string `json:"qrLink"`
-			ExpiresAt int64  `json:"expiresAt,omitempty"`
+			QRLink     string `json:"qrLink"`
+			ExpiresAt  int64  `json:"expiresAt,omitempty"`
+			Persistent bool   `json:"persistent,omitempty"`
 		}
 		if err := json.Unmarshal([]byte(body), &in); err != nil {
 			return nil, true, err
@@ -879,8 +996,12 @@ func (c *core) handleRelayCloudRequest(reqID uint64, method, path, body string) 
 			return nil, true, err
 		}
 		exp := in.ExpiresAt
-		if req.IsWebEphemeral() && exp <= time.Now().UTC().Unix() {
-			exp = time.Now().UTC().Add(7 * 24 * time.Hour).Unix()
+		if req.IsWebEphemeral() {
+			if in.Persistent {
+				exp = 0
+			} else if exp <= time.Now().UTC().Unix() {
+				exp = time.Now().UTC().Add(7 * 24 * time.Hour).Unix()
+			}
 		}
 		dev, err := cli.ApproveWebQR(ctx, cfg.AccountID, req, exp)
 		if err != nil {
@@ -891,6 +1012,7 @@ func (c *core) handleRelayCloudRequest(reqID uint64, method, path, body string) 
 			"ok":             true,
 			"device":         dev,
 			"isWebEphemeral": req.IsWebEphemeral(),
+			"persistent":     exp == 0,
 		})
 		return raw, true, err
 
@@ -1113,12 +1235,15 @@ func (c *core) handleRelayCloudRequest(reqID uint64, method, path, body string) 
 		if err := cli.RevokeDevice(ctx, targetID); err != nil {
 			return nil, true, err
 		}
-		// Forget local direct peer record if this was one of our paired hosts.
+		// Forget local direct peer record under accountMu if this was one of our paired hosts.
+		c.accountMu.Lock()
 		if accounts, aerr := c.accounts(); aerr == nil {
 			if peer, ok := accounts.DirectPeer(targetID); ok {
 				_, _ = c.forget(peer)
 			}
 		}
+		c.accountMu.Unlock()
+		c.emit("refresh", "")
 		return json.RawMessage(`{"ok":true}`), true, nil
 
 	case method == http.MethodPost && (path == "/native/cloud/reset-root" || path == "/native/cloud/recover-root"):
@@ -1151,6 +1276,7 @@ func (c *core) handleRelayCloudRequest(reqID uint64, method, path, body string) 
 		if err != nil {
 			return nil, true, err
 		}
+		c.purgeCloudAccountPeers(cfg.AccountID, nil, false)
 		cfg.Registered = true
 		cfg.IsRoot = true
 		cfg.Endorsed = true
@@ -1164,12 +1290,16 @@ func (c *core) handleRelayCloudRequest(reqID uint64, method, path, body string) 
 
 	case method == http.MethodPost && path == "/native/cloud/logout":
 		cfg := c.loadMobileCloudConfig()
+		oldAccountID := cfg.AccountID
 		if cfg.AccessToken != "" {
 			if cli, err := c.mobileCloudClient(cfg); err == nil {
+				_ = cli.DeletePushEndpoint(ctx)
+				_ = cli.DeleteLiveActivityStart(ctx)
 				_ = cli.Logout(ctx)
 			}
 		}
 		_ = c.saveMobileCloudConfig(mobileCloudConfig{ControlPlaneURL: cfg.ControlPlaneURL})
+		c.purgeCloudAccountPeers(oldAccountID, nil, true)
 		c.lan.ClearDiscoveryBackoff()
 		c.directory.Clear()
 		c.emit("refresh", "")
@@ -1177,6 +1307,7 @@ func (c *core) handleRelayCloudRequest(reqID uint64, method, path, body string) 
 
 	case method == http.MethodDelete && path == "/native/cloud/account":
 		cfg := c.loadMobileCloudConfig()
+		oldAccountID := cfg.AccountID
 		cli, err := c.mobileCloudClient(cfg)
 		if err != nil {
 			return nil, true, err
@@ -1185,10 +1316,190 @@ func (c *core) handleRelayCloudRequest(reqID uint64, method, path, body string) 
 			return nil, true, err
 		}
 		_ = c.saveMobileCloudConfig(mobileCloudConfig{ControlPlaneURL: cfg.ControlPlaneURL})
+		c.purgeCloudAccountPeers(oldAccountID, nil, true)
 		c.lan.ClearDiscoveryBackoff()
 		c.directory.Clear()
 		c.emit("refresh", "")
 		return json.RawMessage(`{"ok":true}`), true, nil
+
+	case method == http.MethodPatch && routePath == "/native/cloud/profile":
+		var in struct {
+			DisplayName *string                    `json:"displayName,omitempty"`
+			AvatarSet   bool                       `json:"avatarSet,omitempty"`
+			Avatar      *cloudclient.AccountAvatar `json:"avatar,omitempty"`
+		}
+		if err := json.Unmarshal([]byte(body), &in); err != nil {
+			return nil, true, err
+		}
+		avatarSet := in.AvatarSet || in.Avatar != nil
+		if in.DisplayName == nil && !avatarSet {
+			return nil, true, errors.New("displayName or avatar is required")
+		}
+		cfg := c.loadMobileCloudConfig()
+		if cfg.AccessToken == "" {
+			return nil, true, errors.New("sign in to Lever Cloud first")
+		}
+		cli, err := c.mobileCloudClient(cfg)
+		if err != nil {
+			return nil, true, err
+		}
+		updated, err := cli.UpdateProfile(ctx, in.DisplayName, avatarSet, in.Avatar)
+		if err != nil {
+			return nil, true, err
+		}
+		c.cloudCfgMu.Lock()
+		cur := c.loadMobileCloudConfigLocked()
+		cur.DisplayName = updated.DisplayName
+		cur.Avatar = updated.Avatar
+		if updated.Email != "" {
+			cur.Email = updated.Email
+		}
+		_ = c.saveMobileCloudConfigLocked(cur)
+		c.cloudCfgMu.Unlock()
+		c.emit("refresh", "")
+		raw, err := json.Marshal(map[string]any{"ok": true, "account": updated})
+		return raw, true, err
+
+	case method == http.MethodPost && routePath == "/native/cloud/email/change/start":
+		var in struct {
+			Email string `json:"email"`
+		}
+		if err := json.Unmarshal([]byte(body), &in); err != nil {
+			return nil, true, err
+		}
+		cfg := c.loadMobileCloudConfig()
+		if cfg.AccessToken == "" {
+			return nil, true, errors.New("sign in to Lever Cloud first")
+		}
+		cli, err := c.mobileCloudClient(cfg)
+		if err != nil {
+			return nil, true, err
+		}
+		cid, exp, err := cli.StartEmailChange(ctx, strings.TrimSpace(in.Email))
+		if err != nil {
+			return nil, true, err
+		}
+		raw, err := json.Marshal(map[string]any{"challengeId": cid, "expiresIn": exp})
+		return raw, true, err
+
+	case method == http.MethodPost && routePath == "/native/cloud/email/change/confirm":
+		var in struct {
+			Email string `json:"email"`
+			Code  string `json:"code"`
+		}
+		if err := json.Unmarshal([]byte(body), &in); err != nil {
+			return nil, true, err
+		}
+		cfg := c.loadMobileCloudConfig()
+		if cfg.AccessToken == "" {
+			return nil, true, errors.New("sign in to Lever Cloud first")
+		}
+		cli, err := c.mobileCloudClient(cfg)
+		if err != nil {
+			return nil, true, err
+		}
+		updated, err := cli.ConfirmEmailChange(ctx, strings.TrimSpace(in.Email), strings.TrimSpace(in.Code))
+		if err != nil {
+			return nil, true, err
+		}
+		c.cloudCfgMu.Lock()
+		cur := c.loadMobileCloudConfigLocked()
+		if updated.Email != "" {
+			cur.Email = updated.Email
+		}
+		cur.DisplayName = updated.DisplayName
+		cur.Avatar = updated.Avatar
+		_ = c.saveMobileCloudConfigLocked(cur)
+		c.cloudCfgMu.Unlock()
+		c.emit("refresh", "")
+		raw, err := json.Marshal(map[string]any{"ok": true, "account": updated})
+		return raw, true, err
+
+	case method == http.MethodPost && routePath == "/native/cloud/reauth/email/start":
+		cfg := c.loadMobileCloudConfig()
+		if cfg.AccessToken == "" {
+			return nil, true, errors.New("sign in to Lever Cloud first")
+		}
+		cli, err := c.mobileCloudClient(cfg)
+		if err != nil {
+			return nil, true, err
+		}
+		cid, email, exp, err := cli.ReauthEmailStart(ctx)
+		if err != nil {
+			return nil, true, err
+		}
+		raw, err := json.Marshal(map[string]any{"challengeId": cid, "email": email, "expiresIn": exp})
+		return raw, true, err
+
+	case method == http.MethodPost && routePath == "/native/cloud/reauth/email/verify":
+		var in struct {
+			Code string `json:"code"`
+		}
+		if err := json.Unmarshal([]byte(body), &in); err != nil {
+			return nil, true, err
+		}
+		cfg := c.loadMobileCloudConfig()
+		if cfg.AccessToken == "" {
+			return nil, true, errors.New("sign in to Lever Cloud first")
+		}
+		cli, err := c.mobileCloudClient(cfg)
+		if err != nil {
+			return nil, true, err
+		}
+		if err := cli.ReauthEmailVerify(ctx, strings.TrimSpace(in.Code)); err != nil {
+			return nil, true, err
+		}
+		return json.RawMessage(`{"ok":true,"freshPrimaryAuth":true}`), true, nil
+
+	case method == http.MethodGet && routePath == "/native/cloud/sessions":
+		cfg := c.loadMobileCloudConfig()
+		if cfg.AccessToken == "" {
+			return nil, true, errors.New("sign in to Lever Cloud first")
+		}
+		cli, err := c.mobileCloudClient(cfg)
+		if err != nil {
+			return nil, true, err
+		}
+		sessions, err := cli.ListSessions(ctx)
+		if err != nil {
+			return nil, true, err
+		}
+		raw, err := json.Marshal(map[string]any{"sessions": sessions})
+		return raw, true, err
+
+	case method == http.MethodDelete && strings.HasPrefix(routePath, "/native/cloud/sessions/"):
+		sid := strings.TrimSpace(strings.TrimPrefix(routePath, "/native/cloud/sessions/"))
+		if sid == "" {
+			return nil, true, errors.New("sessionId is required")
+		}
+		cfg := c.loadMobileCloudConfig()
+		if cfg.AccessToken == "" {
+			return nil, true, errors.New("sign in to Lever Cloud first")
+		}
+		cli, err := c.mobileCloudClient(cfg)
+		if err != nil {
+			return nil, true, err
+		}
+		if err := cli.RevokeSession(ctx, sid); err != nil {
+			return nil, true, err
+		}
+		return json.RawMessage(`{"ok":true}`), true, nil
+
+	case method == http.MethodPost && routePath == "/native/cloud/sessions/revoke-others":
+		cfg := c.loadMobileCloudConfig()
+		if cfg.AccessToken == "" {
+			return nil, true, errors.New("sign in to Lever Cloud first")
+		}
+		cli, err := c.mobileCloudClient(cfg)
+		if err != nil {
+			return nil, true, err
+		}
+		revoked, err := cli.RevokeOtherSessions(ctx)
+		if err != nil {
+			return nil, true, err
+		}
+		raw, err := json.Marshal(map[string]any{"ok": true, "revoked": revoked})
+		return raw, true, err
 
 	case method == http.MethodGet && path == "/native/cloud/push/config":
 		cfg := c.loadMobileCloudConfig()
@@ -1354,6 +1665,9 @@ func (c *core) completeMobileCloudSignIn(
 ) (json.RawMessage, bool, error) {
 	cfg.Enabled = true
 	cfg.Email = authRes.Account.Email
+	cfg.DisplayName = authRes.Account.DisplayName
+	cfg.Avatar = authRes.Account.Avatar
+	cfg.CreatedAt = authRes.Account.CreatedAt
 	cfg.AccountID = authRes.Account.ID
 	cfg.AccessToken = authRes.Session.AccessToken
 	cfg.RefreshToken = authRes.Session.RefreshToken
@@ -1465,6 +1779,9 @@ func (c *core) joinMobileCloudInvite(ctx context.Context, qrLink, deviceName str
 			}
 			cfg.Enabled = true
 			cfg.Email = polled.Account.Email
+			cfg.DisplayName = polled.Account.DisplayName
+			cfg.Avatar = polled.Account.Avatar
+			cfg.CreatedAt = polled.Account.CreatedAt
 			cfg.AccountID = polled.Account.ID
 			cfg.AccessToken = polled.Session.AccessToken
 			cfg.RefreshToken = polled.Session.RefreshToken
@@ -1521,6 +1838,15 @@ func (c *core) syncMobileCloudHosts(ctx context.Context) (int, error) {
 	}
 	res, err := cli.ListDevices(ctx)
 	if err != nil {
+		var apiErr *cloudclient.APIError
+		if errors.As(err, &apiErr) && apiErr.Status == http.StatusUnauthorized {
+			oldAccountID := cfg.AccountID
+			_ = c.saveMobileCloudConfig(mobileCloudConfig{ControlPlaneURL: cfg.ControlPlaneURL})
+			c.purgeCloudAccountPeers(oldAccountID, nil, true)
+			c.lan.ClearDiscoveryBackoff()
+			c.directory.Clear()
+			c.emit("refresh", "")
+		}
 		return 0, err
 	}
 	verified := cloudclient.VerifyEndorsementChain(cfg.AccountID, res.Devices, ed25519.PublicKey(cfg.PinnedRootPub), time.Now().UTC())
@@ -1567,21 +1893,45 @@ func (c *core) syncMobileCloudHosts(ctx context.Context) (int, error) {
 
 	targets := make([]cloudclient.Device, 0, len(verified))
 	hintUpdates := make([]cloudclient.Device, 0)
+	keepHostIDs := make(map[string]bool, len(verified))
 	alreadyPaired := 0
 	for _, dev := range verified {
 		if dev.ID == id.ID || (dev.Role != "workstation" && dev.Role != "executor") {
 			continue
 		}
+		keepHostIDs[dev.ID] = true
 		if peer, ok := pairedPeers[dev.ID]; ok && peer.DirectGrant != "" && bytes.Equal(peer.Membership.Hub.PublicKey, dev.PublicKey) {
 			alreadyPaired++
-			if !slices.Equal(peer.LANAddrs, dev.LANHints) {
+			if !slices.Equal(peer.LANAddrs, dev.LANHints) || peer.CloudAccountID != cfg.AccountID {
 				hintUpdates = append(hintUpdates, dev)
 			}
 			continue
 		}
 		targets = append(targets, dev)
 	}
+
+	pruned := false
+	if cfg.Registered && len(verified) > 0 {
+		if _, meVerified := verified[id.ID]; !meVerified {
+			cfg.Endorsed = false
+			cfg.IsRoot = false
+			_ = c.saveMobileCloudConfig(cfg)
+			pruned = c.purgeCloudAccountPeers(cfg.AccountID, nil, false)
+			if pruned {
+				c.lan.ClearDiscoveryBackoff()
+				c.emit("refresh", "")
+			}
+			return 0, nil
+		}
+		if cfg.AccountID != "" {
+			pruned = c.purgeCloudAccountPeers(cfg.AccountID, keepHostIDs, false)
+		}
+	}
 	if len(targets) == 0 && len(hintUpdates) == 0 {
+		if pruned {
+			c.lan.ClearDiscoveryBackoff()
+			c.emit("refresh", "")
+		}
 		return alreadyPaired, nil
 	}
 
@@ -1628,6 +1978,7 @@ func (c *core) syncMobileCloudHosts(ctx context.Context) (int, error) {
 		for _, peer := range accounts.DirectPeers() {
 			if peer.Membership.Hub.ID == dev.ID && bytes.Equal(peer.Membership.Hub.PublicKey, dev.PublicKey) {
 				peer.LANAddrs = dev.LANHints
+				peer.CloudAccountID = cfg.AccountID
 				if accounts.UpsertDirectPeer(peer) == nil {
 					hintsChanged = true
 				}
@@ -1657,14 +2008,15 @@ func (c *core) syncMobileCloudHosts(ctx context.Context) (int, error) {
 			hostPlatform = strings.TrimSpace(receipt.Host.Platform)
 		}
 		peerState := p.ClientState{
-			Direct:       true,
-			Membership:   receipt.Membership,
-			Key:          id.PrivateKey,
-			DirectGrant:  receipt.Grant,
-			LANAddr:      receipt.LANAddr,
-			LANAddrs:     dev.LANHints,
-			HostName:     hostName,
-			HostPlatform: hostPlatform,
+			Direct:         true,
+			CloudAccountID: cfg.AccountID,
+			Membership:     receipt.Membership,
+			Key:            id.PrivateKey,
+			DirectGrant:    receipt.Grant,
+			LANAddr:        receipt.LANAddr,
+			LANAddrs:       dev.LANHints,
+			HostName:       hostName,
+			HostPlatform:   hostPlatform,
 		}
 		if err := accounts.UpsertDirectPeer(peerState); err != nil {
 			continue
@@ -1684,11 +2036,58 @@ func (c *core) syncMobileCloudHosts(ctx context.Context) (int, error) {
 			go func(tok string) { _ = c.registerPushToken(tok, "") }(pref.Token)
 		}
 	}
-	if newlySynced > 0 || hintsChanged {
+	if newlySynced > 0 || hintsChanged || pruned {
 		c.lan.ClearDiscoveryBackoff()
 		c.emit("refresh", "")
 	}
 	return alreadyPaired + newlySynced, nil
+}
+
+// purgeCloudAccountPeers removes locally paired DirectPeers managed by
+// accountID that are absent from keepHostIDs (when keepHostIDs is nil, removes
+// all Cloud-managed peers for accountID), tearing down active realtime,
+// terminal, and port-forward sessions. Independent manually paired LAN/Relay
+// peers are preserved. When resetIdentityOnEmpty is true and no paired peers
+// remain afterwards, the standalone mobileIdentityKey is also deleted so
+// signing into a different Cloud account starts with a fresh device identity.
+func (c *core) purgeCloudAccountPeers(accountID string, keepHostIDs map[string]bool, resetIdentityOnEmpty bool) bool {
+	c.accountMu.Lock()
+	defer c.accountMu.Unlock()
+
+	accounts, err := c.accounts()
+	if err != nil {
+		if resetIdentityOnEmpty && errors.Is(err, errSecretNotFound) {
+			_ = c.secretDelete(mobileIdentityKey)
+		}
+		return false
+	}
+	standaloneRelayEnabled := c.loadMobileRelayConfig().Enabled
+	var toForget []p.ClientState
+	for _, peer := range accounts.DirectPeers() {
+		hostID := peer.Membership.Hub.ID
+		if keepHostIDs != nil && keepHostIDs[hostID] {
+			continue
+		}
+		managedByAccount := accountID != "" && peer.CloudAccountID == accountID
+		// Also clean up legacy Cloud-synced relay peers saved before CloudAccountID
+		// existed when signing out / deleting account / resetting root (keepHostIDs == nil).
+		legacyCloudPeer := keepHostIDs == nil && peer.CloudAccountID == "" && !standaloneRelayEnabled && p.IsRelayAddr(peer.LANAddr)
+		if managedByAccount || legacyCloudPeer {
+			toForget = append(toForget, peer)
+		}
+	}
+	removedAny := false
+	for _, peer := range toForget {
+		if removed, _ := c.forget(peer); removed {
+			removedAny = true
+		}
+	}
+	if resetIdentityOnEmpty {
+		if _, remErr := c.accounts(); errors.Is(remErr, errSecretNotFound) {
+			_ = c.secretDelete(mobileIdentityKey)
+		}
+	}
+	return removedAny
 }
 
 func (c *core) pairDirectViaRelay(ctx context.Context, accounts *multinode.Accounts, params p.DirectPairParams, deviceName string) error {

@@ -325,8 +325,6 @@ final class AppDatabase: Sendable {
         var composerDrafts: [String: ComposerDraft] = [:]
         var account: AccountInfo? = nil
         var devices: [DeviceInfo] = []
-        var hubReadCursors: [String: [String: Int64]] = [:]
-        var hubClearedCursors: [String: [String: Int64]] = [:]
         var indexByDevice: [String: [ArchiveRecord]] = [:]
         var outboxPendingCount: Int = 0
     }
@@ -358,8 +356,6 @@ final class AppDatabase: Sendable {
                                 "composer_drafts",
                                 "account",
                                 "devices",
-                                "hub_read_cursors",
-                                "hub_cleared_cursors",
                             ]
                             let placeholders = keys.map { _ in "?" }.joined(separator: ",")
                             let kvRows = try Row.fetchAll(
@@ -396,8 +392,6 @@ final class AppDatabase: Sendable {
                             snap.composerDrafts = decode("composer_drafts", as: [String: ComposerDraft].self) ?? [:]
                             snap.account = decode("account", as: AccountInfo.self)
                             snap.devices = decode("devices", as: [DeviceInfo].self) ?? []
-                            snap.hubReadCursors = decode("hub_read_cursors", as: [String: [String: Int64]].self) ?? [:]
-                            snap.hubClearedCursors = decode("hub_cleared_cursors", as: [String: [String: Int64]].self) ?? [:]
 
                             let hostIds = snap.devices.filter { $0.role != "controller" && !$0.revoked }.map(\.id)
                             if !hostIds.isEmpty {

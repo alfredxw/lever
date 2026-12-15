@@ -142,7 +142,7 @@ export function parseHtmlPreviewURL(
       url.origin !== origin ||
       url.username ||
       url.password ||
-      !/^\/api\/(?:(?:spaces\/[^/]+\/)?nodes\/[^/]+\/)?(?:(?:(?:runs|attachments)\/[^/]+|shared-conversations\/[^/]+\/[^/]+)\/preview|visualizations)$/.test(
+      !/^\/api\/(?:nodes\/[^/]+\/)?(?:(?:(?:runs|attachments)\/[^/]+|shared-conversations\/[^/]+\/[^/]+)\/preview|visualizations)$/.test(
         endpoint,
       )
     )
@@ -164,9 +164,7 @@ export function parseHtmlPreviewURL(
     const kind = url.searchParams.get("kind");
     if (
       (kind !== "html" && kind !== "visualization") ||
-      (/^\/api\/(?:(?:spaces\/[^/]+\/)?nodes\/[^/]+\/)?attachments\//.test(
-        endpoint,
-      ) &&
+      (/^\/api\/(?:nodes\/[^/]+\/)?attachments\//.test(endpoint) &&
         (kind !== "html" || /[\\/]/.test(path)))
     )
       return null;

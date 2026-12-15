@@ -26,10 +26,10 @@ App and site identities are never linked. `Store.DeviceID` (the Ed25519 remote p
   - If `<dataDir>/analytics.json` is corrupt on startup, telemetry fails closed and stays disabled without interrupting startup. If saving a preference fails, collection is fenced off in memory.
   - Instances that already have rows in `runs` when first initialized are tagged `cohort_origin="existing_instance"` with `first_app_version="unknown"` and do not emit `lever_app_first_active`.
 - **Source / dev builds (`cmd/lever`, `make desktop`, `--dev-origin`, `go test`)**: Always disabled (`available=false`). Attaching a `--dev-origin` to a running backend also calls `DisableAnalytics()`.
-- **Mobile (iOS & Android)**: No native analytics SDK is bundled. Runs and note edits triggered from paired mobile apps execute on the host and are counted on the host as `surface="remote_lan"` or `surface="remote_hub"`, governed by the host's toggle.
-- **Self-hosted Hub & headless Node (`cmd/lever-hub`, `lever serve`)**: Disabled by default; no outbound telemetry requests are sent.
+- **Mobile (iOS & Android)**: No native analytics SDK is bundled. Runs and note edits triggered from paired mobile apps execute on the host and are counted on the host as `surface="remote_lan"` or `surface="remote_cloud"`, governed by the host's toggle.
+- **Self-hosted Blind Relay & headless Node (`cmd/lever-relay`, `lever serve`)**: Disabled by default; no outbound telemetry requests are sent.
 - **Public website (`site/`)**: Uses `site/public/analytics.js` with zero third-party SDK, active only on `alfredxw.github.io`, honoring `navigator.doNotTrack === "1"` and skipping `navigator.webdriver === true`.
-- **CSP preserved**: Both host (`internal/httpapi/server.go`) and Hub (`internal/hub/http.go`) keep `connect-src 'self'`; all app telemetry exits through the Go backend.
+- **CSP preserved**: Host (`internal/httpapi/server.go`) keeps `connect-src 'self'`; all app telemetry exits through the Go backend.
 
 ## Privacy Boundaries & Model Sanitization
 
@@ -60,7 +60,7 @@ App and site identities are never linked. `Store.DeviceID` (the Ed25519 remote p
 | `lever_run_ended` | Run terminal status `interrupted`, `paused`, or `unknown` | Run fields, `outcome`, `duration_ms` |
 | `lever_app_activated` | First completed user core work per core feature (`chat`, `compare`, `works`) | `feature_name` |
 | `lever_core_active_day` | First completed user core work per core feature per UTC day | `feature_name` |
-| `lever_action_completed` | Discrete milestone action (`agent_created`, `topic_created`, `runtime_connected`, `worktree_created`, `native_session_resumed`, `device_paired_lan`, `device_paired_hub`, `automation_created`, `task_dispatched`, `plugin_installed`, `comparison_started`) | `feature_name`, `action` |
+| `lever_action_completed` | Discrete milestone action (`agent_created`, `topic_created`, `runtime_connected`, `worktree_created`, `native_session_resumed`, `device_paired_lan`, `device_paired_cloud`, `automation_created`, `task_dispatched`, `plugin_installed`, `comparison_started`) | `feature_name`, `action` |
 | `lever_settings_changed` | Preference changed (`theme`, `language`, `permission_preset`, `follow_up_behavior`) | `setting_name`, `value` |
 | `lever_app_error` | Allowlisted API 4xx/5xx (excluding 401 and cancelled), fixed frontend error kind, or recovered HTTP panic | `error_source`, `error_code`, `status_code`, `operation`, `feature_name` |
 

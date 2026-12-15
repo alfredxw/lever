@@ -130,7 +130,7 @@ struct PendingSend: Identifiable, Equatable {
 
 /// Central @Observable state store for Lever iOS:
 /// - Pre-computed & memoized O(1) feed, timeline, and drawer projections (120fps scrolling & gestures)
-/// - Paginated LAN/Hub chat & per-topic archive sync (prevents multi-hundred-MB chat timeouts)
+/// - Paginated LAN/Relay chat & per-topic archive sync (prevents multi-hundred-MB chat timeouts)
 /// - Bidirectional Desktop <-> Mobile read-state and cleared-state synchronization
 /// - Desktop-matched 5-kind avatar image disk cache & real session/run model projection
 /// - Configurable Desktop-active silent notification policy
@@ -573,9 +573,7 @@ final class LeverStore {
     @ObservationIgnored var savedScrollStateByKey: [String: SavedTimelineScrollState] = [:]
 
     // Bidirectional read-state, cleared-state, and Composer metadata (providers, favorites, skills)
-    var hubReadCursors: [String: [String: Int64]] = [:]
     var localReadCursors: [String: Int64] = [:]
-    var hubClearedCursors: [String: [String: Int64]] = [:]
     var localClearedCursors: [String: Int64] = [:] // >0 cleared up to seq; 0 explicitly restored
     var localClearedRestoreBase: [String: Int64] = [:] // server cleared seq observed when user explicitly restored (local == 0)
     var localTopicPinOverrides: [String: LocalPinOverride] = [:] // "\(deviceId):\(topicId)" -> optimistic / offline pin state
@@ -636,7 +634,7 @@ final class LeverStore {
             UserDefaults.standard.set(liveActivityMode != .off, forKey: "lever.lockScreenProgress")
             updateLiveActivity()
             if !isApplyingRemotePushSettings {
-                Task { await syncPushPreferencesToHub() }
+                Task { await syncPushPreferences() }
             }
         }
     }
@@ -645,7 +643,7 @@ final class LeverStore {
             guard oldValue != notifyRequests else { return }
             UserDefaults.standard.set(notifyRequests, forKey: "lever.notifyRequests")
             if !isApplyingRemotePushSettings {
-                Task { await syncPushPreferencesToHub() }
+                Task { await syncPushPreferences() }
             }
         }
     }
@@ -654,7 +652,7 @@ final class LeverStore {
             guard oldValue != notifyAlerts else { return }
             UserDefaults.standard.set(notifyAlerts, forKey: "lever.notifyAlerts")
             if !isApplyingRemotePushSettings {
-                Task { await syncPushPreferencesToHub() }
+                Task { await syncPushPreferences() }
             }
         }
     }
@@ -663,7 +661,7 @@ final class LeverStore {
             guard oldValue != notifyResults else { return }
             UserDefaults.standard.set(notifyResults, forKey: "lever.notifyResults")
             if !isApplyingRemotePushSettings {
-                Task { await syncPushPreferencesToHub() }
+                Task { await syncPushPreferences() }
             }
         }
     }
@@ -672,7 +670,7 @@ final class LeverStore {
             guard oldValue != notifyFailures else { return }
             UserDefaults.standard.set(notifyFailures, forKey: "lever.notifyFailures")
             if !isApplyingRemotePushSettings {
-                Task { await syncPushPreferencesToHub() }
+                Task { await syncPushPreferences() }
             }
         }
     }
@@ -681,7 +679,7 @@ final class LeverStore {
             guard oldValue != liveActivitySilence else { return }
             UserDefaults.standard.set(liveActivitySilence, forKey: "lever.liveActivitySilence")
             if !isApplyingRemotePushSettings {
-                Task { await syncPushPreferencesToHub() }
+                Task { await syncPushPreferences() }
             }
         }
     }
@@ -953,7 +951,6 @@ final class LeverStore {
 
     var isPaired: Bool { coreStatus.paired }
     var isDemoMode: Bool { coreStatus.demo == true }
-    var isDirectMode: Bool { coreStatus.direct == true }
 
     var activeSpace: SpaceInfo? {
         account?.spaces.first
@@ -984,11 +981,22 @@ final class LeverStore {
         if !isPaired { return L("未配对", "Not Paired") }
         if isDemoMode { return L("演示模式", "Demo Mode") }
         let hosts = hostDevices
-        let onlineCount = hosts.filter(\.online).count
-        if isDirectMode {
-            return onlineCount > 0 ? L("LAN 直连", "LAN Direct") : L("局域网未连接", "LAN Disconnected")
+        let onlineHosts = hosts.filter(\.online)
+        if onlineHosts.isEmpty {
+            return L("离线缓存", "Offline Cache")
         }
-        return onlineCount > 0 ? L("已同步", "Synced") : L("离线缓存", "Offline Cache")
+        let routes = Set(
+            onlineHosts
+                .compactMap { $0.route?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+        )
+        if routes.contains("relay") && !routes.contains("lan") {
+            return L("盲中继", "Blind Relay")
+        }
+        if routes.contains("lan") && !routes.contains("relay") {
+            return L("LAN 直连", "LAN Direct")
+        }
+        return L("已同步", "Synced")
     }
 
     // O(1) aliases to pre-computed feed state
@@ -1075,7 +1083,7 @@ final class LeverStore {
         let fetchedStatus = await statusTask
         coreStatus = fetchedStatus
 
-        // Kick off Hub/LAN WebSocket handshake and direct-peer metadata lookup immediately
+        // Kick off peer/relay WebSocket handshake and direct-peer metadata lookup immediately
         // while SQLite finishes opening and restoring the cached workspace.
         var autoPairLink: String? = nil
         #if DEBUG
@@ -1277,6 +1285,15 @@ final class LeverStore {
             return
         }
         let raw = url.absoluteString
+        if Self.isLegacyHubPairLink(raw) {
+            let msg = L(
+                "当前版本已下线 Lever Hub，请改用 Lever Cloud、独立盲中继或局域网直连配对",
+                "Lever Hub is no longer supported. Use Lever Cloud, Standalone Blind Relay, or LAN direct pairing instead."
+            )
+            errorMessage = msg
+            showBanner(msg)
+            return
+        }
         guard bridge.isValidPairLink(raw) else { return }
         if !isPaired {
             pendingPairLink = raw
@@ -1298,7 +1315,7 @@ final class LeverStore {
         } else {
             directScopeHost = nil
             let isCloudSpace = linkSpace == "cloud" || linkSpace.hasPrefix("cloud:")
-            if !linkSpace.isEmpty, linkSpace != "hub", !isCloudSpace, linkSpace != activeSpace?.id { return }
+            if !linkSpace.isEmpty, !isCloudSpace, linkSpace != activeSpace?.id { return }
         }
 
         if let tab = field("tab"), !tab.isEmpty {
@@ -1413,7 +1430,7 @@ final class LeverStore {
             pushRegistrationFailed = false
             try await bridge.registerPushToken(tokenHex)
             coreStatus = try await bridge.status()
-            await syncPushPreferencesToHub()
+            await syncPushPreferences()
             await refreshPushSettings()
             updateLiveActivity()
         } catch {
@@ -1465,6 +1482,9 @@ final class LeverStore {
                 if systemNotificationStatus == .authorized || systemNotificationStatus == .provisional {
                     UIApplication.shared.registerForRemoteNotifications()
                 }
+            } else {
+                await bridge.watch(false)
+                await resetWorkspaceState(clearDisk: true)
             }
         } catch {
             errorMessage = error.localizedDescription
@@ -1517,7 +1537,7 @@ final class LeverStore {
         let sessionRec = rawSessionId.flatMap { sid in
             initialIndex.first { $0.kind == "session" && $0.id == sid }
         }
-        // Both Hub and direct-LAN senders clear `sessionId` for main-chat notices and keep it
+        // Push senders clear `sessionId` for main-chat notices and keep it
         // only for topic notices, so brand-new topics route immediately without waiting on index sync.
         let initialTopicId: String? = {
             guard let rawSessionId else { return nil }
@@ -1562,7 +1582,7 @@ final class LeverStore {
             guard isPaired, revision == workspaceRevision else { return }
         }
 
-        let overrideSpace = notice.spaceId.isEmpty ? nil : "/api/spaces/\(notice.spaceId)"
+        let overrideSpace = "/api"
         activeChatKey = key
         activeTopicId = initialTopicId
         if let tid = initialTopicId {
@@ -1645,16 +1665,7 @@ final class LeverStore {
               let requestId = notice.requestId, !requestId.isEmpty else {
             return false
         }
-        let targetSpace: String
-        if !notice.spaceId.isEmpty {
-            targetSpace = "/api/spaces/\(notice.spaceId)"
-        } else if let current = spacePath {
-            targetSpace = current
-        } else if let resolved = try? await LeverBackgroundApproval.resolveSpacePath() {
-            targetSpace = resolved
-        } else {
-            return false
-        }
+        let targetSpace = "/api"
         let chatId = notice.chatId ?? ""
         let chatRec = mergedIndex(for: notice.deviceId).first { $0.kind == "chat" && $0.id == chatId }
         let optionId = allow ? notice.allowOptionId : notice.denyOptionId
@@ -1697,14 +1708,7 @@ final class LeverStore {
     ) async -> Bool {
         guard !deviceId.isEmpty, !requestId.isEmpty else { return false }
         bridge.start()
-        let targetSpace: String
-        if let current = spacePath {
-            targetSpace = current
-        } else if let resolved = try? await LeverBackgroundApproval.resolveSpacePath() {
-            targetSpace = resolved
-        } else {
-            return false
-        }
+        let targetSpace = "/api"
         let chatRec = mergedIndex(for: deviceId).first { $0.kind == "chat" && $0.id == chatId }
         let intent = CommandIntent(
             privateFlag: (chatRec?.isPrivate == true) ? true : nil,
@@ -1894,11 +1898,7 @@ final class LeverStore {
             await resetWorkspaceState()
             return
         }
-        var retained = Set(remaining.directPeerIds ?? [])
-        if let removed, remaining.direct != true {
-            retained.formUnion(devices.map(\.id))
-            retained.remove(removed)
-        }
+        let retained = Set(remaining.directPeerIds ?? [])
         db.retainDeviceScopes(retained)
         LeverPushPrefetchStore.retainDevices(retained)
         LeverPushReceiptStore.retainDevices(retained)
@@ -2033,9 +2033,7 @@ final class LeverStore {
         agentTopicsSnapshotCache.removeAll(keepingCapacity: true)
         runStepsByKey = [:]
         loadingRunStepsKeys = []
-        hubReadCursors = [:]
         localReadCursors = [:]
-        hubClearedCursors = [:]
         localClearedCursors = [:]
         localClearedRestoreBase = [:]
         pendingReadSyncByDevice.removeAll()
@@ -2202,10 +2200,10 @@ final class LeverStore {
 
     func setSilenceWhenDesktopActive(_ enabled: Bool) async {
         silenceWhenDesktopActive = enabled
-        await syncPushPreferencesToHub()
+        await syncPushPreferences()
     }
 
-    func syncPushPreferencesToHub() async {
+    func syncPushPreferences() async {
         guard isPaired else { return }
         let body = PushPreferencesRequest(
             silenceWhenDesktopActive: silenceWhenDesktopActive,

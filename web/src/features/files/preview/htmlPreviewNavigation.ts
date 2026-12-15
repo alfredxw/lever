@@ -21,9 +21,9 @@ export type StaticPreviewAnchor = {
 const windowsDrivePattern = /^[a-z]:/i;
 
 // Matches path-based static HTML preview URLs across isolated /p/{token}/
-// routes as well as legacy local, remote-node, and Hub prefixes.
+// routes as well as local and remote-node prefixes.
 const staticPreviewPathPattern =
-  /^(\/p\/[^/]+\/|\/api\/(?:spaces\/[^/]+\/)?(?:nodes\/[^/]+\/)?(?:(?:runs\/[^/]+|shared-conversations\/[^/]+\/[^/]+)\/preview\/(?:fs|viz)\/[^/]+|visualizations\/fs\/[^/]+|(?:agents|skills)\/[^/]+\/file-preview\/[^/]+|host-file-preview\/[^/]+|attachments\/[^/]+\/preview\/fs)\/)(.+)$/;
+  /^(\/p\/[^/]+\/|\/api\/(?:nodes\/[^/]+\/)?(?:(?:runs\/[^/]+|shared-conversations\/[^/]+\/[^/]+)\/preview\/(?:fs|viz)\/[^/]+|visualizations\/fs\/[^/]+|(?:agents|skills)\/[^/]+\/file-preview\/[^/]+|host-file-preview\/[^/]+|attachments\/[^/]+\/preview\/fs)\/)(.+)$/;
 
 const isolatedPreviewPrefixPattern = /^\/p\/[^/]+\/$/;
 

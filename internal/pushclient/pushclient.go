@@ -148,11 +148,18 @@ func ReadRelayKey(path string) (string, error) {
 
 // ValidActivitySpace permits only opaque non-sensitive routing tags across APNs/Relay.
 func ValidActivitySpace(space string) bool {
-	if space == "" || space == "hub" {
+	if space == "" || space == "cloud" {
 		return true
 	}
-	id, ok := strings.CutPrefix(space, "direct:")
-	if !ok || len(id) == 0 || len(id) > 64 {
+	var id string
+	if v, ok := strings.CutPrefix(space, "direct:"); ok {
+		id = v
+	} else if v, ok := strings.CutPrefix(space, "cloud:"); ok {
+		id = v
+	} else {
+		return false
+	}
+	if len(id) == 0 || len(id) > 64 {
 		return false
 	}
 	for i := 0; i < len(id); i++ {
@@ -411,6 +418,14 @@ func (d *Providers) SendNoticeWithLocale(ctx context.Context, platform, recipien
 			body = "Action required"
 		}
 		category = "LEVER_REQUEST"
+		interruption = "time-sensitive"
+	case "alert":
+		if zh {
+			body = "有新的提醒通知"
+		} else {
+			body = "New alert"
+		}
+		category = "LEVER_ALERT"
 		interruption = "time-sensitive"
 	case "failure":
 		if zh {

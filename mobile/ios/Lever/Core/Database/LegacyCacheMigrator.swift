@@ -9,7 +9,7 @@ enum LegacyCacheMigrator {
         let fm = FileManager.default
         guard fm.fileExists(atPath: directory.path) else { return }
         let files = try fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil).filter { $0.pathExtension == "json" }
-        let metadata = ["account","devices","read_cursors","cleared_cursors","hub_read_cursors","hub_cleared_cursors","providers_by_device","starred_models"]
+        let metadata = ["account","devices","read_cursors","cleared_cursors","providers_by_device","starred_models"]
         // A failed import keeps its original file. Only committed files may be removed.
         let imported = try pool.write { db in
             var consumed: [URL] = []

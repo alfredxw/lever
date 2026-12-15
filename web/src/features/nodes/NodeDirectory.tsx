@@ -13,7 +13,6 @@ const ROUTE_LONG_LABEL: Record<string, string> = {
   ssh: "SSH 直连",
   lan: "局域网直连",
   relay: "经中继连接",
-  hub: "经 Hub 连接",
 };
 
 const ACCESS_LABEL: Record<string, string> = {

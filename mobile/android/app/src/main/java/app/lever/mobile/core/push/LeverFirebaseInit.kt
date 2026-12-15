@@ -19,9 +19,9 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 /**
- * Supports pairing a single Lever APK with arbitrary self-hosted Lever Hubs
- * that each bring their own Firebase project credentials. Restores FirebaseApp
- * during process cold-start so background FCM delivery works even without an Activity.
+ * Supports pairing a single Lever APK with Lever Cloud or direct hosts that
+ * provide their own Firebase project credentials. Restores FirebaseApp during
+ * process cold-start so background FCM delivery works even without an Activity.
  */
 object LeverFirebaseManager {
     private const val PREFS_NAME = "lever-firebase"
@@ -83,7 +83,12 @@ object LeverFirebaseManager {
         val appCtx = context.applicationContext
         AppLocale.init(appCtx)
         if (FirebaseApp.getApps(appCtx).isEmpty()) {
-            check(restoreSaved(appCtx)) { L("Hub 尚未配置 Firebase 推送参数", "Firebase push settings are not configured on this Hub") }
+            check(restoreSaved(appCtx)) {
+                L(
+                    "尚未配置 Firebase 推送参数，请先登录 Lever Cloud 或在主机配置 push.json",
+                    "Firebase push settings are not configured. Sign in to Lever Cloud or configure push.json on your host.",
+                )
+            }
         }
         return suspendCancellableCoroutine { cont ->
             FirebaseMessaging.getInstance().token

@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"lever/internal/cloudclient"
 	"lever/internal/remote"
 )
 
@@ -113,7 +114,7 @@ func runRemoteRelay(args []string, dir string, in io.Reader, out, errOut io.Writ
 
 func runRemoteCloud(args []string, dir string, out, errOut io.Writer) error {
 	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
-		fmt.Fprintln(out, "lever remote cloud status|providers|login|verify|identities|link|unlink|register|reset-root|devices|rename|drain|endorse|approve-qr|join-invite|config|revoke|sync|logout|delete-account|checkout|portal [flags]")
+		fmt.Fprintln(out, "lever remote cloud status|profile|sessions|providers|login|verify|identities|link|unlink|register|reset-root|devices|rename|drain|endorse|approve-qr|join-invite|config|revoke|sync|logout|delete-account|checkout|portal [flags]")
 		return nil
 	}
 	sub := args[0]
@@ -127,6 +128,101 @@ func runRemoteCloud(args []string, dir string, out, errOut io.Writer) error {
 			return err
 		}
 		return manageRemote(dir, remote.Management{Action: "cloud_status"}, out)
+
+	case "profile":
+		fs := flag.NewFlagSet("remote cloud profile", flag.ContinueOnError)
+		fs.SetOutput(errOut)
+		fs.StringVar(&dir, "data-dir", dir, "Host data directory")
+		name := fs.String("name", "", "display name (1-40 characters)")
+		clearName := fs.Bool("clear-name", false, "clear custom display name and fall back to email prefix")
+		avatarKind := fs.String("avatar-kind", "", "avatar kind: monogram or emoji")
+		avatarColor := fs.String("avatar-color", "", "avatar palette color key")
+		avatarValue := fs.String("avatar-value", "", "avatar emoji value (when --avatar-kind emoji)")
+		clearAvatar := fs.Bool("clear-avatar", false, "reset avatar to default monogram")
+		if err := parseFlags(fs, args); err != nil {
+			return err
+		}
+		var cin remote.CloudManageInput
+		nameSet := false
+		fs.Visit(func(f *flag.Flag) {
+			if f.Name == "name" {
+				nameSet = true
+			}
+		})
+		if *clearName {
+			empty := ""
+			cin.DisplayName = &empty
+		} else if nameSet {
+			val := *name
+			cin.DisplayName = &val
+		}
+		if *clearAvatar {
+			cin.AvatarSet = true
+			cin.Avatar = nil
+		} else if strings.TrimSpace(*avatarKind) != "" || strings.TrimSpace(*avatarColor) != "" || strings.TrimSpace(*avatarValue) != "" {
+			kind := strings.TrimSpace(*avatarKind)
+			if kind == "" {
+				if strings.TrimSpace(*avatarValue) != "" {
+					kind = "emoji"
+				} else {
+					kind = "monogram"
+				}
+			}
+			cin.AvatarSet = true
+			cin.Avatar = &cloudclient.AccountAvatar{
+				Kind:  kind,
+				Color: strings.TrimSpace(*avatarColor),
+				Value: strings.TrimSpace(*avatarValue),
+			}
+		}
+		if cin.DisplayName == nil && !cin.AvatarSet {
+			return manageRemote(dir, remote.Management{Action: "cloud_status"}, out)
+		}
+		return manageRemote(dir, remote.Management{
+			Action: "cloud_update_profile",
+			Cloud:  &cin,
+		}, out)
+
+	case "sessions":
+		subAction := "list"
+		if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+			subAction = args[0]
+			args = args[1:]
+		}
+		switch subAction {
+		case "list":
+			fs := flag.NewFlagSet("remote cloud sessions list", flag.ContinueOnError)
+			fs.SetOutput(errOut)
+			fs.StringVar(&dir, "data-dir", dir, "Host data directory")
+			if err := parseFlags(fs, args); err != nil {
+				return err
+			}
+			return manageRemote(dir, remote.Management{Action: "cloud_sessions"}, out)
+		case "revoke":
+			fs := flag.NewFlagSet("remote cloud sessions revoke", flag.ContinueOnError)
+			fs.SetOutput(errOut)
+			fs.StringVar(&dir, "data-dir", dir, "Host data directory")
+			if err := parseFlags(fs, args); err != nil {
+				return err
+			}
+			if fs.NArg() != 1 {
+				return errors.New("usage: lever remote cloud sessions revoke SESSION_ID")
+			}
+			return manageRemote(dir, remote.Management{
+				Action: "cloud_revoke_session",
+				Cloud:  &remote.CloudManageInput{SessionID: strings.TrimSpace(fs.Arg(0))},
+			}, out)
+		case "revoke-others":
+			fs := flag.NewFlagSet("remote cloud sessions revoke-others", flag.ContinueOnError)
+			fs.SetOutput(errOut)
+			fs.StringVar(&dir, "data-dir", dir, "Host data directory")
+			if err := parseFlags(fs, args); err != nil {
+				return err
+			}
+			return manageRemote(dir, remote.Management{Action: "cloud_revoke_other_sessions"}, out)
+		default:
+			return fmt.Errorf("unknown remote cloud sessions subcommand %q (expected list|revoke|revoke-others)", subAction)
+		}
 
 	case "providers":
 		fs := flag.NewFlagSet("remote cloud providers", flag.ContinueOnError)

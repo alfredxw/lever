@@ -14,11 +14,14 @@ import {
   Bell,
   Check,
   Copy,
+  ExternalLink,
   Flame,
   Laptop,
   Lock,
   LogOut,
+  Mail,
   Monitor,
+  Pencil,
   Radio,
   RefreshCw,
   ShieldCheck,
@@ -26,6 +29,7 @@ import {
   Trash2,
 } from "lucide-react";
 import App, {
+  type HubNavigateTarget,
   type HubPrimaryPage,
   type HubWorkbenchHost,
 } from "@/App";
@@ -67,12 +71,26 @@ import {
 } from "@/components/workbench/PrimaryNavigation";
 import { NavigationSplitFooter } from "@/components/workbench/NavigationSplitFooter";
 import { SecondarySidebar } from "@/components/workbench/SecondarySidebar";
+import { AccountAvatar } from "@/features/cloud/AccountAvatar";
 import {
+  ChangeEmailDialog,
+  DeleteAccountDialog,
+  EditProfileDialog,
+  StepUpReauthDialog,
+} from "@/features/cloud/AccountDialogs";
+import {
+  accountDisplayName,
+  accountInitial as resolveAccountInitial,
+  canShowCloudBillingPortal,
+  canShowCloudUpgrade,
   cloudUsagePercent,
   cloudUsedBytes,
-  emailHandle,
   emailInitial,
   formatCloudBytes,
+  formatSessionLabel,
+  isCustomDisplayName,
+  isReauthRequiredError,
+  type CloudAccountAvatar,
   type CloudVisualState,
 } from "@/features/cloud/cloudStatusModel";
 import {
@@ -88,8 +106,7 @@ import {
   SettingsRow,
 } from "@/features/settings/SettingsControls";
 import { useTheme, type Theme } from "@/hooks/useTheme";
-import { isWebPushSupported } from "@/hub/webPush";
-import { HubNavIcon, LeverMark } from "@/hub/ui";
+import { CloudNavIcon, LeverMark } from "./CloudNavIcons";
 import i18n, {
   changeLanguage,
   languages,
@@ -99,6 +116,10 @@ import { copyTextToClipboard } from "@/lib/clipboard";
 import { cn } from "@/lib/utils";
 import {
   CloudAPIError,
+  confirmCloudEmailChange,
+  createCloudBillingPortal,
+  createCloudCheckout,
+  deleteCloudAccount,
   exchangeOAuthCode,
   generatePKCE,
   getAuthProviders,
@@ -115,12 +136,17 @@ import {
   registerWebEphemeralDevice,
   revokeCloudDevice,
   revokeCloudSession,
+  revokeOtherCloudSessions,
+  startCloudEmailChange,
+  startCloudReauthEmail,
   startEmailOTP,
   startOAuthLogin,
   startWebQRLogin,
   testCloudWebPush,
   unlinkAuthIdentity,
   updateCloudDevice,
+  updateCloudProfile,
+  verifyCloudReauthEmail,
   verifyEmailOTP,
   type CloudAccount,
   type CloudAuthProviderInfo,
@@ -138,9 +164,18 @@ import {
   clearCloudPushSealKeys,
   disableCloudBrowserWebPush,
   enableCloudBrowserWebPush,
+  isWebPushSupported,
   syncCloudPushKeyToHost,
   updateCloudBrowserWebPushPrefs,
 } from "./webPush";
+import {
+  buildCloudSectionUrl,
+  cloudPageToSection,
+  parseCloudLocation,
+  parsePushNavigateMessage,
+  type CloudDeepLinkTarget,
+  type CloudRouteSection,
+} from "./cloudRouting";
 import {
   b64Decode,
   b64urlDecode,
@@ -235,7 +270,8 @@ function initialControlPlaneUrl(): string {
 
 function loadPersistedSession(): PersistedWebSession | null {
   try {
-    const raw = sessionStorage.getItem(STORAGE_KEY) || localStorage.getItem(STORAGE_KEY);
+    sessionStorage.removeItem(STORAGE_KEY);
+    const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return null;
     return JSON.parse(raw) as PersistedWebSession;
   } catch {
@@ -247,8 +283,11 @@ function savePersistedSession(data: PersistedWebSession) {
   try {
     sessionStorage.removeItem(STORAGE_KEY);
     localStorage.removeItem(STORAGE_KEY);
-    const target = data.ephemeral ? sessionStorage : localStorage;
-    target.setItem(STORAGE_KEY, JSON.stringify(data));
+    // Ephemeral ("clear keys on tab close") strictly keeps keys & tokens in JS memory only.
+    if (data.ephemeral) {
+      return;
+    }
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
   } catch {
     /* private mode quota fallback */
   }
@@ -277,12 +316,12 @@ function formatBytes(bytes: number): string {
 
 function decodePubKeyFlexible(raw: string): Uint8Array<ArrayBuffer> {
   const s = raw.trim();
-  if (!s) throw new Error("请输入目标主机 Ed25519 公钥");
+  if (!s) throw new Error(i18n.t("cloudWeb.errorHostPubRequired"));
   const bytes = s.includes("-") || s.includes("_") || !s.includes("=")
     ? b64urlDecode(s)
     : b64Decode(s);
   if (bytes.byteLength !== 32) {
-    throw new Error("目标主机公钥长度无效（应为 32 字节 Ed25519 公钥）");
+    throw new Error(i18n.t("cloudWeb.errorHostPubInvalid"));
   }
   return bytes;
 }
@@ -308,6 +347,7 @@ function parsePairLinkIntoFields(raw: string): {
 }
 
 export function CloudWorkbenchApp() {
+  const { t } = useTranslation();
   const { theme, setTheme } = useTheme();
   const [stored, setStored] = useState<PersistedWebSession | null>(() => loadPersistedSession());
   const [identity, setIdentity] = useState<BrowserEd25519Identity | null>(null);
@@ -350,29 +390,42 @@ export function CloudWorkbenchApp() {
     [],
   );
 
-  const handleBurnLogout = useCallback(async () => {
-    const cur = stored;
-    bindMobileNodeRequests(undefined);
-    bindNodeBlobFetcher(undefined);
-    setApiWebSocketFactory(undefined);
-    setRealtimeWebSocketFactory(null);
-    clearPersistedSession();
-    setStored(null);
-    setIdentity(null);
-    if (cur?.mode === "cloud") {
-      try {
-        await revokeCloudDevice(cur.controlPlaneUrl, cur.session.accessToken, cur.identity.deviceId);
-      } catch {
-        /* best-effort revoke */
+  const handleBurnLogout = useCallback(
+    async (opts?: { reason?: "expired" }) => {
+      const cur = stored;
+      const curIdentity = identity;
+      bindMobileNodeRequests(undefined);
+      bindNodeBlobFetcher(undefined);
+      setApiWebSocketFactory(undefined);
+      setRealtimeWebSocketFactory(null);
+      clearPersistedSession();
+      setStored(null);
+      setIdentity(null);
+      if (cur?.mode === "cloud" && opts?.reason !== "expired") {
+        try {
+          await revokeCloudDevice(
+            cur.controlPlaneUrl,
+            cur.session.accessToken,
+            cur.identity.deviceId,
+            curIdentity ?? undefined,
+          );
+        } catch {
+          /* best-effort revoke */
+        }
+        try {
+          await logoutCloud(cur.controlPlaneUrl, cur.session.accessToken);
+        } catch {
+          /* best-effort logout */
+        }
       }
-      try {
-        await logoutCloud(cur.controlPlaneUrl, cur.session.accessToken);
-      } catch {
-        /* best-effort logout */
-      }
-    }
-    toast.success("已退出并彻底清除本浏览器临时密钥");
-  }, [stored]);
+      toast.success(
+        opts?.reason === "expired"
+          ? t("cloudWeb.sessionExpiredToast")
+          : t("cloudWeb.loggedOutBurnToast"),
+      );
+    },
+    [stored, identity, t],
+  );
 
   const handleUpdatePersisted = useCallback((next: PersistedWebSession) => {
     savePersistedSession(next);
@@ -382,7 +435,7 @@ export function CloudWorkbenchApp() {
   if (restoring) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-(--canvas-background) text-sm text-muted-foreground">
-        正在恢复加密会话…
+        {t("cloudWeb.restoringSession")}
       </div>
     );
   }
@@ -415,6 +468,7 @@ function CloudLoginView({
     identity: BrowserEd25519Identity,
   ) => void;
 }) {
+  const { t } = useTranslation();
   const [tab, setTab] = useState<LoginTab>("qr");
   const [ephemeral, setEphemeral] = useState(true);
   const [controlPlaneUrl, setControlPlaneUrl] = useState(initialControlPlaneUrl);
@@ -561,7 +615,7 @@ function CloudLoginView({
       return;
     }
     if (!pending?.verifier) {
-      setError("登录状态已失效，请重新发起授权登录");
+      setError(t("cloudWeb.oauthStateExpired"));
       return;
     }
 
@@ -574,7 +628,7 @@ function CloudLoginView({
         const res = await exchangeOAuthCode(cp, oauthCode, pending.verifier);
         if (cancelled) return;
         if (!res.account || !res.session) {
-          throw new Error(res.error || "授权响应缺少账号或会话信息");
+          throw new Error(res.error || t("cloudWeb.oauthMissingSession"));
         }
         const id = await generateBrowserIdentity();
         await registerWebEphemeralDevice(
@@ -613,7 +667,7 @@ function CloudLoginView({
     return () => {
       cancelled = true;
     };
-  }, [controlPlaneUrl, deviceName, onAuthenticated]);
+  }, [controlPlaneUrl, deviceName, onAuthenticated, t]);
 
   const handleStartOAuth = async (provider: string) => {
     setError("");
@@ -651,7 +705,7 @@ function CloudLoginView({
     try {
       await startEmailOTP(controlPlaneUrl, email.trim());
       setOtpSent(true);
-      toast.success("验证码已发送到邮箱");
+      toast.success(t("cloudNav.otpSentToast"));
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -706,10 +760,10 @@ function CloudLoginView({
     try {
       const ep = normalizeOrigin(relayEndpoint);
       if (!ep || !relaySecret.trim()) {
-        throw new Error("请填写独立盲中继地址与访问密钥");
+        throw new Error(t("cloudWeb.errorRelayRequired"));
       }
       if (!hostId.trim() || !hostPub.trim() || !pairCode.trim()) {
-        throw new Error("请粘贴电脑端配对链接，或填写目标主机 ID、公钥与一次性配对码");
+        throw new Error(t("cloudWeb.errorRelayTargetRequired"));
       }
       const pubBytes = decodePubKeyFlexible(hostPub);
       const id = await generateBrowserIdentity();
@@ -746,7 +800,7 @@ function CloudLoginView({
           </div>
           <h1 className="text-[20px] font-semibold tracking-tight">Lever Web</h1>
           <p className="mt-1 text-xs text-muted-foreground">
-            零知识端到端加密工作台 · 陌生电脑免装客户端即开即用
+            {t("cloudWeb.loginSubtitle")}
           </p>
         </div>
 
@@ -764,13 +818,15 @@ function CloudLoginView({
           className="mb-5 w-full"
         >
           <ToggleGroupItem value="qr" className="flex-1">
-            扫码临时登录
+            {t("cloudWeb.tabQr")}
           </ToggleGroupItem>
           <ToggleGroupItem value="email" className="flex-1">
-            {oauthProviders.length > 0 ? "账号登录" : "邮箱验证码"}
+            {oauthProviders.length > 0
+              ? t("cloudWeb.tabAccount")
+              : t("cloudAccount.emailProviderLabel")}
           </ToggleGroupItem>
           <ToggleGroupItem value="relay" className="flex-1">
-            自部署盲中继
+            {t("cloudWeb.tabRelay")}
           </ToggleGroupItem>
         </ToggleGroup>
 
@@ -784,7 +840,9 @@ function CloudLoginView({
           <div className="flex flex-col items-center gap-4">
             <div className="relative flex size-[216px] items-center justify-center rounded-xl border border-(--surface-border) bg-white p-3">
               {qrLoading ? (
-                <span className="text-xs text-neutral-500">正在生成加密二维码…</span>
+                <span className="text-xs text-neutral-500">
+                  {t("cloudWeb.qrGenerating")}
+                </span>
               ) : qrChallenge && qrRemainingSec > 0 ? (
                 <QRCodeSVG
                   value={qrChallenge.qrLink}
@@ -795,21 +853,23 @@ function CloudLoginView({
                 />
               ) : (
                 <div className="flex flex-col items-center gap-2 text-center">
-                  <span className="text-xs text-neutral-600">二维码已过期</span>
+                  <span className="text-xs text-neutral-600">
+                    {t("cloudWeb.qrExpired")}
+                  </span>
                   <Button size="sm" variant="outline" onClick={() => void startFreshQR()}>
                     <RefreshCw data-icon="inline-start" />
-                    刷新二维码
+                    {t("cloudWeb.qrRefresh")}
                   </Button>
                 </div>
               )}
             </div>
 
             <div className="text-center text-xs leading-relaxed text-muted-foreground">
-              <p>使用已登录的手机 Lever「扫码」或桌面端「Lever Cloud」批准登录</p>
+              <p>{t("cloudWeb.qrInstructions")}</p>
               <p className="mt-0.5 tabular-nums">
                 {qrChallenge && qrRemainingSec > 0
-                  ? `等待批准 · 有效期 ${mm}:${ss} · 批准后 7 天自动失效`
-                  : "无需在本机输入密码或打开邮箱"}
+                  ? t("cloudWeb.qrCountdown", { mm, ss })
+                  : t("cloudWeb.qrNoPasswordHint")}
               </p>
             </div>
 
@@ -824,7 +884,7 @@ function CloudLoginView({
                   if (!qrChallenge) return;
                   await copyTextToClipboard(qrChallenge.qrLink);
                   setCopiedLink(true);
-                  toast.success("已复制临时授权链接，可粘贴到桌面端批准");
+                  toast.success(t("cloudWeb.qrLinkCopiedToast"));
                   setTimeout(() => setCopiedLink(false), 2000);
                 }}
               >
@@ -833,7 +893,7 @@ function CloudLoginView({
                 ) : (
                   <Copy data-icon="inline-start" />
                 )}
-                复制授权链接
+                {t("cloudWeb.qrCopyLink")}
               </Button>
               <Button
                 type="button"
@@ -843,7 +903,7 @@ function CloudLoginView({
                 onClick={() => void startFreshQR()}
               >
                 <RefreshCw data-icon="inline-start" />
-                刷新
+                {t("cloudWeb.refresh")}
               </Button>
             </div>
           </div>
@@ -862,19 +922,21 @@ function CloudLoginView({
                 />
                 {oauthBusyProvider && (
                   <p className="text-center text-xs text-muted-foreground">
-                    正在完成 {oauthProviderLabel(oauthBusyProvider)} 登录…
+                    {t("cloudWeb.oauthCompleting", {
+                      provider: oauthProviderLabel(oauthBusyProvider),
+                    })}
                   </p>
                 )}
                 <div className="flex items-center gap-3 text-[11.5px] text-muted-foreground">
                   <span className="h-px flex-1 bg-border" />
-                  <span>或使用邮箱验证码</span>
+                  <span>{t("cloudWeb.orUseEmailCode")}</span>
                   <span className="h-px flex-1 bg-border" />
                 </div>
               </>
             )}
             <Input
               type="email"
-              placeholder="输入 Lever Cloud 邮箱地址"
+              placeholder={t("cloudWeb.emailPlaceholder")}
               value={email}
               onChange={(e) => setEmail(e.target.value)}
               disabled={busy}
@@ -885,13 +947,13 @@ function CloudLoginView({
                 disabled={!email.trim() || busy}
                 onClick={() => void handleSendOtp()}
               >
-                {busy ? "发送中…" : "发送 6 位验证码"}
+                {busy ? t("cloudNav.sendingCode") : t("cloudWeb.sendOtpButton")}
               </Button>
             ) : (
               <>
                 <Input
                   inputMode="numeric"
-                  placeholder="输入 6 位邮箱验证码"
+                  placeholder={t("cloudWeb.otpInputPlaceholder")}
                   value={otpCode}
                   onChange={(e) => setOtpCode(e.target.value)}
                   disabled={busy}
@@ -904,7 +966,7 @@ function CloudLoginView({
                     disabled={otpCode.trim().length < 6 || busy}
                     onClick={() => void handleVerifyOtp()}
                   >
-                    {busy ? "验证中…" : "验证并登录"}
+                    {busy ? t("cloudNav.verifying") : t("cloudWeb.verifyAndSignIn")}
                   </Button>
                   <Button
                     type="button"
@@ -912,13 +974,13 @@ function CloudLoginView({
                     disabled={busy}
                     onClick={() => void handleSendOtp()}
                   >
-                    重发
+                    {t("cloudNav.resend")}
                   </Button>
                 </div>
               </>
             )}
             <p className="text-xs leading-relaxed text-muted-foreground">
-              登录后需在已有手机或电脑端点击一次「背书」，以签发 7 天临时端到端访问权限。
+              {t("cloudWeb.emailEndorseHint")}
             </p>
           </div>
         )}
@@ -926,7 +988,7 @@ function CloudLoginView({
         {tab === "relay" && (
           <div className="flex flex-col gap-2.5">
             <Input
-              placeholder="盲中继地址，如 https://relay.example.com"
+              placeholder={t("cloudWeb.relayEndpointPlaceholder")}
               value={relayEndpoint}
               onChange={(e) => setRelayEndpoint(e.target.value)}
               disabled={busy}
@@ -934,14 +996,14 @@ function CloudLoginView({
             />
             <Input
               type="password"
-              placeholder="独立盲中继访问密钥（LEVER_RELAY_SECRET）"
+              placeholder={t("cloudWeb.relaySecretPlaceholder")}
               value={relaySecret}
               onChange={(e) => setRelaySecret(e.target.value)}
               disabled={busy}
               className="font-mono text-xs"
             />
             <Input
-              placeholder="粘贴电脑端配对链接（自动填充下方三项）"
+              placeholder={t("cloudWeb.relayPairLinkPlaceholder")}
               value={pairLink}
               onChange={(e) => {
                 const val = e.target.value;
@@ -958,14 +1020,14 @@ function CloudLoginView({
             />
             <div className="grid grid-cols-2 gap-2">
               <Input
-                placeholder="目标主机 ID"
+                placeholder={t("cloudWeb.relayHostIdPlaceholder")}
                 value={hostId}
                 onChange={(e) => setHostId(e.target.value)}
                 disabled={busy}
                 className="font-mono text-xs"
               />
               <Input
-                placeholder="一次性配对码"
+                placeholder={t("cloudWeb.relayPairCodePlaceholder")}
                 value={pairCode}
                 onChange={(e) => setPairCode(e.target.value)}
                 disabled={busy}
@@ -973,7 +1035,7 @@ function CloudLoginView({
               />
             </div>
             <Input
-              placeholder="目标主机 Ed25519 公钥（Base64 / Base64URL）"
+              placeholder={t("cloudWeb.relayHostPubPlaceholder")}
               value={hostPub}
               onChange={(e) => setHostPub(e.target.value)}
               disabled={busy}
@@ -984,16 +1046,20 @@ function CloudLoginView({
               disabled={busy || !relayEndpoint.trim() || !relaySecret.trim() || !hostId.trim()}
               onClick={() => void handleStandaloneConnect()}
             >
-              {busy ? "建立加密通道中…" : "建立端到端加密连接"}
+              {busy ? t("cloudWeb.relayConnecting") : t("cloudWeb.relayConnectButton")}
             </Button>
           </div>
         )}
 
         <div className="mt-5 flex items-center justify-between border-t border-(--surface-border) pt-4">
           <div className="pr-3">
-            <div className="text-[13px] font-medium">关闭标签页即清除密钥</div>
+            <div className="text-[13px] font-medium">
+              {t("cloudWeb.ephemeralTitle")}
+            </div>
             <div className="text-[11.5px] text-muted-foreground">
-              {ephemeral ? "仅保存在本次标签页内存，适合陌生电脑" : "本机免登录保留最多 7 天"}
+              {ephemeral
+                ? t("cloudWeb.ephemeralOnDesc")
+                : t("cloudWeb.ephemeralOffDesc")}
             </div>
           </div>
           <Switch checked={ephemeral} onCheckedChange={setEphemeral} />
@@ -1006,7 +1072,9 @@ function CloudLoginView({
               className="self-start text-[11.5px] text-muted-foreground transition-colors hover:text-foreground"
               onClick={() => setShowAdvanced((v) => !v)}
             >
-              {showAdvanced ? "收起控制面地址" : "自定义 Lever Cloud 控制面地址"}
+              {showAdvanced
+                ? t("cloudWeb.hideControlPlane")
+                : t("cloudWeb.customControlPlane")}
             </button>
             {showAdvanced && (
               <div className="flex items-center gap-2">
@@ -1018,7 +1086,7 @@ function CloudLoginView({
                 />
                 {tab === "qr" && (
                   <Button size="sm" variant="outline" onClick={() => void startFreshQR()}>
-                    应用
+                    {t("cloudWeb.apply")}
                   </Button>
                 )}
               </div>
@@ -1029,7 +1097,7 @@ function CloudLoginView({
 
       <div className="mt-4 flex items-center gap-1.5 text-[11.5px] text-muted-foreground">
         <Lock className="size-3.5" aria-hidden="true" />
-        <span>WebCrypto P-256 ECDH + AES-256-GCM + Ed25519 主机公钥钉扎</span>
+        <span>{t("cloudWeb.cryptoFootnote")}</span>
       </div>
     </div>
   );
@@ -1064,23 +1132,177 @@ function AuthenticatedCloudWorkbench({
   theme: Theme;
   onThemeChange: (next: Theme) => void;
   onUpdatePersisted: (next: PersistedWebSession) => void;
-  onBurnLogout: () => Promise<void>;
+  onBurnLogout: (opts?: { reason?: "expired" }) => Promise<void>;
 }) {
   const qc = useQueryClient();
   const { t } = useTranslation();
   const { preferences, updatePreferences } = usePreferences();
   const languagePreference = useLanguagePreference();
-  const [section, setSection] = useState<HubPrimaryPage>("agents");
+  const initialRoute = useMemo(
+    () =>
+      typeof window !== "undefined"
+        ? parseCloudLocation(window.location)
+        : {
+            section: "agents" as const,
+            page: "agents" as const,
+            hasDeepLinkQuery: false,
+          },
+    [],
+  );
+  const [section, setSectionState] = useState<HubPrimaryPage>(initialRoute.page);
+  const inboxOpenRef = useRef(initialRoute.section === "inbox");
+  const navKeyRef = useRef(0);
+  const [navigateTarget, setNavigateTarget] = useState<
+    HubNavigateTarget | undefined
+  >(() =>
+    initialRoute.target
+      ? { ...initialRoute.target, key: ++navKeyRef.current }
+      : undefined,
+  );
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
   const [tunnels, setTunnels] = useState<Record<string, CloudTunnelEntry>>({});
-  const [manualHostIds, setManualHostIds] = useState<string[]>([]);
+  const [manualHostIds, setManualHostIds] = useState<string[]>(() =>
+    initialRoute.target?.hostId ? [initialRoute.target.hostId] : [],
+  );
+
+  const syncUrlSection = useCallback(
+    (
+      nextRouteSection: CloudRouteSection,
+      mode: "push" | "replace" = "push",
+    ) => {
+      if (typeof window === "undefined") return;
+      const nextUrl = buildCloudSectionUrl(nextRouteSection, window.location);
+      const currentUrl = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+      if (currentUrl === nextUrl) return;
+      if (mode === "replace") {
+        window.history.replaceState(null, "", nextUrl);
+      } else {
+        window.history.pushState(null, "", nextUrl);
+      }
+    },
+    [],
+  );
+
+  const setSection = useCallback(
+    (next: HubPrimaryPage) => {
+      const closingInbox = next === "agents" && inboxOpenRef.current;
+      if (next !== "agents" || closingInbox) {
+        inboxOpenRef.current = false;
+      }
+      setSectionState(next);
+      syncUrlSection(cloudPageToSection(next, false), "push");
+      if (closingInbox) {
+        setNavigateTarget({ closeInbox: true, key: ++navKeyRef.current });
+      }
+    },
+    [syncUrlSection],
+  );
+
+  const handleInboxChange = useCallback(
+    (open: boolean) => {
+      inboxOpenRef.current = open;
+      if (section === "agents") {
+        syncUrlSection(open ? "inbox" : "agents", "push");
+      }
+    },
+    [section, syncUrlSection],
+  );
+
+  const applyDeepLink = useCallback(
+    (
+      nextPage: HubPrimaryPage,
+      nextRouteSection: CloudRouteSection,
+      target?: CloudDeepLinkTarget,
+      opts?: { syncHash?: "push" | "replace" | "none" },
+    ) => {
+      setSectionState(nextPage);
+      if (target?.hostId) {
+        const targetHostId = target.hostId;
+        setManualHostIds((prev) =>
+          prev.includes(targetHostId) ? prev : [...prev, targetHostId],
+        );
+      }
+      if (target) {
+        inboxOpenRef.current = Boolean(target.openInbox);
+        setNavigateTarget({ ...target, key: ++navKeyRef.current });
+      } else if (nextRouteSection !== "inbox" && inboxOpenRef.current) {
+        inboxOpenRef.current = false;
+        setNavigateTarget({ closeInbox: true, key: ++navKeyRef.current });
+      }
+      if (opts?.syncHash && opts.syncHash !== "none") {
+        syncUrlSection(nextRouteSection, opts.syncHash);
+      }
+    },
+    [syncUrlSection],
+  );
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    if (!window.location.hash && !initialRoute.hasDeepLinkQuery) {
+      syncUrlSection(initialRoute.section, "replace");
+    }
+  }, [initialRoute, syncUrlSection]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onLocationChange = () => {
+      const parsed = parseCloudLocation(window.location);
+      applyDeepLink(parsed.page, parsed.section, parsed.target, {
+        syncHash: "none",
+      });
+    };
+    window.addEventListener("popstate", onLocationChange);
+    window.addEventListener("hashchange", onLocationChange);
+    return () => {
+      window.removeEventListener("popstate", onLocationChange);
+      window.removeEventListener("hashchange", onLocationChange);
+    };
+  }, [applyDeepLink]);
+
+  useEffect(() => {
+    if (typeof navigator === "undefined" || !("serviceWorker" in navigator)) {
+      return;
+    }
+    const onSwMessage = (event: MessageEvent) => {
+      const parsed = parsePushNavigateMessage(
+        event.data,
+        typeof window !== "undefined" ? window.location.origin : undefined,
+      );
+      if (!parsed) return;
+      applyDeepLink(parsed.page, parsed.section, parsed.target, {
+        syncHash: "push",
+      });
+    };
+    navigator.serviceWorker.addEventListener("message", onSwMessage);
+    return () => {
+      navigator.serviceWorker.removeEventListener("message", onSwMessage);
+    };
+  }, [applyDeepLink]);
+
+  const handleNavigateHandled = useCallback(
+    (key: number) => {
+      setNavigateTarget((prev) => (prev?.key === key ? undefined : prev));
+      if (typeof window !== "undefined") {
+        const current = parseCloudLocation(window.location);
+        if (current.hasDeepLinkQuery) {
+          syncUrlSection(current.section, "replace");
+        }
+      }
+    },
+    [syncUrlSection],
+  );
   const [editingDeviceId, setEditingDeviceId] = useState<string | undefined>();
   const [confirmRevokeDeviceId, setConfirmRevokeDeviceId] = useState<
     string | undefined
   >();
   const [deviceBusyId, setDeviceBusyId] = useState<string | undefined>();
   const [webPushBusy, setWebPushBusy] = useState(false);
+  const [editProfileOpen, setEditProfileOpen] = useState(false);
+  const [changeEmailOpen, setChangeEmailOpen] = useState(false);
+  const [deleteAccountOpen, setDeleteAccountOpen] = useState(false);
+  const [reauthOpen, setReauthOpen] = useState(false);
+  const pendingReauthRetryRef = useRef<(() => Promise<void>) | null>(null);
   const syncedPushHostsRef = useRef<Map<string, string>>(new Map());
 
   const routerRef = useRef<WebE2EERouter | null>(null);
@@ -1094,11 +1316,24 @@ function AuthenticatedCloudWorkbench({
   const persistedRef = useRef(persisted);
   persistedRef.current = persisted;
   const inflightRefreshRef = useRef<Promise<string> | null>(null);
+  const expiredHandledRef = useRef(false);
   const endorsementCacheRef = useRef<{
     fingerprint: string;
     verifiedIds: Set<string>;
   } | null>(null);
   const prevVerifiedHostsRef = useRef<CloudDevice[]>([]);
+
+  const handleSessionExpired = useCallback(() => {
+    if (expiredHandledRef.current) return;
+    expiredHandledRef.current = true;
+    for (const [, entry] of sessionsRef.current.entries()) {
+      entry.session.dispose();
+    }
+    routerRef.current?.clear();
+    sessionsRef.current.clear();
+    hostRuntimesRef.current.clear();
+    void onBurnLogout({ reason: "expired" });
+  }, [onBurnLogout]);
 
   // Token auto-refresh helper for Cloud mode with singleflight deduplication so
   // N concurrent host handshakes never race on single-use refresh tokens.
@@ -1119,48 +1354,76 @@ function AuthenticatedCloudWorkbench({
       if (Number.isFinite(latestExpMs) && latestExpMs - Date.now() > 60_000) {
         return latest.session.accessToken;
       }
-      const refreshed = await refreshCloudSession(
-        latest.controlPlaneUrl,
-        latest.session.refreshToken,
-      );
-      const updated: PersistedCloudSession = {
-        ...latest,
-        account: refreshed.account,
-        session: refreshed.session,
-      };
-      persistedRef.current = updated;
-      onUpdatePersisted(updated);
-      return refreshed.session.accessToken;
+      try {
+        const refreshed = await refreshCloudSession(
+          latest.controlPlaneUrl,
+          latest.session.refreshToken,
+        );
+        const updated: PersistedCloudSession = {
+          ...latest,
+          account: refreshed.account,
+          session: refreshed.session,
+        };
+        persistedRef.current = updated;
+        onUpdatePersisted(updated);
+        return refreshed.session.accessToken;
+      } catch (err) {
+        if (err instanceof CloudAPIError && err.status === 401) {
+          handleSessionExpired();
+        }
+        throw err;
+      }
     })().finally(() => {
       inflightRefreshRef.current = null;
     });
     inflightRefreshRef.current = refreshPromise;
     return refreshPromise;
-  }, [onUpdatePersisted]);
+  }, [onUpdatePersisted, handleSessionExpired]);
 
-  // Refresh subscription & relay quota only when Settings is open (already populated on login).
+  // Refresh profile, subscription & relay quota and persist cross-device profile updates.
   const cloudMeQuery = useQuery({
     queryKey: [
       "cloud-web:me",
       persisted.mode === "cloud" ? persisted.account.id : "none",
     ],
-    enabled: persisted.mode === "cloud" && section === "settings",
+    enabled: persisted.mode === "cloud",
     staleTime: 60_000,
     queryFn: async () => {
       const cur = persistedRef.current;
       if (cur.mode !== "cloud") return null;
       const token = await getValidAccessToken();
       const me = await getCloudMe(cur.controlPlaneUrl, token);
-      if (
-        me.entitlements &&
-        JSON.stringify(me.entitlements) !== JSON.stringify(cur.entitlements)
-      ) {
-        onUpdatePersisted({ ...persistedRef.current as PersistedCloudSession, entitlements: me.entitlements });
+      const latest = persistedRef.current;
+      if (latest.mode === "cloud") {
+        const accountChanged =
+          JSON.stringify(me.account) !== JSON.stringify(latest.account);
+        const entChanged =
+          Boolean(me.entitlements) &&
+          JSON.stringify(me.entitlements) !== JSON.stringify(latest.entitlements);
+        if (accountChanged || entChanged) {
+          onUpdatePersisted({
+            ...latest,
+            account: me.account ?? latest.account,
+            entitlements: me.entitlements ?? latest.entitlements,
+          });
+        }
       }
       return me;
     },
     retry: false,
   });
+
+  const triggerWebReauth = useCallback((retry?: () => Promise<void>) => {
+    pendingReauthRetryRef.current = retry ?? null;
+    setReauthOpen(true);
+  }, []);
+
+  const runWebReauthRetry = useCallback(async () => {
+    const fn = pendingReauthRetryRef.current;
+    pendingReauthRetryRef.current = null;
+    void cloudMeQuery.refetch();
+    if (fn) await fn();
+  }, [cloudMeQuery]);
 
   // Fetch & locally verify Cloud devices (polls every 3s while unendorsed, 15s once endorsed)
   const cloudDevicesQuery = useQuery({
@@ -1277,6 +1540,24 @@ function AuthenticatedCloudWorkbench({
   const isCloudEndorsed =
     persisted.mode === "standalone" ||
     Boolean(cloudDevicesQuery.data?.selfVerified);
+  const selfCloudDevice =
+    persisted.mode === "cloud"
+      ? cloudDevicesQuery.data?.devices.find((d) => d.id === identity.deviceId)
+      : undefined;
+  const isTemporaryCloudSession =
+    persisted.mode === "cloud" &&
+    (Boolean(persisted.session.ephemeral) ||
+      Boolean(selfCloudDevice?.endorsementExp) ||
+      Boolean(cloudMeQuery.data?.session?.ephemeral));
+
+  useEffect(() => {
+    if (
+      cloudDevicesQuery.error instanceof CloudAPIError &&
+      cloudDevicesQuery.error.status === 401
+    ) {
+      handleSessionExpired();
+    }
+  }, [cloudDevicesQuery.error, handleSessionExpired]);
 
   const webPushSupported = isWebPushSupported();
 
@@ -1816,13 +2097,23 @@ function AuthenticatedCloudWorkbench({
 
       const accountLabel =
         persisted.mode === "cloud"
-          ? emailHandle(persisted.account.email) || t("cloudNav.subtitle")
+          ? accountDisplayName(
+              persisted.account.displayName,
+              persisted.account.email,
+              t("cloudAccount.defaultUserName"),
+            )
           : standaloneTunnel?.device?.name ||
             persisted.hostName ||
             persisted.hostId.slice(0, 8);
       const accountEmailOrHost =
         persisted.mode === "cloud" ? persisted.account.email : accountLabel;
-      const accountInitial = emailInitial(accountEmailOrHost);
+      const accountInitial =
+        persisted.mode === "cloud"
+          ? resolveAccountInitial(
+              persisted.account.displayName,
+              persisted.account.email,
+            )
+          : emailInitial(accountEmailOrHost);
       const accountSublabel =
         persisted.mode === "cloud"
           ? !isCloudEndorsed
@@ -1862,36 +2153,66 @@ function AuthenticatedCloudWorkbench({
         <>
           <div className="cloud-pop-section">
             <div className="cloud-pop-identity">
-              <span className="cloud-pop-avatar-lg" aria-hidden="true">
-                {accountInitial}
-                <span
-                  className="cloud-nav-avatar-dot"
-                  data-state={footerVisualState}
+              {persisted.mode === "cloud" ? (
+                <AccountAvatar
+                  displayName={persisted.account.displayName}
+                  email={persisted.account.email}
+                  avatar={persisted.account.avatar}
+                  size="md"
+                  statusState={footerVisualState}
+                  className="cloud-pop-avatar-lg"
                 />
-              </span>
+              ) : (
+                <span className="cloud-pop-avatar-lg" aria-hidden="true">
+                  {accountInitial}
+                  <span
+                    className="cloud-nav-avatar-dot"
+                    data-state={footerVisualState}
+                  />
+                </span>
+              )}
               <div className="cloud-pop-id-meta">
                 {persisted.mode === "cloud" ? (
-                  <button
-                    type="button"
-                    className="cloud-pop-email-btn"
-                    title={t("cloudNav.copyEmail")}
-                    onClick={() => {
-                      void copyTextToClipboard(persisted.account.email)
-                        .then(() =>
-                          toast.success(
-                            t("cloudNav.emailCopied", {
-                              email: persisted.account.email,
-                            }),
-                          ),
-                        )
-                        .catch(() => {});
-                    }}
-                  >
-                    <span className="cloud-pop-email-text">
-                      {persisted.account.email}
-                    </span>
-                    <Copy className="size-[11px] shrink-0 text-muted-foreground" />
-                  </button>
+                  <>
+                    <div className="account-pop-name-row">
+                      <span className="account-pop-name">{accountLabel}</span>
+                      {!isTemporaryCloudSession && (
+                        <button
+                          type="button"
+                          className="account-pop-edit-btn"
+                          title={t("cloudAccount.editProfileAction")}
+                          aria-label={t("cloudAccount.editProfileAction")}
+                          onClick={() => {
+                            setAccountMenuOpen(false);
+                            setEditProfileOpen(true);
+                          }}
+                        >
+                          <Pencil className="size-3" />
+                        </button>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      className="cloud-pop-email-btn account-pop-email-sub"
+                      title={t("cloudNav.copyEmail")}
+                      onClick={() => {
+                        void copyTextToClipboard(persisted.account.email)
+                          .then(() =>
+                            toast.success(
+                              t("cloudNav.emailCopied", {
+                                email: persisted.account.email,
+                              }),
+                            ),
+                          )
+                          .catch(() => {});
+                      }}
+                    >
+                      <span className="cloud-pop-email-text">
+                        {persisted.account.email}
+                      </span>
+                      <Copy className="size-[10.5px] shrink-0 text-muted-foreground" />
+                    </button>
+                  </>
                 ) : (
                   <div className="truncate text-[13px] font-semibold text-foreground">
                     {accountLabel}
@@ -2030,7 +2351,7 @@ function AuthenticatedCloudWorkbench({
 
       return (
         <nav
-          aria-label="Lever Cloud 工作台导航"
+          aria-label={t("cloudWeb.navAriaLabel")}
           className="primary-navigation"
           data-expanded={sizing.expanded}
           data-resizing={resizing}
@@ -2042,25 +2363,25 @@ function AuthenticatedCloudWorkbench({
           <button
             type="button"
             className={cn("navigation-item", section === "agents" && "active")}
-            aria-label="Agents"
-            title="Agents"
+            aria-label={t("nav.agents")}
+            title={t("nav.agents")}
             aria-current={section === "agents" ? "page" : undefined}
             onClick={() => setSection("agents")}
           >
-            <HubNavIcon name="agents" />
-            <span>Agents</span>
+            <CloudNavIcon name="agents" />
+            <span>{t("nav.agents")}</span>
           </button>
 
           <button
             type="button"
             className={cn("navigation-item", section === "tasks" && "active")}
-            aria-label="Works"
-            title="Works"
+            aria-label={t("nav.tasks")}
+            title={t("nav.tasks")}
             aria-current={section === "tasks" ? "page" : undefined}
             onClick={() => setSection("tasks")}
           >
-            <HubNavIcon name="tasks" />
-            <span>Works</span>
+            <CloudNavIcon name="tasks" />
+            <span>{t("nav.tasks")}</span>
           </button>
 
           <button
@@ -2069,25 +2390,25 @@ function AuthenticatedCloudWorkbench({
               "navigation-item",
               section === "automations" && "active",
             )}
-            aria-label="自动化"
-            title="自动化"
+            aria-label={t("nav.automations")}
+            title={t("nav.automations")}
             aria-current={section === "automations" ? "page" : undefined}
             onClick={() => setSection("automations")}
           >
-            <HubNavIcon name="automations" />
-            <span>自动化</span>
+            <CloudNavIcon name="automations" />
+            <span>{t("nav.automations")}</span>
           </button>
 
           <button
             type="button"
             className={cn("navigation-item", section === "devices" && "active")}
-            aria-label="设备"
-            title="设备"
+            aria-label={t("hub.nav.devices")}
+            title={t("hub.nav.devices")}
             aria-current={section === "devices" ? "page" : undefined}
             onClick={() => setSection("devices")}
           >
-            <HubNavIcon name="devices" />
-            <span>设备</span>
+            <CloudNavIcon name="devices" />
+            <span>{t("hub.nav.devices")}</span>
           </button>
 
           <div className="hub-nav-spacer flex-1" />
@@ -2096,6 +2417,18 @@ function AuthenticatedCloudWorkbench({
             visualState={footerVisualState}
             label={accountLabel}
             initial={accountInitial}
+            avatar={
+              persisted.mode === "cloud" ? (
+                <AccountAvatar
+                  displayName={persisted.account.displayName}
+                  email={persisted.account.email}
+                  avatar={persisted.account.avatar}
+                  size="xs"
+                  statusState={footerVisualState}
+                  className="cloud-nav-avatar"
+                />
+              ) : undefined
+            }
             plan={cloudEntitlements?.plan}
             sublabel={accountSublabel}
             accountTitle={`${accountEmailOrHost} · ${accountSublabel}`}
@@ -2107,7 +2440,7 @@ function AuthenticatedCloudWorkbench({
               active: section === "settings",
               label: t("nav.settings"),
               title: t("nav.settings"),
-              icon: <HubNavIcon name="settings" size={18} />,
+              icon: <CloudNavIcon name="settings" size={18} />,
               onClick: () => setSection("settings"),
             }}
           />
@@ -2116,7 +2449,7 @@ function AuthenticatedCloudWorkbench({
             className="navigation-resize"
             role="separator"
             tabIndex={0}
-            aria-label="调整导航栏宽度"
+            aria-label={t("cloudWeb.resizeNavAria")}
             aria-orientation="vertical"
             aria-valuemin={ICON_RAIL_WIDTH}
             aria-valuemax={NAVIGATION_MAX_WIDTH}
@@ -2129,6 +2462,7 @@ function AuthenticatedCloudWorkbench({
     },
     [
       section,
+      setSection,
       persisted,
       cloudMeQuery.data?.entitlements,
       verifiedHosts,
@@ -2163,11 +2497,11 @@ function AuthenticatedCloudWorkbench({
           {standaloneTunnel?.device?.name ||
             persisted.hostName ||
             persisted.hostId.slice(0, 8)}{" "}
-          · 端到端加密
+          · {t("cloudNav.e2eeBadge")}
         </span>
       </div>
     );
-  }, [persisted, tunnels]);
+  }, [persisted, tunnels, t]);
 
   const pageDataActive = section === "devices" || section === "settings";
   const renderPageDevicesData = pageDataActive ? cloudDevicesQuery.data : undefined;
@@ -2222,16 +2556,24 @@ function AuthenticatedCloudWorkbench({
             id={`cloud-${page}-sidebar`}
             open={sidebarOpen}
             onOpenChange={setSidebarOpen}
-            label={sidebarOpen ? "收起侧栏" : "展开侧栏"}
+            label={
+              sidebarOpen
+                ? t("cloudWeb.hideSidebar")
+                : t("cloudWeb.showSidebar")
+            }
           >
             <div className="sidebar-heading">
-              <h1>{page === "devices" ? "云端设备" : "设置与安全"}</h1>
+              <h1>
+                {page === "devices"
+                  ? t("cloudWeb.devicesTitle")
+                  : t("cloudWeb.settingsTitle")}
+              </h1>
               {persisted.mode === "cloud" && (
                 <Button
                   type="button"
                   variant="ghost"
                   size="icon-sm"
-                  aria-label="刷新设备列表"
+                  aria-label={t("cloudWeb.refreshDevicesAria")}
                   onClick={() =>
                     void qc.invalidateQueries({
                       queryKey: ["cloud-web:devices"],
@@ -2244,15 +2586,15 @@ function AuthenticatedCloudWorkbench({
             </div>
             <div className="px-(--sidebar-gutter) py-2 text-xs leading-relaxed text-muted-foreground">
               {page === "devices"
-                ? "所有在线工作机均会自动并行建立端到端加密通道，并在 Agents 列表中打平展示；盲中继无法解密任何对话或文件。"
-                : "陌生电脑使用完毕后，点击「退出并清除本地密钥」即可彻底撤销并抹除本地临时身份与推送密钥。"}
+                ? t("cloudWeb.devicesSidebarDesc")
+                : t("cloudWeb.settingsSidebarDesc")}
             </div>
           </SecondarySidebar>
 
           <main className="workbench overflow-y-auto px-(--page-gutter) py-6">
             <div className="mx-auto flex w-full max-w-[720px] flex-col gap-6">
               {page === "devices" ? (
-                <SettingsGroup title="已连接的远端设备">
+                <SettingsGroup title={t("cloudWeb.connectedDevicesGroup")}>
                   {persisted.mode === "standalone" ? (
                     <SettingsRow
                       title={
@@ -2260,11 +2602,14 @@ function AuthenticatedCloudWorkbench({
                         persisted.hostName ||
                         persisted.hostId
                       }
-                      description={`独立盲中继 ${persisted.relayEndpoint} · ${
-                        standaloneTunnel?.status === "connected"
-                          ? "端到端已连接"
-                          : standaloneTunnel?.error || "连接中"
-                      }`}
+                      description={t("cloudWeb.standaloneRelayDesc", {
+                        endpoint: persisted.relayEndpoint,
+                        status:
+                          standaloneTunnel?.status === "connected"
+                            ? t("cloudWeb.e2eeConnected")
+                            : standaloneTunnel?.error ||
+                              t("cloudWeb.connecting"),
+                      })}
                     >
                       <div className="flex items-center gap-2">
                         {standaloneTunnel?.status === "error" && (
@@ -2274,18 +2619,18 @@ function AuthenticatedCloudWorkbench({
                             onClick={() => reconnectHost(persisted.hostId)}
                           >
                             <RefreshCw data-icon="inline-start" />
-                            重试连接
+                            {t("cloudWeb.retryConnect")}
                           </Button>
                         )}
                         <Badge variant="outline">
                           <Radio className="mr-1 size-3" />
-                          自部署中继
+                          {t("cloudWeb.selfHostedRelayBadge")}
                         </Badge>
                       </div>
                     </SettingsRow>
                   ) : devices.length === 0 ? (
                     <div className="px-4 py-6 text-center text-xs text-muted-foreground">
-                      暂无已登记设备
+                      {t("cloudWeb.noRegisteredDevices")}
                     </div>
                   ) : (
                     devices.map((d) => {
@@ -2310,17 +2655,29 @@ function AuthenticatedCloudWorkbench({
                       const tunnelBadge =
                         isHost && isVerified ? (
                           tunnel?.status === "connected" ? (
-                            <Badge variant="secondary">E2EE 已连接</Badge>
+                            <Badge variant="secondary">
+                              {t("cloudWeb.tunnelConnected")}
+                            </Badge>
                           ) : tunnel?.status === "connecting" ? (
-                            <Badge variant="outline">握手中…</Badge>
+                            <Badge variant="outline">
+                              {t("cloudWeb.tunnelHandshaking")}
+                            </Badge>
                           ) : tunnel?.status === "reconnecting" ? (
-                            <Badge variant="outline">重连中…</Badge>
+                            <Badge variant="outline">
+                              {t("cloudWeb.tunnelReconnecting")}
+                            </Badge>
                           ) : tunnel?.status === "error" ? (
-                            <Badge variant="outline">连接失败</Badge>
+                            <Badge variant="outline">
+                              {t("cloudWeb.tunnelError")}
+                            </Badge>
                           ) : d.online ? (
-                            <Badge variant="outline">待连接</Badge>
+                            <Badge variant="outline">
+                              {t("cloudWeb.tunnelPending")}
+                            </Badge>
                           ) : (
-                            <Badge variant="outline">离线</Badge>
+                            <Badge variant="outline">
+                              {t("hub.device.status.offline")}
+                            </Badge>
                           )
                         ) : null;
                       const baseDescription = `${d.platform} · ${d.role}${
@@ -2354,24 +2711,37 @@ function AuthenticatedCloudWorkbench({
                                   {d.name}
                                 </span>
                                 {isSelf && (
-                                  <Badge variant="secondary">当前浏览器</Badge>
+                                  <Badge variant="secondary">
+                                    {t("cloudWeb.currentBrowserBadge")}
+                                  </Badge>
                                 )}
                                 {d.isRoot && (
-                                  <Badge variant="outline">根设备</Badge>
+                                  <Badge variant="outline">
+                                    {t("cloudNav.roleRoot")}
+                                  </Badge>
                                 )}
                                 {d.draining && (
-                                  <Badge variant="outline">暂停接单</Badge>
+                                  <Badge variant="outline">
+                                    {t("hub.device.status.draining")}
+                                  </Badge>
                                 )}
-                                {d.platform === "web_ephemeral" && (
-                                  <Badge variant="outline">7 天临时</Badge>
+                                {(d.platform === "web" ||
+                                  d.platform === "web_ephemeral") && (
+                                  <Badge variant="outline">
+                                    {d.endorsementExp
+                                      ? t("cloudAccount.ephemeralSessionBadge")
+                                      : t("cloudWeb.persistentWebBadge")}
+                                  </Badge>
                                 )}
                                 {isVerified ? (
                                   <Badge variant="outline">
                                     <ShieldCheck className="mr-1 size-3" />
-                                    已验证
+                                    {t("cloudWeb.verifiedBadge")}
                                   </Badge>
                                 ) : (
-                                  <Badge variant="outline">待背书</Badge>
+                                  <Badge variant="outline">
+                                    {t("cloudNav.rolePending")}
+                                  </Badge>
                                 )}
                                 {tunnelBadge}
                               </span>
@@ -2388,7 +2758,7 @@ function AuthenticatedCloudWorkbench({
                                     onClick={() => reconnectHost(d.id)}
                                   >
                                     <RefreshCw data-icon="inline-start" />
-                                    重试连接
+                                    {t("cloudWeb.retryConnect")}
                                   </Button>
                                 )}
                               {isHost &&
@@ -2400,22 +2770,26 @@ function AuthenticatedCloudWorkbench({
                                     variant="outline"
                                     onClick={() => reconnectHost(d.id)}
                                   >
-                                    连接
+                                    {t("cloudWeb.connectButton")}
                                   </Button>
                                 )}
-                              <Button
-                                type="button"
-                                size="sm"
-                                variant="ghost"
-                                onClick={() => {
-                                  setEditingDeviceId(
-                                    isEditing ? undefined : d.id,
-                                  );
-                                  setConfirmRevokeDeviceId(undefined);
-                                }}
-                              >
-                                {isEditing ? "收起" : "管理"}
-                              </Button>
+                              {!isTemporaryCloudSession && (
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="ghost"
+                                  onClick={() => {
+                                    setEditingDeviceId(
+                                      isEditing ? undefined : d.id,
+                                    );
+                                    setConfirmRevokeDeviceId(undefined);
+                                  }}
+                                >
+                                  {isEditing
+                                    ? t("cloudWeb.collapse")
+                                    : t("cloudWeb.manage")}
+                                </Button>
+                              )}
                             </div>
                           </SettingsRow>
 
@@ -2438,9 +2812,12 @@ function AuthenticatedCloudWorkbench({
                                       tok,
                                       d.id,
                                       { name: nextName },
+                                      identity,
                                     );
                                     setEditingDeviceId(undefined);
-                                    toast.success("已更新设备名称");
+                                    toast.success(
+                                      t("cloudWeb.deviceRenamedToast"),
+                                    );
                                     void qc.invalidateQueries({
                                       queryKey: ["cloud-web:devices"],
                                     });
@@ -2458,7 +2835,7 @@ function AuthenticatedCloudWorkbench({
                                 <Input
                                   key={d.name}
                                   name="name"
-                                  aria-label="设备名称"
+                                  aria-label={t("cloudWeb.deviceNameAria")}
                                   defaultValue={d.name}
                                   disabled={isBusy}
                                   className="flex-1"
@@ -2469,7 +2846,7 @@ function AuthenticatedCloudWorkbench({
                                   variant="outline"
                                   disabled={isBusy}
                                 >
-                                  重命名
+                                  {t("cloudWeb.rename")}
                                 </Button>
                               </form>
 
@@ -2489,11 +2866,16 @@ function AuthenticatedCloudWorkbench({
                                             tok,
                                             d.id,
                                             { draining },
+                                            identity,
                                           );
                                           toast.success(
                                             draining
-                                              ? "已暂停该主机接单（维护排空）"
-                                              : "已恢复该主机接单",
+                                              ? t(
+                                                  "cloudWeb.drainingEnabledToast",
+                                                )
+                                              : t(
+                                                  "cloudWeb.drainingDisabledToast",
+                                                ),
                                           );
                                           void qc.invalidateQueries({
                                             queryKey: ["cloud-web:devices"],
@@ -2509,7 +2891,7 @@ function AuthenticatedCloudWorkbench({
                                         }
                                       }}
                                     />
-                                    <span>暂停接单（维护排空）</span>
+                                    <span>{t("cloudWeb.drainingLabel")}</span>
                                   </label>
                                 ) : (
                                   <span />
@@ -2527,7 +2909,7 @@ function AuthenticatedCloudWorkbench({
                                           setConfirmRevokeDeviceId(undefined)
                                         }
                                       >
-                                        取消
+                                        {t("cloudWeb.cancel")}
                                       </Button>
                                       <Button
                                         type="button"
@@ -2543,13 +2925,16 @@ function AuthenticatedCloudWorkbench({
                                               persisted.controlPlaneUrl,
                                               tok,
                                               d.id,
+                                              identity,
                                             );
                                             disposeHostSession(d.id, {
                                               removeRuntime: true,
                                             });
                                             setConfirmRevokeDeviceId(undefined);
                                             setEditingDeviceId(undefined);
-                                            toast.success("已吊销设备访问权限");
+                                            toast.success(
+                                              t("cloudWeb.deviceRevokedToast"),
+                                            );
                                             void qc.invalidateQueries({
                                               queryKey: ["cloud-web:devices"],
                                             });
@@ -2564,7 +2949,7 @@ function AuthenticatedCloudWorkbench({
                                           }
                                         }}
                                       >
-                                        确认吊销
+                                        {t("cloudWeb.confirmRevoke")}
                                       </Button>
                                     </div>
                                   ) : (
@@ -2578,7 +2963,7 @@ function AuthenticatedCloudWorkbench({
                                       }
                                     >
                                       <Trash2 data-icon="inline-start" />
-                                      吊销设备
+                                      {t("cloudWeb.revokeDevice")}
                                     </Button>
                                   ))}
                               </div>
@@ -2591,10 +2976,76 @@ function AuthenticatedCloudWorkbench({
                 </SettingsGroup>
               ) : (
                 <>
-                  <SettingsGroup title="外观与语言">
+                  {persisted.mode === "cloud" && (
+                    <div className="account-hero-card mb-4">
+                      <div className="flex flex-wrap items-center gap-4">
+                        <AccountAvatar
+                          displayName={persisted.account.displayName}
+                          email={persisted.account.email}
+                          avatar={persisted.account.avatar}
+                          size="lg"
+                        />
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="truncate text-base font-semibold text-foreground">
+                              {accountDisplayName(
+                                persisted.account.displayName,
+                                persisted.account.email,
+                                t("cloudAccount.defaultUserName"),
+                              )}
+                            </span>
+                            {!isCustomDisplayName(
+                              persisted.account.displayName,
+                            ) && (
+                              <Badge
+                                variant="secondary"
+                                className="text-[10.5px] font-normal"
+                              >
+                                {t("cloudAccount.defaultNameBadge")}
+                              </Badge>
+                            )}
+                            {entitlements?.plan && (
+                              <Badge
+                                variant="outline"
+                                className="text-[10.5px] uppercase"
+                              >
+                                {entitlements.plan}
+                              </Badge>
+                            )}
+                          </div>
+                          <div className="truncate text-xs text-muted-foreground">
+                            {persisted.account.email}
+                          </div>
+                        </div>
+                        {!isTemporaryCloudSession && (
+                          <div className="flex flex-wrap items-center gap-2">
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              onClick={() => setChangeEmailOpen(true)}
+                            >
+                              <Mail data-icon="inline-start" />
+                              {t("cloudAccount.changeEmailBtn")}
+                            </Button>
+                            <Button
+                              type="button"
+                              size="sm"
+                              onClick={() => setEditProfileOpen(true)}
+                            >
+                              <Pencil data-icon="inline-start" />
+                              {t("cloudAccount.editProfileAction")}
+                            </Button>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  <SettingsGroup title={t("cloudWeb.appearanceGroup")}>
                     <SettingsRow
-                      title="主题模式"
-                      description="浅色与深色主题均采用黑白灰阶中性表面"
+                      title={t("cloudWeb.themeTitle")}
+                      description={t("cloudWeb.themeDescription")}
                     >
                       <ToggleGroup
                         type="single"
@@ -2605,9 +3056,15 @@ function AuthenticatedCloudWorkbench({
                           if (v) onThemeChange(v as Theme);
                         }}
                       >
-                        <ToggleGroupItem value="system">跟随系统</ToggleGroupItem>
-                        <ToggleGroupItem value="light">浅色</ToggleGroupItem>
-                        <ToggleGroupItem value="dark">深色</ToggleGroupItem>
+                        <ToggleGroupItem value="system">
+                          {t("settings.system")}
+                        </ToggleGroupItem>
+                        <ToggleGroupItem value="light">
+                          {t("cloudWeb.themeLight")}
+                        </ToggleGroupItem>
+                        <ToggleGroupItem value="dark">
+                          {t("cloudWeb.themeDark")}
+                        </ToggleGroupItem>
                       </ToggleGroup>
                     </SettingsRow>
                     <SettingsChoiceRow
@@ -2675,14 +3132,14 @@ function AuthenticatedCloudWorkbench({
                   </SettingsGroup>
 
                   {persisted.mode === "cloud" && (
-                    <SettingsGroup title="浏览器后台推送">
+                    <SettingsGroup title={t("cloudWeb.webPushGroup")}>
                       <SettingsRow
                         id="cloud-web-push-switch"
-                        title="零知识浏览器推送通知"
+                        title={t("cloudWeb.webPushTitle")}
                         description={
                           !webPushSupported
-                            ? "当前浏览器或非 HTTPS 环境不支持 Web Push"
-                            : "宿主机端到端加密推送内容，由本浏览器 Service Worker 在本地解密展示，Lever Cloud 不可见任何明文。"
+                            ? t("cloudWeb.webPushUnsupportedDesc")
+                            : t("cloudWeb.webPushDesc")
                         }
                       >
                         <div className="flex items-center gap-2">
@@ -2701,7 +3158,9 @@ function AuthenticatedCloudWorkbench({
                                     tok,
                                     identity,
                                   );
-                                  toast.success("已发送浏览器测试推送");
+                                  toast.success(
+                                    t("cloudWeb.webPushTestSentToast"),
+                                  );
                                 } catch (err) {
                                   toast.error(
                                     err instanceof Error
@@ -2714,12 +3173,12 @@ function AuthenticatedCloudWorkbench({
                               }}
                             >
                               <Bell data-icon="inline-start" />
-                              发送测试
+                              {t("cloudWeb.webPushSendTest")}
                             </Button>
                           )}
                           <Switch
                             id="cloud-web-push-switch"
-                            aria-label="零知识浏览器推送通知"
+                            aria-label={t("cloudWeb.webPushTitle")}
                             checked={Boolean(webPushData?.enabled)}
                             disabled={
                               !webPushSupported ||
@@ -2740,7 +3199,9 @@ function AuthenticatedCloudWorkbench({
                                     sessions,
                                   });
                                   syncedPushHostsRef.current.clear();
-                                  toast.success("已开启端到端加密浏览器推送");
+                                  toast.success(
+                                    t("cloudWeb.webPushEnabledToast"),
+                                  );
                                 } else {
                                   await disableCloudBrowserWebPush({
                                     controlPlaneUrl: persisted.controlPlaneUrl,
@@ -2749,7 +3210,9 @@ function AuthenticatedCloudWorkbench({
                                     sessions,
                                   });
                                   syncedPushHostsRef.current.clear();
-                                  toast.success("已关闭浏览器推送并清除推送密钥");
+                                  toast.success(
+                                    t("cloudWeb.webPushDisabledToast"),
+                                  );
                                 }
                                 await cloudWebPushQuery.refetch();
                               } catch (err) {
@@ -2772,22 +3235,22 @@ function AuthenticatedCloudWorkbench({
                             [
                               {
                                 key: "notifyRequests",
-                                title: "审批与提问提醒",
+                                title: t("cloudWeb.webPushNotifyRequests"),
                                 checked: webPushData.notifyRequests,
                               },
                               {
                                 key: "notifyAlerts",
-                                title: "主动提醒与巡检通知",
+                                title: t("cloudWeb.webPushNotifyAlerts"),
                                 checked: webPushData.notifyAlerts ?? true,
                               },
                               {
                                 key: "notifyResults",
-                                title: "任务完成提醒",
+                                title: t("cloudWeb.webPushNotifyResults"),
                                 checked: webPushData.notifyResults,
                               },
                               {
                                 key: "notifyFailures",
-                                title: "失败与中断提醒",
+                                title: t("cloudWeb.webPushNotifyFailures"),
                                 checked: webPushData.notifyFailures,
                               },
                             ] as const
@@ -2830,10 +3293,10 @@ function AuthenticatedCloudWorkbench({
                   )}
 
                   {persisted.mode === "cloud" && cloudIdentities.length > 0 && (
-                    <SettingsGroup title="已关联登录方式">
+                    <SettingsGroup title={t("cloudAccount.linkedMethodsRow")}>
                       <SettingsRow
-                        title="账号登录方式"
-                        description="可在桌面端或移动端绑定多种登录方式，至少保留一种。"
+                        title={t("cloudWeb.linkedMethodsTitle")}
+                        description={t("cloudWeb.linkedMethodsDesc")}
                       >
                         <div className="flex flex-wrap items-center justify-end gap-1.5">
                           {cloudIdentities.map((id) => (
@@ -2846,35 +3309,50 @@ function AuthenticatedCloudWorkbench({
                                 className="size-3.5 shrink-0"
                               />
                               <span>{oauthProviderLabel(id.provider)}</span>
-                              {cloudIdentities.length > 1 && (
-                                <button
-                                  type="button"
-                                  className="ml-0.5 text-muted-foreground transition-colors hover:text-destructive"
-                                  aria-label={`解绑 ${oauthProviderLabel(id.provider)}`}
-                                  onClick={async () => {
-                                    try {
-                                      const tok = await getValidAccessToken();
-                                      await unlinkAuthIdentity(
-                                        persisted.controlPlaneUrl,
-                                        tok,
-                                        id.provider,
-                                      );
-                                      toast.success(
-                                        `已解绑 ${oauthProviderLabel(id.provider)}`,
-                                      );
-                                      void cloudIdentitiesQuery.refetch();
-                                    } catch (err) {
-                                      toast.error(
-                                        err instanceof Error
-                                          ? err.message
-                                          : String(err),
-                                      );
-                                    }
-                                  }}
-                                >
-                                  ×
-                                </button>
-                              )}
+                              {cloudIdentities.length > 1 &&
+                                !isTemporaryCloudSession && (
+                                  <button
+                                    type="button"
+                                    className="ml-0.5 text-muted-foreground transition-colors hover:text-destructive"
+                                    aria-label={t(
+                                      "cloudAccount.unlinkMethodTitle",
+                                      {
+                                        provider: oauthProviderLabel(
+                                          id.provider,
+                                        ),
+                                      },
+                                    )}
+                                    onClick={async () => {
+                                      try {
+                                        const tok = await getValidAccessToken();
+                                        await unlinkAuthIdentity(
+                                          persisted.controlPlaneUrl,
+                                          tok,
+                                          id.provider,
+                                        );
+                                        toast.success(
+                                          t(
+                                            "cloudAccount.unlinkedProviderToast",
+                                            {
+                                              provider: oauthProviderLabel(
+                                                id.provider,
+                                              ),
+                                            },
+                                          ),
+                                        );
+                                        void cloudIdentitiesQuery.refetch();
+                                      } catch (err) {
+                                        toast.error(
+                                          err instanceof Error
+                                            ? err.message
+                                            : String(err),
+                                        );
+                                      }
+                                    }}
+                                  >
+                                    ×
+                                  </button>
+                                )}
                             </span>
                           ))}
                         </div>
@@ -2883,45 +3361,69 @@ function AuthenticatedCloudWorkbench({
                   )}
 
                   {persisted.mode === "cloud" && (
-                    <SettingsGroup title="活跃登录会话">
+                    <SettingsGroup title={t("cloudAccount.sessionsGroup")}>
                       {cloudSessions.length === 0 ? (
                         <div className="px-4 py-5 text-center text-xs text-muted-foreground">
-                          暂无其他活跃会话
+                          {t("cloudWeb.noOtherSessions")}
                         </div>
                       ) : (
                         cloudSessions.map((s) => (
                           <SettingsRow
                             key={s.id}
                             title={
-                              <span className="flex items-center gap-2">
+                              <span className="flex flex-wrap items-center gap-2">
                                 <span className="truncate">
-                                  {s.current
-                                    ? "当前浏览器会话"
-                                    : s.userAgent || "Lever 客户端"}
+                                  {formatSessionLabel(
+                                    s,
+                                    s.current
+                                      ? t("cloudWeb.currentBrowserSession")
+                                      : t("cloudAccount.unknownClient"),
+                                  )}
                                 </span>
                                 {s.current && (
-                                  <Badge variant="secondary">当前</Badge>
+                                  <Badge variant="secondary">
+                                    {t("cloudAccount.currentSessionBadge")}
+                                  </Badge>
+                                )}
+                                {s.ephemeral && (
+                                  <Badge variant="outline">
+                                    {t("cloudAccount.ephemeralSessionBadge")}
+                                  </Badge>
                                 )}
                               </span>
                             }
-                            description={`有效期至 ${new Date(s.refreshExpiresAt).toLocaleDateString(i18n.resolvedLanguage)}`}
+                            description={t("cloudWeb.sessionExpiresAt", {
+                              date: new Date(
+                                s.refreshExpiresAt,
+                              ).toLocaleDateString(i18n.resolvedLanguage),
+                            })}
                           >
-                            {!s.current && (
+                            {!s.current && !isTemporaryCloudSession && (
                               <Button
                                 type="button"
                                 size="sm"
                                 variant="outline"
                                 onClick={async () => {
-                                  try {
+                                  const runRevoke = async () => {
                                     const tok = await getValidAccessToken();
                                     await revokeCloudSession(
                                       persisted.controlPlaneUrl,
                                       tok,
                                       s.id,
+                                      identity,
                                     );
-                                    toast.success("已下线该会话");
+                                    toast.success(
+                                      t("cloudAccount.sessionRevokedToast"),
+                                    );
                                     void cloudSessionsQuery.refetch();
+                                  };
+                                  try {
+                                    await runRevoke();
                                   } catch (err) {
+                                    if (isReauthRequiredError(err)) {
+                                      triggerWebReauth(runRevoke);
+                                      return;
+                                    }
                                     toast.error(
                                       err instanceof Error
                                         ? err.message
@@ -2930,45 +3432,208 @@ function AuthenticatedCloudWorkbench({
                                   }
                                 }}
                               >
-                                下线
+                                {t("cloudAccount.signOutSessionBtn")}
                               </Button>
                             )}
                           </SettingsRow>
                         ))
                       )}
+                      {!isTemporaryCloudSession &&
+                        cloudSessions.some((s) => !s.current) && (
+                          <SettingsRow
+                            title={t("cloudAccount.revokeOthersTitle")}
+                            description={t("cloudAccount.devicesDistinctionDesc")}
+                          >
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              onClick={async () => {
+                                const runRevokeAll = async () => {
+                                  const tok = await getValidAccessToken();
+                                  const res = await revokeOtherCloudSessions(
+                                    persisted.controlPlaneUrl,
+                                    tok,
+                                    identity,
+                                  );
+                                  toast.success(
+                                    t("cloudAccount.otherSessionsRevokedToast", {
+                                      count: res.revoked ?? 0,
+                                    }),
+                                  );
+                                  void cloudSessionsQuery.refetch();
+                                };
+                                try {
+                                  await runRevokeAll();
+                                } catch (err) {
+                                  if (isReauthRequiredError(err)) {
+                                    triggerWebReauth(runRevokeAll);
+                                    return;
+                                  }
+                                  toast.error(
+                                    err instanceof Error
+                                      ? err.message
+                                      : String(err),
+                                  );
+                                }
+                              }}
+                            >
+                              {t("cloudAccount.revokeOthersBtn", {
+                                count: cloudSessions.filter((s) => !s.current)
+                                  .length,
+                              })}
+                            </Button>
+                          </SettingsRow>
+                        )}
                     </SettingsGroup>
                   )}
 
-                  <SettingsGroup title="当前临时网页会话">
+                  <SettingsGroup
+                    title={
+                      isTemporaryCloudSession
+                        ? t("cloudWeb.tempSessionGroup")
+                        : t("cloudWeb.webSessionGroup")
+                    }
+                  >
                     {persisted.mode === "cloud" && (
                       <SettingsRow
                         title={persisted.account.email}
                         description={
                           entitlements
-                            ? `${entitlements.plan.toUpperCase()} 套餐 · 本月流量 ${formatBytes(usedBytes)} / ${formatBytes(entitlements.monthlyRelayBytes)}`
-                            : "Lever Cloud 端到端加密会话"
+                            ? t("cloudWeb.planUsageSummary", {
+                                plan: entitlements.plan.toUpperCase(),
+                                used: formatBytes(usedBytes),
+                                quota: formatBytes(
+                                  entitlements.monthlyRelayBytes,
+                                ),
+                              })
+                            : t("cloudWeb.e2eeSessionDesc")
                         }
                       >
                         <Badge variant="secondary">
                           {persisted.ephemeral
-                            ? "关闭标签页即焚"
-                            : "7 天记住本机"}
+                            ? t("cloudWeb.burnOnCloseBadge")
+                            : isTemporaryCloudSession
+                              ? t("cloudWeb.temp7DayBadge")
+                              : t("cloudWeb.trustedBrowserBadge")}
                         </Badge>
                       </SettingsRow>
                     )}
+                    {isTemporaryCloudSession && (
+                      <div className="px-4 py-2.5 text-xs leading-relaxed text-muted-foreground">
+                        {t("cloudWeb.tempSessionNotice")}
+                      </div>
+                    )}
+                    {persisted.mode === "cloud" &&
+                      !isTemporaryCloudSession &&
+                      (canShowCloudUpgrade(entitlements) ||
+                        canShowCloudBillingPortal(entitlements)) && (
+                        <SettingsRow
+                          title={t("cloudAccount.planGroup")}
+                          description={
+                            entitlements
+                              ? t("cloudWeb.planUsageSummary", {
+                                  plan: entitlements.plan.toUpperCase(),
+                                  used: formatBytes(usedBytes),
+                                  quota: formatBytes(
+                                    entitlements.monthlyRelayBytes,
+                                  ),
+                                })
+                              : undefined
+                          }
+                        >
+                          {canShowCloudUpgrade(entitlements) ? (
+                            <Button
+                              type="button"
+                              size="sm"
+                              onClick={async () => {
+                                try {
+                                  const tok = await getValidAccessToken();
+                                  const { url } = await createCloudCheckout(
+                                    persisted.controlPlaneUrl,
+                                    tok,
+                                    "pro",
+                                  );
+                                  if (url)
+                                    window.open(
+                                      url,
+                                      "_blank",
+                                      "noopener,noreferrer",
+                                    );
+                                } catch (err) {
+                                  toast.error(
+                                    err instanceof Error
+                                      ? err.message
+                                      : String(err),
+                                  );
+                                }
+                              }}
+                            >
+                              <ExternalLink data-icon="inline-start" />
+                              {t("cloudNav.upgradePro")}
+                            </Button>
+                          ) : (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              onClick={async () => {
+                                try {
+                                  const tok = await getValidAccessToken();
+                                  const { url } =
+                                    await createCloudBillingPortal(
+                                      persisted.controlPlaneUrl,
+                                      tok,
+                                    );
+                                  if (url)
+                                    window.open(
+                                      url,
+                                      "_blank",
+                                      "noopener,noreferrer",
+                                    );
+                                } catch (err) {
+                                  toast.error(
+                                    err instanceof Error
+                                      ? err.message
+                                      : String(err),
+                                  );
+                                }
+                              }}
+                            >
+                              <ExternalLink data-icon="inline-start" />
+                              {t("cloudNav.manageBilling")}
+                            </Button>
+                          )}
+                        </SettingsRow>
+                      )}
                     <SettingsRow
-                      title="退出并清除本地密钥"
-                      description="立即断开端到端加密通道、吊销本次临时浏览器授权并彻底抹除本地身份与推送密钥。"
+                      title={t("cloudWeb.burnLogoutTitle")}
+                      description={t("cloudWeb.burnLogoutDesc")}
                     >
                       <Button
-                        variant="destructive"
+                        variant="outline"
                         size="sm"
                         onClick={() => void handleFullLogout()}
                       >
                         <Flame data-icon="inline-start" />
-                        退出并清除密钥
+                        {t("cloudNav.webSessionBurn")}
                       </Button>
                     </SettingsRow>
+                    {persisted.mode === "cloud" && !isTemporaryCloudSession && (
+                      <SettingsRow
+                        title={t("cloudAccount.deleteRowTitle")}
+                        description={t("cloudAccount.deleteRowDescription")}
+                      >
+                        <Button
+                          variant="destructive"
+                          size="sm"
+                          onClick={() => setDeleteAccountOpen(true)}
+                        >
+                          <Trash2 data-icon="inline-start" />
+                          {t("cloudAccount.deleteAccountBtn")}
+                        </Button>
+                      </SettingsRow>
+                    )}
                   </SettingsGroup>
                 </>
               )}
@@ -2988,6 +3653,7 @@ function AuthenticatedCloudWorkbench({
       renderPageTunnels,
       identity,
       isCloudEndorsed,
+      isTemporaryCloudSession,
       webPushSupported,
       webPushBusy,
       editingDeviceId,
@@ -3008,6 +3674,7 @@ function AuthenticatedCloudWorkbench({
       cloudSessionsQuery,
       cloudIdentitiesQuery,
       qc,
+      triggerWebReauth,
     ],
   );
 
@@ -3105,17 +3772,24 @@ function AuthenticatedCloudWorkbench({
     return {
       page: section,
       onPageChange: setSection,
+      onInboxChange: handleInboxChange,
       deviceSelector,
       renderNavigation,
       renderPage,
+      navigateTarget,
+      onNavigateHandled: handleNavigateHandled,
     };
   }, [
     defaultCloudHost,
     cloudHosts.length,
     section,
+    setSection,
+    handleInboxChange,
     deviceSelector,
     renderNavigation,
     renderPage,
+    navigateTarget,
+    handleNavigateHandled,
   ]);
 
   // Mount ONE persistent Workbench App once at least one E2EE host is ready;
@@ -3188,28 +3862,31 @@ function AuthenticatedCloudWorkbench({
                   </div>
                   <EmptyTitle>
                     {!isCloudEndorsed
-                      ? "等待已有设备批准背书"
+                      ? t("cloudWeb.emptyPendingTitle")
                       : allTargetsErrored
-                        ? "无法连接到远端电脑"
+                        ? t("cloudWeb.emptyErrorTitle")
                         : targetHosts.length > 0
-                          ? "正在建立端到端加密通道…"
+                          ? t("cloudWeb.emptyConnectingTitle")
                           : hasOfflineVerifiedHosts
-                            ? "暂无在线的云端工作机"
-                            : "暂无已连接的云端工作机"}
+                            ? t("cloudWeb.emptyOfflineHostsTitle")
+                            : t("cloudWeb.emptyNoHostsTitle")}
                   </EmptyTitle>
                   <EmptyDescription>
                     {!isCloudEndorsed
-                      ? `请在你的手机或电脑端「Lever Cloud → 云端设备」中找到「${persisted.deviceName}」并点击「背书」，批准后此处将自动进入工作台。`
+                      ? t("cloudWeb.emptyPendingDesc", {
+                          device: persisted.deviceName,
+                        })
                       : allTargetsErrored
-                        ? firstTargetError ||
-                          "目标电脑当前可能处于离线或休眠状态，请确认其已接入中继。"
+                        ? firstTargetError || t("cloudWeb.emptyErrorDesc")
                         : targetHosts.length > 0
                           ? targetHosts.length > 1
-                            ? `正在并行验证 ${targetHosts.length} 台主机的 Ed25519 身份并协商 P-256 ECDH 会话密钥…`
-                            : "正在验证主机 Ed25519 身份并协商 P-256 ECDH 会话密钥…"
+                            ? t("cloudWeb.emptyConnectingMultiDesc", {
+                                count: targetHosts.length,
+                              })
+                            : t("cloudWeb.emptyConnectingSingleDesc")
                           : hasOfflineVerifiedHosts
-                            ? "你的云端工作机当前均处于离线或休眠状态，上线后将自动建立端到端加密连接。"
-                            : "请先在你的 Mac / Linux / Windows 电脑端登录 Lever Cloud，之后即可在此端到端远程操控。"}
+                            ? t("cloudWeb.emptyOfflineHostsDesc")
+                            : t("cloudWeb.emptyNoHostsDesc")}
                   </EmptyDescription>
                 </EmptyHeader>
                 <div className="flex flex-wrap items-center justify-center gap-2">
@@ -3224,7 +3901,7 @@ function AuthenticatedCloudWorkbench({
                       }}
                     >
                       <RefreshCw data-icon="inline-start" />
-                      重试连接
+                      {t("cloudWeb.retryConnect")}
                     </Button>
                   )}
                   {hasOfflineVerifiedHosts && (
@@ -3239,14 +3916,14 @@ function AuthenticatedCloudWorkbench({
                         }
                       >
                         <RefreshCw data-icon="inline-start" />
-                        刷新状态
+                        {t("cloudWeb.refreshStatus")}
                       </Button>
                       <Button
                         size="sm"
                         variant="outline"
                         onClick={() => setSection("devices")}
                       >
-                        查看设备
+                        {t("cloudWeb.viewDevices")}
                       </Button>
                     </>
                   )}
@@ -3256,13 +3933,115 @@ function AuthenticatedCloudWorkbench({
                     onClick={() => void handleFullLogout()}
                   >
                     <LogOut data-icon="inline-start" />
-                    退出并清除密钥
+                    {t("cloudNav.webSessionBurn")}
                   </Button>
                 </div>
               </Empty>
             </div>
           </main>
         </div>
+      )}
+      {persisted.mode === "cloud" && (
+        <>
+          <EditProfileDialog
+            open={editProfileOpen}
+            onOpenChange={setEditProfileOpen}
+            displayName={persisted.account.displayName}
+            email={persisted.account.email}
+            avatar={persisted.account.avatar}
+            onSave={async (patch: {
+              displayName: string;
+              avatar: CloudAccountAvatar | null;
+            }) => {
+              const cur = persistedRef.current;
+              if (cur.mode !== "cloud") return;
+              const tok = await getValidAccessToken();
+              const { account } = await updateCloudProfile(
+                cur.controlPlaneUrl,
+                tok,
+                patch,
+              );
+              const latest = persistedRef.current;
+              if (latest.mode === "cloud") {
+                onUpdatePersisted({ ...latest, account });
+              }
+              void cloudMeQuery.refetch();
+            }}
+          />
+          <ChangeEmailDialog
+            open={changeEmailOpen}
+            onOpenChange={setChangeEmailOpen}
+            currentEmail={persisted.account.email}
+            hasEmailIdentity={(cloudIdentitiesQuery.data ?? []).some(
+              (id) => id.provider === "email",
+            )}
+            onStartChange={async (newEmail) => {
+              const cur = persistedRef.current;
+              if (cur.mode !== "cloud") return;
+              const tok = await getValidAccessToken();
+              await startCloudEmailChange(cur.controlPlaneUrl, tok, newEmail);
+            }}
+            onConfirmChange={async (newEmail, code) => {
+              const cur = persistedRef.current;
+              if (cur.mode !== "cloud") return;
+              const tok = await getValidAccessToken();
+              const { account } = await confirmCloudEmailChange(
+                cur.controlPlaneUrl,
+                tok,
+                newEmail,
+                code,
+              );
+              const latest = persistedRef.current;
+              if (latest.mode === "cloud") {
+                onUpdatePersisted({ ...latest, account });
+              }
+              void cloudMeQuery.refetch();
+              void cloudIdentitiesQuery.refetch();
+            }}
+            onReauthRequired={(retry) => triggerWebReauth(retry)}
+          />
+          <DeleteAccountDialog
+            open={deleteAccountOpen}
+            onOpenChange={setDeleteAccountOpen}
+            email={persisted.account.email}
+            plan={
+              cloudMeQuery.data?.entitlements?.plan ??
+              persisted.entitlements?.plan
+            }
+            onDelete={async () => {
+              const cur = persistedRef.current;
+              if (cur.mode !== "cloud") return;
+              const tok = await getValidAccessToken();
+              await deleteCloudAccount(cur.controlPlaneUrl, tok, identity);
+              await onBurnLogout();
+            }}
+            onReauthRequired={(retry) => triggerWebReauth(retry)}
+          />
+          <StepUpReauthDialog
+            open={reauthOpen}
+            onOpenChange={(open) => {
+              setReauthOpen(open);
+              if (!open) pendingReauthRetryRef.current = null;
+            }}
+            email={persisted.account.email}
+            identities={cloudIdentitiesQuery.data}
+            onStartEmailReauth={async () => {
+              const cur = persistedRef.current;
+              if (cur.mode !== "cloud") {
+                throw new Error("not signed in");
+              }
+              const tok = await getValidAccessToken();
+              return startCloudReauthEmail(cur.controlPlaneUrl, tok);
+            }}
+            onVerifyEmailReauth={async (code) => {
+              const cur = persistedRef.current;
+              if (cur.mode !== "cloud") return;
+              const tok = await getValidAccessToken();
+              await verifyCloudReauthEmail(cur.controlPlaneUrl, tok, code);
+            }}
+            onVerified={runWebReauthRetry}
+          />
+        </>
       )}
     </WorkbenchShell>
   );

@@ -2,7 +2,7 @@ import ActivityKit
 import AppIntents
 import Foundation
 
-/// Process-local hook registered by the main app to notify Hub/Host when a Live
+/// Process-local hook registered by the main app to notify Cloud/Host when a Live
 /// Activity is dismissed from the lock screen / Dynamic Island button.
 enum LeverLiveActivityHooks {
     nonisolated(unsafe) static var onDismissActivities: (@Sendable ([(id: String, scope: String)]) async -> Void)?
@@ -162,13 +162,13 @@ struct LeverActivityAttributes: ActivityAttributes, Hashable {
         }
     }
 
-    /// Opaque scope tag: "hub" (or legacy space UUID / "") for Hub-aggregated
+    /// Opaque scope tag: "cloud" (or "cloud:<accountId>") for Lever Cloud-aggregated
     /// activities, or "direct:<hostId>" for direct LAN host activities.
     let space: String
 }
 
 /// Immediately dismisses the current Lever Live Activity locally and notifies
-/// Hub/Host in the background so future Push-to-Start waves are never blocked.
+/// Cloud/Host in the background so future Push-to-Start waves are never blocked.
 struct DismissLeverLiveActivityIntent: LiveActivityIntent {
     static var title: LocalizedStringResource = "Dismiss Live Activity"
     static var description = IntentDescription("Immediately dismiss the Lever Live Activity from the Dynamic Island and Lock Screen")

@@ -19,8 +19,8 @@ import app.lever.mobile.model.LeverJson
 import app.lever.mobile.model.PeerIndex
 import app.lever.mobile.model.PushNotice
 import app.lever.mobile.model.ReadMark
-import app.lever.mobile.model.ReadSyncRequest
 import app.lever.mobile.model.RequestAnswer
+import app.lever.mobile.store.LeverStore
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.put
@@ -177,7 +177,7 @@ class NotificationActionReceiver : BroadcastReceiver() {
             try {
                 LeverBridge.start(context.applicationContext)
                 val notice = LeverBridge.openPush(payload)
-                val spacePath = "/api/spaces/${notice.spaceId}"
+                val nodeBase = "/api/nodes/${LeverStore.enc(notice.deviceId)}"
                 when (action) {
                     ACTION_APPROVE, ACTION_DENY -> {
                         val allow = action == ACTION_APPROVE
@@ -198,13 +198,13 @@ class NotificationActionReceiver : BroadcastReceiver() {
                         val body = LeverJson.encodeToString(cmd.toPeerCommandJson())
                         LeverBridge.request<CommandReceipt>(
                             "POST",
-                            "$spacePath/nodes/${notice.deviceId}/requests/$reqId/answer",
+                            "$nodeBase/requests/${LeverStore.enc(reqId)}/answer",
                             body,
                         )
                     }
                     ACTION_MARK_READ -> {
                         val overview = runCatching {
-                            LeverBridge.request<PeerIndex>("GET", "$spacePath/nodes/${notice.deviceId}/overview")
+                            LeverBridge.request<PeerIndex>("GET", "$nodeBase/overview")
                         }.getOrNull()
                         val sessions = overview?.toRecords().orEmpty().filter { it.kind == "session" }
                         val marks = buildList {
@@ -230,10 +230,7 @@ class NotificationActionReceiver : BroadcastReceiver() {
                                 },
                             )
                             runCatching {
-                                LeverBridge.requestVoid("POST", "$spacePath/nodes/${notice.deviceId}/sessions/read", itemsBody)
-                            }
-                            runCatching {
-                                LeverBridge.requestVoidTyped("POST", "$spacePath/read", ReadSyncRequest(notice.deviceId, marks))
+                                LeverBridge.requestVoid("POST", "$nodeBase/sessions/read", itemsBody)
                             }
                         } else {
                             LeverBridge.prepareReconnect(false)

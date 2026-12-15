@@ -1,22 +1,36 @@
 # 部署 Lever Relay
 
-`lever-relay` 是 Lever 的新一代**零知识盲中继**（无 SQLite、无账号密码库、不接触任何聊天/代码/文件明文），全面取代旧版明文 `lever-hub`。
+`lever-relay` 是 Lever 的**零知识盲中继**（无 SQLite、无账号密码库、不接触任何聊天/代码/文件明文），同时支持**个人独立自部署（Standalone）**与 **Lever Cloud 托管/私有节点（Cloud）**两种模式。所有原生客户端（桌面端、执行节点、iOS、Android）之间建立端到端 `mtls-v1` 加密通道，浏览器工作台则通过 `web-e2ee-v2` 与目标主机端到端加密通信。
 
 ## 1. 个人零知识自部署（Standalone 模式）
 
-无需初始化管理员密码、无需数据库备份。首次启动会自动在数据目录生成高熵接入密钥 `relay.secret`：
+从 [GitHub Releases](https://github.com/alfredxw/lever/releases/latest) 下载部署包 `lever-relay-deploy-<版本>.tar.gz` 与对应服务器架构的镜像包 `lever-relay-<版本>-linux-<架构>.tar.gz`（Intel/AMD 选 `amd64`，ARM 选 `arm64`，镜像包内含 `lever-relay` 与可选 `lever-node`）。
+
+解压部署包并导入镜像后，即可一键启动（无需初始化管理员密码、无需数据库备份；首次启动会自动在数据目录生成高熵接入密钥 `relay.secret`，并默认通过 `/srv/web` 提供内置的零知识 Cloud Web 工作台）：
 
 ```sh
+docker load -i lever-relay-<版本>-linux-<架构>.tar.gz
 cp .env.example .env
 docker compose up -d relay
 docker compose exec relay /lever-relay secret
 ```
 
-内网或无域名服务器可启用 `--tls-self-signed`（`LEVER_RELAY_TLS_SELF_SIGNED=1`），执行 `lever-relay secret --tls-self-signed` 即可同时获取接入密钥与 SPKI 证书指纹。
+将输出的 `secret` 与 Relay 地址填入桌面端「设置 → 远程与设备」或移动端即可完成零知识接入。若仅需中继通道、不提供 Web 工作台页面，可在 `.env` 中将 `LEVER_RELAY_WEB_DIR=` 留空。
+
+### HTTPS 与证书模式
+
+- **反向代理**：保持默认 `LEVER_RELAY_BIND=127.0.0.1` 与 `LEVER_RELAY_PORT=8090`，由 Nginx / Caddy 转发 HTTPS 与 WebSocket 即可。
+- **公网自动证书（ACME）**：将 `LEVER_RELAY_ACME_DOMAIN` 设为解析到服务器的公网域名，`LEVER_RELAY_BIND` 设为公网网卡地址，`LEVER_RELAY_PORT=443`，并开放公网 **TCP 443 + UDP 443**，Relay 将自动签发并续期证书，同时承载 HTTPS/WSS 与 QUIC（ALPN `lever-relay/1`）。
+- **静态自有证书**：挂载证书文件并在 `.env` 中设置 `LEVER_RELAY_TLS_CERT` 与 `LEVER_RELAY_TLS_KEY`。
+- **内网无域名（自签名 + SPKI 指纹固定）**：设置 `LEVER_RELAY_TLS_SELF_SIGNED=1`（或启动参数 `--tls-self-signed`），执行以下命令同时获取接入密钥与 SPKI 证书指纹（`tlsPin`），桌面端与手机端无需安装根证书即可校验直连：
+
+```sh
+docker compose exec relay /lever-relay secret --tls-self-signed
+```
 
 ## 2. Lever Cloud 托管 / 自建私有中继（Cloud 模式）
 
-纯无状态运行，自动从 `LEVER_RELAY_CONTROL_PLANE/.well-known/lever-control.json` 拉取并轮换 Ed25519 公钥离线验票，并定期向控制面上报节点健康态与流量增量：
+纯无状态运行，自动从 `LEVER_RELAY_CONTROL_PLANE/.well-known/lever-control.json` 拉取并轮换 Ed25519 公钥离线验票，并定期向控制面上报节点健康态与流量增量（Cloud 节点通常不需要静态 Web 页面，可将 `LEVER_RELAY_WEB_DIR=` 留空）：
 
 ```sh
 lever-relay --mode=cloud \
@@ -31,11 +45,81 @@ lever-relay --mode=cloud \
 
 开放公网 **TCP 443 + UDP 443** 即可同时承载 HTTPS/WSS 与 QUIC（ALPN `lever-relay/1`）。
 
-## 3. 同机运行无界面执行节点（`lever-node`）
+## 3. 手机系统推送
+
+如需通过自建 Relay 转发零知识 APNs / FCM 锁屏唤醒通知，可在 `compose.override.yaml` 中挂载推送配置目录，并在 `.env` 中设置 `LEVER_RELAY_PUSH_CONFIG=/run/lever-push/config.json`（容器 UID `65532` 需有读取权限）：
+
+```yaml
+services:
+  relay:
+    volumes:
+      - ./push:/run/lever-push:ro
+```
+
+自行签发 App 时可配置 APNs / FCM 凭据，或使用发行方提供的推送中继：
+
+```json
+{
+  "apns": {"keyFile":"AuthKey.p8","keyId":"APPLE_KEY_ID","teamId":"APPLE_TEAM_ID","topic":"app.lever.mobile","environment":"auto"},
+  "fcm": {"serviceAccountFile":"service-account.json","firebase":{"projectId":"PROJECT_ID","appId":"ANDROID_APP_ID","apiKey":"ANDROID_API_KEY","senderId":"PROJECT_NUMBER"}}
+}
+```
+
+推送转发只接触设备 token 与加密定位载荷，聊天正文、审批命令与解密密钥始终保留在手机与执行机之间。
+
+## 4. 同机或独立主机运行无界面执行节点（`lever-node`）
+
+官方发布镜像包已同时包含 `lever-relay` 与 `lever-node`；从源码构建可执行：
 
 ```sh
-WITH_NODE=1 ./deploy/relay/build-image.sh 0.6.0
+pnpm --dir web build
+pnpm --dir web build:cloud
+WITH_NODE=1 ./deploy/relay/build-image.sh 0.5.0
+```
+
+在部署目录启用 `node` profile 与 Relay 同机运行（两个容器共享网络命名空间，各自使用独立数据卷）：
+
+```sh
 docker compose --profile node up -d
 ```
 
-独立 Linux 主机可参考 `systemd/lever-node.service` 与 `systemd/lever-node-user.service` 以常驻服务方式运行 `lever serve`。
+### 无界面执行节点接入与配对
+
+- **接入自建独立盲中继（Standalone Relay）**：
+
+```sh
+docker compose exec -T node lever remote relay set \
+  --endpoint https://relay.example.com \
+  --secret-stdin <<< "$RELAY_SECRET"
+# 如使用自签名证书，附加 --tls-pin "$TLS_PIN"；使用自定义 QUIC 端口可加 --quic-port 8443
+docker compose exec node lever remote relay status
+```
+
+- **接入 Lever Cloud（方式 A：通过已有可信设备的一次性邀请链接加入，推荐）**：
+
+在已登录 Lever Cloud 的桌面端或手机端生成邀请链接，再在无界面节点执行：
+
+```sh
+docker compose exec node lever remote cloud join-invite --role executor 'leverdevice://cloud-invite?...'
+docker compose exec node lever remote cloud status
+```
+
+- **接入 Lever Cloud（方式 B：邮箱验证码或 OAuth 登录）**：
+
+```sh
+# 邮箱验证码登录
+docker compose exec node lever remote cloud login --email you@example.com
+docker compose exec node lever remote cloud verify --email you@example.com --code 123456 --role executor
+
+# 或 OAuth 登录（无图形界面主机加 --no-open 打印授权链接到本机浏览器打开）
+docker compose exec node lever remote cloud login --provider github --no-open --role executor
+```
+
+### 独立 Linux 主机（systemd）
+
+在独立 Linux 主机上，将 `lever` 二进制安装到 `/usr/local/bin/lever`：
+
+- **个人账号常驻**：将 `systemd/lever-node-user.service` 复制到 `~/.config/systemd/user/`，执行 `loginctl enable-linger "$USER"` 与 `systemctl --user enable --now lever-node-user`。
+- **系统服务常驻**：参考 `systemd/lever-node.service` 以专用 `lever` 账号运行 `lever serve`。
+
+服务启动后，以同一运行账号执行上述 `lever remote relay set` 或 `lever remote cloud join-invite` / `login` 命令完成接入（若使用自定义数据目录，请传入同一个 `--data-dir`）。

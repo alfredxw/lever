@@ -204,3 +204,119 @@ func TestOAuthClientAndPKCE(t *testing.T) {
 		t.Fatalf("UnlinkIdentity: %v", err)
 	}
 }
+
+func TestAccountProfileEmailChangeReauthAndSessions(t *testing.T) {
+	var seenUA string
+	var reauthDone bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenUA = r.Header.Get("User-Agent")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/me":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"account": Account{
+					ID:          "acc-1",
+					Email:       "alice@example.com",
+					DisplayName: "Alice",
+					Avatar:      &AccountAvatar{Kind: "emoji", Color: "amber", Value: "⚡"},
+				},
+				"entitlements": Entitlements{AccountID: "acc-1", Plan: "pro"},
+				"session": MeSessionMeta{
+					ID:               "sess-1",
+					DeviceID:         "dev-1",
+					Ephemeral:        false,
+					FreshPrimaryAuth: reauthDone,
+				},
+			})
+		case r.Method == http.MethodPatch && r.URL.Path == "/v1/me":
+			var raw map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&raw)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"account": Account{
+					ID:          "acc-1",
+					Email:       "alice@example.com",
+					DisplayName: "Alice Lin",
+					Avatar:      &AccountAvatar{Kind: "monogram", Color: "blue"},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/account/email/start":
+			if !reauthDone {
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"code":  "reauth_required",
+					"error": "recent sign-in verification is required",
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"challengeId": "ch-1", "expiresIn": 600})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/auth/reauth/email/start":
+			_ = json.NewEncoder(w).Encode(map[string]any{"challengeId": "rch-1", "email": "alice@example.com", "expiresIn": 600})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/auth/reauth/email/verify":
+			reauthDone = true
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "freshPrimaryAuth": true})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/account/email/confirm":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"account": Account{ID: "acc-1", Email: "new@example.com", DisplayName: "Alice Lin"},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/auth/sessions":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"sessions": []SessionInfo{
+					{ID: "sess-1", Current: true, DeviceName: "MacBook Pro", DevicePlatform: "darwin", DeviceRole: "workstation"},
+					{ID: "sess-2", Current: false, DeviceName: "iPhone", DevicePlatform: "ios", DeviceRole: "controller"},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/auth/sessions/revoke-others":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "revoked": 1})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cli := &Client{
+		BaseURL:     srv.URL,
+		AccessToken: "at-1",
+		UserAgent:   "Lever-Desktop/1 (darwin)",
+	}
+	acc, ent, sess, err := cli.MeFull(context.Background())
+	if err != nil {
+		t.Fatalf("MeFull: %v", err)
+	}
+	if seenUA != "Lever-Desktop/1 (darwin)" {
+		t.Fatalf("expected custom User-Agent, got %q", seenUA)
+	}
+	if acc.DisplayName != "Alice" || acc.Avatar == nil || acc.Avatar.Value != "⚡" || ent.Plan != "pro" || sess == nil || sess.FreshPrimaryAuth {
+		t.Fatalf("unexpected MeFull result: acc=%+v ent=%+v sess=%+v", acc, ent, sess)
+	}
+
+	name := "Alice Lin"
+	updated, err := cli.UpdateProfile(context.Background(), &name, true, &AccountAvatar{Kind: "monogram", Color: "blue"})
+	if err != nil || updated.DisplayName != "Alice Lin" || updated.Avatar == nil || updated.Avatar.Color != "blue" {
+		t.Fatalf("UpdateProfile: %+v err=%v", updated, err)
+	}
+
+	// Expect reauth_required before reauth.
+	if _, _, err := cli.StartEmailChange(context.Background(), "new@example.com"); !IsReauthRequired(err) {
+		t.Fatalf("expected IsReauthRequired, got %v", err)
+	}
+	if cid, email, exp, err := cli.ReauthEmailStart(context.Background()); err != nil || cid != "rch-1" || email != "alice@example.com" || exp != 600 {
+		t.Fatalf("ReauthEmailStart: cid=%q email=%q exp=%d err=%v", cid, email, exp, err)
+	}
+	if err := cli.ReauthEmailVerify(context.Background(), "123456"); err != nil {
+		t.Fatalf("ReauthEmailVerify: %v", err)
+	}
+	if cid, exp, err := cli.StartEmailChange(context.Background(), "new@example.com"); err != nil || cid != "ch-1" || exp != 600 {
+		t.Fatalf("StartEmailChange after reauth: cid=%q exp=%d err=%v", cid, exp, err)
+	}
+	confirmed, err := cli.ConfirmEmailChange(context.Background(), "new@example.com", "654321")
+	if err != nil || confirmed.Email != "new@example.com" {
+		t.Fatalf("ConfirmEmailChange: %+v err=%v", confirmed, err)
+	}
+	sessions, err := cli.ListSessions(context.Background())
+	if err != nil || len(sessions) != 2 || sessions[0].DeviceName != "MacBook Pro" {
+		t.Fatalf("ListSessions: %+v err=%v", sessions, err)
+	}
+	revoked, err := cli.RevokeOtherSessions(context.Background())
+	if err != nil || revoked != 1 {
+		t.Fatalf("RevokeOtherSessions: revoked=%d err=%v", revoked, err)
+	}
+}

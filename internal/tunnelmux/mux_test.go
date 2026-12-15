@@ -96,7 +96,7 @@ func TestSMUXControlAndStreams(t *testing.T) {
 
 func TestQUICSessionStreams(t *testing.T) {
 	tlsCfg := testTLSConfig(t)
-	ln, err := ListenQUIC("127.0.0.1:0", tlsCfg)
+	ln, err := ListenQUICProtos("127.0.0.1:0", tlsCfg, []string{"lever-test/1"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,7 +129,7 @@ func TestQUICSessionStreams(t *testing.T) {
 		done <- nil
 	}()
 
-	conn, err := DialQUIC(t.Context(), ln.Addr().String(), tlsCfg)
+	conn, err := DialQUICProto(t.Context(), ln.Addr().String(), tlsCfg, "lever-test/1")
 	if err != nil {
 		t.Fatal(err)
 	}

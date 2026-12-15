@@ -50,7 +50,7 @@ data class NoteConflictState(
 
 /**
  * Cross-device Works, Notes (offline TipTap + Markdown + 3-way merge),
- * Automations, and Offline WorkChange Outbox / Hub Mailbox store
+ * Automations, and Offline WorkChange Outbox store
  * mirroring iOS WorksStore.swift.
  */
 class WorksStore(private val parent: LeverStore) {
@@ -565,7 +565,7 @@ class WorksStore(private val parent: LeverStore) {
 
         return try {
             for (hash in assets) {
-                uploadCachedNoteAsset(deviceId, hash, viaMailbox = false)
+                uploadCachedNoteAsset(deviceId, hash)
             }
             val saved = LeverBridge.request<TaskNote>(
                 "PUT",
@@ -593,7 +593,7 @@ class WorksStore(private val parent: LeverStore) {
                 parent.showBanner(err.message ?: L("保存失败（HTTP ${err.status}）", "Save failed (HTTP ${err.status})"))
                 return Result.failure(err)
             }
-            // Offline or transient failure: queue into durable WorkChange outbox + Hub mailbox
+            // Offline or transient failure: queue into durable WorkChange outbox (routed via Relay Dropbox when available)
             val change = WorkChange(
                 id = mutationId,
                 deviceId = deviceId,
@@ -649,17 +649,12 @@ class WorksStore(private val parent: LeverStore) {
         }
     }
 
-    private suspend fun uploadCachedNoteAsset(deviceId: String, hash: String, viaMailbox: Boolean) {
+    private suspend fun uploadCachedNoteAsset(deviceId: String, hash: String) {
         val file = File(noteAssetsDir, hash)
         if (!file.exists()) return
         val b64 = android.util.Base64.encodeToString(file.readBytes(), android.util.Base64.NO_WRAP)
         val payload = LeverJson.encodeToString(buildJsonObject { put("name", hash); put("data", b64) })
-        if (viaMailbox) {
-            val space = parent.state.value.spacePath ?: return
-            LeverBridge.requestVoid("PUT", "$space/outbox/${LeverStore.enc(deviceId)}/assets/$hash", payload)
-        } else {
-            LeverBridge.requestVoid("POST", "/api/nodes/${LeverStore.enc(deviceId)}/tasks/note-assets", payload)
-        }
+        LeverBridge.requestVoid("POST", "/api/nodes/${LeverStore.enc(deviceId)}/tasks/note-assets", payload)
     }
 
     // MARK: - Automations CRUD & Run Control
@@ -798,7 +793,7 @@ class WorksStore(private val parent: LeverStore) {
         refreshAll(silent = true)
     }
 
-    // MARK: - Offline Outbox & Hub Staggered Mailbox Sync
+    // MARK: - Offline Outbox & Relay Encrypted Dropbox Sync
 
     private fun queueOrSendChange(
         deviceId: String,
@@ -841,82 +836,13 @@ class WorksStore(private val parent: LeverStore) {
     private suspend fun drainWorkChanges() {
         if (outboxChanges.isEmpty()) return
         val remaining = mutableListOf<WorkChange>()
-        val space = parent.state.value.spacePath
-        val isDirect = parent.state.value.isDirectMode
-
-        // Reconcile already-mailboxed items against the Hub outbox so completed
-        // entries are forgotten cleanly instead of being re-sent directly when online.
-        val mailboxByDevice = mutableMapOf<String, Map<String, MailboxItem>?>()
-        if (!isDirect && space != null) {
-            val mailboxDevices = outboxChanges.filter { it.mailboxed }.map { it.deviceId }.distinct()
-            for (devId in mailboxDevices) {
-                mailboxByDevice[devId] = runCatching {
-                    LeverBridge.request<List<MailboxItem>>("GET", "$space/outbox/${LeverStore.enc(devId)}")
-                        .associateBy { it.id }
-                }.getOrNull()
-            }
-        }
 
         for (change in outboxChanges) {
-            if (change.mailboxed && !isDirect && space != null) {
-                val remoteMap = mailboxByDevice[change.deviceId]
-                if (remoteMap != null) {
-                    val remote = remoteMap[change.id]
-                    if (remote == null) {
-                        change.noteId?.let { removeNoteDraft("${change.deviceId}|$it") }
-                        continue
-                    }
-                    when (remote.status) {
-                        "queued", "running" -> {
-                            // Still queued on Hub mailbox; let Hub deliver it without duplicate direct POST.
-                            remaining.add(change)
-                            continue
-                        }
-                        "applied", "completed" -> {
-                            if (change.noteId != null) {
-                                remote.result?.body?.let { bodyEl ->
-                                    runCatching {
-                                        LeverJson.decodeFromJsonElement(TaskNote.serializer(), bodyEl)
-                                    }.getOrNull()?.let { savedNote ->
-                                        parent.db.saveNoteDoc(change.deviceId, savedNote, savedNote.plainText)
-                                    }
-                                }
-                                removeNoteDraft("${change.deviceId}|${change.noteId}")
-                            }
-                            runCatching {
-                                LeverBridge.requestVoid("DELETE", "$space/outbox/${LeverStore.enc(change.deviceId)}/${LeverStore.enc(change.id)}")
-                            }
-                            continue
-                        }
-                        "conflict" -> {
-                            change.noteId?.let { removeNoteDraft("${change.deviceId}|$it") }
-                            parent.showBanner(
-                                L(
-                                    "离线修改与电脑上的修改冲突，已另存为一份笔记",
-                                    "Offline edit conflicted with Desktop and was saved as a separate note",
-                                ),
-                            )
-                            runCatching {
-                                LeverBridge.requestVoid("DELETE", "$space/outbox/${LeverStore.enc(change.deviceId)}/${LeverStore.enc(change.id)}")
-                            }
-                            continue
-                        }
-                        else -> {
-                            parent.showBanner(L("一项离线修改未能应用", "An offline edit could not be applied"))
-                            runCatching {
-                                LeverBridge.requestVoid("DELETE", "$space/outbox/${LeverStore.enc(change.deviceId)}/${LeverStore.enc(change.id)}")
-                            }
-                            continue
-                        }
-                    }
-                }
-            }
-
             val device = parent.deviceById(change.deviceId)
             val rawBody = change.body?.let { LeverJson.encodeToString(JsonElement.serializer(), it) }.orEmpty()
-            if (device?.online == true || (isDirect && change.assets.isEmpty())) {
+            if (device?.online == true || change.assets.isEmpty()) {
                 val result = runCatching {
-                    for (h in change.assets) uploadCachedNoteAsset(change.deviceId, h, viaMailbox = false)
+                    for (h in change.assets) uploadCachedNoteAsset(change.deviceId, h)
                     LeverBridge.requestVoid(change.method, "/api/nodes/${LeverStore.enc(change.deviceId)}${change.path}", rawBody)
                 }
                 if (result.isSuccess) {
@@ -926,31 +852,6 @@ class WorksStore(private val parent: LeverStore) {
                 val err = result.exceptionOrNull()
                 if (err is LeverCoreException.Http && WorksIssueApi.isPermanentClientError(err.status)) {
                     parent.showBanner(err.message ?: L("离线变更已被拒绝（HTTP ${err.status}）", "Offline change rejected (HTTP ${err.status})"))
-                    continue
-                }
-            }
-            // Device offline + Hub available + mailbox_v1: hand off to Hub staggered mailbox
-            if (!isDirect && space != null && !change.mailboxed && device?.node?.supportsMailbox == true) {
-                val handoff = runCatching {
-                    for (h in change.assets) uploadCachedNoteAsset(change.deviceId, h, viaMailbox = true)
-                    val envelope = LeverJson.encodeToString(
-                        buildJsonObject {
-                            put("id", change.id)
-                            put("method", change.method)
-                            put("path", change.path)
-                            change.body?.let { put("body", it) }
-                            put("assets", LeverJson.encodeToJsonElement(change.assets))
-                        },
-                    )
-                    LeverBridge.requestVoid("POST", "$space/outbox/${LeverStore.enc(change.deviceId)}", envelope)
-                }
-                if (handoff.isSuccess) {
-                    remaining.add(change.copy(mailboxed = true))
-                    continue
-                }
-                val err = handoff.exceptionOrNull()
-                if (err is LeverCoreException.Http && WorksIssueApi.isPermanentClientError(err.status)) {
-                    parent.showBanner(err.message ?: L("离线变更无法入箱（HTTP ${err.status}）", "Could not queue offline change (HTTP ${err.status})"))
                     continue
                 }
             }

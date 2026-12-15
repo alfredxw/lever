@@ -1,98 +1,37 @@
 package httpapi_test
 
 import (
-	"bytes"
-	"crypto/ed25519"
-	"crypto/rand"
 	"encoding/json"
-	"io"
-	"net/http"
-	"net/http/cookiejar"
-	"net/http/httptest"
 	"strings"
 	"testing"
-	"testing/fstest"
 	"time"
 
-	"lever/internal/hub"
 	"lever/internal/model"
 	"lever/internal/remote"
 	p "lever/internal/remoteproto"
 )
 
 func TestCrossDeviceDelegationEndToEnd(t *testing.T) {
-	h, err := hub.Open(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer h.Close()
-	if err = h.Setup("owner", "a test-only password"); err != nil {
-		t.Fatal(err)
-	}
-	server := httptest.NewServer(h.Handler(fstest.MapFS{"hub.html": {Data: []byte("Lever Hub")}}))
-	defer server.Close()
-
-	jar, _ := cookiejar.New(nil)
-	client := &http.Client{Jar: jar}
-	hubReq := func(method, path string, input any, status int, out any) {
-		t.Helper()
-		b, _ := json.Marshal(input)
-		r, _ := http.NewRequest(method, server.URL+path, bytes.NewReader(b))
-		r.Header.Set("Content-Type", "application/json")
-		resp, err := client.Do(r)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer resp.Body.Close()
-		raw, _ := io.ReadAll(resp.Body)
-		if resp.StatusCode != status {
-			t.Fatalf("%s %s: %d: %s", method, path, resp.StatusCode, raw)
-		}
-		if out != nil {
-			if err := json.Unmarshal(raw, out); err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
-	hubReq("POST", "/api/login", map[string]string{"name": "owner", "password": "a test-only password"}, 200, nil)
-	var account struct{ Spaces []p.Space }
-	hubReq("GET", "/api/me", nil, 200, &account)
-	spaceID := account.Spaces[0].ID
-	spaceRoot := "/api/spaces/" + spaceID
-	ticket := func(role p.Role) string {
-		var v struct{ Code string }
-		hubReq("POST", spaceRoot+"/tickets", map[string]p.Role{"role": role}, 200, &v)
-		return v.Code
-	}
-
-	// Workstation A (caller) and Workstation B (remote executor).
+	// Workstation A (caller) and Workstation B (remote executor) paired directly over LAN.
 	hostA := newFixture(t)
 	defer hostA.s.Remote.Close()
 	hostB := newFixture(t)
 	defer hostB.s.Remote.Close()
 
-	var scopeA, scopeB model.SharedScope
-	hostA.request("POST", "/remote", remote.Management{
-		Action: "pair",
-		Pair:   remote.PairConfig{Hub: server.URL, Code: ticket(p.Workstation), Role: p.Workstation, Name: "MacBook-A"},
-	}, 200, &scopeA)
-	hostB.request("POST", "/remote", remote.Management{
-		Action: "pair",
-		Pair:   remote.PairConfig{Hub: server.URL, Code: ticket(p.Workstation), Role: p.Workstation, Name: "Linux-B"},
-	}, 200, &scopeB)
-
-	// Executor C cannot list devices or reverse-delegate.
-	pubC, privC, _ := ed25519.GenerateKey(rand.Reader)
-	execClient, err := p.Pair(t.Context(), server.URL, p.PairInput{
-		Code: ticket(p.Executor), Role: p.Executor,
-		Identity: p.Identity{ID: p.NewID(), PublicKey: pubC}, Name: "Executor-C", Platform: "linux",
-	}, privC)
+	rawTicket, err := hostB.s.Remote.Manage(t.Context(), remote.Management{Action: "lan_ticket"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := execClient.Do(t.Context(), "GET", spaceRoot+"/devices", nil, nil); err == nil {
-		t.Fatal("executor node should not be able to enumerate space devices")
+	ticketB := rawTicket.(remote.LANTicketResult)
+	scopeB := ticketB.Scope
+
+	if _, err := hostA.s.Remote.Manage(t.Context(), remote.Management{
+		Action: "pair",
+		Pair:   remote.PairConfig{Link: ticketB.Link, Role: p.Workstation, Name: "MacBook-A"},
+	}); err != nil {
+		t.Fatal(err)
 	}
+	scopeA := model.SharedScope{HubID: hostA.a.Store.DeviceID, SpaceID: hostA.a.Store.DeviceID}
 
 	// Configure exposed agents on Host B: workerB (accepts delegations, full_access) and privateB (acceptDelegations=false).
 	workerB := hostB.agent("codex")
@@ -124,10 +63,8 @@ func TestCrossDeviceDelegationEndToEnd(t *testing.T) {
 	leadA.Profile.Permission = "ask"
 	leadA.Profile.DelegationPolicy = model.DelegationPolicyAll
 	hostA.request("PUT", "/agents/"+leadA.ID, leadA, 200, &leadA)
-	// Private local chat on Host A (SharedScope == nil).
 	chatA := hostA.chat(leadA)
 
-	// Wait until Host A discovers workerB via Hub archive.
 	waitCond := func(msg string, check func() bool) {
 		t.Helper()
 		deadline := time.Now().Add(12 * time.Second)
@@ -207,15 +144,6 @@ func TestCrossDeviceDelegationEndToEnd(t *testing.T) {
 	}
 	if dRemote.DeviceID != hostB.a.Store.DeviceID || dRemote.ChatID == "" || dRemote.RunID == "" {
 		t.Fatalf("expected auto-accepted remote delegation with remote chatId/runId, got %+v", dRemote)
-	}
-
-	// Verify Host A's private chat was NOT exposed via Hub peer overview.
-	var overviewA p.NodeOverview
-	hubReq("GET", spaceRoot+"/nodes/"+hostA.a.Store.DeviceID+"/overview", nil, 200, &overviewA)
-	for _, chat := range overviewA.Chats {
-		if chat.ID == chatA.ID {
-			t.Fatalf("private parent chatA leaked to Hub peer overview: %+v", chat)
-		}
 	}
 
 	// Verify Host B's child run got capped permission ("ask", NOT "full_access") and remote source metadata.

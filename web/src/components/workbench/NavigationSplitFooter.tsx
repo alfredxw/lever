@@ -12,6 +12,7 @@ export interface NavigationSplitFooterProps {
   visualState: CloudVisualState;
   label: string;
   initial: string;
+  avatar?: ReactNode;
   plan?: string;
   sublabel?: string;
   accountTitle: string;
@@ -35,6 +36,7 @@ export function NavigationSplitFooter({
   visualState,
   label,
   initial,
+  avatar,
   plan,
   sublabel,
   accountTitle,
@@ -60,22 +62,24 @@ export function NavigationSplitFooter({
             aria-label={accountAriaLabel}
             aria-haspopup="dialog"
           >
-            <span
-              className={cn("cloud-nav-avatar", signedOut && "is-signed-out")}
-              aria-hidden="true"
-            >
-              {signedOut ? (
+            {signedOut ? (
+              <span
+                className="cloud-nav-avatar is-signed-out"
+                aria-hidden="true"
+              >
                 <Cloud className="size-[11px]" strokeWidth={2.1} />
-              ) : (
-                <>
-                  {initial}
-                  <span
-                    className="cloud-nav-avatar-dot"
-                    data-state={visualState}
-                  />
-                </>
-              )}
-            </span>
+              </span>
+            ) : avatar ? (
+              avatar
+            ) : (
+              <span className="cloud-nav-avatar" aria-hidden="true">
+                {initial}
+                <span
+                  className="cloud-nav-avatar-dot"
+                  data-state={visualState}
+                />
+              </span>
+            )}
             <span className="navigation-account-meta">
               <span className="navigation-account-name-row">
                 <span className="navigation-account-name">{label}</span>

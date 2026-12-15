@@ -735,7 +735,7 @@ enum SessionWatchFormatting {
 
 // MARK: - Offline changes
 
-/// A Works change for one device, sent directly or left in the Hub mailbox.
+/// A Works change for one device, queued locally and sent directly or via Relay Encrypted Dropbox.
 struct WorkChange: Codable, Sendable, Identifiable {
     let id: String
     let deviceId: String
@@ -755,8 +755,6 @@ struct WorkChange: Codable, Sendable, Identifiable {
     var attempted = false
     /// Bounded retry count for stale-base 409 self-recovery.
     var versionRetries = 0
-    /// Set once the Hub holds the change for an offline device.
-    var mailboxed = false
 
     init(
         id: String,
@@ -770,8 +768,7 @@ struct WorkChange: Codable, Sendable, Identifiable {
         clientEditGen: Int? = nil,
         clientSessionId: String? = nil,
         attempted: Bool = false,
-        versionRetries: Int = 0,
-        mailboxed: Bool = false
+        versionRetries: Int = 0
     ) {
         self.id = id
         self.deviceId = deviceId
@@ -785,11 +782,10 @@ struct WorkChange: Codable, Sendable, Identifiable {
         self.clientSessionId = clientSessionId
         self.attempted = attempted
         self.versionRetries = versionRetries
-        self.mailboxed = mailboxed
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, deviceId, method, path, body, assets, noteId, sentGeneration, clientEditGen, clientSessionId, attempted, versionRetries, mailboxed
+        case id, deviceId, method, path, body, assets, noteId, sentGeneration, clientEditGen, clientSessionId, attempted, versionRetries
     }
 
     init(from decoder: Decoder) throws {
@@ -806,18 +802,5 @@ struct WorkChange: Codable, Sendable, Identifiable {
         clientSessionId = try c.decodeIfPresent(String.self, forKey: .clientSessionId)
         attempted = try c.decodeIfPresent(Bool.self, forKey: .attempted) ?? false
         versionRetries = try c.decodeIfPresent(Int.self, forKey: .versionRetries) ?? 0
-        mailboxed = try c.decodeIfPresent(Bool.self, forKey: .mailboxed) ?? false
     }
-}
-
-struct MailboxResult: Codable, Sendable {
-    let status: Int
-    var body: JSONValue? = nil
-    var copyId: String? = nil
-}
-
-struct MailboxItem: Codable, Sendable {
-    let id: String
-    let status: String
-    var result: MailboxResult? = nil
 }

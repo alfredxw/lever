@@ -25,6 +25,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -36,6 +37,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -54,6 +56,7 @@ import kotlinx.coroutines.launch
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonObject
 import java.net.URLEncoder
 import java.util.Locale
 
@@ -91,6 +94,21 @@ fun CloudRelaySheet(
     var showWebQrDialog by remember { mutableStateOf(false) }
     var webQrInput by remember { mutableStateOf("") }
     var showDeleteDialog by remember { mutableStateOf(false) }
+    var deleteEmailInput by remember { mutableStateOf("") }
+    var showEditProfileDialog by remember { mutableStateOf(false) }
+    var profileNameInput by remember { mutableStateOf("") }
+    var profileAvatarKind by remember { mutableStateOf("monogram") }
+    var profileAvatarColor by remember { mutableStateOf("default") }
+    var profileAvatarEmoji by remember { mutableStateOf("🦊") }
+    var showChangeEmailDialog by remember { mutableStateOf(false) }
+    var changeEmailInput by remember { mutableStateOf("") }
+    var changeEmailCodeInput by remember { mutableStateOf("") }
+    var changeEmailStep by remember { mutableStateOf(0) }
+    var showReauthDialog by remember { mutableStateOf(false) }
+    var reauthCodeSent by remember { mutableStateOf(false) }
+    var reauthTargetEmail by remember { mutableStateOf("") }
+    var reauthCodeInput by remember { mutableStateOf("") }
+    var pendingReauthRetry by remember { mutableStateOf<(suspend () -> Unit)?>(null) }
     var activeScannerMode by remember { mutableStateOf<String?>(null) } // "join" | "approve"
     var pendingCameraMode by remember { mutableStateOf<String?>(null) }
     var showInviteQrDialog by remember { mutableStateOf(false) }
@@ -100,6 +118,7 @@ fun CloudRelaySheet(
     var pendingApproveQrLink by remember { mutableStateOf<String?>(null) }
     var pendingApproveQrName by remember { mutableStateOf("") }
     var pendingApproveQrIsWeb by remember { mutableStateOf(true) }
+    var pendingEndorseWebDevice by remember { mutableStateOf<CloudDeviceView?>(null) }
 
     val cameraPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -134,7 +153,7 @@ fun CloudRelaySheet(
         val pub = uri.getQueryParameter("pub").orEmpty()
         if (id.isBlank() || dev.isBlank() || pub.isBlank()) return null
         val plat = uri.getQueryParameter("plat")?.trim().orEmpty()
-        val isWeb = plat.isEmpty() || plat == "web_ephemeral"
+        val isWeb = plat.isEmpty() || plat == "web" || plat == "web_ephemeral"
         val name = uri.getQueryParameter("name")?.trim().orEmpty().ifBlank { if (isWeb) "Web Browser" else "Lever" }
         return name to isWeb
     }
@@ -190,6 +209,29 @@ fun CloudRelaySheet(
                     relayFormLoaded = true
                 }
             }
+    }
+
+    fun triggerReauth(retry: suspend () -> Unit) {
+        pendingReauthRetry = retry
+        reauthCodeSent = false
+        reauthCodeInput = ""
+        reauthTargetEmail = cloudStatus?.email.orEmpty()
+        showReauthDialog = true
+    }
+
+    fun openEditProfile() {
+        profileNameInput = cloudStatus?.displayName.orEmpty()
+        profileAvatarKind = if (cloudStatus?.avatar?.kind == "emoji") "emoji" else "monogram"
+        profileAvatarColor = cloudStatus?.avatar?.color?.ifBlank { "default" } ?: "default"
+        profileAvatarEmoji = cloudStatus?.avatar?.takeIf { it.kind == "emoji" }?.value?.ifBlank { "🦊" } ?: "🦊"
+        showEditProfileDialog = true
+    }
+
+    fun openChangeEmail() {
+        changeEmailInput = ""
+        changeEmailCodeInput = ""
+        changeEmailStep = 0
+        showChangeEmailDialog = true
     }
 
     fun startOAuth(providerId: String, intent: String) {
@@ -253,7 +295,15 @@ fun CloudRelaySheet(
         })
         runCatching { LeverBridge.request<CloudVerifyResponse>("POST", "/native/cloud/oauth/exchange", body) }
             .onSuccess { res ->
-                if (res.intent == "link" || cb.intent == "link") {
+                if (res.intent == "reauth" || cb.intent == "reauth") {
+                    bannerText = L("身份验证通过", "Identity verified")
+                    LeverHaptics.confirm(view)
+                    showReauthDialog = false
+                    loadAll()
+                    val retry = pendingReauthRetry
+                    pendingReauthRetry = null
+                    if (retry != null) retry()
+                } else if (res.intent == "link" || cb.intent == "link") {
                     val label = cloudProviderLabel(res.provider.ifBlank { cb.provider.orEmpty() })
                     bannerText = L("已关联 $label 登录", "Linked $label")
                     LeverHaptics.confirm(view)
@@ -458,30 +508,105 @@ fun CloudRelaySheet(
 
                 val st = cloudStatus
                 if (st != null && st.signedIn) {
+                    val resolvedName = resolveCloudDisplayName(st.displayName, st.email)
+                    val hasCustomName = st.displayName.trim().isNotEmpty()
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Box(
-                                modifier = Modifier
-                                    .size(8.dp)
-                                    .clip(CircleShape)
-                                    .background(if (st.endorsed) colors.runningEmerald else colors.approvalAmber),
+                        Box(modifier = Modifier.iosPressClickable(enabled = !busy) { openEditProfile() }) {
+                            CloudAccountAvatarBadge(
+                                displayName = st.displayName,
+                                email = st.email,
+                                avatar = st.avatar,
+                                sizeDp = 48,
+                                statusColor = if (st.endorsed) colors.runningEmerald else colors.approvalAmber,
                             )
-                            Text(st.email.ifBlank { "Lever Cloud" }, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, color = colors.inkPrimary)
                         }
-                        st.entitlements?.plan?.takeIf { it.isNotBlank() }?.let { plan ->
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = resolvedName,
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = colors.inkPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false),
+                                )
+                                if (!hasCustomName) {
+                                    Text(
+                                        text = L("默认", "Default"),
+                                        fontSize = 10.sp,
+                                        color = colors.inkSecondary,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .background(colors.surfaceInset)
+                                            .padding(horizontal = 6.dp, vertical = 1.5.dp),
+                                    )
+                                }
+                                st.entitlements?.plan?.takeIf { it.isNotBlank() }?.let { plan ->
+                                    Text(
+                                        text = plan.uppercase(Locale.US),
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = colors.inkPrimary,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .background(colors.surfaceInset)
+                                            .padding(horizontal = 7.dp, vertical = 1.5.dp),
+                                    )
+                                }
+                            }
+                            if (st.email.isNotBlank()) {
+                                Text(
+                                    text = st.email,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.inkSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                        OutlinedButton(
+                            enabled = !busy,
+                            onClick = { openEditProfile() },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        ) {
+                            Text(L("编辑资料", "Edit"), fontSize = 12.sp)
+                        }
+                    }
+
+                    if (isPrivateRelayEmail(st.email) && !hasCustomName) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(colors.surfaceInset)
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
                             Text(
-                                text = plan.uppercase(Locale.US),
-                                fontSize = 11.sp,
+                                text = L("使用隐私中转邮箱时，建议设置自定义昵称或绑定常用邮箱。", "Using a private relay email. Set a custom nickname or bind a regular email."),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.inkSecondary,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text(
+                                text = L("设昵称", "Set"),
+                                fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = colors.inkPrimary,
                                 modifier = Modifier
-                                    .clip(RoundedCornerShape(999.dp))
-                                    .background(colors.surfaceInset)
-                                    .padding(horizontal = 8.dp, vertical = 2.dp),
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(colors.surface)
+                                    .iosPressClickable { openEditProfile() }
+                                    .padding(horizontal = 8.dp, vertical = 4.dp),
                             )
                         }
                     }
@@ -646,17 +771,21 @@ fun CloudRelaySheet(
                                                 .clip(RoundedCornerShape(8.dp))
                                                 .background(colors.userBubbleBg)
                                                 .iosPressClickable(enabled = !busy) {
-                                                    scope.launch {
-                                                        busy = true; errorText = null; bannerText = null
-                                                        val body = LeverJson.encodeToString(buildJsonObject { put("targetDeviceId", dev.id) })
-                                                        runCatching { LeverBridge.requestVoid("POST", "/native/cloud/endorse", body) }
-                                                            .onSuccess {
-                                                                bannerText = L("已为该设备签发背书", "Device endorsed")
-                                                                loadAll()
-                                                                store.reloadAfterCloudOrRelayChange()
-                                                            }
-                                                            .onFailure { errorText = it.message }
-                                                        busy = false
+                                                    if (dev.platform == "web" || dev.platform == "web_ephemeral") {
+                                                        pendingEndorseWebDevice = dev
+                                                    } else {
+                                                        scope.launch {
+                                                            busy = true; errorText = null; bannerText = null
+                                                            val body = LeverJson.encodeToString(buildJsonObject { put("targetDeviceId", dev.id) })
+                                                            runCatching { LeverBridge.requestVoid("POST", "/native/cloud/endorse", body) }
+                                                                .onSuccess {
+                                                                    bannerText = L("已为该设备签发背书", "Device endorsed")
+                                                                    loadAll()
+                                                                    store.reloadAfterCloudOrRelayChange()
+                                                                }
+                                                                .onFailure { errorText = it.message }
+                                                            busy = false
+                                                        }
                                                     }
                                                 }
                                                 .padding(horizontal = 10.dp, vertical = 5.dp),
@@ -694,6 +823,40 @@ fun CloudRelaySheet(
                     val linkedIds = st.identities
                     val linkedSet = linkedIds.map { it.provider }.toSet()
                     val linkable = authProviders.filter { !linkedSet.contains(it.id) }
+                    val hasEmailId = linkedSet.contains("email")
+                    HorizontalDivider(color = colors.hairline, thickness = 0.5.dp)
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = L("主邮箱", "Primary Email"),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = colors.inkPrimary,
+                            )
+                            Text(
+                                text = st.email.ifBlank { L("未设置", "Not set") },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.inkTertiary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Text(
+                            text = if (hasEmailId) L("更换邮箱", "Change") else L("绑定邮箱", "Link"),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = colors.inkPrimary,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(colors.surfaceInset)
+                                .iosPressClickable(enabled = !busy) { openChangeEmail() }
+                                .padding(horizontal = 10.dp, vertical = 5.dp),
+                        )
+                    }
+
                     if (linkedIds.isNotEmpty() || linkable.isNotEmpty()) {
                         HorizontalDivider(color = colors.hairline, thickness = 0.5.dp)
                         Text(
@@ -730,16 +893,25 @@ fun CloudRelaySheet(
                                             .clip(RoundedCornerShape(8.dp))
                                             .background(colors.surfaceInset)
                                             .iosPressClickable(enabled = !busy) {
-                                                scope.launch {
-                                                    busy = true; errorText = null; bannerText = null
-                                                    runCatching { LeverBridge.requestVoid("DELETE", "/native/cloud/identities/${identity.provider}") }
-                                                        .onSuccess {
-                                                            bannerText = L("已解绑 ${cloudProviderLabel(identity.provider)} 登录", "Unlinked ${cloudProviderLabel(identity.provider)}")
-                                                            loadAll()
-                                                        }
-                                                        .onFailure { errorText = it.message }
-                                                    busy = false
+                                                fun doUnlink() {
+                                                    scope.launch {
+                                                        busy = true; errorText = null; bannerText = null
+                                                        runCatching { LeverBridge.requestVoid("DELETE", "/native/cloud/identities/${identity.provider}") }
+                                                            .onSuccess {
+                                                                bannerText = L("已解绑 ${cloudProviderLabel(identity.provider)} 登录", "Unlinked ${cloudProviderLabel(identity.provider)}")
+                                                                loadAll()
+                                                            }
+                                                            .onFailure { err ->
+                                                                if (isReauthRequiredMessage(err.message)) {
+                                                                    triggerReauth { doUnlink() }
+                                                                } else {
+                                                                    errorText = err.message
+                                                                }
+                                                            }
+                                                        busy = false
+                                                    }
                                                 }
+                                                doUnlink()
                                             }
                                             .padding(horizontal = 9.dp, vertical = 5.dp),
                                     )
@@ -769,10 +941,117 @@ fun CloudRelaySheet(
                         }
                     }
 
+                    if (st.sessions.isNotEmpty()) {
+                        val otherCount = st.sessions.count { !it.current }
+                        HorizontalDivider(color = colors.hairline, thickness = 0.5.dp)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                L("活跃登录会话 (${st.sessions.size})", "Active Sessions (${st.sessions.size})"),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = colors.inkSecondary,
+                            )
+                            if (otherCount > 0) {
+                                Text(
+                                    text = L("下线其余 $otherCount 个", "Sign out $otherCount other"),
+                                    fontSize = 12.sp,
+                                    color = colors.inkSecondary,
+                                    modifier = Modifier.iosPressClickable(enabled = !busy) {
+                                        fun doRevokeOthers() {
+                                            scope.launch {
+                                                busy = true; errorText = null; bannerText = null
+                                                runCatching { LeverBridge.requestVoid("POST", "/native/cloud/sessions/revoke-others") }
+                                                    .onSuccess {
+                                                        bannerText = L("已下线其他所有会话", "Signed out all other sessions")
+                                                        loadAll()
+                                                    }
+                                                    .onFailure { err ->
+                                                        if (isReauthRequiredMessage(err.message)) {
+                                                            triggerReauth { doRevokeOthers() }
+                                                        } else {
+                                                            errorText = err.message
+                                                        }
+                                                    }
+                                                busy = false
+                                            }
+                                        }
+                                        doRevokeOthers()
+                                    },
+                                )
+                            }
+                        }
+                        st.sessions.forEach { sess ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    val tags = buildList {
+                                        if (sess.current) add(L("当前", "Current"))
+                                        if (sess.ephemeral) add(L("7 天临时", "7-day"))
+                                    }.joinToString(" · ")
+                                    Text(
+                                        text = formatCloudSessionLabel(sess) + if (tags.isNotEmpty()) " ($tags)" else "",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = colors.inkPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    if (sess.refreshExpiresAt.isNotBlank()) {
+                                        Text(
+                                            text = L("有效期至 ${sess.refreshExpiresAt.take(10)}", "Expires ${sess.refreshExpiresAt.take(10)}"),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = colors.inkTertiary,
+                                        )
+                                    }
+                                }
+                                if (!sess.current) {
+                                    Text(
+                                        text = L("下线", "Sign Out"),
+                                        fontSize = 12.sp,
+                                        color = colors.inkSecondary,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(colors.surfaceInset)
+                                            .iosPressClickable(enabled = !busy) {
+                                                fun doRevokeOne() {
+                                                    scope.launch {
+                                                        busy = true; errorText = null; bannerText = null
+                                                        runCatching { LeverBridge.requestVoid("DELETE", "/native/cloud/sessions/${sess.id}") }
+                                                            .onSuccess {
+                                                                bannerText = L("已下线该会话", "Session signed out")
+                                                                loadAll()
+                                                            }
+                                                            .onFailure { err ->
+                                                                if (isReauthRequiredMessage(err.message)) {
+                                                                    triggerReauth { doRevokeOne() }
+                                                                } else {
+                                                                    errorText = err.message
+                                                                }
+                                                            }
+                                                        busy = false
+                                                    }
+                                                }
+                                                doRevokeOne()
+                                            }
+                                            .padding(horizontal = 9.dp, vertical = 5.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+
                     HorizontalDivider(color = colors.hairline, thickness = 0.5.dp)
                     TextButton(
                         enabled = !busy,
-                        onClick = { showDeleteDialog = true },
+                        onClick = {
+                            deleteEmailInput = ""
+                            showDeleteDialog = true
+                        },
                     ) {
                         Text(L("注销 Lever Cloud 账号", "Delete Cloud Account"), color = colors.unreadRed)
                     }
@@ -1185,28 +1464,150 @@ fun CloudRelaySheet(
         )
     }
 
+    pendingEndorseWebDevice?.let { dev ->
+        var persistentWeb by remember(dev.id) { mutableStateOf(false) }
+        AlertDialog(
+            onDismissRequest = { pendingEndorseWebDevice = null },
+            containerColor = colors.surface,
+            title = { Text(L("背书网页浏览器？", "Endorse Web Browser?"), color = colors.inkPrimary) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        L("为「${dev.name}」选择背书期限，期间随时可在设备列表中撤销。", "Choose endorsement duration for \"${dev.name}\". You can revoke it anytime."),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.inkSecondary,
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(colors.surfaceInset)
+                            .padding(3.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        listOf(
+                            false to L("临时（7 天）", "Temporary (7d)"),
+                            true to L("长期（本人电脑）", "Keep Signed In"),
+                        ).forEach { (isLong, label) ->
+                            val selected = persistentWeb == isLong
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (selected) colors.surface else Color.Transparent)
+                                    .iosPressClickable { persistentWeb = isLong }
+                                    .padding(vertical = 8.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    label,
+                                    fontSize = 12.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (selected) colors.inkPrimary else colors.inkSecondary,
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !busy,
+                    onClick = {
+                        val persistent = persistentWeb
+                        pendingEndorseWebDevice = null
+                        scope.launch {
+                            busy = true; errorText = null; bannerText = null
+                            val body = LeverJson.encodeToString(
+                                buildJsonObject {
+                                    put("targetDeviceId", dev.id)
+                                    if (persistent) put("persistent", true)
+                                },
+                            )
+                            runCatching { LeverBridge.requestVoid("POST", "/native/cloud/endorse", body) }
+                                .onSuccess {
+                                    bannerText = if (persistent) {
+                                        L("已签发长期端到端背书", "Endorsed browser (persistent)")
+                                    } else {
+                                        L("已签发 7 天临时端到端背书", "Endorsed browser (7 days)")
+                                    }
+                                    loadAll()
+                                    store.reloadAfterCloudOrRelayChange()
+                                }
+                                .onFailure { errorText = it.message }
+                            busy = false
+                        }
+                    },
+                ) {
+                    Text(if (persistentWeb) L("批准（长期有效）", "Endorse (Persistent)") else L("批准（7 天有效）", "Endorse (7 days)"))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingEndorseWebDevice = null }) {
+                    Text(L("取消", "Cancel"), color = colors.inkSecondary)
+                }
+            },
+        )
+    }
+
     val approveLink = pendingApproveQrLink
     if (approveLink != null) {
+        var persistentWeb by remember(approveLink) { mutableStateOf(false) }
         AlertDialog(
             onDismissRequest = { pendingApproveQrLink = null },
             containerColor = colors.surface,
             title = {
                 Text(
-                    if (pendingApproveQrIsWeb) L("批准临时网页登录？", "Approve Temporary Web Login?")
+                    if (pendingApproveQrIsWeb) L("批准网页登录？", "Approve Web Login?")
                     else L("批准新设备登录并背书？", "Approve New Device Login?"),
                     color = colors.inkPrimary,
                 )
             },
             text = {
-                Text(
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        if (pendingApproveQrIsWeb) {
+                            L("为「$pendingApproveQrName」选择登录期限：借用或公共电脑请选「临时（7 天）」；本人常用电脑可选「长期登录」。", "Choose access duration for \"$pendingApproveQrName\": Temporary (7d) for shared computers, or Keep Signed In for your own computer.")
+                        } else {
+                            L("将允许「$pendingApproveQrName」登录你的 Lever Cloud 账号并自动签发端到端背书。", "Signs \"$pendingApproveQrName\" into your Lever Cloud account with E2EE endorsement.")
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.inkSecondary,
+                    )
                     if (pendingApproveQrIsWeb) {
-                        L("将为「$pendingApproveQrName」签发 7 天自动过期的临时端到端访问权限。", "Grants 7-day auto-expiring E2EE access to \"$pendingApproveQrName\".")
-                    } else {
-                        L("将允许「$pendingApproveQrName」登录你的 Lever Cloud 账号并自动签发端到端背书。", "Signs \"$pendingApproveQrName\" into your Lever Cloud account with E2EE endorsement.")
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = colors.inkSecondary,
-                )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(colors.surfaceInset)
+                                .padding(3.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            listOf(
+                                false to L("临时（7 天）", "Temporary (7d)"),
+                                true to L("长期（本人电脑）", "Keep Signed In"),
+                            ).forEach { (isLong, label) ->
+                                val selected = persistentWeb == isLong
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(if (selected) colors.surface else Color.Transparent)
+                                        .iosPressClickable { persistentWeb = isLong }
+                                        .padding(vertical = 8.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        label,
+                                        fontSize = 12.sp,
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                        color = if (selected) colors.inkPrimary else colors.inkSecondary,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
             },
             confirmButton = {
                 TextButton(
@@ -1214,17 +1615,23 @@ fun CloudRelaySheet(
                     onClick = {
                         val isWeb = pendingApproveQrIsWeb
                         val targetName = pendingApproveQrName
+                        val persistent = isWeb && persistentWeb
                         pendingApproveQrLink = null
                         scope.launch {
                             busy = true; errorText = null; bannerText = null
-                            val body = LeverJson.encodeToString(buildJsonObject { put("qrLink", approveLink) })
+                            val body = LeverJson.encodeToString(
+                                buildJsonObject {
+                                    put("qrLink", approveLink)
+                                    if (persistent) put("persistent", true)
+                                },
+                            )
                             runCatching { LeverBridge.requestVoid("POST", "/native/cloud/web-qr/approve", body) }
                                 .onSuccess {
                                     LeverHaptics.confirm(view)
-                                    bannerText = if (isWeb) {
-                                        L("已批准「$targetName」临时网页登录（7 天自动过期）", "Approved \"$targetName\" (7 days)")
-                                    } else {
-                                        L("已批准「$targetName」登录并完成端到端背书", "Approved & endorsed \"$targetName\"")
+                                    bannerText = when {
+                                        !isWeb -> L("已批准「$targetName」登录并完成端到端背书", "Approved & endorsed \"$targetName\"")
+                                        persistent -> L("已批准「$targetName」长期登录", "Approved \"$targetName\" (persistent)")
+                                        else -> L("已批准「$targetName」临时网页登录（7 天自动过期）", "Approved \"$targetName\" (7 days)")
                                     }
                                     loadAll()
                                 }
@@ -1233,7 +1640,13 @@ fun CloudRelaySheet(
                         }
                     },
                 ) {
-                    Text(if (pendingApproveQrIsWeb) L("批准（7 天有效）", "Approve (7 days)") else L("批准并背书", "Approve & Endorse"))
+                    Text(
+                        when {
+                            !pendingApproveQrIsWeb -> L("批准并背书", "Approve & Endorse")
+                            persistentWeb -> L("批准（长期有效）", "Approve (Persistent)")
+                            else -> L("批准（7 天有效）", "Approve (7 days)")
+                        },
+                    )
                 }
             },
             dismissButton = {
@@ -1245,6 +1658,9 @@ fun CloudRelaySheet(
     }
 
     if (showWebQrDialog) {
+        var persistentWeb by remember { mutableStateOf(false) }
+        val parsedPreview = parseWebQrLink(webQrInput)
+        val isWebLink = parsedPreview == null || parsedPreview.second
         AlertDialog(
             onDismissRequest = { showWebQrDialog = false },
             containerColor = colors.surface,
@@ -1263,6 +1679,39 @@ fun CloudRelaySheet(
                         placeholder = { Text("leverdevice://web-auth?...", color = colors.inkTertiary) },
                         colors = fieldColors,
                     )
+                    if (isWebLink) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(colors.surfaceInset)
+                                .padding(3.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            listOf(
+                                false to L("临时（7 天）", "Temporary (7d)"),
+                                true to L("长期（本人电脑）", "Keep Signed In"),
+                            ).forEach { (isLong, label) ->
+                                val selected = persistentWeb == isLong
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(if (selected) colors.surface else Color.Transparent)
+                                        .iosPressClickable { persistentWeb = isLong }
+                                        .padding(vertical = 8.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        label,
+                                        fontSize = 12.sp,
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                        color = if (selected) colors.inkPrimary else colors.inkSecondary,
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             },
             confirmButton = {
@@ -1271,18 +1720,25 @@ fun CloudRelaySheet(
                     onClick = {
                         val link = webQrInput.trim()
                         val parsed = parseWebQrLink(link)
+                        val isWeb = parsed?.second != false
+                        val persistent = isWeb && persistentWeb
                         showWebQrDialog = false
                         webQrInput = ""
                         scope.launch {
                             busy = true; errorText = null; bannerText = null
-                            val body = LeverJson.encodeToString(buildJsonObject { put("qrLink", link) })
+                            val body = LeverJson.encodeToString(
+                                buildJsonObject {
+                                    put("qrLink", link)
+                                    if (persistent) put("persistent", true)
+                                },
+                            )
                             runCatching { LeverBridge.requestVoid("POST", "/native/cloud/web-qr/approve", body) }
                                 .onSuccess {
                                     LeverHaptics.confirm(view)
-                                    bannerText = if (parsed?.second != false) {
-                                        L("已批准临时网页登录（7 天自动过期）", "Approved temporary web login (7 days)")
-                                    } else {
-                                        L("已批准新设备登录并完成端到端背书", "Approved & endorsed new device")
+                                    bannerText = when {
+                                        !isWeb -> L("已批准新设备登录并完成端到端背书", "Approved & endorsed new device")
+                                        persistent -> L("已批准网页长期登录", "Approved persistent web login")
+                                        else -> L("已批准临时网页登录（7 天自动过期）", "Approved temporary web login (7 days)")
                                     }
                                     loadAll()
                                 }
@@ -1302,36 +1758,489 @@ fun CloudRelaySheet(
         )
     }
 
-    if (showDeleteDialog) {
+    if (showEditProfileDialog) {
+        val trimmedName = profileNameInput.trim()
+        val tooLong = trimmedName.codePointCount(0, trimmedName.length) > 40
+        val previewAvatar = when {
+            profileAvatarKind == "emoji" -> CloudAccountAvatar("emoji", profileAvatarColor, profileAvatarEmoji)
+            profileAvatarColor != "default" -> CloudAccountAvatar("monogram", profileAvatarColor, "")
+            else -> null
+        }
         AlertDialog(
-            onDismissRequest = { showDeleteDialog = false },
+            onDismissRequest = { showEditProfileDialog = false },
             containerColor = colors.surface,
-            title = { Text(L("确认注销 Lever Cloud 账号？", "Delete Lever Cloud Account?"), color = colors.inkPrimary) },
+            title = { Text(L("编辑昵称与头像", "Edit Nickname & Avatar"), color = colors.inkPrimary) },
             text = {
-                Text(
-                    L("此操作不可撤销，会永久删除云端账号与背书记录并断开云中继，不会影响电脑本地数据。", "Permanently deletes your cloud account and disconnects cloud relays. Local computer data is unaffected."),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = colors.inkSecondary,
-                )
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(colors.surfaceInset)
+                            .padding(12.dp),
+                    ) {
+                        CloudAccountAvatarBadge(
+                            displayName = trimmedName,
+                            email = cloudStatus?.email,
+                            avatar = previewAvatar,
+                            sizeDp = 48,
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = resolveCloudDisplayName(trimmedName, cloudStatus?.email),
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = colors.inkPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (!cloudStatus?.email.isNullOrBlank()) {
+                                Text(
+                                    text = cloudStatus?.email.orEmpty(),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.inkSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+
+                    OutlinedTextField(
+                        value = profileNameInput,
+                        onValueChange = { profileNameInput = it },
+                        label = { Text(L("昵称（最多 40 字，留空恢复默认）", "Nickname (max 40 chars)"), color = colors.inkSecondary) },
+                        singleLine = true,
+                        isError = tooLong,
+                        supportingText = {
+                            Text(
+                                "${trimmedName.codePointCount(0, trimmedName.length)}/40",
+                                color = if (tooLong) colors.unreadRed else colors.inkTertiary,
+                            )
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp),
+                        colors = fieldColors,
+                    )
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        listOf("monogram" to L("首字", "Initial"), "emoji" to L("表情", "Emoji")).forEach { (kindKey, label) ->
+                            val selected = profileAvatarKind == kindKey
+                            Text(
+                                text = label,
+                                fontSize = 13.sp,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (selected) colors.surface else colors.inkPrimary,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(if (selected) colors.inkPrimary else colors.surfaceInset)
+                                    .iosPressClickable { profileAvatarKind = kindKey }
+                                    .padding(vertical = 8.dp),
+                            )
+                        }
+                    }
+
+                    // 10 curated palette swatches (2 rows x 5)
+                    CLOUD_AVATAR_PALETTE_KEYS.chunked(5).forEach { rowKeys ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            rowKeys.forEach { key ->
+                                val selected = profileAvatarColor == key
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .size(34.dp)
+                                        .clip(CircleShape)
+                                        .background(cloudAvatarBrush(key, colors.inkPrimary))
+                                        .then(
+                                            if (selected) Modifier.border(2.dp, colors.inkPrimary, CircleShape)
+                                            else Modifier,
+                                        )
+                                        .iosPressClickable { profileAvatarColor = key },
+                                ) {
+                                    if (selected) {
+                                        Icon(
+                                            Icons.Outlined.Check,
+                                            contentDescription = null,
+                                            tint = if (key == "default") colors.surface else Color.White,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (profileAvatarKind == "emoji") {
+                        CLOUD_AVATAR_EMOJIS.chunked(6).forEach { rowEmojis ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                rowEmojis.forEach { item ->
+                                    val selected = profileAvatarEmoji == item
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(36.dp)
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(if (selected) colors.surfacePill else colors.surfaceInset)
+                                            .then(
+                                                if (selected) Modifier.border(1.dp, colors.inkPrimary, RoundedCornerShape(8.dp))
+                                                else Modifier,
+                                            )
+                                            .iosPressClickable { profileAvatarEmoji = item },
+                                    ) {
+                                        Text(item, fontSize = 18.sp)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             },
             confirmButton = {
                 TextButton(
+                    enabled = !busy && !tooLong,
                     onClick = {
-                        showDeleteDialog = false
                         scope.launch {
                             busy = true; errorText = null; bannerText = null
-                            runCatching { LeverBridge.requestVoid("DELETE", "/native/cloud/account") }
+                            val body = LeverJson.encodeToString(
+                                buildJsonObject {
+                                    put("displayName", trimmedName)
+                                    put("avatarSet", true)
+                                    if (previewAvatar != null) {
+                                        putJsonObject("avatar") {
+                                            put("kind", previewAvatar.kind)
+                                            if (previewAvatar.color.isNotBlank()) put("color", previewAvatar.color)
+                                            if (previewAvatar.value.isNotBlank()) put("value", previewAvatar.value)
+                                        }
+                                    }
+                                },
+                            )
+                            runCatching { LeverBridge.requestVoid("PATCH", "/native/cloud/profile", body) }
                                 .onSuccess {
-                                    bannerText = L("已注销 Lever Cloud 账号", "Cloud account deleted")
+                                    showEditProfileDialog = false
+                                    bannerText = L("账号资料已更新", "Account profile updated")
+                                    LeverHaptics.confirm(view)
                                     loadAll()
-                                    store.reloadAfterCloudOrRelayChange()
                                 }
                                 .onFailure { errorText = it.message }
                             busy = false
                         }
                     },
                 ) {
-                    Text(L("确认注销", "Delete"), color = colors.unreadRed)
+                    Text(L("保存", "Save"))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showEditProfileDialog = false }) {
+                    Text(L("取消", "Cancel"), color = colors.inkSecondary)
+                }
+            },
+        )
+    }
+
+    if (showChangeEmailDialog) {
+        AlertDialog(
+            onDismissRequest = { showChangeEmailDialog = false },
+            containerColor = colors.surface,
+            title = { Text(L("更换主邮箱", "Change Primary Email"), color = colors.inkPrimary) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (changeEmailStep == 0) {
+                        Text(
+                            L("输入新邮箱并接收 6 位验证码以完成更换。", "Enter a new email address and verify the 6-digit code."),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.inkSecondary,
+                        )
+                        OutlinedTextField(
+                            value = changeEmailInput,
+                            onValueChange = { changeEmailInput = it },
+                            label = { Text(L("新邮箱地址", "New email"), color = colors.inkSecondary) },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(10.dp),
+                            colors = fieldColors,
+                        )
+                    } else {
+                        Text(
+                            L("请输入发送至 ${changeEmailInput.trim()} 的 6 位验证码", "Enter the 6-digit code sent to ${changeEmailInput.trim()}"),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.inkSecondary,
+                        )
+                        OutlinedTextField(
+                            value = changeEmailCodeInput,
+                            onValueChange = { changeEmailCodeInput = it },
+                            label = { Text(L("6 位验证码", "6-digit code"), color = colors.inkSecondary) },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(10.dp),
+                            colors = fieldColors,
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                if (changeEmailStep == 0) {
+                    TextButton(
+                        enabled = !busy && changeEmailInput.trim().isNotEmpty(),
+                        onClick = {
+                            fun doStart() {
+                                scope.launch {
+                                    busy = true; errorText = null
+                                    val body = LeverJson.encodeToString(buildJsonObject { put("email", changeEmailInput.trim()) })
+                                    runCatching { LeverBridge.requestVoid("POST", "/native/cloud/email/change/start", body) }
+                                        .onSuccess {
+                                            changeEmailStep = 1
+                                            showChangeEmailDialog = true
+                                        }
+                                        .onFailure { err ->
+                                            if (isReauthRequiredMessage(err.message)) {
+                                                showChangeEmailDialog = false
+                                                triggerReauth { doStart() }
+                                            } else {
+                                                errorText = err.message
+                                            }
+                                        }
+                                    busy = false
+                                }
+                            }
+                            doStart()
+                        },
+                    ) {
+                        Text(L("发送验证码", "Send Code"))
+                    }
+                } else {
+                    TextButton(
+                        enabled = !busy && changeEmailCodeInput.trim().length >= 6,
+                        onClick = {
+                            fun doConfirm() {
+                                scope.launch {
+                                    busy = true; errorText = null
+                                    val body = LeverJson.encodeToString(
+                                        buildJsonObject {
+                                            put("email", changeEmailInput.trim())
+                                            put("code", changeEmailCodeInput.trim())
+                                        },
+                                    )
+                                    runCatching { LeverBridge.requestVoid("POST", "/native/cloud/email/change/confirm", body) }
+                                        .onSuccess {
+                                            showChangeEmailDialog = false
+                                            bannerText = L("账号邮箱已更新", "Account email updated")
+                                            LeverHaptics.confirm(view)
+                                            loadAll()
+                                        }
+                                        .onFailure { err ->
+                                            if (isReauthRequiredMessage(err.message)) {
+                                                showChangeEmailDialog = false
+                                                triggerReauth { doConfirm() }
+                                            } else {
+                                                errorText = err.message
+                                            }
+                                        }
+                                    busy = false
+                                }
+                            }
+                            doConfirm()
+                        },
+                    ) {
+                        Text(L("确认更换", "Confirm"))
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showChangeEmailDialog = false }) {
+                    Text(L("取消", "Cancel"), color = colors.inkSecondary)
+                }
+            },
+        )
+    }
+
+    if (showReauthDialog) {
+        val linkedOAuthIds = cloudStatus?.identities.orEmpty().filter { it.provider != "email" }
+        AlertDialog(
+            onDismissRequest = {
+                pendingReauthRetry = null
+                showReauthDialog = false
+            },
+            containerColor = colors.surface,
+            title = { Text(L("验证你的身份", "Verify Your Identity"), color = colors.inkPrimary) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        L("此操作涉及账号安全，请完成一次即时身份验证（15 分钟内有效），验证后将自动继续。", "This sensitive action requires recent verification (valid for 15 minutes)."),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.inkSecondary,
+                    )
+                    if (linkedOAuthIds.isNotEmpty()) {
+                        linkedOAuthIds.forEach { id ->
+                            OutlinedButton(
+                                enabled = !busy,
+                                onClick = { startOAuth(id.provider, "reauth") },
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(L("使用 ${cloudProviderLabel(id.provider)} 验证", "Verify with ${cloudProviderLabel(id.provider)}"))
+                            }
+                        }
+                    }
+                    if (!reauthCodeSent) {
+                        Button(
+                            enabled = !busy,
+                            onClick = {
+                                scope.launch {
+                                    busy = true; errorText = null
+                                    runCatching { LeverBridge.request<CloudReauthStartResponse>("POST", "/native/cloud/reauth/email/start") }
+                                        .onSuccess { res ->
+                                            if (res.email.isNotBlank()) reauthTargetEmail = res.email
+                                            reauthCodeSent = true
+                                        }
+                                        .onFailure { errorText = it.message }
+                                    busy = false
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(L("发送邮箱安全验证码", "Send Email Security Code"))
+                        }
+                    } else {
+                        Text(
+                            L("已向 $reauthTargetEmail 发送 6 位安全验证码", "Enter the 6-digit code sent to $reauthTargetEmail"),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.inkSecondary,
+                        )
+                        OutlinedTextField(
+                            value = reauthCodeInput,
+                            onValueChange = { reauthCodeInput = it },
+                            label = { Text(L("6 位验证码", "6-digit code"), color = colors.inkSecondary) },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(10.dp),
+                            colors = fieldColors,
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                if (reauthCodeSent) {
+                    TextButton(
+                        enabled = !busy && reauthCodeInput.trim().length >= 6,
+                        onClick = {
+                            scope.launch {
+                                busy = true; errorText = null
+                                val body = LeverJson.encodeToString(buildJsonObject { put("code", reauthCodeInput.trim()) })
+                                runCatching { LeverBridge.requestVoid("POST", "/native/cloud/reauth/email/verify", body) }
+                                    .onSuccess {
+                                        showReauthDialog = false
+                                        LeverHaptics.confirm(view)
+                                        loadAll()
+                                        val retry = pendingReauthRetry
+                                        pendingReauthRetry = null
+                                        if (retry != null) retry()
+                                    }
+                                    .onFailure { errorText = it.message }
+                                busy = false
+                            }
+                        },
+                    ) {
+                        Text(L("验证并继续", "Verify & Continue"))
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    pendingReauthRetry = null
+                    showReauthDialog = false
+                }) {
+                    Text(L("取消", "Cancel"), color = colors.inkSecondary)
+                }
+            },
+        )
+    }
+
+    if (showDeleteDialog) {
+        val expectedEmail = cloudStatus?.email?.trim().orEmpty()
+        val isPaid = (cloudStatus?.entitlements?.plan ?: "free").lowercase(Locale.US) != "free"
+        val emailMatches = expectedEmail.isEmpty() || deleteEmailInput.trim().equals(expectedEmail, ignoreCase = true)
+        AlertDialog(
+            onDismissRequest = { showDeleteDialog = false },
+            containerColor = colors.surface,
+            title = { Text(L("确认注销 Lever Cloud 账号？", "Delete Lever Cloud Account?"), color = colors.inkPrimary) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        buildString {
+                            append("• ")
+                            append(L("永久删除云端账号、活跃会话与设备背书记录。", "Permanently deletes your cloud account, sessions, and device endorsements."))
+                            if (isPaid) {
+                                append("\n• ")
+                                append(L("注销前将自动取消付费订阅，避免后续扣费。", "Automatically cancels your active paid subscription before deletion."))
+                            }
+                            append("\n• ")
+                            append(L("电脑与手机本地代码与聊天记录不受影响。", "Local files and chat history on your devices are not affected."))
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.inkSecondary,
+                    )
+                    if (expectedEmail.isNotEmpty()) {
+                        OutlinedTextField(
+                            value = deleteEmailInput,
+                            onValueChange = { deleteEmailInput = it },
+                            label = { Text(L("输入 $expectedEmail 确认", "Type $expectedEmail to confirm"), color = colors.inkSecondary) },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(10.dp),
+                            colors = fieldColors,
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !busy && emailMatches,
+                    onClick = {
+                        fun doDelete() {
+                            scope.launch {
+                                busy = true; errorText = null; bannerText = null
+                                runCatching { LeverBridge.requestVoid("DELETE", "/native/cloud/account") }
+                                    .onSuccess {
+                                        showDeleteDialog = false
+                                        bannerText = L("已注销 Lever Cloud 账号", "Cloud account deleted")
+                                        loadAll()
+                                        store.reloadAfterCloudOrRelayChange()
+                                    }
+                                    .onFailure { err ->
+                                        if (isReauthRequiredMessage(err.message)) {
+                                            showDeleteDialog = false
+                                            triggerReauth { doDelete() }
+                                        } else {
+                                            errorText = err.message
+                                        }
+                                    }
+                                busy = false
+                            }
+                        }
+                        doDelete()
+                    },
+                ) {
+                    Text(
+                        L("确认永久注销", "Delete Permanently"),
+                        color = if (emailMatches) colors.unreadRed else colors.inkTertiary,
+                    )
                 }
             },
             dismissButton = {
@@ -1340,6 +2249,130 @@ fun CloudRelaySheet(
                 }
             },
         )
+    }
+}
+
+internal val CLOUD_AVATAR_PALETTE_KEYS = listOf(
+    "default", "slate", "blue", "green", "amber", "clay", "violet",
+    "gradient-coast", "gradient-prism", "gradient-jade",
+)
+
+internal val CLOUD_AVATAR_EMOJIS = listOf(
+    "🦊", "🐙", "⚡", "🧭", "🪐", "🌿", "🛠️", "🎯", "🚀", "✨", "🧠", "☕",
+)
+
+internal fun isPrivateRelayEmail(email: String?): Boolean {
+    val lower = email.orEmpty().trim().lowercase(Locale.US)
+    return lower.endsWith("@privaterelay.appleid.com") || lower.endsWith("@users.noreply.github.com")
+}
+
+internal fun resolveCloudDisplayName(displayName: String?, email: String?): String {
+    val trimmed = displayName.orEmpty().trim()
+    if (trimmed.isNotEmpty()) return trimmed
+    val cleanEmail = email.orEmpty().trim()
+    if (cleanEmail.isNotEmpty() && !isPrivateRelayEmail(cleanEmail)) {
+        val at = cleanEmail.indexOf('@')
+        return if (at > 0) cleanEmail.substring(0, at) else cleanEmail
+    }
+    return L("Lever 用户", "Lever User")
+}
+
+internal fun resolveCloudInitial(displayName: String?, email: String?): String {
+    val trimmed = displayName.orEmpty().trim()
+    if (trimmed.isNotEmpty()) return trimmed.first().uppercaseChar().toString()
+    val cleanEmail = email.orEmpty().trim()
+    if (cleanEmail.isNotEmpty() && !isPrivateRelayEmail(cleanEmail)) {
+        return cleanEmail.first().uppercaseChar().toString()
+    }
+    return "L"
+}
+
+internal fun isReauthRequiredMessage(msg: String?): Boolean {
+    val lower = msg.orEmpty().lowercase(Locale.US)
+    return lower.contains("reauth_required") || lower.contains("recent sign-in verification")
+}
+
+internal fun formatCloudSessionLabel(session: CloudSessionInfo): String {
+    val name = session.deviceName.trim()
+    val plat = when (session.devicePlatform.trim().lowercase(Locale.US)) {
+        "darwin", "macos" -> "macOS"
+        "windows" -> "Windows"
+        "linux" -> "Linux"
+        "ios" -> "iOS"
+        "android" -> "Android"
+        "web", "web_ephemeral" -> "Web"
+        else -> session.devicePlatform.trim()
+    }
+    if (name.isNotEmpty() && plat.isNotEmpty()) return "$name · $plat"
+    if (name.isNotEmpty()) return name
+    val ua = session.userAgent.trim()
+    return when {
+        ua.startsWith("Lever-Desktop") -> "Lever Desktop"
+        ua.startsWith("Lever-Mobile") -> "Lever Mobile"
+        ua.startsWith("Lever-Client") || ua.startsWith("Go-http-client") -> "Lever Client"
+        ua.contains("Chrome", ignoreCase = true) -> "Chrome"
+        ua.contains("Safari", ignoreCase = true) -> "Safari"
+        ua.contains("Firefox", ignoreCase = true) -> "Firefox"
+        ua.isEmpty() -> L("Lever 客户端", "Lever Client")
+        else -> ua.take(40)
+    }
+}
+
+internal fun cloudAvatarBrush(colorKey: String?, defaultColor: Color): Brush = when (colorKey.orEmpty().lowercase(Locale.US)) {
+    "slate" -> Brush.linearGradient(listOf(Color(0xFF475569), Color(0xFF475569)))
+    "blue" -> Brush.linearGradient(listOf(Color(0xFF2563EB), Color(0xFF2563EB)))
+    "green" -> Brush.linearGradient(listOf(Color(0xFF15803D), Color(0xFF15803D)))
+    "amber" -> Brush.linearGradient(listOf(Color(0xFFD97706), Color(0xFFD97706)))
+    "clay" -> Brush.linearGradient(listOf(Color(0xFFC2410C), Color(0xFFC2410C)))
+    "violet" -> Brush.linearGradient(listOf(Color(0xFF7C3AED), Color(0xFF7C3AED)))
+    "gradient-coast" -> Brush.linearGradient(listOf(Color(0xFF0284C7), Color(0xFF0D9488)))
+    "gradient-prism" -> Brush.linearGradient(listOf(Color(0xFF4F46E5), Color(0xFFDB2777)))
+    "gradient-jade" -> Brush.linearGradient(listOf(Color(0xFF059669), Color(0xFF2563EB)))
+    else -> Brush.linearGradient(listOf(defaultColor, defaultColor))
+}
+
+@Composable
+internal fun CloudAccountAvatarBadge(
+    displayName: String?,
+    email: String?,
+    avatar: CloudAccountAvatar?,
+    sizeDp: Int = 48,
+    statusColor: Color? = null,
+) {
+    val colors = LeverTheme.colors
+    val isEmoji = avatar?.kind == "emoji" && avatar.value.isNotBlank()
+    val glyph = if (isEmoji) avatar!!.value.trim() else resolveCloudInitial(displayName, email)
+    val colorKey = avatar?.color?.ifBlank { "default" } ?: "default"
+    val fgColor = if (colorKey == "default") colors.surface else Color.White
+
+    Box(modifier = Modifier.size(sizeDp.dp), contentAlignment = Alignment.Center) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .fillMaxSize()
+                .clip(CircleShape)
+                .background(cloudAvatarBrush(colorKey, colors.inkPrimary)),
+        ) {
+            Text(
+                text = glyph,
+                fontSize = (if (isEmoji) sizeDp * 0.46f else sizeDp * 0.39f).sp,
+                fontWeight = FontWeight.SemiBold,
+                color = fgColor,
+            )
+        }
+        if (statusColor != null) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .offset(x = 1.dp, y = 1.dp)
+                    .size(13.dp)
+                    .clip(CircleShape)
+                    .background(colors.surface)
+                    .padding(2.dp)
+                    .clip(CircleShape)
+                    .background(statusColor),
+            )
+        }
     }
 }
 

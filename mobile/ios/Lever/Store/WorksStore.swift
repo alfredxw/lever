@@ -510,8 +510,8 @@ enum AutomationRunControlAction: Sendable {
 }
 
 /// Works and Automations of every paired device. Changes that can wait are
-/// kept on the phone and sent directly, or left at the Hub while their device
-/// is offline; actions that start Agent turns need the device online.
+/// kept on the phone and sent directly or queued via Relay Encrypted Dropbox
+/// while their device is offline; actions that start Agent turns need the device online.
 @Observable
 @MainActor
 final class WorksStore {
@@ -1443,7 +1443,7 @@ final class WorksStore {
     ) {
         if let noteId,
            let index = changes.lastIndex(where: {
-               $0.deviceId == device && $0.noteId == noteId && !$0.mailboxed && !$0.attempted && $0.id != inFlightChangeID
+               $0.deviceId == device && $0.noteId == noteId && !$0.attempted && $0.id != inFlightChangeID
            }) {
             // Coalesce queued (not yet attempted or in-flight) edits of the same note; keep original method/path/id.
             let targetId = changes[index].id
@@ -1464,7 +1464,7 @@ final class WorksStore {
             }
         } else if method == "PATCH", path.hasPrefix("/tasks/automation-runs/"),
                   let index = changes.lastIndex(where: {
-                      $0.deviceId == device && $0.method == method && $0.path == path && !$0.mailboxed && !$0.attempted && $0.id != inFlightChangeID
+                      $0.deviceId == device && $0.method == method && $0.path == path && !$0.attempted && $0.id != inFlightChangeID
                   }) {
             // Coalesce rapid mark-handled / undo toggles for the same automation run before dispatch.
             changes[index].body = body
@@ -1695,7 +1695,7 @@ final class WorksStore {
             flushing = false
             // If new changes arrived while flushing for unblocked devices/notes, drain them immediately.
             let hasMore = changes.contains { change in
-                guard !change.mailboxed, !blocked.contains(change.deviceId) else { return false }
+                guard !blocked.contains(change.deviceId) else { return false }
                 if let noteId = change.noteId {
                     let noteKey = Self.key(change.deviceId, noteId)
                     if blockedNotes.contains(noteKey) { return false }
@@ -1707,20 +1707,10 @@ final class WorksStore {
                 Task { await self.flush() }
             }
         }
-        // Drain completed Hub mailbox results first so any applied offline edits advance `draft.base`
-        // before newer direct changes for the same note are dispatched.
-        if changes.contains(where: \.mailboxed) {
-            await collectMailbox()
-        }
-        for existing in changes where existing.mailboxed {
-            if let noteId = existing.noteId {
-                blockedNotes.insert(Self.key(existing.deviceId, noteId))
-            }
-        }
         let snapshot = changes
-        for rawChange in snapshot where !rawChange.mailboxed && !blocked.contains(rawChange.deviceId) {
+        for rawChange in snapshot where !blocked.contains(rawChange.deviceId) {
             // Re-read latest queued copy in case it was coalesced before we started sending it.
-            guard let liveIdx = changes.firstIndex(where: { $0.id == rawChange.id && !$0.mailboxed }) else { continue }
+            guard let liveIdx = changes.firstIndex(where: { $0.id == rawChange.id }) else { continue }
             let live = changes[liveIdx]
             let noteKey = live.noteId.map { Self.key(live.deviceId, $0) }
             if let noteKey {
@@ -1738,7 +1728,7 @@ final class WorksStore {
             inFlightChangeID = change.id
             inFlightNoteKey = noteKey
             do {
-                try await uploadAssets(change, mailbox: false)
+                try await uploadAssets(change)
                 let result: JSONValue = try await bridge.request(change.method, path: "/api/nodes/\(change.deviceId)\(change.path)", body: change.body)
                 inFlightChangeID = nil
                 inFlightNoteKey = nil
@@ -1761,7 +1751,6 @@ final class WorksStore {
                             unreachable.insert(change.deviceId)
                         }
                     }
-                    await leaveAtHub(change)
                 } else if case LeverCoreError.http(409, let rawMessage) = error, let noteId = change.noteId {
                     let resolution = await resolveNoteConflict409(change, rawMessage: rawMessage)
                     switch resolution {
@@ -1786,7 +1775,6 @@ final class WorksStore {
                 triggerDeferredRemoteCheckIfNeeded(for: change)
             }
         }
-        await collectMailbox()
     }
 
     private func remove(_ change: WorkChange) {
@@ -1826,55 +1814,6 @@ final class WorksStore {
         }
     }
 
-    // MARK: Hub mailbox
-
-    private func leaveAtHub(_ change: WorkChange) async {
-        guard !store.isDirectMode, let space = store.spacePath,
-              device(change.deviceId)?.node?.features.contains("mailbox_v1") == true else { return }
-        do {
-            try await uploadAssets(change, mailbox: true)
-            let request = HubChange(id: change.id, method: change.method, path: change.path, body: change.body, assets: change.assets)
-            try await bridge.requestVoid("POST", path: "\(space)/outbox/\(change.deviceId)", body: request)
-            if let index = changes.firstIndex(where: { $0.id == change.id }) {
-                changes[index].mailboxed = true
-                db.saveKV(changes, forKey: "works-outbox")
-            }
-        } catch {
-            // Keep it on the phone until the device or the Hub is reachable.
-        }
-    }
-
-    private struct HubChange: Encodable {
-        let id, method, path: String
-        let body: JSONValue?
-        let assets: [String]
-    }
-
-    private func collectMailbox() async {
-        guard let space = store.spacePath else { return }
-        for device in Set(changes.filter(\.mailboxed).map(\.deviceId)) {
-            guard let items: [MailboxItem] = try? await bridge.request("GET", path: "\(space)/outbox/\(device)") else { continue }
-            var finished = false
-            for item in items where item.status != "queued" {
-                finished = true
-                if let change = changes.first(where: { $0.id == item.id }) {
-                    switch item.status {
-                    case "applied": finish(change, result: item.result?.body)
-                    case "conflict":
-                        remove(change)
-                        if let noteId = change.noteId { discardDraft(device, noteId) }
-                        notice = L("离线修改与电脑上的修改冲突，已另存为一份笔记", "Offline edit conflicted with Desktop and was saved as a separate note")
-                    default:
-                        remove(change)
-                        notice = L("一项离线修改未能应用", "An offline edit could not be applied")
-                    }
-                }
-                try? await bridge.requestVoid("DELETE", path: "\(space)/outbox/\(device)/\(item.id)")
-            }
-            if finished { unreachable.remove(device) }
-        }
-    }
-
     // MARK: Note assets
 
     static let assetDirectory: URL = {
@@ -1893,15 +1832,11 @@ final class WorksStore {
 
     private struct AssetUpload: Encodable { let name: String; let data: String }
 
-    private func uploadAssets(_ change: WorkChange, mailbox: Bool) async throws {
+    private func uploadAssets(_ change: WorkChange) async throws {
         for hash in change.assets {
             guard let data = try? Data(contentsOf: Self.assetDirectory.appendingPathComponent(hash)) else { continue }
             let upload = AssetUpload(name: hash, data: data.base64EncodedString())
-            if mailbox, let space = store.spacePath {
-                try await bridge.requestVoid("PUT", path: "\(space)/outbox/\(change.deviceId)/assets/\(hash)", body: upload)
-            } else {
-                try await bridge.requestVoid("POST", path: "/api/nodes/\(change.deviceId)/tasks/note-assets", body: upload)
-            }
+            try await bridge.requestVoid("POST", path: "/api/nodes/\(change.deviceId)/tasks/note-assets", body: upload)
         }
     }
 
@@ -2188,7 +2123,7 @@ final class WorksStore {
         drafts[key] = nil
         db.saveKV(drafts, forKey: "note-drafts")
         let beforeCount = changes.count
-        changes.removeAll { $0.deviceId == device && $0.noteId == id && $0.method == "PUT" && !$0.mailboxed && $0.id != inFlightChangeID }
+        changes.removeAll { $0.deviceId == device && $0.noteId == id && $0.method == "PUT" && $0.id != inFlightChangeID }
         if changes.count != beforeCount {
             db.saveKV(changes, forKey: "works-outbox")
         }

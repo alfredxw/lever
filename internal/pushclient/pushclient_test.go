@@ -190,12 +190,12 @@ func TestSendActivityPayloads(t *testing.T) {
 }
 
 func TestValidActivitySpace(t *testing.T) {
-	for _, good := range []string{"", "hub", "direct:abc-123_XYZ"} {
+	for _, good := range []string{"", "cloud", "cloud:acc-123_XYZ", "direct:abc-123_XYZ"} {
 		if !ValidActivitySpace(good) {
 			t.Errorf("expected %q to be valid", good)
 		}
 	}
-	for _, bad := range []string{"secret chat title", "direct:", "direct:bad/slash", "direct:has space", "other:123"} {
+	for _, bad := range []string{"hub", "secret chat title", "cloud:", "cloud:bad/slash", "direct:", "direct:bad/slash", "direct:has space", "other:123"} {
 		if ValidActivitySpace(bad) {
 			t.Errorf("expected %q to be invalid", bad)
 		}
@@ -367,7 +367,7 @@ func TestDualAPNsRoutingAndFallback(t *testing.T) {
 		Event:     EventUpdate,
 		State:     ActivityState{Phase: "running", RunningCount: 1},
 		Timestamp: time.Now().Unix(),
-		Space:     "hub",
+		Space:     "cloud:acc-1",
 	})
 	if err != nil || resolved != APNsEnvDevelopment || prodHits.Load() != 1 || devHits.Load() != 1 {
 		t.Fatalf("live activity fallback: resolved=%q err=%v prod=%d dev=%d", resolved, err, prodHits.Load(), devHits.Load())

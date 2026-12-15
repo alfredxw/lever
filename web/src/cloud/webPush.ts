@@ -1,5 +1,4 @@
 import i18n from "@/i18n";
-import { isWebPushSupported } from "@/hub/webPush";
 import {
   deleteCloudWebPushSubscription,
   getCloudWebPushVAPIDKey,
@@ -8,6 +7,16 @@ import {
 } from "./cloudApi";
 import { b64Encode, type BrowserEd25519Identity } from "./crypto";
 import type { WebE2EEHostSessionLike } from "./webE2EERouter";
+
+export function isWebPushSupported(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    "serviceWorker" in navigator &&
+    "PushManager" in window &&
+    "Notification" in window &&
+    window.isSecureContext
+  );
+}
 
 const WEBPUSH_KEY_DB = "lever-webpush-v1";
 const WEBPUSH_KEY_STORE = "keys";

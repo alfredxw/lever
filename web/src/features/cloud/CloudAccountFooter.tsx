@@ -8,8 +8,10 @@ import {
   Laptop,
   Loader2,
   LogOut,
+  Pencil,
   RefreshCw,
   ShieldCheck,
+  User,
 } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "@/api/client";
@@ -18,7 +20,11 @@ import {
   oauthProviderLabel,
 } from "@/cloud/OAuthProviderButtons";
 import { NavigationSplitFooter } from "@/components/workbench/NavigationSplitFooter";
+import { AccountAvatar } from "@/features/cloud/AccountAvatar";
+import { EditProfileDialog } from "@/features/cloud/AccountDialogs";
 import {
+  accountDisplayName,
+  accountInitial,
   activeCloudDevices,
   canShowCloudBillingPortal,
   canShowCloudUpgrade,
@@ -26,9 +32,8 @@ import {
   cloudUsagePercent,
   cloudUsedBytes,
   deriveCloudVisualState,
-  emailHandle,
-  emailInitial,
   formatCloudBytes,
+  type CloudAccountAvatar,
   type CloudAuthProvidersResponse,
   type CloudStatus,
   type PendingDesktopOAuth,
@@ -47,6 +52,7 @@ export function CloudAccountFooter({
   settingsIcon,
   onSettings,
   onOpenCloudSettings,
+  onOpenAccountSettings,
 }: {
   settingsActive: boolean;
   settingsAlert?: boolean;
@@ -57,10 +63,12 @@ export function CloudAccountFooter({
   settingsIcon: ReactNode;
   onSettings: () => void;
   onOpenCloudSettings?: () => void;
+  onOpenAccountSettings?: () => void;
 }) {
   const { t } = useTranslation();
   const qc = useQueryClient();
   const [open, setOpen] = useState(false);
+  const [editProfileOpen, setEditProfileOpen] = useState(false);
 
   // Quick sign-in state inside Popover
   const [email, setEmail] = useState("");
@@ -270,8 +278,12 @@ export function CloudAccountFooter({
   const entitlements = cloud?.entitlements;
   const usedBytes = cloudUsedBytes(entitlements);
   const usagePercent = cloudUsagePercent(entitlements);
-  const handle = emailHandle(cloud?.email) || t("cloudNav.subtitle");
-  const initial = emailInitial(cloud?.email);
+  const displayName = accountDisplayName(
+    cloud?.displayName,
+    cloud?.email,
+    t("cloudAccount.defaultUserName"),
+  );
+  const initial = accountInitial(cloud?.displayName, cloud?.email);
 
   const shortStatusLabel = (() => {
     switch (visualState) {
@@ -329,6 +341,27 @@ export function CloudAccountFooter({
     setOpen(false);
     if (onOpenCloudSettings) onOpenCloudSettings();
     else onSettings();
+  };
+
+  const openAccountSettings = () => {
+    setOpen(false);
+    if (onOpenAccountSettings) onOpenAccountSettings();
+    else openCloudSettings();
+  };
+
+  const handleSaveProfile = async (patch: {
+    displayName: string;
+    avatar: CloudAccountAvatar | null;
+  }) => {
+    await api("/remote", {
+      action: "cloud_update_profile",
+      cloud: {
+        displayName: patch.displayName,
+        avatarSet: true,
+        avatar: patch.avatar ?? undefined,
+      },
+    });
+    invalidateAll();
   };
 
   const handleCopyEmail = async () => {
@@ -549,22 +582,41 @@ export function CloudAccountFooter({
     <>
       <div className="cloud-pop-section">
         <div className="cloud-pop-identity">
-          <span className="cloud-pop-avatar-lg" aria-hidden="true">
-            {initial}
-            <span className="cloud-nav-avatar-dot" data-state={visualState} />
-          </span>
+          <AccountAvatar
+            displayName={cloud?.displayName}
+            email={cloud?.email}
+            avatar={cloud?.avatar}
+            size="md"
+            statusState={visualState}
+            className="cloud-pop-avatar-lg"
+          />
           <div className="cloud-pop-id-meta">
-            <button
-              type="button"
-              className="cloud-pop-email-btn"
-              title={t("cloudNav.copyEmail")}
-              onClick={() => void handleCopyEmail()}
-            >
-              <span className="cloud-pop-email-text">
-                {cloud?.email || handle}
-              </span>
-              <Copy className="size-[11px] shrink-0 text-muted-foreground" />
-            </button>
+            <div className="account-pop-name-row">
+              <span className="account-pop-name">{displayName}</span>
+              <button
+                type="button"
+                className="account-pop-edit-btn"
+                title={t("cloudAccount.editProfileAction")}
+                aria-label={t("cloudAccount.editProfileAction")}
+                onClick={() => {
+                  setOpen(false);
+                  setEditProfileOpen(true);
+                }}
+              >
+                <Pencil className="size-3" />
+              </button>
+            </div>
+            {cloud?.email && (
+              <button
+                type="button"
+                className="cloud-pop-email-btn account-pop-email-sub"
+                title={t("cloudNav.copyEmail")}
+                onClick={() => void handleCopyEmail()}
+              >
+                <span className="cloud-pop-email-text">{cloud.email}</span>
+                <Copy className="size-[10.5px] shrink-0 text-muted-foreground" />
+              </button>
+            )}
             <div className="cloud-pop-badges">
               <span className="cloud-pop-pill" data-tone={statusPill.tone}>
                 {statusPill.text}
@@ -666,6 +718,15 @@ export function CloudAccountFooter({
         <button
           type="button"
           className="cloud-pop-menu-item"
+          onClick={openAccountSettings}
+        >
+          <User className="size-3.5" />
+          <span>{t("cloudAccount.accountAndSecurityMenu")}</span>
+        </button>
+
+        <button
+          type="button"
+          className="cloud-pop-menu-item"
           disabled={cloudActionMutation.isPending}
           onClick={() => cloudActionMutation.mutate({ action: "cloud_sync" })}
         >
@@ -736,31 +797,53 @@ export function CloudAccountFooter({
   );
 
   const accountTitle = signedIn
-    ? `${cloud?.email || handle} · ${shortStatusLabel}`
+    ? `${displayName}${cloud?.email ? ` (${cloud.email})` : ""} · ${shortStatusLabel}`
     : t("cloudNav.signInTitle");
 
   return (
-    <NavigationSplitFooter
-      visualState={visualState}
-      label={signedIn ? handle : t("cloudNav.signIn")}
-      initial={initial}
-      plan={entitlements?.plan}
-      sublabel={shortStatusLabel}
-      accountTitle={accountTitle}
-      accountAriaLabel={accountTitle}
-      popoverOpen={open}
-      onPopoverOpenChange={setOpen}
-      popoverContent={popoverContent}
-      settings={{
-        active: settingsActive,
-        alert: settingsAlert,
-        alertLabel: settingsAlertLabel,
-        label: settingsLabel,
-        title: settingsTitle,
-        ariaKeyShortcuts: settingsShortcutAria,
-        icon: settingsIcon,
-        onClick: onSettings,
-      }}
-    />
+    <>
+      <NavigationSplitFooter
+        visualState={visualState}
+        label={signedIn ? displayName : t("cloudNav.signIn")}
+        initial={initial}
+        avatar={
+          signedIn ? (
+            <AccountAvatar
+              displayName={cloud?.displayName}
+              email={cloud?.email}
+              avatar={cloud?.avatar}
+              size="xs"
+              statusState={visualState}
+              className="cloud-nav-avatar"
+            />
+          ) : undefined
+        }
+        plan={entitlements?.plan}
+        sublabel={shortStatusLabel}
+        accountTitle={accountTitle}
+        accountAriaLabel={accountTitle}
+        popoverOpen={open}
+        onPopoverOpenChange={setOpen}
+        popoverContent={popoverContent}
+        settings={{
+          active: settingsActive,
+          alert: settingsAlert,
+          alertLabel: settingsAlertLabel,
+          label: settingsLabel,
+          title: settingsTitle,
+          ariaKeyShortcuts: settingsShortcutAria,
+          icon: settingsIcon,
+          onClick: onSettings,
+        }}
+      />
+      <EditProfileDialog
+        open={editProfileOpen}
+        onOpenChange={setEditProfileOpen}
+        displayName={cloud?.displayName}
+        email={cloud?.email}
+        avatar={cloud?.avatar}
+        onSave={handleSaveProfile}
+      />
+    </>
   );
 }

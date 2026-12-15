@@ -1008,7 +1008,7 @@ func (h *Host) authenticateWebE2EE(
 		}
 		if g.Expires <= now.Unix() {
 			var trusted bool
-			if err := h.App.Store.DB.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM remote_trusted_controllers WHERE hub=? AND space=? AND controller=? AND pub=?)", g.HubID, g.SpaceID, g.Controller.ID, g.Controller.PublicKey).Scan(&trusted); err != nil || !trusted || m.UserID != g.UserID {
+			if err := h.App.Store.DB.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM remote_trusted_controllers WHERE hub=? AND space=? AND controller=? AND pub=? AND (expires_at=0 OR expires_at>?))", g.HubID, g.SpaceID, g.Controller.ID, g.Controller.PublicKey, now.Unix()).Scan(&trusted); err != nil || !trusted || m.UserID != g.UserID {
 				return peerActor{}, p.Membership{}, "", nil, http.StatusForbidden, errors.New("controller trust revoked")
 			}
 		}
@@ -1067,10 +1067,12 @@ func (h *Host) authenticateWebE2EE(
 			return peerActor{}, p.Membership{}, "", nil, http.StatusInternalServerError, errors.New("invalid host membership")
 		}
 		deviceID := ch.DeviceID
+		accountID := ch.AccountID
+		expUnix := cloudDeviceExpiresAtUnix(dev)
 		pubCopy := append(ed25519.PublicKey(nil), clientPub...)
 		persistFn := func(pctx context.Context) error {
 			return h.App.Store.Write(pctx, func(tx *sql.Tx) error {
-				return saveLANController(tx, scope, p.Identity{ID: deviceID, PublicKey: pubCopy}, name, false)
+				return saveCloudController(tx, scope, p.Identity{ID: deviceID, PublicKey: pubCopy}, name, accountID, expUnix)
 			})
 		}
 		grantObj := p.Grant{

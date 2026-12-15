@@ -108,7 +108,7 @@ func (h *Host) manageRelayCloud(ctx context.Context, in Management) (any, error)
 			intent = "login"
 		}
 		cfg := m.loadCloudConfig(ctx)
-		if intent == "link" {
+		if intent == "link" || intent == "reauth" {
 			if cfg.AccessToken == "" || cfg.AccountID == "" {
 				return nil, errors.New("sign in to Lever Cloud first")
 			}
@@ -171,13 +171,14 @@ func (h *Host) manageRelayCloud(ctx context.Context, in Management) (any, error)
 		if polled.Status != "completed" {
 			return polled, nil
 		}
-		if polled.Intent == "link" {
+		if polled.Intent == "link" || polled.Intent == "reauth" {
 			return map[string]any{
-				"status":   "completed",
-				"intent":   "link",
-				"provider": polled.Provider,
-				"email":    polled.Email,
-				"cloud":    m.CloudStatus(ctx),
+				"status":           "completed",
+				"intent":           polled.Intent,
+				"provider":         polled.Provider,
+				"email":            polled.Email,
+				"freshPrimaryAuth": polled.Intent == "reauth",
+				"cloud":            m.CloudStatus(ctx),
 			}, nil
 		}
 		if polled.Account == nil || polled.Session == nil {
@@ -338,6 +339,7 @@ func (h *Host) manageRelayCloud(ctx context.Context, in Management) (any, error)
 		if err != nil {
 			return nil, err
 		}
+		m.purgeAllCloudDevices(ctx, cfg.AccountID)
 		cfg.Registered = true
 		cfg.IsRoot = true
 		cfg.Endorsed = true
@@ -592,8 +594,12 @@ func (h *Host) manageRelayCloud(ctx context.Context, in Management) (any, error)
 			return nil, errors.New("target device not found in Lever Cloud account")
 		}
 		exp := cin.ExpiresAt
-		if target.Platform == "web_ephemeral" && exp == 0 {
-			exp = time.Now().UTC().Add(7 * 24 * time.Hour).Unix()
+		if cloudclient.IsWebPlatform(target.Platform) {
+			if cin.Persistent {
+				exp = 0
+			} else if exp <= time.Now().UTC().Unix() {
+				exp = time.Now().UTC().Add(7 * 24 * time.Hour).Unix()
+			}
 		}
 		endorsed, err := cli.EndorseDevice(ctx, cfg.AccountID, *target, exp)
 		if err != nil {
@@ -691,8 +697,12 @@ func (h *Host) manageRelayCloud(ctx context.Context, in Management) (any, error)
 			return nil, err
 		}
 		exp := cin.ExpiresAt
-		if req.IsWebEphemeral() && exp <= time.Now().UTC().Unix() {
-			exp = time.Now().UTC().Add(7 * 24 * time.Hour).Unix()
+		if req.IsWebEphemeral() {
+			if cin.Persistent {
+				exp = 0
+			} else if exp <= time.Now().UTC().Unix() {
+				exp = time.Now().UTC().Add(7 * 24 * time.Hour).Unix()
+			}
 		}
 		dev, err := cli.ApproveWebQR(ctx, cfg.AccountID, req, exp)
 		if err != nil {
@@ -704,15 +714,18 @@ func (h *Host) manageRelayCloud(ctx context.Context, in Management) (any, error)
 			"device":         dev,
 			"devices":        views,
 			"isWebEphemeral": req.IsWebEphemeral(),
+			"persistent":     exp == 0,
 		}, nil
 
 	case "cloud_logout":
 		cfg := m.loadCloudConfig(ctx)
+		oldAccountID := cfg.AccountID
 		if cfg.AccessToken != "" {
 			if cli, err := m.cloudClientFor(ctx, cfg); err == nil {
 				_ = cli.Logout(ctx)
 			}
 		}
+		m.purgeAllCloudDevices(ctx, oldAccountID)
 		reset := CloudConfig{ControlPlaneURL: cfg.ControlPlaneURL}
 		m.mu.Lock()
 		m.cloudDraining = false
@@ -725,6 +738,7 @@ func (h *Host) manageRelayCloud(ctx context.Context, in Management) (any, error)
 
 	case "cloud_delete_account":
 		cfg := m.loadCloudConfig(ctx)
+		oldAccountID := cfg.AccountID
 		if cfg.AccessToken == "" {
 			return nil, errors.New("not signed in to Lever Cloud")
 		}
@@ -735,6 +749,7 @@ func (h *Host) manageRelayCloud(ctx context.Context, in Management) (any, error)
 		if err := cli.DeleteAccount(ctx); err != nil {
 			return nil, err
 		}
+		m.purgeAllCloudDevices(ctx, oldAccountID)
 		reset := CloudConfig{ControlPlaneURL: cfg.ControlPlaneURL}
 		m.mu.Lock()
 		m.cloudDraining = false
@@ -744,6 +759,164 @@ func (h *Host) manageRelayCloud(ctx context.Context, in Management) (any, error)
 			return nil, err
 		}
 		return map[string]any{"ok": true}, nil
+
+	case "cloud_update_profile":
+		cfg := m.loadCloudConfig(ctx)
+		if cfg.AccessToken == "" {
+			return nil, errors.New("sign in to Lever Cloud first")
+		}
+		avatarSet := cin.AvatarSet || cin.Avatar != nil
+		if cin.DisplayName == nil && !avatarSet {
+			return nil, errors.New("displayName or avatar is required")
+		}
+		cli, err := m.cloudClientFor(ctx, cfg)
+		if err != nil {
+			return nil, err
+		}
+		updated, err := cli.UpdateProfile(ctx, cin.DisplayName, avatarSet, cin.Avatar)
+		if err != nil {
+			return nil, err
+		}
+		_ = m.updateCloudConfigQuiet(ctx, func(cur *CloudConfig) bool {
+			cur.DisplayName = updated.DisplayName
+			cur.Avatar = updated.Avatar
+			if updated.Email != "" {
+				cur.Email = updated.Email
+			}
+			return true
+		})
+		return map[string]any{"ok": true, "account": updated, "status": m.CloudStatus(ctx)}, nil
+
+	case "cloud_email_change_start":
+		email := strings.TrimSpace(cin.Email)
+		if email == "" {
+			return nil, errors.New("email is required")
+		}
+		cfg := m.loadCloudConfig(ctx)
+		if cfg.AccessToken == "" {
+			return nil, errors.New("sign in to Lever Cloud first")
+		}
+		cli, err := m.cloudClientFor(ctx, cfg)
+		if err != nil {
+			return nil, err
+		}
+		cid, exp, err := cli.StartEmailChange(ctx, email)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"challengeId": cid, "expiresIn": exp, "email": email}, nil
+
+	case "cloud_email_change_confirm":
+		email := strings.TrimSpace(cin.Email)
+		code := strings.TrimSpace(cin.Code)
+		if email == "" || code == "" {
+			return nil, errors.New("email and verification code are required")
+		}
+		cfg := m.loadCloudConfig(ctx)
+		if cfg.AccessToken == "" {
+			return nil, errors.New("sign in to Lever Cloud first")
+		}
+		cli, err := m.cloudClientFor(ctx, cfg)
+		if err != nil {
+			return nil, err
+		}
+		updated, err := cli.ConfirmEmailChange(ctx, email, code)
+		if err != nil {
+			return nil, err
+		}
+		_ = m.updateCloudConfigQuiet(ctx, func(cur *CloudConfig) bool {
+			if updated.Email != "" {
+				cur.Email = updated.Email
+			}
+			cur.DisplayName = updated.DisplayName
+			cur.Avatar = updated.Avatar
+			return true
+		})
+		return map[string]any{"ok": true, "account": updated, "status": m.CloudStatus(ctx)}, nil
+
+	case "cloud_reauth_email_start":
+		cfg := m.loadCloudConfig(ctx)
+		if cfg.AccessToken == "" {
+			return nil, errors.New("sign in to Lever Cloud first")
+		}
+		cli, err := m.cloudClientFor(ctx, cfg)
+		if err != nil {
+			return nil, err
+		}
+		cid, email, exp, err := cli.ReauthEmailStart(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"challengeId": cid, "email": email, "expiresIn": exp}, nil
+
+	case "cloud_reauth_email_verify":
+		code := strings.TrimSpace(cin.Code)
+		if code == "" {
+			return nil, errors.New("verification code is required")
+		}
+		cfg := m.loadCloudConfig(ctx)
+		if cfg.AccessToken == "" {
+			return nil, errors.New("sign in to Lever Cloud first")
+		}
+		cli, err := m.cloudClientFor(ctx, cfg)
+		if err != nil {
+			return nil, err
+		}
+		if err := cli.ReauthEmailVerify(ctx, code); err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "freshPrimaryAuth": true, "status": m.CloudStatus(ctx)}, nil
+
+	case "cloud_sessions":
+		cfg := m.loadCloudConfig(ctx)
+		if cfg.AccessToken == "" {
+			return nil, errors.New("sign in to Lever Cloud first")
+		}
+		cli, err := m.cloudClientFor(ctx, cfg)
+		if err != nil {
+			return nil, err
+		}
+		sessions, err := cli.ListSessions(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"sessions": sessions}, nil
+
+	case "cloud_revoke_session":
+		sid := strings.TrimSpace(cin.SessionID)
+		if sid == "" {
+			sid = strings.TrimSpace(in.ID)
+		}
+		if sid == "" {
+			return nil, errors.New("sessionId is required")
+		}
+		cfg := m.loadCloudConfig(ctx)
+		if cfg.AccessToken == "" {
+			return nil, errors.New("sign in to Lever Cloud first")
+		}
+		cli, err := m.cloudClientFor(ctx, cfg)
+		if err != nil {
+			return nil, err
+		}
+		if err := cli.RevokeSession(ctx, sid); err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "status": m.CloudStatus(ctx)}, nil
+
+	case "cloud_revoke_other_sessions":
+		cfg := m.loadCloudConfig(ctx)
+		if cfg.AccessToken == "" {
+			return nil, errors.New("sign in to Lever Cloud first")
+		}
+		cli, err := m.cloudClientFor(ctx, cfg)
+		if err != nil {
+			return nil, err
+		}
+		revoked, err := cli.RevokeOtherSessions(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "revoked": revoked, "status": m.CloudStatus(ctx)}, nil
 
 	case "cloud_checkout":
 		cfg := m.loadCloudConfig(ctx)
@@ -781,6 +954,9 @@ func (m *relayCloudManager) completeCloudSignIn(
 ) (map[string]any, error) {
 	cfg.Enabled = true
 	cfg.Email = authRes.Account.Email
+	cfg.DisplayName = authRes.Account.DisplayName
+	cfg.Avatar = authRes.Account.Avatar
+	cfg.CreatedAt = authRes.Account.CreatedAt
 	cfg.AccountID = authRes.Account.ID
 	cfg.AccessToken = authRes.Session.AccessToken
 	cfg.RefreshToken = authRes.Session.RefreshToken
@@ -850,6 +1026,9 @@ func (m *relayCloudManager) completeQRCloudSignIn(
 ) (map[string]any, error) {
 	cfg.Enabled = true
 	cfg.Email = polled.Account.Email
+	cfg.DisplayName = polled.Account.DisplayName
+	cfg.Avatar = polled.Account.Avatar
+	cfg.CreatedAt = polled.Account.CreatedAt
 	cfg.AccountID = polled.Account.ID
 	cfg.AccessToken = polled.Session.AccessToken
 	cfg.RefreshToken = polled.Session.RefreshToken

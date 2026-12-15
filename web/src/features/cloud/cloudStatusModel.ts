@@ -1,3 +1,9 @@
+export interface CloudAccountAvatar {
+  kind: "monogram" | "emoji";
+  color?: string;
+  value?: string;
+}
+
 export interface CloudEntitlements {
   plan: string;
   status: string;
@@ -30,6 +36,21 @@ export interface CloudAuthIdentity {
   createdAt: string;
 }
 
+export interface CloudSessionInfo {
+  id: string;
+  deviceId?: string;
+  deviceName?: string;
+  devicePlatform?: string;
+  deviceRole?: string;
+  userAgent: string;
+  accessExpiresAt: string;
+  refreshExpiresAt: string;
+  ephemeral?: boolean;
+  maxExpiresAt?: string;
+  createdAt: string;
+  current: boolean;
+}
+
 export interface CloudOAuthProviderDescriptor {
   id: string;
   name: string;
@@ -44,7 +65,7 @@ export interface CloudAuthProvidersResponse {
 
 export interface PendingDesktopOAuth {
   provider: string;
-  intent: "login" | "link";
+  intent: "login" | "link" | "reauth";
   loginId: string;
   pollSecret: string;
   codeVerifier: string;
@@ -58,12 +79,17 @@ export interface CloudStatus {
   signedIn: boolean;
   controlPlaneUrl: string;
   email?: string;
+  displayName?: string;
+  avatar?: CloudAccountAvatar;
+  createdAt?: string;
   accountId?: string;
   deviceId: string;
   registered: boolean;
   isRoot: boolean;
   endorsed: boolean;
   online: boolean;
+  freshPrimaryAuth?: boolean;
+  ephemeral?: boolean;
   transport?: string;
   relayId?: string;
   relayEndpoint?: string;
@@ -75,6 +101,7 @@ export interface CloudStatus {
   entitlements?: CloudEntitlements;
   devices?: CloudDeviceView[];
   identities?: CloudAuthIdentity[];
+  sessions?: CloudSessionInfo[];
 }
 
 export type CloudVisualState =
@@ -86,6 +113,67 @@ export type CloudVisualState =
 
 export const CLOUD_STATUS_QUERY_KEY = ["remote", "cloud-status"] as const;
 
+export interface AccountAvatarColorSpec {
+  id: string;
+  background: string;
+  foreground: string;
+}
+
+export const ACCOUNT_AVATAR_COLORS: readonly AccountAvatarColorSpec[] = [
+  { id: "default", background: "var(--primary)", foreground: "var(--primary-foreground)" },
+  { id: "slate", background: "#475569", foreground: "#ffffff" },
+  { id: "blue", background: "#2563eb", foreground: "#ffffff" },
+  { id: "green", background: "#15803d", foreground: "#ffffff" },
+  { id: "amber", background: "#d97706", foreground: "#ffffff" },
+  { id: "clay", background: "#c2410c", foreground: "#ffffff" },
+  { id: "violet", background: "#7c3aed", foreground: "#ffffff" },
+  {
+    id: "gradient-coast",
+    background: "linear-gradient(135deg, #0284c7 0%, #0d9488 100%)",
+    foreground: "#ffffff",
+  },
+  {
+    id: "gradient-prism",
+    background: "linear-gradient(135deg, #4f46e5 0%, #db2777 100%)",
+    foreground: "#ffffff",
+  },
+  {
+    id: "gradient-jade",
+    background: "linear-gradient(135deg, #059669 0%, #2563eb 100%)",
+    foreground: "#ffffff",
+  },
+] as const;
+
+export const ACCOUNT_AVATAR_EMOJIS = [
+  "🦊",
+  "🐙",
+  "⚡",
+  "🧭",
+  "🪐",
+  "🌿",
+  "🛠️",
+  "🎯",
+  "🚀",
+  "✨",
+  "🧠",
+  "☕",
+] as const;
+
+export function getAccountAvatarColor(colorId?: string): AccountAvatarColorSpec {
+  const key = (colorId ?? "").trim().toLowerCase();
+  return (
+    ACCOUNT_AVATAR_COLORS.find((c) => c.id === key) ?? ACCOUNT_AVATAR_COLORS[0]
+  );
+}
+
+export function isPrivateRelayEmail(email?: string): boolean {
+  const lower = (email ?? "").trim().toLowerCase();
+  return (
+    lower.endsWith("@privaterelay.appleid.com") ||
+    lower.endsWith("@users.noreply.github.com")
+  );
+}
+
 export function emailHandle(email?: string): string {
   const trimmed = (email ?? "").trim();
   if (!trimmed) return "";
@@ -94,11 +182,130 @@ export function emailHandle(email?: string): string {
   return trimmed;
 }
 
+export function isCustomDisplayName(displayName?: string): boolean {
+  return (displayName ?? "").trim().length > 0;
+}
+
+export function accountDisplayName(
+  displayName?: string,
+  email?: string,
+  fallbackLabel = "Lever User",
+): string {
+  const trimmed = (displayName ?? "").trim();
+  if (trimmed) return trimmed;
+  if (email && !isPrivateRelayEmail(email)) {
+    const handle = emailHandle(email);
+    if (handle) return handle;
+  }
+  return fallbackLabel;
+}
+
 export function emailInitial(label?: string): string {
   const source = emailHandle(label) || (label ?? "").trim();
   if (!source) return "L";
   const first = Array.from(source)[0];
   return first ? first.toUpperCase() : "L";
+}
+
+export function accountInitial(displayName?: string, email?: string): string {
+  const trimmed = (displayName ?? "").trim();
+  if (trimmed) {
+    const first = Array.from(trimmed)[0];
+    return first ? first.toUpperCase() : "L";
+  }
+  if (email && !isPrivateRelayEmail(email)) {
+    return emailInitial(email);
+  }
+  return "L";
+}
+
+export function formatPlatformLabel(platform?: string): string {
+  switch ((platform ?? "").trim().toLowerCase()) {
+    case "darwin":
+    case "macos":
+      return "macOS";
+    case "windows":
+      return "Windows";
+    case "linux":
+      return "Linux";
+    case "ios":
+      return "iOS";
+    case "android":
+      return "Android";
+    case "web":
+    case "web_ephemeral":
+      return "Web";
+    default:
+      return platform?.trim() || "";
+  }
+}
+
+export function parseSessionUserAgent(userAgent?: string): string {
+  const ua = (userAgent ?? "").trim();
+  if (!ua) return "";
+  const leverDesktop = /^Lever-Desktop\/[^\s]+\s*\(([^)]+)\)/i.exec(ua);
+  if (leverDesktop) {
+    const plat = formatPlatformLabel(leverDesktop[1]);
+    return plat ? `Lever Desktop (${plat})` : "Lever Desktop";
+  }
+  const leverMobile = /^Lever-Mobile\/[^\s]+\s*\(([^)]+)\)/i.exec(ua);
+  if (leverMobile) {
+    const plat = formatPlatformLabel(leverMobile[1]);
+    return plat ? `Lever Mobile (${plat})` : "Lever Mobile";
+  }
+  const leverClient = /^Lever-Client\/[^\s]+\s*\(([^)]+)\)/i.exec(ua);
+  if (leverClient) {
+    const plat = formatPlatformLabel(leverClient[1]);
+    return plat ? `Lever Client (${plat})` : "Lever Client";
+  }
+  if (/^Go-http-client/i.test(ua)) {
+    return "Lever Client";
+  }
+  let browser = "";
+  if (/Edg\//i.test(ua)) browser = "Edge";
+  else if (/Chrome\//i.test(ua) && !/Chromium\//i.test(ua)) browser = "Chrome";
+  else if (/Firefox\//i.test(ua)) browser = "Firefox";
+  else if (/Safari\//i.test(ua) && !/Chrome\//i.test(ua)) browser = "Safari";
+
+  let os = "";
+  if (/iPhone|iPad|iOS/i.test(ua)) os = "iOS";
+  else if (/Android/i.test(ua)) os = "Android";
+  else if (/Macintosh|Mac OS X/i.test(ua)) os = "macOS";
+  else if (/Windows/i.test(ua)) os = "Windows";
+  else if (/Linux/i.test(ua)) os = "Linux";
+
+  if (browser && os) return `${browser} · ${os}`;
+  if (browser) return browser;
+  if (os) return os;
+  return ua.length > 48 ? `${ua.slice(0, 45)}…` : ua;
+}
+
+export function formatSessionLabel(
+  session: Pick<CloudSessionInfo, "deviceName" | "devicePlatform" | "userAgent">,
+  fallback = "Lever Client",
+): string {
+  const name = (session.deviceName ?? "").trim();
+  const plat = formatPlatformLabel(session.devicePlatform);
+  if (name && plat) return `${name} · ${plat}`;
+  if (name) return name;
+  return parseSessionUserAgent(session.userAgent) || fallback;
+}
+
+export function isReauthRequiredError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const maybeCode = (err as { code?: unknown }).code;
+  if (maybeCode === "reauth_required") return true;
+  const maybeMsg =
+    err instanceof Error
+      ? err.message
+      : typeof (err as { message?: unknown }).message === "string"
+        ? (err as { message: string }).message
+        : "";
+  const lower = maybeMsg.toLowerCase();
+  return (
+    lower.includes("reauth_required") ||
+    lower.includes("recent sign-in verification")
+  );
 }
 
 export function formatCloudBytes(bytes: number): string {

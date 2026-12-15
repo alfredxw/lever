@@ -229,6 +229,7 @@ export function endorsementMessage(
 export interface EndorsableCloudDevice {
   id: string;
   role: string;
+  platform?: string;
   publicKey: string; // Go []byte standard base64
   isRoot: boolean;
   endorsedBy?: string;
@@ -277,7 +278,13 @@ export async function verifyEndorsementChain<T extends EndorsableCloudDevice>(
       expUnix = Math.floor(expMs / 1000);
     }
     const parent = byId.get(dev.endorsedBy);
-    if (!parent) continue;
+    if (
+      !parent ||
+      parent.dev.platform === "web" ||
+      parent.dev.platform === "web_ephemeral"
+    ) {
+      continue;
+    }
     let sig: Uint8Array<ArrayBuffer>;
     try {
       sig = b64Decode(dev.endorsementSig);

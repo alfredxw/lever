@@ -88,7 +88,7 @@ func TestLANPrivateSelectionAndSharedReceipt(t *testing.T) {
 	g.Expires = time.Now().Add(-24 * time.Hour).Unix()
 	token = p.IssueGrant(g, hk)
 	call("GET", "/peer/v1/overview", nil, 403)
-	if _, err = s.DB.Exec("INSERT INTO remote_trusted_controllers VALUES(?,?,?,?,?)", m.Hub.ID, m.SpaceID, g.Controller.ID, []byte(cp), "phone"); err != nil {
+	if _, err = s.DB.Exec("INSERT INTO remote_trusted_controllers(hub,space,controller,pub,name) VALUES(?,?,?,?,?)", m.Hub.ID, m.SpaceID, g.Controller.ID, []byte(cp), "phone"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = s.DB.Exec("UPDATE remote_access SET confirm=0 WHERE hub=? AND space=?", m.Hub.ID, m.SpaceID); err != nil {
@@ -840,85 +840,6 @@ func TestClassifyLANInterfaceNameWindowsAndVirtual(t *testing.T) {
 			t.Errorf("classifyLANInterfaceName(%q) = (virtual=%v, physical=%v), want (virtual=%v, physical=%v)",
 				tc.name, gotVirtual, gotPhysical, tc.wantVirtual, tc.wantPhysical)
 		}
-	}
-}
-
-func TestPairStoreDefaultsLANForFirstPersonalHub(t *testing.T) {
-	s, err := store.Open(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
-	ctx := t.Context()
-
-	// Unpaired store must still report LAN=false so UI never shows LAN enabled prematurely.
-	if p0 := readLocalPolicy(ctx, s.DB); p0.LAN {
-		t.Fatalf("expected unpaired readLocalPolicy.LAN=false, got true")
-	}
-
-	makeHub := func(spaceKind string) (*httptest.Server, string) {
-		hubID := p.NewID()
-		hubPub, _, _ := ed25519.GenerateKey(rand.Reader)
-		spaceID := p.NewID()
-		userID := p.NewID()
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path != "/api/pair" {
-				http.NotFound(w, r)
-				return
-			}
-			var in p.PairInput
-			if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-				http.Error(w, err.Error(), 400)
-				return
-			}
-			_ = json.NewEncoder(w).Encode(p.Membership{
-				Hub:       p.Identity{ID: hubID, PublicKey: hubPub},
-				SpaceID:   spaceID,
-				SpaceKind: spaceKind,
-				UserID:    userID,
-				DeviceID:  in.ID,
-				Role:      in.Role,
-				Token:     p.Token(),
-			})
-		}))
-		t.Cleanup(srv.Close)
-		return srv, spaceID
-	}
-
-	// 1. First personal workstation Hub pairing enables LAN by default.
-	hub1, _ := makeHub("personal")
-	scope1, err := PairStore(ctx, s, PairConfig{Hub: hub1.URL, Code: "code-1", Role: p.Workstation})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var lan1 bool
-	if err := s.DB.QueryRow("SELECT lan FROM remote_memberships WHERE hub=? AND space=?", scope1.HubID, scope1.SpaceID).Scan(&lan1); err != nil || !lan1 {
-		t.Fatalf("expected first personal Hub pairing to enable lan=1, got lan=%v err=%v", lan1, err)
-	}
-
-	// 2. Non-personal (team/shared) Hub space keeps lan=0 by default.
-	teamHub, _ := makeHub("team")
-	teamScope, err := PairStore(ctx, s, PairConfig{Hub: teamHub.URL, Code: "code-team", Role: p.Workstation})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var lanTeam bool
-	if err := s.DB.QueryRow("SELECT lan FROM remote_memberships WHERE hub=? AND space=?", teamScope.HubID, teamScope.SpaceID).Scan(&lanTeam); err != nil || lanTeam {
-		t.Fatalf("expected team Hub pairing to keep lan=0, got lan=%v err=%v", lanTeam, err)
-	}
-
-	// 3. Explicitly disabling LAN on existing personal Hub is respected by a subsequent personal Hub pairing.
-	if _, err := s.DB.Exec("UPDATE remote_memberships SET lan=0 WHERE hub=? AND space=?", scope1.HubID, scope1.SpaceID); err != nil {
-		t.Fatal(err)
-	}
-	hub2, _ := makeHub("personal")
-	scope2, err := PairStore(ctx, s, PairConfig{Hub: hub2.URL, Code: "code-2", Role: p.Workstation})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var lan2 bool
-	if err := s.DB.QueryRow("SELECT lan FROM remote_memberships WHERE hub=? AND space=?", scope2.HubID, scope2.SpaceID).Scan(&lan2); err != nil || lan2 {
-		t.Fatalf("expected explicit lan=0 preference to be preserved on second personal Hub, got lan=%v err=%v", lan2, err)
 	}
 }
 

@@ -42,21 +42,14 @@ export default defineConfig(({ command, mode }) => {
       mode === "mobile-note" || mode === "mobile-terminal" ? false : "public",
     build: {
       target: "es2022",
-      ...(mode === "hub"
+      ...(mode === "cloud"
         ? {
-            outDir: "hubassets/dist",
+            outDir: "dist-cloud",
+            emptyOutDir: true,
             rollupOptions: {
-              input: fileURLToPath(new URL("./hub.html", import.meta.url)),
+              input: fileURLToPath(new URL("./cloud.html", import.meta.url)),
             },
           }
-        : mode === "cloud"
-          ? {
-              outDir: "dist-cloud",
-              emptyOutDir: true,
-              rollupOptions: {
-                input: fileURLToPath(new URL("./cloud.html", import.meta.url)),
-              },
-            }
         : mode === "mobile-note"
           ? {
               outDir: "dist-mobile-note",

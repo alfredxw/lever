@@ -15,7 +15,7 @@ import javax.crypto.spec.GCMParameterSpec
 /**
  * Hardware-backed Android Keystore (AES-256-GCM) credential store.
  * Avoids deprecated Jetpack EncryptedSharedPreferences while keeping all
- * Ed25519 keys, Hub tokens, LAN grants, and push seal keys encrypted at rest.
+ * Ed25519 keys, Cloud tokens, LAN grants, and push seal keys encrypted at rest.
  */
 class KeystoreSecretStore(context: Context) {
     private val prefs: SharedPreferences =

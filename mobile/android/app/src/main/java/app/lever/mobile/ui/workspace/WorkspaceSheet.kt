@@ -1,9 +1,6 @@
 package app.lever.mobile.ui.workspace
 
-import android.content.Intent
-import android.net.Uri
 import androidx.activity.compose.BackHandler
-import androidx.browser.customtabs.CustomTabsIntent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
@@ -17,7 +14,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
-import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -59,9 +55,6 @@ import app.lever.mobile.ui.chat.openExternalWebUrl
 import app.lever.mobile.ui.chat.openSystemUrl
 import coil3.compose.AsyncImage
 import kotlinx.coroutines.launch
-import kotlinx.serialization.encodeToString
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.put
 
 private enum class WorkspaceTab {
     FILES,
@@ -179,7 +172,6 @@ fun WorkspaceSheet(
     var commitDiffFiles by remember { mutableStateOf<List<WorkspaceDiffFile>>(emptyList()) }
     var selectedDiffFile by remember { mutableStateOf<WorkspaceDiffFile?>(null) }
     var selectedDiffPatch by remember { mutableStateOf<String?>(null) }
-    var openingWebWorkspace by remember { mutableStateOf(false) }
 
     // Search state
     var searchQuery by remember { mutableStateOf("") }
@@ -597,42 +589,7 @@ fun WorkspaceSheet(
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Text(L("远程工作区", "Workspace"), style = MaterialTheme.typography.titleMedium, color = colors.inkPrimary)
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                        TextButton(
-                            enabled = !openingWebWorkspace,
-                            onClick = {
-                                openingWebWorkspace = true
-                                scope.launch {
-                                    runCatching {
-                                        val body = LeverJson.encodeToString(
-                                            buildJsonObject {
-                                                put("node", device.id)
-                                                put("agent", agentId)
-                                                put("chat", "")
-                                            },
-                                        )
-                                        LeverBridge.request<String>("POST", "/native/workspace", body)
-                                    }.onSuccess { url ->
-                                        val uri = Uri.parse(url)
-                                        runCatching {
-                                            CustomTabsIntent.Builder().build().launchUrl(context, uri)
-                                        }.onFailure {
-                                            runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, uri)) }
-                                        }
-                                    }.onFailure {
-                                        val msg = it.message ?: L("请稍后重试", "Please try again later")
-                                        store.showBanner(L("打开完整工作台失败：$msg", "Failed to open web workspace: $msg"))
-                                    }
-                                    openingWebWorkspace = false
-                                }
-                            },
-                        ) {
-                            Icon(Icons.AutoMirrored.Outlined.OpenInNew, contentDescription = null, tint = colors.inkSecondary, modifier = Modifier.size(15.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text(L("Web 工作台", "Web Workspace"), color = colors.inkSecondary, fontSize = 12.5.sp)
-                        }
-                        TextButton(onClick = onDismiss) { Text(L("完成", "Done"), color = colors.inkPrimary) }
-                    }
+                    TextButton(onClick = onDismiss) { Text(L("完成", "Done"), color = colors.inkPrimary) }
                 }
 
                 if (roots.size > 1) {

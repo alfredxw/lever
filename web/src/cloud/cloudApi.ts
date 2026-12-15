@@ -11,9 +11,13 @@ import {
   type EndorsableCloudDevice,
 } from "./crypto";
 
+import type { CloudAccountAvatar } from "@/features/cloud/cloudStatusModel";
+
 export interface CloudAccount {
   id: string;
   email: string;
+  displayName?: string;
+  avatar?: CloudAccountAvatar;
   status: string;
   policyVersion: number;
   rootInitialized: boolean;
@@ -26,6 +30,8 @@ export interface CloudSessionTokens {
   refreshToken: string;
   accessExpiresAt: string;
   refreshExpiresAt: string;
+  ephemeral?: boolean;
+  maxExpiresAt?: string;
 }
 
 export interface CloudEntitlements {
@@ -59,11 +65,25 @@ export interface CloudDevice extends EndorsableCloudDevice {
 
 export interface CloudSessionInfo {
   id: string;
+  deviceId?: string;
+  deviceName?: string;
+  devicePlatform?: string;
+  deviceRole?: string;
   userAgent: string;
   accessExpiresAt: string;
   refreshExpiresAt: string;
+  ephemeral?: boolean;
+  maxExpiresAt?: string;
   createdAt: string;
   current: boolean;
+}
+
+export interface CloudMeSessionMeta {
+  id: string;
+  deviceId?: string;
+  ephemeral: boolean;
+  maxExpiresAt?: string;
+  freshPrimaryAuth: boolean;
 }
 
 export interface CloudWebPushState {
@@ -119,7 +139,7 @@ export interface CloudOAuthStartResponse {
 
 export interface CloudOAuthExchangeResponse {
   status: "pending" | "completed" | "failed" | "expired";
-  intent?: "login" | "link";
+  intent?: "login" | "link" | "reauth";
   provider?: string;
   email?: string;
   error?: string;
@@ -146,9 +166,11 @@ export interface CloudConnectTicket {
 
 export class CloudAPIError extends Error {
   readonly status: number;
-  constructor(message: string, status: number) {
+  readonly code?: string;
+  constructor(message: string, status: number, code?: string) {
     super(message);
     this.status = status;
+    this.code = code;
   }
 }
 
@@ -200,13 +222,15 @@ async function cloudFetch<T>(
   const text = await resp.text();
   if (!resp.ok) {
     let msg = text;
+    let code: string | undefined;
     try {
       const parsed = JSON.parse(text);
       if (typeof parsed?.error === "string" && parsed.error) msg = parsed.error;
+      if (typeof parsed?.code === "string" && parsed.code) code = parsed.code;
     } catch {
       /* keep raw text */
     }
-    throw new CloudAPIError(msg || `HTTP ${resp.status}`, resp.status);
+    throw new CloudAPIError(msg || `HTTP ${resp.status}`, resp.status, code);
   }
   if (!text) return undefined as T;
   return JSON.parse(text) as T;
@@ -311,7 +335,7 @@ export async function startOAuthLogin(
     handoffMode?: "redirect" | "poll";
     returnUrl?: string;
     codeChallenge?: string;
-    intent?: "login" | "link";
+    intent?: "login" | "link" | "reauth";
     accessToken?: string;
   },
 ): Promise<CloudOAuthStartResponse> {
@@ -418,7 +442,11 @@ export async function listCloudDevices(
 export async function getCloudMe(
   baseUrl: string,
   accessToken: string,
-): Promise<{ account: CloudAccount; entitlements: CloudEntitlements }> {
+): Promise<{
+  account: CloudAccount;
+  entitlements: CloudEntitlements;
+  session?: CloudMeSessionMeta;
+}> {
   return cloudFetch(baseUrl, "GET", "/v1/me", { accessToken });
 }
 
@@ -427,9 +455,11 @@ export async function updateCloudDevice(
   accessToken: string,
   deviceId: string,
   patch: { name?: string; draining?: boolean },
+  identity?: BrowserEd25519Identity,
 ): Promise<{ device: CloudDevice }> {
   return cloudFetch(baseUrl, "PATCH", `/v1/devices/${encodeURIComponent(deviceId)}`, {
     accessToken,
+    identity,
     body: patch,
   });
 }
@@ -438,9 +468,11 @@ export async function revokeCloudDevice(
   baseUrl: string,
   accessToken: string,
   deviceId: string,
+  identity?: BrowserEd25519Identity,
 ): Promise<void> {
   await cloudFetch(baseUrl, "DELETE", `/v1/devices/${encodeURIComponent(deviceId)}`, {
     accessToken,
+    identity,
   });
 }
 
@@ -461,13 +493,117 @@ export async function revokeCloudSession(
   baseUrl: string,
   accessToken: string,
   sessionId: string,
+  identity?: BrowserEd25519Identity,
 ): Promise<void> {
   await cloudFetch(
     baseUrl,
     "DELETE",
     `/v1/auth/sessions/${encodeURIComponent(sessionId)}`,
-    { accessToken },
+    { accessToken, identity },
   );
+}
+
+export async function revokeOtherCloudSessions(
+  baseUrl: string,
+  accessToken: string,
+  identity?: BrowserEd25519Identity,
+): Promise<{ ok: boolean; revoked: number }> {
+  return cloudFetch(baseUrl, "POST", "/v1/auth/sessions/revoke-others", {
+    accessToken,
+    identity,
+  });
+}
+
+export async function updateCloudProfile(
+  baseUrl: string,
+  accessToken: string,
+  patch: {
+    displayName?: string;
+    avatar?: CloudAccountAvatar | null;
+  },
+): Promise<{ account: CloudAccount }> {
+  return cloudFetch(baseUrl, "PATCH", "/v1/me", {
+    accessToken,
+    body: patch,
+  });
+}
+
+export async function startCloudEmailChange(
+  baseUrl: string,
+  accessToken: string,
+  email: string,
+): Promise<{ challengeId: string; expiresIn: number }> {
+  return cloudFetch(baseUrl, "POST", "/v1/account/email/start", {
+    accessToken,
+    body: { email },
+  });
+}
+
+export async function confirmCloudEmailChange(
+  baseUrl: string,
+  accessToken: string,
+  email: string,
+  code: string,
+): Promise<{ account: CloudAccount }> {
+  return cloudFetch(baseUrl, "POST", "/v1/account/email/confirm", {
+    accessToken,
+    body: { email, code },
+  });
+}
+
+export async function startCloudReauthEmail(
+  baseUrl: string,
+  accessToken: string,
+): Promise<{ challengeId: string; email?: string; expiresIn: number }> {
+  return cloudFetch(baseUrl, "POST", "/v1/auth/reauth/email/start", {
+    accessToken,
+  });
+}
+
+export async function verifyCloudReauthEmail(
+  baseUrl: string,
+  accessToken: string,
+  code: string,
+): Promise<{ ok: boolean; freshPrimaryAuth: boolean }> {
+  return cloudFetch(baseUrl, "POST", "/v1/auth/reauth/email/verify", {
+    accessToken,
+    body: { code },
+  });
+}
+
+export async function createCloudCheckout(
+  baseUrl: string,
+  accessToken: string,
+  plan: string,
+  successUrl?: string,
+  cancelUrl?: string,
+): Promise<{ url: string }> {
+  return cloudFetch(baseUrl, "POST", "/v1/billing/checkout", {
+    accessToken,
+    body: { plan, successUrl, cancelUrl },
+  });
+}
+
+export async function createCloudBillingPortal(
+  baseUrl: string,
+  accessToken: string,
+  returnUrl?: string,
+): Promise<{ url: string }> {
+  return cloudFetch(baseUrl, "POST", "/v1/billing/portal", {
+    accessToken,
+    body: { returnUrl },
+  });
+}
+
+export async function deleteCloudAccount(
+  baseUrl: string,
+  accessToken: string,
+  identity?: BrowserEd25519Identity,
+): Promise<void> {
+  await cloudFetch(baseUrl, "DELETE", "/v1/account", {
+    accessToken,
+    identity,
+  });
 }
 
 export async function getCloudWebPushVAPIDKey(

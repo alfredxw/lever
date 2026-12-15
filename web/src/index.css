@@ -1026,6 +1026,51 @@ button:focus-visible,
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.account-pop-name-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+.account-pop-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--foreground);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+.account-pop-edit-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+  color: var(--muted-foreground);
+  flex-shrink: 0;
+  transition: background-color 120ms, color 120ms;
+}
+.account-pop-edit-btn:hover {
+  background: var(--control-hover);
+  color: var(--foreground);
+}
+.account-pop-edit-btn:focus-visible {
+  background: var(--control-focus);
+  color: var(--foreground);
+}
+.account-pop-email-sub {
+  font-size: 11.5px;
+  font-weight: 450;
+  color: var(--muted-foreground);
+}
+.account-hero-card {
+  border-radius: 14px;
+  border: 1px solid var(--surface-border);
+  background: var(--card);
+  padding: 18px 20px;
+}
 .cloud-pop-badges {
   display: flex;
   align-items: center;
@@ -3758,7 +3803,6 @@ button:focus-visible,
 .composer-dock-floating .queued-messages,
 .composer-dock-floating .composer-dock-surface,
 .composer-dock-floating [data-question-panel="docked"],
-.composer-dock-floating .hub-composer-box,
 .composer-dock-floating .error-notice {
   pointer-events: auto;
 }
@@ -3819,14 +3863,12 @@ button:focus-visible,
         var(--composer-scrim-base) 100%
       );
     }
-    .composer-dock-floating .composer,
-    .composer-dock-floating .hub-composer-box {
+    .composer-dock-floating .composer {
       background-color: var(--composer-glass-bg);
       -webkit-backdrop-filter: blur(10px);
       backdrop-filter: blur(10px);
     }
-    .composer-dock-floating .composer:has(.prompt-editor:focus-visible),
-    .composer-dock-floating .hub-composer-box:focus-within {
+    .composer-dock-floating .composer:has(.prompt-editor:focus-visible) {
       background-color: var(--composer-glass-bg-focus);
     }
     .composer-dock-floating .composer.composer-topic-launcher {

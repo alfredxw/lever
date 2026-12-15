@@ -3,7 +3,11 @@ import { useContext, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { hasNodeBlobFetcher } from "@/api/client";
 import { useHost } from "@/api/hostContext";
-import { downloadApiFile, useResolvedApiUrl } from "@/api/mediaUrl";
+import {
+  downloadApiFile,
+  resolveApiBlobUrl,
+  useResolvedApiUrl,
+} from "@/api/mediaUrl";
 import type { Attachment as FileAttachment } from "@/api/types.gen";
 import {
   Attachment,
@@ -65,6 +69,8 @@ function VideoAttachment({
   const { t } = useTranslation();
   const preview = useImagePreview();
   const resolvedSrc = useResolvedApiUrl(src);
+  const isUnresolvedE2EE =
+    hasNodeBlobFetcher() && src.startsWith("/api/nodes/") && !resolvedSrc;
   const [thumbFailed, setThumbFailed] = useState(
     () => !isInlineVideoAttachment(file),
   );
@@ -107,15 +113,29 @@ function VideoAttachment({
         })}
         title={tooltip}
         aria-expanded={preview.file?.id === file.id}
-        onClick={() =>
+        onClick={() => {
+          if (isUnresolvedE2EE) {
+            void resolveApiBlobUrl(src)
+              .then((blobUrl) =>
+                preview.open({
+                  id: file.id,
+                  name: file.name,
+                  src: blobUrl,
+                  kind: "video",
+                  downloadUrl,
+                }),
+              )
+              .catch(() => {});
+            return;
+          }
           preview.open({
             id: file.id,
             name: file.name,
             src: resolvedSrc ?? src,
             kind: "video",
-            downloadUrl: resolvedSrc ?? downloadUrl,
-          })
-        }
+            downloadUrl,
+          });
+        }}
       />
       <AttachmentActions>
         {!onRemove && (
@@ -251,6 +271,10 @@ export function ImageAttachment({
 }) {
   const preview = useImagePreview();
   const resolvedSrc = useResolvedApiUrl(image.src);
+  const isUnresolvedE2EE =
+    hasNodeBlobFetcher() &&
+    image.src.startsWith("/api/nodes/") &&
+    !resolvedSrc;
   return (
     <Attachment size="sm" className="attachment-chip attachment-image max-w-64">
       <AttachmentMedia variant="image">
@@ -262,9 +286,15 @@ export function ImageAttachment({
         className="attachment-open"
         aria-label={image.name}
         aria-expanded={preview.file?.id === image.id}
-        onClick={() =>
-          preview.open({ ...image, src: resolvedSrc ?? image.src })
-        }
+        onClick={() => {
+          if (isUnresolvedE2EE) {
+            void resolveApiBlobUrl(image.src)
+              .then((blobUrl) => preview.open({ ...image, src: blobUrl }))
+              .catch(() => {});
+            return;
+          }
+          preview.open({ ...image, src: resolvedSrc ?? image.src });
+        }}
       />
       {children}
     </Attachment>

@@ -123,7 +123,7 @@ func (r *Relay) handlePush(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	switch d.Notice.Kind {
-	case "request", "failure", "result", "test":
+	case "request", "alert", "failure", "result", "test":
 	default:
 		writeError(w, http.StatusBadRequest, "invalid notification kind")
 		return

@@ -489,7 +489,7 @@ test("conversation-cleared events patch overview clearedSequence in place for bo
   }
 });
 
-test("peerApi POST /sessions/cleared syncs to both node and hub when online and hub only when offline", async () => {
+test("peerApi POST /sessions/cleared syncs to node when online and skips when offline", async () => {
   const calls: { path: string; body: unknown; method: string }[] = [];
   const rawRequest = async <T,>(
     path: string,
@@ -501,7 +501,7 @@ test("peerApi POST /sessions/cleared syncs to both node and hub when online and 
   };
   const onlinePeer: PeerNodeConfig = {
     nodeId: "node-1",
-    spaceId: "space-1",
+    spaceId: "node-1",
     node: {
       nodeId: "node-1",
       name: "Mac",
@@ -525,10 +525,9 @@ test("peerApi POST /sessions/cleared syncs to both node and hub when online and 
   );
   assert.deepEqual(
     calls.map((c) => c.path),
-    ["/nodes/node-1/sessions/cleared", "/spaces/space-1/cleared"],
+    ["/nodes/node-1/sessions/cleared"],
   );
   assert.deepEqual(calls[0].body, { items });
-  assert.deepEqual(calls[1].body, { deviceId: "node-1", items });
 
   calls.length = 0;
   const offlinePeer: PeerNodeConfig = {
@@ -544,10 +543,7 @@ test("peerApi POST /sessions/cleared syncs to both node and hub when online and 
     rawRequest,
     queryClient,
   );
-  assert.deepEqual(
-    calls.map((c) => c.path),
-    ["/spaces/space-1/cleared"],
-  );
+  assert.deepEqual(calls, []);
 });
 
 test("reset and epoch rollover clear seenSeq so non-run events are not dropped", () => {

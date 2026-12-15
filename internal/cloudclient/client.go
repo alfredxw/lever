@@ -18,6 +18,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -29,6 +30,7 @@ import (
 // APIError represents a structured HTTP error from lever-cloud.
 type APIError struct {
 	Status  int
+	Code    string
 	Message string
 }
 
@@ -39,30 +41,69 @@ func (e *APIError) Error() string {
 	return fmt.Sprintf("lever-cloud HTTP %d", e.Status)
 }
 
+// IsReauthRequired reports whether err indicates step-up primary auth is required.
+func IsReauthRequired(err error) bool {
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusForbidden {
+		return false
+	}
+	return apiErr.Code == "reauth_required" || strings.Contains(strings.ToLower(apiErr.Message), "recent sign-in verification")
+}
+
+// AccountAvatar stores lightweight structured avatar metadata (monogram or emoji).
+type AccountAvatar struct {
+	Kind  string `json:"kind"`
+	Color string `json:"color,omitempty"`
+	Value string `json:"value,omitempty"`
+}
+
 type Account struct {
-	ID              string    `json:"id"`
-	Email           string    `json:"email"`
-	Status          string    `json:"status"`
-	PolicyVersion   int64     `json:"policyVersion"`
-	RootInitialized bool      `json:"rootInitialized"`
-	CreatedAt       time.Time `json:"createdAt"`
+	ID              string         `json:"id"`
+	Email           string         `json:"email"`
+	DisplayName     string         `json:"displayName,omitempty"`
+	Avatar          *AccountAvatar `json:"avatar,omitempty"`
+	Status          string         `json:"status"`
+	PolicyVersion   int64          `json:"policyVersion"`
+	RootInitialized bool           `json:"rootInitialized"`
+	CreatedAt       time.Time      `json:"createdAt"`
+}
+
+type MeSessionMeta struct {
+	ID               string     `json:"id"`
+	DeviceID         string     `json:"deviceId,omitempty"`
+	Ephemeral        bool       `json:"ephemeral"`
+	MaxExpiresAt     *time.Time `json:"maxExpiresAt,omitempty"`
+	FreshPrimaryAuth bool       `json:"freshPrimaryAuth"`
 }
 
 type SessionTokens struct {
-	SessionID        string    `json:"sessionId"`
-	AccessToken      string    `json:"accessToken"`
-	RefreshToken     string    `json:"refreshToken"`
-	AccessExpiresAt  time.Time `json:"accessExpiresAt"`
-	RefreshExpiresAt time.Time `json:"refreshExpiresAt"`
+	SessionID        string     `json:"sessionId"`
+	AccessToken      string     `json:"accessToken"`
+	RefreshToken     string     `json:"refreshToken"`
+	AccessExpiresAt  time.Time  `json:"accessExpiresAt"`
+	RefreshExpiresAt time.Time  `json:"refreshExpiresAt"`
+	Ephemeral        bool       `json:"ephemeral,omitempty"`
+	MaxExpiresAt     *time.Time `json:"maxExpiresAt,omitempty"`
 }
 
 type SessionInfo struct {
-	ID               string    `json:"id"`
-	UserAgent        string    `json:"userAgent"`
-	AccessExpiresAt  time.Time `json:"accessExpiresAt"`
-	RefreshExpiresAt time.Time `json:"refreshExpiresAt"`
-	CreatedAt        time.Time `json:"createdAt"`
-	Current          bool      `json:"current"`
+	ID               string     `json:"id"`
+	DeviceID         string     `json:"deviceId,omitempty"`
+	DeviceName       string     `json:"deviceName,omitempty"`
+	DevicePlatform   string     `json:"devicePlatform,omitempty"`
+	DeviceRole       string     `json:"deviceRole,omitempty"`
+	UserAgent        string     `json:"userAgent"`
+	AccessExpiresAt  time.Time  `json:"accessExpiresAt"`
+	RefreshExpiresAt time.Time  `json:"refreshExpiresAt"`
+	Ephemeral        bool       `json:"ephemeral,omitempty"`
+	MaxExpiresAt     *time.Time `json:"maxExpiresAt,omitempty"`
+	CreatedAt        time.Time  `json:"createdAt"`
+	Current          bool       `json:"current"`
+}
+
+// IsWebPlatform reports whether platform identifies a browser client.
+func IsWebPlatform(platform string) bool {
+	return platform == "web" || platform == "web_ephemeral"
 }
 
 type Entitlements struct {
@@ -220,6 +261,7 @@ func NewPKCE() (verifier, challenge string, err error) {
 type Client struct {
 	BaseURL    string
 	HTTPClient *http.Client
+	UserAgent  string
 
 	DeviceID   string
 	DevicePriv ed25519.PrivateKey
@@ -328,7 +370,7 @@ func verifyOneDevice(accountID string, target Device, byID map[string]Device, pi
 			return false
 		}
 		parent, ok := byID[cur.EndorsedBy]
-		if !ok || parent.Platform == "web_ephemeral" {
+		if !ok || IsWebPlatform(parent.Platform) {
 			return false
 		}
 		var expUnix int64
@@ -409,6 +451,11 @@ func (c *Client) doOnce(ctx context.Context, method, path string, raw []byte, ou
 	if raw != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
+	ua := strings.TrimSpace(c.UserAgent)
+	if ua == "" {
+		ua = "Lever-Client/1 (" + runtime.GOOS + ")"
+	}
+	req.Header.Set("User-Agent", ua)
 	if auth {
 		access, _ := c.tokens()
 		if access == "" {
@@ -439,13 +486,14 @@ func (c *Client) doOnce(ctx context.Context, method, path string, raw []byte, ou
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		var errBody struct {
 			Error string `json:"error"`
+			Code  string `json:"code"`
 		}
 		_ = json.Unmarshal(respRaw, &errBody)
 		msg := errBody.Error
 		if msg == "" {
 			msg = strings.TrimSpace(string(respRaw))
 		}
-		return &APIError{Status: resp.StatusCode, Message: msg}
+		return &APIError{Status: resp.StatusCode, Code: errBody.Code, Message: msg}
 	}
 	if out != nil && len(respRaw) > 0 {
 		if err := json.Unmarshal(respRaw, out); err != nil {
@@ -486,10 +534,17 @@ func (c *Client) AuthProviders(ctx context.Context) (AuthProvidersResult, error)
 	return out, err
 }
 
+func (c *Client) canSignPoP() bool {
+	return c.DeviceID != "" && len(c.DevicePriv) == ed25519.PrivateKeySize
+}
+
 func (c *Client) OAuthStart(ctx context.Context, provider string, in OAuthStartInput) (OAuthStartResult, error) {
 	var out OAuthStartResult
-	auth := strings.EqualFold(strings.TrimSpace(in.Intent), "link")
-	err := c.do(ctx, http.MethodPost, "/v1/auth/oauth/"+url.PathEscape(strings.ToLower(strings.TrimSpace(provider)))+"/start", in, &out, auth, false)
+	intent := strings.ToLower(strings.TrimSpace(in.Intent))
+	isLink := intent == "link"
+	isReauth := intent == "reauth"
+	auth := isLink || isReauth
+	err := c.do(ctx, http.MethodPost, "/v1/auth/oauth/"+url.PathEscape(strings.ToLower(strings.TrimSpace(provider)))+"/start", in, &out, auth, isLink && c.canSignPoP())
 	return out, err
 }
 
@@ -500,7 +555,7 @@ func (c *Client) OAuthPoll(ctx context.Context, loginID, pollSecret, codeVerifie
 		"pollSecret":   strings.TrimSpace(pollSecret),
 		"codeVerifier": strings.TrimSpace(codeVerifier),
 	}, &out, false, false)
-	if err == nil && out.Status == "completed" && out.Intent != "link" && out.Session != nil {
+	if err == nil && out.Status == "completed" && out.Intent != "link" && out.Intent != "reauth" && out.Session != nil {
 		c.SetTokens(out.Session.AccessToken, out.Session.RefreshToken)
 	}
 	return out, err
@@ -512,25 +567,34 @@ func (c *Client) OAuthExchange(ctx context.Context, code, codeVerifier string) (
 		"code":         strings.TrimSpace(code),
 		"codeVerifier": strings.TrimSpace(codeVerifier),
 	}, &out, false, false)
-	if err == nil && out.Intent != "link" && out.Session != nil {
+	if err == nil && out.Intent != "link" && out.Intent != "reauth" && out.Session != nil {
 		c.SetTokens(out.Session.AccessToken, out.Session.RefreshToken)
 	}
 	return out, err
 }
 
 func (c *Client) OAuthAppleNative(ctx context.Context, idToken, authorizationCode, rawNonce, intent string) (AuthResult, error) {
+	return c.OAuthAppleNativeWithName(ctx, idToken, authorizationCode, rawNonce, "", intent)
+}
+
+func (c *Client) OAuthAppleNativeWithName(ctx context.Context, idToken, authorizationCode, rawNonce, displayName, intent string) (AuthResult, error) {
 	var out AuthResult
-	isLink := strings.EqualFold(strings.TrimSpace(intent), "link")
+	normIntent := strings.ToLower(strings.TrimSpace(intent))
+	isLink := normIntent == "link"
+	isReauth := normIntent == "reauth"
 	payload := map[string]string{
 		"idToken":           strings.TrimSpace(idToken),
 		"authorizationCode": strings.TrimSpace(authorizationCode),
 		"rawNonce":          strings.TrimSpace(rawNonce),
 	}
-	if isLink {
-		payload["intent"] = "link"
+	if strings.TrimSpace(displayName) != "" {
+		payload["displayName"] = strings.TrimSpace(displayName)
 	}
-	err := c.do(ctx, http.MethodPost, "/v1/auth/oauth/apple/native", payload, &out, isLink, false)
-	if err == nil && !isLink && out.Session.AccessToken != "" {
+	if isLink || isReauth {
+		payload["intent"] = normIntent
+	}
+	err := c.do(ctx, http.MethodPost, "/v1/auth/oauth/apple/native", payload, &out, isLink || isReauth, isLink && c.canSignPoP())
+	if err == nil && !isLink && !isReauth && out.Session.AccessToken != "" {
 		c.SetTokens(out.Session.AccessToken, out.Session.RefreshToken)
 	}
 	return out, err
@@ -545,7 +609,7 @@ func (c *Client) ListIdentities(ctx context.Context) ([]AuthIdentity, error) {
 }
 
 func (c *Client) UnlinkIdentity(ctx context.Context, provider string) error {
-	return c.do(ctx, http.MethodDelete, "/v1/auth/identities/"+url.PathEscape(strings.ToLower(strings.TrimSpace(provider))), nil, nil, true, false)
+	return c.do(ctx, http.MethodDelete, "/v1/auth/identities/"+url.PathEscape(strings.ToLower(strings.TrimSpace(provider))), nil, nil, true, c.canSignPoP())
 }
 
 func (c *Client) Refresh(ctx context.Context, refreshToken string) (Account, SessionTokens, error) {
@@ -562,12 +626,67 @@ func (c *Client) Logout(ctx context.Context) error {
 }
 
 func (c *Client) Me(ctx context.Context) (Account, Entitlements, error) {
+	acc, ent, _, err := c.MeFull(ctx)
+	return acc, ent, err
+}
+
+func (c *Client) MeFull(ctx context.Context) (Account, Entitlements, *MeSessionMeta, error) {
 	var out struct {
-		Account      Account      `json:"account"`
-		Entitlements Entitlements `json:"entitlements"`
+		Account      Account        `json:"account"`
+		Entitlements Entitlements   `json:"entitlements"`
+		Session      *MeSessionMeta `json:"session,omitempty"`
 	}
 	err := c.do(ctx, http.MethodGet, "/v1/me", nil, &out, true, false)
-	return out.Account, out.Entitlements, err
+	return out.Account, out.Entitlements, out.Session, err
+}
+
+func (c *Client) UpdateProfile(ctx context.Context, displayName *string, avatarSet bool, avatar *AccountAvatar) (Account, error) {
+	payload := map[string]any{}
+	if displayName != nil {
+		payload["displayName"] = *displayName
+	}
+	if avatarSet {
+		payload["avatar"] = avatar
+	}
+	var out struct {
+		Account Account `json:"account"`
+	}
+	err := c.do(ctx, http.MethodPatch, "/v1/me", payload, &out, true, false)
+	return out.Account, err
+}
+
+func (c *Client) StartEmailChange(ctx context.Context, email string) (challengeID string, expiresIn int, err error) {
+	var out struct {
+		ChallengeID string `json:"challengeId"`
+		ExpiresIn   int    `json:"expiresIn"`
+	}
+	err = c.do(ctx, http.MethodPost, "/v1/account/email/start", map[string]string{"email": strings.TrimSpace(email)}, &out, true, c.canSignPoP())
+	return out.ChallengeID, out.ExpiresIn, err
+}
+
+func (c *Client) ConfirmEmailChange(ctx context.Context, email, code string) (Account, error) {
+	var out struct {
+		Account Account `json:"account"`
+	}
+	err := c.do(ctx, http.MethodPost, "/v1/account/email/confirm", map[string]string{
+		"email": strings.TrimSpace(email),
+		"code":  strings.TrimSpace(code),
+	}, &out, true, c.canSignPoP())
+	return out.Account, err
+}
+
+func (c *Client) ReauthEmailStart(ctx context.Context) (challengeID, email string, expiresIn int, err error) {
+	var out struct {
+		ChallengeID string `json:"challengeId"`
+		Email       string `json:"email"`
+		ExpiresIn   int    `json:"expiresIn"`
+	}
+	err = c.do(ctx, http.MethodPost, "/v1/auth/reauth/email/start", nil, &out, true, false)
+	return out.ChallengeID, out.Email, out.ExpiresIn, err
+}
+
+func (c *Client) ReauthEmailVerify(ctx context.Context, code string) error {
+	return c.do(ctx, http.MethodPost, "/v1/auth/reauth/email/verify", map[string]string{"code": strings.TrimSpace(code)}, nil, true, false)
 }
 
 func (c *Client) ListSessions(ctx context.Context) ([]SessionInfo, error) {
@@ -579,11 +698,19 @@ func (c *Client) ListSessions(ctx context.Context) ([]SessionInfo, error) {
 }
 
 func (c *Client) RevokeSession(ctx context.Context, sessionID string) error {
-	return c.do(ctx, http.MethodDelete, "/v1/auth/sessions/"+url.PathEscape(sessionID), nil, nil, true, false)
+	return c.do(ctx, http.MethodDelete, "/v1/auth/sessions/"+url.PathEscape(sessionID), nil, nil, true, c.canSignPoP())
+}
+
+func (c *Client) RevokeOtherSessions(ctx context.Context) (int64, error) {
+	var out struct {
+		Revoked int64 `json:"revoked"`
+	}
+	err := c.do(ctx, http.MethodPost, "/v1/auth/sessions/revoke-others", nil, &out, true, c.canSignPoP())
+	return out.Revoked, err
 }
 
 func (c *Client) DeleteAccount(ctx context.Context) error {
-	return c.do(ctx, http.MethodDelete, "/v1/account", nil, nil, true, false)
+	return c.do(ctx, http.MethodDelete, "/v1/account", nil, nil, true, c.canSignPoP())
 }
 
 // --- Devices & Endorsement APIs ---
@@ -649,7 +776,7 @@ func (c *Client) EndorseDevice(ctx context.Context, accountID string, target Dev
 		"endorserDeviceId": c.DeviceID,
 		"signature":        sig,
 		"expiresAt":        expiresAtUnix,
-	}, &out, true, false)
+	}, &out, true, c.canSignPoP())
 	return out.Device, err
 }
 
@@ -664,12 +791,12 @@ func (c *Client) UpdateDevice(ctx context.Context, deviceID string, name *string
 	var out struct {
 		Device Device `json:"device"`
 	}
-	err := c.do(ctx, http.MethodPatch, "/v1/devices/"+url.PathEscape(deviceID), payload, &out, true, false)
+	err := c.do(ctx, http.MethodPatch, "/v1/devices/"+url.PathEscape(deviceID), payload, &out, true, c.canSignPoP())
 	return out.Device, err
 }
 
 func (c *Client) RevokeDevice(ctx context.Context, deviceID string) error {
-	return c.do(ctx, http.MethodDelete, "/v1/devices/"+url.PathEscape(deviceID), nil, nil, true, false)
+	return c.do(ctx, http.MethodDelete, "/v1/devices/"+url.PathEscape(deviceID), nil, nil, true, c.canSignPoP())
 }
 
 func (c *Client) UpdatePresence(ctx context.Context, online bool, relayRegion, relayNodeID, customRelayURL string, lanHints []string) error {
@@ -813,7 +940,7 @@ type WebQRAuthRequest struct {
 }
 
 func (r WebQRAuthRequest) IsWebEphemeral() bool {
-	return r.Platform == "" || r.Platform == "web_ephemeral"
+	return r.Platform == "" || IsWebPlatform(r.Platform)
 }
 
 type WebQRStartResult struct {
@@ -962,12 +1089,16 @@ func (c *Client) ApproveWebQR(ctx context.Context, accountID string, req WebQRAu
 	now := time.Now().UTC()
 	if req.IsWebEphemeral() {
 		role = "controller"
-		if expiresAtUnix <= now.Unix() {
+		if expiresAtUnix < 0 {
 			expiresAtUnix = now.Add(7 * 24 * time.Hour).Unix()
-		}
-		maxExp := now.Add(7 * 24 * time.Hour).Unix()
-		if expiresAtUnix > maxExp {
-			expiresAtUnix = maxExp
+		} else if expiresAtUnix > 0 {
+			if expiresAtUnix <= now.Unix() {
+				expiresAtUnix = now.Add(7 * 24 * time.Hour).Unix()
+			}
+			maxExp := now.Add(7 * 24 * time.Hour).Unix()
+			if expiresAtUnix > maxExp {
+				expiresAtUnix = maxExp
+			}
 		}
 	} else if expiresAtUnix < 0 {
 		expiresAtUnix = 0

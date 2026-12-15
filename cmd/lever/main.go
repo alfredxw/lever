@@ -46,7 +46,7 @@ func main() {
 	dir := flag.String("data-dir", host.DefaultDir(), "Local data directory")
 	address := flag.String("listen", "127.0.0.1:4778", "Loopback listen address")
 	devOrigin := flag.String("dev-origin", "", "Allowed Vite development origin")
-	caCert := flag.String("ca-cert", os.Getenv("LEVER_CA_CERT"), "Custom Root CA PEM file for Hub TLS")
+	caCert := flag.String("ca-cert", os.Getenv("LEVER_CA_CERT"), "Custom Root CA PEM file for Relay/Cloud TLS")
 	flag.Usage = func() {
 		fmt.Fprintln(os.Stderr, cli.UsageText)
 		flag.PrintDefaults()
@@ -187,7 +187,7 @@ func serveNode(args []string, dir, defaultBind string) error {
 	fs.StringVar(&dir, "data-dir", dir, "Node data directory")
 	bind := fs.String("listen", defaultBind, "peer TLS listener address")
 	advertise := fs.String("advertise", "", "peer address advertised in pairing links")
-	caCert := fs.String("ca-cert", "", "custom Root CA PEM file for Hub TLS")
+	caCert := fs.String("ca-cert", "", "custom Root CA PEM file for Relay/Cloud TLS")
 	jsonReady := fs.Bool("json", false, "emit one versioned JSON readiness record")
 	stdio := fs.Bool("stdio", false, "bridge stdin/stdout via SMUX to the resident peer listener (for SSH)")
 	if err := fs.Parse(args); err != nil {

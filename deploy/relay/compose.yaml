@@ -1,6 +1,6 @@
 services:
   relay:
-    image: ${LEVER_RELAY_IMAGE:-lever-relay:0.6.0}
+    image: ${LEVER_RELAY_IMAGE:-lever-relay:0.5.0}
     restart: unless-stopped
     command: ["--listen", ":8090"]
     environment:
@@ -21,6 +21,7 @@ services:
       LEVER_RELAY_DROPBOX_DIR: ${LEVER_RELAY_DROPBOX_DIR:-}
       LEVER_RELAY_CORS_ORIGINS: ${LEVER_RELAY_CORS_ORIGINS:-}
       LEVER_RELAY_PUSH_CONFIG: ${LEVER_RELAY_PUSH_CONFIG:-}
+      LEVER_RELAY_WEB_DIR: ${LEVER_RELAY_WEB_DIR-/srv/web}
     ports:
       - "${LEVER_RELAY_BIND:-127.0.0.1}:${LEVER_RELAY_PORT:-8090}:8090"
       - "${LEVER_RELAY_BIND:-127.0.0.1}:${LEVER_RELAY_PORT:-8090}:8090/udp"
@@ -31,7 +32,7 @@ services:
     cap_drop: [ALL]
   node:
     profiles: ["node"]
-    image: ${LEVER_NODE_IMAGE:-lever-node:0.6.0}
+    image: ${LEVER_NODE_IMAGE:-lever-node:0.5.0}
     restart: unless-stopped
     network_mode: "service:relay"
     depends_on: [relay]

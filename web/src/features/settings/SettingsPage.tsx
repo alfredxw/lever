@@ -24,6 +24,7 @@ import {
   Sparkles,
   Sun,
   TrendingUp,
+  User,
   X,
   Zap,
 } from "lucide-react";
@@ -141,6 +142,7 @@ import {
   mcpServersQuery,
 } from "@/features/plugins/mcpQuery";
 import { RemoteDevices } from "./RemoteDevices";
+import { AccountSettingsSection } from "@/features/cloud/AccountSettingsSection";
 import { NotesDirectorySetting } from "./NotesDirectorySetting";
 import {
   SettingsBrowserComputer,
@@ -173,6 +175,16 @@ import {
 import { ChangeActionsEditor } from "@/features/diff/ChangeActionsEditor";
 
 const sectionGroups = [
+  {
+    id: "account",
+    sections: [
+      {
+        id: "account" as const,
+        icon: User,
+        fields: [] as readonly string[],
+      },
+    ],
+  },
   {
     id: "preferences",
     sections: [
@@ -443,6 +455,7 @@ export function SettingsPage({
   usageStatsTarget,
   activeHostId,
   remoteDevicesTarget,
+  accountTarget,
   desktopUpdates,
   onOpenPlugin,
   onOpenArchivedAgent,
@@ -476,6 +489,7 @@ export function SettingsPage({
   usageStatsTarget?: number;
   activeHostId?: HostId;
   remoteDevicesTarget?: number;
+  accountTarget?: number;
   desktopUpdates?: DesktopUpdatesController;
   onOpenPlugin: (id?: string) => void;
   onOpenArchivedAgent?: (agent: Agent) => void;
@@ -490,21 +504,23 @@ export function SettingsPage({
     preferences.shortcutWhenOverrides,
   );
   const [section, setSection] = useState<Section>(
-    providerTarget
-      ? "providers"
-      : browserComputerTarget
-        ? "browserComputer"
-        : shortcutsTarget
-          ? "shortcuts"
-          : changeActionsTarget
-            ? "changeActions"
-            : usageStatsTarget
-              ? "usageStats"
-              : remoteDevicesTarget
-                ? "remoteDevices"
-                : updatesTarget && isDesktopApp()
-                  ? "updates"
-                  : "general",
+    accountTarget
+      ? "account"
+      : providerTarget
+        ? "providers"
+        : browserComputerTarget
+          ? "browserComputer"
+          : shortcutsTarget
+            ? "shortcuts"
+            : changeActionsTarget
+              ? "changeActions"
+              : usageStatsTarget
+                ? "usageStats"
+                : remoteDevicesTarget
+                  ? "remoteDevices"
+                  : updatesTarget && isDesktopApp()
+                    ? "updates"
+                    : "general",
   );
   const [providerId, setProviderId] = useState(providerTarget?.id);
   const [providerPlugin, setProviderPlugin] = useState(
@@ -556,6 +572,13 @@ export function SettingsPage({
       if (innerWidth < 760) setSidebar(false);
     }
   }, [remoteDevicesTarget]);
+  useEffect(() => {
+    if (accountTarget) {
+      setSection("account");
+      setSearch("");
+      if (innerWidth < 760) setSidebar(false);
+    }
+  }, [accountTarget]);
   useEffect(() => {
     if (generalTarget) {
       setSection("general");
@@ -689,13 +712,35 @@ export function SettingsPage({
                 ...rows.flatMap(({ label, keys }) => [t(label), keys]),
               ])
             : []),
+          ...(item.id === "account"
+            ? [
+                "Lever Cloud",
+                "账号",
+                "昵称",
+                "头像",
+                "邮箱",
+                "会话",
+                "登录方式",
+                "安全",
+                "订阅",
+                "注销",
+                "account",
+                "nickname",
+                "display name",
+                "avatar",
+                "email",
+                "sessions",
+                "security",
+                "billing",
+                "delete account",
+              ]
+            : []),
           ...(item.id === "remoteDevices"
             ? [
                 "Lever Cloud",
                 "Relay",
                 "lever-relay",
                 "盲中继",
-                "Hub",
                 "SSH",
                 "局域网",
                 "配对",
@@ -1566,6 +1611,16 @@ export function SettingsPage({
             </SettingsGroup>
           </>
         );
+      case "account":
+        return (
+          <AccountSettingsSection
+            visible={visible && (!!query || section === "account")}
+            onOpenRemoteDevices={() => {
+              setSection("remoteDevices");
+              setSearch("");
+            }}
+          />
+        );
       case "remoteDevices":
         return (
           <RemoteDevices
@@ -1574,6 +1629,10 @@ export function SettingsPage({
             titleId="settings-section-remoteDevices"
             agents={overview.data?.agents ?? []}
             chats={overview.data?.chats ?? []}
+            onOpenAccountSettings={() => {
+              setSection("account");
+              setSearch("");
+            }}
           />
         );
       case "usageStats":

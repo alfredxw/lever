@@ -1778,7 +1778,7 @@ func (c *core) demoRequest(method, rawPath, body string) (json.RawMessage, strin
 	case method == http.MethodDelete && strings.HasPrefix(reqPath, "/native/direct-peers/"):
 		return json.RawMessage("true"), "", c.exitDemoMode()
 	case method == http.MethodGet && reqPath == "/native/push/targets":
-		return marshal(map[string]any{"hub": false, "directHostIds": []string{}})
+		return marshal(map[string]any{"cloud": false, "directHostIds": []string{}})
 	case method == http.MethodGet && (reqPath == "/native/push" || reqPath == spacePrefix+"/push"):
 		d.mu.Lock()
 		ps := d.pushSettings
@@ -1825,12 +1825,10 @@ func (c *core) demoRequest(method, rawPath, body string) (json.RawMessage, strin
 		return nil, "", errors.New(c.tr("演示模式暂不支持系统远程推送，登录 Lever Cloud 或配对真实电脑后可用", "Remote push notifications are unavailable in Demo Mode. Sign in to Lever Cloud or pair a real computer to enable them"))
 	case strings.HasPrefix(reqPath, "/native/push/live-activity") || strings.HasPrefix(reqPath, spacePrefix+"/push/live-activity"):
 		return json.RawMessage("true"), "", nil
-	case method == http.MethodPost && (reqPath == "/native/workspace/close" || reqPath == "/native/terminal/close"):
+	case method == http.MethodPost && reqPath == "/native/terminal/close":
 		return json.RawMessage("true"), "", nil
 	case method == http.MethodPost && reqPath == "/native/terminal":
 		return nil, "", errors.New(c.tr("演示模式暂不支持远程终端，配对真实电脑后可用", "Remote terminal is unavailable in Demo Mode. Pair a real computer to use it"))
-	case method == http.MethodPost && reqPath == "/native/workspace":
-		return nil, "", errors.New(c.tr("演示模式请直接使用原生工作区浏览器", "Use the native workspace browser directly in Demo Mode"))
 	case reqPath == "/native/ports/forward" && method == http.MethodGet:
 		return json.RawMessage("[]"), "", nil
 	case strings.HasPrefix(reqPath, "/native/ports/forward"):

@@ -78,178 +78,15 @@ func subscribeChatPair(client *cgo.Client, c *core, nodeID, chatID string) []*cg
 	return created
 }
 
-// mobileRealtime maintains a SINGLE multiplexed Centrifuge WebSocket connection
-// to Lever Hub (with SPKI TLS pinning and fresh Ed25519 per-reconnect tokens).
-// It replaces separate SSE connections for space events, node overviews, works,
-// and active chat + live streaming progress.
-type mobileRealtime struct {
-	core   *core
-	st     p.ClientState
-	client *cgo.Client
-
-	mu       sync.Mutex
-	closed   bool
-	nodeSubs map[string][]*cgo.Subscription
-	chatKey  string
-	chatSubs []*cgo.Subscription
-}
-
-func newMobileRealtime(c *core, st p.ClientState) *mobileRealtime {
-	wsOrigin := strings.TrimRight(st.Origin, "/")
-	if strings.HasPrefix(wsOrigin, "https://") {
-		wsOrigin = "wss://" + strings.TrimPrefix(wsOrigin, "https://")
-	} else if strings.HasPrefix(wsOrigin, "http://") {
-		wsOrigin = "ws://" + strings.TrimPrefix(wsOrigin, "http://")
-	}
-	wsURL := wsOrigin + st.SpacePath() + "/realtime"
-
-	mr := &mobileRealtime{
-		core:     c,
-		st:       st,
-		nodeSubs: make(map[string][]*cgo.Subscription),
-	}
-
-	client := cgo.NewJsonClient(wsURL, cgo.Config{
-		TLSConfig:         st.TLSConfig(),
-		NetDialContext:    p.HubDialContext,
-		HandshakeTimeout:  8 * time.Second,
-		ReadTimeout:       10 * time.Second,
-		WriteTimeout:      5 * time.Second,
-		MinReconnectDelay: 500 * time.Millisecond,
-		MaxReconnectDelay: 15 * time.Second,
-		GetToken: func(_ cgo.ConnectionTokenEvent) (string, error) {
-			return realtime.SignDeviceToken(st.Membership.Token, st.Membership.SpaceID, st.Key)
-		},
-	})
-	var everConnected atomic.Bool
-	var needsResync atomic.Bool
-	client.OnConnecting(func(e cgo.ConnectingEvent) {
-		if e.Code == realtime.DisconnectInvalidated.Code || everConnected.Load() {
-			needsResync.Store(true)
-		}
-	})
-	client.OnError(func(_ cgo.ErrorEvent) {
-		needsResync.Store(true)
-	})
-	client.OnConnected(func(_ cgo.ConnectedEvent) {
-		everConnected.Store(true)
-		if needsResync.Swap(false) || c.lastHubDevicesFailed.Load() {
-			c.emit("refresh", "")
-			mr.mu.Lock()
-			activeKey := mr.chatKey
-			mr.mu.Unlock()
-			if nodeID, chatID, ok := strings.Cut(activeKey, "\x00"); ok && nodeID != "" && chatID != "" {
-				c.emit("chat_event", `{"nodeId":`+strconv.Quote(nodeID)+`,"chatId":`+strconv.Quote(chatID)+`,"event":{"type":"reset"}}`)
-			}
-		}
-	})
-	mr.client = client
-
-	// Subscribe to space:<spaceId> for devices/online/read/cleared/tasks updates.
-	if spaceSub, err := client.NewSubscription(realtime.SpaceChannel(st.Membership.SpaceID)); err == nil {
-		spaceSub.OnPublication(func(_ cgo.PublicationEvent) {
-			c.emit("refresh", "")
-		})
-		spaceSub.OnSubscribed(func(e cgo.SubscribedEvent) {
-			if e.WasRecovering && !e.Recovered {
-				c.emit("refresh", "")
-			}
-		})
-		_ = spaceSub.Subscribe()
-	}
-
-	return mr
-}
-
-func (mr *mobileRealtime) Start(ctx context.Context, initialNodeIDs []string) {
-	mr.SyncNodes(initialNodeIDs)
-	_ = mr.client.Connect()
-	go func() {
-		<-ctx.Done()
-		mr.Close()
-	}()
-}
-
-func (mr *mobileRealtime) Close() {
-	mr.mu.Lock()
-	if mr.closed {
-		mr.mu.Unlock()
-		return
-	}
-	mr.closed = true
-	mr.mu.Unlock()
-	mr.client.Close()
-}
-
-// SyncNodes ensures overview and works channels are subscribed for every
-// paired executor/workstation in the space.
-func (mr *mobileRealtime) SyncNodes(nodeIDs []string) {
-	mr.mu.Lock()
-	defer mr.mu.Unlock()
-	if mr.closed {
-		return
-	}
-	want := make(map[string]bool, len(nodeIDs))
-	for _, id := range nodeIDs {
-		if id != "" {
-			want[id] = true
-		}
-	}
-	for id, subs := range mr.nodeSubs {
-		if !want[id] {
-			for _, s := range subs {
-				_ = s.Unsubscribe()
-				_ = mr.client.RemoveSubscription(s)
-			}
-			delete(mr.nodeSubs, id)
-		}
-	}
-	for id := range want {
-		if _, exists := mr.nodeSubs[id]; exists {
-			continue
-		}
-		mr.nodeSubs[id] = subscribeNodeOverviewPair(mr.client, mr.core, id)
-	}
-}
-
-// WatchChat switches the active chat + ephemeral live streaming subscriptions
-// on the single multiplexed Centrifuge connection.
-func (mr *mobileRealtime) WatchChat(nodeID, chatID string) bool {
-	mr.mu.Lock()
-	defer mr.mu.Unlock()
-	if mr.closed {
-		return false
-	}
-	key := ""
-	if nodeID != "" && chatID != "" {
-		key = nodeID + "\x00" + chatID
-	}
-	if key == mr.chatKey {
-		return true
-	}
-	for _, s := range mr.chatSubs {
-		_ = s.Unsubscribe()
-		_ = mr.client.RemoveSubscription(s)
-	}
-	mr.chatSubs = nil
-	mr.chatKey = key
-	if key == "" {
-		return true
-	}
-	mr.chatSubs = subscribeChatPair(mr.client, mr.core, nodeID, chatID)
-	return true
-}
-
 // directPeerRealtime maintains a single Ed25519 TLS-pinned Centrifuge WebSocket
-// directly to a LAN Host's `/peer/v1/realtime` endpoint (supporting both direct-
-// paired hosts and Hub-paired hosts reachable over the same LAN). It supervises
-// address discovery, IP changes, Wi-Fi transitions, and grant renewal,
-// multiplexing overview, works, active chat, and ephemeral live frames on one socket.
+// directly to a Host's `/peer/v1/realtime` endpoint (over LAN or Blind Relay).
+// It supervises address discovery, IP changes, Wi-Fi transitions, and
+// multiplexing of overview, works, active chat, and ephemeral live frames on
+// one socket.
 type directPeerRealtime struct {
 	core      *core
 	st        p.ClientState
 	nodeID    string
-	hubScoped bool
 	connected atomic.Bool
 	viaRelay  atomic.Bool
 
@@ -268,13 +105,11 @@ func newDirectPeerRealtime(c *core, st p.ClientState, nodeID string) *directPeer
 	if nodeID == "" {
 		nodeID = st.Membership.Hub.ID
 	}
-	hubScoped := !st.IsDirect()
 	return &directPeerRealtime{
 		core:           c,
 		st:             st,
 		nodeID:         nodeID,
-		hubScoped:      hubScoped,
-		overviewActive: !hubScoped,
+		overviewActive: true,
 		reconnect:      make(chan struct{}, 1),
 	}
 }
@@ -374,21 +209,16 @@ func (dr *directPeerRealtime) WatchChat(chatID string) {
 
 func (dr *directPeerRealtime) supervise(ctx context.Context) {
 	var wasDisconnected atomic.Bool
-	wasDisconnected.Store(!dr.hubScoped)
+	wasDisconnected.Store(true)
 	for delay := time.Second; ctx.Err() == nil; delay = min(delay*2, 15*time.Second) {
-		if dr.hubScoped && dr.core.directory.Route(dr.nodeID) != "lan" {
-			return
-		}
 		probeCtx, probeCancel := context.WithTimeout(ctx, 3500*time.Millisecond)
 		info, err := dr.core.lan.HostInfo(probeCtx, dr.st, dr.nodeID)
 		probeCancel()
 		if err != nil {
-			if !dr.hubScoped {
-				var he *p.HTTPError
-				if errors.As(err, &he) && he.Revoked {
-					dr.core.handleDirectRevoked(dr.st)
-					return
-				}
+			var he *p.HTTPError
+			if errors.As(err, &he) && he.Revoked {
+				dr.core.handleDirectRevoked(dr.st)
+				return
 			}
 			wasDisconnected.Store(true)
 			if !dr.waitRetry(ctx, delay) {
@@ -425,9 +255,7 @@ func (dr *directPeerRealtime) supervise(ctx context.Context) {
 			}
 		}
 
-		var grantMu sync.Mutex
 		currentGrant := target.Grant
-		currentExp := target.GrantExpires
 
 		var errCount atomic.Int32
 		client := cgo.NewJsonClient(target.URL, cgo.Config{
@@ -439,23 +267,7 @@ func (dr *directPeerRealtime) supervise(ctx context.Context) {
 			MinReconnectDelay: 500 * time.Millisecond,
 			MaxReconnectDelay: 10 * time.Second,
 			GetToken: func(_ cgo.ConnectionTokenEvent) (string, error) {
-				grantMu.Lock()
-				g := currentGrant
-				exp := currentExp
-				grantMu.Unlock()
-				if dr.hubScoped && (g == "" || (exp > 0 && exp <= time.Now().Unix()+30)) {
-					rCtx, rCancel := context.WithTimeout(ctx, 5*time.Second)
-					fresh, rErr := dr.core.lan.DirectRealtimeTarget(rCtx, dr.st, dr.nodeID)
-					rCancel()
-					if rErr == nil && fresh.Grant != "" {
-						grantMu.Lock()
-						currentGrant = fresh.Grant
-						currentExp = fresh.GrantExpires
-						g = fresh.Grant
-						grantMu.Unlock()
-					}
-				}
-				return realtime.SignLANToken(g, dr.st.Key)
+				return realtime.SignLANToken(currentGrant, dr.st.Key)
 			},
 		})
 		client.OnConnecting(func(e cgo.ConnectingEvent) {

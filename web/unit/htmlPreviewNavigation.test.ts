@@ -10,7 +10,7 @@ import {
 
 const origin = "http://127.0.0.1:4123";
 
-test("parseStaticPreviewURL parses local, node, Hub, file, host, visualization, and attachment preview paths", () => {
+test("parseStaticPreviewURL parses local, node, file, host, visualization, and attachment preview paths", () => {
   assert.deepEqual(
     parseStaticPreviewURL(
       `${origin}/api/runs/run-1/preview/fs/w0/prototypes/larkx/option%20%231.html#tab=2`,
@@ -24,14 +24,21 @@ test("parseStaticPreviewURL parses local, node, Hub, file, host, visualization, 
   );
   assert.deepEqual(
     parseStaticPreviewURL(
-      `${origin}/api/spaces/sp-1/nodes/n-1/runs/run-1/preview/fs/w0/docs/sub/`,
+      `${origin}/api/nodes/n-1/runs/run-1/preview/fs/w0/docs/sub/`,
       origin,
     ),
     {
-      prefix: "/api/spaces/sp-1/nodes/n-1/runs/run-1/preview/fs/w0/",
+      prefix: "/api/nodes/n-1/runs/run-1/preview/fs/w0/",
       relativePath: "docs/sub/index.html",
       hash: "",
     },
+  );
+  assert.equal(
+    parseStaticPreviewURL(
+      `${origin}/api/spaces/sp-1/nodes/n-1/runs/run-1/preview/fs/w0/docs/sub/`,
+      origin,
+    ),
+    null,
   );
   assert.deepEqual(
     parseStaticPreviewURL(

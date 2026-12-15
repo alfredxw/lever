@@ -8,6 +8,7 @@ struct AppleNativeCredential {
     let idToken: String
     let authorizationCode: String
     let rawNonce: String
+    let displayName: String?
 }
 
 struct WebOAuthCallbackResult {
@@ -51,7 +52,7 @@ final class CloudOAuthCoordinator: NSObject {
 
         let provider = ASAuthorizationAppleIDProvider()
         let request = provider.createRequest()
-        request.requestedScopes = [.email]
+        request.requestedScopes = [.email, .fullName]
         request.nonce = hashedNonce
 
         return try await withCheckedThrowingContinuation { continuation in
@@ -173,10 +174,19 @@ extension CloudOAuthCoordinator: ASAuthorizationControllerDelegate, ASAuthorizat
                 return
             }
             let authCode = cred.authorizationCode.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+            var formattedName: String?
+            if let fullName = cred.fullName {
+                let raw = PersonNameComponentsFormatter.localizedString(from: fullName, style: .default)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !raw.isEmpty {
+                    formattedName = raw
+                }
+            }
             cont?.resume(returning: AppleNativeCredential(
                 idToken: idToken,
                 authorizationCode: authCode,
-                rawNonce: nonce
+                rawNonce: nonce,
+                displayName: formattedName
             ))
         }
     }

@@ -275,6 +275,7 @@ type NavigationProps = {
   onUsageStats: () => void;
   onSettings: () => void;
   onOpenCloudSettings?: () => void;
+  onOpenAccountSettings?: () => void;
   onPlugins: () => void;
   onSelectPluginView?: (item: PluginViewDescriptor) => void;
   onReloadPluginView?: (item: PluginViewDescriptor) => void;
@@ -580,6 +581,7 @@ const PrimaryNavigation = memo(function PrimaryNavigation({
   onUsageStats,
   onSettings,
   onOpenCloudSettings,
+  onOpenAccountSettings,
   onPlugins,
   onSelectPluginView,
   onReloadPluginView,
@@ -747,6 +749,7 @@ const PrimaryNavigation = memo(function PrimaryNavigation({
         settingsIcon={<NavIcon name="settings" size={18} />}
         onSettings={onSettings}
         onOpenCloudSettings={onOpenCloudSettings}
+        onOpenAccountSettings={onOpenAccountSettings}
       />
       <div
         className="navigation-resize"

@@ -1,62 +1,7 @@
 import { useId } from "react";
-import { Laptop, Server, Smartphone } from "lucide-react";
-import i18n from "@/i18n";
-import type { AvatarSpec } from "@/api/hub.gen";
-import type { Avatar } from "@/api/types.gen";
-import { AgentAvatar } from "@/features/agents/AgentAvatar";
 import leverAppIcon from "../../../mobile/icon.png";
 
-export function toDesktopAvatar(
-  avatarSpec?: AvatarSpec,
-  avatarText?: string,
-): Avatar | undefined {
-  if (avatarSpec && avatarSpec.kind) {
-    return {
-      kind: avatarSpec.kind,
-      value: avatarSpec.value ?? "",
-      color: avatarSpec.color,
-      source: avatarSpec.source,
-    };
-  }
-  const trimmed = avatarText?.trim();
-  if (trimmed) {
-    return {
-      kind: "monogram",
-      value: trimmed,
-    };
-  }
-  return undefined;
-}
-
-export function HubAgentAvatar({
-  id,
-  name,
-  nodeId,
-  avatar,
-  avatarSpec,
-  size = "default",
-}: {
-  id: string;
-  name?: string;
-  nodeId?: string;
-  avatar?: string;
-  avatarSpec?: AvatarSpec;
-  size?: "xs" | "sm" | "default";
-}) {
-  return (
-    <AgentAvatar
-      agent={{
-        id: id || name || "lever",
-        name: name || "Agent",
-        avatar: toDesktopAvatar(avatarSpec, avatar),
-      }}
-      nodeId={nodeId}
-      size={size}
-    />
-  );
-}
-
-export function HubNavIcon({
+export function CloudNavIcon({
   name,
   size = 19,
 }: {
@@ -169,25 +114,6 @@ export function HubNavIcon({
   }
 }
 
-export function HubDeviceIcon({
-  platform,
-  role,
-  className = "size-4",
-}: {
-  platform?: string;
-  role?: string;
-  className?: string;
-}) {
-  const p = (platform ?? "").toLowerCase();
-  if (p === "ios" || p === "android" || role === "controller") {
-    return <Smartphone className={className} />;
-  }
-  if (p === "linux" && role === "executor") {
-    return <Server className={className} />;
-  }
-  return <Laptop className={className} />;
-}
-
 export function LeverMark({ size = 56 }: { size?: number }) {
   const radius = Math.round(size * 0.225);
   return (
@@ -201,44 +127,4 @@ export function LeverMark({ size = 56 }: { size?: number }) {
       className="shrink-0 object-cover shadow-sm select-none"
     />
   );
-}
-
-export function roleLabel(role?: string) {
-  switch (role) {
-    case "workstation":
-      return i18n.t("hub.device.role.workstation");
-    case "executor":
-      return i18n.t("hub.device.role.executor");
-    case "controller":
-      return i18n.t("hub.device.role.controller");
-    default:
-      return role ?? "";
-  }
-}
-
-export function formatChatTime(iso?: string) {
-  if (!iso) return "";
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return "";
-  const now = new Date();
-  const hh = String(date.getHours()).padStart(2, "0");
-  const mm = String(date.getMinutes()).padStart(2, "0");
-  const sameDay =
-    date.getFullYear() === now.getFullYear() &&
-    date.getMonth() === now.getMonth() &&
-    date.getDate() === now.getDate();
-  if (sameDay) return `${hh}:${mm}`;
-  const yesterday = new Date(now);
-  yesterday.setDate(now.getDate() - 1);
-  if (
-    date.getFullYear() === yesterday.getFullYear() &&
-    date.getMonth() === yesterday.getMonth() &&
-    date.getDate() === yesterday.getDate()
-  ) {
-    return i18n.t("hub.time.yesterday", { time: `${hh}:${mm}` });
-  }
-  if (date.getFullYear() === now.getFullYear()) {
-    return `${date.getMonth() + 1}/${date.getDate()}`;
-  }
-  return `${date.getFullYear()}/${date.getMonth() + 1}/${date.getDate()}`;
 }

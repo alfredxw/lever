@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -21,7 +20,7 @@ import (
 func runRemote(args []string, dir string, in io.Reader, out, errOut io.Writer) error {
 	token := strings.TrimSpace(os.Getenv(executionTokenEnv))
 	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
-		fmt.Fprintln(out, "lever remote relay|cloud|pair|ticket|bootstrap|ssh|status|devices|peers|forget-peer|access|agents|browse-roots|trusted|trust|untrust|lan|delegation|inbox|accept|decline|unpair|expose|forward|ssh-proxy|cp [--data-dir DIR] [--space-id ID --hub-id ID]")
+		fmt.Fprintln(out, "lever remote relay|cloud|pair|ticket|bootstrap|ssh|status|peers|forget-peer|access|agents|browse-roots|trusted|trust|untrust|lan|delegation|inbox|accept|decline|expose|forward|ssh-proxy|cp [--data-dir DIR]")
 		return nil
 	}
 	op := args[0]
@@ -117,26 +116,20 @@ func runRemote(args []string, dir string, in io.Reader, out, errOut io.Writer) e
 	fs := flag.NewFlagSet("remote "+op, flag.ContinueOnError)
 	fs.SetOutput(errOut)
 	fs.StringVar(&dir, "data-dir", dir, "Host data directory")
-	fs.StringVar(&v.Scope.HubID, "hub-id", "", "paired Hub ID")
-	fs.StringVar(&v.Scope.SpaceID, "space-id", "", "paired space ID")
-	fs.StringVar(&v.Pair.Hub, "hub", "", "Hub origin")
-	fs.StringVar(&v.Pair.TLSPin, "tls-pin", "", "pinned Hub TLS SPKI fingerprint for self-signed Hub TLS")
 	role := fs.String("role", "workstation", "workstation, executor or controller")
 	fs.StringVar(&v.Pair.Name, "name", "", "device name")
 	fs.StringVar(&v.ControllerID, "controller", "", "paired personal controller ID")
 	fs.StringVar(&v.AgentID, "agent", v.AgentID, "exposed Agent ID")
 	fs.StringVar(&v.Operation, "operation", "", "send, answer, stop or dispatch_task")
 	fs.BoolVar(&v.Enabled, "enabled", v.Enabled, "enable LAN, delegation or grant this operation")
-	stdinCode := fs.Bool("code-stdin", false, "read the one-time code from stdin")
 	fs.StringVar(&v.Pair.Code, "code", "", "one-time pairing code")
-	fs.StringVar(&v.Pair.Link, "link", "", "Hub or LAN pairing link")
+	fs.StringVar(&v.Pair.Link, "link", "", "direct LAN pairing link")
 	access := fs.String("access", string(v.AccessLevel), "chat, workspace or admin")
-	var expose, readOnly, requireApproval optionalBool
+	var expose, readOnly optionalBool
 	fs.Var(&expose, "expose-all", "expose all non-archived Agents")
 	fs.Var(&readOnly, "read-only", "make exposed Agent workspaces read-only")
-	fs.Var(&requireApproval, "require-approval", "require local owner approval for new Hub controllers")
 	fs.BoolVar(&v.Pair.NoControl, "no-control", false, "disable controlling other devices")
-	caCert := fs.String("ca-cert", os.Getenv("LEVER_CA_CERT"), "custom Root CA PEM file for Hub TLS")
+	caCert := fs.String("ca-cert", os.Getenv("LEVER_CA_CERT"), "custom Root CA PEM file for Relay/Cloud TLS")
 	jsonStatus := fs.Bool("json", false, "include node route diagnostics in status")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -157,9 +150,6 @@ func runRemote(args []string, dir string, in io.Reader, out, errOut io.Writer) e
 		if readOnly.set {
 			v.ReadOnlyFS = &readOnly.value
 		}
-		if requireApproval.set {
-			v.RequireApproval = &requireApproval.value
-		}
 	}
 	if op == "pair" {
 		v.Pair.Access = p.AccessLevel(*access)
@@ -170,24 +160,8 @@ func runRemote(args []string, dir string, in io.Reader, out, errOut io.Writer) e
 		if !v.Pair.Role.Valid() {
 			return errors.New("invalid role")
 		}
-		if v.Pair.Link != "" && (v.Pair.Code != "" || *stdinCode || v.Pair.Hub != "") || v.Pair.Code != "" && *stdinCode {
-			return errors.New("choose one of --link, --code or --code-stdin")
-		}
-		if v.Pair.Link == "" && strings.TrimSpace(v.Pair.Hub) == "" {
-			return errors.New("specify --hub https://hub.example.com or --link leverdevice://pair?...")
-		}
-		if v.Pair.Link == "" && v.Pair.Code == "" {
-			if !*stdinCode {
-				fmt.Fprint(errOut, "Pairing code: ")
-			}
-			code, err := bufio.NewReader(io.LimitReader(in, 256)).ReadString('\n')
-			if err != nil && !errors.Is(err, io.EOF) {
-				return err
-			}
-			v.Pair.Code = strings.TrimSpace(code)
-			if v.Pair.Code == "" {
-				return errors.New("pairing code required")
-			}
+		if strings.TrimSpace(v.Pair.Link) == "" {
+			return errors.New("specify --link leverdevice://pair?lan=1&... (for cloud or relay, use 'lever remote cloud' or 'lever remote relay')")
 		}
 	}
 	err := request(dir, "POST", "/remote", token, v, out)

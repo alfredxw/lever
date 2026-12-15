@@ -59,7 +59,7 @@ func (p PairInput) Valid() bool {
 func Origin(raw string) (string, error) {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || u.User != nil || u.Hostname() == "" || u.RawQuery != "" || u.Fragment != "" || strings.Trim(u.Path, "/") != "" || (u.Scheme != "https" && !(u.Scheme == "http" && Loopback(u.Hostname()))) {
-		return "", errors.New("use an HTTPS Hub origin or HTTP on loopback")
+		return "", errors.New("use an HTTPS origin or HTTP on loopback")
 	}
 	return u.Scheme + "://" + u.Host, nil
 }
@@ -81,21 +81,6 @@ func Verify(r *http.Request, key ed25519.PublicKey, body []byte, now time.Time) 
 	}
 	sig, err := base64.RawURLEncoding.DecodeString(r.Header.Get("X-Lever-Signature"))
 	return err == nil && ed25519.Verify(key, signedMessage(r, body), sig)
-}
-
-// QUICAuthHandshake is sent on Stream #1 of a QUIC reverse tunnel to authenticate
-// a Host before entering the JSON control loop. Path must be "/ws/tunnel".
-type QUICAuthHandshake struct {
-	Path    string      `json:"path"`
-	Headers http.Header `json:"headers"`
-}
-
-// QUICAuthReply reports the Hub's authentication result for a QUIC reverse tunnel.
-type QUICAuthReply struct {
-	OK      bool   `json:"ok"`
-	Status  int    `json:"status,omitempty"`
-	Revoked bool   `json:"revoked,omitempty"`
-	Error   string `json:"error,omitempty"`
 }
 
 var (

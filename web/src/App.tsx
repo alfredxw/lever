@@ -1024,6 +1024,8 @@ export type HubNavigateTarget = {
   topicId?: string;
   runId?: string;
   requestId?: string;
+  openInbox?: boolean;
+  closeInbox?: boolean;
   newChat?: boolean;
   openCreate?: boolean;
   createDraft?: CreateAgentDraftSeed;
@@ -1035,6 +1037,7 @@ export type HubWorkbenchHost = {
   deviceSelector?: ReactNode;
   page: HubPrimaryPage;
   onPageChange: (page: HubPrimaryPage) => void;
+  onInboxChange?: (open: boolean) => void;
   renderNavigation: (navigation: NavigationSizing) => ReactNode;
   renderPage: (
     page: Exclude<HubPrimaryPage, "agents" | "tasks" | "automations">,
@@ -1202,6 +1205,13 @@ export default function App({
   );
   const [sshConnectOpen, setSshConnectOpen] = useState(false);
   const [attentionOpen, setAttentionOpen] = useState(false);
+  const prevAttentionOpenRef = useRef(attentionOpen);
+  const onHubInboxChange = hub?.onInboxChange;
+  useEffect(() => {
+    if (prevAttentionOpenRef.current === attentionOpen) return;
+    prevAttentionOpenRef.current = attentionOpen;
+    onHubInboxChange?.(attentionOpen);
+  }, [attentionOpen, onHubInboxChange]);
   const [attentionFocus, setAttentionFocus] = useState<{
     hostId?: HostId;
     requestId?: string;
@@ -1389,6 +1399,7 @@ export default function App({
   const [updatesTarget, setUpdatesTarget] = useState(0);
   const [usageStatsTarget, setUsageStatsTarget] = useState(0);
   const [remoteDevicesTarget, setRemoteDevicesTarget] = useState(0);
+  const [accountSettingsTarget, setAccountSettingsTarget] = useState(0);
   const [shortcutsTarget, setShortcutsTarget] = useState(0);
   const openGeneralSettings = useCallback(() => {
     setProviderTarget(undefined);
@@ -1413,6 +1424,11 @@ export default function App({
   const openRemoteDevicesSettings = useCallback(() => {
     setProviderTarget(undefined);
     setRemoteDevicesTarget((count) => count + 1);
+    setPage("settings");
+  }, [setPage]);
+  const openAccountSettings = useCallback(() => {
+    setProviderTarget(undefined);
+    setAccountSettingsTarget((count) => count + 1);
     setPage("settings");
   }, [setPage]);
   const openShortcutSettings = useCallback(() => {
@@ -3704,16 +3720,27 @@ export default function App({
     async (target: HubNavigateTarget) => {
       const targetHostId: HostId = target.hostId ?? registry.defaultHost.id;
       const host = registry.getHost(targetHostId);
-      if (target.openCreate) {
+      if (target.openInbox) {
+        openAttentionInbox({
+          hostId: target.hostId,
+          requestId: target.requestId,
+          agentId: target.agentId,
+        });
+      } else if (target.closeInbox) {
+        setAttentionOpen(false);
+      } else if (target.openCreate) {
+        setAttentionOpen(false);
         createDraftRef.current = target.createDraft;
         setCreate({
           nodeId: targetHostId === LOCAL_HOST_ID ? undefined : targetHostId,
           defaultAgent: agent,
         });
       } else if (target.newChat && target.agentId) {
+        setAttentionOpen(false);
         newChat(targetHostId, target.agentId, "main");
         setPage("agents");
       } else if (target.chatId && host) {
+        setAttentionOpen(false);
         const data = host.client.getQueryData<Overview>(["overview"]);
         if (!data?.chats.some((chat) => chat.id === target.chatId)) {
           await registry.overviews.get(targetHostId)?.refetch();
@@ -3727,10 +3754,11 @@ export default function App({
         );
         if (innerWidth < 760) setSidebar(false);
       } else if (target.agentId) {
+        setAttentionOpen(false);
         switchAgent(agentAddressKey(targetHostId, target.agentId));
         setPage("agents");
       }
-      if (target.requestId) {
+      if (target.requestId && !target.openInbox) {
         const recordId = `hub-record-${target.requestId}`;
         let attempts = 0;
         const scrollRecord = () => {
@@ -5678,6 +5706,7 @@ export default function App({
           onUsageStats={openUsageStats}
           onSettings={openSettings}
           onOpenCloudSettings={openRemoteDevicesSettings}
+          onOpenAccountSettings={openAccountSettings}
           onSelectPluginView={(item) =>
             setPage(pluginPrimaryPage(item.pluginId, item.view.id))
           }
@@ -7998,6 +8027,7 @@ export default function App({
                     usageStatsTarget={usageStatsTarget}
                     activeHostId={selectedHostId}
                     remoteDevicesTarget={remoteDevicesTarget}
+                    accountTarget={accountSettingsTarget}
                     desktopUpdates={desktopUpdates}
                     onOpenPlugin={showPlugin}
                     onOpenChat={(chatId, agentId, title) => {

@@ -503,7 +503,6 @@ data class WorkChange(
     val assets: List<String> = emptyList(),
     val noteId: String? = null,
     val attempted: Boolean = false,
-    val mailboxed: Boolean = false,
 )
 
 @Serializable
@@ -515,20 +514,6 @@ data class NoteDraft(
     val assets: List<String> = emptyList(),
     val conflict: Boolean = false,
     val updatedAt: Long = System.currentTimeMillis(),
-)
-
-@Serializable
-data class MailboxResult(
-    val status: Int = 0,
-    val body: JsonElement? = null,
-    val copyId: String? = null,
-)
-
-@Serializable
-data class MailboxItem(
-    val id: String,
-    val status: String = "",
-    val result: MailboxResult? = null,
 )
 
 @Immutable

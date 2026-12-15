@@ -46,16 +46,11 @@ export function RemoteDelegationDialog({
     ? registry.getHost(target.deviceId)
     : undefined;
   const canPoll = Boolean(
-    target &&
-      target.deviceId &&
-      target.chatId &&
-      (targetHost || (!host.isRemote && target.hubId && target.spaceId)),
+    target && target.deviceId && target.chatId && targetHost,
   );
   const chatView = useQuery({
     queryKey: [
       "remote-delegation-chat",
-      target?.hubId,
-      target?.spaceId,
       target?.deviceId,
       target?.chatId,
       target?.sessionId,
@@ -63,29 +58,13 @@ export function RemoteDelegationDialog({
     ],
     enabled: canPoll,
     queryFn: ({ signal }) => {
-      if (targetHost) {
-        const directPath = target!.sessionId
-          ? `/sessions/${encodeURIComponent(target!.sessionId)}/runs?limit=${MaxHistoryPageSize}&steps=lazy`
-          : `/chats/${encodeURIComponent(target!.chatId)}?limit=${MaxHistoryPageSize}&steps=lazy`;
-        return targetHost.api<Pick<ChatView, "runs" | "requests">>(
-          directPath,
-          undefined,
-          "GET",
-          signal,
-        );
-      }
-      const path = target!.sessionId
-        ? `/api/spaces/${encodeURIComponent(target!.spaceId)}/nodes/${encodeURIComponent(target!.deviceId)}/sessions/${encodeURIComponent(target!.sessionId)}/runs?limit=${MaxHistoryPageSize}&steps=lazy`
-        : `/api/spaces/${encodeURIComponent(target!.spaceId)}/nodes/${encodeURIComponent(target!.deviceId)}/chats/${encodeURIComponent(target!.chatId)}?limit=${MaxHistoryPageSize}&steps=lazy`;
-      return host.api<Pick<ChatView, "runs" | "requests">>(
-        "/remote",
-        {
-          action: "control",
-          scope: { hubId: target!.hubId, spaceId: target!.spaceId },
-          method: "GET",
-          path,
-        },
-        "POST",
+      const directPath = target!.sessionId
+        ? `/sessions/${encodeURIComponent(target!.sessionId)}/runs?limit=${MaxHistoryPageSize}&steps=lazy`
+        : `/chats/${encodeURIComponent(target!.chatId)}?limit=${MaxHistoryPageSize}&steps=lazy`;
+      return targetHost!.api<Pick<ChatView, "runs" | "requests">>(
+        directPath,
+        undefined,
+        "GET",
         signal,
       );
     },

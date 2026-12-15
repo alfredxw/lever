@@ -216,9 +216,7 @@ class LeverCoreLogicTest {
         val rows = LeverStoreProjections.buildFeedRows(
             devices = listOf(dev),
             indexByDevice = mapOf("mac-1" to records),
-            hubReadCursors = emptyMap(),
             localReadCursors = emptyMap(),
-            hubClearedCursors = emptyMap(),
             localClearedCursors = emptyMap(),
             localRestoreBase = emptyMap(),
             localPinOverrides = emptyMap(),
@@ -314,9 +312,7 @@ class LeverCoreLogicTest {
                     indexSession,
                 ),
             ),
-            hubReadCursors = emptyMap(),
             localReadCursors = emptyMap(),
-            hubClearedCursors = emptyMap(),
             localClearedCursors = emptyMap(),
             localRestoreBase = emptyMap(),
             localPinOverrides = emptyMap(),
@@ -340,9 +336,7 @@ class LeverCoreLogicTest {
             queuedRuns = emptyList(),
             comparisons = emptyList(),
             pendingSends = emptyList(),
-            hubReadCursors = emptyMap(),
             localReadCursors = emptyMap(),
-            hubClearedCursors = emptyMap(),
             localClearedCursors = emptyMap(),
             localRestoreBase = emptyMap(),
             localPinOverrides = emptyMap(),
@@ -387,9 +381,7 @@ class LeverCoreLogicTest {
             queuedRuns = emptyList(),
             comparisons = emptyList(),
             pendingSends = listOf(pendingSecond),
-            hubReadCursors = emptyMap(),
             localReadCursors = emptyMap(),
-            hubClearedCursors = emptyMap(),
             localClearedCursors = emptyMap(),
             localRestoreBase = emptyMap(),
             localPinOverrides = emptyMap(),
@@ -418,9 +410,7 @@ class LeverCoreLogicTest {
             queuedRuns = emptyList(),
             comparisons = emptyList(),
             pendingSends = listOf(pendingSecond),
-            hubReadCursors = emptyMap(),
             localReadCursors = emptyMap(),
-            hubClearedCursors = emptyMap(),
             localClearedCursors = emptyMap(),
             localRestoreBase = emptyMap(),
             localPinOverrides = emptyMap(),
@@ -481,9 +471,7 @@ class LeverCoreLogicTest {
             queuedRuns = staleQueuedCache,
             comparisons = emptyList(),
             pendingSends = emptyList(),
-            hubReadCursors = emptyMap(),
             localReadCursors = emptyMap(),
-            hubClearedCursors = emptyMap(),
             localClearedCursors = emptyMap(),
             localRestoreBase = emptyMap(),
             localPinOverrides = emptyMap(),
@@ -845,5 +833,32 @@ class LeverCoreLogicTest {
             PushPreferencesRequest(notifyAlerts = false),
         )
         assertTrue(patchJson.contains("\"notifyAlerts\":false"))
+    }
+
+    @Test
+    fun rejectsLegacyHubPairLinksAndDecodesCloudDirectPushTargets() {
+        assertTrue(app.lever.mobile.store.LeverStore.isLegacyHubPairLink("leverdevice://pair?hub=https://hub.example.com&code=123456"))
+        assertFalse(app.lever.mobile.store.LeverStore.isLegacyHubPairLink("leverdevice://pair?addr=192.0.2.10:4779&code=123456"))
+        assertFalse(app.lever.mobile.store.LeverStore.isLegacyHubPairLink("leverdevice://pair?lan=192.0.2.10:4779&code=123456"))
+        assertFalse(app.lever.mobile.store.LeverStore.isLegacyHubPairLink("leverdevice://pair?demo=1"))
+        assertFalse(app.lever.mobile.store.LeverStore.isLegacyHubPairLink("leverdevice://pair?hub=https://hub.example.com&addr=192.0.2.10:4779&code=123456"))
+
+        val cloudTargets = LeverJson.decodeFromString(
+            PushTargets.serializer(),
+            """{"cloud":true,"directHostIds":["host-1","host-2"]}""",
+        )
+        assertTrue(cloudTargets.cloud)
+        assertEquals(listOf("host-1", "host-2"), cloudTargets.directHostIds)
+        assertTrue(cloudTargets.anyAvailable)
+
+        val directOnly = LeverJson.decodeFromString(
+            PushTargets.serializer(),
+            """{"cloud":false,"directHostIds":["host-2"]}""",
+        )
+        assertFalse(directOnly.cloud)
+        assertTrue(directOnly.anyAvailable)
+
+        val empty = LeverJson.decodeFromString(PushTargets.serializer(), """{"hub":true,"cloud":false}""")
+        assertFalse(empty.anyAvailable)
     }
 }

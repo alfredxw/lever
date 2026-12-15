@@ -438,22 +438,7 @@ func TestPushNoticesScriptNoticeAndCustomNotifiedSuppression(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. Hub control-stream collector should emit notice-42 + run-custom-fail, NOT run-custom-ok.
-	notices, _, err := collectPushNoticesSince(t.Context(), a.Store.ReadDB(), id, id, startSeq)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(notices) != 2 {
-		t.Fatalf("expected 2 hub push notices (script_notice + failed), got %d: %+v", len(notices), notices)
-	}
-	if notices[0].EventID != "notice:notice-42" || notices[0].SubKind != "script_notice" || notices[0].SessionID != "topic-1" {
-		t.Fatalf("unexpected first notice: %+v", notices[0])
-	}
-	if notices[1].EventID != "run:run-custom-fail:failed" || notices[1].Kind != "failure" {
-		t.Fatalf("unexpected second notice: %+v", notices[1])
-	}
-
-	// 2. Direct LAN push should also deliver script_notice (with SubKind+NoticeID) + failed, NOT run-custom-ok.
+	// Direct LAN push should deliver script_notice (with SubKind+NoticeID) + failed, NOT run-custom-ok.
 	if err := h.scanDirectPushEvents(t.Context(), map[string]bool{}, map[string]int64{}); err != nil {
 		t.Fatal(err)
 	}
@@ -484,71 +469,6 @@ func TestPushNoticesScriptNoticeAndCustomNotifiedSuppression(t *testing.T) {
 	}
 	if !gotScript || !gotFail {
 		t.Fatalf("expected both script_notice and failure deliveries, got %+v", delivered)
-	}
-}
-
-func TestCollectPushNoticesPaginatesBeyond200Events(t *testing.T) {
-	a, err := app.Open(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { a.Close() })
-
-	id := a.Store.DeviceID
-	cred := p.Membership{Hub: p.Identity{ID: id}, SpaceID: id, SpaceKind: "personal", UserID: "local", DeviceID: id, Role: p.Workstation}
-	nowISO := time.Now().UTC().Format(time.RFC3339Nano)
-	if err := a.Store.Write(t.Context(), func(tx *sql.Tx) error {
-		if _, err := tx.Exec(`INSERT INTO remote_memberships(hub,space,origin,credential,expose_all,lan,policy,epoch) VALUES(?,?,?,?,1,1,1,'e1')`,
-			id, id, "", store.JSON(cred)); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(`INSERT INTO remote_access(hub,space,level,read_only,confirm) VALUES(?,?,?,0,0)`, id, id, p.AccessChat); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(`INSERT INTO agents(id,data) VALUES('agent-1',?)`, store.JSON(model.Agent{ID: "agent-1", Name: "Worker"})); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(`INSERT INTO chats(id,agent_id,data) VALUES('chat-1','agent-1',?)`, store.JSON(model.Chat{ID: "chat-1", AgentID: "agent-1", Title: "Long stream"})); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(`INSERT INTO sessions(id,chat_id,kind,data) VALUES('topic-1','chat-1','topic',?)`, store.JSON(model.Session{ID: "topic-1", ChatID: "chat-1", AgentID: "agent-1", Kind: "topic", Title: "Burst"})); err != nil {
-			return err
-		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	startSeq, err := a.Store.LatestEventSequence(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if err := a.Store.Write(t.Context(), func(tx *sql.Tx) error {
-		// Emit >200 non-terminal events before the terminal run completion event.
-		for i := 0; i < 240; i++ {
-			if err := store.Event(tx, model.Event{Type: "session-runtime", ChatID: "chat-1", SessionID: "topic-1"}); err != nil {
-				return err
-			}
-		}
-		doneRun := model.Run{
-			ID: "run-after-burst", SessionID: "topic-1", ChatID: "chat-1", AgentID: "agent-1",
-			Status: "completed", CreatedAt: nowISO, FinishedAt: nowISO,
-		}
-		return store.InsertRun(tx, &doneRun, "cmd-burst", "hash-burst")
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	notices, nextSeq, err := collectPushNoticesSince(t.Context(), a.Store.ReadDB(), id, id, startSeq)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(notices) != 1 || notices[0].EventID != "run:run-after-burst:completed" {
-		t.Fatalf("expected completed run notice beyond 200-event page, got len=%d notices=%+v nextSeq=%d", len(notices), notices, nextSeq)
-	}
-	latestSeq, _ := a.Store.LatestEventSequence(t.Context())
-	if nextSeq != latestSeq {
-		t.Fatalf("nextSeq = %d, want latestSeq %d", nextSeq, latestSeq)
 	}
 }
 

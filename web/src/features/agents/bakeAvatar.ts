@@ -7,8 +7,10 @@ import {
   clientApi,
   clientApiBaseUrl,
   clientApiUrl,
+  hasNodeBlobFetcher,
   localQueryClient,
 } from "@/api/client";
+import { resolveApiBlobUrl } from "@/api/mediaUrl";
 import type { Agent, Avatar, AvatarSource } from "@/api/types.gen";
 import { initials } from "@/components/common";
 import { avatarImageSrc } from "./AgentAvatar";
@@ -286,9 +288,15 @@ async function bakeAndUpload(
       clientApiUrl(client, p),
     );
     if (serverSrc) {
-      const preload = new Image();
-      preload.src = serverSrc;
-      await preload.decode().catch(() => {});
+      const preloadSrc =
+        hasNodeBlobFetcher() && serverSrc.startsWith("/api/nodes/")
+          ? await resolveApiBlobUrl(serverSrc).catch(() => undefined)
+          : serverSrc;
+      if (preloadSrc) {
+        const preload = new Image();
+        preload.src = preloadSrc;
+        await preload.decode().catch(() => {});
+      }
     }
     return uploaded.value;
   })();

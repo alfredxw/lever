@@ -75,29 +75,3 @@ func TestTLSPinValidationAndVerification(t *testing.T) {
 		t.Fatal("expected error for expired pinned certificate")
 	}
 }
-
-func TestParseHubPairLinkWithTLSPin(t *testing.T) {
-	_, pin := testLeafCert(t, time.Now().Add(-time.Hour), time.Now().Add(time.Hour))
-
-	link := HubPairLinkURL("https://192.0.2.10:8443", "ABCDEFGH", pin)
-	got, err := ParseHubPairLink(link)
-	if err != nil {
-		t.Fatalf("ParseHubPairLink: %v", err)
-	}
-	if got.Origin != "https://192.0.2.10:8443" || got.Code != "ABCDEFGH" || got.TLSPin != pin {
-		t.Fatalf("unexpected params: %+v", got)
-	}
-
-	plain := HubPairLinkURL("https://hub.example.com", "ABCDEFGH", "")
-	gotPlain, err := ParseHubPairLink(plain)
-	if err != nil || gotPlain.TLSPin != "" {
-		t.Fatalf("plain Hub link failed: %+v %v", gotPlain, err)
-	}
-
-	if _, err := ParseHubPairLink("leverdevice://pair?hub=https://192.0.2.10:8443&code=ABCDEFGH&tls=bad"); err == nil {
-		t.Fatal("expected error for malformed tls pin")
-	}
-	if _, err := ParseHubPairLink("leverdevice://pair?hub=http://127.0.0.1:8090&code=ABCDEFGH&tls=" + pin); err == nil {
-		t.Fatal("expected error for tls pin with http loopback origin")
-	}
-}

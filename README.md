@@ -83,7 +83,7 @@ Modern Agents understand intent well enough that most tasks no longer need ten r
 
 - **Works (Notes and Board):** Capture block **Notes** with inline tasks, Markdown editing, and Drawnix whiteboards. Track everything on a Kanban **Board** that syncs **GitHub Issues and PRs** and **Lark Todos** into dispatchable work items.
 - **Automations:** Let Agents run on schedules, incoming **IMAP Mail**, or custom **Webhooks**, delivering results into fresh Topics, existing Chats, or Board items.
-- **Channels and Multi-Device:** Trigger Agents from **Lark Bot** or **Larkx**, or pair **Android**, **iOS**, and other computers over LAN or a self-hosted **Hub** to monitor progress, approve requests, and continue conversations away from your desk.
+- **Channels and Multi-Device:** Trigger Agents from **Lark Bot** or **Larkx**, or pair **Android**, **iOS**, and other computers over LAN, **Lever Cloud**, or a self-hosted **Zero-Knowledge Blind Relay** (`lever-relay`) to monitor progress, approve requests, and continue conversations away from your desk.
 
 ## Quick Start
 
@@ -106,8 +106,8 @@ If you prefer manual installation, download the latest release from [GitHub Rele
 | :--- | :--- | :--- |
 | **macOS (Apple Silicon)** | `lever-<version>-macos-arm64.dmg` | Open the DMG and drag **Lever** into **Applications**. |
 | **Windows (x64)** | `lever-<version>-windows-amd64-setup.exe` | Run the installer. Windows SmartScreen may show a warning because the installer is unsigned. |
-| **Android** | `lever-mobile-<version>-android.apk` | Install the APK, then pair with your desktop over LAN or a self-hosted Hub. |
-| **Self-hosted Hub (Linux)** | `lever-hub-<version>-linux-<arch>.tar.gz` + `lever-hub-deploy-<version>.tar.gz` | Choose `amd64` or `arm64`, then follow the [Hub deployment guide](deploy/hub/README.md). |
+| **Android** | `lever-mobile-<version>-android.apk` | Install the APK, then pair with your desktop over LAN, Lever Cloud, or a self-hosted Blind Relay. |
+| **Self-hosted Blind Relay (Linux)** | `lever-relay-<version>-linux-<arch>.tar.gz` + `lever-relay-deploy-<version>.tar.gz` | Choose `amd64` or `arm64` (includes `lever-relay`, bundled zero-knowledge Web workbench, and optional `lever-node`), then follow the [Relay deployment guide](deploy/relay/README.md). |
 
 > [!TIP]
 > Desktop apps on macOS and Windows support differential in-app auto-updates from GitHub Releases under **Settings → Updates** (signed and notarized on macOS; verified over HTTPS with SHA512 on Windows while unsigned). Every release also includes `SHA256SUMS` to verify downloaded files.
@@ -151,8 +151,8 @@ See the [runtime capabilities matrix](docs/provider-capabilities.md) for per-run
 ## Documentation and License
 
 - [Plugin Specification (Chinese)](docs/plugins.md) — Plugin manifests (`lever-plugin.json`), runtimes, sources, and channels
-- [Mobile App Guide (Chinese)](mobile/README.md) — LAN direct pairing, Hub connection, and iOS or Android builds
-- [Hub Deployment Guide (Chinese)](deploy/hub/README.md) — Self-hosting Lever Hub for multi-device access and push notifications
+- [Mobile App Guide (Chinese)](mobile/README.md) — LAN direct pairing, Lever Cloud, Blind Relay, and iOS or Android builds
+- [Relay Deployment Guide (Chinese)](deploy/relay/README.md) — Self-hosting the zero-knowledge Blind Relay, Web workbench, headless execution nodes, and push forwarding
 - [Changelog (Chinese)](CHANGELOG.md) — Release history and user-visible changes
 
 Lever is licensed under the [Apache License 2.0](LICENCE).

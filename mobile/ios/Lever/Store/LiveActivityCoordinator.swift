@@ -3,11 +3,10 @@ import Foundation
 import UIKit
 
 struct PushTargets: Codable, Equatable, Sendable {
-    var hub: Bool = false
     var cloud: Bool? = nil
     var directHostIds: [String] = []
 
-    var anyAvailable: Bool { hub || (cloud == true) || !directHostIds.isEmpty }
+    var anyAvailable: Bool { (cloud == true) || !directHostIds.isEmpty }
 
     func supports(scope: String) -> Bool {
         if cloud == true {
@@ -17,7 +16,7 @@ struct PushTargets: Codable, Equatable, Sendable {
             let hostId = String(scope.dropFirst("direct:".count))
             return directHostIds.contains(hostId)
         }
-        return hub
+        return false
     }
 }
 
@@ -49,15 +48,6 @@ enum LeverBackgroundApproval {
         await operation()
     }
 
-    static func resolveSpacePath() async throws -> String {
-        LeverBridge.shared.start()
-        let me: AccountInfo = try await LeverBridge.shared.request("GET", path: "/api/me")
-        guard let space = me.spaces.first, !space.id.isEmpty else {
-            throw LeverCoreError.message(L("未找到可用工作空间", "No available workspace found"))
-        }
-        return "/api/spaces/\(space.id)"
-    }
-
     static func submitDirectAnswer(
         spaceId: String?,
         deviceId: String,
@@ -71,14 +61,6 @@ enum LeverBackgroundApproval {
         LeverBridge.shared.start()
         let status = try? await LeverBridge.shared.status()
         guard status?.paired == true else { return false }
-        let targetSpace: String
-        if let spaceId, !spaceId.isEmpty {
-            targetSpace = "/api/spaces/\(spaceId)"
-        } else if let resolved = try? await resolveSpacePath() {
-            targetSpace = resolved
-        } else {
-            return false
-        }
         let intent = CommandIntent(
             privateFlag: nil,
             id: UUID().uuidString.lowercased(),
@@ -96,7 +78,7 @@ enum LeverBackgroundApproval {
             selection: nil,
             answer: RequestAnswer(allow: allow, optionId: optionId, answers: nil)
         )
-        let base = "\(targetSpace)/nodes/\(deviceId)"
+        let base = "/api/nodes/\(deviceId)"
         do {
             let _: CommandReceipt = try await LeverBridge.shared.request(
                 "POST",
@@ -277,7 +259,7 @@ final class LiveActivityCoordinator {
         if raw == "cloud" || raw.hasPrefix("cloud:") {
             return "cloud"
         }
-        return "hub"
+        return "cloud"
     }
 
     private static func isModeEnabledInDefaults() -> Bool {
@@ -361,7 +343,7 @@ final class LiveActivityCoordinator {
         let currentDesired = desired
         let liveActivities = Live.activities.filter { $0.activityState == .active || $0.activityState == .stale }
 
-        // Sync Push-to-Start token lifecycle whenever at least one Hub/Direct target has push.
+        // Sync Push-to-Start token lifecycle whenever at least one Cloud/Direct target has push.
         if currentDesired.enabled && currentDesired.pushTargets.anyAvailable {
             if let rawToken = Live.pushToStartToken, Date() >= startRetryAfter {
                 await registerStartTokenWithRetry(rawToken, maxAttempts: 1)
@@ -380,7 +362,7 @@ final class LiveActivityCoordinator {
             return
         }
 
-        // Group active activities by canonical scope ("hub" or "direct:<hostId>").
+        // Group active activities by canonical scope ("cloud" or "direct:<hostId>").
         var byScope: [String: [Live]] = [:]
         for item in liveActivities {
             let scope = Self.canonicalScope(item.attributes.space)
@@ -750,21 +732,10 @@ extension LeverStore {
     func liveActivityScope(forHost hostId: String) -> String {
         // Lever Cloud aggregates all Cloud hosts under one unified "cloud"
         // Live Activity (matching Cloud Push-to-Start activities).
-        if pushTargets.cloud == true && (isDirectMode || !pushTargets.hub) {
+        if pushTargets.cloud == true {
             return "cloud"
         }
-        let directSet = Set(coreStatus.directPeerIds ?? [])
-        if isDirectMode || directSet.contains(hostId) {
-            // If this host is also backed by Hub (non-direct mode + Hub supports push),
-            // prefer Hub scope unless this device is direct-only.
-            if !isDirectMode && pushTargets.hub && !pushTargets.directHostIds.contains(hostId) {
-                return "hub"
-            }
-            if isDirectMode || pushTargets.directHostIds.contains(hostId) {
-                return "direct:\(hostId)"
-            }
-        }
-        return "hub"
+        return "direct:\(hostId)"
     }
 
     func updateLiveActivity() {
@@ -779,7 +750,7 @@ extension LeverStore {
 
         let now = Date()
         // Keep foreground recent terminal runs for 25s (background completion dwell
-        // is managed authoritatively by Hub/Host for 90s).
+        // is managed authoritatively by Cloud/Host for 90s).
         recentTerminalRuns = recentTerminalRuns.filter { now.timeIntervalSince($0.finishedAt) < 25 }
 
         struct ActiveCandidate {
@@ -857,7 +828,7 @@ extension LeverStore {
 
         trackedActiveRunsByKey = activeNowByKey.mapValues(\.meta)
 
-        // Group active & recent terminal runs by routing scope ("hub" or "direct:<hostId>").
+        // Group active & recent terminal runs by routing scope ("cloud" or "direct:<hostId>").
         var scopes = Set(activeNowByKey.values.map(\.scope))
         for term in recentTerminalRuns {
             scopes.insert(liveActivityScope(forHost: term.meta.deviceId))

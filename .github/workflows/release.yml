@@ -35,9 +35,9 @@ jobs:
             runner: windows-2025
           - target: android
             runner: ubuntu-24.04
-          - target: hub-amd64
+          - target: relay-amd64
             runner: ubuntu-24.04
-          - target: hub-arm64
+          - target: relay-arm64
             runner: ubuntu-24.04-arm
     defaults:
       run:
@@ -132,11 +132,13 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: bash scripts/build-release.sh android
 
-      - name: Build desktop and Hub web assets
-        if: startsWith(matrix.target, 'hub-')
-        run: make privacy web
-      - name: Package Hub Linux image (${{ matrix.target }})
-        if: startsWith(matrix.target, 'hub-')
+      - name: Build desktop and Cloud web assets
+        if: startsWith(matrix.target, 'relay-')
+        run: |
+          make privacy web
+          pnpm --dir web build:cloud
+      - name: Package Relay Linux image (${{ matrix.target }})
+        if: startsWith(matrix.target, 'relay-')
         run: bash scripts/build-release.sh "${{ matrix.target }}"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -228,8 +230,8 @@ jobs:
           - macOS Apple Silicon 下载 DMG，打开后将 Lever 拖入「应用程序」。
           - Windows Intel/AMD 64 位下载 setup.exe。未签名安装器可能显示 SmartScreen 提示。
           - macOS 与 Windows 桌面端均支持在「设置 → 更新」中检查并安装差分自动更新（macOS 经公证与签名校验；Windows 未签名期间通过 HTTPS 与 SHA512 校验）。
-          - Android 下载 APK，安装后可通过局域网直连或自托管 Lever Hub 配对连接。
-          - Hub 选一个对应服务器架构的 Linux 镜像（含 Hub 与可选执行节点 Node），搭配 Compose 部署包。
+          - Android 下载 APK，安装后可通过局域网直连、Lever Cloud 或自建独立盲中继（Relay）配对连接。
+          - Relay 选一个对应服务器架构的 Linux 镜像（含零知识盲中继、内置 Cloud Web 工作台与可选执行节点 Node），搭配 Compose 部署包。
           - 使用 SHA256SUMS 校验下载文件。
           EOF
 
@@ -243,9 +245,9 @@ jobs:
             "lever-$version-windows-amd64-setup.exe.blockmap"
             "latest.yml"
             "lever-mobile-$version-android.apk"
-            "lever-hub-$version-linux-amd64.tar.gz"
-            "lever-hub-$version-linux-arm64.tar.gz"
-            "lever-hub-deploy-$version.tar.gz"
+            "lever-relay-$version-linux-amd64.tar.gz"
+            "lever-relay-$version-linux-arm64.tar.gz"
+            "lever-relay-deploy-$version.tar.gz"
           )
           for asset in "${assets[@]}"; do
             test -s "$asset"

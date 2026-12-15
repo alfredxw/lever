@@ -5,9 +5,7 @@ import {
   Check,
   ChevronRight,
   Copy,
-  Globe,
   Laptop,
-  Link2,
   Plus,
   QrCode,
   Radar,
@@ -18,8 +16,6 @@ import {
   Smartphone,
   Terminal,
   Trash2,
-  Unlink,
-  Wifi,
   X,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -31,7 +27,7 @@ import type {
   ScreenShareStatus,
   SharedScope,
 } from "@/api/types.gen";
-import type { Device, Role } from "@/api/hub.gen";
+import type { Role } from "@/api/hub.gen";
 import type { CloudDeviceView } from "@/features/cloud/cloudStatusModel";
 import {
   SSHDeviceControls,
@@ -47,7 +43,6 @@ import {
   type ChannelSummaryPill,
   type CloudRelayController,
 } from "./CloudRelaySection";
-import { deviceLink } from "@/hub/client";
 import { AgentAvatar } from "@/features/agents/AgentAvatar";
 import { Badge } from "@/components/ui/badge";
 import { copyTextToClipboard } from "@/lib/clipboard";
@@ -168,7 +163,6 @@ interface UnifiedDevice {
   cloudIsRoot: boolean;
   cloudEndorsed: boolean;
   cloudDevice?: CloudDeviceView;
-  viaHub: boolean;
   viaDirectController: boolean;
   viaDirectPeer: boolean;
   viaSSH: boolean;
@@ -181,12 +175,6 @@ interface UnifiedDevice {
   rttMs?: number;
   peerAddress?: string;
   accessLevel?: string;
-  requireApproval?: boolean;
-  hubTrusted: boolean;
-  hubScope?: SharedScope;
-  hubCanControl: boolean;
-  hubCanExecute: boolean;
-  hubOnline: boolean;
 }
 
 const ROLE_LABELS: Record<string, string> = {
@@ -209,36 +197,6 @@ function shortDeviceId(id: string): string {
 function normalizeRole(role?: string): Role {
   if (role === "executor" || role === "controller") return role;
   return "workstation";
-}
-
-function parsePairingInput(raw: string, fallbackOrigin: string) {
-  const trimmed = raw.trim();
-  if (!trimmed) return { ok: false as const, error: "请输入配对链接或配对码" };
-  if (trimmed.includes("://")) {
-    try {
-      const u = new URL(trimmed);
-      if (u.protocol !== "leverdevice:" || u.hostname !== "pair")
-        throw new Error();
-      const hub = (u.searchParams.get("hub") ?? "").trim();
-      const lan = (u.searchParams.get("lan") ?? "").trim();
-      const addr = (u.searchParams.get("addr") ?? "").trim();
-      const code = (u.searchParams.get("code") ?? "").trim();
-      if ((!hub && !lan && !addr) || !code) throw new Error();
-      return { ok: true as const, hub, code, link: trimmed };
-    } catch {
-      return {
-        ok: false as const,
-        error: "请粘贴目标设备或 Hub 生成的完整配对链接",
-      };
-    }
-  }
-  const hub = fallbackOrigin.trim();
-  if (!hub)
-    return {
-      ok: false as const,
-      error: "使用配对码连接时请填写 Hub 地址（或直接粘贴完整配对链接）",
-    };
-  return { ok: true as const, hub, code: trimmed, link: undefined };
 }
 
 function useNowSeconds(active: boolean) {
@@ -293,12 +251,14 @@ export function RemoteDevices({
   title = "远程与设备",
   titleId = "settings-section-remoteDevices",
   agents,
+  onOpenAccountSettings,
 }: {
   visible?: boolean;
   title?: string;
   titleId?: string;
   agents: Agent[];
   chats?: Chat[];
+  onOpenAccountSettings?: () => void;
 }) {
   const bindings = useRemoteBindings(visible);
   const cloudRelay = useCloudRelayController(visible);
@@ -319,7 +279,6 @@ export function RemoteDevices({
   });
   const qc = useQueryClient();
 
-  const [addingHub, setAddingHub] = useState(false);
   const [addModalOpen, setAddModalOpen] = useState(false);
   const [addModalInitialTab, setAddModalInitialTab] = useState<
     "cloud" | "pair"
@@ -330,8 +289,6 @@ export function RemoteDevices({
   const [sshModalOpen, setSshModalOpen] = useState(false);
   const [lanAddrModalOpen, setLanAddrModalOpen] = useState(false);
   const [editingDeviceId, setEditingDeviceId] = useState<string>();
-  const [unpairHubTarget, setUnpairHubTarget] = useState<Binding>();
-  const [manualControllerId, setManualControllerId] = useState("");
   const [browsePath, setBrowsePath] = useState("");
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const advancedAutoOpened = useRef(false);
@@ -350,25 +307,6 @@ export function RemoteDevices({
     () => list.find((b) => b.direct || !b.origin),
     [list],
   );
-  const hubBindings = useMemo(
-    () => list.filter((b) => !b.direct && !!b.origin),
-    [list],
-  );
-  const hubExecBindings = useMemo(
-    () => hubBindings.filter((b) => b.role !== "controller"),
-    [hubBindings],
-  );
-  const primaryHubBinding = useMemo(
-    () =>
-      hubBindings.find((b) => b.role !== "executor" && b.online) ??
-      hubBindings.find((b) => b.role !== "executor") ??
-      hubBindings[0],
-    [hubBindings],
-  );
-  const primaryExecBinding = useMemo(
-    () => directBinding ?? hubExecBindings[0],
-    [directBinding, hubExecBindings],
-  );
 
   const activeAgents = useMemo(
     () => agents.filter((a) => !a.archived),
@@ -381,40 +319,23 @@ export function RemoteDevices({
         : undefined,
     [directBinding],
   );
-  const hubScope = useMemo(
-    () =>
-      primaryHubBinding
-        ? {
-            hubId: primaryHubBinding.hubId,
-            spaceId: primaryHubBinding.spaceId,
-          }
-        : undefined,
-    [primaryHubBinding],
-  );
 
   const effectivePolicy: LocalPolicy = useMemo(() => {
     const fallback = localInfo.data?.policy;
     return {
       accessLevel:
-        primaryExecBinding?.accessLevel &&
-        primaryExecBinding.accessLevel !== "none"
-          ? primaryExecBinding.accessLevel
+        directBinding?.accessLevel && directBinding.accessLevel !== "none"
+          ? directBinding.accessLevel
           : (fallback?.accessLevel ?? "workspace"),
-      readOnlyFs:
-        primaryExecBinding?.readOnlyFs ?? fallback?.readOnlyFs ?? false,
-      requireApproval:
-        hubExecBindings[0]?.requireApproval ??
-        fallback?.requireApproval ??
-        false,
-      exposeAll: primaryExecBinding?.exposeAll ?? fallback?.exposeAll ?? true,
+      readOnlyFs: directBinding?.readOnlyFs ?? fallback?.readOnlyFs ?? false,
+      requireApproval: fallback?.requireApproval ?? false,
+      exposeAll: directBinding?.exposeAll ?? fallback?.exposeAll ?? true,
       allowDelegation:
-        primaryExecBinding?.allowDelegation ??
-        fallback?.allowDelegation ??
-        true,
-      agents: primaryExecBinding?.agents ?? fallback?.agents ?? [],
-      lan: list.some((b) => b.lan) || (fallback?.lan ?? false),
+        directBinding?.allowDelegation ?? fallback?.allowDelegation ?? true,
+      agents: directBinding?.agents ?? fallback?.agents ?? [],
+      lan: Boolean(directBinding?.lan) || (fallback?.lan ?? false),
     };
-  }, [primaryExecBinding, hubExecBindings, localInfo.data?.policy, list]);
+  }, [directBinding, localInfo.data?.policy]);
 
   const browseRoots = useQuery({
     queryKey: ["remote", "browse-roots"],
@@ -487,28 +408,6 @@ export function RemoteDevices({
     refetchInterval: visible ? (addModalOpen ? 2500 : 6000) : false,
   });
 
-  const hubTrusted = useQuery({
-    queryKey: ["remote", "trusted", hubScope?.hubId, hubScope?.spaceId],
-    enabled: visible && !!hubScope && primaryHubBinding?.role !== "controller",
-    queryFn: () =>
-      api<TrustedController[]>("/remote", {
-        action: "trusted",
-        scope: hubScope,
-      }),
-  });
-
-  const hubDevices = useQuery({
-    queryKey: ["remote", "devices", hubScope?.hubId, hubScope?.spaceId],
-    enabled:
-      visible &&
-      !!hubScope &&
-      !!primaryHubBinding?.online &&
-      primaryHubBinding.role !== "executor",
-    queryFn: () =>
-      api<Device[]>("/remote", { action: "devices", scope: hubScope }),
-    refetchInterval: visible ? (addModalOpen ? 3000 : 12000) : false,
-  });
-
   const mutation = useMutation({
     mutationFn: (input: unknown) => api("/remote", input),
     onSuccess: (_, input) => {
@@ -556,34 +455,22 @@ export function RemoteDevices({
     false;
   const loginEnabled =
     loginStatus.data?.login ?? localInfo.data?.login ?? list[0]?.login ?? false;
-  const lanAddr =
-    directBinding?.lanAddr ??
-    hubBindings.find((b) => b.lanAddr)?.lanAddr ??
-    localInfo.data?.lanAddr;
+  const lanAddr = directBinding?.lanAddr ?? localInfo.data?.lanAddr;
   const lanAddrs = useMemo(() => {
     const items = localInfo.data?.lanAddrs ?? [];
     if (items.length > 0) return items;
     return lanAddr ? [lanAddr] : [];
   }, [localInfo.data?.lanAddrs, lanAddr]);
   const lanAddrLink = localInfo.data?.lanAddrLink;
-  const lanError =
-    directBinding?.lanError ??
-    hubBindings.find((b) => b.lanError)?.lanError ??
-    localInfo.data?.lanError;
+  const lanError = directBinding?.lanError ?? localInfo.data?.lanError;
 
-  // Deduplicated unified device roster merging Cloud, Hub, Direct LAN, SSH, and Self.
+  // Deduplicated unified device roster merging Cloud, Direct LAN, SSH, and Self.
   const unifiedDevices = useMemo<UnifiedDevice[]>(() => {
     const map = new Map<string, UnifiedDevice>();
-    const hubTrustSet = new Set((hubTrusted.data ?? []).map((t) => t.id));
     const sshMap = new Map((sshPeers.data ?? []).map((s) => [s.nodeId, s]));
     const nodeMap = new Map(
       (remoteNodes.data ?? []).map((entry) => [entry.node.nodeId, entry]),
     );
-    const hubCanControl =
-      !!primaryHubBinding && primaryHubBinding.role !== "executor";
-    const hubCanExecute =
-      !!primaryHubBinding && primaryHubBinding.role !== "controller";
-    const hubOnline = !!primaryHubBinding?.online;
 
     // 1. Seed from active Lever Cloud devices
     for (const cd of cloudRelay.cloudDevices) {
@@ -607,107 +494,16 @@ export function RemoteDevices({
         cloudIsRoot: cd.isRoot,
         cloudEndorsed: cd.verifiedEndorsed,
         cloudDevice: cd,
-        viaHub: false,
         viaDirectController: false,
         viaDirectPeer: false,
         viaSSH: false,
         route: liveEntry?.route,
         rttMs: liveEntry?.rttMs,
         accessLevel: liveNode?.accessLevel,
-        hubTrusted: hubTrustSet.has(cd.id),
-        hubScope,
-        hubCanControl,
-        hubCanExecute,
-        hubOnline,
       });
     }
 
-    // 2. Merge Hub devices
-    for (const d of hubDevices.data ?? []) {
-      if (d.revoked) continue;
-      const liveEntry = nodeMap.get(d.id);
-      const liveNode = liveEntry?.node;
-      const isSelf = !!ownDeviceId && d.id === ownDeviceId;
-      const existing = map.get(d.id);
-      if (existing) {
-        existing.viaHub = true;
-        existing.online = isSelf
-          ? true
-          : existing.online || (liveNode ? liveNode.online : d.online);
-        existing.draining = existing.draining || d.draining;
-        existing.route = liveEntry?.route ?? existing.route;
-        existing.rttMs = liveEntry?.rttMs ?? existing.rttMs;
-        existing.accessLevel =
-          liveNode?.accessLevel ?? d.node?.accessLevel ?? existing.accessLevel;
-        existing.requireApproval = d.node?.requireApproval;
-        existing.hubTrusted = hubTrustSet.has(d.id);
-        existing.hubScope = hubScope;
-        existing.hubCanControl = hubCanControl;
-        existing.hubCanExecute = hubCanExecute;
-        existing.hubOnline = hubOnline;
-      } else {
-        map.set(d.id, {
-          id: d.id,
-          name: d.name,
-          role: d.role,
-          platform: d.platform || "unknown",
-          online: isSelf ? true : liveNode ? liveNode.online : d.online,
-          draining: d.draining,
-          revoked: d.revoked,
-          isSelf,
-          viaCloud: false,
-          cloudIsRoot: false,
-          cloudEndorsed: true,
-          viaHub: true,
-          viaDirectController: false,
-          viaDirectPeer: false,
-          viaSSH: false,
-          route: liveEntry?.route,
-          rttMs: liveEntry?.rttMs,
-          accessLevel: liveNode?.accessLevel ?? d.node?.accessLevel,
-          requireApproval: d.node?.requireApproval,
-          hubTrusted: hubTrustSet.has(d.id),
-          hubScope,
-          hubCanControl,
-          hubCanExecute,
-          hubOnline,
-        });
-      }
-    }
-
-    // 3. Merge Hub trusted controllers
-    for (const t of hubTrusted.data ?? []) {
-      const existing = map.get(t.id);
-      if (existing) {
-        existing.viaHub = true;
-        existing.hubTrusted = true;
-      } else {
-        map.set(t.id, {
-          id: t.id,
-          name: t.name,
-          role: "controller",
-          platform: "mobile",
-          online: false,
-          draining: false,
-          revoked: false,
-          isSelf: false,
-          viaCloud: false,
-          cloudIsRoot: false,
-          cloudEndorsed: true,
-          viaHub: true,
-          viaDirectController: false,
-          viaDirectPeer: false,
-          viaSSH: false,
-          hubTrusted: true,
-          hubScope,
-          hubCanControl,
-          hubCanExecute,
-          hubOnline,
-        });
-      }
-    }
-
-    // 4. Merge Direct LAN peers & SSH hosts
+    // 2. Merge Direct LAN peers & SSH hosts
     for (const peer of pairedPeers.data ?? []) {
       const sshInfo = sshMap.get(peer.nodeId);
       const liveEntry = nodeMap.get(peer.nodeId);
@@ -752,7 +548,6 @@ export function RemoteDevices({
           viaCloud: false,
           cloudIsRoot: false,
           cloudEndorsed: true,
-          viaHub: false,
           viaDirectController: false,
           viaDirectPeer: true,
           viaSSH: isSSH,
@@ -765,16 +560,11 @@ export function RemoteDevices({
           rttMs: liveEntry?.rttMs,
           peerAddress: peer.address,
           accessLevel: liveNode?.accessLevel,
-          hubTrusted: false,
-          hubScope,
-          hubCanControl,
-          hubCanExecute,
-          hubOnline,
         });
       }
     }
 
-    // 5. Merge Direct LAN trusted controllers
+    // 3. Merge Direct LAN trusted controllers
     for (const t of directTrusted.data ?? []) {
       const existing = map.get(t.id);
       if (existing) {
@@ -793,27 +583,21 @@ export function RemoteDevices({
           viaCloud: false,
           cloudIsRoot: false,
           cloudEndorsed: true,
-          viaHub: false,
           viaDirectController: true,
           viaDirectPeer: false,
           viaSSH: false,
-          hubTrusted: false,
-          hubScope,
-          hubCanControl,
-          hubCanExecute,
-          hubOnline,
         });
       }
     }
 
-    // 6. Ensure Self (this computer) always appears once even when signed-out and Hub-less
+    // 4. Ensure Self (this computer) always appears once even when signed-out
     const hasSelf = [...map.values()].some((d) => d.isSelf);
     if (!hasSelf) {
       const selfId = ownDeviceId || "__local_self__";
       map.set(selfId, {
         id: selfId,
         name: hostName,
-        role: primaryHubBinding?.role ?? "workstation",
+        role: "workstation",
         platform: hostPlatform,
         online: true,
         draining: false,
@@ -822,23 +606,10 @@ export function RemoteDevices({
         viaCloud: false,
         cloudIsRoot: false,
         cloudEndorsed: true,
-        viaHub: hubBindings.length > 0,
         viaDirectController: false,
         viaDirectPeer: false,
         viaSSH: false,
-        hubTrusted: false,
-        hubScope,
-        hubCanControl,
-        hubCanExecute,
-        hubOnline,
       });
-    } else if (hubBindings.length > 0) {
-      // If Hub is bound in executor role, hubDevices isn't queried, so still reflect Hub channel on Self.
-      for (const d of map.values()) {
-        if (d.isSelf) {
-          d.viaHub = true;
-        }
-      }
     }
 
     return [...map.values()].sort((a, c) => {
@@ -851,15 +622,10 @@ export function RemoteDevices({
     });
   }, [
     cloudRelay.cloudDevices,
-    hubDevices.data,
-    hubTrusted.data,
     pairedPeers.data,
     sshPeers.data,
     remoteNodes.data,
     directTrusted.data,
-    primaryHubBinding,
-    hubBindings.length,
-    hubScope,
     effectivePolicy.lan,
     lanAddr,
     ownDeviceId,
@@ -904,16 +670,6 @@ export function RemoteDevices({
             : "待背书",
       });
     }
-    if (hubBindings.length > 0) {
-      const host = hubBindings[0].origin.replace(/^https?:\/\//, "");
-      pills.push({
-        id: "hub",
-        online: hubBindings.some((b) => b.online),
-        label: "Hub",
-        detail:
-          hubBindings.length > 1 ? `${host} +${hubBindings.length - 1}` : host,
-      });
-    }
     if (effectivePolicy.lan && lanAddr) {
       pills.push({
         id: "lan",
@@ -931,21 +687,15 @@ export function RemoteDevices({
       });
     }
     return pills;
-  }, [cloud, hubBindings, effectivePolicy.lan, lanAddr, relay]);
+  }, [cloud, effectivePolicy.lan, lanAddr, relay]);
 
   const selfHostedSummary = useMemo(() => {
-    const parts = [
-      hubBindings.length > 0
-        ? `Hub 已连 ${hubBindings.length} 个空间`
-        : "Hub 未连接",
-      relay?.enabled
-        ? relay.online
-          ? "独立盲中继在线"
-          : "独立盲中继连接中"
-        : "独立盲中继未启用",
-    ];
-    return parts.join(" · ");
-  }, [hubBindings.length, relay]);
+    return relay?.enabled
+      ? relay.online
+        ? "独立盲中继在线"
+        : "独立盲中继连接中"
+      : "独立盲中继未启用";
+  }, [relay]);
 
   const copyText = async (text: string, msg: string) => {
     try {
@@ -1017,6 +767,7 @@ export function RemoteDevices({
         channelPills={channelPills}
         onOpenApproveLink={() => openAddDevice("cloud", "approve")}
         onOpenQrLogin={() => openAddDevice("cloud", "qr")}
+        onOpenAccountSettings={onOpenAccountSettings}
       />
 
       {/* Attention Strip: Pending Endorsement / Direct LAN Approval */}
@@ -1129,22 +880,16 @@ export function RemoteDevices({
             </span>
           </div>
           <span className="hidden text-xs text-muted-foreground sm:inline">
-            已按设备去重合并 Cloud、Hub、局域网与 SSH
+            已按设备去重合并 Cloud、局域网与 SSH
           </span>
         </div>
 
         <div className="panel-surface px-5">
           {unifiedDevices.map((d, idx) => {
             const isPendingEndorse = d.viaCloud && !d.cloudEndorsed;
-            const showHubApprovalBadge =
-              !d.isSelf &&
-              d.viaHub &&
-              effectivePolicy.requireApproval &&
-              d.role !== "executor";
 
             const channelLabels: string[] = [];
             if (d.viaCloud) channelLabels.push("Cloud");
-            if (d.viaHub) channelLabels.push("Hub");
             if (d.viaSSH) {
               channelLabels.push("SSH");
             } else if (
@@ -1181,11 +926,9 @@ export function RemoteDevices({
                 const routeName =
                   d.route === "lan"
                     ? "局域网"
-                    : d.route === "hub"
-                      ? "Hub"
-                      : d.route === "relay"
-                        ? "盲中继"
-                        : d.route.toUpperCase();
+                    : d.route === "relay"
+                      ? "盲中继"
+                      : d.route.toUpperCase();
                 return `${routeName}${d.rttMs && d.rttMs > 0 ? ` ${d.rttMs}ms` : ""}`;
               }
               if (d.peerAddress) return d.peerAddress;
@@ -1243,14 +986,6 @@ export function RemoteDevices({
                           className="border-transparent bg-[color-mix(in_srgb,var(--status-attention)_12%,transparent)] text-[var(--status-attention)]"
                         >
                           暂停接单
-                        </Badge>
-                      )}
-                      {showHubApprovalBadge && !d.hubTrusted && (
-                        <Badge
-                          variant="outline"
-                          className="border-transparent bg-[color-mix(in_srgb,var(--status-attention)_12%,transparent)] text-[var(--status-attention)]"
-                        >
-                          待允许接入
                         </Badge>
                       )}
                       {channelPillText && (
@@ -1326,52 +1061,6 @@ export function RemoteDevices({
               </div>
             );
           })}
-
-          {primaryHubBinding?.role === "executor" &&
-            effectivePolicy.requireApproval && (
-              <div className="border-t border-[var(--surface-border)]">
-                <SettingsRow
-                  title="按 ID 允许控制端接入"
-                  description="仅执行节点不读取空间设备目录，可输入手机或电脑显示的设备 ID 授权接入。"
-                >
-                  <div className="flex items-center gap-2">
-                    <Input
-                      aria-label="控制端设备 ID"
-                      placeholder="输入控制端设备 ID"
-                      className="w-56 bg-background font-mono text-xs"
-                      value={manualControllerId}
-                      onChange={(e) => setManualControllerId(e.target.value)}
-                    />
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      disabled={
-                        !manualControllerId.trim() ||
-                        !primaryHubBinding.online ||
-                        mutation.isPending
-                      }
-                      onClick={() =>
-                        mutation.mutate(
-                          {
-                            action: "trust",
-                            scope: hubScope,
-                            controllerId: manualControllerId.trim(),
-                          },
-                          {
-                            onSuccess: () => {
-                              setManualControllerId("");
-                              toast.success("已允许该设备接入");
-                            },
-                          },
-                        )
-                      }
-                    >
-                      允许接入
-                    </Button>
-                  </div>
-                </SettingsRow>
-              </div>
-            )}
         </div>
       </section>
 
@@ -1696,30 +1385,6 @@ export function RemoteDevices({
                 </SettingsRow>
               </div>
             )}
-
-            {hubExecBindings.length > 0 && (
-              <div className="border-t border-[var(--surface-border)]">
-                <SettingsRow
-                  title="Hub 新设备接入需本机确认"
-                  description="开启后，通过 Hub 新加入的手机或电脑需在本机允许后才能访问；纯浏览器无法使用。"
-                >
-                  <Switch
-                    aria-label="新设备接入需本机确认"
-                    checked={effectivePolicy.requireApproval}
-                    onCheckedChange={(requireApproval) =>
-                      mutation.mutate({
-                        action: "access",
-                        scope: {
-                          hubId: hubExecBindings[0].hubId,
-                          spaceId: hubExecBindings[0].spaceId,
-                        },
-                        requireApproval,
-                      })
-                    }
-                  />
-                </SettingsRow>
-              </div>
-            )}
           </FieldGroup>
         </section>
       )}
@@ -1801,59 +1466,12 @@ export function RemoteDevices({
             </div>
           )}
 
-          {/* Active self-hosted Lever Hub rows */}
-          {hubBindings.map((b) => (
-            <div
-              key={b.hubId + ":" + b.spaceId}
-              className="border-t border-[var(--surface-border)]"
-            >
-              <SettingsRow
-                title={
-                  <span className="flex flex-wrap items-center gap-2">
-                    <span
-                      className={`size-[7px] shrink-0 rounded-full ${
-                        b.online
-                          ? "bg-[var(--status-positive)]"
-                          : "bg-muted-foreground/50"
-                      }`}
-                      aria-hidden="true"
-                    />
-                    <span>自托管 Lever Hub</span>
-                    <Badge variant="outline">
-                      {ROLE_LABELS[b.role] ?? b.role}
-                    </Badge>
-                  </span>
-                }
-                description={
-                  b.error ? (
-                    <span className="text-destructive">
-                      连接异常：{b.error}
-                    </span>
-                  ) : (
-                    <span className="font-mono">
-                      {b.origin} · 空间 {b.spaceId.slice(0, 8)}
-                    </span>
-                  )
-                }
-              >
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => setUnpairHubTarget(b)}
-                >
-                  <Unlink data-icon="inline-start" />
-                  断开配对
-                </Button>
-              </SettingsRow>
-            </div>
-          ))}
-
           {/* Collapsible Advanced & Self-Hosted Channels */}
           <Collapsible
             open={advancedOpen}
             onOpenChange={setAdvancedOpen}
             className={
-              hasExecutorRole || loginSupported || hubBindings.length > 0
+              hasExecutorRole || loginSupported
                 ? "border-t border-[var(--surface-border)]"
                 : undefined
             }
@@ -1886,29 +1504,6 @@ export function RemoteDevices({
             <CollapsibleContent>
               <div className="mb-4 flex flex-col gap-3.5 rounded-[9px] border border-[var(--surface-border)] bg-background p-3.5">
                 <StandaloneRelayBlock controller={cloudRelay} />
-
-                <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--surface-border)] pt-3">
-                  <div className="min-w-0">
-                    <div className="text-[13px] font-medium">
-                      Lever Hub 空间
-                    </div>
-                    <p className="mt-0.5 text-xs text-muted-foreground">
-                      接入自托管 Lever Hub
-                      以支持公网跨网访问、共享任务或额外空间。
-                    </p>
-                  </div>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    onClick={() => setAddingHub(true)}
-                  >
-                    <Plus data-icon="inline-start" />
-                    {hubBindings.length > 0
-                      ? "接入其他 Hub 空间"
-                      : "连接 Lever Hub"}
-                  </Button>
-                </div>
               </div>
             </CollapsibleContent>
           </Collapsible>
@@ -1976,7 +1571,6 @@ export function RemoteDevices({
         initialTab={addModalInitialTab}
         initialCloudSub={addModalCloudSub}
         cloudRelay={cloudRelay}
-        hubBinding={primaryHubBinding}
         directTrustedCount={
           (directTrusted.data?.length ?? 0) + (pairedPeers.data?.length ?? 0)
         }
@@ -1989,9 +1583,6 @@ export function RemoteDevices({
           setAddModalOpen(false);
           setSshModalOpen(true);
         }}
-        onRefreshStatus={() =>
-          void qc.invalidateQueries({ queryKey: ["remote"] })
-        }
       />
 
       {/* SSH Host / Devbox Deploy & Connect Dialog */}
@@ -2000,13 +1591,12 @@ export function RemoteDevices({
         onOpenChange={setSshModalOpen}
       />
 
-      {/* Unified Manage Device Dialog (Cloud + Hub + Direct LAN + SSH) */}
+      {/* Unified Manage Device Dialog (Cloud + Direct LAN + SSH) */}
       {editingDevice && (
         <DeviceManageDialog
           device={editingDevice}
           ownDeviceId={ownDeviceId}
           cloudEndorsedSelf={Boolean(cloud?.endorsed)}
-          requireApproval={effectivePolicy.requireApproval}
           directScope={directScope}
           onClose={() => setEditingDeviceId(undefined)}
           onInvalidate={cloudRelay.invalidateAll}
@@ -2019,226 +1609,10 @@ export function RemoteDevices({
               onDone ? { onSuccess: onDone } : undefined,
             )
           }
-          onControl={async (path, method, body) => {
-            if (!editingDevice.hubScope) return;
-            await api("/remote", {
-              action: "control",
-              scope: editingDevice.hubScope,
-              method,
-              path,
-              body,
-            });
-            void qc.invalidateQueries({ queryKey: ["remote"] });
-          }}
         />
       )}
-
-      {/* Unpair Hub Confirmation Dialog */}
-      <Dialog
-        open={!!unpairHubTarget}
-        onOpenChange={(open) => {
-          if (!open) setUnpairHubTarget(undefined);
-        }}
-      >
-        <DialogContent className="sm:max-w-md">
-          <DialogHeader>
-            <DialogTitle>断开 Hub 配对</DialogTitle>
-            <DialogDescription>
-              确认解除本机与{" "}
-              <span className="font-mono text-foreground">
-                {unpairHubTarget?.origin}
-              </span>{" "}
-              的配对？本机对话与数据会完整保留，仅停止与该 Hub 同步。
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <Button
-              variant="outline"
-              onClick={() => setUnpairHubTarget(undefined)}
-            >
-              取消
-            </Button>
-            <Button
-              variant="destructive"
-              disabled={mutation.isPending}
-              onClick={() => {
-                if (!unpairHubTarget) return;
-                const scope = {
-                  hubId: unpairHubTarget.hubId,
-                  spaceId: unpairHubTarget.spaceId,
-                };
-                mutation.mutate(
-                  { action: "unpair", scope },
-                  {
-                    onSuccess: () => {
-                      setUnpairHubTarget(undefined);
-                      toast.success("已断开 Hub 配对");
-                    },
-                  },
-                );
-              }}
-            >
-              确认断开
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-
-      {/* Connect / Add Lever Hub Modal */}
-      <Dialog open={addingHub} onOpenChange={setAddingHub}>
-        <DialogContent className="sm:max-w-lg">
-          <DialogHeader>
-            <DialogTitle>
-              {hubBindings.length > 0
-                ? "接入其他 Hub 空间"
-                : "连接自托管 Lever Hub"}
-            </DialogTitle>
-            <DialogDescription>
-              粘贴 Lever Hub 空间生成的配对链接或输入配对码。
-            </DialogDescription>
-          </DialogHeader>
-          <PairHubForm
-            inline
-            submitLabel="连接并配对"
-            onPair={async (pair) => {
-              await pairTarget(pair);
-              toast.success("已连接到 Hub 空间");
-              setAddingHub(false);
-            }}
-          />
-        </DialogContent>
-      </Dialog>
     </div>
   );
-}
-
-function PairHubForm({
-  inline,
-  submitLabel = "连接 Hub",
-  onPair,
-}: {
-  inline?: boolean;
-  submitLabel?: string;
-  onPair: (pair: PairTarget) => Promise<void>;
-}) {
-  const [link, setLink] = useState("");
-  const [origin, setOrigin] = useState("");
-  const [role, setRole] = useState("workstation");
-  const [error, setError] = useState("");
-  const [pending, setPending] = useState(false);
-
-  const trimmed = link.trim();
-  const isLink = trimmed.includes("://");
-  const detectedHub = useMemo(() => {
-    if (!isLink) return "";
-    try {
-      const u = new URL(trimmed);
-      if (u.protocol === "leverdevice:" && u.hostname === "pair") {
-        return u.searchParams.get("hub") ?? "";
-      }
-    } catch {
-      /* ignore partial input */
-    }
-    return "";
-  }, [isLink, trimmed]);
-
-  const form = (
-    <form
-      className="flex flex-col gap-3"
-      onSubmit={async (e) => {
-        e.preventDefault();
-        setError("");
-        const parsed = parsePairingInput(link, origin);
-        if (!parsed.ok) {
-          setError(parsed.error);
-          return;
-        }
-        setPending(true);
-        try {
-          await onPair({
-            hub: parsed.hub,
-            code: parsed.code,
-            role,
-            link: parsed.link,
-          });
-          setLink("");
-          setOrigin("");
-        } catch (err) {
-          setError(err instanceof Error ? err.message : String(err));
-        } finally {
-          setPending(false);
-        }
-      }}
-    >
-      <div className="flex flex-col gap-2">
-        <div className="flex items-center gap-2">
-          <Input
-            aria-label="配对链接或短码"
-            placeholder="粘贴设备或 Hub 配对链接，或输入 Hub 短码"
-            autoComplete="off"
-            className="flex-1 font-mono text-xs"
-            value={link}
-            onChange={(e) => {
-              setLink(e.target.value);
-              if (error) setError("");
-            }}
-          />
-          <Button type="submit" disabled={pending}>
-            {pending ? "连接中…" : submitLabel}
-          </Button>
-        </div>
-
-        {detectedHub ? (
-          <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
-            <Link2 className="size-3.5" />
-            已识别 Hub 地址：
-            <span className="font-mono text-foreground">{detectedHub}</span>
-          </p>
-        ) : (
-          !isLink &&
-          trimmed.length > 0 && (
-            <Input
-              aria-label="Hub 地址"
-              placeholder="Hub 地址，例如 https://hub.example.com"
-              type="url"
-              value={origin}
-              onChange={(e) => {
-                setOrigin(e.target.value);
-                if (error) setError("");
-              }}
-            />
-          )
-        )}
-      </div>
-
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="text-xs text-muted-foreground">本机角色</span>
-        <ToggleGroup
-          type="single"
-          variant="segmented"
-          size="sm"
-          value={role}
-          aria-label="本机角色"
-          onValueChange={(v) => {
-            if (v) setRole(v);
-          }}
-        >
-          <ToggleGroupItem value="workstation">工作机（推荐）</ToggleGroupItem>
-          <ToggleGroupItem value="executor">仅执行</ToggleGroupItem>
-          <ToggleGroupItem value="controller">仅控制</ToggleGroupItem>
-        </ToggleGroup>
-      </div>
-
-      {error && (
-        <p role="alert" className="text-xs text-destructive">
-          {error}
-        </p>
-      )}
-    </form>
-  );
-
-  if (inline) return form;
-  return <div className="panel-surface p-4">{form}</div>;
 }
 
 function DirectPeerJoinForm({
@@ -2379,41 +1753,24 @@ function AddDeviceModal({
   initialTab,
   initialCloudSub,
   cloudRelay,
-  hubBinding,
   directTrustedCount,
   onPair,
   onOpenSSH,
-  onRefreshStatus,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   initialTab: "cloud" | "pair";
   initialCloudSub: "qr" | "approve" | "join";
   cloudRelay: CloudRelayController;
-  hubBinding?: Binding;
   directTrustedCount: number;
   onPair: (pair: PairTarget) => Promise<void>;
   onOpenSSH: () => void;
-  onRefreshStatus: () => void;
 }) {
   const qc = useQueryClient();
-  const canIssueHub =
-    !!hubBinding && hubBinding.role !== "executor" && hubBinding.online;
 
   const [topTab, setTopTab] = useState<"cloud" | "pair">(initialTab);
   const [pairTab, setPairTab] = useState<"issue" | "join">("issue");
-  const [channel, setChannel] = useState<"lan" | "hub">(
-    canIssueHub ? "hub" : "lan",
-  );
-  const [hubMode, setHubMode] = useState<"mobile" | "desktop" | "cli">(
-    "mobile",
-  );
   const [lanTicket, setLanTicket] = useState<LANTicketResult>();
-  const [hubTicket, setHubTicket] = useState<{
-    code: string;
-    expires: number;
-    tlsPin?: string;
-  }>();
   const [loading, setLoading] = useState(false);
   const [err, setErr] = useState("");
   const [copiedKey, setCopiedKey] = useState("");
@@ -2421,38 +1778,7 @@ function AddDeviceModal({
     open && topTab === "pair" && pairTab === "issue",
   );
 
-  const hubDevices = useQuery({
-    queryKey: ["remote", "devices", hubBinding?.hubId, hubBinding?.spaceId],
-    enabled:
-      open &&
-      topTab === "pair" &&
-      pairTab === "issue" &&
-      channel === "hub" &&
-      canIssueHub,
-    queryFn: () =>
-      api<Device[]>("/remote", {
-        action: "devices",
-        scope: { hubId: hubBinding!.hubId, spaceId: hubBinding!.spaceId },
-      }),
-    refetchInterval:
-      open &&
-      topTab === "pair" &&
-      pairTab === "issue" &&
-      channel === "hub" &&
-      canIssueHub
-        ? 2500
-        : false,
-  });
-
   const initialDirectCount = useRef<number | undefined>(undefined);
-  const initialHubCount = useRef<number | undefined>(undefined);
-
-  const hubRole: Role =
-    hubMode === "mobile"
-      ? "controller"
-      : hubMode === "desktop"
-        ? "workstation"
-        : "executor";
 
   const generateLAN = async () => {
     setLoading(true);
@@ -2471,68 +1797,25 @@ function AddDeviceModal({
     }
   };
 
-  const generateHub = async (targetRole: Role) => {
-    if (!hubBinding || !canIssueHub) return;
-    setLoading(true);
-    setErr("");
-    setHubTicket(undefined);
-    try {
-      const next = await api<{
-        code: string;
-        expires: number;
-        tlsPin?: string;
-      }>("/remote", {
-        action: "control",
-        scope: { hubId: hubBinding.hubId, spaceId: hubBinding.spaceId },
-        method: "POST",
-        path: `/api/spaces/${hubBinding.spaceId}/tickets`,
-        body: { role: targetRole },
-      });
-      setHubTicket(next);
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : String(e));
-    } finally {
-      setLoading(false);
-    }
-  };
-
   useEffect(() => {
     if (!open) {
       initialDirectCount.current = undefined;
-      initialHubCount.current = undefined;
       setLanTicket(undefined);
-      setHubTicket(undefined);
       setErr("");
       setPairTab("issue");
       return;
     }
     setTopTab(initialTab);
-    setChannel(canIssueHub ? "hub" : "lan");
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, initialTab]);
 
   useEffect(() => {
     if (!open || topTab !== "pair" || pairTab !== "issue") return;
-    if (channel === "lan") {
-      void generateLAN();
-    } else if (canIssueHub) {
-      void generateHub(hubRole);
-    }
+    void generateLAN();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [
-    open,
-    topTab,
-    pairTab,
-    channel,
-    canIssueHub,
-    hubRole,
-    hubBinding?.hubId,
-    hubBinding?.spaceId,
-  ]);
+  }, [open, topTab, pairTab]);
 
   useEffect(() => {
-    if (!open || topTab !== "pair" || pairTab !== "issue" || channel !== "lan")
-      return;
+    if (!open || topTab !== "pair" || pairTab !== "issue") return;
     if (initialDirectCount.current === undefined) {
       initialDirectCount.current = directTrustedCount;
       return;
@@ -2541,48 +1824,9 @@ function AddDeviceModal({
       toast.success("新设备已完成局域网直连配对");
       initialDirectCount.current = directTrustedCount;
     }
-  }, [open, topTab, pairTab, channel, directTrustedCount]);
-
-  const hubDevCount = hubDevices.data?.length ?? 0;
-  useEffect(() => {
-    if (
-      !open ||
-      topTab !== "pair" ||
-      pairTab !== "issue" ||
-      channel !== "hub" ||
-      !canIssueHub ||
-      !hubDevices.data
-    )
-      return;
-    if (initialHubCount.current === undefined) {
-      initialHubCount.current = hubDevCount;
-      return;
-    }
-    if (hubDevCount > initialHubCount.current) {
-      toast.success("检测到新设备已完成配对");
-      initialHubCount.current = hubDevCount;
-    }
-  }, [
-    open,
-    topTab,
-    pairTab,
-    channel,
-    canIssueHub,
-    hubDevices.data,
-    hubDevCount,
-  ]);
-
-  const hubPin = hubTicket?.tlsPin || hubBinding?.tlsPin;
-  const hubLink =
-    hubTicket && hubBinding
-      ? deviceLink(hubBinding.origin, hubTicket.code, hubPin)
-      : "";
-  const cliCommand = hubBinding
-    ? `lever remote pair --hub ${hubBinding.origin}${hubPin ? ` --tls-pin ${hubPin}` : ""} --code-stdin --no-control --access admin --expose-all`
-    : "";
+  }, [open, topTab, pairTab, directTrustedCount]);
 
   const lanExpired = !!lanTicket && lanTicket.expires <= nowSec;
-  const hubExpired = !!hubTicket && hubTicket.expires <= nowSec;
 
   const copy = async (text: string, key: string) => {
     try {
@@ -2601,7 +1845,7 @@ function AddDeviceModal({
         <DialogHeader>
           <DialogTitle>添加或批准设备</DialogTitle>
           <DialogDescription>
-            通过 Lever Cloud 扫码或批准链接加入设备，也可使用局域网直连或 Hub
+            通过 Lever Cloud 扫码或批准链接加入设备，也可使用局域网直连或 SSH
             配对。
           </DialogDescription>
         </DialogHeader>
@@ -2622,7 +1866,7 @@ function AddDeviceModal({
             Lever Cloud
           </ToggleGroupItem>
           <ToggleGroupItem value="pair" className="flex-1">
-            局域网 / Hub 配对
+            局域网 / 直连配对
           </ToggleGroupItem>
         </ToggleGroup>
 
@@ -2652,7 +1896,7 @@ function AddDeviceModal({
                 展示本机配对码
               </ToggleGroupItem>
               <ToggleGroupItem value="join" className="flex-1">
-                连接其他设备或 Hub
+                连接其他设备
               </ToggleGroupItem>
             </ToggleGroup>
 
@@ -2665,323 +1909,92 @@ function AddDeviceModal({
                       连接 SSH 主机 / Devbox
                     </div>
                     <p className="mt-0.5 text-xs text-muted-foreground">
-                      免开端口、免 Hub，一键部署远端 Lever 并通过 SSH
-                      加密隧道接入。
+                      免开端口，一键部署远端 Lever 并通过 SSH 加密隧道接入。
                     </p>
                   </div>
                   <Button variant="outline" size="sm" onClick={onOpenSSH}>
                     立即连接
                   </Button>
                 </div>
-                <PairHubForm inline submitLabel="连接并配对" onPair={onPair} />
                 <div className="border-t border-border pt-3">
                   <DirectPeerJoinForm onPair={onPair} />
                 </div>
               </div>
             ) : (
-              <>
-                <ToggleGroup
-                  type="single"
-                  variant="segmented"
-                  size="sm"
-                  className="w-full"
-                  value={channel}
-                  onValueChange={(v) => {
-                    if (v === "lan" || v === "hub") {
-                      setErr("");
-                      setChannel(v);
-                    }
-                  }}
-                >
-                  <ToggleGroupItem value="lan" className="flex-1">
-                    <Wifi data-icon="inline-start" />
-                    局域网直连（免 Hub）
-                  </ToggleGroupItem>
-                  <ToggleGroupItem value="hub" className="flex-1">
-                    <Globe data-icon="inline-start" />经 Hub 配对
-                  </ToggleGroupItem>
-                </ToggleGroup>
-
-                {channel === "lan" ? (
-                  <div className="flex flex-col items-center gap-4 py-1">
-                    {err && (
-                      <p
-                        role="alert"
-                        className="w-full text-xs text-destructive"
-                      >
-                        {err}
-                      </p>
-                    )}
-                    {loading && !lanTicket ? (
-                      <div className="flex h-48 items-center justify-center text-xs text-muted-foreground">
-                        正在启动局域网加密服务并生成配对码…
-                      </div>
-                    ) : (
-                      lanTicket && (
-                        <>
-                          <div
-                            className={`rounded-xl border border-border bg-white p-3.5 shadow-xs ${
-                              lanExpired ? "opacity-40" : ""
-                            }`}
-                          >
-                            <QRCodeSVG
-                              value={lanTicket.link}
-                              size={172}
-                              marginSize={1}
-                            />
-                          </div>
-                          <div className="flex flex-col items-center gap-1 text-center">
-                            <div className="flex items-center gap-2">
-                              <span className="font-mono text-base font-semibold tracking-wider tabular-nums">
-                                {lanTicket.code}
-                              </span>
-                              <Badge
-                                variant={lanExpired ? "destructive" : "outline"}
-                                className="tabular-nums"
-                              >
-                                {lanExpired
-                                  ? "已过期，请刷新"
-                                  : `${new Date(
-                                      lanTicket.expires * 1000,
-                                    ).toLocaleTimeString()} 失效`}
-                              </Badge>
-                            </div>
-                            <p className="text-xs text-muted-foreground">
-                              手机或另一台电脑可扫码，或输入地址{" "}
-                              <code className="font-mono text-foreground">
-                                {lanTicket.lan}
-                              </code>{" "}
-                              与上方配对码直连
-                            </p>
-                          </div>
-                          <div className="flex w-full items-center gap-2">
-                            <Button
-                              className="flex-1"
-                              disabled={lanExpired}
-                              onClick={() =>
-                                void copy(lanTicket.link, "lan-link")
-                              }
-                            >
-                              {copiedKey === "lan-link" ? (
-                                <Check data-icon="inline-start" />
-                              ) : (
-                                <Copy data-icon="inline-start" />
-                              )}
-                              复制直连链接
-                            </Button>
-                            <Button
-                              variant="outline"
-                              disabled={loading}
-                              onClick={() => void generateLAN()}
-                            >
-                              <RefreshCw data-icon="inline-start" />
-                              刷新
-                            </Button>
-                          </div>
-                        </>
-                      )
-                    )}
-                  </div>
-                ) : !hubBinding ? (
-                  <div className="flex flex-col gap-3.5 py-1">
-                    <div className="rounded-xl border border-border bg-muted/35 p-3 text-xs leading-relaxed text-muted-foreground">
-                      本机尚未接入 Lever
-                      Hub。同网连接请切回左侧「局域网直连」；如需跨网远程访问，请先接入
-                      Hub：
-                    </div>
-                    <PairHubForm
-                      inline
-                      submitLabel="连接 Hub"
-                      onPair={onPair}
-                    />
-                  </div>
-                ) : hubBinding.role === "executor" ? (
-                  <div className="flex flex-col gap-3 py-1 text-xs leading-relaxed text-muted-foreground">
-                    <div className="rounded-xl border border-border bg-muted/35 p-3">
-                      本机以 <strong className="text-foreground">仅执行</strong>{" "}
-                      角色连接{" "}
-                      <code className="font-mono text-foreground">
-                        {hubBinding.origin}
-                      </code>
-                      ，请前往 Hub
-                      网页签发新设备配对码，或切换左侧「局域网直连」。
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <Button
-                        variant="outline"
-                        className="flex-1"
-                        onClick={() =>
-                          void copy(hubBinding.origin, "hub-origin")
-                        }
-                      >
-                        <Copy data-icon="inline-start" />
-                        复制 Hub 地址
-                      </Button>
-                      <Button onClick={() => setChannel("lan")}>
-                        改用局域网直连
-                      </Button>
-                    </div>
-                  </div>
-                ) : !hubBinding.online ? (
-                  <div className="flex flex-col gap-3 py-1 text-xs leading-relaxed text-muted-foreground">
-                    <div className="rounded-xl border border-border bg-muted/35 p-3">
-                      当前与{" "}
-                      <code className="font-mono text-foreground">
-                        {hubBinding.origin}
-                      </code>{" "}
-                      离线
-                      {hubBinding.error ? `（${hubBinding.error}）` : ""}
-                      。可先切回「局域网直连」扫码，或恢复网络后重试。
-                    </div>
-                    <div className="flex justify-end gap-2">
-                      <Button variant="outline" onClick={onRefreshStatus}>
-                        <RefreshCw data-icon="inline-start" />
-                        刷新状态
-                      </Button>
-                      <Button onClick={() => setChannel("lan")}>
-                        改用局域网直连
-                      </Button>
-                    </div>
+              <div className="flex flex-col items-center gap-4 py-1">
+                {err && (
+                  <p role="alert" className="w-full text-xs text-destructive">
+                    {err}
+                  </p>
+                )}
+                {loading && !lanTicket ? (
+                  <div className="flex h-48 items-center justify-center text-xs text-muted-foreground">
+                    正在启动局域网加密服务并生成配对码…
                   </div>
                 ) : (
-                  <>
-                    <ToggleGroup
-                      type="single"
-                      variant="segmented"
-                      size="sm"
-                      className="w-full"
-                      value={hubMode}
-                      onValueChange={(v) => {
-                        if (v === "mobile" || v === "desktop" || v === "cli")
-                          setHubMode(v);
-                      }}
-                    >
-                      <ToggleGroupItem value="mobile" className="flex-1">
-                        <Smartphone data-icon="inline-start" />
-                        手机 App
-                      </ToggleGroupItem>
-                      <ToggleGroupItem value="desktop" className="flex-1">
-                        <Laptop data-icon="inline-start" />
-                        另一台电脑
-                      </ToggleGroupItem>
-                      <ToggleGroupItem value="cli" className="flex-1">
-                        <Terminal data-icon="inline-start" />
-                        服务器 CLI
-                      </ToggleGroupItem>
-                    </ToggleGroup>
-
-                    {err && (
-                      <p role="alert" className="text-xs text-destructive">
-                        {err}
-                      </p>
-                    )}
-
-                    {loading && !hubTicket ? (
-                      <div className="flex h-48 items-center justify-center text-xs text-muted-foreground">
-                        正在生成 Hub 配对码…
+                  lanTicket && (
+                    <>
+                      <div
+                        className={`rounded-xl border border-border bg-white p-3.5 shadow-xs ${
+                          lanExpired ? "opacity-40" : ""
+                        }`}
+                      >
+                        <QRCodeSVG
+                          value={lanTicket.link}
+                          size={172}
+                          marginSize={1}
+                        />
                       </div>
-                    ) : (
-                      hubTicket && (
-                        <div className="flex flex-col items-center gap-4 py-1">
-                          {hubMode !== "cli" && (
-                            <div
-                              className={`rounded-xl border border-border bg-white p-3.5 shadow-xs ${
-                                hubExpired ? "opacity-40" : ""
-                              }`}
-                            >
-                              <QRCodeSVG
-                                value={hubLink}
-                                size={172}
-                                marginSize={1}
-                              />
-                            </div>
-                          )}
-
-                          <div className="flex w-full flex-col items-center gap-1 text-center">
-                            <div className="flex items-center gap-2">
-                              <span className="font-mono text-base font-semibold tracking-wider tabular-nums">
-                                {hubTicket.code}
-                              </span>
-                              <Badge
-                                variant={hubExpired ? "destructive" : "outline"}
-                                className="tabular-nums"
-                              >
-                                {hubExpired
-                                  ? "已过期，请刷新"
-                                  : `${new Date(
-                                      hubTicket.expires * 1000,
-                                    ).toLocaleTimeString()} 失效`}
-                              </Badge>
-                            </div>
-                            {hubMode === "cli" ? (
-                              <div className="mt-2 flex w-full flex-col gap-1.5 text-left">
-                                <p className="text-xs text-muted-foreground">
-                                  在目标服务器上执行以下命令，按提示粘贴上方一次性配对码（避免配对码留在终端历史）：
-                                </p>
-                                <pre className="overflow-x-auto rounded-lg border border-border bg-muted/60 p-3 font-mono text-xs leading-relaxed">
-                                  {cliCommand}
-                                </pre>
-                              </div>
-                            ) : (
-                              <p className="text-xs text-muted-foreground">
-                                {hubMode === "mobile"
-                                  ? "在手机 Lever 中扫码或输入 Hub 地址与配对码即可接入"
-                                  : "在另一台电脑「设置 → 远程与设备」中粘贴配对链接即可接入"}
-                              </p>
-                            )}
-                          </div>
-
-                          <div className="flex w-full flex-wrap items-center gap-2">
-                            <Button
-                              className="flex-1"
-                              disabled={hubExpired}
-                              onClick={() =>
-                                void copy(
-                                  hubMode === "cli" ? cliCommand : hubLink,
-                                  "hub-main",
-                                )
-                              }
-                            >
-                              {copiedKey === "hub-main" ? (
-                                <Check data-icon="inline-start" />
-                              ) : hubMode === "cli" ? (
-                                <Terminal data-icon="inline-start" />
-                              ) : (
-                                <Copy data-icon="inline-start" />
-                              )}
-                              {hubMode === "cli" ? "复制命令" : "复制配对链接"}
-                            </Button>
-                            {hubMode === "cli" && (
-                              <Button
-                                variant="outline"
-                                disabled={hubExpired}
-                                onClick={() =>
-                                  void copy(hubTicket.code, "hub-code")
-                                }
-                              >
-                                {copiedKey === "hub-code" ? (
-                                  <Check data-icon="inline-start" />
-                                ) : (
-                                  <Copy data-icon="inline-start" />
-                                )}
-                                复制配对码
-                              </Button>
-                            )}
-                            <Button
-                              variant="outline"
-                              disabled={loading}
-                              onClick={() => void generateHub(hubRole)}
-                            >
-                              <RefreshCw data-icon="inline-start" />
-                              刷新
-                            </Button>
-                          </div>
+                      <div className="flex flex-col items-center gap-1 text-center">
+                        <div className="flex items-center gap-2">
+                          <span className="font-mono text-base font-semibold tracking-wider tabular-nums">
+                            {lanTicket.code}
+                          </span>
+                          <Badge
+                            variant={lanExpired ? "destructive" : "outline"}
+                            className="tabular-nums"
+                          >
+                            {lanExpired
+                              ? "已过期，请刷新"
+                              : `${new Date(
+                                  lanTicket.expires * 1000,
+                                ).toLocaleTimeString()} 失效`}
+                          </Badge>
                         </div>
-                      )
-                    )}
-                  </>
+                        <p className="text-xs text-muted-foreground">
+                          手机或另一台电脑可扫码，或输入地址{" "}
+                          <code className="font-mono text-foreground">
+                            {lanTicket.lan}
+                          </code>{" "}
+                          与上方配对码直连
+                        </p>
+                      </div>
+                      <div className="flex w-full items-center gap-2">
+                        <Button
+                          className="flex-1"
+                          disabled={lanExpired}
+                          onClick={() => void copy(lanTicket.link, "lan-link")}
+                        >
+                          {copiedKey === "lan-link" ? (
+                            <Check data-icon="inline-start" />
+                          ) : (
+                            <Copy data-icon="inline-start" />
+                          )}
+                          复制直连链接
+                        </Button>
+                        <Button
+                          variant="outline"
+                          disabled={loading}
+                          onClick={() => void generateLAN()}
+                        >
+                          <RefreshCw data-icon="inline-start" />
+                          刷新
+                        </Button>
+                      </div>
+                    </>
+                  )
                 )}
-              </>
+              </div>
             )}
           </>
         )}
@@ -2994,18 +2007,15 @@ function DeviceManageDialog({
   device,
   ownDeviceId,
   cloudEndorsedSelf,
-  requireApproval,
   directScope,
   onClose,
   onInvalidate,
   onMutate,
   onCloudMutate,
-  onControl,
 }: {
   device: UnifiedDevice;
   ownDeviceId: string;
   cloudEndorsedSelf: boolean;
-  requireApproval: boolean;
   directScope?: SharedScope;
   onClose: () => void;
   onInvalidate: () => void;
@@ -3014,61 +2024,40 @@ function DeviceManageDialog({
     payload: Record<string, unknown>,
     onDone?: () => void,
   ) => void;
-  onControl: (path: string, method?: string, body?: unknown) => Promise<void>;
 }) {
   const [nameDraft, setNameDraft] = useState(device.name);
   const [savingName, setSavingName] = useState(false);
   const [drainingBusy, setDrainingBusy] = useState(false);
   const [confirmRemove, setConfirmRemove] = useState(false);
   const [removing, setRemoving] = useState(false);
+  const [webEndorseMode, setWebEndorseMode] = useState<
+    "temporary" | "persistent"
+  >("temporary");
 
   const isHost = device.role === "workstation" || device.role === "executor";
+  const isWebDevice =
+    device.platform === "web" || device.platform === "web_ephemeral";
   const displayId = device.isSelf ? ownDeviceId || device.id : device.id;
 
   const canRenameCloud = device.viaCloud;
-  const canRenameHub =
-    device.viaHub &&
-    device.hubCanControl &&
-    device.hubOnline &&
-    !device.revoked;
   const canRenameDirect =
-    !device.viaHub &&
     !device.viaCloud &&
     device.viaDirectController &&
     !device.isSelf &&
     !!directScope;
-  const canRename = canRenameCloud || canRenameHub || canRenameDirect;
+  const canRename = canRenameCloud || canRenameDirect;
 
-  const canToggleHubApproval =
-    !device.isSelf &&
-    device.viaHub &&
-    device.hubCanExecute &&
-    requireApproval &&
-    device.role !== "executor" &&
-    !!device.hubScope;
-
-  const canToggleDrainingCloud = device.viaCloud && isHost;
-  const canToggleDrainingHub =
-    device.viaHub &&
-    device.hubCanControl &&
-    device.hubOnline &&
-    isHost &&
-    !device.revoked;
-  const canToggleDraining = canToggleDrainingCloud || canToggleDrainingHub;
+  const canToggleDraining = device.viaCloud && isHost;
 
   const canEndorseCloud =
     device.viaCloud && !device.cloudEndorsed && cloudEndorsedSelf;
 
   const canRemove =
     !device.isSelf &&
-    (device.viaCloud ||
-      (device.viaHub && device.hubCanControl && device.hubOnline) ||
-      device.viaDirectPeer ||
-      device.viaDirectController);
+    (device.viaCloud || device.viaDirectPeer || device.viaDirectController);
 
   const channelSummary = [
     device.viaCloud ? "Lever Cloud" : null,
-    device.viaHub ? "Lever Hub" : null,
     device.viaSSH ? "SSH 直连" : null,
     !device.viaSSH && (device.viaDirectController || device.viaDirectPeer)
       ? "局域网直连"
@@ -3195,13 +2184,6 @@ function DeviceManageDialog({
                           },
                         });
                       }
-                      if (canRenameHub && device.hubScope) {
-                        await onControl(
-                          `/api/spaces/${device.hubScope.spaceId}/devices/${device.id}`,
-                          "PATCH",
-                          { name: nextName },
-                        );
-                      }
                       onInvalidate();
                       toast.success("已更新设备名称");
                       onClose();
@@ -3242,57 +2224,60 @@ function DeviceManageDialog({
           </div>
 
           {canEndorseCloud && (
-            <div className="flex items-center justify-between gap-3 rounded-xl border border-[color-mix(in_srgb,var(--status-attention)_28%,transparent)] bg-[color-mix(in_srgb,var(--status-attention)_10%,transparent)] p-3.5">
-              <div className="flex flex-col gap-0.5">
-                <span className="text-[13px] font-medium">等待端到端背书</span>
-                <p className="text-xs text-muted-foreground">
-                  签发背书后该设备即可安全接入云端中继。
-                </p>
-              </div>
-              <Button
-                size="sm"
-                onClick={() =>
-                  onCloudMutate(
-                    {
-                      action: "cloud_endorse",
-                      cloud: { targetDeviceId: device.id },
-                    },
-                    () => onClose(),
-                  )
-                }
-              >
-                <ShieldCheck data-icon="inline-start" />
-                批准背书
-              </Button>
-            </div>
-          )}
-
-          {canToggleHubApproval && (
-            <div className="flex items-center justify-between gap-3 rounded-xl border border-[var(--surface-border)] bg-[var(--panel-background)] p-3.5">
-              <div className="flex flex-col gap-0.5">
-                <div className="flex items-center gap-1.5 text-[13px] font-medium">
-                  <ShieldCheck className="size-4 text-muted-foreground" />
-                  允许访问本机
+            <div className="flex flex-col gap-3 rounded-xl border border-[color-mix(in_srgb,var(--status-attention)_28%,transparent)] bg-[color-mix(in_srgb,var(--status-attention)_10%,transparent)] p-3.5">
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex flex-col gap-0.5">
+                  <span className="text-[13px] font-medium">
+                    等待端到端背书
+                  </span>
+                  <p className="text-xs text-muted-foreground">
+                    {isWebDevice
+                      ? "选择网页登录期限后签发背书，期间随时可在设备列表中撤销。"
+                      : "签发背书后该设备即可安全接入云端中继。"}
+                  </p>
                 </div>
-                <p className="text-xs text-muted-foreground">
-                  允许此设备访问本机已开放的 Agent 与工作区。
-                </p>
+                <Button
+                  size="sm"
+                  onClick={() =>
+                    onCloudMutate(
+                      {
+                        action: "cloud_endorse",
+                        cloud: {
+                          targetDeviceId: device.id,
+                          ...(isWebDevice && webEndorseMode === "persistent"
+                            ? { persistent: true }
+                            : {}),
+                        },
+                      },
+                      () => onClose(),
+                    )
+                  }
+                >
+                  <ShieldCheck data-icon="inline-start" />
+                  批准背书
+                </Button>
               </div>
-              <Switch
-                aria-label="允许访问本机"
-                checked={device.hubTrusted}
-                disabled={!device.hubOnline && !device.hubTrusted}
-                onCheckedChange={(enabled) =>
-                  onMutate(
-                    {
-                      action: enabled ? "trust" : "untrust",
-                      scope: device.hubScope,
-                      controllerId: device.id,
-                    },
-                    () => onClose(),
-                  )
-                }
-              />
+              {isWebDevice && (
+                <ToggleGroup
+                  type="single"
+                  variant="segmented"
+                  size="sm"
+                  className="w-full"
+                  value={webEndorseMode}
+                  onValueChange={(v) => {
+                    if (v === "temporary" || v === "persistent") {
+                      setWebEndorseMode(v);
+                    }
+                  }}
+                >
+                  <ToggleGroupItem value="temporary" className="flex-1">
+                    临时（7 天）
+                  </ToggleGroupItem>
+                  <ToggleGroupItem value="persistent" className="flex-1">
+                    长期（本人电脑）
+                  </ToggleGroupItem>
+                </ToggleGroup>
+              )}
             </div>
           )}
 
@@ -3313,19 +2298,10 @@ function DeviceManageDialog({
                 onCheckedChange={async (draining) => {
                   setDrainingBusy(true);
                   try {
-                    if (canToggleDrainingCloud) {
-                      await api("/remote", {
-                        action: "cloud_update_device",
-                        cloud: { targetDeviceId: device.id, draining },
-                      });
-                    }
-                    if (canToggleDrainingHub && device.hubScope) {
-                      await onControl(
-                        `/api/spaces/${device.hubScope.spaceId}/devices/${device.id}`,
-                        "PATCH",
-                        { draining },
-                      );
-                    }
+                    await api("/remote", {
+                      action: "cloud_update_device",
+                      cloud: { targetDeviceId: device.id, draining },
+                    });
                     onInvalidate();
                     toast.success(draining ? "已暂停接单" : "已恢复接单");
                     onClose();
@@ -3353,9 +2329,7 @@ function DeviceManageDialog({
                       ? "断开 SSH 主机"
                       : device.viaCloud
                         ? "吊销 / 移除设备"
-                        : device.viaHub
-                          ? "撤销设备配对"
-                          : "解除直连配对"}
+                        : "解除直连配对"}
                   </Button>
                   <Button variant="outline" size="sm" onClick={onClose}>
                     完成
@@ -3386,17 +2360,6 @@ function DeviceManageDialog({
                               action: "cloud_revoke_device",
                               cloud: { targetDeviceId: device.id },
                             });
-                          }
-                          if (
-                            device.viaHub &&
-                            device.hubCanControl &&
-                            device.hubOnline &&
-                            device.hubScope
-                          ) {
-                            await onControl(
-                              `/api/spaces/${device.hubScope.spaceId}/devices/${device.id}`,
-                              "DELETE",
-                            );
                           }
                           if (device.viaDirectPeer) {
                             await api("/remote", {

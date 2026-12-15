@@ -83,7 +83,7 @@
 
 - **Works（笔记与看板）**：用块**笔记**记录想法（支持内嵌待办、Markdown 原地编辑与 Drawnix 画板），在 **Board** 看板统一管理，并自动同步 **GitHub Issue / PR** 与 **Lark Todos** 一键派发。
 - **自动化**：按定时计划、**IMAP 邮件**或自定义 **Webhook** 主动触发 Agent，结果自动进入新 Topic、原 Chat 或看板工作项。
-- **消息渠道与多设备协同**：支持通过 **Lark Bot** 与 **Larkx** 在飞书直接调用 Agent，也可将 **Android**、**iOS** 或另一台电脑经局域网或自托管 **Hub** 配对，离开工位也能随时跟进进度、审批请求与继续对话。
+- **消息渠道与多设备协同**：支持通过 **Lark Bot** 与 **Larkx** 在飞书直接调用 Agent，也可将 **Android**、**iOS** 或另一台电脑经局域网直连、**Lever Cloud** 或自建**零知识盲中继（`lever-relay`）**配对，离开工位也能随时跟进进度、审批请求与继续对话。
 
 ## 快速开始
 
@@ -106,8 +106,8 @@
 | :--- | :--- | :--- |
 | **macOS（Apple Silicon）** | `lever-<version>-macos-arm64.dmg` | 打开 DMG，将 **Lever** 拖入「应用程序」。 |
 | **Windows（x64）** | `lever-<version>-windows-amd64-setup.exe` | 运行安装程序。安装器未签名，可能出现 SmartScreen 提示。 |
-| **Android** | `lever-mobile-<version>-android.apk` | 安装 APK 后，通过局域网或自托管 Hub 与电脑配对。 |
-| **自托管 Hub（Linux）** | `lever-hub-<version>-linux-<arch>.tar.gz` + `lever-hub-deploy-<version>.tar.gz` | 按服务器架构选择 `amd64` 或 `arm64`，参考 [Hub 部署说明](deploy/hub/README.md)。 |
+| **Android** | `lever-mobile-<version>-android.apk` | 安装 APK 后，通过局域网直连、Lever Cloud 或自建独立盲中继（Relay）与电脑配对。 |
+| **自托管盲中继（Linux）** | `lever-relay-<version>-linux-<arch>.tar.gz` + `lever-relay-deploy-<version>.tar.gz` | 按服务器架构选择 `amd64` 或 `arm64`（含零知识盲中继、内置 Cloud Web 工作台与可选 `lever-node`），参考 [Relay 部署说明](deploy/relay/README.md)。 |
 
 > [!TIP]
 > macOS 与 Windows 桌面端支持在 **设置 → 更新** 中基于 GitHub Releases 检查并自动更新。每次发布均附带 `SHA256SUMS` 供校验文件完整性。
@@ -151,8 +151,8 @@ Lever 直接编排本机已安装的 CLI 与 ACP 服务，沿用你原有的登�
 ## 更多文档与许可证
 
 - [插件说明](docs/plugins.md) — 插件清单（`lever-plugin.json`）、运行时、来源与消息渠道
-- [移动端说明](mobile/README.md) — 局域网直连、Hub 接入与 iOS / Android 说明
-- [Hub 部署说明](deploy/hub/README.md) — 自托管 Lever Hub、多设备远程协作与推送配置
+- [移动端说明](mobile/README.md) — 局域网直连、Lever Cloud、独立盲中继与 iOS / Android 说明
+- [Relay 部署说明](deploy/relay/README.md) — 自建零知识盲中继、Cloud Web 工作台、无界面执行节点与推送转发
 - [更新日志](CHANGELOG.md) — 版本发布记录与主要变更
 
 本项目采用 [Apache License 2.0](LICENCE) 开源。

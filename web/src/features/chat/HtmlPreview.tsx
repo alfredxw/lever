@@ -605,7 +605,7 @@ export function HtmlPreviewPanel({
   );
 }
 
-export function StandaloneHtmlPreview({ hub = false }: { hub?: boolean } = {}) {
+export function StandaloneHtmlPreview() {
   const { t } = useTranslation();
   const [href, setHref] = useState(() => location.href);
   const [revision, setRevision] = useState(0);
@@ -632,7 +632,7 @@ export function StandaloneHtmlPreview({ hub = false }: { hub?: boolean } = {}) {
             (file.error instanceof APIError && file.error.status === 404)
               ? t("chat.htmlPreviewUnavailable")
               : file.error instanceof APIError && file.error.status === 401
-                ? t(hub ? "chat.htmlPreviewHubAuthHint" : "chat.htmlPreviewPairHint")
+                ? t("chat.htmlPreviewPairHint")
                 : file.error
           }
           retry={preview ? () => void file.refetch() : undefined}

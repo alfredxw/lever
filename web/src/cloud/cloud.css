@@ -1,0 +1,31 @@
+/* Lever Cloud Web — Shell/navigation styles; workbench inherits Lever Desktop styles verbatim */
+
+/* Primary navigation wordmark on Cloud Web (matches Desktop fullscreen wordmark) */
+.hub-workbench-shell .navigation-drag-area {
+  display: flex;
+  align-items: center;
+  height: 36px;
+  margin-bottom: 4px;
+  padding-inline: 10px;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.hub-workbench-shell .navigation-wordmark {
+  display: block;
+  font-size: 20px;
+  user-select: none;
+  white-space: nowrap;
+}
+
+@container primary-navigation (max-width: 5rem) {
+  .hub-workbench-shell .navigation-drag-area {
+    display: none;
+  }
+}
+
+@media (max-width: 760px) {
+  .hub-workbench-shell .navigation-drag-area {
+    display: none;
+  }
+}

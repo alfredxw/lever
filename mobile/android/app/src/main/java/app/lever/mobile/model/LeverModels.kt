@@ -126,7 +126,6 @@ data class PeerNodeInfo(
     val supportsModelRefresh: Boolean get() = supportsChat && "model_refresh_v1" in features
     val supportsWorks: Boolean get() = supportsChat && "works_v1" in features
     val supportsAutomations: Boolean get() = supportsChat && "automations_v1" in features
-    val supportsMailbox: Boolean get() = supportsChat && "mailbox_v1" in features
     val supportsHostFiles: Boolean get() = "host_files_v1" in features
 }
 
@@ -1686,11 +1685,10 @@ data class PushPreferencesRequest(
 @Immutable
 @Serializable
 data class PushTargets(
-    val hub: Boolean = false,
     val cloud: Boolean = false,
     val directHostIds: List<String> = emptyList(),
 ) {
-    val anyAvailable: Boolean get() = hub || cloud || directHostIds.isNotEmpty()
+    val anyAvailable: Boolean get() = cloud || directHostIds.isNotEmpty()
 }
 
 @Immutable
@@ -1761,19 +1759,58 @@ data class CloudOAuthCallbackEvent(
 
 @Immutable
 @Serializable
+data class CloudAccountAvatar(
+    val kind: String = "monogram",
+    val color: String = "",
+    val value: String = "",
+)
+
+@Immutable
+@Serializable
+data class CloudSessionInfo(
+    val id: String = "",
+    val deviceId: String = "",
+    val deviceName: String = "",
+    val devicePlatform: String = "",
+    val deviceRole: String = "",
+    val userAgent: String = "",
+    val accessExpiresAt: String = "",
+    val refreshExpiresAt: String = "",
+    val ephemeral: Boolean = false,
+    val maxExpiresAt: String = "",
+    val createdAt: String = "",
+    val current: Boolean = false,
+)
+
+@Immutable
+@Serializable
+data class CloudReauthStartResponse(
+    val challengeId: String = "",
+    val email: String = "",
+    val expiresIn: Int = 0,
+)
+
+@Immutable
+@Serializable
 data class CloudStatusResponse(
     val enabled: Boolean = false,
     val signedIn: Boolean = false,
     val controlPlaneUrl: String = "",
     val email: String = "",
+    val displayName: String = "",
+    val avatar: CloudAccountAvatar? = null,
+    val createdAt: String = "",
     val accountId: String = "",
     val deviceId: String = "",
     val registered: Boolean = false,
     val isRoot: Boolean = false,
     val endorsed: Boolean = false,
+    val freshPrimaryAuth: Boolean = false,
+    val ephemeral: Boolean = false,
     val entitlements: CloudEntitlements? = null,
     val devices: List<CloudDeviceView> = emptyList(),
     val identities: List<CloudAuthIdentity> = emptyList(),
+    val sessions: List<CloudSessionInfo> = emptyList(),
 )
 
 @Immutable

@@ -497,8 +497,8 @@ export async function peerApi<T>(
 ): Promise<T> {
   const cache = cacheFor(queryClient, peer.nodeId);
   const { cachedRuns, cachedSessions, knownChatAgents } = cache;
-  // Already explicitly node-scoped or hub-scoped (e.g. NodeAgentForm, Hub APIs).
-  if (path.startsWith("/nodes/") || path.startsWith("/spaces/")) {
+  // Already explicitly node-scoped (e.g. NodeAgentForm).
+  if (path.startsWith("/nodes/")) {
     return rawRequest<T>(path, body, method, signal);
   }
 
@@ -901,41 +901,19 @@ export async function peerApi<T>(
     return res;
   }
 
-  // 8-9. Cleared (also mirrored to Hub space when connected via Hub) / Typing
+  // 8-9. Cleared / Typing
   if (httpMethod === "POST" && pathname === "/sessions/cleared") {
     const items =
       body && typeof body === "object" && "items" in body
         ? (body as { items: unknown[] }).items
         : [];
-    if (!items.length) return true as T;
-    const tasks: Promise<unknown>[] = [];
-    if (peer.node.online) {
-      tasks.push(
-        rawRequest(
-          nodeSubPath(peer.nodeId, "/sessions/cleared"),
-          { items },
-          "POST",
-          signal,
-        ),
-      );
-    }
-    // Cloud Web uses spaceId === nodeId purely for per-host realtime pool
-    // isolation and has no Hub /spaces API origin.
-    if (peer.spaceId && peer.spaceId !== peer.nodeId) {
-      tasks.push(
-        rawRequest(
-          `/spaces/${encodeURIComponent(peer.spaceId)}/cleared`,
-          { deviceId: peer.nodeId, items },
-          "POST",
-          signal,
-        ),
-      );
-    }
-    if (!tasks.length) return true as T;
-    const results = await Promise.allSettled(tasks);
-    if (results.every((r) => r.status === "rejected")) {
-      throw (results[0] as PromiseRejectedResult).reason;
-    }
+    if (!items.length || !peer.node.online) return true as T;
+    await rawRequest(
+      nodeSubPath(peer.nodeId, "/sessions/cleared"),
+      { items },
+      "POST",
+      signal,
+    );
     return true as T;
   }
   if (httpMethod === "POST" && /^\/sessions\/[^/]+\/typing$/.test(pathname)) {

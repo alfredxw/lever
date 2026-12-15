@@ -114,6 +114,47 @@ function fallbackCopy(kind, locale) {
   return zh ? "有新消息或待处理请求" : "New Lever notification";
 }
 
+function buildNotificationTarget(opened) {
+  if (!opened || typeof opened !== "object") return null;
+  const clean = (v) => (typeof v === "string" && v.trim() ? v.trim() : "");
+  const hostId = clean(opened.deviceId);
+  const agentId = clean(opened.agentId);
+  const chatId = clean(opened.chatId);
+  const topicId = clean(opened.sessionId);
+  const runId = clean(opened.runId);
+  const requestId = clean(opened.requestId);
+  if (!hostId && !agentId && !chatId && !topicId && !runId && !requestId) {
+    return null;
+  }
+  const target = {};
+  if (hostId) target.hostId = hostId;
+  if (agentId) target.agentId = agentId;
+  if (chatId) target.chatId = chatId;
+  if (topicId) target.topicId = topicId;
+  if (runId) target.runId = runId;
+  if (requestId) target.requestId = requestId;
+  return target;
+}
+
+function buildNotificationUrl(target, fallbackUrl) {
+  if (!target) return fallbackUrl || "/";
+  const params = new URLSearchParams();
+  if (target.hostId) params.set("host", target.hostId);
+  if (target.agentId) params.set("agent", target.agentId);
+  if (target.chatId) params.set("chat", target.chatId);
+  if (target.topicId) params.set("topic", target.topicId);
+  if (target.runId) params.set("run", target.runId);
+  if (target.requestId) params.set("request", target.requestId);
+  const qs = params.toString();
+  if (!qs) return fallbackUrl || "/";
+  try {
+    const scope = (self.registration && self.registration.scope) || "/";
+    return new URL(`#/agents?${qs}`, scope).href;
+  } catch {
+    return `/#/agents?${qs}`;
+  }
+}
+
 self.addEventListener("push", (event) => {
   event.waitUntil(
     (async () => {
@@ -123,6 +164,7 @@ self.addEventListener("push", (event) => {
         tag: "lever",
         url: "/",
         kind: "",
+        target: null,
       };
       if (event.data) {
         try {
@@ -145,6 +187,11 @@ self.addEventListener("push", (event) => {
                   bodyParts.join(" · ") ||
                   fallbackCopy(opened.kind || parsed.kind, parsed.locale);
                 payload.kind = opened.kind || parsed.kind || "";
+                const target = buildNotificationTarget(opened);
+                if (target) {
+                  payload.target = target;
+                  payload.url = buildNotificationUrl(target, payload.url);
+                }
               } else {
                 payload.title = "Lever";
                 payload.body = fallbackCopy(parsed.kind, parsed.locale);
@@ -161,7 +208,7 @@ self.addEventListener("push", (event) => {
       await self.registration.showNotification(payload.title || "Lever", {
         body: payload.body || "",
         tag: payload.tag || undefined,
-        data: { url: payload.url || "/" },
+        data: { url: payload.url || "/", target: payload.target || null },
         requireInteraction: payload.kind === "request",
       });
     })(),
@@ -170,19 +217,36 @@ self.addEventListener("push", (event) => {
 
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
-  const targetUrl =
-    (event.notification.data && event.notification.data.url) || "/";
+  const data = event.notification.data || {};
+  const targetUrl = data.url || "/";
+  const target = data.target || null;
   event.waitUntil(
     self.clients
       .matchAll({ type: "window", includeUncontrolled: true })
       .then(async (clients) => {
-        for (const client of clients) {
-          if ("focus" in client) {
-            if (targetUrl && targetUrl !== "/" && "navigate" in client) {
-              await client.navigate(targetUrl).catch(() => {});
-            }
-            return client.focus();
+        const sameOriginClient = clients.find((client) => {
+          try {
+            return new URL(client.url).origin === self.location.origin;
+          } catch {
+            return false;
           }
+        });
+        const client = sameOriginClient || clients[0];
+        if (client && "focus" in client) {
+          if (target || (targetUrl && targetUrl !== "/")) {
+            try {
+              client.postMessage({
+                type: "lever:push-navigate",
+                url: targetUrl,
+                target,
+              });
+            } catch {
+              if (targetUrl && targetUrl !== "/" && "navigate" in client) {
+                await client.navigate(targetUrl).catch(() => {});
+              }
+            }
+          }
+          return client.focus();
         }
         return self.clients.openWindow(targetUrl);
       }),

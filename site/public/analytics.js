@@ -29,7 +29,7 @@
     "macos_arm64",
     "windows_x64",
     "android_apk",
-    "hub_deploy",
+    "relay_deploy",
     "checksums",
     "quick_start",
     "install",

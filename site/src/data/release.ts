@@ -15,9 +15,9 @@ export interface ReleaseInfo {
     macosArm64: { filename: string; url: string };
     windowsX64: { filename: string; url: string };
     androidApk: { filename: string; url: string };
-    hubAmd64: { filename: string; url: string };
-    hubArm64: { filename: string; url: string };
-    hubDeploy: { filename: string; url: string };
+    relayAmd64: { filename: string; url: string };
+    relayArm64: { filename: string; url: string };
+    relayDeploy: { filename: string; url: string };
     checksums: { filename: string; url: string };
   };
 }
@@ -57,9 +57,9 @@ export function getReleaseInfo(): ReleaseInfo {
   const macosFile = `lever-${version}-macos-arm64.dmg`;
   const windowsFile = `lever-${version}-windows-amd64-setup.exe`;
   const androidFile = `lever-mobile-${version}-android.apk`;
-  const hubAmd64File = `lever-hub-${version}-linux-amd64.tar.gz`;
-  const hubArm64File = `lever-hub-${version}-linux-arm64.tar.gz`;
-  const hubDeployFile = `lever-hub-deploy-${version}.tar.gz`;
+  const relayAmd64File = `lever-relay-${version}-linux-amd64.tar.gz`;
+  const relayArm64File = `lever-relay-${version}-linux-arm64.tar.gz`;
+  const relayDeployFile = `lever-relay-deploy-${version}.tar.gz`;
 
   return {
     version,
@@ -75,9 +75,9 @@ export function getReleaseInfo(): ReleaseInfo {
       macosArm64: { filename: macosFile, url: `${dlBase}/${macosFile}` },
       windowsX64: { filename: windowsFile, url: `${dlBase}/${windowsFile}` },
       androidApk: { filename: androidFile, url: `${dlBase}/${androidFile}` },
-      hubAmd64: { filename: hubAmd64File, url: `${dlBase}/${hubAmd64File}` },
-      hubArm64: { filename: hubArm64File, url: `${dlBase}/${hubArm64File}` },
-      hubDeploy: { filename: hubDeployFile, url: `${dlBase}/${hubDeployFile}` },
+      relayAmd64: { filename: relayAmd64File, url: `${dlBase}/${relayAmd64File}` },
+      relayArm64: { filename: relayArm64File, url: `${dlBase}/${relayArm64File}` },
+      relayDeploy: { filename: relayDeployFile, url: `${dlBase}/${relayDeployFile}` },
       checksums: { filename: "SHA256SUMS", url: `${dlBase}/SHA256SUMS` },
     },
   };

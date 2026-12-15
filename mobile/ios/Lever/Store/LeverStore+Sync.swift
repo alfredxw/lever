@@ -72,7 +72,6 @@ extension LeverStore {
             // instead of waiting through a 5-step serial waterfall.
             if !hasPendingWrites, let sPath = cachedSpacePath, !cachedHosts.isEmpty {
                 let cachedHostIDs = Set(cachedHosts.map(\.id))
-                let isDirect = isDirectMode
                 let snapshotActiveAgentKey = activeAgentTopicsKey
                 let snapshotActiveChatKey = activeChatKey
                 let snapshotActiveTopicId = activeTopicId
@@ -93,8 +92,6 @@ extension LeverStore {
                         return .failure(error)
                     }
                 }()
-                async let readReq: [String: [String: Int64]]? = isDirect ? nil : (try? bridge.request("GET", path: "\(sPath)/read"))
-                async let clearedReq: [String: [String: Int64]]? = isDirect ? nil : (try? bridge.request("GET", path: "\(sPath)/cleared"))
                 async let indexSummary = syncHostIndices(cachedHosts, spacePath: sPath, revision: revision)
                 async let activeRefreshDone: Void = refreshActiveConversation(
                     spacePath: sPath,
@@ -122,8 +119,8 @@ extension LeverStore {
                     devicesError = err
                 }
 
-                let (meRes, cursors, cleared, initialIndex, _) = await (
-                    meResult, readReq, clearedReq, indexSummary, activeRefreshDone
+                let (meRes, initialIndex, _) = await (
+                    meResult, indexSummary, activeRefreshDone
                 )
                 guard revision == workspaceRevision else { return }
 
@@ -150,19 +147,6 @@ extension LeverStore {
 
                 if let devicesError, !anyHostSucceeded {
                     throw devicesError
-                }
-
-                if !isDirect {
-                    if let cursors, hubReadCursors != cursors {
-                        hubReadCursors = cursors
-                        db.saveKV(cursors, forKey: "hub_read_cursors")
-                        projectionsDirty = true
-                    }
-                    if let cleared, hubClearedCursors != cleared {
-                        hubClearedCursors = cleared
-                        db.saveKV(cleared, forKey: "hub_cleared_cursors")
-                        projectionsDirty = true
-                    }
                 }
 
                 // Sync any newly paired hosts, space changes, or hosts whose initial parallel
@@ -266,23 +250,6 @@ extension LeverStore {
                 guard revision == workspaceRevision else { return }
             }
             scheduleDurableOutboxDrain()
-
-            if !isDirectMode {
-                async let readReq: [String: [String: Int64]]? = try? bridge.request("GET", path: "\(sPath)/read")
-                async let clearedReq: [String: [String: Int64]]? = try? bridge.request("GET", path: "\(sPath)/cleared")
-                let (cursors, cleared) = await (readReq, clearedReq)
-                guard revision == workspaceRevision else { return }
-                if let cursors, hubReadCursors != cursors {
-                    hubReadCursors = cursors
-                    db.saveKV(cursors, forKey: "hub_read_cursors")
-                    projectionsDirty = true
-                }
-                if let cleared, hubClearedCursors != cleared {
-                    hubClearedCursors = cleared
-                    db.saveKV(cleared, forKey: "hub_cleared_cursors")
-                    projectionsDirty = true
-                }
-            }
 
             let targetHosts = hostDevices.filter { !$0.revoked }
             let snapAgentKey = activeAgentTopicsKey
@@ -1942,7 +1909,8 @@ extension LeverStore {
             if chatLoadErrorByKey[key] != nil {
                 chatLoadErrorByKey.removeValue(forKey: key)
             }
-            let nextStream = (parsed.isPrivate || isDirectMode || isDirectPeer(parsed.deviceId)) ? "lan" : "hub"
+            let hostRoute = hostDevices.first(where: { $0.id == parsed.deviceId })?.route?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let nextStream = (hostRoute == "relay" && !parsed.isPrivate) ? "relay" : "lan"
             if chatRouteStreamByKey[key] != nextStream {
                 chatRouteStreamByKey[key] = nextStream
             }
@@ -3480,8 +3448,6 @@ extension LeverStore {
         composerDrafts = snap.composerDrafts
         account = snap.account
         devices = snap.devices
-        hubReadCursors = snap.hubReadCursors
-        hubClearedCursors = snap.hubClearedCursors
         indexByDevice = snap.indexByDevice
         outboxPendingCount = snap.outboxPendingCount
         invalidateAllProjections()
@@ -3630,7 +3596,6 @@ extension LeverStore {
             return false
         }
         let topicId = (notice.sessionId?.isEmpty == false) ? notice.sessionId : nil
-        let targetSpace = !notice.spaceId.isEmpty ? "/api/spaces/\(notice.spaceId)" : spacePath
         recordPushCompletionHint(from: notice)
 
         let alreadyFresh = LeverPushPrefetchStore.hasFreshTarget(
@@ -3666,7 +3631,7 @@ extension LeverStore {
             awaitPersistence: false
         )
 
-        guard let sPath = targetSpace, isPaired, revision == workspaceRevision else { return false }
+        guard isPaired, revision == workspaceRevision else { return false }
         await bridge.prepareReconnect(forceRestart: false)
         guard isPaired, revision == workspaceRevision else { return false }
 
@@ -3674,7 +3639,7 @@ extension LeverStore {
             guard let self else { return nil }
             return try? await self.ownerHistory(
                 device: notice.deviceId,
-                space: sPath,
+                space: "/api",
                 chat: chatId,
                 topic: topicId
             )
@@ -3845,15 +3810,20 @@ extension LeverStore {
 
         let expectedHub = coreStatus.hubId
         let expectedSpace = coreStatus.spaceId
+        let directPeerSet = Set(coreStatus.directPeerIds ?? [])
         var addedAny = false
         var touchedDevices = Set<String>()
         let now = Date()
 
         for receipt in receipts {
-            if let expectedHub, !expectedHub.isEmpty, receipt.hubId != expectedHub {
-                continue
-            }
-            if let expectedSpace, !expectedSpace.isEmpty, receipt.spaceId != expectedSpace {
+            let isDirectReceipt = receipt.hubId == receipt.deviceId && receipt.spaceId == receipt.deviceId
+            let matchesDirect = isDirectReceipt && (
+                directPeerSet.contains(receipt.deviceId) ||
+                (expectedHub == receipt.hubId && expectedSpace == receipt.spaceId)
+            )
+            let matchesPrimary = (expectedHub == nil || expectedHub?.isEmpty == true || receipt.hubId == expectedHub) &&
+                (expectedSpace == nil || expectedSpace?.isEmpty == true || receipt.spaceId == expectedSpace)
+            if !matchesDirect && !matchesPrimary {
                 continue
             }
             if devices.contains(where: { $0.id == receipt.deviceId && $0.revoked }) {
@@ -4542,12 +4512,6 @@ extension LeverStore {
     private func applyReadSequenceInPlace(deviceId: String, sessionId: String, readSequence: Int64) {
         guard !deviceId.isEmpty, !sessionId.isEmpty, readSequence > 0 else { return }
         var changed = false
-        let currentHub = hubReadCursors[deviceId]?[sessionId] ?? 0
-        if readSequence > currentHub {
-            hubReadCursors[deviceId, default: [:]][sessionId] = readSequence
-            db.saveKV(hubReadCursors, forKey: "hub_read_cursors")
-            changed = true
-        }
         if var records = indexByDevice[deviceId],
            let idx = records.firstIndex(where: { $0.kind == "session" && $0.id == sessionId }),
            (records[idx].readSequence ?? 0) < readSequence {
@@ -4566,7 +4530,6 @@ extension LeverStore {
         let key = "\(deviceId):\(sessionId)"
         var changed = false
         var localChanged = false
-        var hubChanged = false
 
         if clearedSequence > 0 {
             var recordedCleared: Int64?
@@ -4607,14 +4570,6 @@ extension LeverStore {
                 if localClearedRestoreBase.removeValue(forKey: key) != nil {
                     localChanged = true
                 }
-                if var hubMap = hubClearedCursors[deviceId], hubMap.removeValue(forKey: sessionId) != nil {
-                    if hubMap.isEmpty {
-                        hubClearedCursors.removeValue(forKey: deviceId)
-                    } else {
-                        hubClearedCursors[deviceId] = hubMap
-                    }
-                    hubChanged = true
-                }
             }
             if var records = indexByDevice[deviceId],
                let idx = records.firstIndex(where: { $0.kind == "session" && $0.id == sessionId }),
@@ -4629,10 +4584,6 @@ extension LeverStore {
         if localChanged {
             db.saveKV(localClearedCursors, forKey: "cleared_cursors")
             db.saveKV(localClearedRestoreBase, forKey: "cleared_restore_base")
-            changed = true
-        }
-        if hubChanged {
-            db.saveKV(hubClearedCursors, forKey: "hub_cleared_cursors")
             changed = true
         }
         if changed {

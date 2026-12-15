@@ -101,17 +101,12 @@ func (h *Host) peerDelegationCall(ctx context.Context, scope model.SharedScope, 
 			return false, nil
 		}
 	}
-	// Wake directory polling and fall back to Hub's peer proxy when the node
-	// directory or initial LAN probe has not caught up yet.
+	// Wake directory polling when the node directory or initial probe has not caught up yet.
 	select {
 	case h.nodesChanged <- struct{}{}:
 	default:
 	}
-	st, err := stateFor(ctx, h.App.Store, scope)
-	if err != nil || st.IsDirect() || !st.Membership.Role.Controls() {
-		return false, nil
-	}
-	return true, st.Do(ctx, method, st.SpacePath()+"/nodes/"+url.PathEscape(deviceID)+path, in, out)
+	return false, nil
 }
 
 func (h *Host) ReadRemoteRun(ctx context.Context, scope model.SharedScope, nodeID, id string) (model.Run, []model.Request, bool, error) {
@@ -297,13 +292,7 @@ func (h *Host) reviewPeerDelegation(ctx context.Context, st p.ClientState, in Ma
 			return rec, true, err
 		}
 		if actor.lan == nil {
-			var devices []p.Device
-			if err = st.Do(ctx, "GET", st.SpacePath()+"/devices", nil, &devices); err != nil {
-				return rec, true, err
-			}
-			if !slices.ContainsFunc(devices, func(d p.Device) bool { return d.ID == actor.device && !d.Revoked && d.Role.Controls() }) {
-				return rec, true, os.ErrPermission
-			}
+			return rec, true, os.ErrPermission
 		}
 		policy, err := h.peerPolicy(ctx, actor)
 		if err != nil || !policy.level.Allows(p.AccessChat) {

@@ -13,24 +13,21 @@ object LeverStoreProjections {
         deviceId: String,
         sessionId: String,
         recordRead: Long?,
-        hubReadCursors: Map<String, Map<String, Long>>,
         localReadCursors: Map<String, Long>,
     ): Long {
-        val hub = hubReadCursors[deviceId]?.get(sessionId) ?: 0L
         val local = localReadCursors["$deviceId:$sessionId"] ?: 0L
-        return maxOf(recordRead ?: 0L, hub, local)
+        return maxOf(recordRead ?: 0L, local)
     }
 
     fun effectiveClearedSequence(
         deviceId: String,
         sessionId: String,
         recordCleared: Long?,
-        hubClearedCursors: Map<String, Map<String, Long>>,
         localClearedCursors: Map<String, Long>,
         localRestoreBase: Map<String, Long>,
     ): Long {
         val key = "$deviceId:$sessionId"
-        val server = maxOf(recordCleared ?: 0L, hubClearedCursors[deviceId]?.get(sessionId) ?: 0L)
+        val server = recordCleared ?: 0L
         val local = localClearedCursors[key]
         if (local == 0L) {
             val base = localRestoreBase[key] ?: 0L
@@ -54,9 +51,7 @@ object LeverStoreProjections {
     fun buildFeedRows(
         devices: List<DeviceInfo>,
         indexByDevice: Map<String, List<ArchiveRecord>>,
-        hubReadCursors: Map<String, Map<String, Long>>,
         localReadCursors: Map<String, Long>,
-        hubClearedCursors: Map<String, Map<String, Long>>,
         localClearedCursors: Map<String, Long>,
         localRestoreBase: Map<String, Long>,
         localPinOverrides: Map<String, LocalPinOverride>,
@@ -97,9 +92,9 @@ object LeverStoreProjections {
 
                 for (sess in agentSessions) {
                     val unreadSeq = sess.unreadSequence ?: 0L
-                    val readSeq = effectiveReadSequence(device.id, sess.id, sess.readSequence, hubReadCursors, localReadCursors)
+                    val readSeq = effectiveReadSequence(device.id, sess.id, sess.readSequence, localReadCursors)
                     val clearSeq = effectiveClearedSequence(
-                        device.id, sess.id, sess.clearedSequence, hubClearedCursors, localClearedCursors, localRestoreBase,
+                        device.id, sess.id, sess.clearedSequence, localClearedCursors, localRestoreBase,
                     )
                     val pinnedAt = effectivePinnedAt(device.id, sess.id, sess.pinnedAt, localPinOverrides)
                     val isPinned = pinnedAt > 0L
@@ -245,9 +240,7 @@ object LeverStoreProjections {
         queuedRuns: List<ArchiveRecord>,
         comparisons: List<ComparisonRecord>,
         pendingSends: List<PendingSend>,
-        hubReadCursors: Map<String, Map<String, Long>>,
         localReadCursors: Map<String, Long>,
-        hubClearedCursors: Map<String, Map<String, Long>>,
         localClearedCursors: Map<String, Long>,
         localRestoreBase: Map<String, Long>,
         localPinOverrides: Map<String, LocalPinOverride>,
@@ -301,9 +294,9 @@ object LeverStoreProjections {
             val resumableRun = tRuns.lastOrNull { it.status == "paused" || it.status == "interrupted" }
             val lastRun = tRuns.lastOrNull()
             val unreadSeq = topic.unreadSequence ?: 0L
-            val readSeq = effectiveReadSequence(deviceId, topic.id, topic.readSequence, hubReadCursors, localReadCursors)
+            val readSeq = effectiveReadSequence(deviceId, topic.id, topic.readSequence, localReadCursors)
             val clearSeq = effectiveClearedSequence(
-                deviceId, topic.id, topic.clearedSequence, hubClearedCursors, localClearedCursors, localRestoreBase,
+                deviceId, topic.id, topic.clearedSequence, localClearedCursors, localRestoreBase,
             )
             val pinnedAt = effectivePinnedAt(deviceId, topic.id, topic.pinnedAt, localPinOverrides)
             val isCleared = clearSeq > 0L && clearSeq >= unreadSeq
@@ -491,9 +484,7 @@ object LeverStoreProjections {
         deviceId: String,
         agentId: String,
         indexRecords: List<ArchiveRecord>,
-        hubReadCursors: Map<String, Map<String, Long>>,
         localReadCursors: Map<String, Long>,
-        hubClearedCursors: Map<String, Map<String, Long>>,
         localClearedCursors: Map<String, Long>,
         localRestoreBase: Map<String, Long>,
         localPinOverrides: Map<String, LocalPinOverride>,
@@ -511,9 +502,9 @@ object LeverStoreProjections {
 
         for (sess in sessions.filter { it.type == "topic" }) {
             val unreadSeq = sess.unreadSequence ?: 0L
-            val readSeq = effectiveReadSequence(deviceId, sess.id, sess.readSequence, hubReadCursors, localReadCursors)
+            val readSeq = effectiveReadSequence(deviceId, sess.id, sess.readSequence, localReadCursors)
             val clearSeq = effectiveClearedSequence(
-                deviceId, sess.id, sess.clearedSequence, hubClearedCursors, localClearedCursors, localRestoreBase,
+                deviceId, sess.id, sess.clearedSequence, localClearedCursors, localRestoreBase,
             )
             val pinnedAt = effectivePinnedAt(deviceId, sess.id, sess.pinnedAt, localPinOverrides)
             val isCleared = clearSeq > 0L && clearSeq >= unreadSeq
@@ -581,9 +572,9 @@ object LeverStoreProjections {
             val main = chatSessions.firstOrNull { it.type == "main" }
             val topics = chatSessions.filter { it.type == "topic" }
             val mainUnreadSeq = main?.unreadSequence ?: 0L
-            val mainReadSeq = main?.let { effectiveReadSequence(deviceId, it.id, it.readSequence, hubReadCursors, localReadCursors) } ?: 0L
+            val mainReadSeq = main?.let { effectiveReadSequence(deviceId, it.id, it.readSequence, localReadCursors) } ?: 0L
             val mainClearSeq = main?.let {
-                effectiveClearedSequence(deviceId, it.id, it.clearedSequence, hubClearedCursors, localClearedCursors, localRestoreBase)
+                effectiveClearedSequence(deviceId, it.id, it.clearedSequence, localClearedCursors, localRestoreBase)
             } ?: 0L
             val mainCleared = mainClearSeq > 0L && mainClearSeq >= mainUnreadSeq
             val mainUnread = mainUnreadSeq > mainReadSeq && !mainCleared

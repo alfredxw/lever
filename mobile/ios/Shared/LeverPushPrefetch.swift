@@ -186,26 +186,6 @@ enum LeverHubSigner {
         return raw.addingPercentEncoding(withAllowedCharacters: unreservedAllowed)
     }
 
-    static func historyRequestURI(
-        spaceId: String,
-        deviceId: String,
-        chatId: String,
-        topicId: String?,
-        limit: Int = 15
-    ) -> String? {
-        guard let space = encodePathSegment(spaceId),
-              let device = encodePathSegment(deviceId) else {
-            return nil
-        }
-        let clampedLimit = max(1, min(limit, 40))
-        if let topicId, !topicId.isEmpty {
-            guard let topic = encodePathSegment(topicId) else { return nil }
-            return "/api/spaces/\(space)/nodes/\(device)/sessions/\(topic)/runs?limit=\(clampedLimit)&before=0&steps=lazy"
-        }
-        guard let chat = encodePathSegment(chatId) else { return nil }
-        return "/api/spaces/\(space)/nodes/\(device)/chats/\(chat)?limit=\(clampedLimit)&before=0&steps=lazy"
-    }
-
     static func peerHistoryPath(
         chatId: String,
         topicId: String?,
@@ -236,60 +216,6 @@ enum LeverHubSigner {
     private static func hexChar(_ nibble: UInt8) -> Character {
         let ascii: UInt8 = nibble < 10 ? (0x30 + nibble) : (0x61 + nibble - 10)
         return Character(UnicodeScalar(ascii))
-    }
-
-    static func signedRequest(
-        origin: String,
-        requestURI: String,
-        method: String = "GET",
-        token: String,
-        privateKey: Data,
-        body: Data = Data(),
-        timestamp: Int64 = Int64(Date().timeIntervalSince1970),
-        nonce: String = UUID().uuidString.lowercased()
-    ) -> URLRequest? {
-        guard let base = normalizedOrigin(origin),
-              requestURI.hasPrefix("/"),
-              !token.isEmpty,
-              nonce.count == 36,
-              privateKey.count == 64 || privateKey.count == 32,
-              let url = URL(string: base + requestURI) else {
-            return nil
-        }
-        let seed = privateKey.prefix(32)
-        guard let signingKey = try? Curve25519.Signing.PrivateKey(rawRepresentation: seed) else {
-            return nil
-        }
-        if privateKey.count == 64 && signingKey.publicKey.rawRepresentation != Data(privateKey.suffix(32)) {
-            return nil
-        }
-        let auth = "Bearer \(token)"
-        let ts = String(timestamp)
-        let canonical = [
-            "lever-device-v1",
-            method,
-            requestURI,
-            ts,
-            nonce,
-            sha256Hex(Data(auth.utf8)),
-            sha256Hex(body),
-        ].joined(separator: "\n")
-        guard let sig = try? signingKey.signature(for: Data(canonical.utf8)) else {
-            return nil
-        }
-        var request = URLRequest(url: url)
-        request.httpMethod = method
-        request.cachePolicy = .reloadIgnoringLocalCacheData
-        request.setValue(auth, forHTTPHeaderField: "Authorization")
-        request.setValue(ts, forHTTPHeaderField: "X-Lever-Time")
-        request.setValue(nonce, forHTTPHeaderField: "X-Lever-Nonce")
-        request.setValue(LeverPushCrypto.encodeBase64URL(sig), forHTTPHeaderField: "X-Lever-Signature")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
-        if !body.isEmpty {
-            request.httpBody = body
-        }
-        return request
     }
 }
 
@@ -932,7 +858,7 @@ enum LeverPushReceiptStore {
     }
 }
 
-/// Low-memory Hub & Blind Relay (`web-e2ee-v1`) conversation tail prefetcher
+/// Low-memory Blind Relay (`web-e2ee-v1`) conversation tail prefetcher
 /// designed for iOS Notification Service Extension (strict 24 MB sandbox).
 enum LeverPushPrefetcher {
     static let defaultLimit = 6
@@ -963,25 +889,15 @@ enum LeverPushPrefetcher {
               !notice.spaceId.isEmpty,
               !notice.deviceId.isEmpty,
               let key = verified.account.key, key.count == 64 || key.count == 32,
-              LeverPushPrefetchStore.containerDirectory(override: directory) != nil else {
+              LeverPushPrefetchStore.containerDirectory(override: directory) != nil,
+              let grant = verified.account.directGrant, !grant.isEmpty,
+              let hostPub = verified.account.membership.hub.publicKey, hostPub.count == 32,
+              !verified.account.membership.deviceId.isEmpty else {
             return false
         }
-        if verified.account.isDirect {
-            guard let grant = verified.account.directGrant, !grant.isEmpty,
-                  let hostPub = verified.account.membership.hub.publicKey, hostPub.count == 32,
-                  !verified.account.membership.deviceId.isEmpty else {
-                return false
-            }
-            if loadCloudConfig()?.isUsable == true { return true }
-            if loadRelayConfig()?.isUsable == true { return true }
-            return false
-        }
-        guard let origin = verified.account.origin,
-              LeverHubSigner.normalizedOrigin(origin) != nil,
-              !verified.account.membership.token.isEmpty else {
-            return false
-        }
-        return true
+        if loadCloudConfig()?.isUsable == true { return true }
+        if loadRelayConfig()?.isUsable == true { return true }
+        return false
     }
 
     @discardableResult
@@ -992,72 +908,21 @@ enum LeverPushPrefetcher {
         directory: URL? = nil
     ) async -> Bool {
         guard canPrefetch(verified, directory: directory),
-              let chatId = verified.notice.chatId,
-              let key = verified.account.key else {
+              let chatId = verified.notice.chatId else {
             return false
         }
         let notice = verified.notice
         let topicId = (notice.sessionId?.isEmpty == false) ? notice.sessionId : nil
 
-        if verified.account.isDirect {
-            guard let body = await WebE2EERelayPrefetcher.fetchHistory(
-                verified: verified,
-                chatId: chatId,
-                topicId: topicId,
-                limit: limit,
-                timeout: timeout
-            ) else {
-                return false
-            }
-            let meta = StagedPushMeta(
-                version: StagedPushMeta.currentVersion,
-                hubId: notice.hubId,
-                spaceId: notice.spaceId,
-                deviceId: notice.deviceId,
-                chatId: chatId,
-                topicId: topicId,
-                noticeKind: notice.kind.isEmpty ? nil : notice.kind,
-                runId: (notice.runId?.isEmpty == false) ? notice.runId : nil,
-                requestId: (notice.requestId?.isEmpty == false) ? notice.requestId : nil,
-                fromCache: false,
-                fetchedAt: Int64(Date().timeIntervalSince1970)
-            )
-            return LeverPushPrefetchStore.save(meta: meta, body: body, directory: directory)
-        }
-
-        guard let origin = verified.account.origin,
-              let requestURI = LeverHubSigner.historyRequestURI(
-                spaceId: notice.spaceId,
-                deviceId: notice.deviceId,
-                chatId: chatId,
-                topicId: topicId,
-                limit: limit
-              ),
-              var request = LeverHubSigner.signedRequest(
-                origin: origin,
-                requestURI: requestURI,
-                token: verified.account.membership.token,
-                privateKey: key
-              ) else {
-            return false
-        }
-        request.timeoutInterval = timeout
-
-        let tlsPin = verified.account.membership.tlsPin?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let activePin = (tlsPin?.isEmpty == false) ? tlsPin : nil
-        if let activePin, LeverSPKIPinning.decodeCanonicalPin(activePin) == nil {
-            return false
-        }
-
-        guard let response = await BoundedHTTPFetcher.fetch(
-            request: request,
-            tlsPin: activePin,
-            timeout: timeout,
-            maxBytes: LeverPushPrefetchStore.maxBodyBytes
+        guard let body = await WebE2EERelayPrefetcher.fetchHistory(
+            verified: verified,
+            chatId: chatId,
+            topicId: topicId,
+            limit: limit,
+            timeout: timeout
         ) else {
             return false
         }
-
         let meta = StagedPushMeta(
             version: StagedPushMeta.currentVersion,
             hubId: notice.hubId,
@@ -1068,10 +933,10 @@ enum LeverPushPrefetcher {
             noticeKind: notice.kind.isEmpty ? nil : notice.kind,
             runId: (notice.runId?.isEmpty == false) ? notice.runId : nil,
             requestId: (notice.requestId?.isEmpty == false) ? notice.requestId : nil,
-            fromCache: response.fromCache,
+            fromCache: false,
             fetchedAt: Int64(Date().timeIntervalSince1970)
         )
-        return LeverPushPrefetchStore.save(meta: meta, body: response.body, directory: directory)
+        return LeverPushPrefetchStore.save(meta: meta, body: body, directory: directory)
     }
 }
 

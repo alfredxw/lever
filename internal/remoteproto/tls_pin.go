@@ -50,20 +50,20 @@ func ValidTLSPin(pin string) bool {
 func VerifyPinnedPeerCert(cs tls.ConnectionState, pin string) error {
 	pin = strings.TrimSpace(pin)
 	if !ValidTLSPin(pin) {
-		return errors.New("invalid Hub TLS pin")
+		return errors.New("invalid server TLS pin")
 	}
 	expected, _ := base64.RawURLEncoding.DecodeString(pin)
 	if len(cs.PeerCertificates) == 0 {
-		return errors.New("Hub presented no TLS certificate")
+		return errors.New("server presented no TLS certificate")
 	}
 	leaf := cs.PeerCertificates[0]
 	now := time.Now()
 	if now.Before(leaf.NotBefore) || !now.Before(leaf.NotAfter) {
-		return errors.New("Hub TLS certificate is expired or not yet valid")
+		return errors.New("server TLS certificate is expired or not yet valid")
 	}
 	sum := sha256.Sum256(leaf.RawSubjectPublicKeyInfo)
 	if subtle.ConstantTimeCompare(sum[:], expected) != 1 {
-		return errors.New("Hub TLS certificate fingerprint mismatch")
+		return errors.New("server TLS certificate fingerprint mismatch")
 	}
 	return nil
 }

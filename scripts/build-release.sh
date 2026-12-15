@@ -4,12 +4,12 @@ set -euo pipefail
 package_dir=output/release
 mkdir -p "$package_dir"
 
-check_hub_deploy_files() {
-  grep -Fxq "LEVER_HUB_IMAGE=lever-hub:$VERSION" deploy/hub/.env.example
-  grep -Fxq "LEVER_NODE_IMAGE=lever-node:$VERSION" deploy/hub/.env.example
-  grep -Fq "\${LEVER_HUB_IMAGE:-lever-hub:$VERSION}" deploy/hub/compose.yaml
-  grep -Fq "\${LEVER_NODE_IMAGE:-lever-node:$VERSION}" deploy/hub/compose.yaml
-  docker compose --env-file deploy/hub/.env.example -f deploy/hub/compose.yaml config --quiet
+check_relay_deploy_files() {
+  grep -Fxq "LEVER_RELAY_IMAGE=lever-relay:$VERSION" deploy/relay/.env.example
+  grep -Fxq "LEVER_NODE_IMAGE=lever-node:$VERSION" deploy/relay/.env.example
+  grep -Fq "\${LEVER_RELAY_IMAGE:-lever-relay:$VERSION}" deploy/relay/compose.yaml
+  grep -Fq "\${LEVER_NODE_IMAGE:-lever-node:$VERSION}" deploy/relay/compose.yaml
+  docker compose --env-file deploy/relay/.env.example -f deploy/relay/compose.yaml config --quiet
 }
 
 check_mobile_note_bundles() {
@@ -38,20 +38,21 @@ check_mobile_note_bundles() {
   fi
 }
 
-build_hub_arch() {
+build_relay_arch() {
   local arch="$1"
   local check_health="$2"
-  local image="lever-hub:$VERSION"
+  local image="lever-relay:$VERSION"
   local node_image="lever-node:$VERSION"
-  WITH_NODE=1 HUB_ARCH="$arch" bash deploy/hub/build-image.sh "$VERSION"
+  REQUIRE_WEB=1 WITH_NODE=1 RELAY_ARCH="$arch" bash deploy/relay/build-image.sh "$VERSION"
   [[ "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")" == "linux/$arch" ]]
   [[ "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$node_image")" == "linux/$arch" ]]
-  docker save "$image" "$node_image" | gzip -n > "$package_dir/lever-hub-$VERSION-linux-$arch.tar.gz"
+  docker save "$image" "$node_image" | gzip -n > "$package_dir/lever-relay-$VERSION-linux-$arch.tar.gz"
   if [[ "$check_health" == true ]]; then
     local container endpoint
-    container=$(docker run --rm -d -p 127.0.0.1::8090 "$image" --listen :8090)
+    container=$(docker run --rm -d -p 127.0.0.1::8090 -e LEVER_RELAY_WEB_DIR=/srv/web "$image" --listen :8090)
     if ! endpoint=$(docker port "$container" 8090/tcp) || \
-       ! curl --fail --silent --show-error --retry 10 --retry-delay 1 --retry-all-errors "http://$endpoint/healthz"; then
+       ! curl --fail --silent --show-error --retry 10 --retry-delay 1 --retry-all-errors "http://$endpoint/healthz" || \
+       ! curl --fail --silent --show-error --retry 3 --retry-delay 1 "http://$endpoint/" | grep -qi "<!doctype html>"; then
       docker logs "$container" >&2 || true
       docker stop "$container" >/dev/null || true
       return 1
@@ -183,27 +184,27 @@ case "$1" in
     [[ "$package" == *"package: name='app.lever.mobile'"*"versionName='$VERSION'"* ]]
     [[ "$package" == *"'arm64-v8a'"* ]]
     ;;
-  hub-amd64)
-    check_hub_deploy_files
-    build_hub_arch amd64 true
-    make hub-deploy VERSION="$VERSION"
-    mv "output/remote/lever-hub-deploy-$VERSION.tar.gz" "$package_dir/"
+  relay-amd64)
+    check_relay_deploy_files
+    build_relay_arch amd64 true
+    make relay-deploy VERSION="$VERSION"
+    mv "output/remote/lever-relay-deploy-$VERSION.tar.gz" "$package_dir/"
     ;;
-  hub-arm64)
-    build_hub_arch arm64 true
+  relay-arm64)
+    build_relay_arch arm64 true
     ;;
-  hub)
-    check_hub_deploy_files
+  relay)
+    check_relay_deploy_files
     host_arch=$(go env GOARCH)
     for arch in arm64 amd64; do
       check_health=false
       if [[ "$host_arch" == "$arch" ]]; then
         check_health=true
       fi
-      build_hub_arch "$arch" "$check_health"
+      build_relay_arch "$arch" "$check_health"
     done
-    make hub-deploy VERSION="$VERSION"
-    mv "output/remote/lever-hub-deploy-$VERSION.tar.gz" "$package_dir/"
+    make relay-deploy VERSION="$VERSION"
+    mv "output/remote/lever-relay-deploy-$VERSION.tar.gz" "$package_dir/"
     ;;
   *)
     echo "Unknown release target: $1" >&2

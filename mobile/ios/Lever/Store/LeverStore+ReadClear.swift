@@ -5,9 +5,8 @@ extension LeverStore {
     // MARK: - Bidirectional Read-State & Cleared-State Sync
 
     func effectiveReadCursor(deviceId: String, sessionId: String, serverReadSequence: Int64 = 0) -> Int64 {
-        let hubSeq = hubReadCursors[deviceId]?[sessionId] ?? 0
         let localSeq = localReadCursors["\(deviceId):\(sessionId)"] ?? 0
-        return max(serverReadSequence, max(hubSeq, localSeq))
+        return max(serverReadSequence, localSeq)
     }
 
     func effectiveReadCursor(deviceId: String, session: ArchiveRecord) -> Int64 {
@@ -26,7 +25,7 @@ extension LeverStore {
 
     func effectiveClearedCursor(deviceId: String, session: ArchiveRecord) -> Int64 {
         let key = "\(deviceId):\(session.id)"
-        let server = max(session.clearedSequence ?? 0, hubClearedCursors[deviceId]?[session.id] ?? 0)
+        let server = session.clearedSequence ?? 0
         if let local = localClearedCursors[key] {
             if local == 0 {
                 // Honor desktop clears that happened *after* the local restore action.
@@ -61,9 +60,7 @@ extension LeverStore {
             if localVal == 0 {
                 // Keep restore override while a restore request is still queued for retry.
                 if pendingClearSyncByDevice[deviceId]?[sessionId] == 0 { continue }
-                let serverClear = sessionsById[sessionId]?.clearedSequence ?? 0
-                let hubClear = hubClearedCursors[deviceId]?[sessionId] ?? 0
-                let server = max(serverClear, hubClear)
+                let server = sessionsById[sessionId]?.clearedSequence ?? 0
                 let base = localClearedRestoreBase[key] ?? 0
                 if sessionsById[sessionId] == nil || server == 0 || server > base {
                     localClearedCursors.removeValue(forKey: key)
@@ -71,7 +68,7 @@ extension LeverStore {
                     clearReconcileBackoffByKey.removeValue(forKey: key)
                     changed = true
                 } else if (clearReconcileBackoffByKey[key] ?? .distantPast).addingTimeInterval(15) <= now {
-                    // Persisted restore survived an app restart or failed sync; retry syncing to Host/Hub.
+                    // Persisted restore survived an app restart or failed sync; retry syncing to Host.
                     clearReconcileBackoffByKey[key] = now
                     resyncClearMarks.append(ClearMark(sessionId: sessionId, sequence: 0))
                 }
@@ -124,7 +121,7 @@ extension LeverStore {
             db.saveKV(localClearedCursors, forKey: "cleared_cursors")
             db.saveKV(localClearedRestoreBase, forKey: "cleared_restore_base")
         }
-        if !resyncClearMarks.isEmpty, let sPath {
+        if !resyncClearMarks.isEmpty {
             let revision = workspaceRevision
             Task { [weak self] in
                 guard let self, self.workspaceRevision == revision else { return }
@@ -133,7 +130,6 @@ extension LeverStore {
                         let slice = Array(resyncReadMarks[start..<min(start + 200, resyncReadMarks.count)])
                         await self.syncReadMarks(
                             deviceId: deviceId,
-                            spacePath: sPath,
                             payload: ReadSyncRequest(deviceId: deviceId, items: slice)
                         )
                     }
@@ -142,7 +138,6 @@ extension LeverStore {
                     let slice = Array(resyncClearMarks[start..<min(start + 200, resyncClearMarks.count)])
                     await self.syncClearMarks(
                         deviceId: deviceId,
-                        spacePath: sPath,
                         payload: ClearSyncRequest(deviceId: deviceId, items: slice)
                     )
                 }
@@ -582,10 +577,7 @@ extension LeverStore {
         let filteredReadMarks = readMarks.filter { mark in
             guard !mark.sessionId.isEmpty, mark.sequence > 0, allowedSessionIds.contains(mark.sessionId) else { return false }
             let key = "\(deviceId):\(mark.sessionId)"
-            let current = max(
-                localReadCursors[key] ?? 0,
-                hubReadCursors[deviceId]?[mark.sessionId] ?? 0
-            )
+            let current = localReadCursors[key] ?? 0
             return mark.sequence > current
         }
         if !filteredReadMarks.isEmpty {
@@ -604,14 +596,14 @@ extension LeverStore {
         db.saveKV(localClearedCursors, forKey: "cleared_cursors")
         db.saveKV(localClearedRestoreBase, forKey: "cleared_restore_base")
         invalidateDerivedProjections(deviceId: deviceId)
-        guard let sPath = spacePath else { return }
+        guard isPaired else { return }
         let clearPayload = ClearSyncRequest(deviceId: deviceId, items: normalized)
         let readPayload = filteredReadMarks.isEmpty ? nil : ReadSyncRequest(deviceId: deviceId, items: filteredReadMarks)
         Task {
             if let readPayload {
-                await syncReadMarks(deviceId: deviceId, spacePath: sPath, payload: readPayload)
+                await syncReadMarks(deviceId: deviceId, payload: readPayload)
             }
-            await syncClearMarks(deviceId: deviceId, spacePath: sPath, payload: clearPayload)
+            await syncClearMarks(deviceId: deviceId, payload: clearPayload)
         }
     }
 
@@ -677,7 +669,7 @@ extension LeverStore {
         let marks = ids.map { ClearMark(sessionId: $0, sequence: 0) }
         for id in ids {
             let key = "\(deviceId):\(id)"
-            let currentServer = max(serverBySession[id] ?? 0, hubClearedCursors[deviceId]?[id] ?? 0)
+            let currentServer = serverBySession[id] ?? 0
             localClearedCursors[key] = 0
             localClearedRestoreBase[key] = currentServer
         }
@@ -685,10 +677,10 @@ extension LeverStore {
         db.saveKV(localClearedRestoreBase, forKey: "cleared_restore_base")
         invalidateDerivedProjections(deviceId: deviceId)
         if let banner { showBanner(banner) }
-        guard let sPath = spacePath else { return }
+        guard isPaired else { return }
         let payload = ClearSyncRequest(deviceId: deviceId, items: marks)
         Task {
-            await syncClearMarks(deviceId: deviceId, spacePath: sPath, payload: payload)
+            await syncClearMarks(deviceId: deviceId, payload: payload)
         }
     }
 
@@ -704,10 +696,7 @@ extension LeverStore {
             let key = "\(deviceId):\(mark.sessionId)"
             let current = max(
                 serverReadBySession[mark.sessionId] ?? 0,
-                max(
-                    localReadCursors[key] ?? 0,
-                    hubReadCursors[deviceId]?[mark.sessionId] ?? 0
-                )
+                localReadCursors[key] ?? 0
             )
             return mark.sequence > current
         }
@@ -724,10 +713,10 @@ extension LeverStore {
             showBanner(banner)
         }
 
-        guard let sPath = spacePath else { return }
+        guard isPaired else { return }
         let payload = ReadSyncRequest(deviceId: deviceId, items: filtered)
         Task {
-            await syncReadMarks(deviceId: deviceId, spacePath: sPath, payload: payload)
+            await syncReadMarks(deviceId: deviceId, payload: payload)
         }
     }
 
@@ -778,18 +767,18 @@ extension LeverStore {
         let readSnapshot = pendingReadSyncByDevice
         for (deviceId, marksMap) in readSnapshot where !marksMap.isEmpty {
             let items = marksMap.map { ReadMark(sessionId: $0.key, sequence: $0.value) }
-            await syncReadMarks(deviceId: deviceId, spacePath: sPath, payload: ReadSyncRequest(deviceId: deviceId, items: items))
+            await syncReadMarks(deviceId: deviceId, payload: ReadSyncRequest(deviceId: deviceId, items: items))
         }
         let clearSnapshot = pendingClearSyncByDevice
         for (deviceId, marksMap) in clearSnapshot where !marksMap.isEmpty {
             let items = marksMap.map { ClearMark(sessionId: $0.key, sequence: $0.value) }
-            await syncClearMarks(deviceId: deviceId, spacePath: sPath, payload: ClearSyncRequest(deviceId: deviceId, items: items))
+            await syncClearMarks(deviceId: deviceId, payload: ClearSyncRequest(deviceId: deviceId, items: items))
         }
         let pinSnapshot = pendingPinSyncByDevice
         for (deviceId, pinsMap) in pinSnapshot where !pinsMap.isEmpty && hasNativeOwner(deviceId) {
             let items = pinsMap.map { PinMark(sessionId: $0.key, pinnedAt: $0.value) }
             do {
-                try await bridge.requestVoid("POST", path: "\(sPath)/nodes/\(deviceId)/sessions/pinned", body: SessionItemsRequest(items: items))
+                try await bridge.requestVoid("POST", path: "/api/nodes/\(deviceId)/sessions/pinned", body: SessionItemsRequest(items: items))
                 for item in items {
                     if pendingPinSyncByDevice[deviceId]?[item.sessionId] == item.pinnedAt {
                         pendingPinSyncByDevice[deviceId]?.removeValue(forKey: item.sessionId)
@@ -804,85 +793,31 @@ extension LeverStore {
         }
     }
 
-    private func syncReadMarks(deviceId: String, spacePath sPath: String, payload: ReadSyncRequest) async {
+    private func syncReadMarks(deviceId: String, payload: ReadSyncRequest) async {
         enqueuePendingReadSync(deviceId: deviceId, items: payload.items)
-        var peerSynced = false
-        var hubSynced = false
-        let tryPeer = isDirectMode || hasNativeOwner(deviceId)
-        if tryPeer {
-            do {
-                try await bridge.requestVoid("POST", path: "\(sPath)/nodes/\(deviceId)/sessions/read", body: SessionItemsRequest(items: payload.items))
-                peerSynced = true
-            } catch {
-                if isDirectMode { return }
-            }
-        }
-        if !isDirectMode {
-            do {
-                try await bridge.requestVoid("POST", path: "\(sPath)/read", body: payload)
-                hubSynced = true
-            } catch {
-                // Retry on next refresh if both failed.
-            }
-        }
-        let succeeded = tryPeer ? (peerSynced && (isDirectMode || hubSynced)) : hubSynced
-        if succeeded {
+        do {
+            try await bridge.requestVoid(
+                "POST",
+                path: "/api/nodes/\(deviceId)/sessions/read",
+                body: SessionItemsRequest(items: payload.items)
+            )
             clearPendingReadSync(deviceId: deviceId, items: payload.items)
+        } catch {
+            // Retry on next refresh if the host is unreachable and Dropbox could not queue.
         }
     }
 
-    private func syncClearMarks(deviceId: String, spacePath sPath: String, payload: ClearSyncRequest) async {
+    private func syncClearMarks(deviceId: String, payload: ClearSyncRequest) async {
         enqueuePendingClearSync(deviceId: deviceId, items: payload.items)
-        var peerSynced = false
-        var hubSynced = false
-        let tryPeer = isDirectMode || hasNativeOwner(deviceId)
-        if tryPeer {
-            do {
-                try await bridge.requestVoid("POST", path: "\(sPath)/nodes/\(deviceId)/sessions/cleared", body: SessionItemsRequest(items: payload.items))
-                peerSynced = true
-            } catch {
-                if isDirectMode { return }
-            }
-        }
-        let needsHubSync = !isDirectMode && (!peerSynced || payload.items.contains { mark in
-            (mark.sequence == 0 && (hubClearedCursors[deviceId]?[mark.sessionId] ?? 0) > 0) || mark.sequence > 0
-        })
-        if needsHubSync {
-            do {
-                try await bridge.requestVoid("POST", path: "\(sPath)/cleared", body: payload)
-                hubSynced = true
-                var hubMap = hubClearedCursors[deviceId] ?? [:]
-                var hubChanged = false
-                for mark in payload.items where !mark.sessionId.isEmpty {
-                    if mark.sequence <= 0 {
-                        if hubMap.removeValue(forKey: mark.sessionId) != nil {
-                            hubChanged = true
-                        }
-                    } else {
-                        let nextSeq = max(hubMap[mark.sessionId] ?? 0, mark.sequence)
-                        if hubMap[mark.sessionId] != nextSeq {
-                            hubMap[mark.sessionId] = nextSeq
-                            hubChanged = true
-                        }
-                    }
-                }
-                if hubChanged {
-                    if hubMap.isEmpty {
-                        hubClearedCursors.removeValue(forKey: deviceId)
-                    } else {
-                        hubClearedCursors[deviceId] = hubMap
-                    }
-                    db.saveKV(hubClearedCursors, forKey: "hub_cleared_cursors")
-                }
-            } catch {
-                // Retry on next refresh.
-            }
-        } else {
-            hubSynced = true
-        }
-        let succeeded = tryPeer ? (peerSynced && hubSynced) : hubSynced
-        if succeeded {
+        do {
+            try await bridge.requestVoid(
+                "POST",
+                path: "/api/nodes/\(deviceId)/sessions/cleared",
+                body: SessionItemsRequest(items: payload.items)
+            )
             clearPendingClearSync(deviceId: deviceId, items: payload.items)
+        } catch {
+            // Retry on next refresh if the host is unreachable and Dropbox could not queue.
         }
     }
 

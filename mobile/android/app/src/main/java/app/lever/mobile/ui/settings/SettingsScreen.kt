@@ -255,7 +255,6 @@ fun SettingsScreen(
                             val routeText = if (dev.online && route.isNotEmpty()) {
                                 val label = when (route) {
                                     "lan" -> L("局域网", "LAN")
-                                    "hub" -> "Hub"
                                     "relay" -> L("盲中继", "Relay")
                                     "ssh" -> "SSH"
                                     else -> route.uppercase()
@@ -300,13 +299,10 @@ fun SettingsScreen(
             }
             if (state.hostDevices.isEmpty()) {
                 Text(
-                    text = when {
-                        state.isDemoMode -> L("当前为本地离线演示模式 (Demo)", "Local offline demo mode (Demo)")
-                        state.isDirectMode -> L("已通过 Lever Cloud / 盲中继或局域网直连", "Connected via Lever Cloud, Blind Relay, or Direct LAN")
-                        else -> L(
-                            "已连接到 ${state.coreStatus.origin ?: "Lever Hub"}",
-                            "Connected to ${state.coreStatus.origin ?: "Lever Hub"}",
-                        )
+                    text = if (state.isDemoMode) {
+                        L("当前为本地离线演示模式 (Demo)", "Local offline demo mode (Demo)")
+                    } else {
+                        L("已通过 Lever Cloud / 盲中继或局域网直连", "Connected via Lever Cloud, Blind Relay, or Direct LAN")
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.inkSecondary,
@@ -751,45 +747,90 @@ fun SettingsScreen(
     pendingWebQrLink?.let { qrLink ->
         val isWeb = pendingWebQrIsWeb
         val targetName = pendingWebQrName
+        var persistentWeb by remember(qrLink) { mutableStateOf(false) }
         AlertDialog(
             onDismissRequest = { pendingWebQrLink = null },
             containerColor = colors.surface,
             title = {
                 Text(
-                    if (isWeb) L("批准临时网页登录？", "Approve Temporary Web Login?")
+                    if (isWeb) L("批准网页登录？", "Approve Web Login?")
                     else L("批准新设备登录并背书？", "Approve New Device Login?"),
                     color = colors.inkPrimary,
                 )
             },
             text = {
-                Text(
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        if (isWeb) {
+                            L(
+                                "为「$targetName」选择登录期限：借用或公共电脑请选「临时登录（7 天）」；本人常用电脑可选「长期登录」，随时可撤销。",
+                                "Choose access duration for \"$targetName\": Temporary (7 days) for shared computers, or Keep Signed In for your own computer.",
+                            )
+                        } else {
+                            L(
+                                "将允许「$targetName」登录你的 Lever Cloud 账号并自动签发端到端背书。",
+                                "Signs \"$targetName\" into your Lever Cloud account with E2EE endorsement.",
+                            )
+                        },
+                        color = colors.inkSecondary,
+                    )
                     if (isWeb) {
-                        L(
-                            "将为「$targetName」签发 7 天自动过期的临时端到端访问权限，期间可随时在云端设备列表中撤销。",
-                            "Grants 7-day auto-expiring E2EE access to \"$targetName\".",
-                        )
-                    } else {
-                        L(
-                            "将允许「$targetName」登录你的 Lever Cloud 账号并自动签发端到端背书。",
-                            "Signs \"$targetName\" into your Lever Cloud account with E2EE endorsement.",
-                        )
-                    },
-                    color = colors.inkSecondary,
-                )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(colors.surfaceInset)
+                                .padding(3.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            listOf(
+                                false to L("临时（7 天）", "Temporary (7d)"),
+                                true to L("长期（本人电脑）", "Keep Signed In"),
+                            ).forEach { (isLong, label) ->
+                                val selected = persistentWeb == isLong
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(if (selected) colors.surface else Color.Transparent)
+                                        .iosPressClickable { persistentWeb = isLong }
+                                        .padding(vertical = 8.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        label,
+                                        fontSize = 12.sp,
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                        color = if (selected) colors.inkPrimary else colors.inkSecondary,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
             },
             confirmButton = {
                 TextButton(
                     onClick = {
+                        val persistent = isWeb && persistentWeb
                         pendingWebQrLink = null
                         scope.launch {
-                            val body = LeverJson.encodeToString(buildJsonObject { put("qrLink", qrLink) })
+                            val body = LeverJson.encodeToString(
+                                buildJsonObject {
+                                    put("qrLink", qrLink)
+                                    if (persistent) put("persistent", true)
+                                },
+                            )
                             runCatching { LeverBridge.requestVoid("POST", "/native/cloud/web-qr/approve", body) }
                                 .onSuccess {
                                     LeverHaptics.confirm(view)
                                     cloudRefreshTick += 1
                                     store.showBanner(
-                                        if (isWeb) L("已批准「$targetName」临时登录（7 天自动过期）", "Approved \"$targetName\" (7 days)")
-                                        else L("已批准「$targetName」登录并完成端到端背书", "Approved & endorsed \"$targetName\""),
+                                        when {
+                                            !isWeb -> L("已批准「$targetName」登录并完成端到端背书", "Approved & endorsed \"$targetName\"")
+                                            persistent -> L("已批准「$targetName」长期登录", "Approved \"$targetName\" (persistent)")
+                                            else -> L("已批准「$targetName」临时登录（7 天自动过期）", "Approved \"$targetName\" (7 days)")
+                                        },
                                     )
                                 }
                                 .onFailure {
@@ -800,7 +841,11 @@ fun SettingsScreen(
                     },
                 ) {
                     Text(
-                        if (isWeb) L("批准（7 天有效）", "Approve (7 days)") else L("批准并背书", "Approve & Endorse"),
+                        when {
+                            !isWeb -> L("批准并背书", "Approve & Endorse")
+                            persistentWeb -> L("批准（长期有效）", "Approve (Persistent)")
+                            else -> L("批准（7 天有效）", "Approve (7 days)")
+                        },
                         color = colors.inkPrimary,
                         fontWeight = FontWeight.SemiBold,
                     )
@@ -1016,7 +1061,7 @@ private fun parseMeWebQr(raw: String): Pair<String, Boolean>? {
     val pub = uri.getQueryParameter("pub").orEmpty()
     if (id.isBlank() || dev.isBlank() || pub.isBlank()) return null
     val plat = uri.getQueryParameter("plat")?.trim().orEmpty()
-    val isWeb = plat.isEmpty() || plat == "web_ephemeral"
+    val isWeb = plat.isEmpty() || plat == "web" || plat == "web_ephemeral"
     val name = uri.getQueryParameter("name")?.trim().orEmpty().ifBlank { if (isWeb) "Web Browser" else "Lever" }
     return name to isWeb
 }
@@ -1030,12 +1075,7 @@ private fun MeAccountIdentityCard(
     val colors = LeverTheme.colors
     val isSignedIn = cloud?.signedIn == true
     val email = cloud?.email?.trim().orEmpty()
-    val handle = when {
-        email.isEmpty() -> "Lever Cloud"
-        email.indexOf('@') > 0 -> email.substringBefore('@')
-        else -> email
-    }
-    val initial = handle.firstOrNull()?.uppercaseChar()?.toString() ?: "L"
+    val handle = resolveCloudDisplayName(cloud?.displayName, cloud?.email)
     val planLabel = cloud?.entitlements?.plan?.trim()?.takeIf { it.isNotEmpty() }?.uppercase(Locale.US)
     val activeDeviceCount = cloud?.devices?.count { it.revokedAt.isNullOrBlank() } ?: 0
 
@@ -1078,33 +1118,15 @@ private fun MeAccountIdentityCard(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        // 48dp circular monogram avatar with status dot (or dashed cloud icon when signed out)
+        // 48dp circular monogram/emoji avatar with status dot (or dashed cloud icon when signed out)
         Box(modifier = Modifier.size(48.dp), contentAlignment = Alignment.Center) {
             if (isSignedIn) {
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .clip(CircleShape)
-                        .background(colors.inkPrimary),
-                ) {
-                    Text(
-                        text = initial,
-                        fontSize = 19.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = colors.surface,
-                    )
-                }
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .offset(x = 1.dp, y = 1.dp)
-                        .size(13.dp)
-                        .clip(CircleShape)
-                        .background(colors.surface)
-                        .padding(2.dp)
-                        .clip(CircleShape)
-                        .background(if (cloud?.endorsed == true) colors.runningEmerald else colors.approvalAmber),
+                CloudAccountAvatarBadge(
+                    displayName = cloud?.displayName,
+                    email = cloud?.email,
+                    avatar = cloud?.avatar,
+                    sizeDp = 48,
+                    statusColor = if (cloud?.endorsed == true) colors.runningEmerald else colors.approvalAmber,
                 )
             } else {
                 val dashColor = colors.hairlineStrong

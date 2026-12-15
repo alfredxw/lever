@@ -89,7 +89,7 @@ const (
 	SurfaceWeb        Surface = "web"
 	SurfaceCLI        Surface = "cli"
 	SurfaceRemoteLAN  Surface = "remote_lan"
-	SurfaceRemoteHub  Surface = "remote_hub"
+	SurfaceRemoteCloud Surface = "remote_cloud"
 	SurfaceLarkBot    Surface = "lark_bot"
 	SurfaceLarkx      Surface = "larkx"
 	SurfaceAutomation Surface = "automation"
@@ -99,7 +99,7 @@ const (
 
 func (s Surface) Valid() bool {
 	switch s {
-	case SurfaceDesktop, SurfaceWeb, SurfaceCLI, SurfaceRemoteLAN, SurfaceRemoteHub,
+	case SurfaceDesktop, SurfaceWeb, SurfaceCLI, SurfaceRemoteLAN, SurfaceRemoteCloud,
 		SurfaceLarkBot, SurfaceLarkx, SurfaceAutomation, SurfaceDelegation, SurfaceInternal:
 		return true
 	}
@@ -168,7 +168,7 @@ const (
 	ActionWorktreeCreated      Action = "worktree_created"
 	ActionNativeSessionResumed Action = "native_session_resumed"
 	ActionDevicePairedLAN      Action = "device_paired_lan"
-	ActionDevicePairedHub      Action = "device_paired_hub"
+	ActionDevicePairedCloud    Action = "device_paired_cloud"
 	ActionAutomationCreated    Action = "automation_created"
 	ActionTaskDispatched       Action = "task_dispatched"
 	ActionPluginInstalled      Action = "plugin_installed"
@@ -185,7 +185,7 @@ func (a Action) feature() (Feature, bool) {
 		return FeatureReview, true
 	case ActionNativeSessionResumed:
 		return FeatureNativeResume, true
-	case ActionDevicePairedLAN, ActionDevicePairedHub:
+	case ActionDevicePairedLAN, ActionDevicePairedCloud:
 		return FeatureRemote, true
 	case ActionAutomationCreated:
 		return FeatureAutomation, true

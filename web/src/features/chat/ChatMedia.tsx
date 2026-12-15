@@ -10,8 +10,9 @@ import {
 } from "react";
 import { Globe, Maximize2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { hasNodeBlobFetcher } from "@/api/client";
 import { isDesktopApp } from "@/api/desktop";
-import { useResolvedApiUrl } from "@/api/mediaUrl";
+import { resolveApiBlobUrl, useResolvedApiUrl } from "@/api/mediaUrl";
 import { toast } from "sonner";
 import {
   defaultComponents,
@@ -59,18 +60,29 @@ export function ChatImageLink({
   displayedImage?: boolean;
 }) {
   const preview = useImagePreview();
-  const resolvedSrc = useResolvedApiUrl(src) ?? src;
+  const resolvedUrl = useResolvedApiUrl(src);
+  const isUnresolvedE2EE =
+    hasNodeBlobFetcher() && src.startsWith("/api/nodes/") && !resolvedUrl;
+  const resolvedSrc = isUnresolvedE2EE ? undefined : (resolvedUrl ?? src);
   return (
     <a
       href={resolvedSrc}
       aria-label={displayedImage ? name : undefined}
       className={displayedImage ? "chat-image-link" : undefined}
       onClick={(event) => {
+        if (isUnresolvedE2EE) {
+          event.preventDefault();
+          void resolveApiBlobUrl(src)
+            .then((blobUrl) => preview.open({ id: src, name, src: blobUrl }))
+            .catch(() => {});
+          return;
+        }
         if (!followInChat(event)) return;
         const url =
           (displayedImage &&
             event.currentTarget.querySelector("img")?.currentSrc) ||
           resolvedSrc;
+        if (!url) return;
         preview.open({ id: url, name, src: url });
       }}
     >
@@ -313,7 +325,15 @@ export function ChatHtmlLink({
   const inline = useInlineHtmlPreview();
   const standalone = useContext(StandaloneHtmlLink);
   const expanded = inline?.src === preview.src;
+  const e2eeOnly =
+    hasNodeBlobFetcher() && preview.src.startsWith("/api/nodes/");
   const openFile = (event: MouseEvent<HTMLAnchorElement>) => {
+    if (e2eeOnly) {
+      event.preventDefault();
+      if (actions) actions.quick(preview, event.currentTarget);
+      else inline?.toggle(preview, event.currentTarget);
+      return;
+    }
     if (!isDesktopApp()) return;
     event.preventDefault();
     void openOriginalHtml(preview.src).catch((error) =>
@@ -322,9 +342,11 @@ export function ChatHtmlLink({
   };
   return (
     <a
-      href={htmlViewerURL(preview.src)}
-      target="_blank"
-      rel="noopener noreferrer"
+      href={e2eeOnly ? undefined : htmlViewerURL(preview.src)}
+      target={e2eeOnly ? undefined : "_blank"}
+      rel={e2eeOnly ? undefined : "noopener noreferrer"}
+      role={e2eeOnly ? "button" : undefined}
+      tabIndex={e2eeOnly ? 0 : undefined}
       title={preview.title}
       className={standalone ? "chat-html-card group/html-card" : undefined}
       data-html-preview-src={preview.src}
@@ -343,6 +365,16 @@ export function ChatHtmlLink({
               : undefined,
           ),
         ))}
+      onKeyDown={
+        e2eeOnly
+          ? (event) => {
+              if (event.key !== "Enter" && event.key !== " ") return;
+              event.preventDefault();
+              if (actions) actions.quick(preview, event.currentTarget);
+              else inline?.toggle(preview, event.currentTarget);
+            }
+          : undefined
+      }
       onClick={(event) => {
         if ((actions || inline) && followInChat(event)) {
           if (actions) actions.quick(preview, event.currentTarget);

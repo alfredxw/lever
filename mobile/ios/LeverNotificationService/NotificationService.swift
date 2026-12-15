@@ -22,7 +22,7 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
             verifiedNotice = LeverPushAuth.openVerifiedNotice(payload: payload)
             if let verifiedNotice {
                 // Persist a zero-RTT completion receipt immediately before attempting any
-                // network prefetch so both Hub timeout fallbacks and Direct LAN still know
+                // network prefetch so timeout fallbacks and Direct LAN still know
                 // this run has ended on Frame 0 when the user opens the app.
                 _ = LeverPushReceiptStore.save(notice: verifiedNotice.notice)
             }

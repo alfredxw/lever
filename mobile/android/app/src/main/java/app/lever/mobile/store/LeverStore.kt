@@ -39,6 +39,8 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.put
 import java.io.File
+import java.net.URI
+import java.net.URLDecoder
 import java.net.URLEncoder
 import java.util.UUID
 
@@ -132,7 +134,6 @@ data class LeverUiState(
 ) {
     val isPaired: Boolean get() = coreStatus.paired
     val isDemoMode: Boolean get() = coreStatus.demo == true
-    val isDirectMode: Boolean get() = coreStatus.direct == true
     val spaceId: String? get() = account?.spaces?.firstOrNull()?.id ?: coreStatus.spaceId
     val spacePath: String? get() = spaceId?.takeIf { it.isNotEmpty() }?.let { "/api/spaces/$it" }
     val hostDevices: List<DeviceInfo>
@@ -193,9 +194,7 @@ class LeverStore(context: Context) {
     private val comparisonsByKey = mutableMapOf<String, List<ComparisonRecord>>()
     private val nextBeforeMain = mutableMapOf<String, Long>()
     private val nextBeforeTopic = mutableMapOf<String, Long>()
-    private val hubReadCursors = mutableMapOf<String, Map<String, Long>>()
     private val localReadCursors = mutableMapOf<String, Long>()
-    private val hubClearedCursors = mutableMapOf<String, Map<String, Long>>()
     private val localClearedCursors = mutableMapOf<String, Long>()
     private val localRestoreBase = mutableMapOf<String, Long>()
     private val localPinOverrides = mutableMapOf<String, LocalPinOverride>()
@@ -247,16 +246,12 @@ class LeverStore(context: Context) {
     private suspend fun hydrateFromDatabase() {
         val cachedAccount = db.loadKV<AccountInfo>("account")
         val cachedDevices = db.loadKV<List<DeviceInfo>>("devices").orEmpty()
-        val cachedRead = db.loadKV<Map<String, Map<String, Long>>>("hub_read_cursors").orEmpty()
         val cachedLocalRead = db.loadKV<Map<String, Long>>("local_read_cursors").orEmpty()
-        val cachedCleared = db.loadKV<Map<String, Map<String, Long>>>("hub_cleared_cursors").orEmpty()
         val cachedLocalCleared = db.loadKV<Map<String, Long>>("local_cleared_cursors").orEmpty()
         val cachedDrafts = db.loadKV<Map<String, ComposerDraft>>("composer_drafts").orEmpty()
         val cachedUsage = db.loadKV<Map<String, DeviceUsageOverview>>("usage_overview_by_device").orEmpty()
 
-        hubReadCursors.putAll(cachedRead)
         localReadCursors.putAll(cachedLocalRead)
-        hubClearedCursors.putAll(cachedCleared)
         localClearedCursors.putAll(cachedLocalCleared)
 
         for (dev in cachedDevices.filter { (it.role == "workstation" || it.role == "executor") && !it.revoked }) {
@@ -857,8 +852,17 @@ class LeverStore(context: Context) {
 
     suspend fun pair(link: String, deviceName: String = android.os.Build.MODEL.orEmpty().ifBlank { "Android" }): Result<Unit> {
         return runCatching {
+            val trimmed = link.trim()
+            if (isLegacyHubPairLink(trimmed)) {
+                throw LeverCoreException.Message(
+                    L(
+                        "当前版本已下线 Lever Hub，请改用 Lever Cloud、独立盲中继或局域网直连配对",
+                        "Lever Hub is no longer supported. Use Lever Cloud, Standalone Blind Relay, or LAN direct pairing instead.",
+                    ),
+                )
+            }
             val wasDemo = _state.value.isDemoMode
-            LeverBridge.pair(link.trim(), deviceName)
+            LeverBridge.pair(trimmed, deviceName)
             val status = LeverBridge.status()
             if (wasDemo && status.demo != true) {
                 resetAfterUnpair(null)
@@ -885,8 +889,11 @@ class LeverStore(context: Context) {
             if (status.paired) {
                 runCatching { LeverBridge.setWatch(true) }
                 refreshAll(silent = false)
-                loadPushSettings()
+                syncPushStateOnForeground()
                 worksStore.bootstrap()
+            } else {
+                runCatching { LeverBridge.setWatch(false) }
+                resetAfterUnpair(null)
             }
         }
     }
@@ -902,16 +909,14 @@ class LeverStore(context: Context) {
         workspaceRevision++
         val status = runCatching { LeverBridge.status() }.getOrDefault(CoreStatus())
         if (status.paired) {
-            // Remaining Cloud / direct peers stay intact after disconnecting Hub:
-            // prune Hub-only caches, reset push state, and resume live sync.
+            // Remaining Cloud / direct peers stay intact after removing a peer:
+            // prune stale peer caches, reset push state, and resume live sync.
             val keepPeers = status.directPeerIds.orEmpty().toSet()
             indexByDevice.keys.retainAll(keepPeers)
             overviewRequestsByDevice.keys.retainAll(keepPeers)
             chatRecordsByKey.keys.retainAll { it.substringBefore("|") in keepPeers }
             queuedRunsByKey.keys.retainAll { it.substringBefore("|") in keepPeers }
             comparisonsByKey.keys.retainAll { it.substringBefore("|") in keepPeers }
-            hubReadCursors.clear()
-            hubClearedCursors.clear()
             LeverFirebaseManager.clear(appContext)
             LiveProgressNotifier.dismiss(appContext)
             _state.update {
@@ -933,9 +938,7 @@ class LeverStore(context: Context) {
         chatRecordsByKey.clear()
         queuedRunsByKey.clear()
         comparisonsByKey.clear()
-        hubReadCursors.clear()
         localReadCursors.clear()
-        hubClearedCursors.clear()
         localClearedCursors.clear()
         pendingSends.clear()
         db.clearAll()
@@ -972,6 +975,41 @@ class LeverStore(context: Context) {
             runCatching { LeverBridge.setWatch(true) }
             refreshAll(silent = true, forceReconnect = false)
             worksStore.refreshAll(silent = true)
+            syncPushStateOnForeground()
+        }
+    }
+
+    private suspend fun syncPushStateOnForeground() {
+        if (!_state.value.isPaired) return
+        val targets = runCatching { LeverBridge.request<PushTargets>("GET", "/native/push/targets") }.getOrNull()
+        val settings = runCatching { LeverBridge.request<PushSettings>("GET", "/native/push") }.getOrNull()
+        settings?.firebase?.takeIf { it.isValid }?.let {
+            LeverFirebaseManager.configureAndPersist(appContext, it)
+        }
+        if (targets != null || settings != null) {
+            _state.update { st ->
+                st.copy(
+                    pushTargets = targets ?: st.pushTargets,
+                    pushSettings = settings ?: st.pushSettings,
+                )
+            }
+        }
+        val st = _state.value
+        val hasPushChannel = (settings?.available == true) || st.pushSettings.available ||
+            (targets?.anyAvailable == true) || st.pushTargets.anyAvailable
+        val pushEnabled = (settings?.enabled == true) || st.pushSettings.enabled ||
+            (st.coreStatus.pushEnabled == true)
+        if (pushEnabled && hasPushChannel && LiveProgressNotifier.canPostNotifications(appContext)) {
+            runCatching {
+                val token = LeverFirebaseManager.fetchFcmToken(appContext)
+                if (token.isNotBlank()) {
+                    LeverBridge.registerPushToken(token)
+                    val nextStatus = runCatching { LeverBridge.status() }.getOrNull()
+                    if (nextStatus != null) {
+                        _state.update { it.copy(coreStatus = nextStatus) }
+                    }
+                }
+            }
         }
     }
 
@@ -1016,21 +1054,6 @@ class LeverStore(context: Context) {
                 }.getOrDefault(emptyList())
 
                 _state.update { it.copy(account = me, devices = fetchedDevices, directPeers = directList) }
-
-                if (!_state.value.isDirectMode) {
-                    coroutineScope {
-                        val readJob = async { runCatching { LeverBridge.request<Map<String, Map<String, Long>>>("GET", "$spacePath/read") }.getOrNull() }
-                        val clearJob = async { runCatching { LeverBridge.request<Map<String, Map<String, Long>>>("GET", "$spacePath/cleared") }.getOrNull() }
-                        readJob.await()?.let {
-                            hubReadCursors.clear(); hubReadCursors.putAll(it)
-                            db.saveKV("hub_read_cursors", it)
-                        }
-                        clearJob.await()?.let {
-                            hubClearedCursors.clear(); hubClearedCursors.putAll(it)
-                            db.saveKV("hub_cleared_cursors", it)
-                        }
-                    }
-                }
 
                 val hosts = fetchedDevices.filter { (it.role == "workstation" || it.role == "executor") && !it.revoked }
                 var anyHostOk = hosts.isEmpty()
@@ -2011,8 +2034,7 @@ class LeverStore(context: Context) {
     }
 
     fun markSessionsRead(deviceId: String, marks: List<ReadMark>) {
-        if (marks.isEmpty()) return
-        val space = _state.value.spacePath ?: return
+        if (marks.isEmpty() || !_state.value.isPaired) return
         for (m in marks) {
             val key = "$deviceId:${m.sessionId}"
             localReadCursors[key] = maxOf(localReadCursors[key] ?: 0L, m.sequence)
@@ -2021,14 +2043,18 @@ class LeverStore(context: Context) {
         scope.launch {
             db.saveKV("local_read_cursors", localReadCursors.toMap())
             runCatching {
-                LeverBridge.requestVoidTyped("POST", "$space/read", ReadSyncRequest(deviceId, marks))
+                val payload = LeverJson.encodeToString(
+                    buildJsonObject {
+                        put("items", LeverJson.encodeToJsonElement(marks))
+                    },
+                )
+                LeverBridge.requestVoid("POST", "/api/nodes/${enc(deviceId)}/sessions/read", payload)
             }
         }
     }
 
     fun clearSessions(deviceId: String, marks: List<ClearMark>, readMarks: List<ReadMark> = emptyList()) {
-        if (marks.isEmpty()) return
-        val space = _state.value.spacePath ?: return
+        if (marks.isEmpty() || !_state.value.isPaired) return
         for (m in marks) {
             localClearedCursors["$deviceId:${m.sessionId}"] = m.sequence
         }
@@ -2037,13 +2063,18 @@ class LeverStore(context: Context) {
         scope.launch {
             db.saveKV("local_cleared_cursors", localClearedCursors.toMap())
             runCatching {
-                LeverBridge.requestVoidTyped("POST", "$space/cleared", ClearSyncRequest(deviceId, marks))
+                val payload = LeverJson.encodeToString(
+                    buildJsonObject {
+                        put("items", LeverJson.encodeToJsonElement(marks))
+                    },
+                )
+                LeverBridge.requestVoid("POST", "/api/nodes/${enc(deviceId)}/sessions/cleared", payload)
             }
         }
     }
 
     fun restoreClearedSession(deviceId: String, sessionId: String, serverClearedSeq: Long) {
-        val space = _state.value.spacePath ?: return
+        if (!_state.value.isPaired) return
         val key = "$deviceId:$sessionId"
         localClearedCursors[key] = 0L
         localRestoreBase[key] = serverClearedSeq
@@ -2051,13 +2082,18 @@ class LeverStore(context: Context) {
         scope.launch {
             db.saveKV("local_cleared_cursors", localClearedCursors.toMap())
             runCatching {
-                LeverBridge.requestVoidTyped("POST", "$space/cleared", ClearSyncRequest(deviceId, listOf(ClearMark(sessionId, 0L))))
+                val payload = LeverJson.encodeToString(
+                    buildJsonObject {
+                        put("items", LeverJson.encodeToJsonElement(listOf(ClearMark(sessionId, 0L))))
+                    },
+                )
+                LeverBridge.requestVoid("POST", "/api/nodes/${enc(deviceId)}/sessions/cleared", payload)
             }
         }
     }
 
     fun togglePinTopic(deviceId: String, topicId: String, currentlyPinned: Boolean, serverPinnedAt: Long = 0L) {
-        val space = _state.value.spacePath ?: return
+        if (!_state.value.isPaired) return
         val nextPinnedAt = if (currentlyPinned) 0L else System.currentTimeMillis()
         localPinOverrides["$deviceId:$topicId"] = LocalPinOverride(nextPinnedAt, serverPinnedAt)
         rebuildProjections()
@@ -2068,7 +2104,7 @@ class LeverStore(context: Context) {
                         put("items", LeverJson.encodeToJsonElement(listOf(PinMark(topicId, nextPinnedAt))))
                     },
                 )
-                LeverBridge.requestVoid("POST", "$space/nodes/${enc(deviceId)}/sessions/pinned", payload)
+                LeverBridge.requestVoid("POST", "/api/nodes/${enc(deviceId)}/sessions/pinned", payload)
             }
         }
     }
@@ -2241,15 +2277,29 @@ class LeverStore(context: Context) {
             showBanner(L("已关闭系统推送", "Push notifications disabled"))
             return@runCatching
         }
+        val targets = runCatching { LeverBridge.request<PushTargets>("GET", "/native/push/targets") }.getOrNull()
         val settings = LeverBridge.request<PushSettings>("GET", "/native/push")
-        if (!settings.available) throw LeverCoreException.Message(L("Hub 尚未配置此平台的系统推送", "Push notifications aren't configured on this Hub for Android"))
+        if (!settings.available && targets?.anyAvailable != true) {
+            throw LeverCoreException.Message(
+                L(
+                    "请先登录 Lever Cloud 以启用加密推送（或在直连主机数据目录配置 push.json 后重启）",
+                    "Sign in to Lever Cloud to enable encrypted push (or add push.json in your host data directory and restart)",
+                ),
+            )
+        }
         settings.firebase?.takeIf { it.isValid }?.let {
             LeverFirebaseManager.configureAndPersist(appContext, it)
         }
         val token = LeverFirebaseManager.fetchFcmToken(appContext)
         LeverBridge.registerPushToken(token)
         val status = LeverBridge.status()
-        _state.update { it.copy(coreStatus = status, pushSettings = settings.copy(enabled = true)) }
+        _state.update {
+            it.copy(
+                coreStatus = status,
+                pushTargets = targets ?: it.pushTargets,
+                pushSettings = settings.copy(enabled = true),
+            )
+        }
         showBanner(L("已开启系统推送通知", "Push notifications enabled"))
     }
 
@@ -2716,6 +2766,15 @@ class LeverStore(context: Context) {
 
     fun handleIncomingUri(uri: Uri) {
         val raw = uri.toString()
+        if (isLegacyHubPairLink(raw)) {
+            showBanner(
+                L(
+                    "当前版本已下线 Lever Hub，请改用 Lever Cloud、独立盲中继或局域网直连配对",
+                    "Lever Hub is no longer supported. Use Lever Cloud, Standalone Blind Relay, or LAN direct pairing instead.",
+                ),
+            )
+            return
+        }
         if (LeverBridge.isValidPairLink(raw)) {
             scope.launch { pair(raw) }
             return
@@ -2891,9 +2950,7 @@ class LeverStore(context: Context) {
         val rows = LeverStoreProjections.buildFeedRows(
             devices = st.devices,
             indexByDevice = indexByDevice,
-            hubReadCursors = hubReadCursors,
             localReadCursors = localReadCursors,
-            hubClearedCursors = hubClearedCursors,
             localClearedCursors = localClearedCursors,
             localRestoreBase = localRestoreBase,
             localPinOverrides = localPinOverrides,
@@ -2924,9 +2981,7 @@ class LeverStore(context: Context) {
             deviceId = route.deviceId,
             agentId = route.agentId,
             indexRecords = indexByDevice[route.deviceId].orEmpty(),
-            hubReadCursors = hubReadCursors,
             localReadCursors = localReadCursors,
-            hubClearedCursors = hubClearedCursors,
             localClearedCursors = localClearedCursors,
             localRestoreBase = localRestoreBase,
             localPinOverrides = localPinOverrides,
@@ -2952,9 +3007,7 @@ class LeverStore(context: Context) {
             queuedRuns = key?.let { queuedRunsByKey[it] }.orEmpty(),
             comparisons = key?.let { comparisonsByKey[it] }.orEmpty(),
             pendingSends = pendingSends,
-            hubReadCursors = hubReadCursors,
             localReadCursors = localReadCursors,
-            hubClearedCursors = hubClearedCursors,
             localClearedCursors = localClearedCursors,
             localRestoreBase = localRestoreBase,
             localPinOverrides = localPinOverrides,
@@ -3038,6 +3091,32 @@ class LeverStore(context: Context) {
 
     companion object {
         const val DEMO_PAIR_LINK = "leverdevice://pair?demo=1"
+
+        fun isLegacyHubPairLink(raw: String): Boolean {
+            val trimmed = raw.trim()
+            val uri = runCatching { URI(trimmed) }.getOrNull() ?: return false
+            if (!uri.scheme.equals("leverdevice", ignoreCase = true) || !uri.host.equals("pair", ignoreCase = true)) {
+                return false
+            }
+            val query = uri.rawQuery ?: return false
+            val params = mutableMapOf<String, String>()
+            for (part in query.split('&')) {
+                if (part.isEmpty()) continue
+                val eq = part.indexOf('=')
+                val k = if (eq >= 0) part.substring(0, eq) else part
+                val v = if (eq >= 0) part.substring(eq + 1) else ""
+                val decodedKey = runCatching { URLDecoder.decode(k, "UTF-8") }.getOrDefault(k)
+                val decodedVal = runCatching { URLDecoder.decode(v, "UTF-8") }.getOrDefault(v)
+                if (decodedKey.isNotEmpty() && decodedVal.isNotEmpty()) {
+                    params[decodedKey] = decodedVal
+                }
+            }
+            val demo = params["demo"]?.lowercase()
+            if (demo == "1" || demo == "true") return false
+            val hasDirect = !params["addr"].isNullOrBlank() || !params["lan"].isNullOrBlank()
+            val hasHub = !params["hub"].isNullOrBlank()
+            return hasHub && !hasDirect
+        }
 
         internal fun mergeSessionRecord(existing: ArchiveRecord, incoming: ArchiveRecord): ArchiveRecord {
             val inUnread = incoming.unreadSequence ?: 0L

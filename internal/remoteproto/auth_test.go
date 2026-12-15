@@ -1,15 +1,11 @@
 package remoteproto
 
 import (
-	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
-	"net/http"
 	"net/http/httptest"
-	"strings"
-	"sync"
 	"testing"
 	"time"
 )
@@ -181,109 +177,4 @@ func TestHubTransportConfiguresHTTP2Keepalive(t *testing.T) {
 	if tr.HTTP2 == nil || tr.HTTP2.SendPingTimeout <= 0 || tr.HTTP2.PingTimeout <= 0 || tr.HTTP2.WriteByteTimeout <= 0 {
 		t.Fatalf("expected HTTP2 keepalive/write timeouts configured, got %+v", tr.HTTP2)
 	}
-	http1Tr, ok := (ClientState{}).HTTP1StreamingClient().Transport.(*http.Transport)
-	if !ok {
-		t.Fatal("expected *http.Transport from HTTP1StreamingClient")
-	}
-	if http1Tr.ForceAttemptHTTP2 || http1Tr.HTTP2 != nil {
-		t.Fatalf("expected HTTP1StreamingClient to disable HTTP/2, got ForceAttemptHTTP2=%v HTTP2=%+v", http1Tr.ForceAttemptHTTP2, http1Tr.HTTP2)
-	}
-}
-
-func TestClientStateDoRetriesIdempotentEOFWithFreshNonce(t *testing.T) {
-	_, priv, _ := ed25519.GenerateKey(rand.Reader)
-	var (
-		mu          sync.Mutex
-		putNonces   []string
-		patchNonces []string
-		patchLang   string
-		postHits    int
-	)
-	dropConn := func(w http.ResponseWriter) {
-		hj, ok := w.(http.Hijacker)
-		if !ok {
-			t.Fatal("httptest server does not support hijacking")
-		}
-		conn, _, err := hj.Hijack()
-		if err != nil {
-			t.Fatalf("hijack failed: %v", err)
-		}
-		_ = conn.Close()
-	}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		defer mu.Unlock()
-		switch {
-		case r.Method == http.MethodPut && r.URL.Path == "/api/spaces/sp-1/push":
-			putNonces = append(putNonces, r.Header.Get("X-Lever-Nonce"))
-			if len(putNonces) == 1 {
-				dropConn(w)
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"available":true,"enabled":true}`))
-		case r.Method == http.MethodPatch && r.URL.Path == "/api/spaces/sp-1/push":
-			patchNonces = append(patchNonces, r.Header.Get("X-Lever-Nonce"))
-			patchLang = r.Header.Get("Accept-Language")
-			if len(patchNonces) == 1 {
-				dropConn(w)
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"available":true,"enabled":true}`))
-		case r.Method == http.MethodPost && r.URL.Path == "/api/spaces/sp-1/push/test":
-			postHits++
-			dropConn(w)
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer srv.Close()
-
-	st := ClientState{
-		Origin: srv.URL,
-		Key:    priv,
-		Membership: Membership{
-			SpaceID:  "sp-1",
-			DeviceID: "dev-1",
-			Role:     Controller,
-			Token:    strings.Repeat("a", 43),
-		},
-	}
-
-	var out PushSettings
-	if err := st.Do(context.Background(), http.MethodPut, st.SpacePath()+"/push", map[string]string{"token": "tok"}, &out); err != nil {
-		t.Fatalf("expected PUT retry on EOF to succeed, got %v", err)
-	}
-	if !out.Available || !out.Enabled {
-		t.Fatalf("unexpected decoded push settings: %+v", out)
-	}
-	mu.Lock()
-	if len(putNonces) != 2 || putNonces[0] == "" || putNonces[1] == "" || putNonces[0] == putNonces[1] {
-		mu.Unlock()
-		t.Fatalf("expected 2 distinct PUT nonces across retry, got %v", putNonces)
-	}
-	mu.Unlock()
-
-	out = PushSettings{}
-	headers := http.Header{"Accept-Language": {"zh-Hans"}}
-	if err := st.DoRawIdempotent(context.Background(), http.MethodPatch, st.SpacePath()+"/push", []byte(`{}`), headers, &out); err != nil {
-		t.Fatalf("expected PATCH DoRawIdempotent retry on EOF to succeed, got %v", err)
-	}
-	mu.Lock()
-	if len(patchNonces) != 2 || patchNonces[0] == patchNonces[1] || patchLang != "zh-Hans" {
-		mu.Unlock()
-		t.Fatalf("unexpected PATCH retry state: nonces=%v lang=%q", patchNonces, patchLang)
-	}
-	mu.Unlock()
-
-	if err := st.Do(context.Background(), http.MethodPost, st.SpacePath()+"/push/test", nil, nil); err == nil {
-		t.Fatal("expected non-idempotent POST EOF to fail without retry")
-	}
-	mu.Lock()
-	if postHits != 1 {
-		mu.Unlock()
-		t.Fatalf("expected non-idempotent POST to hit server once, got %d", postHits)
-	}
-	mu.Unlock()
 }

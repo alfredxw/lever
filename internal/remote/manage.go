@@ -16,6 +16,7 @@ import (
 	"lever/internal/analytics"
 	"lever/internal/app"
 	"lever/internal/bonjour"
+	"lever/internal/cloudclient"
 	"lever/internal/device"
 	"lever/internal/model"
 	p "lever/internal/remoteproto"
@@ -52,31 +53,36 @@ type Management struct {
 
 // CloudManageInput carries parameters for Lever Cloud and standalone Relay management actions.
 type CloudManageInput struct {
-	ControlPlaneURL string `json:"controlPlaneUrl,omitempty"`
-	Email           string `json:"email,omitempty"`
-	Code            string `json:"code,omitempty"`
-	Provider        string `json:"provider,omitempty"`
-	ClientType      string `json:"clientType,omitempty"`
-	Intent          string `json:"intent,omitempty"`
-	LoginID         string `json:"loginId,omitempty"`
-	ChallengeID     string `json:"challengeId,omitempty"`
-	InviteID        string `json:"inviteId,omitempty"`
-	PollSecret      string `json:"pollSecret,omitempty"`
-	CodeVerifier    string `json:"codeVerifier,omitempty"`
-	DeviceName      string `json:"deviceName,omitempty"`
-	Draining        *bool  `json:"draining,omitempty"`
-	Role            string `json:"role,omitempty"`
-	TargetDeviceID  string `json:"targetDeviceId,omitempty"`
-	TargetHostPub   []byte `json:"targetHostPub,omitempty"`
-	QRLink          string `json:"qrLink,omitempty"`
-	ExpiresAt       int64  `json:"expiresAt,omitempty"`
-	PreferredRegion string `json:"preferredRegion,omitempty"`
-	CustomRelayURL  string `json:"customRelayUrl,omitempty"`
-	RelayTLSPin     string `json:"relayTlsPin,omitempty"`
-	Plan            string `json:"plan,omitempty"`
-	SuccessURL      string `json:"successUrl,omitempty"`
-	CancelURL       string `json:"cancelUrl,omitempty"`
-	ReturnURL       string `json:"returnUrl,omitempty"`
+	ControlPlaneURL string                     `json:"controlPlaneUrl,omitempty"`
+	Email           string                     `json:"email,omitempty"`
+	Code            string                     `json:"code,omitempty"`
+	Provider        string                     `json:"provider,omitempty"`
+	ClientType      string                     `json:"clientType,omitempty"`
+	Intent          string                     `json:"intent,omitempty"`
+	LoginID         string                     `json:"loginId,omitempty"`
+	ChallengeID     string                     `json:"challengeId,omitempty"`
+	InviteID        string                     `json:"inviteId,omitempty"`
+	PollSecret      string                     `json:"pollSecret,omitempty"`
+	CodeVerifier    string                     `json:"codeVerifier,omitempty"`
+	DeviceName      string                     `json:"deviceName,omitempty"`
+	Draining        *bool                      `json:"draining,omitempty"`
+	Role            string                     `json:"role,omitempty"`
+	TargetDeviceID  string                     `json:"targetDeviceId,omitempty"`
+	TargetHostPub   []byte                     `json:"targetHostPub,omitempty"`
+	QRLink          string                     `json:"qrLink,omitempty"`
+	ExpiresAt       int64                      `json:"expiresAt,omitempty"`
+	Persistent      bool                       `json:"persistent,omitempty"`
+	PreferredRegion string                     `json:"preferredRegion,omitempty"`
+	CustomRelayURL  string                     `json:"customRelayUrl,omitempty"`
+	RelayTLSPin     string                     `json:"relayTlsPin,omitempty"`
+	Plan            string                     `json:"plan,omitempty"`
+	SuccessURL      string                     `json:"successUrl,omitempty"`
+	CancelURL       string                     `json:"cancelUrl,omitempty"`
+	ReturnURL       string                     `json:"returnUrl,omitempty"`
+	DisplayName     *string                    `json:"displayName,omitempty"`
+	AvatarSet       bool                       `json:"avatarSet,omitempty"`
+	Avatar          *cloudclient.AccountAvatar `json:"avatar,omitempty"`
+	SessionID       string                     `json:"sessionId,omitempty"`
 }
 
 func (h *Host) Paired() bool {
@@ -205,7 +211,11 @@ func (h *Host) Manage(ctx context.Context, in Management) (any, error) {
 		"cloud_qr_login_start", "cloud_qr_login_poll",
 		"cloud_invite_start", "cloud_invite_poll", "cloud_invite_cancel", "cloud_invite_join",
 		"cloud_devices", "cloud_endorse", "cloud_approve_web_qr", "cloud_approve_qr", "cloud_revoke_device",
-		"cloud_update_device", "cloud_update_settings", "cloud_sync", "cloud_logout", "cloud_delete_account", "cloud_checkout", "cloud_portal":
+		"cloud_update_device", "cloud_update_settings", "cloud_sync", "cloud_logout", "cloud_delete_account",
+		"cloud_update_profile", "cloud_email_change_start", "cloud_email_change_confirm",
+		"cloud_reauth_email_start", "cloud_reauth_email_verify",
+		"cloud_sessions", "cloud_revoke_session", "cloud_revoke_other_sessions",
+		"cloud_checkout", "cloud_portal":
 		return h.manageRelayCloud(ctx, in)
 	case "bootstrap":
 		return h.bootstrapLocalNode(ctx, in)
@@ -328,11 +338,7 @@ func (h *Host) Manage(ctx context.Context, in Management) (any, error) {
 		}
 		h.reload()
 		if err == nil {
-			if direct {
-				h.App.RecordAnalyticsAction(analytics.ActionDevicePairedLAN)
-			} else {
-				h.App.RecordAnalyticsAction(analytics.ActionDevicePairedHub)
-			}
+			h.App.RecordAnalyticsAction(analytics.ActionDevicePairedLAN)
 		}
 		return v, err
 	}
@@ -360,20 +366,6 @@ func (h *Host) Manage(ctx context.Context, in Management) (any, error) {
 			} else {
 				in.Scope = bindings[0].SharedScope
 			}
-		case "unpair", "devices", "control":
-			var hubs []Binding
-			for _, b := range bindings {
-				if !b.Direct {
-					hubs = append(hubs, b)
-				}
-			}
-			if len(hubs) == 1 {
-				in.Scope = hubs[0].SharedScope
-			} else if len(bindings) == 1 {
-				in.Scope = bindings[0].SharedScope
-			} else {
-				return nil, errors.New("select a paired Hub and space")
-			}
 		default:
 			if len(bindings) == 1 {
 				in.Scope = bindings[0].SharedScope
@@ -388,20 +380,13 @@ func (h *Host) Manage(ctx context.Context, in Management) (any, error) {
 						break
 					}
 				}
-				if in.Scope.HubID == "" && in.Action == "trust" {
-					var hubs []Binding
-					for _, b := range bindings {
-						if !b.Direct {
-							hubs = append(hubs, b)
-						}
-					}
-					if len(hubs) == 1 {
-						in.Scope = hubs[0].SharedScope
-					}
-				}
 			}
 			if in.Scope.HubID == "" || in.Scope.SpaceID == "" {
-				return nil, errors.New("select a paired Hub and space")
+				scope, _, err := h.ensureDirectScope(ctx, false)
+				if err != nil {
+					return nil, err
+				}
+				in.Scope = scope
 			}
 		}
 	}
@@ -556,25 +541,11 @@ func (h *Host) Manage(ctx context.Context, in Management) (any, error) {
 		}
 		h.reload()
 		return true, err
-	case "unpair":
-		h.configMu.Lock()
-		defer h.configMu.Unlock()
-		return true, h.Unpair(ctx, in.Scope)
 	case "inbox":
 		if !st.Membership.Role.Executes() {
 			return nil, errors.New("executor role required")
 		}
 		return store.List[p.InboxItem](ctx, h.App.Store.DB, `SELECT json_object('intent',json(intent),'receipt',json(receipt)) FROM peer_delegation_reviews WHERE hub=? AND space=? AND json_extract(receipt,'$.status')='pending'`, in.Scope.HubID, in.Scope.SpaceID)
-	case "devices":
-		var result json.RawMessage
-		err := st.Do(ctx, "GET", st.SpacePath()+"/"+in.Action, nil, &result)
-		if err == nil {
-			var devs []p.Device
-			if json.Unmarshal(result, &devs) == nil {
-				h.pruneRevokedHubControllers(ctx, in.Scope, devs)
-			}
-		}
-		return result, err
 	case "accept", "decline":
 		h.configMu.Lock()
 		defer h.configMu.Unlock()
@@ -583,46 +554,9 @@ func (h *Host) Manage(ctx context.Context, in Management) (any, error) {
 			return nil, sql.ErrNoRows
 		}
 		return result, err
-	case "control":
-		out, err := Control(ctx, st, in.Method, in.Path, in.Body)
-		if err == nil && in.Method == http.MethodDelete {
-			if id, ok := strings.CutPrefix(in.Path, st.SpacePath()+"/devices/"); ok && id != "" && !strings.Contains(id, "/") {
-				h.pruneRevokedHubControllers(ctx, in.Scope, []p.Device{{Identity: p.Identity{ID: id}, Revoked: true}})
-				h.reload()
-			}
-		}
-		return out, err
 	default:
 		return nil, errors.New("unknown device management action")
 	}
-}
-func Control(ctx context.Context, st p.ClientState, method, path string, body json.RawMessage) (json.RawMessage, error) {
-	if !st.Membership.Role.Controls() {
-		return nil, errors.New("controller role required")
-	}
-	if path != "/api/me" {
-		root := st.SpacePath() + "/"
-		suffix, ok := strings.CutPrefix(path, root)
-		if !ok {
-			return nil, errors.New("outside paired space")
-		}
-		switch strings.SplitN(suffix, "/", 2)[0] {
-		case "devices", "tickets", "nodes":
-		default:
-			return nil, errors.New("unknown control resource")
-		}
-	}
-	switch method {
-	case "GET", "POST", "PATCH", "DELETE":
-	default:
-		return nil, errors.New("unsupported method")
-	}
-	var out json.RawMessage
-	req, err := st.Request(ctx, method, path, body)
-	if err == nil {
-		err = p.Exchange(st.HTTPClient(), req, &out)
-	}
-	return out, err
 }
 func (h *Host) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -639,14 +573,24 @@ func (h *Host) Handler() http.Handler {
 			code := 400
 			var e *p.HTTPError
 			var ae *app.Error
+			var ce *cloudclient.APIError
 			if errors.As(err, &ae) {
 				code = ae.Status
 			}
 			if errors.As(err, &e) {
 				code = e.Status
 			}
+			payload := map[string]string{"error": err.Error()}
+			if errors.As(err, &ce) {
+				if ce.Status >= 400 && ce.Status < 600 {
+					code = ce.Status
+				}
+				if ce.Code != "" {
+					payload["code"] = ce.Code
+				}
+			}
 			w.WriteHeader(code)
-			json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+			json.NewEncoder(w).Encode(payload)
 			return
 		}
 		json.NewEncoder(w).Encode(result)

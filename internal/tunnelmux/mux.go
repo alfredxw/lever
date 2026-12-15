@@ -18,9 +18,6 @@ import (
 )
 
 const (
-	// ALPN identifies the Lever QUIC reverse tunnel protocol.
-	ALPN = "lever-tunnel/1"
-
 	maxControlFrame = 4 << 20
 )
 
@@ -139,21 +136,11 @@ func quicConfig() *quic.Config {
 	}
 }
 
-// ListenQUIC starts a QUIC listener for Lever reverse tunnels.
-func ListenQUIC(addr string, tlsCfg *tls.Config) (*quic.Listener, error) {
-	return ListenQUICProtos(addr, tlsCfg, []string{ALPN})
-}
-
 // ListenQUICProtos starts a QUIC listener advertising one or more ALPN protocols.
 func ListenQUICProtos(addr string, tlsCfg *tls.Config, protos []string) (*quic.Listener, error) {
 	cfg := tlsCfg.Clone()
 	cfg.NextProtos = append([]string(nil), protos...)
 	return quic.ListenAddr(addr, cfg, quicConfig())
-}
-
-// DialQUIC dials a Lever Hub QUIC listener.
-func DialQUIC(ctx context.Context, addr string, tlsCfg *tls.Config) (*quic.Conn, error) {
-	return DialQUICProto(ctx, addr, tlsCfg, ALPN)
 }
 
 // DialQUICProto dials a QUIC listener using the specified ALPN protocol.

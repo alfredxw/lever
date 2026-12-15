@@ -33,7 +33,7 @@ type MobileDirectory struct {
 	refreshed      bool
 }
 
-func (d *MobileDirectory) Refresh(ctx context.Context, accounts Accounts, lan *lanclient.Client, hub []p.Device) []p.Device {
+func (d *MobileDirectory) Refresh(ctx context.Context, accounts Accounts, lan *lanclient.Client) []p.Device {
 	targets := map[string]Target{}
 	directByID := map[string]p.ClientState{}
 	for _, peer := range accounts.direct() {
@@ -42,37 +42,19 @@ func (d *MobileDirectory) Refresh(ctx context.Context, accounts Accounts, lan *l
 		directByID[id.ID] = pCopy
 		targets[id.ID] = Target{Info: p.Device{Identity: id, SpaceID: pCopy.Membership.SpaceID, Name: pCopy.HostName, Platform: pCopy.HostPlatform, Role: p.Workstation}, LAN: &pCopy}
 	}
-	result := make([]p.Device, 0, len(hub)+len(targets))
-	seen := map[string]bool{}
-	for _, dev := range hub {
-		if dev.Role.Executes() && !dev.Revoked && accounts.Origin != "" {
-			t := targets[dev.ID]
-			if t.Info.ID == "" || bytes.Equal(t.Info.PublicKey, dev.PublicKey) {
-				t.Info = dev
-				hubCopy := accounts.ClientState
-				t.Hub = &hubCopy
-				targets[dev.ID] = t
-			}
-		}
-		seen[dev.ID] = true
-		result = append(result, dev)
-	}
+	result := make([]p.Device, 0, len(targets))
 	d.mu.Lock()
 	next := make(map[string]*Node, len(targets))
 	for id, t := range targets {
 		n := d.nodes[id]
 		if n == nil {
 			n = New(t, lan)
-			n.upgradeSuccesses = 1
-			n.upgradeCooldown = 15 * time.Second
 			n.onRouteChanged = d.OnRouteChanged
 		} else {
 			n.Update(t)
 		}
 		next[id] = n
-		if !seen[id] {
-			result = append(result, t.Info)
-		}
+		result = append(result, t.Info)
 	}
 	d.nodes = next
 	d.refreshed = true
@@ -97,12 +79,10 @@ func (d *MobileDirectory) Refresh(ctx context.Context, accounts Accounts, lan *l
 				if peer, ok := directByID[devID]; ok {
 					revokedMu.Lock()
 					revokedPeers = append(revokedPeers, peer)
-					if targets[devID].Hub == nil {
-						if dropped == nil {
-							dropped = map[string]bool{}
-						}
-						dropped[devID] = true
+					if dropped == nil {
+						dropped = map[string]bool{}
 					}
+					dropped[devID] = true
 					revokedMu.Unlock()
 				}
 			}
@@ -205,41 +185,22 @@ func (d *MobileDirectory) EnsureNode(ctx context.Context, accounts Accounts, lan
 	if d.node(id) != nil {
 		return true
 	}
-	var target Target
-	if peer, ok := accounts.DirectPeer(id); ok {
-		pCopy := peer
-		target = Target{
-			Info: p.Device{
-				Identity: pCopy.Membership.Hub,
-				SpaceID:  pCopy.Membership.SpaceID,
-				Name:     pCopy.HostName,
-				Platform: pCopy.HostPlatform,
-				Role:     p.Workstation,
-			},
-			LAN: &pCopy,
-		}
-		if !accounts.IsDirect() && accounts.Origin != "" {
-			hubCopy := accounts.ClientState
-			target.Hub = &hubCopy
-			target.Info.Online = true
-		}
-	} else if !accounts.IsDirect() && accounts.Origin != "" {
-		hubCopy := accounts.ClientState
-		target = Target{
-			Info: p.Device{
-				Identity: p.Identity{ID: id},
-				SpaceID:  accounts.Membership.SpaceID,
-				Role:     p.Workstation,
-				Online:   true,
-			},
-			Hub: &hubCopy,
-		}
-	} else {
+	peer, ok := accounts.DirectPeer(id)
+	if !ok {
 		return false
 	}
+	pCopy := peer
+	target := Target{
+		Info: p.Device{
+			Identity: pCopy.Membership.Hub,
+			SpaceID:  pCopy.Membership.SpaceID,
+			Name:     pCopy.HostName,
+			Platform: pCopy.HostPlatform,
+			Role:     p.Workstation,
+		},
+		LAN: &pCopy,
+	}
 	n := New(target, lan)
-	n.upgradeSuccesses = 1
-	n.upgradeCooldown = 15 * time.Second
 	n.onRouteChanged = d.OnRouteChanged
 	d.mu.Lock()
 	if existing := d.nodes[id]; existing != nil {
@@ -723,9 +684,16 @@ func (d *MobileDirectory) OpenStream(ctx context.Context, id, route string, head
 }
 
 func (d *MobileDirectory) Request(ctx context.Context, space, method, path, body string) (json.RawMessage, string, bool, error) {
-	suffix, ok := strings.CutPrefix(path, space+"/nodes/")
+	suffix, ok := strings.CutPrefix(path, "/api/nodes/")
+	if !ok && space != "" {
+		suffix, ok = strings.CutPrefix(path, space+"/nodes/")
+	}
 	if !ok {
-		suffix, ok = strings.CutPrefix(path, "/api/nodes/")
+		if rest, hasSpaces := strings.CutPrefix(path, "/api/spaces/"); hasSpaces {
+			if _, afterSpace, hasSlash := strings.Cut(rest, "/"); hasSlash {
+				suffix, ok = strings.CutPrefix(afterSpace, "nodes/")
+			}
+		}
 	}
 	if !ok {
 		return nil, "", false, nil

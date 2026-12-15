@@ -13,13 +13,13 @@ const downloadHref = {
   macos: release.assets.macosArm64.url,
   windows: release.assets.windowsX64.url,
   android: release.assets.androidApk.url,
-  hub: release.assets.hubDeploy.url,
+  relay: release.assets.relayDeploy.url,
 };
 const downloadTarget = {
   macos: "macos_arm64",
   windows: "windows_x64",
   android: "android_apk",
-  hub: "hub_deploy",
+  relay: "relay_deploy",
 } as const;
 ---
 

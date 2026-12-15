@@ -17,6 +17,43 @@ import (
 
 type MobileTerminal struct{ loopbackSession }
 
+type loopbackSession struct {
+	mu   sync.Mutex
+	stop func()
+	host string
+}
+
+func (m *loopbackSession) Close() { m.closeHost("") }
+
+// CloseHost accepts the loopback authority from a dismissed native view. A
+// delayed dismissal of an old presentation must not close its replacement.
+func (m *loopbackSession) CloseHost(host string) {
+	if host != "" {
+		m.closeHost(host)
+	}
+}
+
+func (m *loopbackSession) closeHost(host string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.stop != nil && (host == "" || host == m.host) {
+		m.stop()
+		m.stop = nil
+		m.host = ""
+	}
+}
+
+func (m *loopbackSession) serve(host string, listener net.Listener, server *http.Server, cancel context.CancelFunc) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.stop != nil {
+		m.stop()
+	}
+	m.host = host
+	m.stop = func() { cancel(); _ = listener.Close(); _ = server.Close() }
+	go func() { _ = server.Serve(listener) }()
+}
+
 type TerminalRequest struct {
 	Node       string `json:"node"`
 	Agent      string `json:"agent"`

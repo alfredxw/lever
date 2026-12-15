@@ -7,8 +7,7 @@ import { PreferencesProvider } from "@/features/settings/Preferences";
 import "@/i18n";
 import "@/index.css";
 import "@/desktop.css";
-import "@/features/nodes/node-workspace.css";
-import "@/hub/hub.css";
+import "./cloud.css";
 import { CloudWorkbenchApp } from "./CloudWorkbenchApp";
 
 createRoot(document.getElementById("root")!).render(

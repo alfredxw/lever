@@ -1093,19 +1093,226 @@ private struct MobileCloudOAuthStartResponse: Decodable {
     let authUrl: String
 }
 
+struct MobileCloudAvatar: Codable, Equatable {
+    let kind: String
+    let color: String?
+    let value: String?
+}
+
+struct MobileCloudSession: Decodable, Equatable, Identifiable {
+    let id: String
+    let deviceId: String?
+    let deviceName: String?
+    let devicePlatform: String?
+    let deviceRole: String?
+    let userAgent: String?
+    let accessExpiresAt: String?
+    let refreshExpiresAt: String?
+    let ephemeral: Bool?
+    let maxExpiresAt: String?
+    let createdAt: String?
+    let current: Bool
+}
+
 struct MobileCloudStatus: Decodable, Equatable {
     let enabled: Bool
     let signedIn: Bool
     let controlPlaneUrl: String?
     let email: String?
+    let displayName: String?
+    let avatar: MobileCloudAvatar?
+    let createdAt: String?
     let accountId: String?
     let deviceId: String?
     let registered: Bool
     let isRoot: Bool
     let endorsed: Bool
+    let freshPrimaryAuth: Bool?
+    let ephemeral: Bool?
     let entitlements: MobileCloudEntitlements?
     let devices: [MobileCloudDevice]?
     let identities: [MobileCloudAuthIdentity]?
+    let sessions: [MobileCloudSession]?
+}
+
+enum CloudAccountProfileHelper {
+    static let paletteKeys: [String] = [
+        "default", "slate", "blue", "green", "amber", "clay", "violet",
+        "gradient-coast", "gradient-prism", "gradient-jade",
+    ]
+
+    static let curatedEmojis: [String] = [
+        "🦊", "🐙", "⚡", "🧭", "🪐", "🌿", "🛠️", "🎯", "🚀", "✨", "🧠", "☕",
+    ]
+
+    static func isPrivateRelayEmail(_ email: String?) -> Bool {
+        let lower = (email ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lower.hasSuffix("@privaterelay.appleid.com") || lower.hasSuffix("@users.noreply.github.com")
+    }
+
+    static func hasCustomDisplayName(_ displayName: String?) -> Bool {
+        !(displayName ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    static func resolvedDisplayName(displayName: String?, email: String?) -> String {
+        let trimmed = (displayName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return trimmed }
+        let cleanEmail = (email ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanEmail.isEmpty && !isPrivateRelayEmail(cleanEmail) {
+            if let at = cleanEmail.firstIndex(of: "@"), at > cleanEmail.startIndex {
+                return String(cleanEmail[..<at])
+            }
+            return cleanEmail
+        }
+        return L("Lever 用户", "Lever User")
+    }
+
+    static func resolvedInitial(displayName: String?, email: String?) -> String {
+        let trimmed = (displayName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if let first = trimmed.first { return String(first).uppercased() }
+        let cleanEmail = (email ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanEmail.isEmpty && !isPrivateRelayEmail(cleanEmail), let first = cleanEmail.first {
+            return String(first).uppercased()
+        }
+        return "L"
+    }
+
+    static func formatPlatform(_ raw: String?) -> String {
+        switch (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "darwin", "macos": return "macOS"
+        case "windows": return "Windows"
+        case "linux": return "Linux"
+        case "ios": return "iOS"
+        case "android": return "Android"
+        case "web", "web_ephemeral": return "Web"
+        default: return (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+    }
+
+    static func formatSessionLabel(_ session: MobileCloudSession) -> String {
+        let name = (session.deviceName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let plat = formatPlatform(session.devicePlatform)
+        if !name.isEmpty && !plat.isEmpty { return "\(name) · \(plat)" }
+        if !name.isEmpty { return name }
+        let ua = (session.userAgent ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if ua.hasPrefix("Lever-Desktop") { return "Lever Desktop" }
+        if ua.hasPrefix("Lever-Mobile") { return "Lever Mobile" }
+        if ua.hasPrefix("Lever-Client") || ua.hasPrefix("Go-http-client") { return "Lever Client" }
+        if ua.localizedCaseInsensitiveContains("Chrome") { return "Chrome" }
+        if ua.localizedCaseInsensitiveContains("Safari") { return "Safari" }
+        if ua.localizedCaseInsensitiveContains("Firefox") { return "Firefox" }
+        return ua.isEmpty ? L("Lever 客户端", "Lever Client") : String(ua.prefix(40))
+    }
+
+    static func isReauthRequired(_ message: String) -> Bool {
+        let lower = message.lowercased()
+        return lower.contains("reauth_required") || lower.contains("recent sign-in verification")
+    }
+
+    @ViewBuilder
+    static func swatchFill(for colorKey: String?) -> some View {
+        switch (colorKey ?? "default").lowercased() {
+        case "slate":
+            Color(red: 0.28, green: 0.33, blue: 0.41)
+        case "blue":
+            Color(red: 0.15, green: 0.39, blue: 0.92)
+        case "green":
+            Color(red: 0.08, green: 0.50, blue: 0.24)
+        case "amber":
+            Color(red: 0.85, green: 0.47, blue: 0.02)
+        case "clay":
+            Color(red: 0.76, green: 0.25, blue: 0.05)
+        case "violet":
+            Color(red: 0.49, green: 0.23, blue: 0.93)
+        case "gradient-coast":
+            LinearGradient(
+                colors: [Color(red: 0.01, green: 0.52, blue: 0.78), Color(red: 0.05, green: 0.58, blue: 0.53)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+        case "gradient-prism":
+            LinearGradient(
+                colors: [Color(red: 0.31, green: 0.27, blue: 0.90), Color(red: 0.86, green: 0.15, blue: 0.47)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+        case "gradient-jade":
+            LinearGradient(
+                colors: [Color(red: 0.02, green: 0.59, blue: 0.41), Color(red: 0.15, green: 0.39, blue: 0.92)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+        default:
+            LeverTheme.inkPrimary
+        }
+    }
+
+    static func swatchForeground(for colorKey: String?) -> Color {
+        let key = (colorKey ?? "default").lowercased()
+        return (key.isEmpty || key == "default") ? LeverTheme.surface : .white
+    }
+}
+
+struct CloudAccountAvatarView: View {
+    let displayName: String?
+    let email: String?
+    let avatar: MobileCloudAvatar?
+    var size: CGFloat = 48
+    var statusColor: Color? = nil
+    var showEditBadge: Bool = false
+
+    private var isEmoji: Bool {
+        avatar?.kind == "emoji" && !(avatar?.value?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+    }
+
+    private var glyph: String {
+        if isEmoji, let v = avatar?.value?.trimmingCharacters(in: .whitespacesAndNewlines) {
+            return v
+        }
+        return CloudAccountProfileHelper.resolvedInitial(displayName: displayName, email: email)
+    }
+
+    var body: some View {
+        ZStack(alignment: .bottomTrailing) {
+            Circle()
+                .fill(.clear)
+                .frame(width: size, height: size)
+                .background(
+                    CloudAccountProfileHelper.swatchFill(for: avatar?.color)
+                        .clipShape(Circle())
+                )
+                .overlay {
+                    Text(glyph)
+                        .font(.system(size: isEmoji ? size * 0.48 : size * 0.39, weight: .semibold))
+                        .foregroundStyle(CloudAccountProfileHelper.swatchForeground(for: avatar?.color))
+                }
+
+            if showEditBadge {
+                Circle()
+                    .fill(LeverTheme.inkPrimary)
+                    .frame(width: 20, height: 20)
+                    .overlay {
+                        Image(systemName: "pencil")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(LeverTheme.surface)
+                    }
+                    .overlay(
+                        Circle()
+                            .strokeBorder(LeverTheme.surface, lineWidth: 2)
+                    )
+                    .offset(x: 2, y: 2)
+            } else if let statusColor {
+                Circle()
+                    .fill(statusColor)
+                    .frame(width: 13, height: 13)
+                    .overlay(
+                        Circle()
+                            .strokeBorder(LeverTheme.surface, lineWidth: 2.5)
+                    )
+                    .offset(x: 1, y: 1)
+            }
+        }
+    }
 }
 
 struct MobileRelayConfigStatus: Decodable, Equatable {
@@ -1184,7 +1391,22 @@ struct CloudRelaySettingsView: View {
     @State private var showRelaySheet = false
     @State private var showControlPlaneSheet = false
     @State private var showResetRootConfirm = false
-    @State private var showDeleteConfirm = false
+    @State private var showDeleteSheet = false
+    @State private var deleteEmailInput = ""
+    @State private var showEditProfileSheet = false
+    @State private var profileNameInput = ""
+    @State private var profileAvatarKind = "monogram"
+    @State private var profileAvatarColor = "default"
+    @State private var profileAvatarEmoji = "🦊"
+    @State private var showChangeEmailSheet = false
+    @State private var changeEmailInput = ""
+    @State private var changeEmailCodeInput = ""
+    @State private var changeEmailStep = 0 // 0: email, 1: otp
+    @State private var showReauthSheet = false
+    @State private var reauthCodeSent = false
+    @State private var reauthTargetEmail = ""
+    @State private var reauthCodeInput = ""
+    @State private var pendingReauthRetry: (@MainActor () async -> Void)? = nil
     @State private var pendingRevokeDevice: MobileCloudDevice? = nil
     @State private var pendingUnlinkIdentity: MobileCloudAuthIdentity? = nil
     @State private var showWebQRScanner = false
@@ -1196,6 +1418,7 @@ struct CloudRelaySettingsView: View {
     @State private var pendingWebQRLink: String?
     @State private var pendingWebQRName: String = ""
     @State private var pendingWebQRIsWeb: Bool = true
+    @State private var pendingEndorseWebDevice: MobileCloudDevice? = nil
 
     // Standalone blind relay form
     @State private var relayEnabled = false
@@ -1305,7 +1528,16 @@ struct CloudRelaySettingsView: View {
                 backSystemImage: dismissOnPair ? "xmark" : "chevron.left",
                 onBack: { dismiss() }
             ) {
-                if cloudStatus?.signedIn != true {
+                if cloudStatus?.signedIn == true {
+                    LiquidGlassIconButton(
+                        systemImage: "pencil",
+                        accessibilityLabel: L("编辑昵称与头像", "Edit Nickname & Avatar"),
+                        size: 38,
+                        iconSize: 15
+                    ) {
+                        openEditProfileSheet()
+                    }
+                } else {
                     LiquidGlassIconButton(
                         systemImage: "slider.horizontal.3",
                         accessibilityLabel: L("自定义控制面地址", "Custom Control Plane URL"),
@@ -1504,28 +1736,44 @@ struct CloudRelaySettingsView: View {
         }
         .alert(
             pendingWebQRIsWeb
-                ? L("批准临时网页登录？", "Approve Temporary Web Login?")
+                ? L("批准网页登录？", "Approve Web Login?")
                 : L("批准新设备登录并背书？", "Approve New Device Login?"),
             isPresented: Binding(
                 get: { pendingWebQRLink != nil },
                 set: { if !$0 { pendingWebQRLink = nil } }
             )
         ) {
-            Button(L("取消", "Cancel"), role: .cancel) { pendingWebQRLink = nil }
-            Button(pendingWebQRIsWeb ? L("批准（7 天有效）", "Approve (7 days)") : L("批准并背书", "Approve & Endorse")) {
-                if let link = pendingWebQRLink {
-                    let isWeb = pendingWebQRIsWeb
-                    let name = pendingWebQRName
-                    pendingWebQRLink = nil
-                    Task { await approveWebQR(link, deviceName: name, isWeb: isWeb) }
+            if pendingWebQRIsWeb {
+                Button(L("临时登录（7 天有效）", "Temporary (7 days)")) {
+                    if let link = pendingWebQRLink {
+                        let name = pendingWebQRName
+                        pendingWebQRLink = nil
+                        Task { await approveWebQR(link, deviceName: name, isWeb: true, persistent: false) }
+                    }
+                }
+                Button(L("长期登录（本人电脑）", "Keep Signed In (My Computer)")) {
+                    if let link = pendingWebQRLink {
+                        let name = pendingWebQRName
+                        pendingWebQRLink = nil
+                        Task { await approveWebQR(link, deviceName: name, isWeb: true, persistent: true) }
+                    }
+                }
+            } else {
+                Button(L("批准并背书", "Approve & Endorse")) {
+                    if let link = pendingWebQRLink {
+                        let name = pendingWebQRName
+                        pendingWebQRLink = nil
+                        Task { await approveWebQR(link, deviceName: name, isWeb: false, persistent: true) }
+                    }
                 }
             }
+            Button(L("取消", "Cancel"), role: .cancel) { pendingWebQRLink = nil }
         } message: {
             Text(
                 pendingWebQRIsWeb
                     ? L(
-                        "将为「\(pendingWebQRName)」签发 7 天自动过期的临时端到端访问权限，期间可随时在云端设备列表中撤销。",
-                        "Grants 7-day auto-expiring E2EE access to \"\(pendingWebQRName)\". You can revoke it anytime from Cloud Devices."
+                        "为「\(pendingWebQRName)」选择登录期限：借用或公共电脑请选「临时登录（7 天）」；本人常用电脑可选「长期登录」，随时可在云端设备列表中撤销。",
+                        "Choose access duration for \"\(pendingWebQRName)\": use Temporary (7 days) on shared computers, or Keep Signed In on your own computer. Revocable anytime from Cloud Devices."
                     )
                     : L(
                         "将允许「\(pendingWebQRName)」登录你的 Lever Cloud 账号并自动签发端到端背书。",
@@ -1533,13 +1781,45 @@ struct CloudRelaySettingsView: View {
                     )
             )
         }
-        .alert(L("确认注销 Lever Cloud 账号？", "Delete Lever Cloud Account?"), isPresented: $showDeleteConfirm) {
-            Button(L("取消", "Cancel"), role: .cancel) {}
-            Button(L("确认注销", "Delete"), role: .destructive) {
-                Task { await deleteCloudAccount() }
+        .alert(
+            L("背书网页浏览器？", "Endorse Web Browser?"),
+            isPresented: Binding(
+                get: { pendingEndorseWebDevice != nil },
+                set: { if !$0 { pendingEndorseWebDevice = nil } }
+            )
+        ) {
+            Button(L("临时背书（7 天有效）", "Temporary (7 days)")) {
+                if let dev = pendingEndorseWebDevice {
+                    pendingEndorseWebDevice = nil
+                    Task { await endorseDevice(dev.id, persistent: false, isWeb: true) }
+                }
             }
+            Button(L("长期背书（本人电脑）", "Keep Signed In (My Computer)")) {
+                if let dev = pendingEndorseWebDevice {
+                    pendingEndorseWebDevice = nil
+                    Task { await endorseDevice(dev.id, persistent: true, isWeb: true) }
+                }
+            }
+            Button(L("取消", "Cancel"), role: .cancel) { pendingEndorseWebDevice = nil }
         } message: {
-            Text(L("将永久删除云端账号与背书记录并立即断开云中继，不会影响电脑本地数据。", "Permanently deletes your cloud account and disconnects cloud relays. Local computer data is unaffected."))
+            Text(
+                L(
+                    "为「\(pendingEndorseWebDevice?.name ?? "Web Browser")」选择背书期限，期间随时可在设备列表中撤销。",
+                    "Choose endorsement duration for \"\(pendingEndorseWebDevice?.name ?? "Web Browser")\". You can revoke it anytime."
+                )
+            )
+        }
+        .sheet(isPresented: $showEditProfileSheet) {
+            editProfileSheet
+        }
+        .sheet(isPresented: $showChangeEmailSheet) {
+            changeEmailSheet
+        }
+        .sheet(isPresented: $showReauthSheet) {
+            reauthSheet
+        }
+        .sheet(isPresented: $showDeleteSheet) {
+            deleteAccountSheet
         }
     }
 
@@ -1949,32 +2229,34 @@ struct CloudRelaySettingsView: View {
         // 1. Account Identity & Quota Hero Card
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 12) {
-                ZStack(alignment: .bottomTrailing) {
-                    Circle()
-                        .fill(LeverTheme.inkPrimary)
-                        .frame(width: 46, height: 46)
-                        .overlay {
-                            Text(accountInitial)
-                                .font(.system(size: 18, weight: .semibold))
-                                .foregroundStyle(LeverTheme.surface)
-                        }
-
-                    Circle()
-                        .fill(cloudStatus?.endorsed == true ? LeverTheme.runningEmerald : LeverTheme.approvalAmber)
-                        .frame(width: 12, height: 12)
-                        .overlay(
-                            Circle()
-                                .strokeBorder(LeverTheme.surface, lineWidth: 2.5)
-                        )
-                        .offset(x: 1, y: 1)
+                Button {
+                    Haptics.light()
+                    openEditProfileSheet()
+                } label: {
+                    CloudAccountAvatarView(
+                        displayName: cloudStatus?.displayName,
+                        email: cloudStatus?.email,
+                        avatar: cloudStatus?.avatar,
+                        size: 52,
+                        statusColor: nil,
+                        showEditBadge: true
+                    )
                 }
+                .buttonStyle(.plain)
 
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
-                        Text(cloudStatus?.email ?? "Lever Cloud")
-                            .font(.system(size: 15.5, weight: .semibold))
-                            .foregroundStyle(LeverTheme.inkPrimary)
-                            .lineLimit(1)
+                        Text(CloudAccountProfileHelper.resolvedDisplayName(
+                            displayName: cloudStatus?.displayName,
+                            email: cloudStatus?.email
+                        ))
+                        .font(.system(size: 16.5, weight: .semibold))
+                        .foregroundStyle(LeverTheme.inkPrimary)
+                        .lineLimit(1)
+
+                        if !CloudAccountProfileHelper.hasCustomDisplayName(cloudStatus?.displayName) {
+                            miniTag(L("默认", "Default"))
+                        }
 
                         if let plan = cloudStatus?.entitlements?.plan, !plan.isEmpty {
                             Text(plan.uppercased())
@@ -1988,13 +2270,47 @@ struct CloudRelaySettingsView: View {
                         }
                     }
 
+                    if let email = cloudStatus?.email, !email.isEmpty {
+                        Text(email)
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(LeverTheme.inkSecondary)
+                            .lineLimit(1)
+                    }
+
                     Text(cloudAccountHeroStatusText)
-                        .font(.system(size: 12))
-                        .foregroundStyle(cloudStatus?.endorsed == true ? LeverTheme.inkSecondary : LeverTheme.approvalAmber)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(cloudStatus?.endorsed == true ? LeverTheme.inkTertiary : LeverTheme.approvalAmber)
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
                 Spacer(minLength: 0)
+            }
+
+            if CloudAccountProfileHelper.isPrivateRelayEmail(cloudStatus?.email) &&
+                !CloudAccountProfileHelper.hasCustomDisplayName(cloudStatus?.displayName) {
+                HStack(spacing: 10) {
+                    Text(L("当前使用隐私中转邮箱，建议设置自定义昵称或绑定常用邮箱。", "Using a private relay email. Set a nickname or bind a regular email."))
+                        .font(.system(size: 12))
+                        .foregroundStyle(LeverTheme.inkSecondary)
+                    Spacer(minLength: 4)
+                    Button {
+                        Haptics.light()
+                        openEditProfileSheet()
+                    } label: {
+                        Text(L("设昵称", "Set Name"))
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(LeverTheme.inkPrimary)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(LeverTheme.surfacePill)
+                            .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 11)
+                .padding(.vertical, 9)
+                .background(LeverTheme.surfaceInset)
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
 
             if let ent = cloudStatus?.entitlements, let cap = ent.monthlyRelayBytes, cap > 0 {
@@ -2072,30 +2388,208 @@ struct CloudRelaySettingsView: View {
         )
         .shadow(color: cardShadowColor, radius: 12, x: 0, y: 4)
 
-        // 2. Linked Sign-In Methods (Official Icons)
-        if !linkedIdentities.isEmpty || !linkableProviders.isEmpty {
+        // 2. Primary Email & Linked Sign-In Methods (Official Icons)
+        VStack(alignment: .leading, spacing: 7) {
+            sectionKicker(L("邮箱与登录方式", "Email & Sign-In Methods"))
+
+            VStack(spacing: 0) {
+                let hasEmailId = linkedIdentities.contains { $0.provider == "email" }
+                HStack(spacing: 11) {
+                    Image(systemName: "envelope.fill")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(LeverTheme.inkPrimary)
+                        .frame(width: 30, height: 30)
+                        .background(LeverTheme.surfaceInset)
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(L("主邮箱", "Primary Email"))
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(LeverTheme.inkPrimary)
+                        Text(cloudStatus?.email ?? L("未设置", "Not set"))
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(LeverTheme.inkTertiary)
+                            .lineLimit(1)
+                    }
+
+                    Spacer(minLength: 6)
+
+                    Button {
+                        Haptics.light()
+                        openChangeEmailSheet()
+                    } label: {
+                        Text(hasEmailId ? L("更换", "Change") : L("绑定邮箱", "Link"))
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(LeverTheme.inkPrimary)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 5)
+                            .background(LeverTheme.surfaceInset)
+                            .clipShape(Capsule())
+                    }
+                    .buttonStyle(CloudTactileButtonStyle())
+                    .disabled(isBusy)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 11)
+
+                let totalLinked = linkedIdentities.count
+                ForEach(Array(linkedIdentities.enumerated()), id: \.element.id) { _, identity in
+                    insetRowDivider(leading: 54)
+                    HStack(spacing: 11) {
+                        OAuthProviderIconView(provider: identity.provider, size: 16)
+                            .foregroundStyle(LeverTheme.inkPrimary)
+                            .frame(width: 30, height: 30)
+                            .background(LeverTheme.surfaceInset)
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(Self.providerDisplayName(identity.provider))
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(LeverTheme.inkPrimary)
+                            if let email = identity.email, !email.isEmpty {
+                                Text(email)
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(LeverTheme.inkTertiary)
+                                    .lineLimit(1)
+                            }
+                        }
+
+                        Spacer(minLength: 6)
+
+                        Text(L("已关联", "Linked"))
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(LeverTheme.runningEmerald)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(LeverTheme.runningEmeraldSoft)
+                            .clipShape(Capsule())
+
+                        if totalLinked > 1 {
+                            Button {
+                                Haptics.light()
+                                pendingUnlinkIdentity = identity
+                            } label: {
+                                Text(L("解绑", "Unlink"))
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(LeverTheme.inkSecondary)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(LeverTheme.surfaceInset)
+                                    .clipShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(isBusy)
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 11)
+                }
+
+                ForEach(Array(linkableProviders.enumerated()), id: \.element.id) { _, provider in
+                    insetRowDivider(leading: 54)
+                    HStack(spacing: 11) {
+                        OAuthProviderIconView(provider: provider.id, size: 16)
+                            .foregroundStyle(LeverTheme.inkPrimary)
+                            .frame(width: 30, height: 30)
+                            .background(LeverTheme.surfaceInset)
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(Self.providerDisplayName(provider.id))
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(LeverTheme.inkPrimary)
+                            Text(L("未关联", "Not linked"))
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(LeverTheme.inkTertiary)
+                        }
+
+                        Spacer(minLength: 6)
+
+                        Button {
+                            Haptics.light()
+                            Task { await performOAuth(provider: provider, intent: "link") }
+                        } label: {
+                            HStack(spacing: 4) {
+                                if activeOAuthProvider == provider.id {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                        .tint(LeverTheme.inkPrimary)
+                                }
+                                Text(L("关联", "Link"))
+                                    .font(.system(size: 12, weight: .semibold))
+                            }
+                            .foregroundStyle(LeverTheme.inkPrimary)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 5)
+                            .background(LeverTheme.surfaceInset)
+                            .clipShape(Capsule())
+                        }
+                        .buttonStyle(CloudTactileButtonStyle())
+                        .disabled(isBusy)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 11)
+                }
+            }
+            .background(LeverTheme.surface)
+            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .strokeBorder(LeverTheme.hairline, lineWidth: 0.5)
+            )
+            .shadow(color: cardShadowColor, radius: 10, x: 0, y: 3)
+        }
+
+        // 2.5 Active Login Sessions
+        if let sessions = cloudStatus?.sessions, !sessions.isEmpty {
+            let otherCount = sessions.filter { !$0.current }.count
             VStack(alignment: .leading, spacing: 7) {
-                sectionKicker(L("已关联登录方式", "Linked Sign-In Methods"))
+                HStack {
+                    sectionKicker(L("活跃登录会话（\(sessions.count)）", "Active Sessions (\(sessions.count))"))
+                    Spacer()
+                    if otherCount > 0 {
+                        Button {
+                            Haptics.light()
+                            Task { await revokeOtherSessions() }
+                        } label: {
+                            Text(L("下线其他 \(otherCount) 个", "Sign out \(otherCount) other"))
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(LeverTheme.inkSecondary)
+                                .padding(.top, 4)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isBusy)
+                    }
+                }
 
                 VStack(spacing: 0) {
-                    let totalLinked = linkedIdentities.count
-                    ForEach(Array(linkedIdentities.enumerated()), id: \.element.id) { idx, identity in
+                    ForEach(Array(sessions.enumerated()), id: \.element.id) { idx, sess in
                         if idx > 0 {
                             insetRowDivider(leading: 54)
                         }
                         HStack(spacing: 11) {
-                            OAuthProviderIconView(provider: identity.provider, size: 16)
+                            Image(systemName: Self.devicePlatformIcon(sess.devicePlatform ?? ""))
+                                .font(.system(size: 14.5, weight: .medium))
                                 .foregroundStyle(LeverTheme.inkPrimary)
                                 .frame(width: 30, height: 30)
                                 .background(LeverTheme.surfaceInset)
                                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
 
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(Self.providerDisplayName(identity.provider))
-                                    .font(.system(size: 14, weight: .semibold))
-                                    .foregroundStyle(LeverTheme.inkPrimary)
-                                if let email = identity.email, !email.isEmpty {
-                                    Text(email)
+                                HStack(spacing: 5) {
+                                    Text(CloudAccountProfileHelper.formatSessionLabel(sess))
+                                        .font(.system(size: 13.5, weight: .semibold))
+                                        .foregroundStyle(LeverTheme.inkPrimary)
+                                        .lineLimit(1)
+                                    if sess.current {
+                                        miniTag(L("当前", "Current"))
+                                    }
+                                    if sess.ephemeral == true {
+                                        miniTag(L("7 天临时", "7-day"))
+                                    }
+                                }
+                                if let exp = sess.refreshExpiresAt, !exp.isEmpty {
+                                    Text(L("有效期至 \(String(exp.prefix(10)))", "Expires \(String(exp.prefix(10)))"))
                                         .font(.system(size: 11.5))
                                         .foregroundStyle(LeverTheme.inkTertiary)
                                         .lineLimit(1)
@@ -2104,78 +2598,22 @@ struct CloudRelaySettingsView: View {
 
                             Spacer(minLength: 6)
 
-                            Text(L("已关联", "Linked"))
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundStyle(LeverTheme.runningEmerald)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(LeverTheme.runningEmeraldSoft)
-                                .clipShape(Capsule())
-
-                            if totalLinked > 1 {
+                            if !sess.current {
                                 Button {
                                     Haptics.light()
-                                    pendingUnlinkIdentity = identity
+                                    Task { await revokeSession(sess.id) }
                                 } label: {
-                                    Text(L("解绑", "Unlink"))
+                                    Text(L("下线", "Sign Out"))
                                         .font(.system(size: 11.5, weight: .medium))
                                         .foregroundStyle(LeverTheme.inkSecondary)
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 4)
+                                        .padding(.horizontal, 9)
+                                        .padding(.vertical, 4.5)
                                         .background(LeverTheme.surfaceInset)
                                         .clipShape(Capsule())
                                 }
                                 .buttonStyle(.plain)
                                 .disabled(isBusy)
                             }
-                        }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 11)
-                    }
-
-                    ForEach(Array(linkableProviders.enumerated()), id: \.element.id) { idx, provider in
-                        if !linkedIdentities.isEmpty || idx > 0 {
-                            insetRowDivider(leading: 54)
-                        }
-                        HStack(spacing: 11) {
-                            OAuthProviderIconView(provider: provider.id, size: 16)
-                                .foregroundStyle(LeverTheme.inkPrimary)
-                                .frame(width: 30, height: 30)
-                                .background(LeverTheme.surfaceInset)
-                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(Self.providerDisplayName(provider.id))
-                                    .font(.system(size: 14, weight: .semibold))
-                                    .foregroundStyle(LeverTheme.inkPrimary)
-                                Text(L("未关联", "Not linked"))
-                                    .font(.system(size: 11.5))
-                                    .foregroundStyle(LeverTheme.inkTertiary)
-                            }
-
-                            Spacer(minLength: 6)
-
-                            Button {
-                                Haptics.light()
-                                Task { await performOAuth(provider: provider, intent: "link") }
-                            } label: {
-                                HStack(spacing: 4) {
-                                    if activeOAuthProvider == provider.id {
-                                        ProgressView()
-                                            .controlSize(.mini)
-                                            .tint(LeverTheme.inkPrimary)
-                                    }
-                                    Text(L("关联", "Link"))
-                                        .font(.system(size: 12, weight: .semibold))
-                                }
-                                .foregroundStyle(LeverTheme.inkPrimary)
-                                .padding(.horizontal, 11)
-                                .padding(.vertical, 5)
-                                .background(LeverTheme.surfaceInset)
-                                .clipShape(Capsule())
-                            }
-                            .buttonStyle(CloudTactileButtonStyle())
-                            .disabled(isBusy)
                         }
                         .padding(.horizontal, 14)
                         .padding(.vertical, 11)
@@ -2235,7 +2673,11 @@ struct CloudRelaySettingsView: View {
                             if dev.verifiedEndorsed != true && cloudStatus?.endorsed == true {
                                 Button {
                                     Haptics.light()
-                                    Task { await endorseDevice(dev.id) }
+                                    if dev.platform == "web" || dev.platform == "web_ephemeral" {
+                                        pendingEndorseWebDevice = dev
+                                    } else {
+                                        Task { await endorseDevice(dev.id, persistent: true, isWeb: false) }
+                                    }
                                 } label: {
                                     Text(L("背书", "Endorse"))
                                         .font(.system(size: 12, weight: .semibold))
@@ -2330,7 +2772,8 @@ struct CloudRelaySettingsView: View {
 
             Button {
                 Haptics.light()
-                showDeleteConfirm = true
+                deleteEmailInput = ""
+                showDeleteSheet = true
             } label: {
                 Text(L("注销 Lever Cloud 账号", "Delete Cloud Account"))
                     .font(.system(size: 13.5, weight: .medium))
@@ -2860,6 +3303,9 @@ struct CloudRelaySettingsView: View {
                     "deviceName": UIDevice.current.name,
                     "intent": intent,
                 ]
+                if let name = cred.displayName, !name.isEmpty, intent == "login" {
+                    body["displayName"] = name
+                }
                 if intent == "login" && !cp.isEmpty {
                     body["controlPlaneUrl"] = cp
                 }
@@ -2912,6 +3358,17 @@ struct CloudRelaySettingsView: View {
     @MainActor
     private func finishOAuthSuccess(providerID: String, intent: String, res: MobileCloudVerifyResponse) async {
         _ = res
+        if intent == "reauth" {
+            bannerMessage = L("身份验证通过", "Identity verified")
+            Haptics.success()
+            showReauthSheet = false
+            await loadAll()
+            if let retry = pendingReauthRetry {
+                pendingReauthRetry = nil
+                await retry()
+            }
+            return
+        }
         if intent == "link" {
             bannerMessage = L("已关联 \(Self.providerDisplayName(providerID)) 登录", "Linked \(Self.providerDisplayName(providerID))")
             Haptics.success()
@@ -2939,6 +3396,627 @@ struct CloudRelaySettingsView: View {
             Haptics.light()
             await loadAll()
         } catch {
+            if CloudAccountProfileHelper.isReauthRequired(error.localizedDescription) {
+                triggerReauth { [provider] in
+                    await unlinkIdentity(provider)
+                }
+                return
+            }
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    // MARK: - Profile, Email Change, Sessions & Step-Up Reauth Sheets + Actions
+
+    private func openEditProfileSheet() {
+        profileNameInput = cloudStatus?.displayName ?? ""
+        profileAvatarKind = cloudStatus?.avatar?.kind == "emoji" ? "emoji" : "monogram"
+        profileAvatarColor = cloudStatus?.avatar?.color ?? "default"
+        profileAvatarEmoji = (cloudStatus?.avatar?.kind == "emoji" ? cloudStatus?.avatar?.value : nil) ?? "🦊"
+        showEditProfileSheet = true
+    }
+
+    private func openChangeEmailSheet() {
+        changeEmailInput = ""
+        changeEmailCodeInput = ""
+        changeEmailStep = 0
+        showChangeEmailSheet = true
+    }
+
+    private func triggerReauth(retry: @escaping @MainActor () async -> Void) {
+        pendingReauthRetry = retry
+        reauthCodeSent = false
+        reauthCodeInput = ""
+        reauthTargetEmail = cloudStatus?.email ?? ""
+        showReauthSheet = true
+    }
+
+    private var previewEditAvatar: MobileCloudAvatar? {
+        if profileAvatarKind == "emoji" {
+            return MobileCloudAvatar(kind: "emoji", color: profileAvatarColor, value: profileAvatarEmoji)
+        }
+        return profileAvatarColor == "default"
+            ? nil
+            : MobileCloudAvatar(kind: "monogram", color: profileAvatarColor, value: nil)
+    }
+
+    private var editProfileSheet: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 16) {
+                    // Live preview
+                    HStack(spacing: 14) {
+                        CloudAccountAvatarView(
+                            displayName: profileNameInput.trimmingCharacters(in: .whitespacesAndNewlines),
+                            email: cloudStatus?.email,
+                            avatar: previewEditAvatar,
+                            size: 56
+                        )
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(CloudAccountProfileHelper.resolvedDisplayName(
+                                displayName: profileNameInput.trimmingCharacters(in: .whitespacesAndNewlines),
+                                email: cloudStatus?.email
+                            ))
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(LeverTheme.inkPrimary)
+                            .lineLimit(1)
+                            if let email = cloudStatus?.email, !email.isEmpty {
+                                Text(email)
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(LeverTheme.inkSecondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        Spacer()
+                    }
+                    .padding(14)
+                    .background(LeverTheme.surface)
+                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .strokeBorder(LeverTheme.hairline, lineWidth: 0.5)
+                    )
+
+                    // Nickname
+                    VStack(alignment: .leading, spacing: 6) {
+                        let count = profileNameInput.trimmingCharacters(in: .whitespacesAndNewlines).count
+                        HStack {
+                            Text(L("昵称", "Nickname"))
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundStyle(LeverTheme.inkSecondary)
+                            Spacer()
+                            Text("\(count)/40")
+                                .font(.system(size: 11.5))
+                                .monospacedDigit()
+                                .foregroundStyle(count > 40 ? LeverTheme.unreadRed : LeverTheme.inkTertiary)
+                        }
+                        HStack(spacing: 8) {
+                            TextField(L("输入昵称（留空恢复默认）", "Enter nickname (leave empty for default)"), text: $profileNameInput)
+                                .font(.system(size: 15))
+                                .foregroundStyle(LeverTheme.inkPrimary)
+                            if !profileNameInput.isEmpty {
+                                Button {
+                                    profileNameInput = ""
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .foregroundStyle(LeverTheme.inkTertiary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                        .frame(height: 44)
+                        .background(LeverTheme.surface)
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(LeverTheme.hairline, lineWidth: 0.5)
+                        )
+                    }
+
+                    // Avatar mode + palette
+                    VStack(alignment: .leading, spacing: 12) {
+                        Picker("", selection: $profileAvatarKind) {
+                            Text(L("首字", "Initial")).tag("monogram")
+                            Text(L("表情", "Emoji")).tag("emoji")
+                        }
+                        .pickerStyle(.segmented)
+
+                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 5), spacing: 10) {
+                            ForEach(CloudAccountProfileHelper.paletteKeys, id: \.self) { key in
+                                let selected = profileAvatarColor == key
+                                Button {
+                                    Haptics.light()
+                                    profileAvatarColor = key
+                                } label: {
+                                    Circle()
+                                        .fill(.clear)
+                                        .frame(width: 36, height: 36)
+                                        .background(
+                                            CloudAccountProfileHelper.swatchFill(for: key)
+                                                .clipShape(Circle())
+                                        )
+                                        .overlay {
+                                            if selected {
+                                                Image(systemName: "checkmark")
+                                                    .font(.system(size: 13, weight: .bold))
+                                                    .foregroundStyle(CloudAccountProfileHelper.swatchForeground(for: key))
+                                            }
+                                        }
+                                        .overlay(
+                                            Circle()
+                                                .strokeBorder(selected ? LeverTheme.inkPrimary : .clear, lineWidth: 2)
+                                                .padding(-3)
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.vertical, 4)
+
+                        if profileAvatarKind == "emoji" {
+                            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 6), spacing: 8) {
+                                ForEach(CloudAccountProfileHelper.curatedEmojis, id: \.self) { emoji in
+                                    let selected = profileAvatarEmoji == emoji
+                                    Button {
+                                        Haptics.light()
+                                        profileAvatarEmoji = emoji
+                                    } label: {
+                                        Text(emoji)
+                                            .font(.system(size: 22))
+                                            .frame(maxWidth: .infinity)
+                                            .frame(height: 40)
+                                            .background(selected ? LeverTheme.surfacePill : LeverTheme.surface)
+                                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                    .strokeBorder(selected ? LeverTheme.inkPrimary : LeverTheme.hairline, lineWidth: selected ? 1.2 : 0.5)
+                                            )
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+                    .padding(14)
+                    .background(LeverTheme.surface)
+                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .strokeBorder(LeverTheme.hairline, lineWidth: 0.5)
+                    )
+                }
+                .padding(18)
+            }
+            .background(LeverTheme.canvas.ignoresSafeArea())
+            .navigationTitle(L("编辑资料", "Edit Profile"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(L("取消", "Cancel")) { showEditProfileSheet = false }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    let tooLong = profileNameInput.trimmingCharacters(in: .whitespacesAndNewlines).count > 40
+                    Button(L("保存", "Save")) {
+                        Task { await saveProfile() }
+                    }
+                    .fontWeight(.semibold)
+                    .disabled(isBusy || tooLong)
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+    }
+
+    private var changeEmailSheet: some View {
+        NavigationStack {
+            VStack(spacing: 14) {
+                VStack(alignment: .leading, spacing: 12) {
+                    if changeEmailStep == 0 {
+                        Text(L("输入新的邮箱地址并接收 6 位验证码以完成更换。", "Enter a new email address and verify the 6-digit code."))
+                            .font(.system(size: 13))
+                            .foregroundStyle(LeverTheme.inkSecondary)
+
+                        TextField(L("新邮箱地址", "New email address"), text: $changeEmailInput)
+                            .keyboardType(.emailAddress)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .padding(.horizontal, 12)
+                            .frame(height: 44)
+                            .background(LeverTheme.surfaceInset)
+                            .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+
+                        Button {
+                            Task { await startEmailChange() }
+                        } label: {
+                            Text(L("发送验证码", "Send Code"))
+                                .font(.system(size: 14.5, weight: .semibold))
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 44)
+                                .background(LeverTheme.inkPrimary)
+                                .foregroundStyle(LeverTheme.surface)
+                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                        .buttonStyle(CloudTactileButtonStyle())
+                        .disabled(isBusy || changeEmailInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    } else {
+                        Text(L("请输入发送至 \(changeEmailInput.trimmingCharacters(in: .whitespacesAndNewlines)) 的 6 位验证码", "Enter the 6-digit code sent to \(changeEmailInput.trimmingCharacters(in: .whitespacesAndNewlines))"))
+                            .font(.system(size: 13))
+                            .foregroundStyle(LeverTheme.inkSecondary)
+
+                        TextField(L("6 位验证码", "6-digit code"), text: $changeEmailCodeInput)
+                            .keyboardType(.numberPad)
+                            .font(.system(size: 16, weight: .semibold, design: .monospaced))
+                            .padding(.horizontal, 12)
+                            .frame(height: 44)
+                            .background(LeverTheme.surfaceInset)
+                            .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+
+                        Button {
+                            Task { await confirmEmailChange() }
+                        } label: {
+                            Text(L("确认更换邮箱", "Confirm Email Change"))
+                                .font(.system(size: 14.5, weight: .semibold))
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 44)
+                                .background(LeverTheme.inkPrimary)
+                                .foregroundStyle(LeverTheme.surface)
+                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                        .buttonStyle(CloudTactileButtonStyle())
+                        .disabled(isBusy || changeEmailCodeInput.trimmingCharacters(in: .whitespacesAndNewlines).count < 6)
+                    }
+                }
+                .padding(16)
+                .background(LeverTheme.surface)
+                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .strokeBorder(LeverTheme.hairline, lineWidth: 0.5)
+                )
+                Spacer()
+            }
+            .padding(18)
+            .background(LeverTheme.canvas.ignoresSafeArea())
+            .navigationTitle(L("更换主邮箱", "Change Primary Email"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(L("取消", "Cancel")) { showChangeEmailSheet = false }
+                }
+            }
+        }
+        .presentationDetents([.height(340), .medium])
+        .presentationDragIndicator(.visible)
+    }
+
+    private var reauthSheet: some View {
+        NavigationStack {
+            VStack(spacing: 14) {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text(L("此操作涉及账号安全，请完成一次即时身份验证（15 分钟内有效），验证后将自动继续。", "This sensitive action requires recent identity verification (valid for 15 minutes)."))
+                        .font(.system(size: 13))
+                        .foregroundStyle(LeverTheme.inkSecondary)
+
+                    let linkedOAuthIds = linkedIdentities.filter { $0.provider != "email" }
+                    if !linkedOAuthIds.isEmpty {
+                        ForEach(linkedOAuthIds) { id in
+                            if let prov = availableIOSProviders.first(where: { $0.id == id.provider }) {
+                                Button {
+                                    Haptics.light()
+                                    Task { await performOAuth(provider: prov, intent: "reauth") }
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        OAuthProviderIconView(provider: prov.id, size: 16)
+                                        Text(L("使用 \(Self.providerDisplayName(prov.id)) 验证", "Verify with \(Self.providerDisplayName(prov.id))"))
+                                            .font(.system(size: 14, weight: .semibold))
+                                    }
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 44)
+                                    .background(LeverTheme.surfaceInset)
+                                    .foregroundStyle(LeverTheme.inkPrimary)
+                                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                }
+                                .buttonStyle(CloudTactileButtonStyle())
+                                .disabled(isBusy)
+                            }
+                        }
+                    }
+
+                    if !reauthCodeSent {
+                        Button {
+                            Task { await startEmailReauth() }
+                        } label: {
+                            Text(L("发送邮箱安全验证码", "Send Email Security Code"))
+                                .font(.system(size: 14.5, weight: .semibold))
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 44)
+                                .background(LeverTheme.inkPrimary)
+                                .foregroundStyle(LeverTheme.surface)
+                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                        .buttonStyle(CloudTactileButtonStyle())
+                        .disabled(isBusy)
+                    } else {
+                        Text(L("已向 \(reauthTargetEmail) 发送 6 位安全验证码", "Enter the 6-digit code sent to \(reauthTargetEmail)"))
+                            .font(.system(size: 12))
+                            .foregroundStyle(LeverTheme.inkSecondary)
+
+                        TextField(L("6 位验证码", "6-digit code"), text: $reauthCodeInput)
+                            .keyboardType(.numberPad)
+                            .font(.system(size: 16, weight: .semibold, design: .monospaced))
+                            .padding(.horizontal, 12)
+                            .frame(height: 44)
+                            .background(LeverTheme.surfaceInset)
+                            .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+
+                        Button {
+                            Task { await verifyEmailReauth() }
+                        } label: {
+                            Text(L("完成验证并继续", "Verify & Continue"))
+                                .font(.system(size: 14.5, weight: .semibold))
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 44)
+                                .background(LeverTheme.inkPrimary)
+                                .foregroundStyle(LeverTheme.surface)
+                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                        .buttonStyle(CloudTactileButtonStyle())
+                        .disabled(isBusy || reauthCodeInput.trimmingCharacters(in: .whitespacesAndNewlines).count < 6)
+                    }
+                }
+                .padding(16)
+                .background(LeverTheme.surface)
+                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .strokeBorder(LeverTheme.hairline, lineWidth: 0.5)
+                )
+                Spacer()
+            }
+            .padding(18)
+            .background(LeverTheme.canvas.ignoresSafeArea())
+            .navigationTitle(L("验证你的身份", "Verify Your Identity"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(L("取消", "Cancel")) {
+                        pendingReauthRetry = nil
+                        showReauthSheet = false
+                    }
+                }
+            }
+        }
+        .presentationDetents([.medium])
+        .presentationDragIndicator(.visible)
+    }
+
+    private var deleteAccountSheet: some View {
+        NavigationStack {
+            let expectedEmail = (cloudStatus?.email ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let isPaid = (cloudStatus?.entitlements?.plan ?? "free").lowercased() != "free"
+            let matches = expectedEmail.isEmpty || deleteEmailInput.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == expectedEmail.lowercased()
+
+            VStack(spacing: 14) {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(L("• 立即永久删除云端账号、登录会话与设备背书记录。", "• Permanently deletes your cloud account, sessions, and device endorsements."))
+                    if isPaid {
+                        Text(L("• 注销前将自动取消当前付费订阅，避免后续扣费。", "• Automatically cancels your active paid subscription before deletion."))
+                    }
+                    Text(L("• 电脑与手机本地代码与聊天记录不受影响。", "• Local files and chat history on your devices are not affected."))
+                }
+                .font(.system(size: 13))
+                .foregroundStyle(LeverTheme.inkPrimary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(14)
+                .background(LeverTheme.unreadRed.opacity(0.08))
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+                if !expectedEmail.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(L("请输入当前邮箱 \(expectedEmail) 确认注销", "Type \(expectedEmail) to confirm"))
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(LeverTheme.inkSecondary)
+                        TextField(expectedEmail, text: $deleteEmailInput)
+                            .keyboardType(.emailAddress)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .padding(.horizontal, 12)
+                            .frame(height: 44)
+                            .background(LeverTheme.surface)
+                            .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                    .strokeBorder(LeverTheme.hairline, lineWidth: 0.5)
+                            )
+                    }
+                }
+
+                Button {
+                    Task { await deleteCloudAccount() }
+                } label: {
+                    Text(L("确认永久注销", "Delete Account Permanently"))
+                        .font(.system(size: 14.5, weight: .semibold))
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 46)
+                        .background(matches ? LeverTheme.unreadRed : LeverTheme.surfacePill)
+                        .foregroundStyle(matches ? Color.white : LeverTheme.inkTertiary)
+                        .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+                }
+                .buttonStyle(CloudTactileButtonStyle())
+                .disabled(isBusy || !matches)
+
+                Spacer()
+            }
+            .padding(18)
+            .background(LeverTheme.canvas.ignoresSafeArea())
+            .navigationTitle(L("注销 Lever Cloud 账号", "Delete Cloud Account"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(L("取消", "Cancel")) { showDeleteSheet = false }
+                }
+            }
+        }
+        .presentationDetents([.medium])
+        .presentationDragIndicator(.visible)
+    }
+
+    @MainActor
+    private func saveProfile() async {
+        isBusy = true
+        errorMessage = nil
+        bannerMessage = nil
+        defer { isBusy = false }
+        struct ProfileUpdateBody: Encodable {
+            let displayName: String
+            let avatarSet: Bool
+            let avatar: MobileCloudAvatar?
+        }
+        do {
+            try await LeverBridge.shared.requestVoid(
+                "PATCH",
+                path: "/native/cloud/profile",
+                body: ProfileUpdateBody(
+                    displayName: profileNameInput.trimmingCharacters(in: .whitespacesAndNewlines),
+                    avatarSet: true,
+                    avatar: previewEditAvatar
+                )
+            )
+            showEditProfileSheet = false
+            bannerMessage = L("账号资料已更新", "Account profile updated")
+            Haptics.success()
+            await loadAll()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    @MainActor
+    private func startEmailChange() async {
+        isBusy = true
+        errorMessage = nil
+        defer { isBusy = false }
+        let target = changeEmailInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            try await LeverBridge.shared.requestVoid("POST", path: "/native/cloud/email/change/start", body: ["email": target])
+            changeEmailStep = 1
+            Haptics.success()
+        } catch {
+            if CloudAccountProfileHelper.isReauthRequired(error.localizedDescription) {
+                showChangeEmailSheet = false
+                triggerReauth {
+                    showChangeEmailSheet = true
+                    await startEmailChange()
+                }
+                return
+            }
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    @MainActor
+    private func confirmEmailChange() async {
+        isBusy = true
+        errorMessage = nil
+        defer { isBusy = false }
+        let target = changeEmailInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let code = changeEmailCodeInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            try await LeverBridge.shared.requestVoid("POST", path: "/native/cloud/email/change/confirm", body: ["email": target, "code": code])
+            showChangeEmailSheet = false
+            bannerMessage = L("账号邮箱已更新", "Account email updated")
+            Haptics.success()
+            await loadAll()
+        } catch {
+            if CloudAccountProfileHelper.isReauthRequired(error.localizedDescription) {
+                showChangeEmailSheet = false
+                triggerReauth {
+                    showChangeEmailSheet = true
+                    await confirmEmailChange()
+                }
+                return
+            }
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    @MainActor
+    private func startEmailReauth() async {
+        isBusy = true
+        errorMessage = nil
+        defer { isBusy = false }
+        struct ReauthStartRes: Decodable { let email: String? }
+        do {
+            let res: ReauthStartRes = try await LeverBridge.shared.request("POST", path: "/native/cloud/reauth/email/start")
+            if let email = res.email, !email.isEmpty { reauthTargetEmail = email }
+            reauthCodeSent = true
+            Haptics.success()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    @MainActor
+    private func verifyEmailReauth() async {
+        isBusy = true
+        errorMessage = nil
+        defer { isBusy = false }
+        do {
+            try await LeverBridge.shared.requestVoid(
+                "POST",
+                path: "/native/cloud/reauth/email/verify",
+                body: ["code": reauthCodeInput.trimmingCharacters(in: .whitespacesAndNewlines)]
+            )
+            showReauthSheet = false
+            Haptics.success()
+            await loadAll()
+            if let retry = pendingReauthRetry {
+                pendingReauthRetry = nil
+                await retry()
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    @MainActor
+    private func revokeSession(_ sessionId: String) async {
+        isBusy = true
+        errorMessage = nil
+        bannerMessage = nil
+        defer { isBusy = false }
+        do {
+            try await LeverBridge.shared.requestVoid("DELETE", path: "/native/cloud/sessions/\(sessionId)")
+            bannerMessage = L("已下线该登录会话", "Session signed out")
+            Haptics.light()
+            await loadAll()
+        } catch {
+            if CloudAccountProfileHelper.isReauthRequired(error.localizedDescription) {
+                triggerReauth { await revokeSession(sessionId) }
+                return
+            }
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    @MainActor
+    private func revokeOtherSessions() async {
+        isBusy = true
+        errorMessage = nil
+        bannerMessage = nil
+        defer { isBusy = false }
+        do {
+            try await LeverBridge.shared.requestVoid("POST", path: "/native/cloud/sessions/revoke-others")
+            bannerMessage = L("已下线其他所有会话", "Signed out all other sessions")
+            Haptics.success()
+            await loadAll()
+        } catch {
+            if CloudAccountProfileHelper.isReauthRequired(error.localizedDescription) {
+                triggerReauth { await revokeOtherSessions() }
+                return
+            }
             errorMessage = error.localizedDescription
         }
     }
@@ -2966,15 +4044,35 @@ struct CloudRelaySettingsView: View {
         }
     }
 
+    private struct CloudEndorseBody: Encodable {
+        let targetDeviceId: String
+        let persistent: Bool
+    }
+
+    private struct WebQRApproveBody: Encodable {
+        let qrLink: String
+        let persistent: Bool
+    }
+
     @MainActor
-    private func endorseDevice(_ targetId: String) async {
+    private func endorseDevice(_ targetId: String, persistent: Bool = false, isWeb: Bool = false) async {
         isBusy = true
         errorMessage = nil
         bannerMessage = nil
         defer { isBusy = false }
         do {
-            try await LeverBridge.shared.requestVoid("POST", path: "/native/cloud/endorse", body: ["targetDeviceId": targetId])
-            bannerMessage = L("已签发设备端到端背书", "Device endorsed")
+            try await LeverBridge.shared.requestVoid(
+                "POST",
+                path: "/native/cloud/endorse",
+                body: CloudEndorseBody(targetDeviceId: targetId, persistent: persistent)
+            )
+            if isWeb {
+                bannerMessage = persistent
+                    ? L("已签发长期端到端背书", "Endorsed browser (persistent)")
+                    : L("已签发 7 天临时端到端背书", "Endorsed browser (7 days)")
+            } else {
+                bannerMessage = L("已签发设备端到端背书", "Device endorsed")
+            }
             Haptics.success()
             await loadAll()
             await store.reloadAfterCloudOrRelayChange()
@@ -3152,23 +4250,31 @@ struct CloudRelaySettingsView: View {
         let pub = items.first(where: { $0.name == "pub" })?.value ?? ""
         guard !id.isEmpty, !dev.isEmpty, !pub.isEmpty else { return nil }
         let plat = items.first(where: { $0.name == "plat" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let isWeb = plat.isEmpty || plat == "web_ephemeral"
+        let isWeb = plat.isEmpty || plat == "web" || plat == "web_ephemeral"
         let name = items.first(where: { $0.name == "name" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedName = (name?.isEmpty == false) ? name! : (isWeb ? "Web Browser" : "Lever")
         return (resolvedName, isWeb)
     }
 
     @MainActor
-    private func approveWebQR(_ link: String, deviceName: String, isWeb: Bool) async {
+    private func approveWebQR(_ link: String, deviceName: String, isWeb: Bool, persistent: Bool) async {
         isBusy = true
         errorMessage = nil
         bannerMessage = nil
         defer { isBusy = false }
         do {
-            try await LeverBridge.shared.requestVoid("POST", path: "/native/cloud/web-qr/approve", body: ["qrLink": link])
-            bannerMessage = isWeb
-                ? L("已批准「\(deviceName)」临时网页登录（7 天自动过期）", "Approved \"\(deviceName)\" temporary web login (7 days)")
-                : L("已批准「\(deviceName)」登录并完成端到端背书", "Approved & endorsed \"\(deviceName)\"")
+            try await LeverBridge.shared.requestVoid(
+                "POST",
+                path: "/native/cloud/web-qr/approve",
+                body: WebQRApproveBody(qrLink: link, persistent: persistent)
+            )
+            if isWeb {
+                bannerMessage = persistent
+                    ? L("已批准「\(deviceName)」长期登录", "Approved \"\(deviceName)\" (persistent)")
+                    : L("已批准「\(deviceName)」临时网页登录（7 天自动过期）", "Approved \"\(deviceName)\" temporary web login (7 days)")
+            } else {
+                bannerMessage = L("已批准「\(deviceName)」登录并完成端到端背书", "Approved & endorsed \"\(deviceName)\"")
+            }
             Haptics.success()
             await loadAll()
         } catch {
@@ -3200,10 +4306,16 @@ struct CloudRelaySettingsView: View {
         defer { isBusy = false }
         do {
             try await LeverBridge.shared.requestVoid("DELETE", path: "/native/cloud/account")
+            showDeleteSheet = false
             bannerMessage = L("已注销 Lever Cloud 账号", "Cloud account deleted")
             await loadAll()
             await store.reloadAfterCloudOrRelayChange()
         } catch {
+            if CloudAccountProfileHelper.isReauthRequired(error.localizedDescription) {
+                showDeleteSheet = false
+                triggerReauth { await deleteCloudAccount() }
+                return
+            }
             errorMessage = error.localizedDescription
         }
     }

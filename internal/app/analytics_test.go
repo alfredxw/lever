@@ -53,7 +53,7 @@ func TestClassifyAcceptedRunOrigins(t *testing.T) {
 			session:     topicSession,
 			origin:      sendOrigin{remote: &remoteOrigin{scope: model.SharedScope{HubID: "hub-1", SpaceID: "space-1"}}},
 			wantTrigger: analytics.TriggerUser,
-			wantSurface: analytics.SurfaceRemoteHub,
+			wantSurface: analytics.SurfaceRemoteCloud,
 			wantFeature: analytics.FeatureChat,
 			wantMode:    analytics.ModeTopic,
 			wantDeliv:   analytics.DeliveryQueue,

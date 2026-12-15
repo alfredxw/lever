@@ -60,47 +60,56 @@ type RelayStatus struct {
 
 // CloudConfig persists Lever Cloud account, session, and cryptographic root pin.
 type CloudConfig struct {
-	Enabled          bool      `json:"enabled"`
-	ControlPlaneURL  string    `json:"controlPlaneUrl"`
-	Email            string    `json:"email,omitempty"`
-	AccountID        string    `json:"accountId,omitempty"`
-	AccessToken      string    `json:"accessToken,omitempty"`
-	RefreshToken     string    `json:"refreshToken,omitempty"`
-	AccessExpiresAt  time.Time `json:"accessExpiresAt,omitempty"`
-	RefreshExpiresAt time.Time `json:"refreshExpiresAt,omitempty"`
-	Registered       bool      `json:"registered"`
-	IsRoot           bool      `json:"isRoot"`
-	Endorsed         bool      `json:"endorsed"`
-	PinnedRootPub    []byte    `json:"pinnedRootPub,omitempty"`
-	PreferredRegion  string    `json:"preferredRegion,omitempty"`
-	CustomRelayURL   string    `json:"customRelayUrl,omitempty"`
-	RelayTLSPin      string    `json:"relayTlsPin,omitempty"`
-	PolicyVersion    int64     `json:"policyVersion,omitempty"`
+	Enabled          bool                       `json:"enabled"`
+	ControlPlaneURL  string                     `json:"controlPlaneUrl"`
+	Email            string                     `json:"email,omitempty"`
+	DisplayName      string                     `json:"displayName,omitempty"`
+	Avatar           *cloudclient.AccountAvatar `json:"avatar,omitempty"`
+	CreatedAt        time.Time                  `json:"createdAt,omitempty"`
+	AccountID        string                     `json:"accountId,omitempty"`
+	AccessToken      string                     `json:"accessToken,omitempty"`
+	RefreshToken     string                     `json:"refreshToken,omitempty"`
+	AccessExpiresAt  time.Time                  `json:"accessExpiresAt,omitempty"`
+	RefreshExpiresAt time.Time                  `json:"refreshExpiresAt,omitempty"`
+	Registered       bool                       `json:"registered"`
+	IsRoot           bool                       `json:"isRoot"`
+	Endorsed         bool                       `json:"endorsed"`
+	PinnedRootPub    []byte                     `json:"pinnedRootPub,omitempty"`
+	PreferredRegion  string                     `json:"preferredRegion,omitempty"`
+	CustomRelayURL   string                     `json:"customRelayUrl,omitempty"`
+	RelayTLSPin      string                     `json:"relayTlsPin,omitempty"`
+	PolicyVersion    int64                      `json:"policyVersion,omitempty"`
 }
 
 // CloudStatus reports live Lever Cloud state to Settings UI and CLI.
 type CloudStatus struct {
-	Enabled         bool                      `json:"enabled"`
-	SignedIn        bool                      `json:"signedIn"`
-	ControlPlaneURL string                    `json:"controlPlaneUrl"`
-	Email           string                    `json:"email,omitempty"`
-	AccountID       string                    `json:"accountId,omitempty"`
-	DeviceID        string                    `json:"deviceId"`
-	Registered      bool                      `json:"registered"`
-	IsRoot          bool                      `json:"isRoot"`
-	Endorsed        bool                      `json:"endorsed"`
-	Online          bool                       `json:"online"`
-	Transport       string                     `json:"transport,omitempty"`
-	RelayID         string                     `json:"relayId,omitempty"`
-	RelayEndpoint   string                     `json:"relayEndpoint,omitempty"`
-	PreferredRegion string                     `json:"preferredRegion,omitempty"`
-	CustomRelayURL  string                     `json:"customRelayUrl,omitempty"`
-	RelayTLSPin     string                     `json:"relayTlsPin,omitempty"`
-	Error           string                     `json:"error,omitempty"`
-	PolicyVersion   int64                      `json:"policyVersion,omitempty"`
-	Entitlements    *cloudclient.Entitlements  `json:"entitlements,omitempty"`
-	Devices         []CloudDeviceView          `json:"devices,omitempty"`
-	Identities      []cloudclient.AuthIdentity `json:"identities,omitempty"`
+	Enabled          bool                       `json:"enabled"`
+	SignedIn         bool                       `json:"signedIn"`
+	ControlPlaneURL  string                     `json:"controlPlaneUrl"`
+	Email            string                     `json:"email,omitempty"`
+	DisplayName      string                     `json:"displayName,omitempty"`
+	Avatar           *cloudclient.AccountAvatar `json:"avatar,omitempty"`
+	CreatedAt        *time.Time                 `json:"createdAt,omitempty"`
+	AccountID        string                     `json:"accountId,omitempty"`
+	DeviceID         string                     `json:"deviceId"`
+	Registered       bool                       `json:"registered"`
+	IsRoot           bool                       `json:"isRoot"`
+	Endorsed         bool                       `json:"endorsed"`
+	Online           bool                       `json:"online"`
+	Transport        string                     `json:"transport,omitempty"`
+	RelayID          string                     `json:"relayId,omitempty"`
+	RelayEndpoint    string                     `json:"relayEndpoint,omitempty"`
+	PreferredRegion  string                     `json:"preferredRegion,omitempty"`
+	CustomRelayURL   string                     `json:"customRelayUrl,omitempty"`
+	RelayTLSPin      string                     `json:"relayTlsPin,omitempty"`
+	Error            string                     `json:"error,omitempty"`
+	PolicyVersion    int64                      `json:"policyVersion,omitempty"`
+	FreshPrimaryAuth bool                       `json:"freshPrimaryAuth"`
+	Ephemeral        bool                       `json:"ephemeral,omitempty"`
+	Entitlements     *cloudclient.Entitlements  `json:"entitlements,omitempty"`
+	Devices          []CloudDeviceView          `json:"devices,omitempty"`
+	Identities       []cloudclient.AuthIdentity `json:"identities,omitempty"`
+	Sessions         []cloudclient.SessionInfo  `json:"sessions,omitempty"`
 }
 
 // CloudDeviceView augments a cloud device record with local endorsement verification.
@@ -363,6 +372,7 @@ func (m *relayCloudManager) cloudClientFor(ctx context.Context, cfg CloudConfig)
 	cli := &cloudclient.Client{
 		BaseURL:      base,
 		HTTPClient:   m.httpClient,
+		UserAgent:    "Lever-Desktop/1 (" + runtime.GOOS + ")",
 		DeviceID:     devID,
 		DevicePriv:   priv,
 		AccessToken:  cfg.AccessToken,
@@ -375,6 +385,14 @@ func (m *relayCloudManager) cloudClientFor(ctx context.Context, cfg CloudConfig)
 				cur.RefreshExpiresAt = toks.RefreshExpiresAt
 				if acc.ID != "" {
 					cur.AccountID = acc.ID
+				}
+				if acc.Email != "" {
+					cur.Email = acc.Email
+				}
+				cur.DisplayName = acc.DisplayName
+				cur.Avatar = acc.Avatar
+				if !acc.CreatedAt.IsZero() {
+					cur.CreatedAt = acc.CreatedAt
 				}
 				return true
 			})
@@ -1044,6 +1062,10 @@ func (m *relayCloudManager) SyncCloudDevices(ctx context.Context) ([]CloudDevice
 	}
 	res, err := cli.ListDevices(ctx)
 	if err != nil {
+		var apiErr *cloudclient.APIError
+		if errors.As(err, &apiErr) && apiErr.Status == http.StatusUnauthorized {
+			m.purgeAllCloudDevices(ctx, cfg.AccountID)
+		}
 		return nil, err
 	}
 
@@ -1089,8 +1111,12 @@ func (m *relayCloudManager) SyncCloudDevices(ctx context.Context) ([]CloudDevice
 	}
 
 	hostIDs := map[string]bool{}
+	meInList := false
 	views := make([]CloudDeviceView, 0, len(res.Devices))
 	for _, d := range res.Devices {
+		if d.ID == cli.DeviceID && d.RevokedAt == nil {
+			meInList = true
+		}
 		_, isVer := verified[d.ID]
 		if isVer && d.ID != cli.DeviceID && (d.Role == "workstation" || d.Role == "executor") {
 			hostIDs[d.ID] = true
@@ -1100,6 +1126,21 @@ func (m *relayCloudManager) SyncCloudDevices(ctx context.Context) ([]CloudDevice
 			VerifiedEndorsed: isVer,
 			Current:          d.ID == cli.DeviceID,
 		})
+	}
+
+	if cfg.Registered && !meInList && len(verified) > 0 {
+		// A verified root chain is present on the control plane, yet this host
+		// is no longer in the active device list (remotely revoked).
+		_ = m.updateCloudConfigQuiet(ctx, func(cur *CloudConfig) bool {
+			if !cur.Endorsed && !cur.IsRoot {
+				return false
+			}
+			cur.Endorsed = false
+			cur.IsRoot = false
+			return true
+		})
+		m.purgeAllCloudDevices(ctx, cfg.AccountID)
+		return views, nil
 	}
 
 	m.mu.Lock()
@@ -1119,12 +1160,22 @@ func (m *relayCloudManager) SyncCloudDevices(ctx context.Context) ([]CloudDevice
 	}
 	m.mu.Unlock()
 
-	// Sync locally verified cloud controllers into direct scope trusted controllers,
-	// and prune any devices explicitly revoked on the Cloud control plane.
-	var revokedIDs []string
+	// Declaratively reconcile Cloud-managed trusted controllers against the
+	// locally cryptographically verified device set. Any previously trusted
+	// controller for cfg.AccountID that is absent from verified (revoked,
+	// expired, or cascade-unendorsed) or whose key changed is purged locally,
+	// while non-Cloud LAN/Hub controllers (cloud_account_id='') stay untouched.
+	var staleIDs []string
+	seenStale := map[string]bool{}
+	addStale := func(id string) {
+		if id != "" && id != cli.DeviceID && !seenStale[id] {
+			seenStale[id] = true
+			staleIDs = append(staleIDs, id)
+		}
+	}
 	for _, d := range res.Devices {
-		if d.RevokedAt != nil && d.ID != cli.DeviceID {
-			revokedIDs = append(revokedIDs, d.ID)
+		if d.RevokedAt != nil {
+			addStale(d.ID)
 		}
 	}
 	if scope, _, err := m.host.ensureDirectScope(ctx, true); err == nil {
@@ -1133,15 +1184,34 @@ func (m *relayCloudManager) SyncCloudDevices(ctx context.Context) ([]CloudDevice
 				if d.ID == cli.DeviceID {
 					continue
 				}
-				if err := saveLANController(tx, scope, p.Identity{ID: d.ID, PublicKey: d.PublicKey}, d.Name, false); err != nil {
+				if err := saveCloudController(tx, scope, p.Identity{ID: d.ID, PublicKey: d.PublicKey}, d.Name, cfg.AccountID, cloudDeviceExpiresAtUnix(d)); err != nil {
 					return err
 				}
 			}
 			return nil
 		})
+		if cfg.AccountID != "" && len(verified) > 0 {
+			if rows, qerr := m.host.App.Store.ReadDB().QueryContext(
+				ctx,
+				"SELECT controller, pub FROM remote_trusted_controllers WHERE hub=? AND space=? AND cloud_account_id=?",
+				scope.HubID, scope.SpaceID, cfg.AccountID,
+			); qerr == nil {
+				for rows.Next() {
+					var ctrlID string
+					var pub []byte
+					if rows.Scan(&ctrlID, &pub) == nil {
+						v, ok := verified[ctrlID]
+						if !ok || !bytes.Equal(pub, v.PublicKey) {
+							addStale(ctrlID)
+						}
+					}
+				}
+				_ = rows.Close()
+			}
+		}
 	}
-	for _, revokedID := range revokedIDs {
-		m.purgeRevokedCloudDevice(ctx, revokedID)
+	for _, staleID := range staleIDs {
+		m.purgeRevokedCloudDevice(ctx, staleID)
 	}
 
 	// Attempt zero-code handshake with verified online cloud hosts so they appear in remote_peers.
@@ -1154,6 +1224,44 @@ func (m *relayCloudManager) SyncCloudDevices(ctx context.Context) ([]CloudDevice
 		}
 	}
 	return views, nil
+}
+
+func cloudDeviceExpiresAtUnix(d cloudclient.Device) int64 {
+	if d.EndorsementExp != nil {
+		return d.EndorsementExp.UTC().Unix()
+	}
+	return 0
+}
+
+// purgeAllCloudDevices removes every locally cached trusted controller, peer
+// tunnel, LAN realtime session, and WebE2EE session associated with accountID
+// (leaving independently paired LAN/Hub controllers intact).
+func (m *relayCloudManager) purgeAllCloudDevices(ctx context.Context, accountID string) {
+	m.mu.Lock()
+	m.verifiedDevices = nil
+	m.cloudHostIDs = nil
+	m.mu.Unlock()
+	if strings.TrimSpace(accountID) == "" {
+		return
+	}
+	scopeID := m.host.directScopeID()
+	var ids []string
+	if rows, err := m.host.App.Store.ReadDB().QueryContext(
+		ctx,
+		"SELECT controller FROM remote_trusted_controllers WHERE hub=? AND space=? AND cloud_account_id=?",
+		scopeID, scopeID, accountID,
+	); err == nil {
+		for rows.Next() {
+			var id string
+			if rows.Scan(&id) == nil && id != "" {
+				ids = append(ids, id)
+			}
+		}
+		_ = rows.Close()
+	}
+	for _, id := range ids {
+		m.purgeRevokedCloudDevice(ctx, id)
+	}
 }
 
 func (m *relayCloudManager) purgeRevokedCloudDevice(ctx context.Context, targetID string) {
@@ -1307,7 +1415,7 @@ func (h *Host) handleCloudHandshake(w http.ResponseWriter, r *http.Request, body
 		if err := tx.QueryRow("SELECT policy FROM remote_memberships WHERE hub=? AND space=?", scope.HubID, scope.SpaceID).Scan(&policy); err != nil {
 			return err
 		}
-		return saveLANController(tx, scope, p.Identity{ID: in.DeviceID, PublicKey: in.PublicKey}, name, false)
+		return saveCloudController(tx, scope, p.Identity{ID: in.DeviceID, PublicKey: in.PublicKey}, name, in.AccountID, cloudDeviceExpiresAtUnix(dev))
 	}); err != nil {
 		http.Error(w, "failed to save cloud controller trust", http.StatusInternalServerError)
 		return
@@ -1369,7 +1477,7 @@ func (m *relayCloudManager) lookupSenderPublicKey(ctx context.Context, senderDev
 	}
 	m.mu.RUnlock()
 	var pub []byte
-	if err := m.host.App.Store.DB.QueryRowContext(ctx, "SELECT pub FROM remote_trusted_controllers WHERE controller=? LIMIT 1", senderDeviceID).Scan(&pub); err == nil && len(pub) == ed25519.PublicKeySize {
+	if err := m.host.App.Store.DB.QueryRowContext(ctx, "SELECT pub FROM remote_trusted_controllers WHERE controller=? AND (expires_at=0 OR expires_at>?) LIMIT 1", senderDeviceID, time.Now().UTC().Unix()).Scan(&pub); err == nil && len(pub) == ed25519.PublicKeySize {
 		return ed25519.PublicKey(pub), true
 	}
 	return nil, false
@@ -1673,11 +1781,19 @@ func (m *relayCloudManager) CloudStatus(ctx context.Context) CloudStatus {
 	online, trans, rid, rep, errMsg := m.cloudOnline, m.cloudTrans, m.cloudRelayID, m.cloudRelayEndpoint, m.cloudErr
 	ent := m.lastEntitlements
 	m.mu.RUnlock()
+	var createdPtr *time.Time
+	if !cfg.CreatedAt.IsZero() {
+		t := cfg.CreatedAt
+		createdPtr = &t
+	}
 	st := CloudStatus{
 		Enabled:         cfg.Enabled,
 		SignedIn:        cfg.AccessToken != "",
 		ControlPlaneURL: cfg.ControlPlaneURL,
 		Email:           cfg.Email,
+		DisplayName:     cfg.DisplayName,
+		Avatar:          cfg.Avatar,
+		CreatedAt:       createdPtr,
 		AccountID:       cfg.AccountID,
 		DeviceID:        m.host.App.Store.DeviceID,
 		Registered:      cfg.Registered,
@@ -1697,20 +1813,26 @@ func (m *relayCloudManager) CloudStatus(ctx context.Context) CloudStatus {
 	if cfg.Enabled && cfg.AccessToken != "" {
 		if cli, err := m.cloudClientFor(ctx, cfg); err == nil {
 			var (
-				wg       sync.WaitGroup
-				freshEnt cloudclient.Entitlements
-				entOK    bool
-				views    []CloudDeviceView
-				viewsOK  bool
-				ids      []cloudclient.AuthIdentity
-				idsOK    bool
+				wg        sync.WaitGroup
+				freshAcc  cloudclient.Account
+				freshEnt  cloudclient.Entitlements
+				freshSess *cloudclient.MeSessionMeta
+				meOK      bool
+				views     []CloudDeviceView
+				viewsOK   bool
+				ids       []cloudclient.AuthIdentity
+				idsOK     bool
+				sessions  []cloudclient.SessionInfo
+				sessOK    bool
 			)
-			wg.Add(3)
+			wg.Add(4)
 			go func() {
 				defer wg.Done()
-				if _, entRes, err := cli.Me(ctx); err == nil {
+				if accRes, entRes, sessRes, err := cli.MeFull(ctx); err == nil {
+					freshAcc = accRes
 					freshEnt = entRes
-					entOK = true
+					freshSess = sessRes
+					meOK = true
 				}
 			}()
 			go func() {
@@ -1727,9 +1849,49 @@ func (m *relayCloudManager) CloudStatus(ctx context.Context) CloudStatus {
 					idsOK = true
 				}
 			}()
+			go func() {
+				defer wg.Done()
+				if res, err := cli.ListSessions(ctx); err == nil {
+					sessions = res
+					sessOK = true
+				}
+			}()
 			wg.Wait()
-			if entOK {
+			if meOK {
 				st.Entitlements = &freshEnt
+				if freshAcc.Email != "" {
+					st.Email = freshAcc.Email
+				}
+				st.DisplayName = freshAcc.DisplayName
+				st.Avatar = freshAcc.Avatar
+				if !freshAcc.CreatedAt.IsZero() {
+					t := freshAcc.CreatedAt
+					st.CreatedAt = &t
+				}
+				if freshSess != nil {
+					st.FreshPrimaryAuth = freshSess.FreshPrimaryAuth
+					st.Ephemeral = freshSess.Ephemeral
+				}
+				_ = m.updateCloudConfigQuiet(ctx, func(cur *CloudConfig) bool {
+					changed := false
+					if freshAcc.Email != "" && cur.Email != freshAcc.Email {
+						cur.Email = freshAcc.Email
+						changed = true
+					}
+					if cur.DisplayName != freshAcc.DisplayName {
+						cur.DisplayName = freshAcc.DisplayName
+						changed = true
+					}
+					if !sameAccountAvatar(cur.Avatar, freshAcc.Avatar) {
+						cur.Avatar = freshAcc.Avatar
+						changed = true
+					}
+					if !freshAcc.CreatedAt.IsZero() && !cur.CreatedAt.Equal(freshAcc.CreatedAt) {
+						cur.CreatedAt = freshAcc.CreatedAt
+						changed = true
+					}
+					return changed
+				})
 				m.mu.Lock()
 				m.lastEntitlements = &freshEnt
 				m.mu.Unlock()
@@ -1744,9 +1906,22 @@ func (m *relayCloudManager) CloudStatus(ctx context.Context) CloudStatus {
 			if idsOK {
 				st.Identities = ids
 			}
+			if sessOK {
+				st.Sessions = sessions
+			}
 		}
 	}
 	return st
+}
+
+func sameAccountAvatar(a, b *cloudclient.AccountAvatar) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return a.Kind == b.Kind && a.Color == b.Color && a.Value == b.Value
 }
 
 // PairViaStandaloneRelay pairs with a remote Host over the configured standalone

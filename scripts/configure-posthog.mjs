@@ -177,7 +177,7 @@ const appDashboard = {
     insight(
       "surface-active",
       "03 · 端侧活跃分布",
-      "按触发端（desktop / web / cli / remote_lan / remote_hub / lark_bot / larkx）查看去重实例数与运行次数。",
+      "按触发端（desktop / web / cli / remote_lan / remote_cloud / lark_bot / larkx）查看去重实例数与运行次数。",
       sql(`
 SELECT coalesce(nullIf(toString(properties.surface), ''), 'unknown') AS surface,
        uniqExact(distinct_id) AS instances,
@@ -397,7 +397,7 @@ LIMIT 150`),
     insight(
       "milestone-actions",
       "15 · 里程碑动作统计",
-      "关键低频动作完成次数与去重实例数（建 Agent/Topic/Worktree、连运行时、LAN/Hub 配对、续聊、对比、装插件等）。",
+      "关键低频动作完成次数与去重实例数（建 Agent/Topic/Worktree、连运行时、LAN/Cloud/Relay 配对、续聊、对比、装插件等）。",
       sql(`
 SELECT toString(properties.action) AS action,
        uniqExact(distinct_id) AS instances,
@@ -516,7 +516,7 @@ LIMIT 50`),
     insight(
       "site-downloads",
       "04 · 安装包下载点击（平台 × 位置）",
-      "区分 macOS Apple Silicon / Windows x64 / Android APK / Hub 部署包及点击区域。",
+      "区分 macOS Apple Silicon / Windows x64 / Android APK / Relay 部署包及点击区域。",
       sql(`
 SELECT toString(properties.target) AS target,
        toString(properties.location) AS location,

@@ -348,39 +348,44 @@ struct PairingView: View {
             }
             .alert(
                 pendingWebQRIsWeb
-                    ? L("批准临时网页登录？", "Approve Temporary Web Login?")
+                    ? L("批准网页登录？", "Approve Web Login?")
                     : L("批准新设备登录并背书？", "Approve New Device Login?"),
                 isPresented: Binding(
                     get: { pendingWebQRLink != nil },
                     set: { if !$0 { pendingWebQRLink = nil } }
                 )
             ) {
-                Button(L("取消", "Cancel"), role: .cancel) { pendingWebQRLink = nil }
-                Button(pendingWebQRIsWeb ? L("批准（7 天有效）", "Approve (7 days)") : L("批准并背书", "Approve & Endorse")) {
-                    if let link = pendingWebQRLink {
-                        let isWeb = pendingWebQRIsWeb
-                        let name = pendingWebQRName
-                        pendingWebQRLink = nil
-                        Task {
-                            do {
-                                try await LeverBridge.shared.requestVoid("POST", path: "/native/cloud/web-qr/approve", body: ["qrLink": link])
-                                Haptics.success()
-                                store.errorMessage = nil
-                                webQRBanner = isWeb
-                                    ? L("已批准「\(name)」临时登录（7 天自动过期）", "Approved \"\(name)\" (7 days)")
-                                    : L("已批准「\(name)」登录并完成端到端背书", "Approved & endorsed \"\(name)\"")
-                            } catch {
-                                store.errorMessage = error.localizedDescription
-                            }
+                if pendingWebQRIsWeb {
+                    Button(L("临时登录（7 天有效）", "Temporary (7 days)")) {
+                        if let link = pendingWebQRLink {
+                            let name = pendingWebQRName
+                            pendingWebQRLink = nil
+                            Task { await approveScannedWebQR(link: link, name: name, isWeb: true, persistent: false) }
+                        }
+                    }
+                    Button(L("长期登录（本人电脑）", "Keep Signed In (My Computer)")) {
+                        if let link = pendingWebQRLink {
+                            let name = pendingWebQRName
+                            pendingWebQRLink = nil
+                            Task { await approveScannedWebQR(link: link, name: name, isWeb: true, persistent: true) }
+                        }
+                    }
+                } else {
+                    Button(L("批准并背书", "Approve & Endorse")) {
+                        if let link = pendingWebQRLink {
+                            let name = pendingWebQRName
+                            pendingWebQRLink = nil
+                            Task { await approveScannedWebQR(link: link, name: name, isWeb: false, persistent: true) }
                         }
                     }
                 }
+                Button(L("取消", "Cancel"), role: .cancel) { pendingWebQRLink = nil }
             } message: {
                 Text(
                     pendingWebQRIsWeb
                         ? L(
-                            "将为「\(pendingWebQRName)」签发 7 天自动过期的临时端到端访问权限。",
-                            "Grants 7-day auto-expiring E2EE access to \"\(pendingWebQRName)\"."
+                            "为「\(pendingWebQRName)」选择登录期限：借用或公共电脑请选「临时登录（7 天）」；本人常用电脑可选「长期登录」，随时可撤销。",
+                            "Choose access duration for \"\(pendingWebQRName)\": Temporary (7 days) for shared computers, or Keep Signed In for your own computer."
                         )
                         : L(
                             "将允许「\(pendingWebQRName)」登录你的 Lever Cloud 账号并自动签发端到端背书。",
@@ -421,6 +426,33 @@ struct PairingView: View {
         }
     }
 
+    private struct WebQRApproveBody: Encodable {
+        let qrLink: String
+        let persistent: Bool
+    }
+
+    @MainActor
+    private func approveScannedWebQR(link: String, name: String, isWeb: Bool, persistent: Bool) async {
+        do {
+            try await LeverBridge.shared.requestVoid(
+                "POST",
+                path: "/native/cloud/web-qr/approve",
+                body: WebQRApproveBody(qrLink: link, persistent: persistent)
+            )
+            Haptics.success()
+            store.errorMessage = nil
+            if isWeb {
+                webQRBanner = persistent
+                    ? L("已批准「\(name)」长期登录", "Approved \"\(name)\" (persistent)")
+                    : L("已批准「\(name)」临时登录（7 天自动过期）", "Approved \"\(name)\" (7 days)")
+            } else {
+                webQRBanner = L("已批准「\(name)」登录并完成端到端背书", "Approved & endorsed \"\(name)\"")
+            }
+        } catch {
+            store.errorMessage = error.localizedDescription
+        }
+    }
+
     private static func parseWebQR(from raw: String) -> (name: String, isWeb: Bool)? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let comps = URLComponents(string: trimmed),
@@ -435,7 +467,7 @@ struct PairingView: View {
             return nil
         }
         let plat = items.first(where: { $0.name == "plat" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let isWeb = plat.isEmpty || plat == "web_ephemeral"
+        let isWeb = plat.isEmpty || plat == "web" || plat == "web_ephemeral"
         let name = items.first(where: { $0.name == "name" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedName = (name?.isEmpty == false) ? name! : (isWeb ? "Web Browser" : "Lever")
         return (resolvedName, isWeb)

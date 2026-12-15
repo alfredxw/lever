@@ -13,6 +13,7 @@ import {
   Settings2,
   ShieldCheck,
   Unlink,
+  User,
 } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "@/api/client";
@@ -21,14 +22,17 @@ import {
   OAuthProviderIcon,
   oauthProviderLabel,
 } from "@/cloud/OAuthProviderButtons";
+import { AccountAvatar } from "@/features/cloud/AccountAvatar";
 import {
   CLOUD_STATUS_QUERY_KEY,
+  accountDisplayName,
   activeCloudDevices,
   canShowCloudBillingPortal,
   canShowCloudUpgrade,
   cloudUsagePercent,
   cloudUsedBytes,
   formatCloudBytes as formatBytes,
+  isCustomDisplayName,
   type CloudAuthProvidersResponse,
   type CloudDeviceView,
   type CloudStatus,
@@ -305,7 +309,12 @@ export function useCloudRelayController(visible = true) {
       if (action === "cloud_sync") {
         toast.success("已同步云端设备");
       } else if (action === "cloud_endorse") {
-        toast.success("已为目标设备签发端到端背书");
+        const cloudIn = payload.cloud as { persistent?: boolean } | undefined;
+        toast.success(
+          cloudIn?.persistent
+            ? "已签发长期端到端背书"
+            : "已为目标设备签发端到端背书",
+        );
       } else if (action === "cloud_revoke_device") {
         toast.success("已吊销该设备并断开中继");
       } else if (action === "cloud_update_device") {
@@ -487,11 +496,13 @@ export function CloudHeroCard({
   channelPills,
   onOpenApproveLink,
   onOpenQrLogin,
+  onOpenAccountSettings,
 }: {
   controller: CloudRelayController;
   channelPills: ChannelSummaryPill[];
   onOpenApproveLink: () => void;
   onOpenQrLogin: () => void;
+  onOpenAccountSettings?: () => void;
 }) {
   const {
     cloud,
@@ -680,7 +691,7 @@ export function CloudHeroCard({
             <span className="text-[11.5px] text-muted-foreground">
               {channelPills.length > 0
                 ? `当前本地通道：${channelPills.map((p) => p.label).join(" · ")}`
-                : "无需 Cloud 也可通过右上角使用局域网直连、SSH 或自托管 Hub。"}
+                : "无需 Cloud 也可通过右上角使用局域网直连、SSH 或独立盲中继。"}
             </span>
             <button
               type="button"
@@ -718,9 +729,12 @@ export function CloudHeroCard({
     >
       <div className="flex flex-wrap items-center justify-between gap-3.5 px-[18px] py-[15px]">
         <div className="flex min-w-0 flex-1 items-center gap-3">
-          <span className="flex size-9 shrink-0 items-center justify-center rounded-[9px] border border-[var(--surface-border)] bg-background text-foreground">
-            <Cloud className="size-4" />
-          </span>
+          <AccountAvatar
+            displayName={cloud.displayName}
+            email={cloud.email}
+            avatar={cloud.avatar}
+            size="md"
+          />
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-1.5 text-[14px] font-medium">
               <span
@@ -735,7 +749,14 @@ export function CloudHeroCard({
                 }`}
                 aria-hidden="true"
               />
-              <span className="truncate">{cloud.email}</span>
+              <span className="truncate">
+                {accountDisplayName(cloud.displayName, cloud.email)}
+              </span>
+              {isCustomDisplayName(cloud.displayName) && cloud.email && (
+                <span className="truncate text-xs font-normal text-muted-foreground">
+                  {cloud.email}
+                </span>
+              )}
               {entitlements?.plan && (
                 <Badge variant="secondary">
                   {entitlements.plan.toUpperCase()}
@@ -839,6 +860,17 @@ export function CloudHeroCard({
               订阅管理
             </Button>
           ) : null}
+          {onOpenAccountSettings && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={onOpenAccountSettings}
+            >
+              <User data-icon="inline-start" />
+              账号与安全
+            </Button>
+          )}
           <Button
             type="button"
             variant="outline"
@@ -846,7 +878,7 @@ export function CloudHeroCard({
             onClick={() => setCloudAccountOpen(true)}
           >
             <Settings2 data-icon="inline-start" />
-            账号与中继
+            {onOpenAccountSettings ? "中继偏好" : "账号与中继"}
           </Button>
         </div>
       </div>
@@ -1303,6 +1335,9 @@ export function CloudAddDevicePanel({
   const [inviteLoading, setInviteLoading] = useState(false);
   const [inviteExpired, setInviteExpired] = useState(false);
   const [webQrLink, setWebQrLink] = useState("");
+  const [webApproveMode, setWebApproveMode] = useState<
+    "temporary" | "persistent"
+  >("temporary");
 
   // Unauthenticated QR login / invite join state
   const [pendingQrLogin, setPendingQrLogin] = useState<{
@@ -1785,9 +1820,34 @@ export function CloudAddDevicePanel({
               className="font-mono text-xs"
             />
           </div>
+          <div className="flex flex-col gap-1.5">
+            <span className="text-xs font-medium text-muted-foreground">
+              网页登录期限（仅对浏览器生效）
+            </span>
+            <ToggleGroup
+              type="single"
+              variant="segmented"
+              size="sm"
+              className="w-full"
+              value={webApproveMode}
+              onValueChange={(v) => {
+                if (v === "temporary" || v === "persistent") {
+                  setWebApproveMode(v);
+                }
+              }}
+            >
+              <ToggleGroupItem value="temporary" className="flex-1">
+                临时登录（7 天）
+              </ToggleGroupItem>
+              <ToggleGroupItem value="persistent" className="flex-1">
+                长期登录（本人电脑）
+              </ToggleGroupItem>
+            </ToggleGroup>
+          </div>
           <p className="text-xs leading-relaxed text-muted-foreground">
-            批准后，临时网页登录默认 7
-            天自动过期；新客户端设备将自动获得端到端背书。
+            {webApproveMode === "persistent"
+              ? "长期网页登录适用于本人常用电脑，不会自动过期，可随时在设备列表中撤销；新原生客户端始终签发长期背书。"
+              : "临时网页登录将在 7 天后自动过期（适合借用或公共电脑）；新原生客户端始终签发长期背书。"}
           </p>
           <div className="flex justify-end gap-2">
             <Button type="button" variant="outline" size="sm" onClick={onDone}>
@@ -1799,19 +1859,23 @@ export function CloudAddDevicePanel({
               disabled={!webQrLink.trim() || cloudActionMutation.isPending}
               onClick={() => {
                 const link = webQrLink.trim();
+                const persistent = webApproveMode === "persistent";
                 cloudActionMutation.mutate(
                   {
                     action: "cloud_approve_web_qr",
-                    cloud: { qrLink: link },
+                    cloud: { qrLink: link, persistent },
                   },
                   {
                     onSuccess: (res) => {
                       setWebQrLink("");
                       const isWeb = res?.isWebEphemeral !== false;
+                      const isPersistent = res?.persistent === true;
                       toast.success(
-                        isWeb
-                          ? "已批准临时网页登录（7 天自动过期）"
-                          : "已批准新设备登录并签发端到端背书",
+                        !isWeb
+                          ? "已批准新设备登录并签发端到端背书"
+                          : isPersistent
+                            ? "已批准长期网页登录"
+                            : "已批准临时网页登录（7 天自动过期）",
                       );
                       onDone();
                     },

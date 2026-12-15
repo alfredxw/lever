@@ -2,10 +2,8 @@ package remote
 
 import (
 	"context"
-	"crypto/ed25519"
 	"database/sql"
 	"errors"
-	"net/url"
 	"strings"
 	"time"
 
@@ -42,38 +40,21 @@ func (h *Host) manageController(ctx context.Context, st p.ClientState, in Manage
 		_, err := h.App.Store.DB.ExecContext(ctx, "DELETE FROM remote_pending_controllers WHERE hub=? AND space=? AND controller=?", args...)
 		return true, err
 	case "trust":
-		if st.Origin == "" {
-			return true, h.App.Store.Write(ctx, func(tx *sql.Tx) error {
-				var pub []byte
-				var name string
-				if err := tx.QueryRow("SELECT pub,name FROM remote_pending_controllers WHERE hub=? AND space=? AND controller=?", args...).Scan(&pub, &name); err != nil {
-					return err
-				}
-				if err := saveLANController(tx, in.Scope, p.Identity{ID: in.ControllerID, PublicKey: pub}, name, false); err != nil {
-					return err
-				}
-				if err := approveReturnPeer(tx, in.Scope.HubID, in.Scope.SpaceID, in.ControllerID); err != nil {
-					return err
-				}
-				_, err := tx.Exec("DELETE FROM remote_pending_controllers WHERE hub=? AND space=? AND controller=?", args...)
+		return true, h.App.Store.Write(ctx, func(tx *sql.Tx) error {
+			var pub []byte
+			var name string
+			if err := tx.QueryRow("SELECT pub,name FROM remote_pending_controllers WHERE hub=? AND space=? AND controller=?", args...).Scan(&pub, &name); err != nil {
 				return err
-			})
-		}
-		var d p.Device
-		if err := st.Do(ctx, "GET", st.SpacePath()+"/controllers/"+url.PathEscape(in.ControllerID), nil, &d); err != nil {
-			return nil, err
-		}
-		if d.ID != in.ControllerID || len(d.PublicKey) != ed25519.PublicKeySize {
-			return nil, errors.New("invalid personal controller")
-		}
-		res, err := h.App.Store.DB.ExecContext(ctx, "INSERT INTO remote_trusted_controllers VALUES(?,?,?,?,?) ON CONFLICT(hub,space,controller) DO UPDATE SET name=excluded.name WHERE pub=excluded.pub", m.Hub.ID, m.SpaceID, d.ID, d.PublicKey, d.Name)
-		if err != nil {
-			return nil, err
-		}
-		if n, _ := res.RowsAffected(); n == 0 {
-			return nil, errors.New("controller identity changed; remove its prior trust first")
-		}
-		return true, nil
+			}
+			if err := saveLANController(tx, in.Scope, p.Identity{ID: in.ControllerID, PublicKey: pub}, name, false); err != nil {
+				return err
+			}
+			if err := approveReturnPeer(tx, in.Scope.HubID, in.Scope.SpaceID, in.ControllerID); err != nil {
+				return err
+			}
+			_, err := tx.Exec("DELETE FROM remote_pending_controllers WHERE hub=? AND space=? AND controller=?", args...)
+			return err
+		})
 	case "untrust":
 		if st.Origin == "" {
 			if key, peers, perr := h.directPeerLookup(ctx); perr == nil {

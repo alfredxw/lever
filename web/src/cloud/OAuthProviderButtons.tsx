@@ -1,5 +1,7 @@
 import { Loader2 } from "lucide-react";
+import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
+import i18n from "@/i18n";
 import { cn } from "@/lib/utils";
 
 export interface OAuthProviderDescriptor {
@@ -68,7 +70,7 @@ export function oauthProviderLabel(provider: string): string {
     case "apple":
       return "Apple";
     case "email":
-      return "邮箱验证码";
+      return i18n.t("cloudAccount.emailProviderLabel");
     default:
       return provider;
   }
@@ -79,8 +81,8 @@ export function OAuthProviderButtons({
   activeProvider,
   disabled,
   layout = "stack",
-  labelPrefix = "使用",
-  labelSuffix = "登录",
+  labelPrefix,
+  labelSuffix,
   onSelect,
 }: {
   providers: OAuthProviderDescriptor[];
@@ -91,6 +93,7 @@ export function OAuthProviderButtons({
   labelSuffix?: string;
   onSelect: (provider: string) => void;
 }) {
+  const { t } = useTranslation();
   const webProviders = providers.filter((p) => p.webFlow);
   if (webProviders.length === 0) return null;
 
@@ -104,6 +107,11 @@ export function OAuthProviderButtons({
     >
       {webProviders.map((p) => {
         const loading = activeProvider === p.id;
+        const providerName = p.name || oauthProviderLabel(p.id);
+        const label =
+          labelPrefix !== undefined || labelSuffix !== undefined
+            ? [labelPrefix, providerName, labelSuffix].filter(Boolean).join(" ")
+            : t("cloudWeb.oauthContinueWith", { provider: providerName });
         return (
           <Button
             key={p.id}
@@ -123,9 +131,7 @@ export function OAuthProviderButtons({
             ) : (
               <OAuthProviderIcon provider={p.id} className="size-4 shrink-0" />
             )}
-            <span>
-              {labelPrefix} {p.name || oauthProviderLabel(p.id)} {labelSuffix}
-            </span>
+            <span>{label}</span>
           </Button>
         );
       })}

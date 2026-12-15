@@ -14,7 +14,7 @@ const remoteCoreSchema = `
 CREATE TABLE IF NOT EXISTS remote_identity(singleton INTEGER PRIMARY KEY CHECK(singleton=1),id TEXT NOT NULL,key BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS remote_memberships(hub TEXT NOT NULL,space TEXT NOT NULL,origin TEXT NOT NULL,credential TEXT NOT NULL,epoch TEXT NOT NULL,lan INTEGER NOT NULL DEFAULT 0,policy INTEGER NOT NULL DEFAULT 0,expose_all INTEGER NOT NULL DEFAULT 0,allow_delegation INTEGER NOT NULL DEFAULT 1,last_notice_seq INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(hub,space));
 CREATE TABLE IF NOT EXISTS hub_exposed_agents(hub TEXT NOT NULL,space TEXT NOT NULL,agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,PRIMARY KEY(hub,space,agent_id),FOREIGN KEY(hub,space) REFERENCES remote_memberships ON DELETE CASCADE);
-CREATE TABLE IF NOT EXISTS remote_trusted_controllers(hub TEXT NOT NULL,space TEXT NOT NULL,controller TEXT NOT NULL,pub BLOB NOT NULL,name TEXT NOT NULL,PRIMARY KEY(hub,space,controller),FOREIGN KEY(hub,space) REFERENCES remote_memberships ON DELETE CASCADE);
+CREATE TABLE IF NOT EXISTS remote_trusted_controllers(hub TEXT NOT NULL,space TEXT NOT NULL,controller TEXT NOT NULL,pub BLOB NOT NULL,name TEXT NOT NULL,cloud_account_id TEXT NOT NULL DEFAULT '',expires_at INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(hub,space,controller),FOREIGN KEY(hub,space) REFERENCES remote_memberships ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS remote_commands(hub TEXT NOT NULL,space TEXT NOT NULL,id TEXT NOT NULL,digest TEXT NOT NULL,receipt TEXT NOT NULL,PRIMARY KEY(hub,space,id));
 CREATE TABLE IF NOT EXISTS peer_delegation_reviews(hub TEXT NOT NULL,space TEXT NOT NULL,id TEXT PRIMARY KEY,intent TEXT NOT NULL,grant TEXT NOT NULL,receipt TEXT NOT NULL,FOREIGN KEY(hub,space) REFERENCES remote_memberships ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS remote_browse_roots(id TEXT PRIMARY KEY,name TEXT NOT NULL,path TEXT NOT NULL UNIQUE);
@@ -105,6 +105,23 @@ func initRemoteSchemaTx(ctx context.Context, tx *sql.Tx) error {
 		}
 		if _, err := tx.ExecContext(ctx, "UPDATE remote_memberships SET last_notice_seq=COALESCE((SELECT MAX(sequence) FROM events),0)"); err != nil {
 			return err
+		}
+	}
+	for _, col := range []struct {
+		name string
+		ddl  string
+	}{
+		{"cloud_account_id", "ALTER TABLE remote_trusted_controllers ADD COLUMN cloud_account_id TEXT NOT NULL DEFAULT ''"},
+		{"expires_at", "ALTER TABLE remote_trusted_controllers ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0"},
+	} {
+		var hasCol bool
+		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('remote_trusted_controllers') WHERE name=?)", col.name).Scan(&hasCol); err != nil {
+			return err
+		}
+		if !hasCol {
+			if _, err := tx.ExecContext(ctx, col.ddl); err != nil {
+				return err
+			}
 		}
 	}
 	for _, table := range []string{"remote_push_devices", "remote_live_activity_devices", "remote_live_activities"} {

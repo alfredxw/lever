@@ -12,7 +12,7 @@ import (
 type analyticsSurfaceKey struct{}
 
 // WithAnalyticsSurface tags a request context with the calling client surface
-// (e.g. desktop, web, cli, remote_lan, remote_hub) without altering signatures.
+// (e.g. desktop, web, cli, remote_lan, remote_cloud) without altering signatures.
 func WithAnalyticsSurface(ctx context.Context, surface analytics.Surface) context.Context {
 	if !surface.Valid() {
 		return ctx
@@ -238,7 +238,7 @@ func classifyAcceptedRun(ctx context.Context, run model.Run, session model.Sessi
 			delivery: delivery,
 		}
 	case origin.remote != nil:
-		surface := analytics.SurfaceRemoteHub
+		surface := analytics.SurfaceRemoteCloud
 		if origin.remote.scope.SpaceID == PeerCommandSpace || origin.remote.scope.HubID == "" {
 			surface = analytics.SurfaceRemoteLAN
 		}

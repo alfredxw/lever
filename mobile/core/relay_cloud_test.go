@@ -725,3 +725,310 @@ func TestMobileCloudInviteQRPairEndToEnd(t *testing.T) {
 		t.Fatalf("unexpected joiner cloud config: %+v", jcfg)
 	}
 }
+
+func TestMobileCloudLogoutAndRevocationPurgeCloudPeersAndApprovePersistentWebQR(t *testing.T) {
+	var (
+		mu          sync.Mutex
+		approvedExp []int64
+		pushDeleted bool
+	)
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/approve"):
+			var in struct {
+				ExpiresAt int64 `json:"expiresAt"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			approvedExp = append(approvedExp, in.ExpiresAt)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":     true,
+				"device": cloudclient.Device{ID: "web-dev-1", AccountID: "acc-clean", Platform: "web_ephemeral", Role: "controller"},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/devices":
+			_ = json.NewEncoder(w).Encode(map[string]any{"devices": []cloudclient.Device{}, "policyVersion": 1})
+		case r.Method == http.MethodDelete && (r.URL.Path == "/v1/push/endpoint" || r.URL.Path == "/v1/push/live-activity-start"):
+			pushDeleted = true
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/auth/logout":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		default:
+			http.Error(w, `{"error":"not found"}`, http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	c := newCore()
+	id, err := c.loadOrCreateMobileIdentity()
+	if err != nil {
+		t.Fatalf("loadOrCreateMobileIdentity: %v", err)
+	}
+	if err := c.saveMobileCloudConfig(mobileCloudConfig{
+		Enabled:          true,
+		ControlPlaneURL:  srv.URL,
+		Email:            "clean@example.com",
+		AccountID:        "acc-clean",
+		AccessToken:      "tok-clean",
+		RefreshToken:     "ref-clean",
+		AccessExpiresAt:  time.Now().Add(24 * time.Hour),
+		RefreshExpiresAt: time.Now().Add(720 * time.Hour),
+		Registered:       true,
+		IsRoot:           true,
+		Endorsed:         true,
+	}); err != nil {
+		t.Fatalf("saveMobileCloudConfig: %v", err)
+	}
+
+	// Verify /native/cloud/web-qr/approve supports both temporary (7d) and persistent (expiresAt=0).
+	webPub, _, _ := ed25519.GenerateKey(rand.Reader)
+	qrLink := "leverdevice://web-auth?cp=" + srv.URL + "&id=ch-1&dev=web-dev-1&pub=" + strings.TrimRight(strings.ReplaceAll(strings.ReplaceAll(string(mustBase64URL(webPub)), "+", "-"), "/", "_"), "=") + "&name=Chrome"
+	tempBody, _ := json.Marshal(map[string]any{"qrLink": qrLink, "persistent": false})
+	if _, _, err := c.request(0, http.MethodPost, "/native/cloud/web-qr/approve", string(tempBody)); err != nil {
+		t.Fatalf("approve temp web QR: %v", err)
+	}
+	longBody, _ := json.Marshal(map[string]any{"qrLink": qrLink, "persistent": true})
+	if _, _, err := c.request(0, http.MethodPost, "/native/cloud/web-qr/approve", string(longBody)); err != nil {
+		t.Fatalf("approve persistent web QR: %v", err)
+	}
+	mu.Lock()
+	exps := append([]int64(nil), approvedExp...)
+	mu.Unlock()
+	if len(exps) != 2 || exps[0] <= time.Now().Unix() || exps[1] != 0 {
+		t.Fatalf("expected [>now, 0] for temp vs persistent mobile web QR approve, got %v", exps)
+	}
+
+	// Seed one Cloud-managed direct peer AND one independent manual LAN peer.
+	cloudHostPub, _, _ := ed25519.GenerateKey(rand.Reader)
+	lanHostPub, _, _ := ed25519.GenerateKey(rand.Reader)
+	var acc multinode.Accounts
+	_ = acc.UpsertDirectPeer(p.ClientState{
+		Direct:         true,
+		CloudAccountID: "acc-clean",
+		Membership:     p.Membership{Hub: p.Identity{ID: "cloud-host-1", PublicKey: cloudHostPub}, SpaceID: "cloud-host-1", DeviceID: id.ID, Role: p.Controller},
+		Key:            id.PrivateKey,
+		DirectGrant:    "grant-cloud",
+		LANAddr:        "192.0.2.50:7788",
+		HostName:       "Cloud Mac",
+	})
+	_ = acc.UpsertDirectPeer(p.ClientState{
+		Direct:       true,
+		Membership:   p.Membership{Hub: p.Identity{ID: "manual-lan-1", PublicKey: lanHostPub}, SpaceID: "manual-lan-1", DeviceID: id.ID, Role: p.Controller},
+		Key:          id.PrivateKey,
+		DirectGrant:  "grant-lan",
+		LANAddr:      "192.0.2.99:7788",
+		HostName:     "Manual LAN Mac",
+	})
+	rawAcc, _ := json.Marshal(acc)
+	_ = c.secretSet(accountKey, rawAcc)
+
+	// Cloud logout MUST purge cloud-host-1, deregister push, and keep manual-lan-1 intact!
+	if _, _, err := c.request(0, http.MethodPost, "/native/cloud/logout", ""); err != nil {
+		t.Fatalf("cloud logout: %v", err)
+	}
+	mu.Lock()
+	gotPushDeleted := pushDeleted
+	mu.Unlock()
+	if !gotPushDeleted {
+		t.Fatal("expected cloud logout to deregister cloud push endpoints")
+	}
+	after, err := c.accounts()
+	if err != nil {
+		t.Fatalf("accounts after logout: %v", err)
+	}
+	if _, ok := after.DirectPeer("cloud-host-1"); ok {
+		t.Fatal("SECURITY BUG: cloud-host-1 remained in accountKey after cloud logout")
+	}
+	if _, ok := after.DirectPeer("manual-lan-1"); !ok {
+		t.Fatal("cloud logout unexpectedly removed independent manual LAN peer")
+	}
+
+	// If ONLY Cloud hosts existed, logout MUST yield paired=false and reset mobileIdentityKey.
+	c2 := newCore()
+	id2, _ := c2.loadOrCreateMobileIdentity()
+	_ = c2.saveMobileCloudConfig(mobileCloudConfig{
+		Enabled:         true,
+		ControlPlaneURL: srv.URL,
+		AccountID:       "acc-clean",
+		AccessToken:     "tok-clean",
+	})
+	var acc2 multinode.Accounts
+	_ = acc2.UpsertDirectPeer(p.ClientState{
+		Direct:         true,
+		CloudAccountID: "acc-clean",
+		Membership:     p.Membership{Hub: p.Identity{ID: "cloud-host-only", PublicKey: cloudHostPub}, SpaceID: "cloud-host-only", DeviceID: id2.ID, Role: p.Controller},
+		Key:            id2.PrivateKey,
+		DirectGrant:    "grant-cloud-only",
+		LANAddr:        "192.0.2.51:7788",
+		HostName:       "Cloud Only Mac",
+	})
+	rawAcc2, _ := json.Marshal(acc2)
+	_ = c2.secretSet(accountKey, rawAcc2)
+	if _, _, err := c2.request(0, http.MethodPost, "/native/cloud/logout", ""); err != nil {
+		t.Fatalf("cloud-only logout: %v", err)
+	}
+	if _, err := c2.accounts(); err == nil {
+		t.Fatal("SECURITY BUG: expected accountKey deleted when no non-Cloud peers remain")
+	}
+	id2After, _ := c2.loadOrCreateMobileIdentity()
+	if id2After.ID == id2.ID {
+		t.Fatal("expected fresh mobile device identity after full Cloud logout")
+	}
+}
+
+func TestMobileCloudProfileEmailChangeReauthAndSessions(t *testing.T) {
+	var reauthDone bool
+	var curName = "Alice"
+	var curEmail = "alice@example.com"
+	var curAvatar = &cloudclient.AccountAvatar{Kind: "emoji", Color: "amber", Value: "⚡"}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/me":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"account": cloudclient.Account{
+					ID:          "acc-prof",
+					Email:       curEmail,
+					DisplayName: curName,
+					Avatar:      curAvatar,
+				},
+				"entitlements": cloudclient.Entitlements{AccountID: "acc-prof", Plan: "pro"},
+				"session": cloudclient.MeSessionMeta{
+					ID:               "sess-1",
+					FreshPrimaryAuth: reauthDone,
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/devices":
+			_ = json.NewEncoder(w).Encode(map[string]any{"devices": []cloudclient.Device{}})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/auth/identities":
+			_ = json.NewEncoder(w).Encode(map[string]any{"identities": []cloudclient.AuthIdentity{{Provider: "email", Email: curEmail}}})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/auth/sessions":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"sessions": []cloudclient.SessionInfo{
+					{ID: "sess-1", Current: true, DeviceName: "iPhone", DevicePlatform: "ios"},
+					{ID: "sess-2", Current: false, DeviceName: "MacBook Pro", DevicePlatform: "darwin"},
+				},
+			})
+		case r.Method == http.MethodPatch && r.URL.Path == "/v1/me":
+			curName = "Alice Lin"
+			curAvatar = &cloudclient.AccountAvatar{Kind: "monogram", Color: "blue"}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"account": cloudclient.Account{
+					ID:          "acc-prof",
+					Email:       curEmail,
+					DisplayName: curName,
+					Avatar:      curAvatar,
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/account/email/start":
+			if !reauthDone {
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": "reauth_required", "error": "recent sign-in verification is required"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"challengeId": "ch-1", "expiresIn": 600})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/auth/reauth/email/start":
+			_ = json.NewEncoder(w).Encode(map[string]any{"challengeId": "rch-1", "email": curEmail, "expiresIn": 600})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/auth/reauth/email/verify":
+			reauthDone = true
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "freshPrimaryAuth": true})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/account/email/confirm":
+			curEmail = "alice.new@example.com"
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"account": cloudclient.Account{ID: "acc-prof", Email: curEmail, DisplayName: curName, Avatar: curAvatar},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/auth/sessions/revoke-others":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "revoked": 1})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c := newCore()
+	if err := c.saveMobileCloudConfig(mobileCloudConfig{
+		Enabled:         true,
+		ControlPlaneURL: srv.URL,
+		AccountID:       "acc-prof",
+		Email:           "stale@example.com",
+		AccessToken:     "tok-prof",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. /native/cloud/status syncs fresh displayName/avatar/email/sessions back to local config.
+	rawStatus, _, err := c.request(0, http.MethodGet, "/native/cloud/status", "")
+	if err != nil {
+		t.Fatalf("GET /native/cloud/status: %v", err)
+	}
+	var status map[string]any
+	if err := json.Unmarshal(rawStatus, &status); err != nil {
+		t.Fatalf("decode status: %v", err)
+	}
+	if status["displayName"] != "Alice" || status["email"] != "alice@example.com" {
+		t.Fatalf("expected synced displayName/email, got %+v", status)
+	}
+	if cfg := c.loadMobileCloudConfig(); cfg.DisplayName != "Alice" || cfg.Email != "alice@example.com" || cfg.Avatar == nil || cfg.Avatar.Value != "⚡" {
+		t.Fatalf("expected cached mobileCloudConfig updated, got %+v", cfg)
+	}
+
+	// 2. PATCH /native/cloud/profile updates profile & persists locally.
+	if _, _, err := c.request(0, http.MethodPatch, "/native/cloud/profile", `{"displayName":"Alice Lin","avatarSet":true,"avatar":{"kind":"monogram","color":"blue"}}`); err != nil {
+		t.Fatalf("PATCH /native/cloud/profile: %v", err)
+	}
+	if cfg := c.loadMobileCloudConfig(); cfg.DisplayName != "Alice Lin" || cfg.Avatar == nil || cfg.Avatar.Color != "blue" {
+		t.Fatalf("expected updated cached profile, got %+v", cfg)
+	}
+
+	// 3. Email change enforces step-up reauth, then succeeds after reauth OTP.
+	if _, _, err := c.request(0, http.MethodPost, "/native/cloud/email/change/start", `{"email":"alice.new@example.com"}`); err == nil || !strings.Contains(err.Error(), "recent sign-in verification") {
+		t.Fatalf("expected reauth error before step-up, got %v", err)
+	}
+	if _, _, err := c.request(0, http.MethodPost, "/native/cloud/reauth/email/start", ""); err != nil {
+		t.Fatalf("reauth start: %v", err)
+	}
+	if _, _, err := c.request(0, http.MethodPost, "/native/cloud/reauth/email/verify", `{"code":"123456"}`); err != nil {
+		t.Fatalf("reauth verify: %v", err)
+	}
+	if _, _, err := c.request(0, http.MethodPost, "/native/cloud/email/change/start", `{"email":"alice.new@example.com"}`); err != nil {
+		t.Fatalf("email change start after reauth: %v", err)
+	}
+	if _, _, err := c.request(0, http.MethodPost, "/native/cloud/email/change/confirm", `{"email":"alice.new@example.com","code":"654321"}`); err != nil {
+		t.Fatalf("email change confirm: %v", err)
+	}
+	if cfg := c.loadMobileCloudConfig(); cfg.Email != "alice.new@example.com" {
+		t.Fatalf("expected cached email updated, got %q", cfg.Email)
+	}
+
+	// 4. Revoke other sessions works cleanly.
+	rawRev, _, err := c.request(0, http.MethodPost, "/native/cloud/sessions/revoke-others", "")
+	if err != nil || !strings.Contains(string(rawRev), `"revoked":1`) {
+		t.Fatalf("revoke-others: raw=%s err=%v", rawRev, err)
+	}
+}
+
+func mustBase64URL(b []byte) []byte {
+	const enc = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+	out := make([]byte, 0, (len(b)*4+2)/3)
+	for i := 0; i < len(b); i += 3 {
+		var n uint32
+		rem := len(b) - i
+		n = uint32(b[i]) << 16
+		if rem > 1 {
+			n |= uint32(b[i+1]) << 8
+		}
+		if rem > 2 {
+			n |= uint32(b[i+2])
+		}
+		out = append(out, enc[(n>>18)&63], enc[(n>>12)&63])
+		if rem > 1 {
+			out = append(out, enc[(n>>6)&63])
+		}
+		if rem > 2 {
+			out = append(out, enc[n&63])
+		}
+	}
+	return out
+}

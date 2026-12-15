@@ -98,4 +98,33 @@ lever settings get auto-retry
 - `plugins install --json -` 接受本机插件目录对象，如 `{"directory":"/path/to/plugin"}`。远端安装先用 `plugins preview --json -` 传入来源 URL、版本等信息。核对清单、风险与阻塞项后，选择 `plugins apply --preview "$id"` 或 `plugins discard --preview "$id"`。
 - 全局设置按组读取和保存。修改前先读出完整对象，编辑后使用 `lever settings set auto-retry --json - < settings.json`。权限与防护设置、脚本决策回答和远程委派回答限本机操作者。
 
+## 远程连接（盲中继与 Lever Cloud）
+
+```sh
+# 自建独立零知识盲中继（Standalone Relay）
+lever remote relay set --endpoint https://relay.example.com --secret-stdin < relay.secret
+# 自签名证书可附加 --tls-pin "$tlsPin"；自定义 QUIC UDP 端口可加 --quic-port 8443
+lever remote relay status
+lever remote relay pair --host-id "$hostId" --host-pub "$hostPub" --code "$code"
+lever remote relay disconnect
+
+# Lever Cloud 托管连接与设备管理
+lever remote cloud login --email you@example.com
+lever remote cloud verify --email you@example.com --code "$otp" --role workstation
+# 或 OAuth 登录（无图形界面主机加 --no-open 打印链接）
+lever remote cloud login --provider github --no-open --role executor
+# 或通过已有可信设备生成的一次性邀请链接加入
+lever remote cloud join-invite --role executor 'leverdevice://cloud-invite?...'
+lever remote cloud status
+lever remote cloud devices
+lever remote cloud endorse "$deviceId"
+lever remote cloud approve-qr 'leverdevice://web-auth?...'
+lever remote cloud config --region asia-northeast1
+lever remote cloud revoke "$deviceId"
+lever remote cloud logout
+```
+
+- `remote relay set` 配置独立盲中继（推荐用 `--secret-stdin` 从标准输入传入密钥，避免留在 Shell 历史），与另一台同样接入该 Relay 的设备通过 `remote relay pair` 完成端到端身份配对；详见 [Relay 部署说明](../deploy/relay/README.md)。
+- `remote cloud` 覆盖邮箱验证码与 OAuth 登录、一次性邀请加入（`join-invite`）、基于 Ed25519 背书链的新设备批准（`endorse`）、Cloud Web 扫码审批（`approve-qr`）、区域或自建 BYO 中继配置（`config --region` / `--custom-relay`）与设备吊销（`revoke`）。自定义数据目录的后台执行节点可统一传入 `--data-dir`。
+
 Agent 使用当前轮的执行身份。普通写入沿用交互审批、只读限制和无人值守策略。执行中的 Agent 不能回答自己发起的请求。`capabilities` 给出工作区命令的一般授权模式，具体操作还受资源状态和运行时能力限制。

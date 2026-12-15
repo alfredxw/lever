@@ -100,7 +100,7 @@ export interface SiteCopy {
     installPrompt: string;
     downloadHeading: string;
     platforms: {
-      key: "macos" | "windows" | "android" | "hub";
+      key: "macos" | "windows" | "android" | "relay";
       name: string;
       spec: string;
       action: string;
@@ -237,7 +237,7 @@ export const SITE_COPY: Record<Locale, SiteCopy> = {
             "Lever cross-provider multi-Agent delegation showing Claude Code delegating to Codex, Antigravity, and Pi across worktrees and paired devices",
           specs: [
             { label: "Permission ceiling enforced", detail: "Subtasks inherit strict upper bounds from the parent and never escalate silently." },
-            { label: "Worktrees & paired devices", detail: "Run in shared checkouts, isolated Git worktrees, or remote computers over LAN / Hub." },
+            { label: "Worktrees & paired devices", detail: "Run in shared checkouts, isolated Git worktrees, or remote computers over LAN, Lever Cloud, or Blind Relay." },
             { label: "Multi-turn & auto-wake", detail: "Each collaborator retains context for follow-ups while waking the parent on completion." },
           ],
         },
@@ -265,7 +265,7 @@ export const SITE_COPY: Record<Locale, SiteCopy> = {
           icon: "devices",
           eyebrow: "Everywhere",
           title: "iOS, Android, Remote Macs & Lark",
-          body: "Pair phones and extra computers over LAN or a self-hosted Hub with SPKI TLS pinning. Monitor iOS Live Activities, edit Works offline, or invoke Agents via Lark Bot and Larkx.",
+          body: "Pair phones and extra computers over LAN, Lever Cloud, or a self-hosted Zero-Knowledge Blind Relay with end-to-end encryption and SPKI TLS pinning. Monitor iOS Live Activities, edit Works offline, or invoke Agents via Lark Bot and Larkx.",
         },
         {
           icon: "local",
@@ -305,7 +305,7 @@ export const SITE_COPY: Record<Locale, SiteCopy> = {
         { key: "macos", name: "macOS", spec: "Apple Silicon (.dmg)", action: "Download" },
         { key: "windows", name: "Windows", spec: "x64 Installer (.exe)", action: "Download" },
         { key: "android", name: "Android", spec: "Companion (.apk)", action: "Download" },
-        { key: "hub", name: "Linux Hub", spec: "amd64 · arm64 · Compose", action: "Deploy kit" },
+        { key: "relay", name: "Linux Relay", spec: "amd64 · arm64 · Compose", action: "Deploy kit" },
       ],
       footnoteUpdate: "Signed in-app delta auto-updates on macOS & Windows",
       footnoteChecksums: "SHA256SUMS",
@@ -438,7 +438,7 @@ export const SITE_COPY: Record<Locale, SiteCopy> = {
           imageAlt: "Lever 跨模型委派协作架构图：Claude Code 并行委派给 Codex、Antigravity 与配对 Mac Mini 上的 Pi",
           specs: [
             { label: "子任务权限自动封顶", detail: "协作者严格受限于发起方权限上限，敏感操作可在本机或手机就地审批。" },
-            { label: "Worktree 与跨设备协同", detail: "支持共享代码目录、隔离 Worktree，以及经局域网或 Hub 委派远程电脑。" },
+            { label: "Worktree 与跨设备协同", detail: "支持共享代码目录、隔离 Worktree，以及经局域网、Lever Cloud 或零知识盲中继委派远程电脑。" },
             { label: "保留上下文与自动唤醒", detail: "协作者保留独立多轮上下文可继续追问，完工自动唤醒主会话汇总。" },
           ],
         },
@@ -465,7 +465,7 @@ export const SITE_COPY: Record<Locale, SiteCopy> = {
           icon: "devices",
           eyebrow: "随时随地",
           title: "iOS、Android、多电脑与飞书渠道",
-          body: "经局域网或自托管 Hub（支持 SPKI 证书固定）配对手机与多台电脑；支持 iPhone 锁屏进度、离线编辑 Works，以及 Lark Bot / Larkx 飞书调用。",
+          body: "经局域网、Lever Cloud 或自建零知识盲中继（端到端加密，支持 SPKI 证书固定）配对手机与多台电脑；支持 iPhone 锁屏进度、离线编辑 Works，以及 Lark Bot / Larkx 飞书调用。",
         },
         {
           icon: "local",
@@ -505,7 +505,7 @@ export const SITE_COPY: Record<Locale, SiteCopy> = {
         { key: "macos", name: "macOS", spec: "Apple Silicon (.dmg)", action: "下载" },
         { key: "windows", name: "Windows", spec: "x64 安装器 (.exe)", action: "下载" },
         { key: "android", name: "Android", spec: "移动端 (.apk)", action: "下载" },
-        { key: "hub", name: "Linux Hub", spec: "amd64 · arm64 · Compose", action: "部署包" },
+        { key: "relay", name: "Linux Relay", spec: "amd64 · arm64 · Compose", action: "部署包" },
       ],
       footnoteUpdate: "macOS 与 Windows 桌面端内置签名增量自动更新",
       footnoteChecksums: "SHA256SUMS 校验",

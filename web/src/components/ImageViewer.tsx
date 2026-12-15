@@ -1,6 +1,12 @@
 import "./ImageViewer.css";
-import { useEffect, useRef, useState, type KeyboardEvent } from "react";
-import { Download, X, ZoomIn, ZoomOut } from "lucide-react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type MouseEvent,
+} from "react";
+import { Download, Loader2, X, ZoomIn, ZoomOut } from "lucide-react";
 import { useReducedMotion } from "motion/react";
 import { useTranslation } from "react-i18next";
 import {
@@ -8,6 +14,8 @@ import {
   TransformWrapper,
   type ReactZoomPanPinchRef,
 } from "react-zoom-pan-pinch";
+import { hasNodeBlobFetcher } from "@/api/client";
+import { downloadApiFile, useResolvedApiUrl } from "@/api/mediaUrl";
 import { Button } from "@/components/ui/button";
 const MIN_ZOOM = 0.25;
 const MAX_ZOOM = 5;
@@ -31,7 +39,11 @@ export function ImageViewer({
   const viewport = useRef<HTMLDivElement>(null);
   const [zoom, setZoom] = useState(1);
   const [failedSrc, setFailedSrc] = useState<string>();
-  const unavailable = failedSrc === src;
+  const resolvedSrc = useResolvedApiUrl(src);
+  const pendingE2EE =
+    hasNodeBlobFetcher() && src.startsWith("/api/nodes/") && !resolvedSrc;
+  const displaySrc = pendingE2EE ? undefined : (resolvedSrc ?? src);
+  const unavailable = !pendingE2EE && failedSrc === src;
 
   useEffect(() => {
     if (unavailable) return;
@@ -245,6 +257,11 @@ export function ImageViewer({
                 >
                   {t("chat.imageUnavailable")}
                 </p>
+              ) : !displaySrc ? (
+                <Loader2
+                  className="size-6 animate-spin text-muted-foreground"
+                  aria-label={t("common.loading")}
+                />
               ) : (
                 <TransformComponent
                   wrapperStyle={{ width: "100%", height: "100%" }}
@@ -256,7 +273,7 @@ export function ImageViewer({
                   }}
                 >
                   <img
-                    src={src}
+                    src={displaySrc}
                     alt={name}
                     draggable={false}
                     referrerPolicy="no-referrer"
@@ -286,8 +303,20 @@ export function VideoViewer({
   const { t } = useTranslation();
   const rootRef = useRef<HTMLElement>(null);
   const [failedSrc, setFailedSrc] = useState<string>();
-  const unavailable = failedSrc === src;
-  const href = downloadUrl ?? src;
+  const resolvedSrc = useResolvedApiUrl(src);
+  const pendingE2EE =
+    hasNodeBlobFetcher() && src.startsWith("/api/nodes/") && !resolvedSrc;
+  const displaySrc = pendingE2EE ? undefined : (resolvedSrc ?? src);
+  const unavailable = !pendingE2EE && failedSrc === src;
+  const rawDownload = downloadUrl ?? src;
+  const isE2EEDownload =
+    hasNodeBlobFetcher() && rawDownload.startsWith("/api/nodes/");
+  const href = isE2EEDownload ? (displaySrc ?? rawDownload) : rawDownload;
+  const handleDownloadClick = (event: MouseEvent<HTMLAnchorElement>) => {
+    if (!isE2EEDownload) return;
+    event.preventDefault();
+    void downloadApiFile(rawDownload, name);
+  };
 
   useEffect(() => {
     rootRef.current?.focus({ preventScroll: true });
@@ -311,7 +340,7 @@ export function VideoViewer({
           aria-label={t("files.download")}
           title={t("files.download")}
         >
-          <a href={href} download={name}>
+          <a href={href} download={name} onClick={handleDownloadClick}>
             <Download />
           </a>
         </Button>
@@ -340,15 +369,20 @@ export function VideoViewer({
           >
             <p>{t("attachments.videoUnavailable")}</p>
             <Button variant="outline" size="sm" asChild>
-              <a href={href} download={name}>
+              <a href={href} download={name} onClick={handleDownloadClick}>
                 <Download data-icon="inline-start" />
                 {t("files.download")}
               </a>
             </Button>
           </div>
+        ) : !displaySrc ? (
+          <Loader2
+            className="size-6 animate-spin text-muted-foreground"
+            aria-label={t("common.loading")}
+          />
         ) : (
           <video
-            src={src}
+            src={displaySrc}
             controls
             playsInline
             preload="metadata"

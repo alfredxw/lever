@@ -355,7 +355,7 @@ func (h *Host) authenticateLANRealtimeTokenForScope(ctx context.Context, expecte
 	}
 	if g.Expires <= now.Unix() {
 		var trusted bool
-		if err := h.App.Store.ReadDB().QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM remote_trusted_controllers WHERE hub=? AND space=? AND controller=? AND pub=?)", g.HubID, g.SpaceID, g.Controller.ID, g.Controller.PublicKey).Scan(&trusted); err != nil || !trusted || m.UserID != g.UserID {
+		if err := h.App.Store.ReadDB().QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM remote_trusted_controllers WHERE hub=? AND space=? AND controller=? AND pub=? AND (expires_at=0 OR expires_at>?))", g.HubID, g.SpaceID, g.Controller.ID, g.Controller.PublicKey, now.Unix()).Scan(&trusted); err != nil || !trusted || m.UserID != g.UserID {
 			return "", errors.New("expired LAN grant")
 		}
 	} else if g.Expires > now.Add(5*time.Minute+5*time.Second).Unix() {

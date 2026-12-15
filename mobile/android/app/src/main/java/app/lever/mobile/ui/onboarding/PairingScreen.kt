@@ -97,9 +97,14 @@ fun PairingScreen(
         val pub = uri.getQueryParameter("pub").orEmpty()
         if (id.isBlank() || dev.isBlank() || pub.isBlank()) return null
         val plat = uri.getQueryParameter("plat")?.trim().orEmpty()
-        val isWeb = plat.isEmpty() || plat == "web_ephemeral"
+        val isWeb = plat.isEmpty() || plat == "web" || plat == "web_ephemeral"
         val name = uri.getQueryParameter("name")?.trim().orEmpty().ifBlank { if (isWeb) "Web Browser" else "Lever" }
         return name to isWeb
+    }
+
+    fun isCloudInviteQr(raw: String): Boolean {
+        val uri = runCatching { Uri.parse(raw.trim()) }.getOrNull() ?: return false
+        return uri.scheme.equals("leverdevice", ignoreCase = true) && uri.host.equals("cloud-invite", ignoreCase = true)
     }
 
     val cameraPermissionLauncher = rememberLauncherForActivityResult(
@@ -124,6 +129,34 @@ fun PairingScreen(
             pendingWebQrIsWeb = parsedWebQr.second
             return
         }
+        if (isCloudInviteQr(trimmed)) {
+            errorText = null
+            successText = null
+            isPairing = true
+            scope.launch {
+                val body = LeverJson.encodeToString(buildJsonObject { put("qrLink", trimmed) })
+                runCatching { LeverBridge.requestVoid("POST", "/native/cloud/invite/join", body) }
+                    .onSuccess {
+                        LeverHaptics.confirm(view)
+                        store.reloadAfterCloudOrRelayChange()
+                        successText = L("已通过邀请二维码加入 Lever Cloud 并完成背书", "Joined Lever Cloud via invite QR")
+                        onClose?.invoke()
+                    }
+                    .onFailure {
+                        LeverHaptics.reject(view)
+                        errorText = it.message ?: L("加入云端账号失败", "Failed to join cloud account")
+                    }
+                isPairing = false
+            }
+            return
+        }
+        if (LeverStore.isLegacyHubPairLink(trimmed)) {
+            errorText = L(
+                "当前版本已下线 Lever Hub，请改用 Lever Cloud、独立盲中继或局域网直连配对",
+                "Lever Hub is no longer supported. Use Lever Cloud, Standalone Blind Relay, or LAN direct pairing instead.",
+            )
+            return
+        }
         if (!LeverBridge.isValidPairLink(trimmed)) {
             errorText = L("配对链接格式无效，请在电脑端「设置 → 远程与设备」重新生成", "Invalid pairing link. Generate a new one in Desktop Settings → Remote & Devices.")
             return
@@ -139,7 +172,7 @@ fun PairingScreen(
             }
                 .onFailure {
                     LeverHaptics.reject(view)
-                    errorText = it.message ?: L("配对失败，请确认手机与电脑在同一局域网或 Hub 可访问", "Pairing failed. Ensure your phone and computer are on the same LAN or Hub is reachable.")
+                    errorText = it.message ?: L("配对失败，请确认手机与电脑在同一局域网或中继服务可访问", "Pairing failed. Ensure your phone and computer are on the same LAN or relay is reachable.")
                 }
         }
     }
@@ -210,15 +243,15 @@ fun PairingScreen(
             )
             Spacer(Modifier.height(8.dp))
             Text(
-                text = L("支持免 Hub 局域网 TLS 1.3 直连，或接入自托管 Lever Hub 实现公网远程协同与锁屏通知。", "Connect directly over LAN with TLS 1.3, or via self-hosted Lever Hub for remote access and notifications."),
+                text = L("登录 Lever Cloud 跨网直连你的电脑，或局域网扫码配对", "Sign in to Lever Cloud for cross-network access, or pair on your local network"),
                 style = MaterialTheme.typography.bodyMedium,
                 color = colors.inkSecondary,
                 textAlign = TextAlign.Center,
             )
 
-            Spacer(Modifier.height(28.dp))
+            Spacer(Modifier.height(24.dp))
 
-            // Primary QR Scan Action
+            // Primary CTA: Sign in to Lever Cloud (aligned with iOS PairingView)
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
@@ -226,6 +259,38 @@ fun PairingScreen(
                     .height(52.dp)
                     .clip(RoundedCornerShape(14.dp))
                     .background(colors.userBubbleBg)
+                    .iosPressClickable(enabled = !isPairing) {
+                        LeverHaptics.light(view)
+                        showCloudRelay = true
+                    },
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Icon(
+                        imageVector = Icons.Outlined.Cloud,
+                        contentDescription = null,
+                        tint = colors.userBubbleInk,
+                        modifier = Modifier.size(20.dp),
+                    )
+                    Text(
+                        text = L("登录 Lever Cloud", "Sign in to Lever Cloud"),
+                        color = colors.userBubbleInk,
+                        fontSize = 15.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(10.dp))
+
+            // Secondary CTA: Scan Computer or Invite QR
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .clip(RoundedCornerShape(13.dp))
+                    .background(colors.surfacePill)
+                    .border(0.5.dp, colors.hairlineStrong, RoundedCornerShape(13.dp))
                     .iosPressClickable(enabled = !isPairing) {
                         LeverHaptics.light(view)
                         val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
@@ -238,17 +303,26 @@ fun PairingScreen(
                     Icon(
                         imageVector = Icons.Outlined.QrCodeScanner,
                         contentDescription = null,
-                        tint = colors.userBubbleInk,
-                        modifier = Modifier.size(20.dp),
+                        tint = colors.inkPrimary,
+                        modifier = Modifier.size(19.dp),
                     )
                     Text(
-                        text = L("扫描二维码配对", "Scan QR Code"),
-                        color = colors.userBubbleInk,
-                        fontSize = 15.5.sp,
+                        text = L("扫码配对电脑或加入账号", "Scan Computer or Invite QR"),
+                        color = colors.inkPrimary,
+                        fontSize = 15.sp,
                         fontWeight = FontWeight.SemiBold,
                     )
                 }
             }
+
+            Spacer(Modifier.height(10.dp))
+
+            Text(
+                text = L("支持 Lever Cloud 跨网自动发现与加密推送、自部署独立盲中继（lever-relay）及局域网直连", "Supports Lever Cloud cross-network discovery & push, self-hosted blind relay, and LAN direct pairing"),
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.inkSecondary,
+                textAlign = TextAlign.Center,
+            )
 
             Spacer(Modifier.height(20.dp))
 
@@ -288,7 +362,7 @@ fun PairingScreen(
                 OutlinedTextField(
                     value = linkInput,
                     onValueChange = { linkInput = it; errorText = null },
-                    placeholder = { Text(L("leverdevice://pair?... 或 Hub 配对链接", "leverdevice://pair?... or Hub pairing link"), color = colors.inkTertiary) },
+                    placeholder = { Text("leverdevice://pair?...", color = colors.inkTertiary) },
                     modifier = Modifier.fillMaxWidth(),
                     minLines = 2,
                     maxLines = 4,
@@ -379,49 +453,18 @@ fun PairingScreen(
                     .padding(14.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text(L("如何在电脑端获取二维码", "How to get a QR code on Desktop"), style = MaterialTheme.typography.labelMedium, color = colors.inkPrimary)
+                Text(L("如何连接电脑端 Lever", "How to connect Lever Desktop"), style = MaterialTheme.typography.labelMedium, color = colors.inkPrimary)
                 Text(
                     L(
-                        "1. 打开电脑端 Lever「设置 → 远程与设备」\n2. 选择「局域网直连」或接入自托管 Lever Hub\n3. 点击「配对新设备」并用本机扫描二维码",
-                        "1. Open Lever Desktop → Settings → Remote & Devices\n2. Choose LAN Direct or connect a self-hosted Lever Hub\n3. Click Pair New Device and scan the QR code",
+                        "1. 在电脑端登录同一个 Lever Cloud 账号即可自动发现并跨网连接\n2. 如需局域网直连，打开电脑端 Lever「设置 → 远程与设备」\n3. 点击「配对新设备」并用本机扫描二维码",
+                        "1. Sign in to the same Lever Cloud account on Desktop for automatic discovery\n2. For LAN Direct, open Lever Desktop → Settings → Remote & Devices\n3. Click Pair New Device and scan the QR code",
                     ),
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.inkSecondary,
                 )
             }
 
-            Spacer(Modifier.height(14.dp))
-
-            // Lever Cloud / Standalone Blind Relay Entry
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(colors.surface)
-                    .border(0.5.dp, colors.hairline, RoundedCornerShape(14.dp))
-                    .iosPressClickable(enabled = !isPairing) {
-                        LeverHaptics.light(view)
-                        showCloudRelay = true
-                    }
-                    .padding(horizontal = 14.dp, vertical = 13.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Icon(Icons.Outlined.Cloud, contentDescription = null, tint = colors.inkPrimary, modifier = Modifier.size(20.dp))
-                    Column {
-                        Text(L("登录 Lever Cloud 或配置盲中继", "Sign in to Lever Cloud or Relay"), style = MaterialTheme.typography.titleSmall, color = colors.inkPrimary)
-                        Text(L("免扫码跨网自动发现名下电脑，支持自部署 lever-relay", "Zero-QR E2EE discovery across networks or self-hosted relay"), style = MaterialTheme.typography.bodySmall, color = colors.inkSecondary)
-                    }
-                }
-                Icon(Icons.Outlined.ChevronRight, contentDescription = null, tint = colors.inkTertiary, modifier = Modifier.size(18.dp))
-            }
-
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(12.dp))
 
             // Offline Demo Mode Entry
             Row(
@@ -479,43 +522,85 @@ fun PairingScreen(
         }
         val webQrLink = pendingWebQrLink
         if (webQrLink != null) {
+            var persistentWeb by remember(webQrLink) { mutableStateOf(false) }
             AlertDialog(
                 onDismissRequest = { pendingWebQrLink = null },
                 containerColor = colors.surface,
                 title = {
                     Text(
-                        if (pendingWebQrIsWeb) L("批准临时网页登录？", "Approve Temporary Web Login?")
+                        if (pendingWebQrIsWeb) L("批准网页登录？", "Approve Web Login?")
                         else L("批准新设备登录并背书？", "Approve New Device Login?"),
                         color = colors.inkPrimary,
                     )
                 },
                 text = {
-                    Text(
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            if (pendingWebQrIsWeb) {
+                                L("为「$pendingWebQrName」选择登录期限：借用或公共电脑请选「临时（7 天）」；本人常用电脑可选「长期登录」。", "Choose access duration for \"$pendingWebQrName\": Temporary (7d) for shared computers, or Keep Signed In for your own computer.")
+                            } else {
+                                L("将允许「$pendingWebQrName」登录你的 Lever Cloud 账号并自动签发端到端背书。", "Signs \"$pendingWebQrName\" into your Lever Cloud account with E2EE endorsement.")
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.inkSecondary,
+                        )
                         if (pendingWebQrIsWeb) {
-                            L("将为「$pendingWebQrName」签发 7 天自动过期的临时端到端访问权限。", "Grants 7-day auto-expiring E2EE access to \"$pendingWebQrName\".")
-                        } else {
-                            L("将允许「$pendingWebQrName」登录你的 Lever Cloud 账号并自动签发端到端背书。", "Signs \"$pendingWebQrName\" into your Lever Cloud account with E2EE endorsement.")
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = colors.inkSecondary,
-                    )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(colors.surfaceInset)
+                                    .padding(3.dp),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                listOf(
+                                    false to L("临时（7 天）", "Temporary (7d)"),
+                                    true to L("长期（本人电脑）", "Keep Signed In"),
+                                ).forEach { (isLong, label) ->
+                                    val selected = persistentWeb == isLong
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(if (selected) colors.surface else Color.Transparent)
+                                            .iosPressClickable { persistentWeb = isLong }
+                                            .padding(vertical = 8.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(
+                                            label,
+                                            fontSize = 12.sp,
+                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                            color = if (selected) colors.inkPrimary else colors.inkSecondary,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
                 },
                 confirmButton = {
                     TextButton(
                         onClick = {
                             val isWeb = pendingWebQrIsWeb
                             val targetName = pendingWebQrName
+                            val persistent = isWeb && persistentWeb
                             pendingWebQrLink = null
-                            val body = LeverJson.encodeToString(buildJsonObject { put("qrLink", webQrLink) })
+                            val body = LeverJson.encodeToString(
+                                buildJsonObject {
+                                    put("qrLink", webQrLink)
+                                    if (persistent) put("persistent", true)
+                                },
+                            )
                             scope.launch {
                                 isPairing = true; errorText = null; successText = null
                                 runCatching { LeverBridge.requestVoid("POST", "/native/cloud/web-qr/approve", body) }
                                     .onSuccess {
                                         LeverHaptics.confirm(view)
-                                        successText = if (isWeb) {
-                                            L("已批准「$targetName」临时登录（7 天自动过期）", "Approved \"$targetName\" (7 days)")
-                                        } else {
-                                            L("已批准「$targetName」登录并完成端到端背书", "Approved & endorsed \"$targetName\"")
+                                        successText = when {
+                                            !isWeb -> L("已批准「$targetName」登录并完成端到端背书", "Approved & endorsed \"$targetName\"")
+                                            persistent -> L("已批准「$targetName」长期登录", "Approved \"$targetName\" (persistent)")
+                                            else -> L("已批准「$targetName」临时登录（7 天自动过期）", "Approved \"$targetName\" (7 days)")
                                         }
                                     }
                                     .onFailure {
@@ -526,7 +611,13 @@ fun PairingScreen(
                             }
                         },
                     ) {
-                        Text(if (pendingWebQrIsWeb) L("批准（7 天有效）", "Approve (7 days)") else L("批准并背书", "Approve & Endorse"))
+                        Text(
+                            when {
+                                !pendingWebQrIsWeb -> L("批准并背书", "Approve & Endorse")
+                                persistentWeb -> L("批准（长期有效）", "Approve (Persistent)")
+                                else -> L("批准（7 天有效）", "Approve (7 days)")
+                            },
+                        )
                     }
                 },
                 dismissButton = {
