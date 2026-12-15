@@ -446,7 +446,7 @@ func (q *peerRequest) overview(_ http.ResponseWriter, r *http.Request) (any, err
                 r.status IN ('starting','running','waiting_user','cancelling','unknown','queued')
                 OR (r.status='paused' AND NOT EXISTS(
                     SELECT 1 FROM sessions s WHERE s.id=r.session_id
-                      AND NOT (s.kind='topic' AND coalesce(json_extract(s.activity,'$.pinnedAt'),0) > 0)
+                      AND NOT (coalesce(json_extract(s.activity,'$.pinnedAt'),0) > 0)
                       AND coalesce(json_extract(s.activity,'$.clearedSequence'),0) > 0
                       AND coalesce(json_extract(s.activity,'$.clearedSequence'),0) >= coalesce(json_extract(s.activity,'$.unreadSequence'),0)
                 ))
@@ -736,6 +736,12 @@ func (q *peerRequest) runs(_ http.ResponseWriter, r *http.Request) (any, error) 
 	}
 	var sess *model.Session
 	if s, err := store.Get[model.Session](r.Context(), q.host.App.Store.DB, "SELECT data FROM sessions WHERE id=?", sessionID); err == nil {
+		if s.Kind == "main" && strings.TrimSpace(s.Title) == "" && s.ChatID != "" {
+			var chatTitle string
+			if tErr := q.host.App.Store.DB.QueryRowContext(r.Context(), "SELECT COALESCE(json_extract(data,'$.title'),'') FROM chats WHERE id=?", s.ChatID).Scan(&chatTitle); tErr == nil && chatTitle != "" {
+				s.Title = chatTitle
+			}
+		}
 		s.NativeID = ""
 		if !allowWorkspace {
 			s.Scope = model.Scope{}

@@ -380,7 +380,7 @@ LEFT JOIN channel_deliveries d ON d.run_id=r.id AND d.part='answer'
 WHERE r.status IN ('starting','running','waiting_user','cancelling','unknown','queued')
    OR (r.status='paused' AND NOT EXISTS(
        SELECT 1 FROM sessions s WHERE s.id=r.session_id
-         AND NOT (s.kind='topic' AND coalesce(json_extract(s.activity,'$.pinnedAt'),0) > 0)
+         AND NOT (coalesce(json_extract(s.activity,'$.pinnedAt'),0) > 0)
          AND coalesce(json_extract(s.activity,'$.clearedSequence'),0) > 0
          AND coalesce(json_extract(s.activity,'$.clearedSequence'),0) >= coalesce(json_extract(s.activity,'$.unreadSequence'),0)
    ))
@@ -735,21 +735,60 @@ func (a *App) RenameConversation(ctx context.Context, chatID, topicID, title str
 		// An edit or a delayed naming response can then only change its own placeholders.
 		var result sql.Result
 		var err error
+		eventSessionID := topicID
 		if topicID == "" {
 			result, err = tx.Exec("UPDATE chats SET data=json_set(data,'$.title',?),title_run_id='' WHERE id=?", title, chatID)
+			if err != nil {
+				return err
+			}
+			if n, err := result.RowsAffected(); err != nil {
+				return err
+			} else if n == 0 {
+				return sql.ErrNoRows
+			}
+			var mainID string
+			if err := tx.QueryRow("SELECT id FROM sessions WHERE chat_id=? AND kind='main' LIMIT 1", chatID).Scan(&mainID); err == nil && mainID != "" {
+				if _, err := tx.Exec(`UPDATE sessions SET data=json_set(data,'$.title',?),activity=CASE WHEN activity IS NOT NULL THEN json_set(activity,'$.title',?) ELSE NULL END,title_run_id=''
+WHERE id=? AND chat_id=?`, title, title, mainID, chatID); err != nil {
+					return err
+				}
+				eventSessionID = mainID
+			} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
 		} else {
-			result, err = tx.Exec(`UPDATE sessions SET data=json_set(data,'$.title',?),activity=json_set(activity,'$.title',?),title_run_id=''
+			var kind string
+			if err := tx.QueryRow("SELECT kind FROM sessions WHERE id=? AND chat_id=?", topicID, chatID).Scan(&kind); err != nil {
+				return err
+			}
+			if kind == "main" {
+				result, err = tx.Exec("UPDATE chats SET data=json_set(data,'$.title',?),title_run_id='' WHERE id=?", title, chatID)
+				if err != nil {
+					return err
+				}
+				if n, err := result.RowsAffected(); err != nil {
+					return err
+				} else if n == 0 {
+					return sql.ErrNoRows
+				}
+				if _, err := tx.Exec(`UPDATE sessions SET data=json_set(data,'$.title',?),activity=CASE WHEN activity IS NOT NULL THEN json_set(activity,'$.title',?) ELSE NULL END,title_run_id=''
+WHERE id=? AND chat_id=?`, title, title, topicID, chatID); err != nil {
+					return err
+				}
+			} else {
+				result, err = tx.Exec(`UPDATE sessions SET data=json_set(data,'$.title',?),activity=CASE WHEN activity IS NOT NULL THEN json_set(activity,'$.title',?) ELSE NULL END,title_run_id=''
 WHERE id=? AND chat_id=? AND kind='topic'`, title, title, topicID, chatID)
+				if err != nil {
+					return err
+				}
+				if n, err := result.RowsAffected(); err != nil {
+					return err
+				} else if n == 0 {
+					return sql.ErrNoRows
+				}
+			}
 		}
-		if err != nil {
-			return err
-		}
-		if n, err := result.RowsAffected(); err != nil {
-			return err
-		} else if n == 0 {
-			return sql.ErrNoRows
-		}
-		return store.Event(tx, model.Event{Type: "conversation-title", ChatID: chatID, SessionID: topicID})
+		return store.Event(tx, model.Event{Type: "conversation-title", ChatID: chatID, SessionID: eventSessionID})
 	})
 }
 
@@ -822,7 +861,7 @@ RETURNING chat_id`, item.SessionID).Scan(&chatID)
 				}
 				continue
 			}
-			// Running, waiting-for-approval, queued sessions, and pinned topics cannot be cleared.
+			// Running, waiting-for-approval, queued, and pinned sessions cannot be cleared.
 			var blocked bool
 			if err := tx.QueryRow(`SELECT EXISTS(
   SELECT 1 FROM runs r
@@ -834,7 +873,7 @@ RETURNING chat_id`, item.SessionID).Scan(&chatID)
   WHERE r.session_id=?1 AND q.status='pending'
 ) OR EXISTS(
   SELECT 1 FROM sessions s
-  WHERE s.id=?1 AND s.kind='topic' AND coalesce(json_extract(s.activity,'$.pinnedAt'),0) > 0
+  WHERE s.id=?1 AND coalesce(json_extract(s.activity,'$.pinnedAt'),0) > 0
 )`, item.SessionID).Scan(&blocked); err != nil {
 				return err
 			}
@@ -1422,8 +1461,10 @@ LEFT JOIN channel_deliveries d ON d.run_id=r.id AND d.part='answer' WHERE r.comm
 				create = true
 			} else if err != nil {
 				return err
-			} else if session.ChatID != chat.ID || session.Kind != "topic" {
-				return invalid("Reply must target a topic in this Chat")
+			} else if session.ChatID != chat.ID || (session.Kind != "topic" && session.Kind != "main") {
+				return invalid("Reply must target a session in this Chat")
+			} else if session.Kind == "main" {
+				input.Operation = "main"
 			}
 		default:
 			return invalid("operation must be main, topic or reply")

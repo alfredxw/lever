@@ -231,8 +231,8 @@ WHERE title_run_id=? AND json_extract(data,'$.title')=? AND json_extract(data,'$
 	}
 	for id := range changed {
 		if id == run.ChatID && topics == 0 {
-			if _, err := tx.Exec(`UPDATE sessions SET activity=json_set(activity,'$.title',?)
-WHERE id=? AND kind='main' AND activity IS NOT NULL`, title, run.SessionID); err != nil {
+			if _, err := tx.Exec(`UPDATE sessions SET data=json_set(data,'$.title',?),activity=CASE WHEN activity IS NOT NULL THEN json_set(activity,'$.title',?) ELSE NULL END
+WHERE id=? AND kind='main'`, title, title, run.SessionID); err != nil {
 				return err
 			}
 		}

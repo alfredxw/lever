@@ -140,7 +140,8 @@ func TestRenameChatAndTopicAcrossLateTitleAndRootEdit(t *testing.T) {
 	f.request("PUT", path, map[string]string{"title": "自定话题", "topicId": first.SessionID}, 200, nil)
 	f.request("PUT", path, map[string]string{"title": "  "}, 400, nil)
 	f.request("PUT", path, map[string]string{"title": strings.Repeat("名", 121)}, 400, nil)
-	f.request("PUT", path, map[string]string{"title": "wrong", "topicId": main.SessionID}, 404, nil)
+	f.request("PUT", path, map[string]string{"title": "wrong", "topicId": "missing-session"}, 404, nil)
+	f.request("PUT", path, map[string]string{"title": "  New chat  ", "topicId": main.SessionID}, 200, nil)
 	f.request("PUT", "/chats/"+other.ID+"/title", map[string]string{"title": "wrong", "topicId": first.SessionID}, 404, nil)
 	if err := f.a.Store.SaveConversationTitle(t.Context(), first, "Late title"); err != nil {
 		t.Fatal(err)

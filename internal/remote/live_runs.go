@@ -42,7 +42,7 @@ func liveRunsSnapshot(ctx context.Context, db *sql.DB, hubID, spaceID string) ([
 			r.status IN ('starting','running','waiting_user','cancelling')
 			OR (r.status='paused' AND NOT EXISTS(
 				SELECT 1 FROM sessions s WHERE s.id=r.session_id
-				  AND NOT (s.kind='topic' AND coalesce(json_extract(s.activity,'$.pinnedAt'),0) > 0)
+				  AND NOT (coalesce(json_extract(s.activity,'$.pinnedAt'),0) > 0)
 				  AND coalesce(json_extract(s.activity,'$.clearedSequence'),0) > 0
 				  AND coalesce(json_extract(s.activity,'$.clearedSequence'),0) >= coalesce(json_extract(s.activity,'$.unreadSequence'),0)
 			))

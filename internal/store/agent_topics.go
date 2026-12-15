@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"strings"
 
 	"lever/internal/model"
 )
@@ -111,6 +112,8 @@ ORDER BY r.position DESC LIMIT 5`
 	return previews, nil
 }
 
+const agentComparisonHistoryFrom = ` FROM comparisons comp JOIN chats c ON c.id=comp.chat_id WHERE c.agent_id=?1 AND comp.position BETWEEN ?2 AND ?3`
+
 func resolveAgentTopicRevealPosition(ctx context.Context, tx *sql.Tx, agentID, targetID string, includeMain bool) (int64, error) {
 	kindCond := "kind='topic'"
 	sessionKindCond := "s.kind='topic'"
@@ -136,6 +139,16 @@ WHERE c.agent_id=?1
   AND COALESCE(json_extract(s.data,'$.comparison.chatId'),'')!=s.chat_id
 LIMIT 1`, agentID, targetID).Scan(&position)
 	if errors.Is(err, sql.ErrNoRows) {
+		if includeMain {
+			cErr := tx.QueryRowContext(ctx, `SELECT comp.position FROM comparisons comp
+JOIN chats c ON c.id=comp.chat_id
+WHERE c.agent_id=?1 AND comp.id=?2
+LIMIT 1`, agentID, targetID).Scan(&position)
+			if errors.Is(cErr, sql.ErrNoRows) {
+				return 0, nil
+			}
+			return position, cErr
+		}
 		return 0, nil
 	}
 	return position, err
@@ -181,6 +194,9 @@ func (s *Store) AgentTopicsPageWithOptions(ctx context.Context, agentID string, 
 
 	filterSQL := agentTopicsFilterSQL(opts.IncludeMain)
 	positionsSQL := `SELECT r.position FROM runs r JOIN sessions s ON r.session_id=s.id` + filterSQL
+	if opts.IncludeMain {
+		positionsSQL += ` UNION ALL SELECT comp.position` + agentComparisonHistoryFrom
+	}
 	window, err := readHistoryWindow(ctx, tx, positionsSQL, agentID, before, opts.After, target, limit)
 	if err != nil {
 		return v, err
@@ -188,23 +204,28 @@ func (s *Store) AgentTopicsPageWithOptions(ctx context.Context, agentID string, 
 	v.HasMore, v.NextAfter = window.nextBefore != 0, window.nextAfter
 
 	if window.first > 0 {
-		rows, err := tx.QueryContext(ctx, `SELECT r.position, `+RunWithWaitingOn+`, s.data
+		querySQL := `SELECT r.position, 'session', ` + RunWithWaitingOn + `, s.data
 FROM runs r JOIN sessions s ON r.session_id=s.id
-LEFT JOIN channel_deliveries d ON d.run_id=r.id AND d.part='answer'`+filterSQL+`
-ORDER BY r.position DESC, r.sequence DESC`, agentID, window.first, window.last)
+LEFT JOIN channel_deliveries d ON d.run_id=r.id AND d.part='answer'` + filterSQL
+		if opts.IncludeMain {
+			querySQL += ` UNION ALL SELECT comp.position, 'comparison', comp.data, ''` + agentComparisonHistoryFrom
+		}
+		querySQL += ` ORDER BY 1 DESC`
+		rows, err := tx.QueryContext(ctx, querySQL, agentID, window.first, window.last)
 		if err != nil {
 			return v, err
 		}
 		defer rows.Close()
 		type rawEntry struct {
 			position    int64
+			entryKind   string
 			runData     string
 			sessionData string
 		}
 		raw := make([]rawEntry, 0)
 		for rows.Next() {
 			var item rawEntry
-			if err := rows.Scan(&item.position, &item.runData, &item.sessionData); err != nil {
+			if err := rows.Scan(&item.position, &item.entryKind, &item.runData, &item.sessionData); err != nil {
 				return v, err
 			}
 			raw = append(raw, item)
@@ -216,8 +237,31 @@ ORDER BY r.position DESC, r.sequence DESC`, agentID, window.first, window.last)
 		topicIDs := make([]string, 0, len(raw))
 		chatIDSet := make(map[string]struct{})
 		chatIDs := make([]string, 0)
+		addChatID := func(cid string) {
+			if cid == "" {
+				return
+			}
+			if _, seen := chatIDSet[cid]; !seen {
+				chatIDSet[cid] = struct{}{}
+				chatIDs = append(chatIDs, cid)
+			}
+		}
 		for i := len(raw) - 1; i >= 0; i-- {
 			item := raw[i]
+			if item.entryKind == "comparison" {
+				var comparison model.Comparison
+				if err := json.Unmarshal([]byte(item.runData), &comparison); err != nil {
+					return v, err
+				}
+				v.Entries = append(v.Entries, model.TimelineEntry{
+					Kind:         "comparison",
+					Sequence:     item.position,
+					ComparisonID: comparison.ID,
+				})
+				v.Comparisons = append(v.Comparisons, comparison)
+				addChatID(comparison.ChatID)
+				continue
+			}
 			run, err := unmarshalRun(item.runData, opts.LazySteps)
 			if err != nil {
 				return v, err
@@ -235,16 +279,24 @@ ORDER BY r.position DESC, r.sequence DESC`, agentID, window.first, window.last)
 				Sequence:  item.position,
 			})
 			topicIDs = append(topicIDs, session.ID)
-			if _, seen := chatIDSet[session.ChatID]; !seen && session.ChatID != "" {
-				chatIDSet[session.ChatID] = struct{}{}
-				chatIDs = append(chatIDs, session.ChatID)
-			}
+			addChatID(session.ChatID)
 		}
 
 		if len(chatIDs) > 0 {
 			v.Chats, err = List[model.Chat](ctx, tx, "SELECT "+ChatDisplayData+" FROM chats WHERE id IN (SELECT value FROM json_each(?))", JSON(chatIDs))
 			if err != nil {
 				return v, err
+			}
+			chatTitleByID := make(map[string]string, len(v.Chats))
+			for _, ch := range v.Chats {
+				chatTitleByID[ch.ID] = ch.Title
+			}
+			for i := range v.Sessions {
+				if v.Sessions[i].Kind == "main" && strings.TrimSpace(v.Sessions[i].Title) == "" {
+					if title := chatTitleByID[v.Sessions[i].ChatID]; title != "" {
+						v.Sessions[i].Title = title
+					}
+				}
 			}
 		}
 		if err := populateTopicReplies(ctx, tx, v.Entries, topicIDs, opts.IncludeMain); err != nil {

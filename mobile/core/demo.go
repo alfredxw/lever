@@ -1293,6 +1293,14 @@ func (d *demoState) buildSessionRunsLocked(sessionID string, lazy bool) (any, er
 	if sess == nil {
 		return nil, &p.HTTPError{Status: 404, Message: "session not found"}
 	}
+	if sess.Kind == "main" && strings.TrimSpace(sess.Title) == "" {
+		for _, ch := range d.chats {
+			if ch.ID == sess.ChatID {
+				sess.Title = ch.Title
+				break
+			}
+		}
+	}
 	runs := []model.Run{}
 	windowIDs := []string{}
 	var windowMin int64
@@ -1360,17 +1368,27 @@ func (d *demoState) buildAgentTopicsLocked(agentID string, includeMain, lazy boo
 		if len(sessRuns) == 0 {
 			continue
 		}
-		sessions = append(sessions, s)
-		sessSet[s.ID] = true
 		if !chatSet[s.ChatID] {
 			chatSet[s.ChatID] = true
 			for _, ch := range d.chats {
 				if ch.ID == s.ChatID {
 					chats = append(chats, ch)
+					if s.Kind == "main" && strings.TrimSpace(s.Title) == "" {
+						s.Title = ch.Title
+					}
+					break
+				}
+			}
+		} else if s.Kind == "main" && strings.TrimSpace(s.Title) == "" {
+			for _, ch := range d.chats {
+				if ch.ID == s.ChatID {
+					s.Title = ch.Title
 					break
 				}
 			}
 		}
+		sessions = append(sessions, s)
+		sessSet[s.ID] = true
 		first := sessRuns[0]
 		runs = append(runs, first)
 		topicPreviews[s.ID] = sessRuns
@@ -2151,15 +2169,31 @@ func (c *core) demoNodeRequest(d *demoState, method, sub string, q url.Values, b
 		}
 		d.mu.Lock()
 		if in.TopicID != "" {
+			var renamedMain bool
 			for i := range d.sessions {
 				if d.sessions[i].ID == in.TopicID && d.sessions[i].ChatID == chatID {
 					d.sessions[i].Title = title
+					if d.sessions[i].Kind == "main" {
+						renamedMain = true
+					}
+				}
+			}
+			if renamedMain {
+				for i := range d.chats {
+					if d.chats[i].ID == chatID {
+						d.chats[i].Title = title
+					}
 				}
 			}
 		} else {
 			for i := range d.chats {
 				if d.chats[i].ID == chatID {
 					d.chats[i].Title = title
+				}
+			}
+			for i := range d.sessions {
+				if d.sessions[i].ChatID == chatID && d.sessions[i].Kind == "main" {
+					d.sessions[i].Title = title
 				}
 			}
 		}

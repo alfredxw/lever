@@ -1005,6 +1005,12 @@ func (s *Store) SessionViewLazy(ctx context.Context, id string, lazyToolOutputs,
 	if err != nil {
 		return v, err
 	}
+	if v.Session.Kind == "main" && strings.TrimSpace(v.Session.Title) == "" && v.Session.ChatID != "" {
+		var chatTitle string
+		if tErr := tx.QueryRowContext(ctx, "SELECT COALESCE(json_extract(data,'$.title'),'') FROM chats WHERE id=?", v.Session.ChatID).Scan(&chatTitle); tErr == nil && chatTitle != "" {
+			v.Session.Title = chatTitle
+		}
+	}
 	if v.Session.SourceRunID != "" {
 		v.Source, err = ReadTopicSource(ctx, tx, v.Session)
 		if err != nil {

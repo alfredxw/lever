@@ -1470,6 +1470,7 @@ type AgentTopicsView struct {
 	Runs          []Run            `json:"runs"`
 	TopicPreviews map[string][]Run `json:"topicPreviews,omitempty"`
 	Requests      []Request        `json:"requests"`
+	Comparisons   []Comparison     `json:"comparisons,omitempty"`
 	Delegations   *ChatDelegations `json:"delegations,omitempty"`
 	Cursor        int64            `json:"cursor"`
 	SyncCursor    *SyncCursor      `json:"syncCursor,omitempty"`

@@ -777,6 +777,118 @@ func TestPeerRenameConversationAndReplaceRun(t *testing.T) {
 	}, http.StatusForbidden)
 }
 
+func TestUnifiedMainSessionParity(t *testing.T) {
+	h, actor, rootDir := setupPeerTestHost(t, p.AccessChat)
+	a := h.App
+
+	err := a.Store.Write(t.Context(), func(tx *sql.Tx) error {
+		scope := model.Scope{PrimaryRootID: "root-1", Roots: []model.Root{{ID: "root-1", Path: rootDir}}}
+		sel := model.Selection{Provider: "codex", Model: "gpt-5.4", Permission: "ask"}
+		chat := model.Chat{ID: "chat-u", AgentID: "agent-a", Title: "Unified Chat Title", Source: "user"}
+		if _, err := tx.Exec("INSERT INTO chats(id,agent_id,data) VALUES(?,?,?)", chat.ID, chat.AgentID, store.JSON(chat)); err != nil {
+			return err
+		}
+		mainSess := model.Session{ID: "sess-u", ChatID: "chat-u", AgentID: "agent-a", Kind: "main", Scope: scope, Selection: sel}
+		act := model.Conversation{ID: mainSess.ID, ChatID: mainSess.ChatID, AgentID: mainSess.AgentID, Kind: "main", Title: chat.Title, UnreadSequence: 5}
+		if _, err := tx.Exec("INSERT INTO sessions(id,chat_id,kind,data,activity) VALUES(?,?,?,?,?)", mainSess.ID, mainSess.ChatID, mainSess.Kind, store.JSON(mainSess), store.JSON(act)); err != nil {
+			return err
+		}
+		run := model.Run{
+			ID: "run-u1", SessionID: mainSess.ID, ChatID: chat.ID, AgentID: "agent-a",
+			Input: "First prompt", Selection: sel, Status: "completed", Operation: "main",
+		}
+		if err := store.InsertRun(tx, &run, "cmd-u1", "h-u1"); err != nil {
+			return err
+		}
+		comp := model.Comparison{ID: "cmp-u1", ChatID: chat.ID, Sequence: run.Sequence + 1, Message: model.Message{Input: "Compare A vs B"}, SessionIDs: []string{mainSess.ID}}
+		if _, err := tx.Exec("INSERT INTO comparisons(id,chat_id,position,command_id,input_hash,data) VALUES(?,?,?,?,?,?)",
+			comp.ID, comp.ChatID, run.Sequence+1, "cmd-cmp-u1", "h-cmp-u1", store.JSON(comp)); err != nil {
+			return err
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. SessionView and AgentTopicsPage backfill main session title from Chat and include Comparisons.
+	sv, err := a.Store.SessionView(t.Context(), "sess-u")
+	if err != nil || sv.Session.Title != "Unified Chat Title" {
+		t.Fatalf("expected main session title fallback, got %+v err=%v", sv.Session, err)
+	}
+	page, err := a.Store.AgentTopicsPageWithOptions(t.Context(), "agent-a", 0, 20, store.PageOptions{IncludeMain: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Sessions) != 1 || page.Sessions[0].Title != "Unified Chat Title" {
+		t.Fatalf("expected main session with title in agent topics, got %+v", page.Sessions)
+	}
+	if len(page.Comparisons) != 1 || page.Comparisons[0].ID != "cmp-u1" {
+		t.Fatalf("expected comparison in agent topics when IncludeMain=true, got %+v", page.Comparisons)
+	}
+
+	// 2. Rename main session via its sessionId updates both chat and session titles.
+	callPeer(t, h, actor, http.MethodPut, "/peer/v1/chats/chat-u/title", map[string]any{
+		"topicId": "sess-u",
+		"title":   "Renamed Unified Main",
+	}, http.StatusOK)
+	chatU, err := store.Get[model.Chat](t.Context(), a.Store.DB, "SELECT data FROM chats WHERE id='chat-u'")
+	if err != nil || chatU.Title != "Renamed Unified Main" {
+		t.Fatalf("expected chat title synced, got %+v err=%v", chatU, err)
+	}
+	sessU, err := store.Get[model.Session](t.Context(), a.Store.DB, "SELECT data FROM sessions WHERE id='sess-u'")
+	if err != nil || sessU.Title != "Renamed Unified Main" {
+		t.Fatalf("expected main session title synced, got %+v err=%v", sessU, err)
+	}
+
+	// 3. Pinned main session is protected from MarkSessionsCleared until unpinned.
+	if err := a.MarkSessionsPinned(t.Context(), []model.PinMark{{SessionID: "sess-u", PinnedAt: 1700000000}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.MarkSessionsCleared(t.Context(), []model.ClearMark{{SessionID: "sess-u", Sequence: 10}}); err != nil {
+		t.Fatal(err)
+	}
+	var clearedSeq int64
+	if err := a.Store.DB.QueryRow("SELECT COALESCE(json_extract(activity,'$.clearedSequence'),0) FROM sessions WHERE id='sess-u'").Scan(&clearedSeq); err != nil {
+		t.Fatal(err)
+	}
+	if clearedSeq != 0 {
+		t.Fatalf("expected pinned main session to resist clearing, got clearedSequence=%d", clearedSeq)
+	}
+	if err := a.MarkSessionsPinned(t.Context(), []model.PinMark{{SessionID: "sess-u", PinnedAt: 0}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.MarkSessionsCleared(t.Context(), []model.ClearMark{{SessionID: "sess-u", Sequence: 10}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Store.DB.QueryRow("SELECT COALESCE(json_extract(activity,'$.clearedSequence'),0) FROM sessions WHERE id='sess-u'").Scan(&clearedSeq); err != nil {
+		t.Fatal(err)
+	}
+	if clearedSeq != 10 {
+		t.Fatalf("expected unpinned main session to clear, got clearedSequence=%d", clearedSeq)
+	}
+
+	// 4. POST /peer/v1/messages with operation='reply' targeting a main session succeeds.
+	var receipt p.Receipt
+	raw := callPeer(t, h, actor, http.MethodPost, "/peer/v1/messages", map[string]any{
+		"commandId": uuid.NewString(),
+		"chatId":    "chat-u",
+		"sessionId": "sess-u",
+		"operation": "reply",
+		"text":      "Follow up via unified reply",
+	}, http.StatusOK)
+	if err := json.Unmarshal(raw, &receipt); err != nil {
+		t.Fatal(err)
+	}
+	if receipt.RunID == "" {
+		t.Fatalf("expected run receipt for main reply, got %+v", receipt)
+	}
+	replyRun, err := store.Get[model.Run](t.Context(), a.Store.DB, "SELECT data FROM runs WHERE id=?", receipt.RunID)
+	if err != nil || replyRun.SessionID != "sess-u" || replyRun.Operation != "main" {
+		t.Fatalf("expected main session run normalized to operation=main, got %+v err=%v", replyRun, err)
+	}
+}
+
 type pipeResponseWriter struct {
 	header http.Header
 	w      io.Writer
