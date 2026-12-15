@@ -474,7 +474,7 @@ func main() {
 				continue
 			}
 			if native == "" {
-				native = fmt.Sprintf("native-%d", time.Now().UnixNano())
+				native = fmt.Sprintf("native-%d-%d", time.Now().UnixNano(), os.Getpid())
 			}
 			prompt = str(p["developerInstructions"])
 			config = obj(p["config"])
@@ -487,9 +487,9 @@ func main() {
 				continue
 			}
 			lastTurn := str(p["lastTurnId"])
-			forked := fmt.Sprintf("native-fork-%d", time.Now().UnixNano())
+			forked := fmt.Sprintf("native-fork-%d-%d", time.Now().UnixNano(), os.Getpid())
 			if lastTurn != "" {
-				forked = fmt.Sprintf("native-fork-%s-%d", lastTurn, time.Now().UnixNano())
+				forked = fmt.Sprintf("native-fork-%s-%d-%d", lastTurn, time.Now().UnixNano(), os.Getpid())
 			}
 			native = forked
 			send(object{"id": frame["id"], "result": object{"thread": object{"id": forked}}})
