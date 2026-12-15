@@ -1146,3 +1146,142 @@ class BridgeTest(unittest.TestCase):
             self.assertEqual([att["name"] for att in res["attachments"]], ["image-1.png", "image-2.jpg", "quoted-image-1.jpg"])
             for att in res["attachments"]:
                 self.assertTrue((Path(media_dir) / att["path"]).is_file())
+
+    def test_outbound_send_chats_and_search(self):
+        archive = Mock()
+        channel = Channel(self.client, "12", Decoder, archive=archive)
+
+        # 1. Plain send with homepage Markdown suffix
+        homepage_sig = "[Lever](https://alfredxw.github.io/lever/)"
+        res = channel.handle({"method": "send", "chat": "66", "text": "进展已同步", "signature": homepage_sig})
+        self.assertEqual(res, {"status": "ok", "remoteId": "1009", "chat": "66"})
+        self.assertEqual(
+            self.client.send_message.call_args.args[0],
+            {"kind": "markdown", "text": "进展已同步\n\n—— [Lever](https://alfredxw.github.io/lever/)"},
+        )
+        self.assertEqual(
+            self.client.send_message.call_args.kwargs,
+            {"root_id": None, "parent_id": None, "in_thread": False, "fallback": False},
+        )
+        archive.record_sent.assert_called_with("1009")
+
+        # 2. Send to DM by user ID resolves chat via create_chat
+        self.client.create_chat.return_value = "7701"
+        res = channel.handle({"method": "send", "user": "88", "text": "私聊同步", "signature": ""})
+        self.assertEqual(res, {"status": "ok", "remoteId": "1009", "chat": "7701"})
+        self.client.create_chat.assert_called_once_with("88")
+        self.assertEqual(self.client.send_message.call_args.args[0], {"kind": "text", "text": "私聊同步"})
+        self.assertEqual(self.client.send_message.call_args.args[1], "7701")
+
+        # 3. Reply-to (quote vs thread) verifies target belongs to chat
+        self.raw.update({"id": "50", "chatId": "66", "status": 1, "threadMessageType": 0})
+        res = channel.handle({"method": "send", "chat": "66", "replyTo": "50", "text": "收到"})
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(
+            self.client.send_message.call_args.kwargs,
+            {"root_id": "50", "parent_id": "50", "in_thread": False, "fallback": False},
+        )
+        res = channel.handle({"method": "send", "chat": "66", "replyTo": "50", "inThread": True, "text": "话题回复"})
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(
+            self.client.send_message.call_args.kwargs,
+            {"root_id": "50", "parent_id": "50", "in_thread": True, "fallback": False},
+        )
+        # Reject replyTo in another chat
+        res = channel.handle({"method": "send", "chat": "99", "replyTo": "50", "text": "错群"})
+        self.assertEqual(res["status"], "failed")
+
+        # 4. Reject invalid combinations
+        self.assertEqual(channel.handle({"method": "send", "chat": "66", "user": "88", "text": "x"})["status"], "failed")
+        self.assertEqual(channel.handle({"method": "send", "chat": "66", "inThread": True, "text": "x"})["status"], "failed")
+        self.assertEqual(channel.handle({"method": "send", "chat": "66", "text": "   "})["status"], "failed")
+
+        # 5. List recent chats resolves DM partner names in batch and normalizes ms timestamps
+        self.client.feed_chats.return_value = ["66", "7701"]
+
+        def chats_api(method, params):
+            if method == "chats.PullChatsByIdsRequest":
+                return {
+                    "chats": {
+                        "66": {"id": "66", "name": "  研发群 ", "type": 2, "chatMode": 1, "updateTime": 1700000000000},
+                        "7701": {"id": "7701", "name": "", "type": 1, "chatterIds": ["12", "88"], "updateTime": 1700000500},
+                    }
+                }
+            if method == "chatters.PullChattersByIdsRequest":
+                return {"chatters": {"88": {"name": "Alice"}}}
+            return {}
+
+        self.client.api.side_effect = chats_api
+        listed = channel.handle({"method": "chats", "limit": 10})
+        self.assertEqual(listed, {
+            "status": "ok",
+            "chats": [
+                {"chatId": "66", "chatType": "group", "name": "研发群", "updatedAt": 1700000000},
+                {"chatId": "7701", "chatType": "dm", "name": "Alice", "updatedAt": 1700000500},
+            ],
+        })
+
+        # 6. Search strips highlight tags and deduplicates
+        self.client.search.return_value = [
+            {"type": "user", "id": "88", "title": "<h>Alice</h> Chen", "summary": "Platform <h>Eng</h>"},
+            {"type": "user", "id": "88", "title": "Alice Duplicate"},
+            {"type": "group", "id": "66", "title": "<h>研发</h>群", "summary": ""},
+            {"type": "bot", "id": "99", "title": "Ignored"},
+        ]
+        found = channel.handle({"method": "search", "query": "Alice", "limit": 10})
+        self.assertEqual(found, {
+            "status": "ok",
+            "items": [
+                {"type": "user", "id": "88", "name": "Alice Chen", "summary": "Platform Eng"},
+                {"type": "group", "id": "66", "name": "研发群"},
+            ],
+        })
+        self.assertEqual(channel.handle({"method": "search", "query": "  "})["status"], "failed")
+
+    def test_managed_sdk_outbound_send_with_mentions_and_homepage_suffix(self):
+        try:
+            from larkx.proto import compose, decoders, gateway
+        except ModuleNotFoundError as error:
+            if error.name not in ("larkx", "larkx.proto"):
+                raise
+            self.skipTest("run with the plugin's managed interpreter to exercise the pinned SDK")
+
+        channel = Channel(self.client, "12", decoders, compose)
+        _, req_cls, _ = gateway.resolve_cmd("messages.PutMessageRequest")
+        E = gateway._lark_all().entities.RichTextElement
+        captured = []
+
+        def gw(method, params):
+            self.assertEqual(method, "messages.PutMessageRequest")
+            captured.append(params)
+            return {"message": {"id": "950"}}
+
+        self.client.api.side_effect = gw
+        res = channel.handle({
+            "method": "send",
+            "chat": "66",
+            "text": "@Alice 请看一下 **发布单**",
+            "signature": "[Lever](https://alfredxw.github.io/lever/)",
+            "mentions": [
+                {"userId": "88", "name": "Alice"},
+                {"userId": "89", "name": "Bob"},
+            ],
+        })
+        self.assertEqual(res, {"status": "ok", "remoteId": "950", "chat": "66"})
+        self.assertEqual(len(captured), 1)
+        parsed = gateway.request_from_dict(req_cls, captured[0])
+        self.assertEqual(list(parsed.atUserIdList), [88, 89])
+        self.assertEqual(len(parsed.content.richText.atIds), 2)
+        at_users = []
+        links = []
+        for el in parsed.content.richText.elements.dictionary.values():
+            if el.tag == 5:
+                ap = E.AtProperty()
+                ap.ParseFromString(el.property)
+                at_users.append((ap.userId, ap.content))
+            elif el.tag == 6:
+                lp = E.AnchorProperty()
+                lp.ParseFromString(el.property)
+                links.append((lp.content, lp.href))
+        self.assertEqual(set(at_users), {("88", "@Alice"), ("89", "@Bob")})
+        self.assertIn(("Lever", "https://alfredxw.github.io/lever/"), links)

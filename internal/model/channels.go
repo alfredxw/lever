@@ -280,16 +280,68 @@ type PersonalChannelArchiveStats struct {
 }
 
 type PersonalChannelSettings struct {
-	Routes       []PersonalChannelRoute          `json:"routes"`
-	ChatIDs      []string                        `json:"chatIds"`
-	ChatMode     PersonalChannelChatMode         `json:"chatMode"`
-	ReplyMode    PersonalChannelReplyMode        `json:"replyMode"`
-	ThreadReply  bool                            `json:"threadReply"`
-	Reaction     string                          `json:"reaction"`
-	Prompt       string                          `json:"prompt"`
-	Signature    string                          `json:"signature"`
-	ContextLimit int                             `json:"contextLimit"`
-	Archive      *PersonalChannelArchiveSettings `json:"archive,omitempty"`
+	Routes        []PersonalChannelRoute          `json:"routes"`
+	ChatIDs       []string                        `json:"chatIds"`
+	ChatMode      PersonalChannelChatMode         `json:"chatMode"`
+	ReplyMode     PersonalChannelReplyMode        `json:"replyMode"`
+	ThreadReply   bool                            `json:"threadReply"`
+	Reaction      string                          `json:"reaction"`
+	Prompt        string                          `json:"prompt"`
+	Signature     string                          `json:"signature"`
+	SendSignature *string                         `json:"sendSignature,omitempty"` // nil follows Signature; "" disables suffix for outbound sends.
+	ContextLimit  int                             `json:"contextLimit"`
+	Archive       *PersonalChannelArchiveSettings `json:"archive,omitempty"`
+}
+
+type PersonalChannelMention struct {
+	UserID string `json:"userId"`
+	Name   string `json:"name"`
+}
+
+type PersonalChannelSendInput struct {
+	ChatID   string                   `json:"chatId,omitempty"`
+	UserID   string                   `json:"userId,omitempty"`
+	Text     string                   `json:"text"`
+	ReplyTo  string                   `json:"replyTo,omitempty"`
+	InThread bool                     `json:"inThread,omitempty"`
+	Mentions []PersonalChannelMention `json:"mentions,omitempty"`
+}
+
+type PersonalChannelSendResult struct {
+	Status    string `json:"status"`
+	ChatID    string `json:"chatId"`
+	MessageID string `json:"messageId,omitempty"`
+	Signature string `json:"signature,omitempty"`
+	Account   string `json:"account,omitempty"`
+	Region    string `json:"region,omitempty"`
+}
+
+type PersonalChannelChatItem struct {
+	ChatID    string `json:"chatId"`
+	Name      string `json:"name,omitempty"`
+	ChatType  string `json:"chatType,omitempty"` // "dm" | "group" | "topic"
+	UpdatedAt int64  `json:"updatedAt,omitempty"`
+}
+
+type PersonalChannelSearchItem struct {
+	Type    string `json:"type"` // "user" | "group"
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	Summary string `json:"summary,omitempty"`
+}
+
+type LarkxStatusView struct {
+	PluginID            string `json:"pluginId"`
+	Enabled             bool   `json:"enabled"`
+	State               string `json:"state"`
+	Region              string `json:"region,omitempty"`
+	Account             string `json:"account,omitempty"`
+	Ready               bool   `json:"ready"`
+	Reason              string `json:"reason,omitempty"`
+	DefaultSignature    string `json:"defaultSignature"`
+	SendSignature       string `json:"sendSignature"`
+	SendSignatureCustom bool   `json:"sendSignatureCustom"`
+	ArchiveEnabled      bool   `json:"archiveEnabled"`
 }
 
 type PersonalChannelView struct {

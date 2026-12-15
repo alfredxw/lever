@@ -92,6 +92,13 @@ func (config personalConfig) effectiveReplyMode() model.PersonalChannelReplyMode
 	return model.PersonalChannelReplyQuote
 }
 
+func (config personalConfig) effectiveSendSignature() string {
+	if config.SendSignature != nil {
+		return *config.SendSignature
+	}
+	return config.Signature
+}
+
 func (config personalConfig) resolveRoute(route model.PersonalChannelRoute) effectivePersonalRoute {
 	out := effectivePersonalRoute{
 		ReplyMode:    config.effectiveReplyMode(),
@@ -303,6 +310,11 @@ func (a *App) ConfigurePersonal(ctx context.Context, id string, settings model.P
 	}
 	if err := validatePersonalSignature(isBuiltinLarkx(p), settings.Signature); err != nil {
 		return err
+	}
+	if settings.SendSignature != nil {
+		if err := validatePersonalSignature(isBuiltinLarkx(p), *settings.SendSignature); err != nil {
+			return err
+		}
 	}
 	if settings.ContextLimit < 0 || settings.ContextLimit > 50 || settings.Reaction != "" && !personalReaction.MatchString(settings.Reaction) ||
 		len(settings.Routes) > 64 || len(settings.ChatIDs) > 256 {

@@ -429,8 +429,54 @@ export interface PersonalChannelSettings {
   reaction: string;
   prompt: string;
   signature: string;
+  sendSignature?: string; // nil follows Signature; "" disables suffix for outbound sends.
   contextLimit: number /* int */;
   archive?: PersonalChannelArchiveSettings;
+}
+export interface PersonalChannelMention {
+  userId: string;
+  name: string;
+}
+export interface PersonalChannelSendInput {
+  chatId?: string;
+  userId?: string;
+  text: string;
+  replyTo?: string;
+  inThread?: boolean;
+  mentions?: PersonalChannelMention[];
+}
+export interface PersonalChannelSendResult {
+  status: string;
+  chatId: string;
+  messageId?: string;
+  signature?: string;
+  account?: string;
+  region?: string;
+}
+export interface PersonalChannelChatItem {
+  chatId: string;
+  name?: string;
+  chatType?: string; // "dm" | "group" | "topic"
+  updatedAt?: number /* int64 */;
+}
+export interface PersonalChannelSearchItem {
+  type: string; // "user" | "group"
+  id: string;
+  name: string;
+  summary?: string;
+}
+export interface LarkxStatusView {
+  pluginId: string;
+  enabled: boolean;
+  state: string;
+  region?: string;
+  account?: string;
+  ready: boolean;
+  reason?: string;
+  defaultSignature: string;
+  sendSignature: string;
+  sendSignatureCustom: boolean;
+  archiveEnabled: boolean;
 }
 export interface PersonalChannelView {
   settings: PersonalChannelSettings;

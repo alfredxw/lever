@@ -17,6 +17,8 @@ from urllib.parse import quote as url_quote, urljoin, urlparse
 SAFE_RETRY_METHODS = (
     "messages.PullMessagesByIdsRequest",
     "chats.PullChatsByIdsRequest",
+    "chatters.PullChattersByIdsRequest",
+    "feed.PullFeedCardsRequest",
     "messages.PullMessagesByPositionsRequest",
     "thread.PullThreadMessagesByPositionsRequest",
     "improto.PullPacketsBySidsRequest",
@@ -186,7 +188,8 @@ def install_full_push_decoder(decoders, gateway):
 
 
 TYPE_POST, TYPE_TEXT, TYPE_IMAGE = 2, 4, 5
-RT_TEXT, RT_IMG, RT_PARA, RT_LINK, RT_DOCS, RT_UL, RT_OL, RT_LI, RT_QUOTE, RT_CODE_BLOCK_V2 = 1, 2, 3, 6, 22, 26, 27, 28, 29, 37
+RT_TEXT, RT_IMG, RT_PARA, RT_AT, RT_LINK, RT_DOCS, RT_UL, RT_OL, RT_LI, RT_QUOTE, RT_CODE_BLOCK_V2 = 1, 2, 3, 5, 6, 22, 26, 27, 28, 29, 37
+SEARCH_HIGHLIGHT_RE = re.compile(r"</?h>")
 RT_BOLD = ("fontWeight", "bold")
 RT_ITALIC = ("fontStyle", "italic")
 RT_ANCHOR_CUSTOM = 3  # AnchorProperty.Scene.CUSTOM_EDIT
@@ -802,10 +805,56 @@ def prepare_reply(raw_text, signature=""):
     return text, blocks, use_markdown
 
 
+def _normalize_mentions(raw):
+    out = []
+    seen = set()
+    for item in raw or ():
+        if not isinstance(item, dict):
+            continue
+        uid = identifier(item.get("userId") or item.get("user_id"))
+        name = " ".join(str(item.get("name") or "").split())[:128]
+        if not uid or not name or uid in seen:
+            continue
+        seen.add(uid)
+        out.append({"user_id": uid, "name": name})
+    return out
+
+
+def _split_mentions(text, mentions):
+    names = sorted({m["name"] for m in mentions if m.get("name")}, key=len, reverse=True)
+    if not names or not text:
+        return [("text", text)] if text else []
+    pattern = re.compile("(" + "|".join("@" + re.escape(n) for n in names) + ")")
+    by_name = {m["name"]: m["user_id"] for m in mentions}
+    out = []
+    for idx, part in enumerate(pattern.split(text)):
+        if not part:
+            continue
+        out.append(("at", by_name[part[1:]]) if idx % 2 else ("text", part))
+    return out
+
+
+def _strip_search_highlights(value, limit=160):
+    cleaned = SEARCH_HIGHLIGHT_RE.sub("", str(value or ""))
+    return " ".join(cleaned.split())[:limit]
+
+
+def _normalize_unix_seconds(value):
+    try:
+        ts = int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+    if ts > 10_000_000_000:
+        ts //= 1000
+    return max(0, ts)
+
+
 class _RichTextBuilder:
-    def __init__(self, rich, element_cls):
+    def __init__(self, rich, element_cls, mentions=()):
         self.rich = rich
         self.E = element_cls
+        self.mentions = list(mentions or ())
+        self.mention_names = {m["user_id"]: m.get("name") or m["user_id"] for m in self.mentions}
         self.n = 0
         self.inner = []
         self.style_index = {}
@@ -831,6 +880,20 @@ class _RichTextBuilder:
         self.inner.append(s)
         return self.node(RT_TEXT, self.E.TextProperty(content=s).SerializeToString(), styles=styles)
 
+    def at(self, user_id):
+        name = self.mention_names.get(user_id, user_id)
+        self.inner.append("@" + name)
+        eid = self.node(RT_AT, self.E.AtProperty(userId=str(user_id), content="@" + name).SerializeToString())
+        self.rich.atIds.append(eid)
+        return eid
+
+    def lead_mentions(self, written):
+        ids = []
+        for m in self.mentions:
+            if "@" + (m.get("name") or m["user_id"]) not in written:
+                ids.extend((self.at(m["user_id"]), self.text(" ")))
+        return ids
+
     def inline(self, line, base_styles=()):
         ids = []
         for kind, content, url, styles in _inline_tokens(line, tuple(base_styles)):
@@ -842,6 +905,9 @@ class _RichTextBuilder:
                 prop = self.E.AnchorProperty(href=url, content=content, isCustom=True, scene=RT_ANCHOR_CUSTOM)
                 ids.append(self.node(RT_LINK, prop.SerializeToString(), styles=styles))
                 self.inner.append(content)
+            elif self.mentions:
+                for seg_kind, seg_val in _split_mentions(content, self.mentions):
+                    ids.append(self.at(seg_val) if seg_kind == "at" else self.text(seg_val, styles))
             else:
                 ids.append(self.text(content, styles))
         return ids
@@ -875,9 +941,38 @@ def _code_block_v2_property(element_cls, lang, code):
     ).SerializeToString()
 
 
-def fill_markdown_rich_text(rich, blocks, element_cls):
-    builder = _RichTextBuilder(rich, element_cls)
+def _blocks_non_code_text(blocks):
+    parts = []
+    for block in blocks:
+        kind = block[0]
+        if kind == "heading":
+            parts.append(block[1])
+        elif kind == "quote":
+            for _, q_lines in block[1]:
+                parts.extend(q_lines)
+        elif kind == "ul":
+            for item_lines in block[1]:
+                parts.extend(item_lines)
+        elif kind == "ol":
+            for item_lines in block[2]:
+                parts.extend(item_lines)
+        elif kind == "table":
+            parts.extend(block[1])
+            for row in block[2]:
+                parts.extend(row)
+        elif kind == "para":
+            parts.extend(block[1])
+    return "\n".join(parts)
+
+
+def fill_markdown_rich_text(rich, blocks, element_cls, mentions=()):
+    builder = _RichTextBuilder(rich, element_cls, mentions=mentions)
     root_children = []
+    if builder.mentions:
+        lead = builder.lead_mentions(_blocks_non_code_text(blocks))
+        if lead:
+            root_children.append(builder.node(RT_PARA, children=lead))
+            builder.end_block()
     for block in blocks:
         kind = block[0]
         if kind == "code":
@@ -1550,11 +1645,14 @@ class Channel:
             return {"status": "failed" if 400 <= status < 500 else "unknown"}
         return {"status": "ok" if count > 0 else "unknown"}
 
-    def _send_managed_text(self, chat, parent_id, root_id, thread, thread_chat, text):
+    def _send_managed_text(self, chat, parent_id, root_id, thread, thread_chat, text, mentions=()):
         from google.protobuf.json_format import MessageToDict
         # Build via PutMessageRequest so thread replies keep parentId=message,
         # quoted replies set rootId/parentId without isReplyInThread, and plain replies omit both.
-        request = self.compose.message_request(chat, text=text, root_id=thread or None, thread_chat=thread_chat)
+        kwargs = {"text": text, "root_id": thread or None, "thread_chat": thread_chat}
+        if mentions:
+            kwargs["mentions"] = mentions
+        request = self.compose.message_request(chat, **kwargs)
         if root_id:
             request.rootId = root_id
         if parent_id:
@@ -1562,18 +1660,24 @@ class Channel:
         result = self.client.api("messages.PutMessageRequest", MessageToDict(request, preserving_proto_field_name=True))
         return ((result or {}).get("message") or {}).get("id")
 
-    def _send_managed_markdown(self, chat, parent_id, root_id, thread, thread_chat, text, blocks):
+    def _send_managed_markdown(self, chat, parent_id, root_id, thread, thread_chat, text, blocks, mentions=()):
         from google.protobuf.json_format import MessageToDict
         lark_all = getattr(self.compose, "_lark_all", None)
         if lark_all is not None:
             request = self.compose.message_request(chat, text="", root_id=thread or None, thread_chat=thread_chat)
             request.type = TYPE_POST
             request.content.richText.Clear()
-            if not fill_markdown_rich_text(request.content.richText, blocks, lark_all().entities.RichTextElement):
-                return self._send_managed_text(chat, parent_id, root_id, thread, thread_chat, text)
+            if not fill_markdown_rich_text(request.content.richText, blocks, lark_all().entities.RichTextElement, mentions=mentions):
+                return self._send_managed_text(chat, parent_id, root_id, thread, thread_chat, text, mentions=mentions)
+            for m in mentions or ():
+                uid = identifier(m.get("user_id"))
+                if uid:
+                    request.atUserIdList.append(int(uid))
         else:
-            request = self.compose.message_request(chat, markdown=render_normalized_markdown(blocks),
-                                                   root_id=thread or None, thread_chat=thread_chat)
+            kwargs = {"markdown": render_normalized_markdown(blocks), "root_id": thread or None, "thread_chat": thread_chat}
+            if mentions:
+                kwargs["mentions"] = mentions
+            request = self.compose.message_request(chat, **kwargs)
         if root_id:
             request.rootId = root_id
         if parent_id:
@@ -1583,9 +1687,238 @@ class Channel:
         except Exception as error:
             status = getattr(getattr(error, "response", None), "status_code", 0)
             if 400 <= status < 500:
-                return self._send_managed_text(chat, parent_id, root_id, thread, thread_chat, text)
+                return self._send_managed_text(chat, parent_id, root_id, thread, thread_chat, text, mentions=mentions)
             raise
         return ((result or {}).get("message") or {}).get("id")
+
+    def list_chats(self, limit=30):
+        limit = min(50, max(1, int(limit or 30)))
+        chat_ids = []
+        raw_by_id = {}
+        feed_fn = getattr(self.client, "feed_chats", None)
+        if callable(feed_fn):
+            try:
+                since = int(time.time()) - 30 * 86400
+                for cid in feed_fn(since, max_pages=3) or ():
+                    norm = identifier(cid)
+                    if norm and norm not in raw_by_id:
+                        raw_by_id[norm] = {}
+                        chat_ids.append(norm)
+                        if len(chat_ids) >= limit:
+                            break
+            except Exception as error:
+                return {"status": "failed", "error": f"Could not list inbox chats: {error}"}
+        else:
+            for method_name in ("list_chats", "get_chats"):
+                finder = getattr(self.client, method_name, None)
+                if callable(finder):
+                    try:
+                        listed = finder() or []
+                    except Exception as error:
+                        return {"status": "failed", "error": f"Could not list chats: {error}"}
+                    for entry in listed:
+                        if not isinstance(entry, dict):
+                            continue
+                        norm = identifier(entry.get("chatId") or entry.get("chat_id") or entry.get("id"))
+                        if norm and norm not in raw_by_id:
+                            raw_by_id[norm] = entry
+                            chat_ids.append(norm)
+                            if len(chat_ids) >= limit:
+                                break
+                    break
+
+        if not chat_ids:
+            return {"status": "ok", "chats": []}
+
+        # Batch fetch full chat metadata for names, types, and timestamps.
+        if hasattr(self.client, "api"):
+            for offset in range(0, len(chat_ids), 20):
+                batch = chat_ids[offset:offset + 20]
+                try:
+                    resp = self.client.api("chats.PullChatsByIdsRequest", {"chatIds": batch}) or {}
+                except Exception:
+                    continue
+                for cid, info in (resp.get("chats") or {}).items():
+                    norm = identifier(cid)
+                    if norm and isinstance(info, dict):
+                        raw_by_id[norm] = info
+
+        dm_partner_ids = {}
+        for cid in chat_ids:
+            info = raw_by_id.get(cid) or {}
+            name = " ".join(str(info.get("name") or "").split())[:80]
+            raw_type = info.get("type")
+            is_dm = raw_type in (1, "P2P", "dm", "p2p") or info.get("chatType") == 1
+            if is_dm and not name:
+                partner = identifier(info.get("p2pChatterId") or info.get("chatterId"))
+                if not partner:
+                    candidates = info.get("chatterIds") or info.get("userIds") or ()
+                    other = [identifier(x) for x in candidates if identifier(x) and identifier(x) != self.owner]
+                    if other:
+                        partner = other[0]
+                    elif candidates:
+                        partner = identifier(candidates[0])
+                if partner:
+                    dm_partner_ids[cid] = partner
+
+        chatter_names = {}
+        if dm_partner_ids and hasattr(self.client, "api"):
+            unique_partners = list(dict.fromkeys(dm_partner_ids.values()))
+            for offset in range(0, len(unique_partners), 20):
+                batch = unique_partners[offset:offset + 20]
+                try:
+                    resp = self.client.api("chatters.PullChattersByIdsRequest", {"chatterIds": batch}) or {}
+                except Exception:
+                    continue
+                for uid, chatter in (resp.get("chatters") or {}).items():
+                    norm = identifier(uid)
+                    if norm and isinstance(chatter, dict):
+                        label = " ".join(str(
+                            chatter.get("alias") or chatter.get("localizedName") or chatter.get("name") or chatter.get("enName") or ""
+                        ).split())[:80]
+                        if label:
+                            chatter_names[norm] = label
+
+        out = []
+        for cid in chat_ids:
+            info = raw_by_id.get(cid) or {}
+            raw_type = info.get("type")
+            if raw_type in (1, "P2P", "dm", "p2p") or info.get("chatType") == 1:
+                chat_type = "dm"
+            elif raw_type in (3, "TOPIC", "topic") or (self.decoders is not None and self.decoders.is_thread_chat(info)):
+                chat_type = "topic"
+            else:
+                chat_type = "group"
+            name = " ".join(str(info.get("name") or "").split())[:80]
+            if not name and cid in dm_partner_ids:
+                name = chatter_names.get(dm_partner_ids[cid], "")
+            if name:
+                self.remember_chat_name(cid, {"name": name})
+            elif self.cached_chat_name(cid):
+                name = self.cached_chat_name(cid)
+            updated_at = _normalize_unix_seconds(info.get("updateTime") or info.get("lastMessageTime") or info.get("createTime"))
+            item = {"chatId": cid, "chatType": chat_type}
+            if name:
+                item["name"] = name
+            if updated_at:
+                item["updatedAt"] = updated_at
+            out.append(item)
+        return {"status": "ok", "chats": out}
+
+    def search_entities(self, query, limit=20):
+        query = str(query or "").strip()
+        if not query:
+            return {"status": "failed", "error": "Search query is required"}
+        limit = min(50, max(1, int(limit or 20)))
+        search_fn = getattr(self.client, "search", None)
+        if not callable(search_fn):
+            return {"status": "failed", "error": "Search is unavailable in this Larkx runtime"}
+        try:
+            raw_results = search_fn(query) or []
+        except Exception as error:
+            return {"status": "failed", "error": f"Search failed: {error}"}
+        out = []
+        seen = set()
+        for entry in raw_results:
+            if not isinstance(entry, dict):
+                continue
+            item_type = str(entry.get("type") or "").strip().lower()
+            if item_type not in ("user", "group"):
+                continue
+            item_id = identifier(entry.get("id"))
+            if not item_id or (item_type, item_id) in seen:
+                continue
+            seen.add((item_type, item_id))
+            name = _strip_search_highlights(entry.get("title") or entry.get("name") or "", 120)
+            summary = _strip_search_highlights(entry.get("summary") or "", 200)
+            item = {"type": item_type, "id": item_id, "name": name or item_id}
+            if summary:
+                item["summary"] = summary
+            out.append(item)
+            if len(out) >= limit:
+                break
+        return {"status": "ok", "items": out}
+
+    def send_outbound(self, req):
+        chat = identifier(req.get("chat"))
+        user = identifier(req.get("user"))
+        if (not chat and not user) or (chat and user):
+            return {"status": "failed", "error": "Provide exactly one of chat or user"}
+        if not chat and user:
+            create_chat = getattr(self.client, "create_chat", None)
+            if not callable(create_chat):
+                return {"status": "failed", "error": "Opening DM chats by user ID is unavailable in this Larkx runtime"}
+            try:
+                chat = identifier(create_chat(user))
+            except Exception as error:
+                return {"status": "failed", "error": f"Could not open DM chat for user {user}: {error}"}
+            if not chat:
+                return {"status": "failed", "error": f"Could not resolve DM chat for user {user}"}
+
+        reply_to = identifier(req.get("replyTo"))
+        in_thread = bool(req.get("inThread"))
+        if in_thread and not reply_to:
+            return {"status": "failed", "error": "inThread requires replyTo"}
+        thread, root_id, parent_id = "", "", ""
+        if reply_to:
+            try:
+                target_raw = self.raw([reply_to]).get(reply_to)
+            except Exception as error:
+                return {"status": "failed", "error": f"Could not verify reply target {reply_to}: {error}"}
+            if not target_raw or not self.visible(target_raw, chat):
+                return {"status": "failed", "error": "Reply target message was not found in the specified chat"}
+            mode = target_raw.get("threadMessageType", 0)
+            existing_thread = identifier(target_raw.get("threadId"))
+            if mode in (2, "THREAD_REPLY_MESSAGE") and existing_thread:
+                thread = existing_thread
+                root_id = existing_thread
+                parent_id = reply_to
+            elif mode in (1, "THREAD_ROOT_MESSAGE"):
+                thread = reply_to
+                root_id = reply_to
+                parent_id = reply_to
+            elif in_thread:
+                thread = reply_to
+                root_id = reply_to
+                parent_id = reply_to
+            else:
+                root_id = identifier(target_raw.get("rootId")) or reply_to
+                parent_id = reply_to
+
+        mentions = _normalize_mentions(req.get("mentions"))
+        text, blocks, use_markdown = prepare_reply(req.get("text", ""), req.get("signature", ""))
+        if not text:
+            return {"status": "failed", "error": "Message text is empty"}
+
+        try:
+            if self.compose is None:  # Explicitly provided lark-twin environment.
+                payload = ({"kind": "markdown", "text": render_normalized_markdown(blocks)}
+                           if use_markdown else {"kind": "text", "text": text})
+                answer = self.client.send_message(payload, chat, root_id=root_id or None,
+                                                  parent_id=parent_id or None, in_thread=bool(thread), fallback=False)
+            else:
+                thread_chat = False
+                if thread:
+                    info = self.client.get_chat_info(chat)
+                    if not info or not (info.get("chatMode") or info.get("type")):
+                        return {"status": "failed", "error": "Could not inspect target chat mode"}
+                    thread_chat = self.decoders.is_thread_chat(info)
+                if use_markdown:
+                    answer = self._send_managed_markdown(chat, parent_id, root_id, thread, thread_chat, text, blocks, mentions=mentions)
+                else:
+                    answer = self._send_managed_text(chat, parent_id, root_id, thread, thread_chat, text, mentions=mentions)
+        except Exception as error:
+            status = getattr(getattr(error, "response", None), "status_code", 0)
+            if 400 <= status < 500:
+                return {"status": "failed", "error": str(error)}
+            return {"status": "unknown", "error": str(error)}
+
+        remote_id = identifier(answer)
+        if remote_id and self.archive is not None:
+            self.archive.record_sent(remote_id)
+        if remote_id:
+            return {"status": "ok", "remoteId": remote_id, "chat": chat}
+        return {"status": "unknown", "chat": chat}
 
     def handle(self, req):
         method = req["method"]
@@ -1597,6 +1930,12 @@ class Channel:
             if self.archive is not None:
                 self.archive.clear()
             return {"status": "ok"}
+        if method == "chats":
+            return self.list_chats(req.get("limit"))
+        if method == "search":
+            return self.search_entities(req.get("query"), req.get("limit"))
+        if method == "send":
+            return self.send_outbound(req)
         chat, message = identifier(req.get("chat")), identifier(req.get("message"))
         if not chat or not message:
             return {"status": "failed"}
@@ -1683,6 +2022,8 @@ def commands(channel):
                 "context": reads,
                 "configure_archive": reads,
                 "clear_archive": reads,
+                "chats": reads,
+                "search": reads,
                 "react": reactions,
             }.get(req.get("method"), sends)
             executor.submit(respond, req)

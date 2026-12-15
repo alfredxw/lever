@@ -329,19 +329,13 @@ export function summarizeAdvancedReply(
   reactionLabel?: string,
 ): string {
   const parts: string[] = [];
-  parts.push(
-    settings.signature.trim()
-      ? t(
-          builtinLarkx
-            ? "personal.advanced.hasSuffix"
-            : "personal.advanced.hasSignature",
-        )
-      : t(
-          builtinLarkx
-            ? "personal.advanced.noSuffix"
-            : "personal.advanced.noSignature",
-        ),
-  );
+  if (!builtinLarkx) {
+    parts.push(
+      settings.signature.trim()
+        ? t("personal.advanced.hasSignature")
+        : t("personal.advanced.noSignature"),
+    );
+  }
   if (supportsChannelModel) {
     parts.push(
       settings.prompt?.trim()

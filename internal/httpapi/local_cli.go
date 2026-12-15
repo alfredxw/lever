@@ -1691,6 +1691,64 @@ ORDER BY json_extract(c.data,'$.updatedAt') DESC, c.rowid DESC LIMIT ?4`, agentI
 		out, err := a.ReadResourceDocumentCLI(r.Context(), auth, input)
 		respond(w, out, err)
 	})
+	mux.HandleFunc("GET /larkx/status", func(w http.ResponseWriter, r *http.Request) {
+		auth, ok := requireAuthOrExec(w, r, "Larkx status requires a local operator or execution capability")
+		if !ok {
+			return
+		}
+		out, err := a.LarkxStatusCLI(r.Context(), auth)
+		respond(w, out, err)
+	})
+	mux.HandleFunc("GET /larkx/chats", func(w http.ResponseWriter, r *http.Request) {
+		auth, ok := requireAuthOrExec(w, r, "Listing Larkx chats requires a local operator or execution capability")
+		if !ok {
+			return
+		}
+		limit := 0
+		if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+			n, err := strconv.Atoi(raw)
+			if err != nil || n < 1 || n > 50 {
+				respond(w, nil, &app.Error{Status: http.StatusBadRequest, Message: "limit must be between 1 and 50"})
+				return
+			}
+			limit = n
+		}
+		out, err := a.LarkxChatsCLI(r.Context(), auth, limit)
+		respond(w, out, err)
+	})
+	mux.HandleFunc("GET /larkx/search", func(w http.ResponseWriter, r *http.Request) {
+		auth, ok := requireAuthOrExec(w, r, "Searching Larkx contacts and groups requires a local operator or execution capability")
+		if !ok {
+			return
+		}
+		limit := 0
+		if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+			n, err := strconv.Atoi(raw)
+			if err != nil || n < 1 || n > 50 {
+				respond(w, nil, &app.Error{Status: http.StatusBadRequest, Message: "limit must be between 1 and 50"})
+				return
+			}
+			limit = n
+		}
+		out, err := a.LarkxSearchCLI(r.Context(), auth, r.URL.Query().Get("q"), limit)
+		respond(w, out, err)
+	})
+	mux.HandleFunc("POST /larkx/send", func(w http.ResponseWriter, r *http.Request) {
+		auth, ok := requireAuthOrExec(w, r, "Sending Larkx messages requires a local operator or execution capability")
+		if !ok {
+			return
+		}
+		var input model.PersonalChannelSendInput
+		if err := readLimit(w, r, &input, 128<<10); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		if auth != "" {
+			_ = http.NewResponseController(w).SetReadDeadline(time.Time{})
+		}
+		out, err := a.LarkxSendCLI(r.Context(), auth, input)
+		respond(w, out, err)
+	})
 	mux.HandleFunc("POST /context/read", func(w http.ResponseWriter, r *http.Request) {
 		auth, ok := requireAuthOrExec(w, r, "Context reading requires a local operator or execution capability")
 		if !ok {

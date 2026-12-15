@@ -191,7 +191,8 @@ function normalizePayload(
   supportsReplyMode: boolean,
   supportsArchive: boolean,
 ): PersonalChannelPayload {
-  const { prompt, chatMode, replyMode, archive, ...rest } = settings;
+  const { prompt, chatMode, replyMode, sendSignature, archive, ...rest } =
+    settings;
   const resolvedReplyMode = effectiveChannelReplyMode({
     replyMode: replyMode ?? "",
     threadReply: !!rest.threadReply,
@@ -201,6 +202,7 @@ function normalizePayload(
       ? resolvedReplyMode === "thread"
       : !!rest.threadReply,
     signature: rest.signature ?? "",
+    ...(sendSignature !== undefined ? { sendSignature } : {}),
     contextLimit: rest.contextLimit || 0,
     reaction: (rest.reaction ?? "").trim(),
     chatIds: rest.chatIds ?? [],
@@ -1111,7 +1113,14 @@ function PersonalSettings({
         ["channel", pluginId],
         (current) =>
           current
-            ? { ...current, settings: { ...current.settings, ...sent } }
+            ? {
+                ...current,
+                settings: {
+                  ...current.settings,
+                  ...sent,
+                  sendSignature: sent.sendSignature,
+                },
+              }
             : current,
       );
       void refresh();
@@ -1205,6 +1214,13 @@ function PersonalSettings({
     value: settings.signature,
     onChange: (event: ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) =>
       set({ signature: event.target.value }, "debounced"),
+    onBlur: () => autoSave.flush(),
+  };
+  const sendSignatureField = {
+    id: key + "send-sign",
+    value: settings.sendSignature ?? "",
+    onChange: (event: ChangeEvent<HTMLTextAreaElement>) =>
+      set({ sendSignature: event.target.value }, "debounced"),
     onBlur: () => autoSave.flush(),
   };
   const validation = validateDraft(draft);
@@ -1632,30 +1648,77 @@ function PersonalSettings({
     </>
   );
 
-  const advancedReplyRows = (
-    <>
+  const messagingSuffixGroup = builtinLarkx ? (
+    <SettingsGroup title={t("personal.messagingAndSuffix")}>
       <SettingsRow
-        title={t(builtinLarkx ? "personal.replySuffix" : "personal.signature")}
-        description={builtinLarkx ? t("personal.replySuffixHint") : undefined}
+        title={t("personal.unifiedSuffix")}
+        description={t("personal.unifiedSuffixHint")}
         id={signatureField.id}
       >
-        {builtinLarkx ? (
+        <Textarea
+          {...signatureField}
+          aria-describedby={signatureField.id + "-description"}
+          placeholder={t("personal.unifiedSuffixEmptyPlaceholder")}
+          rows={2}
+          maxLength={4000}
+          className="w-full sm:w-72"
+        />
+      </SettingsRow>
+      <SettingsChoiceRow
+        title={t("personal.sendSuffix")}
+        description={
+          settings.sendSignature === undefined
+            ? t("personal.sendSuffixFollowsDefault", {
+                value: settings.signature.trim()
+                  ? t("personal.advanced.hasSuffix")
+                  : t("personal.advanced.noSuffix"),
+              })
+            : t("personal.sendSuffixCustomHint")
+        }
+        value={settings.sendSignature === undefined ? "inherit" : "custom"}
+        options={[
+          { value: "inherit", label: t("personal.sendSuffixInherit") },
+          { value: "custom", label: t("personal.routeCustom") },
+        ]}
+        onChange={(value) =>
+          set(
+            { sendSignature: value === "custom" ? "" : undefined },
+            "immediate",
+          )
+        }
+      />
+      {settings.sendSignature !== undefined && (
+        <SettingsRow
+          title={t("personal.sendSuffixCustomLabel")}
+          id={sendSignatureField.id}
+        >
           <Textarea
-            {...signatureField}
-            aria-describedby={signatureField.id + "-description"}
+            {...sendSignatureField}
+            placeholder={t("personal.sendSuffixEmptyPlaceholder")}
             rows={2}
             maxLength={4000}
             className="w-full sm:w-72"
           />
-        ) : (
+        </SettingsRow>
+      )}
+    </SettingsGroup>
+  ) : null;
+
+  const advancedReplyRows = (
+    <>
+      {!builtinLarkx && (
+        <SettingsRow
+          title={t("personal.signature")}
+          id={signatureField.id}
+        >
           <Input
             {...signatureField}
             placeholder="AI · {agent}"
             maxLength={120}
             onKeyDown={flushOnEnter}
           />
-        )}
-      </SettingsRow>
+        </SettingsRow>
+      )}
       {supportsChannelModel && (
         <SettingsRow
           title={t("personal.prompt")}
@@ -1925,6 +1988,8 @@ function PersonalSettings({
             )}
 
             {routesSection}
+
+            {messagingSuffixGroup}
 
             <SettingsGroup title={t("personal.replyAndScope")}>
               {supportsChatMode && (

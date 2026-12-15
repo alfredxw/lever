@@ -78,12 +78,13 @@ func allowedAgentCLIRoute(method, path string) bool {
 		return method == http.MethodGet || method == http.MethodPut
 	case "/context/find", "/context/read", "/context/reference",
 		"/resources/query", "/resources/read",
+		"/larkx/send",
 		"/memory/write", "/memory/review/utterances", "/memory/review/suggest",
 		"/issues/propose",
 		"/task/complete", "/transfer", "/run/ask", "/run/notify", "/run/silence",
 		"/messages", "/script/ask", "/script/notify", "/remote", "/remote/transfer":
 		return method == http.MethodPost
-	case "/resources", "/memory", "/transfer/nodes", "/providers", "/automation-runs", "/events", "/ports", "/nodes":
+	case "/resources", "/larkx/status", "/larkx/chats", "/larkx/search", "/memory", "/transfer/nodes", "/providers", "/automation-runs", "/events", "/ports", "/nodes":
 		return method == http.MethodGet
 	}
 	if rest, ok := strings.CutPrefix(path, "/watches/"); ok {

@@ -1390,6 +1390,21 @@ export const enUS = {
   "personal.replySuffix": "Reply suffix",
   "personal.replySuffixHint":
     "Use Markdown, URLs, or emoji. {agent} inserts the Agent name. Replies add a leading ——. Leave blank to omit the suffix.",
+  "personal.messagingAndSuffix": "Messaging & unified suffix",
+  "personal.unifiedSuffix": "Unified message suffix",
+  "personal.unifiedSuffixHint":
+    "Appended by default to all Larkx messages (/command replies and outbound sends). Supports Markdown, URLs, emoji, and {agent}. Adds a leading ——; leave blank to omit.",
+  "personal.unifiedSuffixEmptyPlaceholder":
+    "Leave blank to disable the default suffix",
+  "personal.sendSuffix": "Outbound send suffix",
+  "personal.sendSuffixInherit": "Follow unified suffix",
+  "personal.sendSuffixFollowsDefault":
+    "Follows unified suffix ({{value}}) · Agents & CLI can send via lever larkx send",
+  "personal.sendSuffixCustomHint":
+    "Applies only to messages sent via lever larkx send. Supports Markdown, URLs, emoji, and {agent}; leave blank to omit.",
+  "personal.sendSuffixCustomLabel": "Custom outbound suffix",
+  "personal.sendSuffixEmptyPlaceholder":
+    "Leave blank to omit the suffix on outbound sends",
   "personal.routeModel": "Channel model",
   "personal.inheritModel": "Follow Agent",
   "personal.overrideModel": "Choose model",
@@ -1500,7 +1515,7 @@ export const enUS = {
   "personal.onboard.title": "Connect your personal Feishu / Lark account",
   "personal.onboard.commandsTitle": "Invoke Agents with /commands in chat",
   "personal.onboard.commandsDesc":
-    "Send /review or /ai in any DM or group (only your own messages trigger) and get replies from your chosen Agent.",
+    "Send /review or /ai in any DM or group (only your own messages trigger), or let Agents send Feishu/Lark messages via lever larkx with a unified suffix.",
   "personal.onboard.messagesTitle": "Archive important messages for your Agents",
   "personal.onboard.messagesDesc":
     "Locally captures @mentions, DMs, and threads you join so you can @ reference them in chat, ask Agents to search, or run automations.",

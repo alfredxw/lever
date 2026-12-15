@@ -1,7 +1,9 @@
 package httpapi_test
 
 import (
+	"bytes"
 	"encoding/json"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,6 +11,7 @@ import (
 	"time"
 
 	"lever/internal/app"
+	"lever/internal/cli"
 	"lever/internal/model"
 	"lever/internal/plugin/builtin/larkx"
 	"lever/internal/store"
@@ -45,7 +48,7 @@ func TestBuiltinLarkxStartsSignedOut(t *testing.T) {
 	url := "/plugins/" + p.ID
 	var view model.PersonalChannelView
 	f.request("GET", url+"/channel", nil, 200, &view)
-	if view.Settings.Signature != "[Lever](https://github.com/alfredxw/lever)" {
+	if view.Settings.Signature != "[Lever](https://alfredxw.github.io/lever/)" {
 		t.Fatalf("unexpected default reply suffix %q", view.Settings.Signature)
 	}
 	if larkx.Supported() {
@@ -80,10 +83,13 @@ func TestBuiltinLarkxStartsSignedOut(t *testing.T) {
 }
 
 func TestBuiltinLarkxReplySuffixUpgrade(t *testing.T) {
-	for _, tc := range []struct{ name, saved, want string }{
-		{"stock", "AI · {agent}", larkx.DefaultSignature},
-		{"custom", "☕ {agent}", "☕ {agent}"},
-		{"disabled", "", ""},
+	for _, tc := range []struct{ name, fromVersion, saved, want string }{
+		{"0.2.0-stock", "0.2.0", "AI · {agent}", larkx.DefaultSignature},
+		{"0.2.0-legacy-github", "0.2.0", larkx.LegacyDefaultSignature, larkx.DefaultSignature},
+		{"0.4.0-legacy-github", "0.4.0", larkx.LegacyDefaultSignature, larkx.DefaultSignature},
+		{"0.4.0-explicit-ai", "0.4.0", "AI · {agent}", "AI · {agent}"},
+		{"0.4.0-custom", "0.4.0", "☕ {agent}", "☕ {agent}"},
+		{"0.4.0-disabled", "0.4.0", "", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newUnconfiguredFixture(t)
@@ -93,7 +99,7 @@ func TestBuiltinLarkxReplySuffixUpgrade(t *testing.T) {
 			f.request("GET", path, nil, 200, &view)
 			view.Settings.Signature = tc.saved
 			f.request("PUT", path, view.Settings, 200, nil)
-			if _, err := f.a.Store.DB.Exec(`UPDATE plugins SET data=json_set(data,'$.manifest.version','0.2.0') WHERE id=?`, p.ID); err != nil {
+			if _, err := f.a.Store.DB.Exec(`UPDATE plugins SET data=json_set(data,'$.manifest.version',?) WHERE id=?`, tc.fromVersion, p.ID); err != nil {
 				t.Fatal(err)
 			}
 			restartProviderFixture(t, f)
@@ -101,7 +107,7 @@ func TestBuiltinLarkxReplySuffixUpgrade(t *testing.T) {
 			if view.Settings.Signature != tc.want {
 				t.Fatalf("upgraded suffix = %q, want %q", view.Settings.Signature, tc.want)
 			}
-			if tc.name == "stock" {
+			if tc.want == larkx.DefaultSignature && tc.saved != larkx.DefaultSignature {
 				// The old signature remains a valid explicit choice after the upgrade.
 				view.Settings.Signature = tc.saved
 				f.request("PUT", path, view.Settings, 200, nil)
@@ -131,6 +137,28 @@ func TestBuiltinLarkxSavesMarkdownSuffix(t *testing.T) {
 	for _, suffix := range []string{strings.Repeat("🌍", 4001), "bad\x00suffix"} {
 		view.Settings.Signature = suffix
 		f.request("PUT", path, view.Settings, 400, nil)
+	}
+
+	// Outbound sendSignature: nil inherits global Signature, "" disables, custom overrides.
+	view.Settings.Signature = larkx.DefaultSignature
+	for _, custom := range []string{"[官网](https://alfredxw.github.io/lever/) · {agent}", ""} {
+		v := custom
+		view.Settings.SendSignature = &v
+		f.request("PUT", path, view.Settings, 200, nil)
+		f.request("GET", path, nil, 200, &view)
+		if view.Settings.SendSignature == nil || *view.Settings.SendSignature != custom {
+			t.Fatalf("sendSignature = %v, want %q", view.Settings.SendSignature, custom)
+		}
+	}
+	badSend := "bad\x00send"
+	view.Settings.SendSignature = &badSend
+	f.request("PUT", path, view.Settings, 400, nil)
+
+	view.Settings.SendSignature = nil
+	f.request("PUT", path, view.Settings, 200, nil)
+	f.request("GET", path, nil, 200, &view)
+	if view.Settings.SendSignature != nil {
+		t.Fatalf("expected nil sendSignature when inheriting unified suffix, got %q", *view.Settings.SendSignature)
 	}
 }
 
@@ -233,5 +261,420 @@ done
 			time.Sleep(20 * time.Millisecond)
 		}
 		t.Fatalf("bundled adapter did not reply from the old account: %+v", view)
+	}
+}
+
+func TestBuiltinLarkxOutboundCLIAndSuffix(t *testing.T) {
+	if !larkx.Supported() {
+		t.Skip("Larkx runtime not supported on this platform")
+	}
+	// Clear ambient agent execution env vars when tests run inside a Lever session.
+	t.Setenv("LEVER_AGENT_URL", "")
+	t.Setenv("LEVER_EXECUTION_TOKEN", "")
+
+	f := newUnconfiguredFixture(t)
+	f.startLocalCLI()
+	p := builtinLarkx(t, f)
+
+	// Unauthenticated /agent-cli/larkx/status must reject with 401.
+	res, err := http.Get(f.s.URL + "/agent-cli/larkx/status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = res.Body.Close()
+	if res.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated /agent-cli/larkx/status, got %d", res.StatusCode)
+	}
+
+	runCLI := func(stdin string, args ...string) (string, error) {
+		var out, errOut bytes.Buffer
+		ok, err := cli.RunWithInput(args, f.a.Store.Dir, strings.NewReader(stdin), &out, &errOut)
+		if !ok {
+			t.Fatalf("cli did not handle args %v", args)
+		}
+		return out.String(), err
+	}
+
+	// Signed-out status reports default homepage suffix and ready=false.
+	rawStatus, err := runCLI("", "larkx", "status")
+	if err != nil {
+		t.Fatalf("larkx status failed: %v", err)
+	}
+	var status model.LarkxStatusView
+	if err := json.Unmarshal([]byte(rawStatus), &status); err != nil {
+		t.Fatal(err)
+	}
+	if status.Ready || status.State != "signedOut" || status.DefaultSignature != larkx.DefaultSignature ||
+		status.SendSignature != larkx.DefaultSignature || status.SendSignatureCustom {
+		t.Fatalf("unexpected signed-out status: %+v", status)
+	}
+	if _, err := runCLI("", "larkx", "send", "--chat", "66", "--text", "hi"); err == nil {
+		t.Fatal("expected send to fail while signed out")
+	}
+
+	// Bring built-in Larkx online with a fake bridge script that records send requests.
+	session := app.ID()
+	home := filepath.Join(f.a.Store.Dir, "personal-channels", p.ID, session)
+	if err := os.MkdirAll(home, 0700); err != nil {
+		t.Fatal(err)
+	}
+	sendLog := filepath.Join(home, "sent.jsonl")
+	cfg := map[string]any{
+		"Region":    "feishu",
+		"Account":   "123",
+		"Session":   session,
+		"Listening": true,
+		"signature": larkx.DefaultSignature,
+		"routes":    []model.PersonalChannelRoute{},
+		"chatIds":   []string{},
+	}
+	if _, err := f.a.Store.DB.Exec("INSERT OR REPLACE INTO channel_connections(kind,data) VALUES(?,?)", p.ID, store.JSON(cfg)); err != nil {
+		t.Fatal(err)
+	}
+	python := filepath.Join(t.TempDir(), "python")
+	script := `#!/bin/sh
+set -eu
+printf '{"event":"online","account":"123","region":"feishu"}\n'
+while IFS= read -r request; do
+  id=$(printf '%s' "$request" | sed 's/.*"id":"\([^"]*\)".*/\1/')
+  case "$request" in
+    *'"method":"chats"'*)
+      printf '{"id":"%s","status":"ok","chats":[{"chatId":"66","name":"研发群","chatType":"group","updatedAt":1700000000}]}\n' "$id"
+      ;;
+    *'"method":"search"'*)
+      printf '{"id":"%s","status":"ok","items":[{"type":"user","id":"88","name":"Alice","summary":"Platform"}]}\n' "$id"
+      ;;
+    *'"method":"send"'*)
+      printf '%s\n' "$request" >> "$LEVER_CHANNEL_HOME/sent.jsonl"
+      case "$request" in
+        *'TRIGGER_UNKNOWN'*)
+          printf '{"id":"%s","status":"unknown","chat":"66"}\n' "$id"
+          ;;
+        *'"user":"88"'*)
+          printf '{"id":"%s","status":"ok","remoteId":"902","chat":"8800"}\n' "$id"
+          ;;
+        *)
+          printf '{"id":"%s","status":"ok","remoteId":"901","chat":"66"}\n' "$id"
+          ;;
+      esac
+      ;;
+    *)
+      printf '{"id":"%s","status":"ok"}\n' "$id"
+      ;;
+  esac
+done
+`
+	if err := os.WriteFile(python, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LEVER_LARKX_PYTHON", python)
+	restartProviderFixture(t, f)
+	f.startLocalCLI()
+
+	// Wait for worker to report online.
+	for deadline := time.Now().Add(8 * time.Second); ; {
+		raw, err := runCLI("", "larkx", "status")
+		if err == nil && json.Unmarshal([]byte(raw), &status) == nil && status.Ready {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("larkx worker did not come online: %+v err=%v", status, err)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	// List chats and search contacts/groups.
+	rawChats, err := runCLI("", "larkx", "chats", "--limit", "10")
+	if err != nil {
+		t.Fatalf("larkx chats failed: %v", err)
+	}
+	var chats []model.PersonalChannelChatItem
+	if err := json.Unmarshal([]byte(rawChats), &chats); err != nil || len(chats) != 1 || chats[0].ChatID != "66" || chats[0].Name != "研发群" {
+		t.Fatalf("unexpected chats output: %s err=%v", rawChats, err)
+	}
+
+	for _, searchArgs := range [][]string{{"larkx", "search", "--q", "Alice"}, {"larkx", "search", "Alice"}} {
+		rawSearch, err := runCLI("", searchArgs...)
+		if err != nil {
+			t.Fatalf("larkx search %v failed: %v", searchArgs, err)
+		}
+		var items []model.PersonalChannelSearchItem
+		if err := json.Unmarshal([]byte(rawSearch), &items); err != nil || len(items) != 1 || items[0].ID != "88" || items[0].Type != "user" {
+			t.Fatalf("unexpected search output: %s err=%v", rawSearch, err)
+		}
+	}
+
+	// 1. Send with unified default suffix (homepage URL) + reply-to + in-thread + mention.
+	rawSent, err := runCLI("", "larkx", "send", "--chat", "66", "--text", "Hello **world**", "--reply-to", "50", "--in-thread", "--mention", "99:Alice")
+	if err != nil {
+		t.Fatalf("larkx send failed: %v", err)
+	}
+	var sent model.PersonalChannelSendResult
+	if err := json.Unmarshal([]byte(rawSent), &sent); err != nil {
+		t.Fatal(err)
+	}
+	if sent.Status != "sent" || sent.ChatID != "66" || sent.MessageID != "901" || sent.Signature != larkx.DefaultSignature {
+		t.Fatalf("unexpected send result: %+v", sent)
+	}
+
+	// 2. Update unified signature with {agent} placeholder and send DM by --user via stdin.
+	var view model.PersonalChannelView
+	channelPath := "/plugins/" + p.ID + "/channel"
+	f.request("GET", channelPath, nil, 200, &view)
+	view.Settings.Signature = "[Lever](https://alfredxw.github.io/lever/) · {agent}"
+	f.request("PUT", channelPath, view.Settings, 200, nil)
+
+	rawSent, err = runCLI("DM via stdin", "larkx", "send", "--user", "88", "--text", "-")
+	if err != nil {
+		t.Fatalf("larkx send --user failed: %v", err)
+	}
+	sent = model.PersonalChannelSendResult{}
+	if err := json.Unmarshal([]byte(rawSent), &sent); err != nil {
+		t.Fatal(err)
+	}
+	if sent.ChatID != "8800" || sent.MessageID != "902" || sent.Signature != "[Lever](https://alfredxw.github.io/lever/) · Lever" {
+		t.Fatalf("unexpected DM send result: %+v", sent)
+	}
+
+	// 3. Configure independent empty sendSignature ("") to disable suffix on outbound sends only.
+	empty := ""
+	view.Settings.SendSignature = &empty
+	f.request("PUT", channelPath, view.Settings, 200, nil)
+
+	rawStatus, err = runCLI("", "larkx", "status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	status = model.LarkxStatusView{}
+	if err := json.Unmarshal([]byte(rawStatus), &status); err != nil {
+		t.Fatal(err)
+	}
+	if !status.SendSignatureCustom || status.SendSignature != "" || status.DefaultSignature != view.Settings.Signature {
+		t.Fatalf("unexpected custom empty sendSignature status: %+v", status)
+	}
+	rawSent, err = runCLI("", "larkx", "send", "--chat", "66", "--text", "No suffix")
+	if err != nil {
+		t.Fatalf("larkx send with empty sendSignature failed: %v", err)
+	}
+	sent = model.PersonalChannelSendResult{}
+	if err := json.Unmarshal([]byte(rawSent), &sent); err != nil {
+		t.Fatal(err)
+	}
+	if sent.Signature != "" {
+		t.Fatalf("expected empty signature, got %q", sent.Signature)
+	}
+
+	// 4. Configure independent custom sendSignature.
+	customOut := "[主页](https://alfredxw.github.io/lever/) · {agent}"
+	view.Settings.SendSignature = &customOut
+	f.request("PUT", channelPath, view.Settings, 200, nil)
+	rawSent, err = runCLI("", "larkx", "send", "--chat", "66", "--text", "Custom suffix")
+	if err != nil {
+		t.Fatalf("larkx send with custom sendSignature failed: %v", err)
+	}
+	sent = model.PersonalChannelSendResult{}
+	if err := json.Unmarshal([]byte(rawSent), &sent); err != nil {
+		t.Fatal(err)
+	}
+	if sent.Signature != "[主页](https://alfredxw.github.io/lever/) · Lever" {
+		t.Fatalf("unexpected custom outbound signature: %+v", sent)
+	}
+
+	// 5. Verify recorded bridge payloads.
+	data, err := os.ReadFile(sendLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) != 4 {
+		t.Fatalf("expected 4 send requests, got %d: %s", len(lines), string(data))
+	}
+	var firstReq struct {
+		Method    string                         `json:"method"`
+		Chat      string                         `json:"chat"`
+		ReplyTo   string                         `json:"replyTo"`
+		InThread  bool                           `json:"inThread"`
+		Text      string                         `json:"text"`
+		Signature string                         `json:"signature"`
+		Mentions  []model.PersonalChannelMention `json:"mentions"`
+	}
+	if err := json.Unmarshal([]byte(lines[0]), &firstReq); err != nil {
+		t.Fatal(err)
+	}
+	if firstReq.Method != "send" || firstReq.Chat != "66" || firstReq.ReplyTo != "50" || !firstReq.InThread ||
+		firstReq.Signature != larkx.DefaultSignature || len(firstReq.Mentions) != 1 || firstReq.Mentions[0].UserID != "99" || firstReq.Mentions[0].Name != "Alice" {
+		t.Fatalf("unexpected first bridge send payload: %+v", firstReq)
+	}
+
+	// 6. Ambiguous delivery status must return error and warn not to blindly retry.
+	if _, err := runCLI("", "larkx", "send", "--chat", "66", "--text", "TRIGGER_UNKNOWN"); err == nil || !strings.Contains(err.Error(), "unconfirmed") {
+		t.Fatalf("expected unconfirmed delivery error, got %v", err)
+	}
+
+	// 7. Invalid CLI combinations are rejected locally before touching the bridge.
+	if _, err := runCLI("", "larkx", "send", "--chat", "66", "--user", "88", "--text", "conflict"); err == nil {
+		t.Fatal("expected error when both --chat and --user are passed")
+	}
+	if _, err := runCLI("", "larkx", "send", "--chat", "66", "--mention", "badformat", "--text", "hi"); err == nil {
+		t.Fatal("expected error for malformed --mention")
+	}
+}
+
+func TestBuiltinLarkxAgentCLIApprovalAndAgentSubstitution(t *testing.T) {
+	if !larkx.Supported() {
+		t.Skip("Larkx runtime not supported on this platform")
+	}
+	t.Setenv("LEVER_AGENT_URL", "")
+	t.Setenv("LEVER_EXECUTION_TOKEN", "")
+
+	f := newFixture(t)
+	p := builtinLarkx(t, f)
+
+	// Configure a fake online Larkx bridge and unified suffix with {agent}.
+	session := app.ID()
+	home := filepath.Join(f.a.Store.Dir, "personal-channels", p.ID, session)
+	if err := os.MkdirAll(home, 0700); err != nil {
+		t.Fatal(err)
+	}
+	sendLog := filepath.Join(home, "agent-sent.jsonl")
+	cfg := map[string]any{
+		"Region":    "feishu",
+		"Account":   "123",
+		"Session":   session,
+		"Listening": true,
+		"signature": "[Lever](https://alfredxw.github.io/lever/) · {agent}",
+		"routes":    []model.PersonalChannelRoute{},
+		"chatIds":   []string{},
+	}
+	if _, err := f.a.Store.DB.Exec("INSERT OR REPLACE INTO channel_connections(kind,data) VALUES(?,?)", p.ID, store.JSON(cfg)); err != nil {
+		t.Fatal(err)
+	}
+	python := filepath.Join(t.TempDir(), "python")
+	script := `#!/bin/sh
+set -eu
+printf '{"event":"online","account":"123","region":"feishu"}\n'
+while IFS= read -r request; do
+  id=$(printf '%s' "$request" | sed 's/.*"id":"\([^"]*\)".*/\1/')
+  case "$request" in
+    *'"method":"send"'*)
+      printf '%s\n' "$request" >> "$LEVER_CHANNEL_HOME/agent-sent.jsonl"
+      printf '{"id":"%s","status":"ok","remoteId":"910","chat":"66"}\n' "$id"
+      ;;
+    *)
+      printf '{"id":"%s","status":"ok"}\n' "$id"
+      ;;
+  esac
+done
+`
+	if err := os.WriteFile(python, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LEVER_LARKX_PYTHON", python)
+	restartProviderFixture(t, f)
+
+	// Wait for Larkx online.
+	for deadline := time.Now().Add(8 * time.Second); ; {
+		var view model.PersonalChannelView
+		f.request("GET", "/plugins/"+p.ID+"/channel", nil, 200, &view)
+		if view.State == "online" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("larkx did not come online: %+v", view)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	// Start an interactive Pi agent (accept_edits -> prompts for approval on CLI writes).
+	agent := f.agent("pi")
+	agent.Name = "ReleaseBot"
+	f.request("PUT", "/agents/"+agent.ID, agent, 200, &agent)
+	chat := f.chat(agent)
+	active := f.wait(f.send(chat.ID, "topic", "", "[pi-question]").ID, "waiting_user")
+	t.Cleanup(func() {
+		f.request("POST", "/runs/"+active.ID+"/stop", nil, 200, nil)
+	})
+	rawToken, err := os.ReadFile(filepath.Join(f.root, "pi-execution-token"))
+	token := strings.TrimSpace(string(rawToken))
+	if err != nil || token == "" {
+		t.Fatalf("Pi runtime did not receive execution token: %v", err)
+	}
+	t.Setenv("LEVER_AGENT_URL", f.s.URL+"/agent-cli")
+	t.Setenv("LEVER_EXECUTION_TOKEN", token)
+
+	runExec := func(args ...string) (string, error) {
+		var stdout, stderr bytes.Buffer
+		handled, err := cli.RunWithInput(args, f.a.Store.Dir, strings.NewReader(""), &stdout, &stderr)
+		if !handled {
+			t.Fatalf("CLI did not handle %v", args)
+		}
+		return stdout.String(), err
+	}
+
+	waitApproval := func() model.Request {
+		t.Helper()
+		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
+			var ov model.Overview
+			f.request("GET", "/overview", nil, 200, &ov)
+			for _, r := range ov.Requests {
+				if r.RunID == active.ID && r.Status == "pending" && r.Kind == "approval" {
+					return r
+				}
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Fatal("expected pending approval card for Agent larkx send")
+		return model.Request{}
+	}
+
+	// 1. Read-only `lever larkx status` succeeds immediately with no prompt.
+	rawStatus, err := runExec("larkx", "status")
+	if err != nil || !strings.Contains(rawStatus, `"ready":true`) {
+		t.Fatalf("agent larkx status failed: %v %s", err, rawStatus)
+	}
+
+	// 2. Denied send does not touch the bridge.
+	denyCh := make(chan error, 1)
+	go func() {
+		_, err := runExec("larkx", "send", "--chat", "66", "--text", "Should be denied")
+		denyCh <- err
+	}()
+	req := waitApproval()
+	if req.Title != "Send Feishu/Lark message via Larkx" || !strings.Contains(req.Detail, "Should be denied") || !strings.Contains(req.Detail, "ReleaseBot") {
+		t.Fatalf("unexpected approval card: %+v", req)
+	}
+	f.request("POST", "/requests/"+req.ID+"/answer", model.Answer{Allow: false, OptionID: "deny"}, 200, nil)
+	if err := <-denyCh; err == nil {
+		t.Fatal("expected denied larkx send to return error")
+	}
+	if _, err := os.Stat(sendLog); !os.IsNotExist(err) {
+		t.Fatal("denied send must not deliver to bridge")
+	}
+
+	// 3. Approved send delivers with {agent} replaced by "ReleaseBot".
+	allowCh := make(chan struct {
+		out string
+		err error
+	}, 1)
+	go func() {
+		out, err := runExec("larkx", "send", "--chat", "66", "--text", "Release ready")
+		allowCh <- struct {
+			out string
+			err error
+		}{out, err}
+	}()
+	req = waitApproval()
+	f.request("POST", "/requests/"+req.ID+"/answer", model.Answer{Allow: true, OptionID: "allow_once"}, 200, nil)
+	got := <-allowCh
+	if got.err != nil {
+		t.Fatalf("approved larkx send failed: %v", got.err)
+	}
+	var sent model.PersonalChannelSendResult
+	if err := json.Unmarshal([]byte(got.out), &sent); err != nil {
+		t.Fatal(err)
+	}
+	wantSig := "[Lever](https://alfredxw.github.io/lever/) · ReleaseBot"
+	if sent.Status != "sent" || sent.MessageID != "910" || sent.Signature != wantSig {
+		t.Fatalf("unexpected approved agent send result: %+v", sent)
 	}
 }

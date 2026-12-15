@@ -488,7 +488,7 @@ test("builtin Larkx organizes slash commands first, live message listening secon
         enabled: true,
       },
     ],
-    signature: "[Lever](https://github.com/alfredxw/lever)",
+    signature: "[Lever](https://alfredxw.github.io/lever/)",
     reaction: "OnIt",
     chatMode: "single",
     replyMode: "thread",
@@ -761,7 +761,7 @@ test("builtin Larkx organizes slash commands first, live message listening secon
   await expect(tabs.nth(1)).toHaveAttribute("aria-selected", "false");
   await expect(tabs.nth(2)).toContainText("插件包与能力");
 
-  // Tab 1 (指令唤起): compact receipt, routes, merged reply & scope, collapsed advanced settings
+  // Tab 1 (指令唤起): compact receipt, routes, unified messaging suffix, merged reply & scope, collapsed advanced settings
   const lastReceipt = page.getByRole("region", { name: "最近受理" });
   await expect(lastReceipt).toContainText("研发群");
   await expect(lastReceipt).toContainText("处理中 · 飞书已确认");
@@ -775,6 +775,41 @@ test("builtin Larkx organizes slash commands first, live message listening secon
   });
   await expect(larkxOverridesBtn).toHaveAttribute("aria-expanded", "false");
   await expect(larkxOverridesBtn).toContainText("全部跟随全局");
+
+  // Unified messaging suffix & outbound send suffix override are directly visible without opening advanced settings
+  const suffixRegion = page.getByRole("region", { name: "发消息与统一后缀" });
+  await expect(suffixRegion).toBeVisible();
+  const unifiedSuffixInput = suffixRegion.getByLabel("统一发消息后缀", {
+    exact: true,
+  });
+  await expect(unifiedSuffixInput).toHaveValue(
+    "[Lever](https://alfredxw.github.io/lever/)",
+  );
+  const sendSuffixGroup = suffixRegion.locator(
+    '[data-slot="toggle-group"][data-variant="segmented"]',
+  );
+  await expect(
+    sendSuffixGroup.getByRole("radio", { name: "跟随统一后缀" }),
+  ).toHaveAttribute("data-state", "on");
+  await sendSuffixGroup.getByRole("radio", { name: "单独指定" }).click();
+  const customSendSuffixInput = suffixRegion.getByLabel("自定义主动发消息后缀", {
+    exact: true,
+  });
+  await expect(customSendSuffixInput).toBeVisible();
+  await expect
+    .poll(() => channelSettings.sendSignature)
+    .toBe("");
+  await customSendSuffixInput.fill("[官网](https://alfredxw.github.io/lever/)");
+  await customSendSuffixInput.blur();
+  await expect
+    .poll(() => channelSettings.sendSignature)
+    .toBe("[官网](https://alfredxw.github.io/lever/)");
+  await sendSuffixGroup.getByRole("radio", { name: "跟随统一后缀" }).click();
+  await expect(customSendSuffixInput).toHaveCount(0);
+  await expect
+    .poll(() => "sendSignature" in channelSettings)
+    .toBe(false);
+
   await expect(page.getByText("回复方式与生效范围")).toBeVisible();
   // Verify segmented ToggleGroup uses concentric radii, symmetric inset, and pure-CSS active state.
   const replyModeGroup = page

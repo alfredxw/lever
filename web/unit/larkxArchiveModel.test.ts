@@ -238,9 +238,13 @@ test("summarizeArchiveRules and summarizeAdvancedReply produce concise summaries
     contextLimit: 20,
   };
   const replyText = summarizeAdvancedReply(settings, true, true, mockT);
-  assert.ok(replyText.includes("personal.advanced.hasSuffix"));
+  assert.ok(!replyText.includes("personal.advanced.hasSuffix"));
   assert.ok(replyText.includes("personal.advanced.hasPrompt"));
   assert.ok(replyText.includes('personal.advanced.contextRecent:{"count":20}'));
+
+  const genericReplyText = summarizeAdvancedReply(settings, false, true, mockT);
+  assert.ok(genericReplyText.includes("personal.advanced.hasSignature"));
+  assert.ok(genericReplyText.includes("personal.advanced.hasPrompt"));
 });
 
 test("effectiveChannelReplyMode and summarizeRouteOverrides handle defaults and overrides", () => {

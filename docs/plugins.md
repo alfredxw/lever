@@ -191,7 +191,7 @@ Lark Bot 接收绑定用户的私聊文本，沿用 Agent 的运行权限和队�
 
 扫码后，在 **指令与 Agent** 中为 Agent 添加指令，例如 `/ai`。你在私聊、群聊或话题中发送 `/ai 总结这段讨论`，Agent 就会以你的账号回到原会话作答。只有本人发送的实时指令会触发。暂停监听保留登录状态，退出账号会清除本次登录凭据。
 
-在 **回复与上下文 → 回复后缀** 中可填写文本、emoji、Markdown 或网址，留空即可关闭。默认后缀显示为 —— [Lever](https://github.com/alfredxw/lever)。
+在 **发消息与统一后缀 → 统一发消息后缀** 中可填写文本、emoji、Markdown 或网址，留空即可关闭。默认后缀显示为 —— [Lever](https://alfredxw.github.io/lever/)，对所有 `/指令` 回复与主动发消息统一生效；单条指令与主动发消息均可按需单独覆写或关闭。连接后也可在终端或 Agent 中通过 `lever larkx status|chats|search|send` 查询会话并主动发送飞书/Lark 消息。
 
 已安装旧版 `inhouse.larkx` 的用户会沿用原安装 ID、登录、指令、聊天和启停状态，后续适配器随 Lever 更新。原先使用插件目录中自建 `.venv` 的用户可通过 `LEVER_LARKX_PYTHON` 指定该环境的 Python。
 

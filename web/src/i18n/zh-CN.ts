@@ -1339,6 +1339,19 @@ export const zhCN: Record<keyof typeof enUS, string> = {
   "personal.replySuffix": "回复后缀",
   "personal.replySuffixHint":
     "支持 Markdown、网址和 emoji，{agent} 会替换为 Agent 名称。发送时自动加上「——」，留空即可关闭。",
+  "personal.messagingAndSuffix": "发消息与统一后缀",
+  "personal.unifiedSuffix": "统一发消息后缀",
+  "personal.unifiedSuffixHint":
+    "所有通过 Larkx 发出的消息（/指令回复与 Agent 主动发消息）默认附带此后缀。支持 Markdown、网址和 emoji，{agent} 替换为 Agent 名称；发送时自动加上「——」，留空即可关闭。",
+  "personal.unifiedSuffixEmptyPlaceholder": "留空即关闭统一后缀",
+  "personal.sendSuffix": "主动发消息后缀",
+  "personal.sendSuffixInherit": "跟随统一后缀",
+  "personal.sendSuffixFollowsDefault":
+    "当前跟随统一后缀（{{value}}）· Agent 或终端可通过 lever larkx send 主动发消息",
+  "personal.sendSuffixCustomHint":
+    "仅作用于通过 lever larkx send 主动发出的消息；支持 Markdown、网址和 emoji，留空即关闭。",
+  "personal.sendSuffixCustomLabel": "自定义主动发消息后缀",
+  "personal.sendSuffixEmptyPlaceholder": "留空即关闭主动发消息的后缀",
   "personal.routeModel": "渠道模型",
   "personal.inheritModel": "跟随 Agent",
   "personal.overrideModel": "指定模型",
@@ -1442,7 +1455,7 @@ export const zhCN: Record<keyof typeof enUS, string> = {
   "personal.onboard.title": "连接你的飞书个人号，解锁两项能力",
   "personal.onboard.commandsTitle": "在飞书发 /指令 随时唤起 Agent",
   "personal.onboard.commandsDesc":
-    "在任意私聊或群聊发送 /审查、/总结 等指令（仅本人可触发），由指定 Agent 处理并以个人号回复。",
+    "在任意私聊或群聊发送 /审查、/总结 等指令（仅本人可触发），也支持让 Agent 通过 lever larkx 主动发飞书消息并附带统一后缀。",
   "personal.onboard.messagesTitle": "收集重要消息，让 Agent 帮你想起",
   "personal.onboard.messagesDesc":
     "仅在本机安全记录 @我、单聊与你参与的话题，可在聊天 @ 引用、让 Agent 随时翻查，或自动整理待办与跟进。",

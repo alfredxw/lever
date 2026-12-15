@@ -39,6 +39,7 @@ var UsageText = workspaceHelp(`Usage: lever [server flags]
        lever context find|read|ref [flags]
        lever memory read|append|replace|utterances|suggest [flags]
        lever resources list|query|read [flags]
+       lever larkx status|chats|search|send [flags]
        lever task complete [flags]
        lever transfer list|send|fetch [flags]
        lever automations list|get|create|update|enable|disable|archive|run|history|emit|import-codex [flags]
@@ -90,6 +91,8 @@ func RunWithInput(args []string, dataDir string, in io.Reader, out, errOut io.Wr
 		return true, runMemory(args[1:], dataDir, in, out, errOut)
 	case "resources":
 		return true, runPluginResources(args[1:], dataDir, in, out, errOut)
+	case "larkx":
+		return true, runLarkx(args[1:], dataDir, in, out, errOut)
 	case "task":
 		return true, runTask(args[1:], dataDir, out, errOut)
 	case "transfer":

@@ -43,10 +43,15 @@ type personalRequest struct {
 	Method             string                                `json:"method"`
 	Message            string                                `json:"message,omitempty"`
 	Chat               string                                `json:"chat,omitempty"`
+	User               string                                `json:"user,omitempty"`
 	Thread             string                                `json:"thread,omitempty"`
+	ReplyTo            string                                `json:"replyTo,omitempty"`
+	InThread           bool                                  `json:"inThread,omitempty"`
 	Reaction           string                                `json:"reaction,omitempty"`
 	Text               string                                `json:"text,omitempty"`
 	Signature          string                                `json:"signature,omitempty"`
+	Mentions           []model.PersonalChannelMention        `json:"mentions,omitempty"`
+	Query              string                                `json:"query,omitempty"`
 	NoQuote            bool                                  `json:"noQuote,omitempty"`
 	Limit              int                                   `json:"limit,omitempty"`
 	IncludeThreadMedia bool                                  `json:"includeThreadMedia,omitempty"`
@@ -59,8 +64,10 @@ type personalAttachment struct {
 }
 
 type personalResponse struct {
-	ID, Status, Text, RemoteID string
-	Attachments                []personalAttachment
+	ID, Status, Text, RemoteID, Chat, Error string
+	Attachments                             []personalAttachment
+	Chats                                   []model.PersonalChannelChatItem
+	Items                                   []model.PersonalChannelSearchItem
 }
 
 type personalEvent struct {
