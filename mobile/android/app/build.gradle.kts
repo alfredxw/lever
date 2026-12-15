@@ -15,8 +15,8 @@ android {
         applicationId = "app.lever.mobile"
         minSdk = 26
         targetSdk = 36
-        versionCode = (prop("leverVersionCode") ?: "500").toInt()
-        versionName = prop("leverVersionName") ?: "0.5.0"
+        versionCode = (prop("leverVersionCode") ?: "600").toInt()
+        versionName = prop("leverVersionName") ?: "0.6.0"
 
         ndk {
             val abis = (prop("leverAbis") ?: "arm64-v8a").split(",").map { it.trim() }.filter { it.isNotEmpty() }

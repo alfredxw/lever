@@ -36,7 +36,7 @@ def resolve_marketing_version() -> str:
         if pkg_json.exists():
             raw = str(json.loads(pkg_json.read_text(encoding="utf-8")).get("version", "")).strip()
     if not raw:
-        raw = "0.5.0"
+        raw = "0.6.0"
     version = raw.split("-", 1)[0].strip()
     if not re.fullmatch(r"\d+(?:\.\d+){0,2}", version):
         raise ValueError(f"invalid iOS MARKETING_VERSION: {raw!r}")

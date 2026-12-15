@@ -1024,7 +1024,7 @@ func demoNodeDescriptor() p.NodeDescriptor {
 		NodeID:                demoNodeID,
 		Name:                  demoHostName,
 		Platform:              "darwin",
-		LeverVersion:          "0.5.0",
+		LeverVersion:          "0.6.0",
 		ProtocolVersion:       p.Version,
 		MinCompatibleProtocol: p.Version,
 		Features:              demoFeatures(),

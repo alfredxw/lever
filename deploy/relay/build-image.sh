@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-version=${1:-0.5.0}
+version=${1:-0.6.0}
 root=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$root"
 arch=${RELAY_ARCH:-$(go env GOARCH)}

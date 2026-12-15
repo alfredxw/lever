@@ -19,7 +19,7 @@
         CURRENT_PROJECT_VERSION = 1;
         DEVELOPMENT_TEAM = "";
         IPHONEOS_DEPLOYMENT_TARGET = 18.0;
-        MARKETING_VERSION = 0.5.0;
+        MARKETING_VERSION = 0.6.0;
         INFOPLIST_FILE = LeverLiveActivity/Info.plist;
         PRODUCT_BUNDLE_IDENTIFIER = "app.lever.mobile.live-activity";
         PRODUCT_NAME = LeverLiveActivityExtension;
@@ -33,7 +33,7 @@ D8298818B7734E0834D62B26 = {isa = XCBuildConfiguration; buildSettings = {
         CURRENT_PROJECT_VERSION = 1;
         DEVELOPMENT_TEAM = "";
         IPHONEOS_DEPLOYMENT_TARGET = 18.0;
-        MARKETING_VERSION = 0.5.0;
+        MARKETING_VERSION = 0.6.0;
         INFOPLIST_FILE = LeverLiveActivity/Info.plist;
         PRODUCT_BUNDLE_IDENTIFIER = "app.lever.mobile.live-activity";
         PRODUCT_NAME = LeverLiveActivityExtension;
@@ -59,7 +59,7 @@ D8298818B7734E0834D62B26 = {isa = XCBuildConfiguration; buildSettings = {
         CURRENT_PROJECT_VERSION = 1;
         DEVELOPMENT_TEAM = "";
         IPHONEOS_DEPLOYMENT_TARGET = 18.0;
-        MARKETING_VERSION = 0.5.0;
+        MARKETING_VERSION = 0.6.0;
         INFOPLIST_FILE = LeverNotificationService/Info.plist;
         PRODUCT_BUNDLE_IDENTIFIER = "app.lever.mobile.notification-service";
         PRODUCT_NAME = LeverNotificationServiceExtension;
@@ -74,7 +74,7 @@ D8298818B7734E0834D62B26 = {isa = XCBuildConfiguration; buildSettings = {
         CURRENT_PROJECT_VERSION = 1;
         DEVELOPMENT_TEAM = "";
         IPHONEOS_DEPLOYMENT_TARGET = 18.0;
-        MARKETING_VERSION = 0.5.0;
+        MARKETING_VERSION = 0.6.0;
         INFOPLIST_FILE = LeverNotificationService/Info.plist;
         PRODUCT_BUNDLE_IDENTIFIER = "app.lever.mobile.notification-service";
         PRODUCT_NAME = LeverNotificationServiceExtension;
@@ -100,7 +100,7 @@ D8298818B7734E0834D62B26 = {isa = XCBuildConfiguration; buildSettings = {
         CURRENT_PROJECT_VERSION = 1;
         DEVELOPMENT_TEAM = "";
         IPHONEOS_DEPLOYMENT_TARGET = 18.0;
-        MARKETING_VERSION = 0.5.0;
+        MARKETING_VERSION = 0.6.0;
         INFOPLIST_FILE = LeverShareExtension/Info.plist;
         PRODUCT_BUNDLE_IDENTIFIER = "app.lever.mobile.share";
         PRODUCT_NAME = LeverShareExtension;
@@ -115,7 +115,7 @@ D8298818B7734E0834D62B26 = {isa = XCBuildConfiguration; buildSettings = {
         CURRENT_PROJECT_VERSION = 1;
         DEVELOPMENT_TEAM = "";
         IPHONEOS_DEPLOYMENT_TARGET = 18.0;
-        MARKETING_VERSION = 0.5.0;
+        MARKETING_VERSION = 0.6.0;
         INFOPLIST_FILE = LeverShareExtension/Info.plist;
         PRODUCT_BUNDLE_IDENTIFIER = "app.lever.mobile.share";
         PRODUCT_NAME = LeverShareExtension;
@@ -714,7 +714,7 @@ D8298818B7734E0834D62B26 = {isa = XCBuildConfiguration; buildSettings = {
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.5.0;
+				MARKETING_VERSION = 0.6.0;
 				OTHER_LDFLAGS = (
 					"$(inherited)",
 					"-framework",
@@ -762,7 +762,7 @@ D8298818B7734E0834D62B26 = {isa = XCBuildConfiguration; buildSettings = {
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.5.0;
+				MARKETING_VERSION = 0.6.0;
 				OTHER_LDFLAGS = (
 					"$(inherited)",
 					"-framework",

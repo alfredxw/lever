@@ -666,7 +666,7 @@ func codex(ctx context.Context, in Input, sink Sink) (err error) {
 	var interruptedTurnID string
 	var result object
 	if !reused {
-		if _, err = call("initialize", object{"clientInfo": object{"name": "lever", "version": "0.5.0"}, "capabilities": object{"experimentalApi": true}}); err != nil {
+		if _, err = call("initialize", object{"clientInfo": object{"name": "lever", "version": "0.6.0"}, "capabilities": object{"experimentalApi": true}}); err != nil {
 			return err
 		}
 		if err = p.Send(object{"method": "initialized"}); err != nil {

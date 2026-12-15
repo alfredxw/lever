@@ -2,7 +2,7 @@
   "manifestVersion": 1,
   "id": "lever.larkx",
   "name": "Larkx",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "contributes": {
     "providers": [],
     "channels": [

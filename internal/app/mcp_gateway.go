@@ -443,7 +443,7 @@ func connectMCPUpstream(
 	if elicitHandler != nil {
 		opts.ElicitationHandler = elicitHandler
 	}
-	client := mcp.NewClient(&mcp.Implementation{Name: "lever", Version: "0.5.0"}, opts)
+	client := mcp.NewClient(&mcp.Implementation{Name: "lever", Version: "0.6.0"}, opts)
 
 	switch resolved.Transport {
 	case "stdio":
@@ -502,7 +502,7 @@ func connectMCPUpstream(
 		// Fallback to legacy 2024-11-05 SSE when a server rejects Streamable HTTP POST with 404/405.
 		errLower := strings.ToLower(err.Error())
 		if strings.Contains(errLower, "405") || strings.Contains(errLower, "method not allowed") || strings.Contains(errLower, "404") {
-			sseClient := mcp.NewClient(&mcp.Implementation{Name: "lever", Version: "0.5.0"}, opts)
+			sseClient := mcp.NewClient(&mcp.Implementation{Name: "lever", Version: "0.6.0"}, opts)
 			sseTransport := &mcp.SSEClientTransport{
 				Endpoint:   resolved.URL,
 				HTTPClient: buildMCPHTTPClient(app, srv.ID, resolved.Headers, useOAuth, true),
@@ -894,7 +894,7 @@ func (g *mcpGateway) serveHTTP(w http.ResponseWriter, r *http.Request, owner *ex
 	}
 
 	opts := &mcp.ServerOptions{Instructions: instructions}
-	proxySrv := mcp.NewServer(&mcp.Implementation{Name: srv.ID, Version: "0.5.0"}, opts)
+	proxySrv := mcp.NewServer(&mcp.Implementation{Name: srv.ID, Version: "0.6.0"}, opts)
 	for _, tool := range tools {
 		if !mcpToolAllowed(tool, disabledSet, readOnly) {
 			continue

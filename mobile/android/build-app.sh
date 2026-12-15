@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 ANDROID_DIR="$ROOT/mobile/android"
 DIST_DIR="$ROOT/mobile/dist/android"
-VERSION="${VERSION:-0.5.0}"
+VERSION="${VERSION:-0.6.0}"
 ABIS="${ANDROID_ABIS:-arm64-v8a}"
 BUILD_TYPE="${ANDROID_BUILD_TYPE:-release}"
 
