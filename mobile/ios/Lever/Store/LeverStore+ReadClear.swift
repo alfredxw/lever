@@ -153,7 +153,7 @@ extension LeverStore {
     }
 
     func effectiveTopicPinnedAt(deviceId: String, session: ArchiveRecord) -> Int64 {
-        guard session.type == "topic" else { return 0 }
+        guard session.type == "topic" || session.type == "main" else { return 0 }
         return effectiveTopicPinnedAt(
             deviceId: deviceId,
             topicId: session.id,
@@ -190,7 +190,7 @@ extension LeverStore {
     private func nextTopicPinTimestamp(deviceId: String) -> Int64 {
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         var maxKnown = max(nowMs, lastTopicPinTimestamp + 1)
-        for sess in mergedIndex(for: deviceId) where sess.kind == "session" && sess.type == "topic" {
+        for sess in mergedIndex(for: deviceId) where sess.kind == "session" {
             if let ts = sess.pinnedAt, ts >= maxKnown {
                 maxKnown = ts + 1
             }
@@ -233,9 +233,9 @@ extension LeverStore {
 
         let cleanTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if pinned {
-            showBanner(cleanTitle.isEmpty ? L("已置顶话题", "Topic pinned") : L("已置顶话题「\(cleanTitle)」", "Pinned \"\(cleanTitle)\""))
+            showBanner(cleanTitle.isEmpty ? L("已置顶会话", "Pinned") : L("已置顶「\(cleanTitle)」", "Pinned \"\(cleanTitle)\""))
         } else {
-            showBanner(cleanTitle.isEmpty ? L("已取消置顶", "Topic unpinned") : L("已取消置顶「\(cleanTitle)」", "Unpinned \"\(cleanTitle)\""))
+            showBanner(cleanTitle.isEmpty ? L("已取消置顶", "Unpinned") : L("已取消置顶「\(cleanTitle)」", "Unpinned \"\(cleanTitle)\""))
         }
 
         guard let sPath = spacePath, hasNativeOwner(deviceId) else { return }

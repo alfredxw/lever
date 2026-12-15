@@ -77,6 +77,7 @@ fun ComposerBar(
     onClearQuote: (() -> Unit)? = null,
     editingSentRun: ArchiveRecord? = null,
     onCancelEditSent: (() -> Unit)? = null,
+    newSessionOnly: Boolean = false,
     isLaunchingNewTopic: Boolean = false,
     hasOtherModeDraft: Boolean = false,
     newTopicAgentName: String? = null,
@@ -733,8 +734,8 @@ fun ComposerBar(
                         Icon(Icons.Outlined.AttachFile, contentDescription = L("文件", "Files"), tint = colors.inkSecondary, modifier = Modifier.size(18.dp))
                     }
 
-                    // New Topic vs Main Chat Toggle (only in ChatDetailScreen)
-                    if (isChatComposer) {
+                    // New Topic vs Main Chat Toggle (only in single-chat ChatDetailScreen)
+                    if (isChatComposer && !newSessionOnly) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(3.dp),

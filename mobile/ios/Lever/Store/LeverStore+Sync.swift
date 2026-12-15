@@ -1368,7 +1368,7 @@ extension LeverStore {
                 self.loadingAgentTopicsKeys.insert(aKey)
             }
             self.agentTopicsLoadErrorByKey.removeValue(forKey: aKey)
-            let path = "\(sPath)/nodes/\(deviceId)/agents/\(agentId)/topics?limit=30&before=0&steps=lazy"
+            let path = "\(sPath)/nodes/\(deviceId)/agents/\(agentId)/topics?limit=30&before=0&steps=lazy&includeMain=1"
             do {
                 let result: (value: PeerAgentTopicsPage, fromCache: Bool) = try await self.bridge.requestWithSource("GET", path: path)
                 guard !Task.isCancelled, self.workspaceRevision == revision else { return }
@@ -1417,7 +1417,7 @@ extension LeverStore {
                 loadingOlderAgentTopicsKeys.remove(aKey)
             }
         }
-        let path = "\(sPath)/nodes/\(deviceId)/agents/\(agentId)/topics?limit=30&before=\(before)&steps=lazy"
+        let path = "\(sPath)/nodes/\(deviceId)/agents/\(agentId)/topics?limit=30&before=\(before)&steps=lazy&includeMain=1"
         do {
             let result: (value: PeerAgentTopicsPage, fromCache: Bool) = try await bridge.requestWithSource("GET", path: path)
             guard !Task.isCancelled, revision == workspaceRevision else { return }
@@ -1478,11 +1478,18 @@ extension LeverStore {
         var recordsByChatId: [String: [ArchiveRecord]] = [:]
         var sessionChatById: [String: String] = [:]
 
+        var chatTitleById: [String: String] = [:]
         for chat in page.chats ?? [] {
             recordsByChatId[chat.id, default: []].append(chat.record)
+            if !chat.title.isEmpty {
+                chatTitleById[chat.id] = chat.title
+            }
         }
         for sess in page.sessions ?? [] {
             var rec = sess.record
+            if rec.type == "main", (rec.title?.isEmpty ?? true), let chatTitle = chatTitleById[sess.chatId] {
+                rec.title = chatTitle
+            }
             if let followUps = entryRepliesBySession[sess.id] {
                 // `AgentTopicsView` reports follow-up count (`COUNT(*) - 1`); iOS `replyCount` counts total runs.
                 rec.replyCount = max(rec.replyCount ?? 0, followUps + 1)

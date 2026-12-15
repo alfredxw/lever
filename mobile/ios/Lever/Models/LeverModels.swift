@@ -2125,6 +2125,8 @@ struct ActiveMainSessionCue: Equatable, Identifiable {
     var sourceBadge: String? = nil
     var sourceIconName: String? = nil
     var hasActiveWatch: Bool = false
+    var isPinned: Bool = false
+    var pinnedAt: Int64 = 0
 }
 
 struct ActiveTopicCue: Equatable, Identifiable {
@@ -2145,6 +2147,7 @@ struct ActiveTopicCue: Equatable, Identifiable {
     var draftPreview: String? = nil
     var draftKey: String? = nil
     var hasActiveWatch: Bool = false
+    var isMainSession: Bool = false
 
     var hasDraft: Bool { draftKey != nil }
 }
@@ -2575,6 +2578,7 @@ struct TopicSummary: Identifiable, Equatable {
     var draftPreview: String? = nil
     var draftKey: String? = nil
     var hasActiveWatch: Bool = false
+    var isMainSession: Bool = false
 
     var hasDraft: Bool { draftKey != nil }
 
@@ -2612,6 +2616,7 @@ struct TimelineSnapshot: Equatable {
     let oldestMainSequence: Int64?
     var allRequestsByRun: [String: [ArchiveRecord]] = [:]
     var chatTitleFromDetail: String? = nil
+    var mainSessionSummary: TopicSummary? = nil
 
     static let empty = TimelineSnapshot(
         entries: [],

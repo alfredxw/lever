@@ -766,29 +766,62 @@ extension LeverStore {
         guard !trimmed.isEmpty, trimmed.count <= 120 else {
             throw LeverCoreError.message(L("请输入 1~120 字的单行标题", "Enter a single-line title of 1-120 characters"))
         }
-        let normalizedTopic = (topicId?.isEmpty == false) ? topicId : nil
+        let rawTopic = (topicId?.isEmpty == false) ? topicId : nil
+        let key = chatKey(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate)
+        let isMainTarget: Bool = {
+            guard let rawTopic else { return true }
+            if let sess = (indexByDevice[deviceId] ?? []).first(where: { $0.kind == "session" && $0.id == rawTopic }) {
+                return sess.type == "main"
+            }
+            if let sess = (chatRecordsByKey[key] ?? []).first(where: { $0.kind == "session" && $0.id == rawTopic }) {
+                return sess.type == "main"
+            }
+            return false
+        }()
+        let wireTopicId = isMainTarget ? nil : rawTopic
         let _: Bool = try await bridge.request(
             "PUT",
             path: "\(sPath)/nodes/\(deviceId)/chats/\(urlEncode(chatId))/title",
-            body: RenameConversationBody(title: trimmed, topicId: normalizedTopic)
+            body: RenameConversationBody(title: trimmed, topicId: wireTopicId)
         )
 
-        let targetKind = normalizedTopic != nil ? "session" : "chat"
-        let targetId = normalizedTopic ?? chatId
-        if var indexRecords = indexByDevice[deviceId],
-           let idx = indexRecords.firstIndex(where: { $0.kind == targetKind && $0.id == targetId }) {
-            indexRecords[idx].title = trimmed
-            indexByDevice[deviceId] = indexRecords
-            db.upsertRecords(scope: "index:\(deviceId)", records: [indexRecords[idx]])
-            invalidateDerivedProjections(deviceId: deviceId)
+        if var indexRecords = indexByDevice[deviceId] {
+            var changed: [ArchiveRecord] = []
+            for idx in indexRecords.indices {
+                let rec = indexRecords[idx]
+                let matches = isMainTarget
+                    ? ((rec.kind == "chat" && rec.id == chatId)
+                        || (rec.kind == "session" && rec.chatId == chatId && rec.type == "main"))
+                    : (rec.kind == "session" && rec.id == wireTopicId)
+                if matches {
+                    indexRecords[idx].title = trimmed
+                    changed.append(indexRecords[idx])
+                }
+            }
+            if !changed.isEmpty {
+                indexByDevice[deviceId] = indexRecords
+                db.upsertRecords(scope: "index:\(deviceId)", records: changed)
+                invalidateDerivedProjections(deviceId: deviceId)
+            }
         }
-        let key = chatKey(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate)
-        if var records = chatRecordsByKey[key],
-           let idx = records.firstIndex(where: { $0.kind == targetKind && $0.id == targetId }) {
-            records[idx].title = trimmed
-            chatRecordsByKey[key] = records
-            db.upsertRecords(scope: "chat:\(key)", records: [records[idx]])
-            invalidateChatCache(forKey: key)
+        if var records = chatRecordsByKey[key] {
+            var changed: [ArchiveRecord] = []
+            for idx in records.indices {
+                let rec = records[idx]
+                let matches = isMainTarget
+                    ? ((rec.kind == "chat" && rec.id == chatId)
+                        || (rec.kind == "session" && rec.chatId == chatId && rec.type == "main"))
+                    : (rec.kind == "session" && rec.id == wireTopicId)
+                if matches {
+                    records[idx].title = trimmed
+                    changed.append(records[idx])
+                }
+            }
+            if !changed.isEmpty {
+                chatRecordsByKey[key] = records
+                db.upsertRecords(scope: "chat:\(key)", records: changed)
+                invalidateChatCache(forKey: key)
+            }
         }
         scheduleTargetedIndexSync(deviceId: deviceId)
     }

@@ -420,20 +420,34 @@ fun FeedScreen(
                                             agentId = row.agentId,
                                             chatId = row.latestChat?.id,
                                             isPrivate = row.isPrivate,
+                                            scope = ChatViewScope.ALL_SESSIONS,
                                         ),
                                     )
                                 },
                                 onOpenTopic = { topic ->
                                     LeverHaptics.light(view)
-                                    store.openChat(
-                                        ChatRoute(
-                                            deviceId = row.device.id,
-                                            agentId = row.agentId,
-                                            chatId = topic.chatId.ifEmpty { row.latestChat?.id },
-                                            isPrivate = topic.isPrivate,
-                                            initialTopicId = topic.id,
-                                        ),
-                                    )
+                                    val cid = topic.chatId.ifEmpty { row.latestChat?.id.orEmpty() }
+                                    if (cid.isNotEmpty()) {
+                                        store.openTopic(
+                                            TopicRoute(
+                                                deviceId = row.device.id,
+                                                agentId = row.agentId,
+                                                chatId = cid,
+                                                isPrivate = topic.isPrivate,
+                                                topicId = topic.id,
+                                            ),
+                                        )
+                                    } else {
+                                        store.openChat(
+                                            ChatRoute(
+                                                deviceId = row.device.id,
+                                                agentId = row.agentId,
+                                                chatId = null,
+                                                isPrivate = topic.isPrivate,
+                                                scope = ChatViewScope.ALL_SESSIONS,
+                                            ),
+                                        )
+                                    }
                                 },
                             )
                         }

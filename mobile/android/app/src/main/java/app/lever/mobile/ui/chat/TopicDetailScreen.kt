@@ -57,6 +57,9 @@ fun TopicDetailScreen(
     val device = store.deviceById(route.deviceId)
     val agent = store.agentRecord(route.deviceId, route.agentId)
     val topic = state.activeTimeline.topics.firstOrNull { it.id == route.topicId }
+        ?: state.activeTimeline.mainSessionSummary?.takeIf { it.id == route.topicId }
+    val isMainSession = topic?.isMainSession == true || state.activeTimeline.mainSession?.id == route.topicId
+    val replyMode: SendTargetMode = if (isMainSession) SendTargetMode.Main else SendTargetMode.TopicReply(route.topicId)
     val cKey = LeverStore.chatKey(route.deviceId, route.chatId, route.isPrivate)
     val tKey = "$cKey|${route.topicId}"
     val isLoading = tKey in state.loadingChatKeys
@@ -151,7 +154,7 @@ fun TopicDetailScreen(
             .background(colors.canvas),
     ) {
         ConversationTopBar(
-            title = topic?.title ?: L("话题详情", "Topic"),
+            title = topic?.title ?: L("会话详情", "Session"),
             isSyncing = isLoading,
             device = device,
             showDrawerUnreadDot = state.activeDrawer.activeTopics.any { it.isUnread && it.id != route.topicId },
@@ -648,7 +651,7 @@ fun TopicDetailScreen(
                         agentId = route.agentId,
                         chatId = route.chatId,
                         isPrivate = route.isPrivate,
-                        mode = SendTargetMode.TopicReply(route.topicId),
+                        mode = replyMode,
                         text = text,
                         attachments = attachments,
                         references = references,
@@ -712,7 +715,7 @@ fun TopicDetailScreen(
                         agentId = route.agentId,
                         chatId = route.chatId,
                         isPrivate = route.isPrivate,
-                        mode = SendTargetMode.TopicReply(route.topicId),
+                        mode = replyMode,
                         text = text,
                         attachments = attachments,
                         references = references,
@@ -733,7 +736,7 @@ fun TopicDetailScreen(
                         agentId = route.agentId,
                         chatId = route.chatId,
                         isPrivate = route.isPrivate,
-                        mode = SendTargetMode.TopicReply(route.topicId),
+                        mode = replyMode,
                         text = text,
                         attachments = attachments,
                         references = references,
@@ -797,7 +800,7 @@ fun TopicDetailScreen(
                         agentId = route.agentId,
                         chatId = route.chatId,
                         isPrivate = route.isPrivate,
-                        mode = SendTargetMode.TopicReply(route.topicId),
+                        mode = replyMode,
                         text = text,
                         attachments = attachments,
                         references = references,
@@ -896,19 +899,16 @@ fun TopicDetailScreen(
                 if (topicItem.id == route.topicId && topicItem.chatId == route.chatId && topicItem.isPrivate == route.isPrivate) {
                     return@AgentDrawerSheet
                 }
-                if (topicItem.chatId.isEmpty() || (topicItem.chatId == route.chatId && topicItem.isPrivate == route.isPrivate)) {
-                    store.openTopic(route.copy(topicId = topicItem.id))
-                } else {
-                    store.openChat(
-                        ChatRoute(
-                            deviceId = route.deviceId,
-                            agentId = route.agentId,
-                            chatId = topicItem.chatId,
-                            isPrivate = topicItem.isPrivate,
-                            initialTopicId = topicItem.id,
-                        ),
-                    )
-                }
+                val targetCid = topicItem.chatId.ifEmpty { route.chatId }
+                store.openTopic(
+                    TopicRoute(
+                        deviceId = route.deviceId,
+                        agentId = route.agentId,
+                        chatId = targetCid,
+                        isPrivate = topicItem.isPrivate,
+                        topicId = topicItem.id,
+                    ),
+                )
             },
             onOpenAgentProfile = {
                 if (device != null && agent != null) onOpenAgentProfile(device, agent)
@@ -950,7 +950,7 @@ fun TopicDetailScreen(
     if (showRenameDialog) {
         RenameConversationDialog(
             initialTitle = topic?.title.orEmpty(),
-            isTopic = true,
+            isTopic = !isMainSession,
             onDismiss = { showRenameDialog = false },
             onSave = { nextTitle ->
                 store.renameConversation(

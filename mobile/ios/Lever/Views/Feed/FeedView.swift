@@ -220,7 +220,7 @@ struct FeedView: View {
                                         swipeCoordinator.closeOpenRow()
                                         openAgent(
                                             row,
-                                            topicId: nil,
+                                            topicId: mainCue.id,
                                             chatIdOverride: mainCue.chatId,
                                             isPrivateOverride: mainCue.isPrivate
                                         )
@@ -1797,13 +1797,22 @@ private struct AgentWeChatGroupView: View {
                                                     .frame(width: 6, height: 6)
                                             }
 
-                                            Text(mainCue.sourceBadge ?? L("主对话", "Main"))
-                                                .font(.system(size: 9.5, weight: .semibold))
-                                                .foregroundStyle(LeverTheme.inkSecondary)
-                                                .padding(.horizontal, 5.5)
-                                                .padding(.vertical, 1.5)
-                                                .background(LeverTheme.surfaceInset, in: Capsule())
-                                                .fixedSize()
+                                            if mainCue.isPinned {
+                                                Image(systemName: "pin.fill")
+                                                    .font(.system(size: 9.5, weight: .semibold))
+                                                    .foregroundStyle(LeverTheme.inkSecondary)
+                                                    .rotationEffect(.degrees(30))
+                                            }
+
+                                            if let sourceBadge = mainCue.sourceBadge {
+                                                Text(sourceBadge)
+                                                    .font(.system(size: 9.5, weight: .semibold))
+                                                    .foregroundStyle(LeverTheme.inkSecondary)
+                                                    .padding(.horizontal, 5.5)
+                                                    .padding(.vertical, 1.5)
+                                                    .background(LeverTheme.surfaceInset, in: Capsule())
+                                                    .fixedSize()
+                                            }
 
                                             Text(mainCue.title)
                                                 .font(.system(size: 13, weight: mainCue.isUnread ? .medium : .regular))
@@ -2059,8 +2068,26 @@ private struct AgentWeChatGroupView: View {
     }
 
     private func mainSessionTrailingSwipeActions(_ cue: ActiveMainSessionCue) -> [SwipeActionItem] {
+        var actions: [SwipeActionItem] = [
+            SwipeActionItem(
+                id: "pin-main",
+                title: cue.isPinned ? L("取消置顶", "Unpin") : L("置顶", "Pin"),
+                systemImage: cue.isPinned ? "pin.slash.fill" : "pin.fill",
+                background: LeverTheme.surfacePill,
+                foreground: LeverTheme.inkPrimary,
+                action: {
+                    withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) {
+                        store.toggleTopicPin(
+                            deviceId: row.device.id,
+                            topicId: cue.id,
+                            title: cue.title
+                        )
+                    }
+                }
+            )
+        ]
         if cue.canClear {
-            return [
+            actions.append(
                 SwipeActionItem(
                     id: "clear-main",
                     title: L("清理", "Clear"),
@@ -2079,9 +2106,23 @@ private struct AgentWeChatGroupView: View {
                         }
                     }
                 )
-            ]
+            )
+        } else if cue.isPinned {
+            actions.append(
+                SwipeActionItem(
+                    id: "clear-main-pinned",
+                    title: L("已置顶", "Pinned"),
+                    systemImage: "pin.fill",
+                    background: LeverTheme.surfaceInset,
+                    foreground: LeverTheme.inkTertiary,
+                    labelColor: LeverTheme.inkTertiary,
+                    action: {
+                        store.showBanner(L("已置顶会话不会自动清理，请先取消置顶", "Pinned sessions can't be cleared. Unpin first."))
+                    }
+                )
+            )
         } else if cue.hasActiveWatch && cue.status != "approval" && cue.status != "running" && cue.status != "syncing" {
-            return [
+            actions.append(
                 SwipeActionItem(
                     id: "clear-main-watched",
                     title: L("盯盘中", "Watching"),
@@ -2090,12 +2131,12 @@ private struct AgentWeChatGroupView: View {
                     foreground: LeverTheme.inkTertiary,
                     labelColor: LeverTheme.inkTertiary,
                     action: {
-                        store.showBanner(L("盯盘中的主对话暂不支持清理，请先暂停或停止盯盘", "Watched main chats can't be cleared. Pause or stop the watch first."))
+                        store.showBanner(L("盯盘中的会话暂不支持清理，请先暂停或停止盯盘", "Watched sessions can't be cleared. Pause or stop the watch first."))
                     }
                 )
-            ]
+            )
         } else {
-            return [
+            actions.append(
                 SwipeActionItem(
                     id: "clear-main-busy",
                     title: cue.status == "approval" ? L("待审批", "Pending") : (cue.status == "syncing" ? L("同步中", "Syncing") : L("运行中", "Running")),
@@ -2107,8 +2148,9 @@ private struct AgentWeChatGroupView: View {
                         store.showBanner(L("运行中的对话暂不支持清理", "Running conversations can't be cleared"))
                     }
                 )
-            ]
+            )
         }
+        return actions
     }
 
     private func watchIconColor(_ summary: SessionWatchSummary) -> Color {

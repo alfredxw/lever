@@ -125,9 +125,13 @@ object LeverStoreProjections {
                         if (previewCandidate.isNotBlank()) bestPreview = previewCandidate
                     }
 
-                    if (sess.type == "topic") {
+                    if (sess.type == "topic" || sess.type == "main") {
+                        val isMain = sess.type == "main"
                         val draftKey = "${device.id}|topic|${sess.id}"
+                        val legacyMainDraftKey = if (isMain && !sess.chatId.isNullOrEmpty()) "${device.id}|chat|${sess.chatId}" else null
                         val draft = composerDrafts[draftKey]?.takeIf { it.hasInput }
+                            ?: legacyMainDraftKey?.let { composerDrafts[it]?.takeIf { d -> d.hasInput } }
+                        val activeDraftKey = if (composerDrafts[draftKey]?.hasInput == true) draftKey else legacyMainDraftKey
                         if (isPinned) pinnedTopics++
                         if (!isCleared || sessRunning || sessPending > 0 || isPinned || draft != null) {
                             val cueStatus = when {
@@ -136,12 +140,19 @@ object LeverStoreProjections {
                                 isUnread -> "unread"
                                 else -> "idle"
                             }
+                            val parentChatTitle = if (isMain) {
+                                agentChats.firstOrNull { it.id == sess.chatId }?.title?.takeIf { it.isNotBlank() }
+                            } else {
+                                null
+                            }
                             topicCues.add(
                                 ActiveTopicCue(
                                     id = sess.id,
                                     chatId = sess.chatId.orEmpty(),
                                     isPrivate = sess.isPrivate,
-                                    title = sess.title?.takeIf { it.isNotBlank() } ?: L("未命名话题", "Untitled topic"),
+                                    title = sess.title?.takeIf { it.isNotBlank() }
+                                        ?: parentChatTitle
+                                        ?: if (isMain) L("对话", "Chat") else L("未命名话题", "Untitled topic"),
                                     status = cueStatus,
                                     pendingCount = sessPending,
                                     isUnread = isUnread,
@@ -153,7 +164,7 @@ object LeverStoreProjections {
                                     isPinned = isPinned,
                                     pinnedAt = pinnedAt,
                                     draftPreview = draft?.previewText,
-                                    draftKey = if (draft != null) draftKey else null,
+                                    draftKey = if (draft != null) activeDraftKey else null,
                                 ),
                             )
                         }
@@ -282,9 +293,12 @@ object LeverStoreProjections {
             entries.add(TimelineEntry.MainRun(run, requestsByRun[run.id].orEmpty()))
         }
 
-        val topicSummaries = mutableListOf<TopicSummary>()
-        for (topic in topicSessions) {
-            val tRuns = runs.filter { it.sessionId == topic.id }
+        val chatTitleById = records
+            .filter { it.kind == "chat" }
+            .associate { it.id to it.title.orEmpty() }
+
+        fun buildSessionSummary(sess: ArchiveRecord, isMain: Boolean): TopicSummary {
+            val tRuns = runs.filter { it.sessionId == sess.id }
                 .sortedWith(compareBy<ArchiveRecord> { it.sequence ?: Long.MAX_VALUE }.thenBy { LeverDate.timestamp(it.createdAt) })
             val tReqMap = tRuns.associate { it.id to requestsByRun[it.id].orEmpty() }
             val pendingReq = tRuns.asReversed().firstNotNullOfOrNull { run ->
@@ -293,18 +307,18 @@ object LeverStoreProjections {
             val activeRun = tRuns.lastOrNull { isActiveRunStatus(it.status) }
             val resumableRun = tRuns.lastOrNull { it.status == "paused" || it.status == "interrupted" }
             val lastRun = tRuns.lastOrNull()
-            val unreadSeq = topic.unreadSequence ?: 0L
-            val readSeq = effectiveReadSequence(deviceId, topic.id, topic.readSequence, localReadCursors)
+            val unreadSeq = sess.unreadSequence ?: 0L
+            val readSeq = effectiveReadSequence(deviceId, sess.id, sess.readSequence, localReadCursors)
             val clearSeq = effectiveClearedSequence(
-                deviceId, topic.id, topic.clearedSequence, localClearedCursors, localRestoreBase,
+                deviceId, sess.id, sess.clearedSequence, localClearedCursors, localRestoreBase,
             )
-            val pinnedAt = effectivePinnedAt(deviceId, topic.id, topic.pinnedAt, localPinOverrides)
-            val isCleared = clearSeq > 0L && clearSeq >= unreadSeq
+            val pinnedAt = effectivePinnedAt(deviceId, sess.id, sess.pinnedAt, localPinOverrides)
+            val isCleared = clearSeq > 0L && clearSeq >= unreadSeq && pinnedAt == 0L
             val isUnread = unreadSeq > readSeq && !isCleared
 
             val status = when {
-                pendingReq != null || activeRun?.status == "waiting_user" || topic.activeStatus == "waiting_user" -> "approval"
-                activeRun != null || isActiveRunStatus(topic.activeStatus) -> "running"
+                pendingReq != null || activeRun?.status == "waiting_user" || sess.activeStatus == "waiting_user" -> "approval"
+                activeRun != null || isActiveRunStatus(sess.activeStatus) -> "running"
                 lastRun?.status == "failed" -> "failed"
                 else -> "done"
             }
@@ -323,49 +337,74 @@ object LeverStoreProjections {
             }.takeLast(3)
 
             val lastReply = previewLines.lastOrNull()
-            val draftKey = "$deviceId|topic|${topic.id}"
-            val draft = composerDrafts[draftKey]?.takeIf { it.hasInput }
+            val topicDraftKey = "$deviceId|topic|${sess.id}"
+            val legacyMainDraftKey = if (isMain) "$deviceId|chat|${sess.chatId ?: chatId.orEmpty()}" else null
+            val draft = composerDrafts[topicDraftKey]?.takeIf { it.hasInput }
+                ?: legacyMainDraftKey?.let { composerDrafts[it]?.takeIf { d -> d.hasInput } }
+            val activeDraftKey = if (composerDrafts[topicDraftKey]?.hasInput == true) topicDraftKey else legacyMainDraftKey
+            val resolvedChatId = sess.chatId ?: chatId.orEmpty()
+            val parentChatTitle = if (isMain) chatTitleById[resolvedChatId]?.takeIf { it.isNotBlank() } else null
 
-            val summary = TopicSummary(
-                id = topic.id,
-                chatId = topic.chatId ?: chatId.orEmpty(),
-                title = topic.title?.takeIf { it.isNotBlank() } ?: tRuns.firstOrNull()?.text?.take(40) ?: L("独立话题", "Topic"),
+            return TopicSummary(
+                id = sess.id,
+                chatId = resolvedChatId,
+                title = sess.title?.takeIf { it.isNotBlank() }
+                    ?: parentChatTitle
+                    ?: tRuns.firstOrNull()?.text?.take(40)
+                    ?: if (isMain) L("对话", "Chat") else L("独立话题", "Topic"),
                 rootPrompt = tRuns.firstOrNull()?.text.orEmpty(),
-                latestReplyText = lastReply?.text ?: stripMarkdownPreview(topic.preview.orEmpty()),
+                latestReplyText = lastReply?.text ?: stripMarkdownPreview(sess.preview.orEmpty()),
                 latestReplyIsUser = lastReply?.isUser ?: false,
                 previewLines = previewLines,
                 pendingRequest = pendingReq,
                 status = status,
-                model = lastRun?.model ?: topic.model,
-                effort = lastRun?.effort ?: topic.effort,
-                fast = lastRun?.fast ?: topic.fast ?: false,
-                speed = lastRun?.resolvedSpeed?.ifEmpty { topic.resolvedSpeed } ?: topic.resolvedSpeed,
-                provider = lastRun?.provider ?: topic.provider,
-                permission = lastRun?.permission ?: topic.permission,
-                replyCount = maxOf(topic.replyCount ?: 0, tRuns.size),
+                model = lastRun?.model ?: sess.model,
+                effort = lastRun?.effort ?: sess.effort,
+                fast = lastRun?.fast ?: sess.fast ?: false,
+                speed = lastRun?.resolvedSpeed?.ifEmpty { sess.resolvedSpeed } ?: sess.resolvedSpeed,
+                provider = lastRun?.provider ?: sess.provider,
+                permission = lastRun?.permission ?: sess.permission,
+                replyCount = maxOf(sess.replyCount ?: 0, tRuns.size),
                 unreadSequence = unreadSeq,
                 isUnread = isUnread,
                 isCleared = isCleared,
-                canClear = !isCleared && !blocksClearingRunStatus(topic.activeStatus) && pendingReq == null && pinnedAt == 0L,
+                canClear = !isCleared && !blocksClearingRunStatus(sess.activeStatus) && pendingReq == null && pinnedAt == 0L,
                 isPinned = pinnedAt > 0L,
                 pinnedAt = pinnedAt,
-                anchorTimestamp = topic.sessionCreatedTimestamp,
-                updatedTimestamp = topic.latestSessionActivity.second,
+                anchorTimestamp = tRuns.firstOrNull()?.createdAt?.let(LeverDate::timestamp)?.takeIf { it > 0.0 }
+                    ?: sess.sessionCreatedTimestamp,
+                updatedTimestamp = sess.latestSessionActivity.second,
                 runs = tRuns,
                 requestsByRun = tReqMap,
                 oldestRunSequence = tRuns.firstOrNull()?.sequence,
-                queuedRuns = activeQueuedRuns.filter { it.sessionId == topic.id },
-                queuePaused = topic.queuePaused == true,
+                queuedRuns = activeQueuedRuns.filter { it.sessionId == sess.id },
+                queuePaused = sess.queuePaused == true,
                 activeRun = activeRun,
                 resumableRun = resumableRun,
                 draftPreview = draft?.previewText,
-                draftKey = if (draft != null) draftKey else null,
-                opening = topic.opening,
-                handoffFrom = topic.handoffFrom,
-                evidences = sortSessionEvidences(topic.evidences),
+                draftKey = if (draft != null) activeDraftKey else null,
+                opening = sess.opening,
+                handoffFrom = sess.handoffFrom,
+                evidences = sortSessionEvidences(sess.evidences),
+                isMainSession = isMain,
             )
+        }
+
+        val topicSummaries = mutableListOf<TopicSummary>()
+        for (topic in topicSessions) {
+            val summary = buildSessionSummary(topic, isMain = false)
             topicSummaries.add(summary)
             entries.add(TimelineEntry.TopicCard(summary))
+        }
+        val mainSessionSummary = mainSession?.let { main ->
+            val summary = buildSessionSummary(main, isMain = true)
+            val hasContent = summary.runs.isNotEmpty() ||
+                summary.queuedRuns.isNotEmpty() ||
+                !main.preview.isNullOrBlank() ||
+                summary.draftKey != null ||
+                summary.isPinned ||
+                (main.unreadSequence ?: 0L) > 0L
+            if (hasContent) summary else null
         }
 
         for (comp in comparisons) {
@@ -477,6 +516,131 @@ object LeverStoreProjections {
             mainSpeed = latestMain?.resolvedSpeed?.ifEmpty { mainSession?.resolvedSpeed.orEmpty() } ?: mainSession?.resolvedSpeed.orEmpty(),
             mainPermission = latestMain?.permission ?: mainSession?.permission,
             oldestMainSequence = mainRuns.firstOrNull()?.sequence,
+            mainSessionSummary = mainSessionSummary,
+        )
+    }
+
+    /**
+     * Cross-chat unified sessions snapshot for an Agent (`ChatViewScope.ALL_SESSIONS`):
+     * renders both `main` and `topic` sessions as uniform cards alongside comparisons
+     * and optimistic pending sends in chronological ascending order (newest at bottom).
+     */
+    fun buildAgentSessionsSnapshot(
+        deviceId: String,
+        agentId: String,
+        indexRecords: List<ArchiveRecord>,
+        chatRecordsByChatId: Map<String, List<ArchiveRecord>>,
+        queuedRunsByChatId: Map<String, List<ArchiveRecord>>,
+        comparisonsByChatId: Map<String, List<ComparisonRecord>>,
+        pendingSends: List<PendingSend>,
+        localReadCursors: Map<String, Long>,
+        localClearedCursors: Map<String, Long>,
+        localRestoreBase: Map<String, Long>,
+        localPinOverrides: Map<String, LocalPinOverride>,
+        composerDrafts: Map<String, ComposerDraft>,
+    ): TimelineSnapshot {
+        val agentChats = indexRecords.filter { it.kind == "chat" && it.agentId == agentId }
+        val entries = mutableListOf<TimelineEntry>()
+        val allTopics = mutableListOf<TopicSummary>()
+        val allComparisons = mutableListOf<ComparisonRecord>()
+        val seenSessionIds = mutableSetOf<String>()
+        val seenComparisonIds = mutableSetOf<String>()
+
+        for (chat in agentChats) {
+            val indexForChat = indexRecords.filter {
+                (it.kind == "chat" && it.id == chat.id) || (it.kind == "session" && it.chatId == chat.id)
+            }
+            val detail = chatRecordsByChatId[chat.id].orEmpty()
+            val combined = buildMap<String, ArchiveRecord> {
+                for (r in indexForChat) put("${r.kind}:${r.id}", r)
+                for (r in detail) {
+                    val k = "${r.kind}:${r.id}"
+                    val prev = get(k)
+                    put(
+                        k,
+                        if (prev != null && r.kind == "session") {
+                            r.copy(
+                                title = r.title?.takeIf { it.isNotBlank() } ?: prev.title,
+                                preview = r.preview?.takeIf { it.isNotBlank() } ?: prev.preview,
+                                unreadSequence = maxOf(r.unreadSequence ?: 0L, prev.unreadSequence ?: 0L),
+                                readSequence = maxOf(r.readSequence ?: 0L, prev.readSequence ?: 0L),
+                                clearedSequence = r.clearedSequence ?: prev.clearedSequence,
+                                pinnedAt = r.pinnedAt ?: prev.pinnedAt,
+                                messageAt = r.messageAt ?: prev.messageAt,
+                                activeStatus = r.activeStatus ?: prev.activeStatus,
+                                pendingCount = r.pendingCount ?: prev.pendingCount,
+                            )
+                        } else {
+                            r
+                        },
+                    )
+                }
+            }.values.toList()
+            val snap = buildTimelineSnapshot(
+                deviceId = deviceId,
+                chatId = chat.id,
+                agentId = agentId,
+                records = combined,
+                queuedRuns = queuedRunsByChatId[chat.id].orEmpty(),
+                comparisons = comparisonsByChatId[chat.id].orEmpty(),
+                pendingSends = emptyList(),
+                localReadCursors = localReadCursors,
+                localClearedCursors = localClearedCursors,
+                localRestoreBase = localRestoreBase,
+                localPinOverrides = localPinOverrides,
+                composerDrafts = composerDrafts,
+            )
+            val cards = buildList {
+                snap.mainSessionSummary?.let(::add)
+                addAll(snap.topics)
+            }
+            for (card in cards) {
+                if (seenSessionIds.add(card.id)) {
+                    allTopics.add(card)
+                    entries.add(TimelineEntry.TopicCard(card))
+                }
+            }
+            for (comp in snap.comparisons) {
+                if (seenComparisonIds.add(comp.id)) {
+                    allComparisons.add(comp)
+                    entries.add(TimelineEntry.ComparisonCard(comp))
+                }
+            }
+        }
+
+        val relevantPending = pendingSends.filter { it.deviceId == deviceId && it.agentId == agentId }
+        for (ps in relevantPending) {
+            if (ps.mode != SendTargetMode.NewTopic && ps.mode != SendTargetMode.Main) continue
+            if (ps.confirmedSessionId != null && ps.confirmedSessionId in seenSessionIds) continue
+            val alreadyRepresented = allTopics.any { summary ->
+                summary.id !in ps.excludedSessionIds &&
+                    (summary.runs + summary.queuedRuns).any { r ->
+                        r.id !in ps.excludedRunIds && r.text.orEmpty().trim() == ps.text.trim()
+                    }
+            }
+            if (alreadyRepresented) continue
+            val optimistic = TopicSummary(
+                id = ps.localId,
+                chatId = ps.effectiveChatId.orEmpty(),
+                title = ps.promptSummary.take(40),
+                rootPrompt = ps.text,
+                latestReplyText = L("发送中…", "Sending…"),
+                latestReplyIsUser = true,
+                status = "sending",
+                anchorTimestamp = ps.createdAt,
+                updatedTimestamp = ps.createdAt,
+            )
+            allTopics.add(optimistic)
+            entries.add(TimelineEntry.TopicCard(optimistic))
+        }
+
+        entries.sortWith(compareBy<TimelineEntry> { it.sortDate }.thenBy { it.sortSequence ?: Long.MAX_VALUE }.thenBy { it.id })
+        allTopics.sortByDescending { it.updatedTimestamp }
+
+        return TimelineSnapshot(
+            entries = entries,
+            topics = allTopics,
+            comparisons = allComparisons,
         )
     }
 
@@ -500,14 +664,15 @@ object LeverStoreProjections {
         val clearableMarks = mutableListOf<ClearMark>()
         val clearableReadMarks = mutableListOf<ReadMark>()
 
-        for (sess in sessions.filter { it.type == "topic" }) {
+        for (sess in sessions.filter { it.type == "topic" || it.type == "main" }) {
+            val isMain = sess.type == "main"
             val unreadSeq = sess.unreadSequence ?: 0L
             val readSeq = effectiveReadSequence(deviceId, sess.id, sess.readSequence, localReadCursors)
             val clearSeq = effectiveClearedSequence(
                 deviceId, sess.id, sess.clearedSequence, localClearedCursors, localRestoreBase,
             )
             val pinnedAt = effectivePinnedAt(deviceId, sess.id, sess.pinnedAt, localPinOverrides)
-            val isCleared = clearSeq > 0L && clearSeq >= unreadSeq
+            val isCleared = clearSeq > 0L && clearSeq >= unreadSeq && pinnedAt == 0L
             val isUnread = unreadSeq > readSeq && !isCleared
             val pending = sess.pendingCount ?: 0
             val running = isActiveRunStatus(sess.activeStatus)
@@ -515,7 +680,10 @@ object LeverStoreProjections {
             val canClear = !isCleared && !blocksClearingRunStatus(sess.activeStatus) && pending == 0 && pinnedAt == 0L && hasActivity
             val (rawTime, ts) = sess.latestSessionActivity
             val draftKey = "$deviceId|topic|${sess.id}"
+            val legacyMainDraftKey = if (isMain && !sess.chatId.isNullOrEmpty()) "$deviceId|chat|${sess.chatId}" else null
             val draft = composerDrafts[draftKey]?.takeIf { it.hasInput }
+                ?: legacyMainDraftKey?.let { composerDrafts[it]?.takeIf { d -> d.hasInput } }
+            val activeDraftKey = if (composerDrafts[draftKey]?.hasInput == true) draftKey else legacyMainDraftKey
 
             val status = when {
                 pending > 0 || sess.activeStatus == "waiting_user" -> "approval"
@@ -523,12 +691,14 @@ object LeverStoreProjections {
                 isUnread -> "unread"
                 else -> "idle"
             }
+            val parentTitle = chatTitleMap[sess.chatId.orEmpty()] ?: L("对话", "Chat")
             val item = AgentDrawerTopicItem(
                 id = sess.id,
                 chatId = sess.chatId.orEmpty(),
-                chatTitle = chatTitleMap[sess.chatId.orEmpty()] ?: L("主对话", "Main chat"),
+                chatTitle = parentTitle,
                 isPrivate = sess.isPrivate,
-                title = sess.title?.takeIf { it.isNotBlank() } ?: L("未命名话题", "Untitled topic"),
+                title = sess.title?.takeIf { it.isNotBlank() }
+                    ?: if (isMain) parentTitle else L("未命名会话", "Untitled session"),
                 preview = stripMarkdownPreview(sess.preview.orEmpty()),
                 status = status,
                 isUnread = isUnread,
@@ -542,7 +712,7 @@ object LeverStoreProjections {
                 isPinned = pinnedAt > 0L,
                 pinnedAt = pinnedAt,
                 draftPreview = draft?.previewText,
-                draftKey = if (draft != null) draftKey else null,
+                draftKey = if (draft != null) activeDraftKey else null,
             )
             if (isCleared && !running && pending == 0 && pinnedAt == 0L && draft == null) {
                 clearedTopics.add(item)

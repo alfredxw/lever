@@ -469,13 +469,15 @@ extension LeverStore {
                                 pendingCount: pending,
                                 isUnread: unread,
                                 unreadSequence: uSeq,
-                                canClear: !state.blocked && !hasCompletionHint && !hasDraft && !hasActiveWatch,
+                                canClear: !state.blocked && !hasCompletionHint && !hasDraft && !isPinned && !hasActiveWatch,
                                 preview: sess.preview ?? "",
                                 updatedText: LeverDate.compact(mainTimeRaw),
                                 sortTimestamp: mainSortTs,
                                 sourceBadge: specialBadge?.label,
                                 sourceIconName: specialBadge?.systemImage,
-                                hasActiveWatch: hasActiveWatch
+                                hasActiveWatch: hasActiveWatch,
+                                isPinned: isPinned,
+                                pinnedAt: pinnedAt
                             ))
                         }
                     }
@@ -570,6 +572,10 @@ extension LeverStore {
                 }.map(\.cue)
 
                 let sortedMainSessions = mainSessionCandidates.sorted { lhs, rhs in
+                    if lhs.isPinned != rhs.isPinned { return lhs.isPinned }
+                    if lhs.isPinned && rhs.isPinned && lhs.pinnedAt != rhs.pinnedAt {
+                        return lhs.pinnedAt > rhs.pinnedAt
+                    }
                     func rank(_ c: ActiveMainSessionCue) -> Int {
                         if c.status == "approval" { return 4 }
                         if c.isUnread { return 3 }
@@ -1579,36 +1585,9 @@ extension LeverStore {
         return (preferred.id, preferred.isPrivate)
     }
 
-    /// Defaults to unified `allTopics` view whenever the Agent has any foreground topic or is brand new.
-    /// Falls back to single-chat view only when an Agent has 0 foreground topics and existing main-session dialogue.
+    /// Always defaults to the unified `allTopics` sessions feed (covering both main and topic sessions).
     func shouldDefaultToAllTopics(deviceId: String, agentId: String) -> Bool {
-        let chats = chatsForAgent(deviceId: deviceId, agentId: agentId)
-        guard !chats.isEmpty else { return true }
-        let chatIdSet = Set(chats.map(\.id))
-        let activeOverlay = activeSessionOverlay(for: deviceId)
-        var hasMain = false
-        for sess in mergedIndex(for: deviceId) where sess.kind == "session" {
-            guard let cid = sess.chatId, chatIdSet.contains(cid) else { continue }
-            let state = effectiveSessionActiveState(deviceId: deviceId, session: sess, overlay: activeOverlay)
-            let pending = state.pending + (state.status == "waiting_user" && state.pending == 0 ? 1 : 0)
-            let hasDraft = hasSessionDraft(deviceId: deviceId, session: sess)
-            guard isSessionVisibleInForeground(
-                deviceId: deviceId,
-                session: sess,
-                hasDraft: hasDraft,
-                pending: pending,
-                status: state.status
-            ) else {
-                continue
-            }
-            if sess.type == "topic" {
-                return true
-            }
-            if sess.type == "main" {
-                hasMain = true
-            }
-        }
-        return !hasMain
+        true
     }
 
     /// Memoized cross-chat unified topic snapshot for an Agent (`scope == .allTopics`).
@@ -1640,7 +1619,8 @@ extension LeverStore {
             let cKey = chatKey(deviceId: deviceId, chatId: chat.id, isPrivate: chat.isPrivate)
             let snap = cachedOrComputeTimelineSnapshot(deviceId: deviceId, chatId: chat.id, isPrivate: chat.isPrivate, key: cKey)
             let specialBadge = chat.specialChatSourceBadge
-            for rawTopic in snap.topics {
+            let sessionCards = (snap.mainSessionSummary.map { [$0] } ?? []) + snap.topics
+            for rawTopic in sessionCards {
                 guard seenTopicIds.insert(rawTopic.id).inserted else { continue }
                 if let idxSess = sessionRecordById[rawTopic.id] {
                     let state = effectiveSessionActiveState(deviceId: deviceId, session: idxSess, overlay: activeOverlay)
@@ -1754,11 +1734,6 @@ extension LeverStore {
             cleared: clearedCount
         )
 
-        let drawer = agentDrawerData(deviceId: deviceId, agentId: agentId)
-        let allChats = drawer.activeChats + drawer.historyChats
-        let unreadMainChats = allChats.filter(\.hasMainUnread)
-        let runningMainChats = allChats.filter { $0.mainIsRunning || $0.mainPendingCount > 0 }
-        let watchedMainChats = allChats.filter(\.mainHasActiveWatch)
         let sendTarget = defaultSendChat(deviceId: deviceId, agentId: agentId)
 
         let result = AgentTopicsSnapshot(
@@ -1766,9 +1741,9 @@ extension LeverStore {
             topics: collectedTopics,
             defaultSendChatId: sendTarget?.chatId,
             defaultSendChatIsPrivate: sendTarget?.isPrivate ?? false,
-            unreadMainChats: unreadMainChats,
-            runningMainChats: runningMainChats,
-            watchedMainChats: watchedMainChats,
+            unreadMainChats: [],
+            runningMainChats: [],
+            watchedMainChats: [],
             counts: counts
         )
         agentTopicsSnapshotCache[cacheKey] = result
@@ -2029,11 +2004,14 @@ extension LeverStore {
         var claimedTopicPendingIds = Set<String>()
         var claimedTopicSessionIds = Set<String>()
         var claimedPendingRunIds = Set<String>()
+        let chatIndexTitle = indexRecords.first(where: { $0.kind == "chat" && $0.id == chatId })?.title?.trimmedFast
+        let fallbackChatTitle = (chatTitleFromDetail?.isEmpty == false ? chatTitleFromDetail : nil)
+            ?? (chatIndexTitle?.isEmpty == false ? chatIndexTitle : nil)
 
-        for sess in topicSessions {
+        func buildSessionSummary(for sess: ArchiveRecord, isMain: Bool) -> TopicSummary {
             var tRuns = runsBySession[sess.id] ?? []
             let tQueuedRuns = sortedQueued(for: sess.id)
-            if tRuns.isEmpty,
+            if !isMain, tRuns.isEmpty,
                let pendingNewTopic = chatPending.first(where: { pending in
                    guard case .newTopic = pending.mode,
                          !claimedTopicPendingIds.contains(pending.localId) else {
@@ -2053,7 +2031,13 @@ extension LeverStore {
                 tRuns.append(optimisticRunRecord(from: pendingNewTopic, chatId: chatId, sessionId: sess.id))
             }
             for pending in chatPending {
-                guard case .topicReply(let tid) = pending.mode, tid == sess.id else { continue }
+                let matchesPending: Bool
+                switch pending.mode {
+                case .topicReply(let tid): matchesPending = tid == sess.id
+                case .main: matchesPending = isMain
+                case .newTopic: matchesPending = false
+                }
+                guard matchesPending else { continue }
                 if let confirmedId = pending.confirmedRunId {
                     if tRuns.contains(where: { $0.id == confirmedId })
                         || tQueuedRuns.contains(where: { $0.id == confirmedId })
@@ -2088,8 +2072,6 @@ extension LeverStore {
                     pendingReq = p
                 }
             }
-            // Only the trailing 3 preview lines are kept — walk runs from the tail and stop once satisfied
-            // so long multi-turn topics skip RunResponseBreakdown across all historical runs.
             for idx in tRuns.indices.reversed() {
                 let run = tRuns[idx]
                 var runLines: [TopicPreviewLine] = []
@@ -2127,10 +2109,12 @@ extension LeverStore {
             let title: String
             if let t = sess.title, !t.isEmpty {
                 title = t
+            } else if isMain, let fallbackChatTitle, !fallbackChatTitle.isEmpty {
+                title = fallbackChatTitle
             } else if !rootPrompt.isEmpty {
                 title = String(rootPrompt.prefix(48))
             } else {
-                title = L("独立话题", "Topic")
+                title = isMain ? L("对话", "Chat") : L("独立话题", "Topic")
             }
 
             let lastRun = tRuns.last ?? tQueuedRuns.last
@@ -2221,10 +2205,15 @@ extension LeverStore {
             let hasActiveWatch = isSessionProtectedByWatch(deviceId: deviceId, sessionId: effectiveSess.id)
             let cleared = isSessionCleared(deviceId: deviceId, session: effectiveSess, isActiveRun: isActive, overlay: activeOverlay)
             let tDraftKey = topicDraftKey(deviceId: deviceId, topicId: effectiveSess.id)
+            let cDraftKey = isMain ? chatDraftKey(deviceId: deviceId, chatId: chatId) : nil
             let tDraftPreview = composerDraftPreview(forKey: tDraftKey)
+                ?? cDraftKey.flatMap { composerDraftPreview(forKey: $0) }
+            let activeDraftKey = composerDraftPreview(forKey: tDraftKey) != nil ? tDraftKey : cDraftKey
             let hasTopicDraft = tDraftPreview != nil
+            let delegationSource = chatDelegationsByKey[key]?.sources?[effectiveSess.id]
+                ?? (isMain ? chatDelegationsByKey[key]?.source : nil)
 
-            let summary = TopicSummary(
+            return TopicSummary(
                 id: effectiveSess.id,
                 chatId: chatId,
                 title: title,
@@ -2260,17 +2249,33 @@ extension LeverStore {
                 opening: effectiveSess.opening,
                 handoffFrom: effectiveSess.handoffFrom,
                 evidences: SessionEvidence.sorted(effectiveSess.evidences),
-                delegationSource: chatDelegationsByKey[key]?.sources?[effectiveSess.id],
+                delegationSource: delegationSource,
                 draftPreview: tDraftPreview,
-                draftKey: hasTopicDraft ? tDraftKey : nil,
-                hasActiveWatch: hasActiveWatch
+                draftKey: hasTopicDraft ? activeDraftKey : nil,
+                hasActiveWatch: hasActiveWatch,
+                isMainSession: isMain
             )
+        }
+
+        for sess in topicSessions {
+            let summary = buildSessionSummary(for: sess, isMain: false)
             topics.append(summary)
-            let isCoveredByComparison = effectiveSess.comparison?.chatId == chatId
-                && comparisons.contains(where: { $0.id == effectiveSess.comparison?.id })
+            let isCoveredByComparison = sess.comparison?.chatId == chatId
+                && comparisons.contains(where: { $0.id == sess.comparison?.id })
             if !isCoveredByComparison {
                 entries.append(.topicCard(summary))
             }
+        }
+        let mainSessionSummary: TopicSummary? = effectiveMainSess.flatMap { main in
+            let summary = buildSessionSummary(for: main, isMain: true)
+            let hasContent = !summary.runs.isEmpty
+                || !summary.queuedRuns.isEmpty
+                || !(main.preview?.isEmpty ?? true)
+                || summary.hasDraft
+                || summary.isPinned
+                || summary.hasActiveWatch
+                || (main.unreadSequence ?? 0) > 0
+            return hasContent ? summary : nil
         }
 
         entries.sort { a, b in
@@ -2371,7 +2376,8 @@ extension LeverStore {
             mainPermission: mainPermission,
             oldestMainSequence: oldestMainSeq,
             allRequestsByRun: requestsByRun,
-            chatTitleFromDetail: chatTitleFromDetail
+            chatTitleFromDetail: chatTitleFromDetail,
+            mainSessionSummary: mainSessionSummary
         )
     }
 

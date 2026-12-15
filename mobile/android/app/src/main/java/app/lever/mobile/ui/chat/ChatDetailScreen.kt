@@ -57,10 +57,12 @@ fun ChatDetailScreen(
     val agent = store.agentRecord(route.deviceId, route.agentId)
     val agentName = agent?.title?.takeIf { it.isNotBlank() } ?: route.agentId
     val timeline = state.activeTimeline
+    val isAllSessions = route.scope == ChatViewScope.ALL_SESSIONS
+    val agentLoadKey = "agent:${route.deviceId}:${route.agentId}"
     val chatKey = route.chatId?.let { LeverStore.chatKey(route.deviceId, it, route.isPrivate) }
-    val isLoading = chatKey != null && chatKey in state.loadingChatKeys
-    val hasMore = chatKey != null && state.hasMoreMainByKey[chatKey] == true
-    val isLoadingOlder = chatKey != null && chatKey in state.loadingOlderKeys
+    val isLoading = if (isAllSessions) agentLoadKey in state.loadingChatKeys else (chatKey != null && chatKey in state.loadingChatKeys)
+    val hasMore = !isAllSessions && chatKey != null && state.hasMoreMainByKey[chatKey] == true
+    val isLoadingOlder = !isAllSessions && chatKey != null && chatKey in state.loadingOlderKeys
 
     val listState = rememberLazyListState()
     val anchor = rememberTimelineScrollAnchorState(listState)
@@ -82,7 +84,30 @@ fun ChatDetailScreen(
 
     ObserveTimelineScrollAnchor(anchor)
 
-    val draftKey = route.chatId?.let { "${route.deviceId}|chat|$it" } ?: "${route.deviceId}|draft|${route.agentId}"
+    val draftKey = if (isAllSessions) {
+        "${route.deviceId}|draft|${route.agentId}"
+    } else {
+        route.chatId?.let { "${route.deviceId}|chat|$it" } ?: "${route.deviceId}|draft|${route.agentId}"
+    }
+    val (allSessionsSendChatId, allSessionsSendIsPrivate) = remember(
+        isAllSessions,
+        route.deviceId,
+        route.agentId,
+        route.chatId,
+        route.isPrivate,
+        state.feedRows,
+    ) {
+        if (isAllSessions) {
+            store.resolveNewTopicDestination(
+                deviceId = route.deviceId,
+                agentId = route.agentId,
+                currentChatId = route.chatId.orEmpty(),
+                currentIsPrivate = route.isPrivate,
+            )
+        } else {
+            route.chatId to route.isPrivate
+        }
+    }
 
     val linkContext = remember(device, route.agentId, agent?.workspaceRoots, agent?.primaryRootId) {
         ChatLinkContext(
@@ -104,13 +129,17 @@ fun ChatDetailScreen(
             .fillMaxSize()
             .background(colors.canvas),
     ) {
-        val chatDisplayTitle = timeline.mainSession?.title?.takeIf { it.isNotBlank() } ?: agentName
+        val chatDisplayTitle = if (isAllSessions) {
+            "$agentName · ${L("全部会话", "All sessions")}"
+        } else {
+            timeline.mainSession?.title?.takeIf { it.isNotBlank() } ?: agentName
+        }
         ConversationTopBar(
             title = chatDisplayTitle,
             isSyncing = isLoading || state.isSyncing,
             device = device,
             showDrawerUnreadDot = state.activeDrawer.activeTopics.any { it.isUnread },
-            onRename = if (canMutatePeer && !route.chatId.isNullOrEmpty()) {
+            onRename = if (!isAllSessions && canMutatePeer && !route.chatId.isNullOrEmpty()) {
                 { showRenameDialog = true }
             } else {
                 null
@@ -370,10 +399,11 @@ fun ChatDetailScreen(
         ComposerBar(
             deviceId = route.deviceId,
             agentId = route.agentId,
-            chatId = route.chatId,
-            isPrivate = route.isPrivate,
+            chatId = if (isAllSessions) allSessionsSendChatId else route.chatId,
+            isPrivate = if (isAllSessions) allSessionsSendIsPrivate else route.isPrivate,
             draftKey = draftKey,
             isChatComposer = true,
+            newSessionOnly = isAllSessions,
             initialDraft = state.composerDrafts[draftKey],
             quotedMessage = quotedMessage,
             onClearQuote = { quotedMessage = null },
@@ -384,12 +414,12 @@ fun ChatDetailScreen(
             },
             providers = state.providersByDevice[route.deviceId].orEmpty(),
             skills = state.skillsByDevice[route.deviceId].orEmpty(),
-            defaultProviderId = timeline.mainProvider ?: agent?.provider,
-            defaultModelId = timeline.mainModel ?: agent?.model,
-            defaultEffort = timeline.mainEffort ?: agent?.effort,
-            defaultSpeed = timeline.mainSpeed.ifEmpty { agent?.resolvedSpeed.orEmpty() },
-            defaultPermission = timeline.mainPermission ?: agent?.permission,
-            activeRun = timeline.mainActiveRun,
+            defaultProviderId = if (isAllSessions) agent?.provider else (timeline.mainProvider ?: agent?.provider),
+            defaultModelId = if (isAllSessions) agent?.model else (timeline.mainModel ?: agent?.model),
+            defaultEffort = if (isAllSessions) agent?.effort else (timeline.mainEffort ?: agent?.effort),
+            defaultSpeed = if (isAllSessions) agent?.resolvedSpeed.orEmpty() else timeline.mainSpeed.ifEmpty { agent?.resolvedSpeed.orEmpty() },
+            defaultPermission = if (isAllSessions) agent?.permission else (timeline.mainPermission ?: agent?.permission),
+            activeRun = if (isAllSessions) null else timeline.mainActiveRun,
             store = store,
             onSend = { text, newTopic, attachments, references, selection ->
                 scope.launch { anchor.scrollToBottom(animated = true) }
@@ -397,12 +427,19 @@ fun ChatDetailScreen(
                 val activeQuote = quotedMessage
                 editingSentRun = null
                 quotedMessage = null
+                val targetChatId = if (isAllSessions) allSessionsSendChatId else (route.chatId ?: activeSentEdit?.chatId)
+                val targetIsPrivate = if (isAllSessions) allSessionsSendIsPrivate else route.isPrivate
+                val targetMode = when {
+                    activeSentEdit != null -> SendTargetMode.Main
+                    isAllSessions || newTopic -> SendTargetMode.NewTopic
+                    else -> SendTargetMode.Main
+                }
                 store.sendMessage(
                     deviceId = route.deviceId,
                     agentId = route.agentId,
-                    chatId = route.chatId ?: activeSentEdit?.chatId,
-                    isPrivate = route.isPrivate,
-                    mode = if (activeSentEdit != null) SendTargetMode.Main else if (newTopic) SendTargetMode.NewTopic else SendTargetMode.Main,
+                    chatId = targetChatId,
+                    isPrivate = targetIsPrivate,
+                    mode = targetMode,
                     text = text,
                     attachments = attachments,
                     references = references,
@@ -417,26 +454,37 @@ fun ChatDetailScreen(
                 val activeQuote = quotedMessage
                 editingSentRun = null
                 quotedMessage = null
+                val targetChatId = if (isAllSessions) allSessionsSendChatId else (route.chatId ?: activeSentEdit?.chatId)
+                val targetIsPrivate = if (isAllSessions) allSessionsSendIsPrivate else route.isPrivate
+                val targetMode = when {
+                    activeSentEdit != null -> SendTargetMode.Main
+                    isAllSessions || newTopic -> SendTargetMode.NewTopic
+                    else -> SendTargetMode.Main
+                }
                 store.sendMessage(
                     deviceId = route.deviceId,
                     agentId = route.agentId,
-                    chatId = route.chatId ?: activeSentEdit?.chatId,
-                    isPrivate = route.isPrivate,
-                    mode = if (activeSentEdit != null) SendTargetMode.Main else if (newTopic) SendTargetMode.NewTopic else SendTargetMode.Main,
+                    chatId = targetChatId,
+                    isPrivate = targetIsPrivate,
+                    mode = targetMode,
                     text = text,
                     attachments = attachments,
                     references = references,
                     quote = activeQuote,
                     selection = selection,
-                    delivery = if (activeSentEdit != null) null else delivery,
-                    steerRunId = if (activeSentEdit != null) null else steerRunId,
+                    delivery = if (activeSentEdit != null || isAllSessions) null else delivery,
+                    steerRunId = if (activeSentEdit != null || isAllSessions) null else steerRunId,
                     replaceRunId = activeSentEdit?.id,
                 )
             },
-            onStopActiveRun = timeline.mainActiveRun?.let { active ->
-                {
-                    route.chatId?.let { cid ->
-                        store.sendRunAction("stop", route.deviceId, cid, route.isPrivate, active.id)
+            onStopActiveRun = if (isAllSessions) {
+                null
+            } else {
+                timeline.mainActiveRun?.let { active ->
+                    {
+                        route.chatId?.let { cid ->
+                            store.sendRunAction("stop", route.deviceId, cid, route.isPrivate, active.id)
+                        }
                     }
                 }
             },
@@ -454,18 +502,29 @@ fun ChatDetailScreen(
             store = store,
             onDismiss = { showDrawer = false },
             onSelectChat = { newChatId ->
-                store.openChat(ChatRoute(route.deviceId, route.agentId, newChatId, route.isPrivate))
-            },
-            onSelectTopic = { topicItem ->
                 store.openChat(
                     ChatRoute(
                         deviceId = route.deviceId,
                         agentId = route.agentId,
-                        chatId = topicItem.chatId.ifEmpty { route.chatId },
-                        isPrivate = topicItem.isPrivate,
-                        initialTopicId = topicItem.id,
+                        chatId = newChatId,
+                        isPrivate = route.isPrivate,
+                        scope = if (newChatId == null) ChatViewScope.ALL_SESSIONS else ChatViewScope.SINGLE_CHAT,
                     ),
                 )
+            },
+            onSelectTopic = { topicItem ->
+                val cid = topicItem.chatId.ifEmpty { route.chatId.orEmpty() }
+                if (cid.isNotEmpty()) {
+                    store.openTopic(
+                        TopicRoute(
+                            deviceId = route.deviceId,
+                            agentId = route.agentId,
+                            chatId = cid,
+                            isPrivate = topicItem.isPrivate,
+                            topicId = topicItem.id,
+                        ),
+                    )
+                }
             },
             onOpenAgentProfile = {
                 if (device != null && agent != null) onOpenAgentProfile(device, agent)

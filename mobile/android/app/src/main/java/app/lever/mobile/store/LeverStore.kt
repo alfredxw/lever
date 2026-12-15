@@ -670,11 +670,16 @@ class LeverStore(context: Context) {
         require(trimmed.isNotEmpty() && trimmed.length <= 120) {
             L("请输入 1~120 字的单行标题", "Enter a single-line title of 1-120 characters")
         }
-        val normalizedTopic = topicId?.takeIf { it.isNotEmpty() }
+        val rawTopic = topicId?.takeIf { it.isNotEmpty() }
+        val key = chatKey(deviceId, chatId, isPrivate)
+        val isMainTarget = rawTopic == null ||
+            indexByDevice[deviceId].orEmpty().any { it.kind == "session" && it.id == rawTopic && it.type == "main" } ||
+            chatRecordsByKey[key].orEmpty().any { it.kind == "session" && it.id == rawTopic && it.type == "main" }
+        val wireTopic = if (isMainTarget) null else rawTopic
         val body = LeverJson.encodeToString(
             buildJsonObject {
                 put("title", trimmed)
-                if (normalizedTopic != null) put("topicId", normalizedTopic)
+                if (wireTopic != null) put("topicId", wireTopic)
             },
         )
         LeverBridge.requestVoid(
@@ -682,24 +687,41 @@ class LeverStore(context: Context) {
             "$space/nodes/${enc(deviceId)}/chats/${enc(chatId)}/title",
             body,
         )
-        val targetKind = if (normalizedTopic != null) "session" else "chat"
-        val targetId = normalizedTopic ?: chatId
         indexByDevice[deviceId]?.let { list ->
-            val idx = list.indexOfFirst { it.kind == targetKind && it.id == targetId }
-            if (idx >= 0) {
-                val next = list.toMutableList()
-                next[idx] = next[idx].copy(title = trimmed)
-                indexByDevice[deviceId] = next
+            var changed = false
+            val next = list.map { rec ->
+                val matches = if (isMainTarget) {
+                    (rec.kind == "chat" && rec.id == chatId) ||
+                        (rec.kind == "session" && rec.chatId == chatId && rec.type == "main")
+                } else {
+                    rec.kind == "session" && rec.id == wireTopic
+                }
+                if (matches) {
+                    changed = true
+                    rec.copy(title = trimmed)
+                } else {
+                    rec
+                }
             }
+            if (changed) indexByDevice[deviceId] = next
         }
-        val key = chatKey(deviceId, chatId, isPrivate)
         chatRecordsByKey[key]?.let { list ->
-            val idx = list.indexOfFirst { it.kind == targetKind && it.id == targetId }
-            if (idx >= 0) {
-                val next = list.toMutableList()
-                next[idx] = next[idx].copy(title = trimmed)
-                chatRecordsByKey[key] = next
+            var changed = false
+            val next = list.map { rec ->
+                val matches = if (isMainTarget) {
+                    (rec.kind == "chat" && rec.id == chatId) ||
+                        (rec.kind == "session" && rec.chatId == chatId && rec.type == "main")
+                } else {
+                    rec.kind == "session" && rec.id == wireTopic
+                }
+                if (matches) {
+                    changed = true
+                    rec.copy(title = trimmed)
+                } else {
+                    rec
+                }
             }
+            if (changed) chatRecordsByKey[key] = next
         }
         rebuildProjections()
         rebuildActiveTimeline()
@@ -1168,17 +1190,35 @@ class LeverStore(context: Context) {
 
         scope.launch {
             fetchComposerMeta(route.deviceId, route.agentId)
-            val cid = route.chatId
-            if (cid != null) {
-                val key = chatKey(route.deviceId, cid, route.isPrivate)
-                if (chatRecordsByKey[key].isNullOrEmpty()) {
-                    val cached = db.loadAllRecords("chat:$key")
-                    if (cached.isNotEmpty()) {
-                        chatRecordsByKey[key] = cached
-                        rebuildActiveTimeline()
+            if (route.scope == ChatViewScope.ALL_SESSIONS) {
+                val agentChats = indexByDevice[route.deviceId].orEmpty()
+                    .filter { it.kind == "chat" && it.agentId == route.agentId }
+                var loadedFromDisk = false
+                for (chat in agentChats) {
+                    val key = chatKey(route.deviceId, chat.id, chat.isPrivate)
+                    if (chatRecordsByKey[key].isNullOrEmpty()) {
+                        val cached = db.loadAllRecords("chat:$key")
+                        if (cached.isNotEmpty()) {
+                            chatRecordsByKey[key] = cached
+                            loadedFromDisk = true
+                        }
                     }
                 }
-                refreshChat(route.deviceId, cid, route.isPrivate, showLoading = chatRecordsByKey[key].isNullOrEmpty())
+                if (loadedFromDisk) rebuildActiveTimeline()
+                refreshAgentSessions(route.deviceId, route.agentId, showLoading = !loadedFromDisk && agentChats.isNotEmpty())
+            } else {
+                val cid = route.chatId
+                if (cid != null) {
+                    val key = chatKey(route.deviceId, cid, route.isPrivate)
+                    if (chatRecordsByKey[key].isNullOrEmpty()) {
+                        val cached = db.loadAllRecords("chat:$key")
+                        if (cached.isNotEmpty()) {
+                            chatRecordsByKey[key] = cached
+                            rebuildActiveTimeline()
+                        }
+                    }
+                    refreshChat(route.deviceId, cid, route.isPrivate, showLoading = chatRecordsByKey[key].isNullOrEmpty())
+                }
             }
             route.initialTopicId?.takeIf { it.isNotEmpty() }?.let { tid ->
                 val targetCid = route.chatId ?: _state.value.activeDrawer.activeTopics.firstOrNull { it.id == tid }?.chatId
@@ -1195,22 +1235,111 @@ class LeverStore(context: Context) {
     }
 
     fun openTopic(route: TopicRoute) {
-        _state.update { it.copy(activeTopicRoute = route) }
+        _state.update { it.copy(selectedTab = MainTab.CHATS, activeTopicRoute = route) }
+        rebuildActiveDrawer()
+        rebuildActiveTimeline()
+        syncActiveChatWatch()
         scope.launch {
+            fetchComposerMeta(route.deviceId, route.agentId)
+            val key = chatKey(route.deviceId, route.chatId, route.isPrivate)
+            if (chatRecordsByKey[key].isNullOrEmpty()) {
+                val cached = db.loadAllRecords("chat:$key")
+                if (cached.isNotEmpty()) {
+                    chatRecordsByKey[key] = cached
+                    rebuildActiveTimeline()
+                }
+            }
             refreshTopic(route.deviceId, route.chatId, route.isPrivate, route.topicId, showLoading = true)
         }
     }
 
     fun closeTopic() {
         _state.update { it.copy(activeTopicRoute = null) }
+        rebuildActiveDrawer()
+        rebuildActiveTimeline()
+        syncActiveChatWatch()
     }
 
     private fun syncActiveChatWatch() {
-        val route = _state.value.activeChatRoute
-        if (route?.chatId != null) {
-            LeverBridge.watchChat(route.deviceId, route.chatId, "")
+        val topicRoute = _state.value.activeTopicRoute
+        val chatRoute = _state.value.activeChatRoute
+        val targetDevice = topicRoute?.deviceId ?: chatRoute?.deviceId
+        val targetChat = topicRoute?.chatId ?: chatRoute?.chatId
+        if (targetDevice != null && !targetChat.isNullOrEmpty()) {
+            LeverBridge.watchChat(targetDevice, targetChat, "")
         } else {
             LeverBridge.watchChat("", "", "")
+        }
+    }
+
+    fun refreshAgentSessions(deviceId: String, agentId: String, showLoading: Boolean = false) {
+        val space = _state.value.spacePath ?: return
+        val loadKey = "agent:$deviceId:$agentId"
+        scope.launch {
+            if (showLoading) _state.update { it.copy(loadingChatKeys = it.loadingChatKeys + loadKey) }
+            runCatching {
+                val path = "$space/nodes/$deviceId/agents/${enc(agentId)}/topics?limit=30&before=0&steps=lazy&includeMain=1"
+                val resp = LeverBridge.requestWithSource<PeerAgentTopicsPage>("GET", path)
+                val page = resp.value
+                val privateByChatId = indexByDevice[deviceId].orEmpty()
+                    .filter { it.kind == "chat" && it.agentId == agentId }
+                    .associate { it.id to it.isPrivate }
+                val chatTitleById = page.chats.orEmpty().associate { it.id to it.title }
+                val replyCountBySession = page.entries.orEmpty()
+                    .mapNotNull { e ->
+                        val sid = e.sessionId?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+                        val cnt = e.replyCount ?: return@mapNotNull null
+                        sid to (cnt + 1)
+                    }
+                    .toMap()
+                val recordsByChat = mutableMapOf<String, MutableList<ArchiveRecord>>()
+                for (ch in page.chats.orEmpty()) {
+                    recordsByChat.getOrPut(ch.id) { mutableListOf() }.add(ch.toRecord())
+                }
+                for (sess in page.sessions.orEmpty()) {
+                    var rec = sess.toRecord()
+                    if (rec.type == "main" && rec.title.isNullOrBlank()) {
+                        val fallback = chatTitleById[sess.chatId]
+                        if (!fallback.isNullOrBlank()) rec = rec.copy(title = fallback)
+                    }
+                    replyCountBySession[sess.id]?.let { rc ->
+                        rec = rec.copy(replyCount = maxOf(rec.replyCount ?: 0, rc))
+                    }
+                    recordsByChat.getOrPut(sess.chatId) { mutableListOf() }.add(rec)
+                }
+                val seenRuns = mutableSetOf<String>()
+                for (run in page.runs.orEmpty()) {
+                    if (seenRuns.add(run.id)) {
+                        recordsByChat.getOrPut(run.chatId) { mutableListOf() }.add(run.toRecord())
+                    }
+                }
+                for (previewList in page.topicPreviews.orEmpty().values) {
+                    for (run in previewList) {
+                        if (seenRuns.add(run.id)) {
+                            recordsByChat.getOrPut(run.chatId) { mutableListOf() }.add(run.toRecord())
+                        }
+                    }
+                }
+                for (req in page.requests.orEmpty()) {
+                    recordsByChat.getOrPut(req.chatId) { mutableListOf() }.add(req.toRecord())
+                }
+                for ((cid, incoming) in recordsByChat) {
+                    if (cid.isEmpty()) continue
+                    val key = chatKey(deviceId, cid, privateByChatId[cid] == true)
+                    val merged = mergeChatRecords(chatRecordsByKey[key].orEmpty(), incoming)
+                    chatRecordsByKey[key] = merged
+                    db.upsertRecords("chat:$key", incoming)
+                }
+                for (comp in page.comparisons.orEmpty()) {
+                    if (comp.chatId.isEmpty()) continue
+                    val key = chatKey(deviceId, comp.chatId, privateByChatId[comp.chatId] == true)
+                    val existing = comparisonsByKey[key].orEmpty().filterNot { it.id == comp.id }
+                    comparisonsByKey[key] = existing + comp
+                }
+                rebuildActiveDrawer()
+                rebuildActiveTimeline()
+            }
+            _state.update { it.copy(loadingChatKeys = it.loadingChatKeys - loadKey) }
         }
     }
 
@@ -1703,6 +1832,9 @@ class LeverStore(context: Context) {
                     refreshTopic(deviceId, resolvedChatId, isPrivate, mode.topicId)
                 } else if (resolvedChatId != null) {
                     refreshChat(deviceId, resolvedChatId, isPrivate)
+                }
+                if (_state.value.activeChatRoute?.scope == ChatViewScope.ALL_SESSIONS) {
+                    refreshAgentSessions(deviceId, agentId)
                 }
                 refreshAll(silent = true)
             }.onFailure { err ->
@@ -2976,11 +3108,14 @@ class LeverStore(context: Context) {
     }
 
     private fun rebuildActiveDrawer() {
-        val route = _state.value.activeChatRoute ?: return
+        val topicRoute = _state.value.activeTopicRoute
+        val chatRoute = _state.value.activeChatRoute
+        val deviceId = topicRoute?.deviceId ?: chatRoute?.deviceId ?: return
+        val agentId = topicRoute?.agentId ?: chatRoute?.agentId ?: return
         val drawer = LeverStoreProjections.buildAgentDrawerData(
-            deviceId = route.deviceId,
-            agentId = route.agentId,
-            indexRecords = indexByDevice[route.deviceId].orEmpty(),
+            deviceId = deviceId,
+            agentId = agentId,
+            indexRecords = indexByDevice[deviceId].orEmpty(),
             localReadCursors = localReadCursors,
             localClearedCursors = localClearedCursors,
             localRestoreBase = localRestoreBase,
@@ -2992,10 +3127,69 @@ class LeverStore(context: Context) {
     }
 
     private fun rebuildActiveTimeline() {
+        val topicRoute = _state.value.activeTopicRoute
+        if (topicRoute != null) {
+            val key = chatKey(topicRoute.deviceId, topicRoute.chatId, topicRoute.isPrivate)
+            val indexForChat = indexByDevice[topicRoute.deviceId].orEmpty().filter {
+                (it.kind == "chat" && it.id == topicRoute.chatId) ||
+                    (it.kind == "session" && it.chatId == topicRoute.chatId)
+            }
+            val detailRecords = chatRecordsByKey[key].orEmpty()
+            val combinedRecords = if (indexForChat.isEmpty()) detailRecords else mergeChatRecords(indexForChat, detailRecords)
+            val snap = LeverStoreProjections.buildTimelineSnapshot(
+                deviceId = topicRoute.deviceId,
+                chatId = topicRoute.chatId,
+                agentId = topicRoute.agentId,
+                records = combinedRecords,
+                queuedRuns = queuedRunsByKey[key].orEmpty(),
+                comparisons = comparisonsByKey[key].orEmpty(),
+                pendingSends = pendingSends,
+                localReadCursors = localReadCursors,
+                localClearedCursors = localClearedCursors,
+                localRestoreBase = localRestoreBase,
+                localPinOverrides = localPinOverrides,
+                composerDrafts = _state.value.composerDrafts,
+            )
+            _state.update { it.copy(activeTimeline = snap) }
+            return
+        }
+
         val route = _state.value.activeChatRoute ?: return
+        if (route.scope == ChatViewScope.ALL_SESSIONS) {
+            val indexRecords = indexByDevice[route.deviceId].orEmpty()
+            val agentChats = indexRecords.filter { it.kind == "chat" && it.agentId == route.agentId }
+            val byChatRecords = agentChats.associate { ch ->
+                ch.id to chatRecordsByKey[chatKey(route.deviceId, ch.id, ch.isPrivate)].orEmpty()
+            }
+            val byChatQueued = agentChats.associate { ch ->
+                ch.id to queuedRunsByKey[chatKey(route.deviceId, ch.id, ch.isPrivate)].orEmpty()
+            }
+            val byChatComps = agentChats.associate { ch ->
+                ch.id to comparisonsByKey[chatKey(route.deviceId, ch.id, ch.isPrivate)].orEmpty()
+            }
+            val snap = LeverStoreProjections.buildAgentSessionsSnapshot(
+                deviceId = route.deviceId,
+                agentId = route.agentId,
+                indexRecords = indexRecords,
+                chatRecordsByChatId = byChatRecords,
+                queuedRunsByChatId = byChatQueued,
+                comparisonsByChatId = byChatComps,
+                pendingSends = pendingSends,
+                localReadCursors = localReadCursors,
+                localClearedCursors = localClearedCursors,
+                localRestoreBase = localRestoreBase,
+                localPinOverrides = localPinOverrides,
+                composerDrafts = _state.value.composerDrafts,
+            )
+            _state.update { it.copy(activeTimeline = snap) }
+            return
+        }
+
         val key = route.chatId?.let { chatKey(route.deviceId, it, route.isPrivate) }
         val indexSessions = route.chatId?.let { cid ->
-            indexByDevice[route.deviceId].orEmpty().filter { it.kind == "session" && it.chatId == cid }
+            indexByDevice[route.deviceId].orEmpty().filter {
+                (it.kind == "chat" && it.id == cid) || (it.kind == "session" && it.chatId == cid)
+            }
         }.orEmpty()
         val detailRecords = key?.let { chatRecordsByKey[it] }.orEmpty()
         val combinedRecords = if (indexSessions.isEmpty()) detailRecords else mergeChatRecords(indexSessions, detailRecords)

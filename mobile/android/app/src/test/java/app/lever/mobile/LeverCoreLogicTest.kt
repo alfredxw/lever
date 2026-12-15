@@ -230,8 +230,81 @@ class LeverCoreLogicTest {
         assertEquals(1, rows.size)
         assertEquals("Coder", rows[0].name)
         assertEquals(1, rows[0].unreadSessionCount)
-        assertEquals(1, rows[0].activeTopics.size)
-        assertEquals("Android Refactor", rows[0].activeTopics[0].title)
+        assertEquals(2, rows[0].activeTopics.size)
+        assertEquals(setOf("sess-main", "sess-topic-1"), rows[0].activeTopics.map { it.id }.toSet())
+        assertEquals("Android Refactor", rows[0].activeTopics.first { it.id == "sess-topic-1" }.title)
+    }
+
+    @Test
+    fun unifiesMainAndTopicSessionsInAgentFeedAndDrawerClearProtection() {
+        val indexRecords = listOf(
+            ArchiveRecord(
+                kind = "chat",
+                id = "chat-1",
+                agentId = "ag-1",
+                title = "Release Prep",
+                updatedAt = "2026-12-04T00:01:00Z",
+            ),
+            ArchiveRecord(
+                kind = "session",
+                id = "sess-main",
+                agentId = "ag-1",
+                chatId = "chat-1",
+                type = "main",
+                preview = "Main follow-up",
+                unreadSequence = 4L,
+                readSequence = 4L,
+                pinnedAt = 1700000000L,
+                messageAt = "2026-12-04T00:01:00Z",
+            ),
+            ArchiveRecord(
+                kind = "session",
+                id = "sess-topic",
+                agentId = "ag-1",
+                chatId = "chat-1",
+                type = "topic",
+                title = "CI Fix",
+                preview = "Tests green",
+                unreadSequence = 2L,
+                readSequence = 2L,
+                messageAt = "2026-12-04T00:02:00Z",
+            ),
+        )
+        val snapshot = LeverStoreProjections.buildAgentSessionsSnapshot(
+            deviceId = "mac-1",
+            agentId = "ag-1",
+            indexRecords = indexRecords,
+            chatRecordsByChatId = emptyMap(),
+            queuedRunsByChatId = emptyMap(),
+            comparisonsByChatId = emptyMap(),
+            pendingSends = emptyList(),
+            localReadCursors = emptyMap(),
+            localClearedCursors = emptyMap(),
+            localRestoreBase = emptyMap(),
+            localPinOverrides = emptyMap(),
+            composerDrafts = emptyMap(),
+        )
+        assertEquals(2, snapshot.topics.size)
+        val mainCard = snapshot.topics.first { it.id == "sess-main" }
+        assertTrue(mainCard.isMainSession)
+        assertEquals("Release Prep", mainCard.title)
+        assertTrue(mainCard.isPinned)
+        assertFalse(mainCard.canClear)
+
+        val drawer = LeverStoreProjections.buildAgentDrawerData(
+            deviceId = "mac-1",
+            agentId = "ag-1",
+            indexRecords = indexRecords,
+            localReadCursors = emptyMap(),
+            localClearedCursors = emptyMap(),
+            localRestoreBase = emptyMap(),
+            localPinOverrides = emptyMap(),
+            composerDrafts = emptyMap(),
+            topicSortPreference = TopicSortPreference.RECENT,
+        )
+        assertEquals(2, drawer.activeTopics.size)
+        // Pinned main session is protected; unpinned topic session is clearable.
+        assertEquals(listOf("sess-topic"), drawer.clearableMarks.map { it.sessionId })
     }
 
     @Test

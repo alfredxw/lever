@@ -264,6 +264,17 @@ struct TopicDetailView: View {
 
     private var topic: TopicSummary? {
         topicSnapshot.topics.first(where: { $0.id == currentTopicId })
+            ?? (topicSnapshot.mainSessionSummary?.id == currentTopicId
+                ? topicSnapshot.mainSessionSummary
+                : nil)
+    }
+
+    private var isMainSession: Bool {
+        topic?.isMainSession == true || topicSnapshot.mainSession?.id == currentTopicId
+    }
+
+    private var replySendMode: SendTargetMode {
+        isMainSession ? .main : .topicReply(currentTopicId)
     }
 
     private var chatDelegations: ChatDelegationsSpec? {
@@ -300,7 +311,12 @@ struct TopicDetailView: View {
            !idxTitle.isEmpty {
             return idxTitle
         }
-        return L("话题", "Topic")
+        if isMainSession,
+           let chatTitle = topicSnapshot.chatTitleFromDetail?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !chatTitle.isEmpty {
+            return chatTitle
+        }
+        return L("会话", "Session")
     }
 
     private var isLoadingTopic: Bool {
@@ -3649,7 +3665,7 @@ struct TopicDetailView: View {
 
         let targetChatId = currentChatId
         let targetIsPrivate = currentIsPrivate
-        let targetTopicId = currentTopicId
+        let sendMode = replySendMode
 
         // 0. Editing & resending a historical sent message
         if let sentRun = editingSentRun {
@@ -3667,7 +3683,7 @@ struct TopicDetailView: View {
                         chatId: targetChatId,
                         isPrivate: targetIsPrivate,
                         text: text,
-                        mode: .topicReply(targetTopicId),
+                        mode: sendMode,
                         selection: selection,
                         attachmentIds: uploadedIds.isEmpty ? nil : uploadedIds,
                         references: resolvedRefs.isEmpty ? nil : resolvedRefs,
@@ -3707,7 +3723,7 @@ struct TopicDetailView: View {
                         chatId: targetChatId,
                         isPrivate: targetIsPrivate,
                         text: text,
-                        mode: .topicReply(targetTopicId),
+                        mode: sendMode,
                         selection: selection,
                         attachmentIds: uploadedIds.isEmpty ? nil : uploadedIds,
                         references: resolvedRefs.isEmpty ? nil : resolvedRefs,
@@ -3768,7 +3784,7 @@ struct TopicDetailView: View {
                 chatId: targetChatId,
                 isPrivate: targetIsPrivate,
                 text: text,
-                mode: .topicReply(targetTopicId),
+                mode: sendMode,
                 attachments: uploadedRefs,
                 selection: selection
             )
@@ -3802,7 +3818,7 @@ struct TopicDetailView: View {
                     chatId: targetChatId,
                     isPrivate: targetIsPrivate,
                     text: text,
-                    mode: .topicReply(targetTopicId),
+                    mode: sendMode,
                     selection: selection,
                     attachmentIds: uploadedIds.isEmpty ? nil : uploadedIds,
                     references: resolvedRefs.isEmpty ? nil : resolvedRefs,

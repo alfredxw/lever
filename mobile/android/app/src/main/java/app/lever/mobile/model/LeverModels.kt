@@ -2116,6 +2116,31 @@ data class PeerIndex(
 }
 
 @Serializable
+data class PeerAgentTopicsPage(
+    val agentId: String = "",
+    val chats: List<PeerIndex.Chat>? = null,
+    val sessions: List<PeerIndex.Session>? = null,
+    val entries: List<Entry>? = null,
+    val runs: List<PeerHistory.Run>? = null,
+    val topicPreviews: Map<String, List<PeerHistory.Run>>? = null,
+    val requests: List<PeerHistory.Request>? = null,
+    val comparisons: List<ComparisonRecord>? = null,
+    val cursor: Long? = null,
+    val syncCursor: SyncCursor? = null,
+    val hasMore: Boolean? = null,
+) {
+    @Serializable
+    data class Entry(
+        val sessionId: String? = null,
+        val runId: String? = null,
+        val kind: String? = null,
+        val sequence: Long? = null,
+        val replyCount: Int? = null,
+        val comparisonId: String? = null,
+    )
+}
+
+@Serializable
 data class PeerHistory(
     val chat: PeerIndex.Chat? = null,
     val session: PeerIndex.Session? = null,
@@ -2587,6 +2612,11 @@ enum class MainTab {
         }
 }
 
+enum class ChatViewScope {
+    ALL_SESSIONS,
+    SINGLE_CHAT,
+}
+
 @Immutable
 data class ChatRoute(
     val deviceId: String,
@@ -2594,8 +2624,9 @@ data class ChatRoute(
     val chatId: String? = null,
     val isPrivate: Boolean = false,
     val initialTopicId: String? = null,
+    val scope: ChatViewScope = ChatViewScope.ALL_SESSIONS,
 ) {
-    val id: String get() = "$deviceId:$agentId:${chatId ?: "new"}:$isPrivate"
+    val id: String get() = "$deviceId:$agentId:${scope.name}:${chatId ?: "new"}:$isPrivate"
 }
 
 @Immutable
@@ -2795,6 +2826,7 @@ data class TopicSummary(
     val opening: TopicOpening? = null,
     val handoffFrom: SessionHandoff? = null,
     val evidences: List<SessionEvidence> = emptyList(),
+    val isMainSession: Boolean = false,
 )
 
 @Immutable
@@ -2845,6 +2877,7 @@ data class TimelineSnapshot(
     val mainSpeed: String = "",
     val mainPermission: String? = null,
     val oldestMainSequence: Long? = null,
+    val mainSessionSummary: TopicSummary? = null,
 )
 
 sealed interface SendTargetMode {
