@@ -12,25 +12,29 @@ check_relay_deploy_files() {
   docker compose --env-file deploy/relay/.env.example -f deploy/relay/compose.yaml config --quiet
 }
 
+check_mobile_note_bundle() {
+  local dir="$1"
+  if [[ ! -s "$dir/mobile-note.html" ]]; then
+    echo "Missing mobile note editor bundle in $dir." >&2
+    echo "Rebuild with: pnpm --dir web exec vite build --mode mobile-note" >&2
+    return 1
+  fi
+  local js_files=("$dir"/assets/mobile-note-*.js)
+  if [[ ${#js_files[@]} -ne 1 || ! -s "${js_files[0]}" ]]; then
+    echo "Expected exactly one mobile-note JS bundle in $dir/assets/." >&2
+    return 1
+  fi
+  if ! grep -Fq "baseMarkdown" "${js_files[0]}" || grep -Fq "baseContent" "${js_files[0]}"; then
+    echo "Stale mobile-note bundle detected in $dir (${js_files[0]}): expected Markdown protocol (baseMarkdown) without legacy baseContent." >&2
+    return 1
+  fi
+}
+
 check_mobile_note_bundles() {
   local android_dir="mobile/android/app/src/main/assets/NoteEditor"
   local ios_dir="mobile/ios/Lever/Resources/NoteEditor"
-  for dir in "$android_dir" "$ios_dir"; do
-    if [[ ! -s "$dir/mobile-note.html" ]]; then
-      echo "Missing mobile note editor bundle in $dir." >&2
-      echo "Rebuild with: pnpm --dir web exec vite build --mode mobile-note" >&2
-      return 1
-    fi
-    local js_files=("$dir"/assets/mobile-note-*.js)
-    if [[ ${#js_files[@]} -ne 1 || ! -s "${js_files[0]}" ]]; then
-      echo "Expected exactly one mobile-note JS bundle in $dir/assets/." >&2
-      return 1
-    fi
-    if ! grep -Fq "baseMarkdown" "${js_files[0]}" || grep -Fq "baseContent" "${js_files[0]}"; then
-      echo "Stale mobile-note bundle detected in $dir (${js_files[0]}): expected Markdown protocol (baseMarkdown) without legacy baseContent." >&2
-      return 1
-    fi
-  done
+  check_mobile_note_bundle "$android_dir"
+  check_mobile_note_bundle "$ios_dir"
   if ! diff -rq "$android_dir" "$ios_dir"; then
     echo "Android and iOS NoteEditor bundles are out of sync!" >&2
     echo "Rebuild with: pnpm --dir web exec vite build --mode mobile-note and copy web/dist-mobile-note/. to both $android_dir and $ios_dir." >&2
@@ -66,7 +70,6 @@ case "$1" in
     check_mobile_note_bundles
     ;;
   macos)
-    check_mobile_note_bundles
     pnpm --dir web install --frozen-lockfile
     pnpm --dir web build
     rm -rf desktop/resources/bin
@@ -155,7 +158,7 @@ case "$1" in
     cp "$installer" "$blockmap" "$manifest" "$package_dir/"
     ;;
   android)
-    check_mobile_note_bundles
+    check_mobile_note_bundle "mobile/android/app/src/main/assets/NoteEditor"
     apk="$package_dir/lever-mobile-$VERSION-android.apk"
     build_tools="$ANDROID_HOME/build-tools/36.0.0"
     source_apk="mobile/dist/android/lever-mobile-$VERSION.apk"
