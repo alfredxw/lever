@@ -75,7 +75,7 @@ func codex(ctx context.Context, in Input, sink Sink) (err error) {
 					prev.close()
 					prev = nil
 				}
-			} else if in.MCPURL != "" {
+			} else if in.MCPURL != "" && (!in.StableMCPToken || prev.mcpEndpoint != in.MCPURL+"\x00"+in.MCPToken) {
 				prev.close()
 				prev = nil
 			}
@@ -107,10 +107,15 @@ func codex(ctx context.Context, in Input, sink Sink) (err error) {
 		cmd.Args = insertCodexShadowArgs(cmd.Args, in.Provider)
 		cmd.Dir = cwd
 		var relay *claudeMCPRelay
+		var mcpEndpoint string
 		if poolEnabled && in.MCPURL != "" {
-			relay, err = newHTTPMCPRelay(in.MCPURL, in.MCPToken)
-			if err != nil {
-				return err
+			if in.StableMCPToken {
+				mcpEndpoint = in.MCPURL + "\x00" + in.MCPToken
+			} else {
+				relay, err = newHTTPMCPRelay(in.MCPURL, in.MCPToken)
+				if err != nil {
+					return err
+				}
 			}
 		}
 		var cliRelay *agentCLIRelay
@@ -152,7 +157,8 @@ func codex(ctx context.Context, in Input, sink Sink) (err error) {
 			cwd:        cwd,
 			roots:      roots,
 			spec:       spec,
-			mcpRelay:   relay,
+			mcpRelay:    relay,
+			mcpEndpoint: mcpEndpoint,
 			cliRelay:   cliRelay,
 		}
 	}

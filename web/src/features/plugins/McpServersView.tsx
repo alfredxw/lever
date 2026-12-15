@@ -7,13 +7,17 @@ import {
   ArrowUpRight,
   ChevronRight,
   Compass,
+  Copy,
   Download,
+  ExternalLink,
   Globe,
   KeyRound,
+  LogOut,
   Pencil,
   Plug,
   Plus,
   RefreshCw,
+  RotateCw,
   Search,
   Terminal,
   Trash2,
@@ -25,6 +29,7 @@ import { useHost } from "@/api/hostContext";
 import type {
   Agent,
   DiscoveredMCPServer,
+  MCPOAuthStartResult,
   MCPServer,
   Overview,
   ProviderInfo,
@@ -60,21 +65,27 @@ import { AgentAvatar } from "@/features/agents/AgentAvatar";
 import { McpServerDialog } from "./McpServerDialog";
 import {
   formatTokenCount,
+  isRemoteMcpTransport,
   isSystemCapabilityMcpId,
   mcpEndpointSummary,
   mcpFallbackDescriptionKey,
+  mcpTransportBadge,
   RECOMMENDED_MCP_PRESETS,
   type RecommendedMcpPreset,
 } from "./mcpPresets";
 import {
+  cancelMcpOAuth,
   createMcpServer,
   deleteMcpServer,
   discoveredMcpServersQuery,
   importDiscoveredMcpServer,
+  logoutMcpOAuth,
   mcpServersQuery,
   probeMcpServer,
+  reconnectMcpServer,
   setMcpServerAgentScope,
   setMcpServerEnabled,
+  startMcpOAuth,
 } from "./mcpQuery";
 
 type StatusFilter = "all" | "enabled" | "off";
@@ -129,6 +140,13 @@ export function McpServersView({
   );
   const [deleting, setDeleting] = useState<MCPServer | null>(null);
   const [probingIds, setProbingIds] = useState<Set<string>>(() => new Set());
+  const [reconnectingIds, setReconnectingIds] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const [pendingOAuth, setPendingOAuth] = useState<{
+    serverId: string;
+    result: MCPOAuthStartResult;
+  } | null>(null);
   const [importingKey, setImportingKey] = useState<string | null>(null);
   const [addingPresetId, setAddingPresetId] = useState<string | null>(null);
 
@@ -283,6 +301,69 @@ export function McpServersView({
     },
   });
 
+  const reconnectMutation = useMutation({
+    mutationFn: (id: string) => reconnectMcpServer(id, queryClient),
+    onMutate: (id) => {
+      setReconnectingIds((prev) => new Set(prev).add(id));
+    },
+    onSuccess: (updated) => {
+      queryClient.setQueryData<MCPServer[]>(mcpServersQuery.queryKey, (prev) =>
+        prev?.map((item) => (item.id === updated.id ? updated : item)),
+      );
+      toast.success(t("mcp.toast.reconnected", { name: updated.name }));
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : t("common.error"));
+      void queryClient.invalidateQueries({ queryKey: mcpServersQuery.queryKey });
+    },
+    onSettled: (_, __, id) => {
+      setReconnectingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(id);
+        return next;
+      });
+    },
+  });
+
+  const startOAuthMutation = useMutation({
+    mutationFn: (id: string) => startMcpOAuth(id, true, queryClient),
+    onSuccess: (res, id) => {
+      setPendingOAuth({ serverId: id, result: res });
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : t("common.error"));
+    },
+  });
+
+  const cancelOAuthMutation = useMutation({
+    mutationFn: (id: string) => cancelMcpOAuth(id, queryClient),
+    onSuccess: () => {
+      setPendingOAuth(null);
+    },
+  });
+
+  const logoutOAuthMutation = useMutation({
+    mutationFn: (id: string) => logoutMcpOAuth(id, queryClient),
+    onSuccess: (updated) => {
+      queryClient.setQueryData<MCPServer[]>(mcpServersQuery.queryKey, (prev) =>
+        prev?.map((item) => (item.id === updated.id ? updated : item)),
+      );
+      setPendingOAuth((cur) => (cur?.serverId === updated.id ? null : cur));
+      toast.success(t("mcp.oauth.signedOut"));
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : t("common.error"));
+    },
+  });
+
+  useEffect(() => {
+    if (!pendingOAuth) return;
+    const srv = servers.find((s) => s.id === pendingOAuth.serverId);
+    if (srv?.authStatus === "authenticated") {
+      setPendingOAuth(null);
+    }
+  }, [pendingOAuth, servers]);
+
   const importMutation = useMutation({
     mutationFn: (item: DiscoveredMCPServer) =>
       importDiscoveredMcpServer(
@@ -422,14 +503,30 @@ export function McpServersView({
 
   if (selected) {
     const isProbing = probingIds.has(selected.id);
+    const isReconnecting = reconnectingIds.has(selected.id);
     const isSystem = isSystemCapabilityMcpId(selected.id);
+    const isRemote = isRemoteMcpTransport(selected.transport);
+    const showOAuthBar =
+      isRemote &&
+      (selected.authMode === "oauth" ||
+        selected.authStatus === "authenticated" ||
+        selected.authStatus === "needs_auth" ||
+        selected.authStatus === "expired" ||
+        selected.runtimeStatus === "needs_auth" ||
+        selected.probe?.authRequired);
+    const activeOAuthFlow =
+      pendingOAuth?.serverId === selected.id ? pendingOAuth.result : null;
+    const transportLabel =
+      selected.transport === "http"
+        ? t("mcp.transport.http")
+        : selected.transport === "sse"
+          ? t("mcp.transport.sse")
+          : t("mcp.transport.stdio");
     const plainEntries = Object.entries(
-      (selected.transport === "http" ? selected.headers : selected.env) ?? {},
+      (isRemote ? selected.headers : selected.env) ?? {},
     ).sort(([a], [b]) => a.localeCompare(b));
     const secretKeys = (
-      (selected.transport === "http"
-        ? selected.secretHeaderKeys
-        : selected.secretEnvKeys) ?? []
+      (isRemote ? selected.secretHeaderKeys : selected.secretEnvKeys) ?? []
     )
       .slice()
       .sort();
@@ -469,18 +566,14 @@ export function McpServersView({
                   <ArrowUpRight data-icon="inline-end" />
                 </Button>
               )}
-              <span className="plugin-origin-pill">
-                {selected.transport === "http"
-                  ? t("mcp.transport.http")
-                  : t("mcp.transport.stdio")}
-              </span>
+              <span className="plugin-origin-pill">{transportLabel}</span>
             </div>
           </div>
 
           <div className="plugins-title">
             <div className="plugins-detail-identity">
               <span className="plugin-icon">
-                {selected.transport === "http" ? (
+                {isRemote ? (
                   <Globe className="size-6 text-muted-foreground" />
                 ) : (
                   <Terminal className="size-6 text-muted-foreground" />
@@ -499,20 +592,36 @@ export function McpServersView({
               </div>
             </div>
             <div className="flex shrink-0 flex-wrap items-center gap-2">
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={isProbing}
+                onClick={() => probeMutation.mutate(selected.id)}
+              >
+                <RefreshCw
+                  data-icon="inline-start"
+                  className={isProbing ? "animate-spin" : undefined}
+                />
+                {t(isProbing ? "mcp.probing" : "mcp.probe")}
+              </Button>
+              {(selected.runtimeStatus === "backoff" ||
+                selected.runtimeStatus === "ready" ||
+                (probe && !probe.ok)) && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={isReconnecting}
+                  onClick={() => reconnectMutation.mutate(selected.id)}
+                >
+                  <RotateCw
+                    data-icon="inline-start"
+                    className={isReconnecting ? "animate-spin" : undefined}
+                  />
+                  {t(isReconnecting ? "mcp.reconnecting" : "mcp.reconnect")}
+                </Button>
+              )}
               {!peer && (
                 <>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    disabled={isProbing}
-                    onClick={() => probeMutation.mutate(selected.id)}
-                  >
-                    <RefreshCw
-                      data-icon="inline-start"
-                      className={isProbing ? "animate-spin" : undefined}
-                    />
-                    {t(isProbing ? "mcp.probing" : "mcp.probe")}
-                  </Button>
                   <Button
                     size="sm"
                     variant="outline"
@@ -535,7 +644,7 @@ export function McpServersView({
               <Switch
                 aria-label={t("mcp.toggleServer", { name: selected.name })}
                 checked={selected.enabled}
-                disabled={peer || toggleMutation.isPending}
+                disabled={toggleMutation.isPending}
                 onCheckedChange={(enabled) =>
                   toggleMutation.mutate({ id: selected.id, enabled })
                 }
@@ -553,24 +662,138 @@ export function McpServersView({
                   <span className="text-muted-foreground">
                     {t("mcp.form.transport")}
                   </span>
-                  <span>
-                    {selected.transport === "http"
-                      ? t("mcp.transport.http")
-                      : t("mcp.transport.stdio")}
-                  </span>
+                  <span>{transportLabel}</span>
                 </div>
                 <div className="flex flex-wrap items-start justify-between gap-2 px-4 py-2.5">
                   <span className="text-muted-foreground">
-                    {t(
-                      selected.transport === "http"
-                        ? "mcp.form.url"
-                        : "mcp.form.command",
-                    )}
+                    {t(isRemote ? "mcp.form.url" : "mcp.form.command")}
                   </span>
                   <span className="max-w-full break-all text-end font-mono text-xs">
                     {mcpEndpointSummary(selected)}
                   </span>
                 </div>
+                {!isRemote && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5">
+                    <span className="text-muted-foreground">
+                      {t("mcp.detail.isolation")}
+                    </span>
+                    <span>
+                      {t(
+                        selected.isolation === "workspace"
+                          ? "mcp.form.isolationWorkspace"
+                          : "mcp.form.isolationShared",
+                      )}
+                    </span>
+                  </div>
+                )}
+                {selected.runtimeStatus && selected.runtimeStatus !== "idle" && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5">
+                    <span className="text-muted-foreground">
+                      {t("mcp.detail.runtimeStatus")}
+                    </span>
+                    <span className="text-xs">
+                      {t(`mcp.runtime.${selected.runtimeStatus}`)}
+                    </span>
+                  </div>
+                )}
+                {showOAuthBar && (
+                  <div className="flex flex-col gap-2.5 px-4 py-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-muted-foreground">
+                        {t("mcp.detail.auth")}
+                      </span>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Badge
+                          variant={
+                            selected.authStatus === "authenticated"
+                              ? "secondary"
+                              : "outline"
+                          }
+                          className="text-xs"
+                        >
+                          {selected.authStatus === "authenticated"
+                            ? t("mcp.oauth.authenticated")
+                            : selected.authStatus === "expired"
+                              ? t("mcp.oauth.expired")
+                              : t("mcp.oauth.needsAuth")}
+                        </Badge>
+                        {!peer && (
+                          <Button
+                            size="xs"
+                            variant={
+                              selected.authStatus === "authenticated"
+                                ? "outline"
+                                : "default"
+                            }
+                            disabled={startOAuthMutation.isPending}
+                            onClick={() =>
+                              startOAuthMutation.mutate(selected.id)
+                            }
+                          >
+                            <ExternalLink data-icon="inline-start" />
+                            {t(
+                              selected.authStatus === "authenticated"
+                                ? "mcp.oauth.reauthorize"
+                                : "mcp.oauth.signIn",
+                            )}
+                          </Button>
+                        )}
+                        {selected.authStatus === "authenticated" && (
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            disabled={logoutOAuthMutation.isPending}
+                            onClick={() =>
+                              logoutOAuthMutation.mutate(selected.id)
+                            }
+                          >
+                            <LogOut data-icon="inline-start" />
+                            {t("mcp.oauth.signOut")}
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+                    {peer && selected.authStatus !== "authenticated" && (
+                      <p className="text-xs text-muted-foreground">
+                        {t("mcp.oauth.remoteHostOnly")}
+                      </p>
+                    )}
+                    {activeOAuthFlow && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-background px-3 py-2 text-xs">
+                        <span className="text-muted-foreground">
+                          {t("mcp.oauth.waiting")}
+                        </span>
+                        <div className="flex items-center gap-1.5">
+                          <Button
+                            type="button"
+                            size="xs"
+                            variant="outline"
+                            onClick={() => {
+                              void navigator.clipboard.writeText(
+                                activeOAuthFlow.authorizeUrl,
+                              );
+                              toast.success(t("mcp.oauth.copied"));
+                            }}
+                          >
+                            <Copy data-icon="inline-start" />
+                            {t("mcp.oauth.copyLink")}
+                          </Button>
+                          <Button
+                            type="button"
+                            size="xs"
+                            variant="ghost"
+                            disabled={cancelOAuthMutation.isPending}
+                            onClick={() =>
+                              cancelOAuthMutation.mutate(selected.id)
+                            }
+                          >
+                            {t("mcp.oauth.cancel")}
+                          </Button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
                 {plainEntries.map(([key, value]) => (
                   <div
                     key={`plain:${key}`}
@@ -627,20 +850,18 @@ export function McpServersView({
                 {!probe ? (
                   <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-xs text-muted-foreground">
                     <span>{t("mcp.detail.notProbed")}</span>
-                    {!peer && (
-                      <Button
-                        size="xs"
-                        variant="outline"
-                        disabled={isProbing}
-                        onClick={() => probeMutation.mutate(selected.id)}
-                      >
-                        <RefreshCw
-                          data-icon="inline-start"
-                          className={isProbing ? "animate-spin" : undefined}
-                        />
-                        {t("mcp.probeNow")}
-                      </Button>
-                    )}
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      disabled={isProbing}
+                      onClick={() => probeMutation.mutate(selected.id)}
+                    >
+                      <RefreshCw
+                        data-icon="inline-start"
+                        className={isProbing ? "animate-spin" : undefined}
+                      />
+                      {t("mcp.probeNow")}
+                    </Button>
                   </div>
                 ) : !probe.ok ? (
                   <div className="flex items-start gap-2 px-4 py-3 text-xs text-destructive">
@@ -690,6 +911,14 @@ export function McpServersView({
                               <div className="flex items-center gap-1.5 font-mono text-xs font-medium">
                                 <Wrench className="size-3 shrink-0 text-muted-foreground" />
                                 <span className="truncate">{tool.name}</span>
+                                {tool.readOnly && (
+                                  <Badge
+                                    variant="secondary"
+                                    className="font-sans text-[10px] font-normal"
+                                  >
+                                    {t("mcp.toolReadOnly")}
+                                  </Badge>
+                                )}
                               </div>
                               {tool.description && (
                                 <p className="mt-0.5 text-xs text-muted-foreground">
@@ -736,7 +965,7 @@ export function McpServersView({
                   size="sm"
                   aria-label={t("automation.agentScope.title")}
                   value={selected.agentScope === "all" ? "all" : "selected"}
-                  disabled={peer || scopeMutation.isPending}
+                  disabled={scopeMutation.isPending}
                   onValueChange={(value) => {
                     if (
                       (value === "all" || value === "selected") &&
@@ -991,23 +1220,37 @@ export function McpServersView({
                 <div className="plugins-grid">
                   {filteredServers.map((srv) => {
                     const count = agentCountByServer.get(srv.id) ?? 0;
+                    const needsAuth =
+                      srv.authStatus === "needs_auth" ||
+                      srv.authStatus === "expired" ||
+                      srv.runtimeStatus === "needs_auth" ||
+                      srv.probe?.authRequired;
+                    const isBackoff = srv.runtimeStatus === "backoff";
                     const tone = !srv.enabled
                       ? "muted"
-                      : srv.probe?.ok
-                        ? "positive"
-                        : srv.probe && !srv.probe.ok
-                          ? "error"
-                          : "muted";
+                      : needsAuth || isBackoff
+                        ? "attention"
+                        : srv.probe?.ok
+                          ? "positive"
+                          : srv.probe && !srv.probe.ok
+                            ? "error"
+                            : "muted";
                     const statusLabel = !srv.enabled
                       ? t("plugins.off")
-                      : srv.probe?.ok
-                        ? t("mcp.toolCountTokens", {
-                            count: srv.probe.toolCount,
-                            tokens: formatTokenCount(srv.probe.estimatedTokens),
-                          })
-                        : srv.probe && !srv.probe.ok
-                          ? t("mcp.probeErrorBadge")
-                          : t("mcp.notProbedShort");
+                      : needsAuth
+                        ? t("mcp.oauth.needsAuth")
+                        : isBackoff
+                          ? t("mcp.runtime.backoff")
+                          : srv.probe?.ok
+                            ? t("mcp.toolCountTokens", {
+                                count: srv.probe.toolCount,
+                                tokens: formatTokenCount(
+                                  srv.probe.estimatedTokens,
+                                ),
+                              })
+                            : srv.probe && !srv.probe.ok
+                              ? t("mcp.probeErrorBadge")
+                              : t("mcp.notProbedShort");
                     const desc = serverDescription(srv);
                     const isMonoDesc = !srv.description?.trim();
                     return (
@@ -1020,7 +1263,7 @@ export function McpServersView({
                       >
                         <div className="plugin-card-top">
                           <span className="plugin-card-mark">
-                            {srv.transport === "http" ? (
+                            {isRemoteMcpTransport(srv.transport) ? (
                               <Globe className="size-4" aria-hidden="true" />
                             ) : (
                               <Terminal className="size-4" aria-hidden="true" />
@@ -1040,7 +1283,7 @@ export function McpServersView({
                                 <span className="truncate">{srv.name}</span>
                               </Button>
                               <span className="plugin-origin-pill">
-                                {srv.transport === "http" ? "HTTP" : "Stdio"}
+                                {mcpTransportBadge(srv.transport)}
                               </span>
                             </div>
                             <p
@@ -1057,7 +1300,7 @@ export function McpServersView({
                                 name: srv.name,
                               })}
                               checked={srv.enabled}
-                              disabled={peer || toggleMutation.isPending}
+                              disabled={toggleMutation.isPending}
                               onCheckedChange={(enabled) =>
                                 toggleMutation.mutate({ id: srv.id, enabled })
                               }
@@ -1140,7 +1383,7 @@ export function McpServersView({
                       >
                         <div className="plugin-card-top">
                           <span className="plugin-card-mark">
-                            {item.transport === "http" ? (
+                            {isRemoteMcpTransport(item.transport) ? (
                               <Globe className="size-4" aria-hidden="true" />
                             ) : (
                               <Terminal className="size-4" aria-hidden="true" />
@@ -1150,8 +1393,18 @@ export function McpServersView({
                             <div className="plugin-card-title">
                               <span className="truncate">{item.name}</span>
                               <span className="plugin-origin-pill">
-                                {item.transport === "http" ? "HTTP" : "Stdio"}
+                                {mcpTransportBadge(item.transport)}
                               </span>
+                              {item.disabled && (
+                                <span className="plugin-origin-pill">
+                                  {t("mcp.discoveredDisabled")}
+                                </span>
+                              )}
+                              {item.oauth && (
+                                <span className="plugin-origin-pill">
+                                  {t("mcp.discoveredOAuth")}
+                                </span>
+                              )}
                             </div>
                             <p
                               className="plugin-card-description line-clamp-2 font-mono text-[11px]"

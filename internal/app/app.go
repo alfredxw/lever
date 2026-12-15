@@ -131,6 +131,14 @@ type App struct {
 	runAnalytics             map[string]runAnalyticsMeta
 	cliGrantsMu              sync.Mutex
 	cliSessionGrants         map[string]bool
+	mcpGateway               *mcpGateway
+	mcpOAuthMu               sync.Mutex
+	mcpOAuthFlows            map[string]*pendingMCPOAuthFlow
+	mcpOAuthRefreshLocks     map[string]*sync.Mutex
+	mcpOAuthOpenBrowser      func(string) error
+	mcpSessionMu             sync.Mutex
+	mcpSessionTokens         map[string]string
+	mcpElicitationGrants     map[string]map[string]bool
 	visibilityHookMu         sync.RWMutex
 	onVisibilityChanged      func()
 }
@@ -185,6 +193,7 @@ func OpenWithOptions(dir string, storeOpts store.OpenOptions) (*App, error) {
 		textGenModelCache:        make(map[string]cachedTextGenModels),
 		textGenTitleSem:          make(chan struct{}, maxConcurrentTitleGens),
 	}
+	a.mcpGateway = newMCPGateway(a)
 	a.registerBuiltinChannelAdapters()
 	if err = migrateAgentPermissionPolicies(ctx, s); err != nil {
 		cancel()
@@ -234,6 +243,7 @@ func OpenWithOptions(dir string, storeOpts store.OpenOptions) (*App, error) {
 		defer a.wg.Done()
 		_ = a.PruneUnusedAvatars(a.ctx, 24*time.Hour)
 		a.cleanupTurnCaptureTemp()
+		a.cleanupLegacyMCPTempFiles()
 		_, _ = a.Store.PruneRunChangeDiffs(a.ctx, store.DefaultTurnChangeDiffBudgetBytes)
 		_ = a.PruneLegacyTurnRefsOnce(a.ctx)
 	}()
@@ -273,11 +283,36 @@ func (a *App) Shutdown() {
 		delete(a.autoRetryTimers, id)
 	}
 	a.mu.Unlock()
+	a.closeMCPOAuthFlows()
+	a.mcpGateway.Close()
+	a.revokeSessionMCPToken("")
 	a.Terminals.Close()
 	a.wg.Wait()
 	a.localStats.Close()
 	a.DisableAnalytics()
 	provider.CloseRuntimeSessions(a.Store.Dir)
+}
+
+func (a *App) cleanupLegacyMCPTempFiles() {
+	if a == nil || a.Store == nil || a.Store.Dir == "" {
+		return
+	}
+	_ = os.RemoveAll(filepath.Join(a.Store.Dir, "tmp", "mcp-configs"))
+	if matches, err := filepath.Glob(filepath.Join(a.Store.Dir, "tmp", "pi-mcp-*")); err == nil {
+		for _, m := range matches {
+			_ = os.RemoveAll(m)
+		}
+	}
+	if matches, err := filepath.Glob(filepath.Join(a.Store.Dir, "sessions", "*", "mcp-relay-*.json")); err == nil {
+		for _, m := range matches {
+			_ = os.Remove(m)
+		}
+	}
+	if matches, err := filepath.Glob(filepath.Join(a.Store.Dir, "sessions", "*", ".pi-mcp-*")); err == nil {
+		for _, m := range matches {
+			_ = os.RemoveAll(m)
+		}
+	}
 }
 
 func (a *App) evictRuntimeSessions(filter provider.EvictFilter) {

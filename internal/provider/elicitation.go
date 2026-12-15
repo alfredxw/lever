@@ -3,6 +3,7 @@ package provider
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -606,4 +607,44 @@ func (f *elicitationForm) content(answers map[string][]string) (map[string]any, 
 		}
 	}
 	return result, true
+}
+
+// BuildMCPElicitationRequest translates an MCP elicitation/create form schema
+// into a Lever model.Request suitable for interactive user prompting. Returns
+// an error when the schema has no structured form fields.
+func BuildMCPElicitationRequest(serverName, message string, rawSchema json.RawMessage) (model.Request, error) {
+	if len(bytes.TrimSpace(rawSchema)) == 0 {
+		return model.Request{}, errors.New("empty elicitation schema")
+	}
+	form, ok := parseElicitationForm(rawSchema, message, elicitationOptions{allowOther: false})
+	if !ok || form.empty || len(form.questions) == 0 {
+		return model.Request{}, errors.New("unstructured elicitation schema")
+	}
+	title := strings.TrimSpace(form.title)
+	if title == "" {
+		title = strings.TrimSpace(serverName)
+	}
+	return model.Request{
+		Kind:      "question",
+		Title:     title,
+		Detail:    strings.TrimSpace(message),
+		Questions: form.questions,
+	}, nil
+}
+
+// FormatMCPElicitationAnswer converts a Lever model.Answer back into the MCP
+// elicitation content map matching rawSchema.
+func FormatMCPElicitationAnswer(rawSchema json.RawMessage, ans model.Answer) (map[string]any, error) {
+	if len(bytes.TrimSpace(rawSchema)) == 0 {
+		return map[string]any{}, nil
+	}
+	form, ok := parseElicitationForm(rawSchema, "", elicitationOptions{allowOther: false})
+	if !ok || form.empty {
+		return map[string]any{}, nil
+	}
+	content, ok := form.content(ans.Answers)
+	if !ok {
+		return nil, errors.New("invalid elicitation answer")
+	}
+	return content, nil
 }

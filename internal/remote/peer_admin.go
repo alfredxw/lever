@@ -597,3 +597,38 @@ func (q *peerRequest) validatePeerAgentSkills(ctx context.Context, saved, next *
 	}
 	return nil
 }
+
+func (q *peerRequest) setMCPServerEnabled(w http.ResponseWriter, r *http.Request) (any, error) {
+	var in struct {
+		Enabled *bool `json:"enabled"`
+	}
+	if err := peerBody(w, r, &in); err != nil {
+		return nil, err
+	}
+	if in.Enabled == nil {
+		return nil, &app.Error{Status: http.StatusBadRequest, Message: "enabled is required"}
+	}
+	return q.host.App.SetMCPServerEnabled(r.Context(), r.PathValue("id"), *in.Enabled)
+}
+
+func (q *peerRequest) setMCPServerScope(w http.ResponseWriter, r *http.Request) (any, error) {
+	var in struct {
+		AgentScope string `json:"agentScope"`
+	}
+	if err := peerBody(w, r, &in); err != nil {
+		return nil, err
+	}
+	return q.host.App.SetMCPServerAgentScope(r.Context(), r.PathValue("id"), in.AgentScope)
+}
+
+func (q *peerRequest) probeMCPServer(_ http.ResponseWriter, r *http.Request) (any, error) {
+	return q.host.App.ProbeMCPServer(r.Context(), r.PathValue("id"))
+}
+
+func (q *peerRequest) reconnectMCPServer(_ http.ResponseWriter, r *http.Request) (any, error) {
+	return q.host.App.ReconnectMCPServer(r.Context(), r.PathValue("id"))
+}
+
+func (q *peerRequest) logoutMCPOAuth(_ http.ResponseWriter, r *http.Request) (any, error) {
+	return q.host.App.LogoutMCPOAuth(r.Context(), r.PathValue("id"))
+}

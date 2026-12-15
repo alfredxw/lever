@@ -671,7 +671,7 @@ func runACP(ctx context.Context, in Input, sink Sink) (err error) {
 					prev.close()
 					prev = nil
 				}
-			} else if in.MCPURL != "" {
+			} else if in.MCPURL != "" && (!in.StableMCPToken || prev.mcpEndpoint != in.MCPURL+"\x00"+in.MCPToken) {
 				prev.close()
 				prev = nil
 			}
@@ -849,9 +849,12 @@ func runACP(ctx context.Context, in Input, sink Sink) (err error) {
 		servers := []acp.McpServer{}
 		httpMCP := c.initial.AgentCapabilities.McpCapabilities.Http
 		if in.MCPURL != "" {
+			if in.StableMCPToken {
+				res.mcpEndpoint = in.MCPURL + "\x00" + in.MCPToken
+			}
 			if httpMCP {
 				mcpURL, mcpToken := in.MCPURL, in.MCPToken
-				if poolEnabled && caps.Resume {
+				if !in.StableMCPToken && poolEnabled && caps.Resume {
 					relay, relayErr := newHTTPMCPRelay(in.MCPURL, in.MCPToken)
 					if relayErr != nil {
 						return relayErr
@@ -861,7 +864,7 @@ func runACP(ctx context.Context, in Input, sink Sink) (err error) {
 				}
 				servers = append(servers, acp.McpServer{Http: &acp.McpServerHttpInline{Name: "lever", Url: mcpURL, Headers: []acp.HttpHeader{{Name: "Authorization", Value: "Bearer " + mcpToken}}}})
 			} else {
-				stdio, err := mcpStdioServer(in.MCPURL, in.MCPToken)
+				stdio, err := mcpStdioServer("lever", in.MCPURL, in.MCPToken)
 				if err != nil {
 					return err
 				}
@@ -871,7 +874,7 @@ func runACP(ctx context.Context, in Input, sink Sink) (err error) {
 			return errors.New("This ACP runtime does not support the MCP connection required by this message")
 		}
 		if len(in.MCPServers) > 0 {
-			managed, err := acpManagedMCPServers(in.MCPServers, httpMCP)
+			managed, err := acpManagedMCPServers(in.MCPServers, httpMCP, in.MCPToken)
 			if err != nil {
 				return err
 			}
@@ -900,7 +903,7 @@ func runACP(ctx context.Context, in Input, sink Sink) (err error) {
 		res.dirs = directories
 		res.nativeID = native
 		res.systemPromptAppend = systemPromptAppend
-		if execErr == nil && caps.Resume && (in.MCPURL == "" || httpMCP) {
+		if execErr == nil && caps.Resume && (in.MCPURL == "" || httpMCP || in.StableMCPToken) {
 			res.spec = newACPLaunchSpec(in, execPath, cwd, directories, c.antigravity && acpSupportsSystemPromptAppend(c.initial))
 			canPark = true
 		}

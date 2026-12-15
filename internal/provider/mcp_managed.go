@@ -8,20 +8,26 @@ import (
 	"maps"
 	"net/url"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 
 	acp "github.com/coder/acp-go-sdk"
 )
 
-const (
-	mcpHTTPBridgeFlag   = "--mcp-http-bridge"
-	mcpBridgeURLEnv     = "LEVER_MCP_BRIDGE_URL"
-	mcpBridgeHeadersEnv = "LEVER_MCP_BRIDGE_HEADERS"
-)
-
 func isReservedMCPServerID(id string) bool {
 	return strings.EqualFold(strings.TrimSpace(id), "lever")
+}
+
+func mcpConfigTempDir(stateDir, dataDir string) string {
+	base := strings.TrimSpace(stateDir)
+	if base == "" {
+		base = strings.TrimSpace(dataDir)
+	}
+	if base != "" {
+		return filepath.Join(base, "tmp", "mcp-configs")
+	}
+	return filepath.Join(os.TempDir(), "lever-mcp-configs")
 }
 
 func validateBridgeHTTPURL(rawURL string) error {
@@ -39,6 +45,18 @@ func normalizeManagedMCPServers(servers []ManagedMCPServer) []ManagedMCPServer {
 	normalized := make([]ManagedMCPServer, 0, len(servers))
 	for _, s := range servers {
 		if s.ID == "" || isReservedMCPServerID(s.ID) {
+			continue
+		}
+		if s.Gateway {
+			// Keep pool-matching spec invariant across bearer/OAuth token refreshes;
+			// Revision tracks tool-surface changes without embedding secrets.
+			normalized = append(normalized, ManagedMCPServer{
+				ID:        s.ID,
+				Transport: "http",
+				URL:       s.URL,
+				Gateway:   true,
+				Revision:  s.Revision,
+			})
 			continue
 		}
 		normalized = append(normalized, ManagedMCPServer{
@@ -132,26 +150,21 @@ func applyCodexMCPServers(config object, servers []ManagedMCPServer) {
 	}
 }
 
-func mcpHTTPBridgeEnv(rawURL string, headers map[string]string) ([]acp.EnvVariable, error) {
-	if err := validateBridgeHTTPURL(rawURL); err != nil {
-		return nil, err
-	}
-	env := []acp.EnvVariable{{Name: mcpBridgeURLEnv, Value: rawURL}}
-	if len(headers) > 0 {
-		rawHeaders, err := json.Marshal(headers)
-		if err != nil {
-			return nil, err
+func extractBearerToken(headers map[string]string, fallback string) string {
+	for k, v := range headers {
+		if strings.EqualFold(k, "Authorization") {
+			if rest, ok := strings.CutPrefix(strings.TrimSpace(v), "Bearer "); ok && rest != "" {
+				return rest
+			}
 		}
-		env = append(env, acp.EnvVariable{Name: mcpBridgeHeadersEnv, Value: string(rawHeaders)})
 	}
-	return env, nil
+	return fallback
 }
 
-func acpManagedMCPServers(servers []ManagedMCPServer, httpNative bool) ([]acp.McpServer, error) {
+func acpManagedMCPServers(servers []ManagedMCPServer, httpNative bool, sessionToken string) ([]acp.McpServer, error) {
 	if len(servers) == 0 {
 		return nil, nil
 	}
-	var exe string
 	out := make([]acp.McpServer, 0, len(servers))
 	for _, s := range servers {
 		if s.ID == "" || isReservedMCPServerID(s.ID) {
@@ -170,7 +183,11 @@ func acpManagedMCPServers(servers []ManagedMCPServer, httpNative bool) ([]acp.Mc
 				Env:     env,
 			}})
 		case "http":
-			if err := validateBridgeHTTPURL(s.URL); err != nil {
+			if s.Gateway {
+				if err := validateLoopbackMCPURL(s.URL); err != nil {
+					return nil, err
+				}
+			} else if err := validateBridgeHTTPURL(s.URL); err != nil {
 				return nil, err
 			}
 			if httpNative {
@@ -178,29 +195,21 @@ func acpManagedMCPServers(servers []ManagedMCPServer, httpNative bool) ([]acp.Mc
 				for _, k := range slices.Sorted(maps.Keys(s.Headers)) {
 					headers = append(headers, acp.HttpHeader{Name: k, Value: s.Headers[k]})
 				}
+				if len(headers) == 0 && s.Gateway && sessionToken != "" {
+					headers = append(headers, acp.HttpHeader{Name: "Authorization", Value: "Bearer " + sessionToken})
+				}
 				out = append(out, acp.McpServer{Http: &acp.McpServerHttpInline{
 					Name:    s.ID,
 					Url:     s.URL,
 					Headers: headers,
 				}})
 			} else {
-				if exe == "" {
-					var err error
-					exe, err = os.Executable()
-					if err != nil {
-						return nil, err
-					}
-				}
-				env, err := mcpHTTPBridgeEnv(s.URL, s.Headers)
+				token := extractBearerToken(s.Headers, sessionToken)
+				stdio, err := mcpStdioServer(s.ID, s.URL, token)
 				if err != nil {
 					return nil, err
 				}
-				out = append(out, acp.McpServer{Stdio: &acp.McpServerStdio{
-					Name:    s.ID,
-					Command: exe,
-					Args:    []string{mcpHTTPBridgeFlag},
-					Env:     env,
-				}})
+				out = append(out, stdio)
 			}
 		}
 	}

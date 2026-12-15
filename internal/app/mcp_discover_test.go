@@ -60,6 +60,8 @@ env = { PGAPPNAME = "codex", DATABASE_URL = "postgres://user:topsecret@localhost
 
 [mcp_servers.sentry]
 url = "https://mcp.sentry.dev/mcp"
+enabled = false
+bearer_token_env_var = "SENTRY_TOKEN"
 
 [mcp_servers.sentry.http_headers]
 X-Region = "us"
@@ -89,8 +91,8 @@ Authorization = "Bearer codex-sentry-secret"
 	if err != nil {
 		t.Fatalf("discover failed: %v", err)
 	}
-	if len(discovered) != 4 {
-		t.Fatalf("expected 4 discovered servers (skipping lever & sse), got %d: %+v", len(discovered), discovered)
+	if len(discovered) != 5 {
+		t.Fatalf("expected 5 discovered servers (including SSE, skipping lever), got %d: %+v", len(discovered), discovered)
 	}
 
 	// Ensure secret values NEVER appear in serialized discovery metadata.
@@ -117,6 +119,14 @@ Authorization = "Bearer codex-sentry-secret"
 	}
 	if pg.Env["PGAPPNAME"] != "codex" || len(pg.SecretEnvKeys) != 1 || pg.SecretEnvKeys[0] != "DATABASE_URL" {
 		t.Fatalf("unexpected postgres env split: %+v", pg)
+	}
+	sseItem, ok := byKey["claude:legacy-sse"]
+	if !ok || sseItem.Transport != "sse" || sseItem.URL != "https://example.com/sse" {
+		t.Fatalf("expected legacy-sse discovered with transport=sse, got %+v", sseItem)
+	}
+	sentryItem, ok := byKey["codex:sentry"]
+	if !ok || !sentryItem.Disabled {
+		t.Fatalf("expected codex:sentry to preserve enabled=false as Disabled=true, got %+v", sentryItem)
 	}
 
 	// Import server-side and verify secrets land in 0600 file while response stays sanitized.

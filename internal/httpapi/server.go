@@ -176,6 +176,7 @@ func New(a *app.App, address, devOrigin string, assets fs.FS) (*Server, error) {
 	mux.Handle("/api/", s.auth(s.analyticsMiddleware(api)))
 	mux.HandleFunc("POST "+automationHook+"{id}", s.receiveAutomationEvent)
 	mux.HandleFunc("/mcp", a.MCP)
+	mux.HandleFunc("/mcp/s/{id}", a.MCPServerGateway)
 	s.mountAgentCLIRoutes(mux)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		// Keep the desktop's origin, cookies and native bridge stable while

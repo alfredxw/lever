@@ -159,7 +159,21 @@ func TestManagedMCPHelpersAndFingerprints(t *testing.T) {
 	s1Changed := s1
 	s1Changed.Env = map[string]string{"K": "v2"}
 	if mcpServersFingerprint([]ManagedMCPServer{s1}) == mcpServersFingerprint([]ManagedMCPServer{s1Changed}) {
-		t.Fatal("expected MCP servers fingerprint to change when secret/env value changes")
+		t.Fatal("expected non-gateway MCP servers fingerprint to change when env value changes")
+	}
+
+	// Gateway MCP servers stay fingerprint-invariant across bearer token rotation
+	// while changing when tool surface Revision changes.
+	gw1 := ManagedMCPServer{ID: "docs", Transport: "http", URL: "http://127.0.0.1:45123/mcp/s/docs", Headers: map[string]string{"Authorization": "Bearer tok-1"}, Gateway: true, Revision: "rev-a"}
+	gw1Rot := gw1
+	gw1Rot.Headers = map[string]string{"Authorization": "Bearer tok-2"}
+	if mcpServersFingerprint([]ManagedMCPServer{gw1}) != mcpServersFingerprint([]ManagedMCPServer{gw1Rot}) {
+		t.Fatal("expected gateway MCP fingerprint to stay invariant across bearer token rotation")
+	}
+	gw1Surf := gw1
+	gw1Surf.Revision = "rev-b"
+	if mcpServersFingerprint([]ManagedMCPServer{gw1}) == mcpServersFingerprint([]ManagedMCPServer{gw1Surf}) {
+		t.Fatal("expected gateway MCP fingerprint to change when Revision changes")
 	}
 
 	baseClaude := Input{Provider: model.Provider{ID: "claude", Type: "claude"}}
@@ -172,47 +186,53 @@ func TestManagedMCPHelpersAndFingerprints(t *testing.T) {
 	}
 
 	codexCfg := object{}
-	applyCodexMCPServers(codexCfg, []ManagedMCPServer{s1, s2, {ID: "lever", Transport: "stdio", Command: "bad"}})
+	applyCodexMCPServers(codexCfg, []ManagedMCPServer{s1, gw1, {ID: "lever", Transport: "stdio", Command: "bad"}})
 	if _, ok := codexCfg["mcp_servers.lever"]; ok {
 		t.Fatal("reserved lever server should be skipped for Codex")
 	}
 	if str(obj(codexCfg["mcp_servers.a"])["command"]) != "cmd-a" {
 		t.Fatalf("unexpected codex stdio entry: %v", codexCfg["mcp_servers.a"])
 	}
-	if str(obj(obj(codexCfg["mcp_servers.b"])["http_headers"])["Authorization"]) != "Bearer x" {
-		t.Fatalf("unexpected codex http entry: %v", codexCfg["mcp_servers.b"])
+	if str(obj(codexCfg["mcp_servers.docs"])["url"]) != gw1.URL {
+		t.Fatalf("unexpected codex gateway entry: %v", codexCfg["mcp_servers.docs"])
 	}
 
-	nativeACP, err := acpManagedMCPServers([]ManagedMCPServer{s1, s2}, true)
+	nativeACP, err := acpManagedMCPServers([]ManagedMCPServer{s1, gw1}, true, "sess-tok")
 	if err != nil || len(nativeACP) != 2 || nativeACP[0].Stdio == nil || nativeACP[1].Http == nil {
 		t.Fatalf("unexpected native ACP servers: %+v err=%v", nativeACP, err)
 	}
-	bridgedACP, err := acpManagedMCPServers([]ManagedMCPServer{s1, s2}, false)
-	if err != nil || len(bridgedACP) != 2 || bridgedACP[1].Stdio == nil || !slices.Equal(bridgedACP[1].Stdio.Args, []string{mcpHTTPBridgeFlag}) {
-		t.Fatalf("expected HTTP MCP server to bridge via %s when ACP lacks HTTP capability: %+v err=%v", mcpHTTPBridgeFlag, bridgedACP, err)
+	bridgedACP, err := acpManagedMCPServers([]ManagedMCPServer{s1, gw1}, false, "sess-tok")
+	if err != nil || len(bridgedACP) != 2 || bridgedACP[1].Stdio == nil || !slices.Equal(bridgedACP[1].Stdio.Args, []string{mcpStdioFlag}) {
+		t.Fatalf("expected gateway HTTP MCP server to bridge via %s when ACP lacks HTTP capability: %+v err=%v", mcpStdioFlag, bridgedACP, err)
 	}
 
-	// Pi prepares a 0600 servers.json file for managed servers.
+	// Pi prepares its temp dir OUTSIDE Assets and passes only loopback gateway URLs (no secrets file).
 	assets := t.TempDir()
+	dataDir := t.TempDir()
 	dir, env, err := preparePiMCP(Input{
-		Assets:     assets,
-		Provider:   model.Provider{ID: "pi", Type: "pi"},
-		MCPServers: []ManagedMCPServer{s1, s2},
+		Assets:       assets,
+		LeverDataDir: dataDir,
+		MCPURL:       "http://127.0.0.1:45123/mcp",
+		MCPToken:     "sess-tok",
+		Provider:     model.Provider{ID: "pi", Type: "pi"},
+		MCPServers:   []ManagedMCPServer{gw1},
 	})
 	if err != nil || dir == "" {
 		t.Fatalf("preparePiMCP() = (%q, %v), want non-empty dir", dir, err)
 	}
 	defer os.RemoveAll(dir)
-	if !slices.ContainsFunc(env, func(e string) bool { return strings.HasPrefix(e, piMCPServersEnv+"=") }) {
-		t.Fatalf("expected %s in Pi env, got %v", piMCPServersEnv, env)
+	if strings.HasPrefix(dir, assets) {
+		t.Fatalf("Pi temp dir %q must live outside Assets %q", dir, assets)
 	}
-	info, err := os.Stat(filepath.Join(dir, piMCPServersFile))
-	if err != nil || (runtime.GOOS != "windows" && info.Mode().Perm() != 0600) {
-		t.Fatalf("unexpected Pi servers.json stat: info=%v err=%v", info, err)
+	if !slices.ContainsFunc(env, func(e string) bool { return strings.HasPrefix(e, piMCPGatewaysEnv+"=") }) {
+		t.Fatalf("expected %s in Pi env, got %v", piMCPGatewaysEnv, env)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "servers.json")); !os.IsNotExist(err) {
+		t.Fatalf("Pi must not write legacy servers.json with external secrets, stat err=%v", err)
 	}
 }
 
-func TestBridgeRemoteHTTPMCPStdioForwardsHeaders(t *testing.T) {
+func TestBridgeLoopbackGatewayMCPStdioForwardsToken(t *testing.T) {
 	srv := mcp.NewServer(&mcp.Implementation{Name: "ext", Version: "1.0.0"}, nil)
 	type pingArgs struct {
 		Text string `json:"text"`
@@ -221,10 +241,10 @@ func TestBridgeRemoteHTTPMCPStdioForwardsHeaders(t *testing.T) {
 		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "pong:" + args.Text}}}, nil, nil
 	})
 	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv }, &mcp.StreamableHTTPOptions{Stateless: true})
-	var sawAuth, sawCustom string
+	var sawAuth, sawPath string
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		sawAuth = r.Header.Get("Authorization")
-		sawCustom = r.Header.Get("X-Custom")
+		sawPath = r.URL.Path
 		handler.ServeHTTP(w, r)
 	}))
 	defer ts.Close()
@@ -234,10 +254,7 @@ func TestBridgeRemoteHTTPMCPStdioForwardsHeaders(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		done <- bridgeRemoteHTTPMCPStdio(ctx, ts.URL, map[string]string{
-			"Authorization": "Bearer ext-secret",
-			"X-Custom":      "yes",
-		}, bridgeT)
+		done <- bridgeMCPStdio(ctx, ts.URL+"/mcp/s/demo-srv", "session-secret-tok", bridgeT)
 	}()
 
 	session, err := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1"}, nil).Connect(ctx, clientT, nil)
@@ -253,8 +270,8 @@ func TestBridgeRemoteHTTPMCPStdioForwardsHeaders(t *testing.T) {
 	if len(res.Content) != 1 || res.Content[0].(*mcp.TextContent).Text != "pong:hi" {
 		t.Fatalf("unexpected tool result: %+v", res.Content)
 	}
-	if sawAuth != "Bearer ext-secret" || sawCustom != "yes" {
-		t.Fatalf("headers not forwarded: auth=%q custom=%q", sawAuth, sawCustom)
+	if sawAuth != "Bearer session-secret-tok" || sawPath != "/mcp/s/demo-srv" {
+		t.Fatalf("gateway request mismatch: auth=%q path=%q", sawAuth, sawPath)
 	}
 	cancel()
 	<-done

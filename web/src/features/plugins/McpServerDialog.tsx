@@ -51,7 +51,9 @@ import { AgentAvatar } from "@/features/agents/AgentAvatar";
 import {
   formatCommandLine,
   formatTokenCount,
+  isRemoteMcpTransport,
   looksLikeSecretKey,
+  mcpTransportBadge,
   parseCommandLine,
   parseKeyValueLines,
   parseMcpServersJson,
@@ -93,11 +95,11 @@ const makeRow = (partial?: Partial<Omit<KvRow, "id">>): KvRow => ({
 function rowsFromServer(server?: MCPServer): KvRow[] {
   if (!server) return [];
   const rows: KvRow[] = [];
-  const plain = server.transport === "http" ? server.headers : server.env;
-  const secretKeys =
-    server.transport === "http"
-      ? server.secretHeaderKeys
-      : server.secretEnvKeys;
+  const isRemote = isRemoteMcpTransport(server.transport);
+  const plain = isRemote ? server.headers : server.env;
+  const secretKeys = isRemote
+    ? server.secretHeaderKeys
+    : server.secretEnvKeys;
   for (const [key, value] of Object.entries(plain ?? {})) {
     rows.push(makeRow({ key, value, secret: false }));
   }
@@ -110,9 +112,9 @@ function rowsFromServer(server?: MCPServer): KvRow[] {
 
 function rowsFromInput(input: MCPServerInput): KvRow[] {
   const rows: KvRow[] = [];
-  const plain = input.transport === "http" ? input.headers : input.env;
-  const secret =
-    input.transport === "http" ? input.secretHeaders : input.secretEnv;
+  const isRemote = isRemoteMcpTransport(input.transport);
+  const plain = isRemote ? input.headers : input.env;
+  const secret = isRemote ? input.secretHeaders : input.secretEnv;
   for (const [key, value] of Object.entries(plain ?? {})) {
     rows.push(makeRow({ key, value, secret: false }));
   }
@@ -237,9 +239,16 @@ export function McpServerDialog({
   const [serverId, setServerId] = useState("");
   const [idTouched, setIdTouched] = useState(false);
   const [editingSlug, setEditingSlug] = useState(false);
-  const [transport, setTransport] = useState<"stdio" | "http">("http");
+  const [transport, setTransport] = useState<"stdio" | "http" | "sse">("http");
   const [commandLine, setCommandLine] = useState("");
+  const [isolation, setIsolation] = useState<"shared" | "workspace">("shared");
   const [url, setUrl] = useState("");
+  const [authMode, setAuthMode] = useState<"none" | "headers" | "oauth">("none");
+  const [showOAuthAdvanced, setShowOAuthAdvanced] = useState(false);
+  const [oauthClientId, setOAuthClientId] = useState("");
+  const [oauthScopes, setOAuthScopes] = useState("");
+  const [oauthResource, setOAuthResource] = useState("");
+  const [oauthCallbackPort, setOAuthCallbackPort] = useState("");
   const [rows, setRows] = useState<KvRow[]>([]);
   const [initialSecretKeys, setInitialSecretKeys] = useState<string[]>([]);
   const [agentScope, setAgentScope] = useState<AgentScope>("all");
@@ -313,12 +322,37 @@ export function McpServerDialog({
       setServerId(editing.id);
       setIdTouched(true);
       setEditingSlug(false);
+      const isRemote = isRemoteMcpTransport(editing.transport);
       setTransport(editing.transport);
       setCommandLine(formatCommandLine(editing.command, editing.args));
+      setIsolation(editing.isolation === "workspace" ? "workspace" : "shared");
       setUrl(editing.url ?? "");
+      const initialAuth =
+        editing.authMode === "oauth" || editing.authMode === "headers"
+          ? editing.authMode
+          : isRemote &&
+              (Object.keys(editing.headers ?? {}).length > 0 ||
+                (editing.secretHeaderKeys?.length ?? 0) > 0)
+            ? "headers"
+            : "none";
+      setAuthMode(initialAuth);
+      setOAuthClientId(editing.oauth?.clientId ?? "");
+      setOAuthScopes((editing.oauth?.scopes ?? []).join(" "));
+      setOAuthResource(editing.oauth?.resource ?? "");
+      setOAuthCallbackPort(
+        editing.oauth?.callbackPort ? String(editing.oauth.callbackPort) : "",
+      );
+      setShowOAuthAdvanced(
+        Boolean(
+          editing.oauth?.clientId ||
+            editing.oauth?.scopes?.length ||
+            editing.oauth?.resource ||
+            editing.oauth?.callbackPort,
+        ),
+      );
       setRows(rowsFromServer(editing));
       setInitialSecretKeys(
-        editing.transport === "http"
+        isRemote
           ? [...(editing.secretHeaderKeys ?? [])]
           : [...(editing.secretEnvKeys ?? [])],
       );
@@ -336,7 +370,14 @@ export function McpServerDialog({
       setEditingSlug(false);
       setTransport("http");
       setCommandLine("");
+      setIsolation("shared");
       setUrl("");
+      setAuthMode("none");
+      setShowOAuthAdvanced(false);
+      setOAuthClientId("");
+      setOAuthScopes("");
+      setOAuthResource("");
+      setOAuthCallbackPort("");
       setRows([]);
       setInitialSecretKeys([]);
       setAgentScope("all");
@@ -355,12 +396,23 @@ export function McpServerDialog({
     setIdTouched(nextId !== sanitizeMcpId(input.name));
     setEditingSlug(false);
     setTransport(input.transport);
-    if (input.transport === "http") {
+    if (isRemoteMcpTransport(input.transport)) {
       setUrl(input.url ?? "");
       setCommandLine("");
+      const hasHdrs =
+        Object.keys(input.headers ?? {}).length > 0 ||
+        Object.keys(input.secretHeaders ?? {}).length > 0;
+      setAuthMode(
+        input.authMode === "oauth"
+          ? "oauth"
+          : hasHdrs
+            ? "headers"
+            : "none",
+      );
     } else {
       setCommandLine(formatCommandLine(input.command, input.args));
       setUrl("");
+      setIsolation(input.isolation === "workspace" ? "workspace" : "shared");
     }
     setRows(rowsFromInput(input));
     setValidationError(null);
@@ -403,7 +455,7 @@ export function McpServerDialog({
         setValidationError(t("mcp.error.keyRequired"));
         return null;
       }
-      const normKey = transport === "http" ? k.toLowerCase() : k;
+      const normKey = isRemoteMcpTransport(transport) ? k.toLowerCase() : k;
       if (seenKeys.has(normKey)) {
         setValidationError(t("mcp.error.duplicateKey", { key: k }));
         return null;
@@ -438,6 +490,7 @@ export function McpServerDialog({
         transport: "stdio",
         enabled: editing ? editing.enabled : true,
         agentScope,
+        isolation,
         command,
         args,
         env: Object.keys(plain).length ? plain : undefined,
@@ -451,14 +504,39 @@ export function McpServerDialog({
       setValidationError(t("mcp.error.invalidUrl"));
       return null;
     }
+    const parsedPort = oauthCallbackPort.trim()
+      ? Number.parseInt(oauthCallbackPort.trim(), 10)
+      : 0;
+    const oauthConfig =
+      authMode === "oauth"
+        ? {
+            clientId: oauthClientId.trim() || undefined,
+            scopes: oauthScopes.trim()
+              ? oauthScopes.trim().split(/\s+/).filter(Boolean)
+              : undefined,
+            resource: oauthResource.trim() || undefined,
+            callbackPort:
+              Number.isFinite(parsedPort) && parsedPort > 0
+                ? parsedPort
+                : undefined,
+          }
+        : undefined;
+    const hasOAuthOverrides =
+      oauthConfig &&
+      (oauthConfig.clientId ||
+        oauthConfig.scopes?.length ||
+        oauthConfig.resource ||
+        oauthConfig.callbackPort);
     return {
       id,
       name: trimmedName || "probe-preview",
       description: trimmedDesc || undefined,
-      transport: "http",
+      transport,
       enabled: editing ? editing.enabled : true,
       agentScope,
       url: endpoint,
+      authMode,
+      oauth: hasOAuthOverrides ? oauthConfig : undefined,
       headers: Object.keys(plain).length ? plain : undefined,
       secretHeaders: Object.keys(secrets).length ? secrets : undefined,
       clearSecrets: clearSecrets.length ? clearSecrets : undefined,
@@ -992,7 +1070,7 @@ export function McpServerDialog({
                                 {input.id}
                               </Badge>
                               <Badge variant="secondary" className="text-[10px]">
-                                {input.transport === "http" ? "HTTP" : "Stdio"}
+                                {mcpTransportBadge(input.transport)}
                               </Badge>
                               {exists && (
                                 <Badge
@@ -1004,7 +1082,7 @@ export function McpServerDialog({
                               )}
                             </div>
                             <span className="truncate font-mono text-[11px] text-muted-foreground">
-                              {input.transport === "http"
+                              {isRemoteMcpTransport(input.transport)
                                 ? input.url
                                 : [input.command, ...(input.args ?? [])].join(
                                     " ",
@@ -1182,9 +1260,17 @@ export function McpServerDialog({
                         value={transport}
                         disabled={busy}
                         onValueChange={(value) => {
-                          if (value === "stdio" || value === "http") {
+                          if (
+                            value === "stdio" ||
+                            value === "http" ||
+                            value === "sse"
+                          ) {
+                            const prevRemote = isRemoteMcpTransport(transport);
+                            const nextRemote = isRemoteMcpTransport(value);
                             setTransport(value);
-                            setRows([]);
+                            if (prevRemote !== nextRemote) {
+                              setRows([]);
+                            }
                             setValidationError(null);
                             clearProbeState();
                           }
@@ -1192,83 +1278,257 @@ export function McpServerDialog({
                       >
                         <ToggleGroupItem value="http">
                           <Globe className="size-3.5" data-icon="inline-start" />
-                          {t("mcp.transport.http")}
+                          {t("mcp.transport.httpShort")}
+                        </ToggleGroupItem>
+                        <ToggleGroupItem value="sse">
+                          <Wifi className="size-3.5" data-icon="inline-start" />
+                          {t("mcp.transport.sseShort")}
                         </ToggleGroupItem>
                         <ToggleGroupItem value="stdio">
                           <Terminal
                             className="size-3.5"
                             data-icon="inline-start"
                           />
-                          {t("mcp.transport.stdio")}
+                          {t("mcp.transport.stdioShort")}
                         </ToggleGroupItem>
                       </ToggleGroup>
                     </div>
 
-                    {transport === "http" ? (
-                      <div className="flex flex-col gap-1.5">
-                        <Label
-                          htmlFor={`${baseId}-url`}
-                          className="text-xs font-medium text-muted-foreground"
-                        >
-                          {t("mcp.form.url")}
-                        </Label>
-                        <Input
-                          id={`${baseId}-url`}
-                          className="bg-background font-mono text-xs"
-                          value={url}
-                          disabled={busy}
-                          spellCheck={false}
-                          placeholder="https://mcp.example.com/mcp"
-                          onChange={(e) => {
-                            setUrl(e.target.value);
-                            setValidationError(null);
-                            clearProbeState();
-                          }}
-                        />
-                      </div>
-                    ) : (
-                      <div className="flex flex-col gap-1.5">
-                        <div className="flex items-center justify-between gap-2">
+                    {isRemoteMcpTransport(transport) ? (
+                      <div className="flex flex-col gap-3">
+                        <div className="flex flex-col gap-1.5">
                           <Label
-                            htmlFor={`${baseId}-cmd`}
+                            htmlFor={`${baseId}-url`}
                             className="text-xs font-medium text-muted-foreground"
                           >
-                            {t("mcp.form.commandLine")}
+                            {t("mcp.form.url")}
                           </Label>
-                          <span className="text-[11px] text-muted-foreground">
-                            {t("mcp.form.commandLineHint")}
-                          </span>
+                          <Input
+                            id={`${baseId}-url`}
+                            className="bg-background font-mono text-xs"
+                            value={url}
+                            disabled={busy}
+                            spellCheck={false}
+                            placeholder={
+                              transport === "sse"
+                                ? "https://mcp.example.com/sse"
+                                : "https://mcp.example.com/mcp"
+                            }
+                            onChange={(e) => {
+                              setUrl(e.target.value);
+                              setValidationError(null);
+                              clearProbeState();
+                            }}
+                          />
                         </div>
-                        <Input
-                          id={`${baseId}-cmd`}
-                          className="bg-background font-mono text-xs"
-                          value={commandLine}
-                          disabled={busy}
-                          spellCheck={false}
-                          placeholder={t("mcp.form.commandLinePlaceholder")}
-                          onChange={(e) => {
-                            setCommandLine(e.target.value);
-                            setValidationError(null);
-                            clearProbeState();
-                          }}
-                        />
-                        {parsedCommand.command && (
-                          <div className="flex flex-wrap items-center gap-1 pt-0.5">
-                            <span className="rounded-md border border-border bg-background px-1.5 py-0.5 font-mono text-[11px] font-medium text-foreground">
-                              {t("mcp.form.commandBinPrefix", {
-                                cmd: parsedCommand.command,
-                              })}
-                            </span>
-                            {parsedCommand.args.map((arg, idx) => (
-                              <span
-                                key={`${idx}-${arg}`}
-                                className="max-w-full truncate rounded-md border border-border bg-background px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground"
+
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-xs font-medium text-muted-foreground">
+                            {t("mcp.form.authMode")}
+                          </span>
+                          <ToggleGroup
+                            type="single"
+                            variant="segmented"
+                            required
+                            size="sm"
+                            aria-label={t("mcp.form.authMode")}
+                            value={authMode}
+                            disabled={busy}
+                            onValueChange={(value) => {
+                              if (
+                                value === "none" ||
+                                value === "headers" ||
+                                value === "oauth"
+                              ) {
+                                setAuthMode(value);
+                                clearProbeState();
+                              }
+                            }}
+                          >
+                            <ToggleGroupItem value="none">
+                              {t("mcp.form.authNone")}
+                            </ToggleGroupItem>
+                            <ToggleGroupItem value="headers">
+                              {t("mcp.form.authHeaders")}
+                            </ToggleGroupItem>
+                            <ToggleGroupItem value="oauth">
+                              {t("mcp.form.authOAuth")}
+                            </ToggleGroupItem>
+                          </ToggleGroup>
+                        </div>
+
+                        {authMode === "oauth" && (
+                          <div className="flex flex-col gap-2 rounded-lg border border-border bg-background/60 px-3 py-2.5">
+                            <p className="text-xs leading-relaxed text-muted-foreground">
+                              {t("mcp.form.oauthAutoHint")}
+                            </p>
+                            <div>
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="xs"
+                                className="-ml-1.5 h-6 px-1.5 text-[11.5px] font-normal text-muted-foreground hover:text-foreground"
+                                onClick={() =>
+                                  setShowOAuthAdvanced((prev) => !prev)
+                                }
                               >
-                                {arg}
-                              </span>
-                            ))}
+                                {t("mcp.form.oauthAdvanced")}
+                              </Button>
+                            </div>
+                            {showOAuthAdvanced && (
+                              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                                <div className="flex flex-col gap-1">
+                                  <Label
+                                    htmlFor={`${baseId}-oauth-client`}
+                                    className="text-[11.5px] text-muted-foreground"
+                                  >
+                                    {t("mcp.form.oauthClientId")}
+                                  </Label>
+                                  <Input
+                                    id={`${baseId}-oauth-client`}
+                                    className="h-8 bg-background font-mono text-xs"
+                                    value={oauthClientId}
+                                    disabled={busy}
+                                    spellCheck={false}
+                                    onChange={(e) =>
+                                      setOAuthClientId(e.target.value)
+                                    }
+                                  />
+                                </div>
+                                <div className="flex flex-col gap-1">
+                                  <Label
+                                    htmlFor={`${baseId}-oauth-port`}
+                                    className="text-[11.5px] text-muted-foreground"
+                                  >
+                                    {t("mcp.form.oauthCallbackPort")}
+                                  </Label>
+                                  <Input
+                                    id={`${baseId}-oauth-port`}
+                                    className="h-8 bg-background font-mono text-xs"
+                                    value={oauthCallbackPort}
+                                    disabled={busy}
+                                    inputMode="numeric"
+                                    placeholder="0"
+                                    onChange={(e) =>
+                                      setOAuthCallbackPort(e.target.value)
+                                    }
+                                  />
+                                </div>
+                                <div className="flex flex-col gap-1 sm:col-span-2">
+                                  <Label
+                                    htmlFor={`${baseId}-oauth-scopes`}
+                                    className="text-[11.5px] text-muted-foreground"
+                                  >
+                                    {t("mcp.form.oauthScopes")}
+                                  </Label>
+                                  <Input
+                                    id={`${baseId}-oauth-scopes`}
+                                    className="h-8 bg-background font-mono text-xs"
+                                    value={oauthScopes}
+                                    disabled={busy}
+                                    spellCheck={false}
+                                    placeholder="read write"
+                                    onChange={(e) =>
+                                      setOAuthScopes(e.target.value)
+                                    }
+                                  />
+                                </div>
+                                <div className="flex flex-col gap-1 sm:col-span-2">
+                                  <Label
+                                    htmlFor={`${baseId}-oauth-resource`}
+                                    className="text-[11.5px] text-muted-foreground"
+                                  >
+                                    {t("mcp.form.oauthResource")}
+                                  </Label>
+                                  <Input
+                                    id={`${baseId}-oauth-resource`}
+                                    className="h-8 bg-background font-mono text-xs"
+                                    value={oauthResource}
+                                    disabled={busy}
+                                    spellCheck={false}
+                                    placeholder="https://mcp.example.com"
+                                    onChange={(e) =>
+                                      setOAuthResource(e.target.value)
+                                    }
+                                  />
+                                </div>
+                              </div>
+                            )}
                           </div>
                         )}
+                      </div>
+                    ) : (
+                      <div className="flex flex-col gap-3">
+                        <div className="flex flex-col gap-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <Label
+                              htmlFor={`${baseId}-cmd`}
+                              className="text-xs font-medium text-muted-foreground"
+                            >
+                              {t("mcp.form.commandLine")}
+                            </Label>
+                            <span className="text-[11px] text-muted-foreground">
+                              {t("mcp.form.commandLineHint")}
+                            </span>
+                          </div>
+                          <Input
+                            id={`${baseId}-cmd`}
+                            className="bg-background font-mono text-xs"
+                            value={commandLine}
+                            disabled={busy}
+                            spellCheck={false}
+                            placeholder={t("mcp.form.commandLinePlaceholder")}
+                            onChange={(e) => {
+                              setCommandLine(e.target.value);
+                              setValidationError(null);
+                              clearProbeState();
+                            }}
+                          />
+                          {parsedCommand.command && (
+                            <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                              <span className="rounded-md border border-border bg-background px-1.5 py-0.5 font-mono text-[11px] font-medium text-foreground">
+                                {t("mcp.form.commandBinPrefix", {
+                                  cmd: parsedCommand.command,
+                                })}
+                              </span>
+                              {parsedCommand.args.map((arg, idx) => (
+                                <span
+                                  key={`${idx}-${arg}`}
+                                  className="max-w-full truncate rounded-md border border-border bg-background px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground"
+                                >
+                                  {arg}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-xs font-medium text-muted-foreground">
+                            {t("mcp.form.isolation")}
+                          </span>
+                          <ToggleGroup
+                            type="single"
+                            variant="segmented"
+                            required
+                            size="sm"
+                            aria-label={t("mcp.form.isolation")}
+                            value={isolation}
+                            disabled={busy}
+                            onValueChange={(value) => {
+                              if (value === "shared" || value === "workspace") {
+                                setIsolation(value);
+                              }
+                            }}
+                          >
+                            <ToggleGroupItem value="shared">
+                              {t("mcp.form.isolationShared")}
+                            </ToggleGroupItem>
+                            <ToggleGroupItem value="workspace">
+                              {t("mcp.form.isolationWorkspace")}
+                            </ToggleGroupItem>
+                          </ToggleGroup>
+                        </div>
                       </div>
                     )}
                   </section>
@@ -1279,7 +1539,7 @@ export function McpServerDialog({
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="text-[12.5px] font-semibold text-foreground">
                           {t(
-                            transport === "http"
+                            isRemoteMcpTransport(transport)
                               ? "mcp.form.headers"
                               : "mcp.form.env",
                           )}
@@ -1327,7 +1587,7 @@ export function McpServerDialog({
                                 spellCheck={false}
                                 aria-label={t("mcp.form.key")}
                                 placeholder={
-                                  transport === "http"
+                                  isRemoteMcpTransport(transport)
                                     ? "Authorization"
                                     : "API_KEY"
                                 }
@@ -1487,9 +1747,19 @@ export function McpServerDialog({
               )}
 
               {probeError && (
-                <div className="flex items-start gap-2 rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs text-destructive">
+                <div
+                  className={
+                    probeResult?.authRequired
+                      ? "flex items-start gap-2 rounded-lg border border-border bg-muted/40 px-3 py-2 text-xs text-foreground"
+                      : "flex items-start gap-2 rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs text-destructive"
+                  }
+                >
                   <AlertCircle className="mt-0.5 size-3.5 shrink-0" />
-                  <span className="break-all">{probeError}</span>
+                  <span className="break-all">
+                    {probeResult?.authRequired
+                      ? t("mcp.form.probeNeedsOAuth")
+                      : probeError}
+                  </span>
                 </div>
               )}
 

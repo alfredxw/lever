@@ -565,7 +565,8 @@ type codexResident struct {
 	roots          []string
 	threadID       string
 	spec           codexLaunchSpec
-	mcpRelay  *claudeMCPRelay
+	mcpRelay    *claudeMCPRelay
+	mcpEndpoint string
 	cliRelay  *agentCLIRelay
 	reqSeq    atomic.Int64
 	closeOnce sync.Once
@@ -719,6 +720,7 @@ type acpResident struct {
 	systemPromptAppend string
 	spec               acpLaunchSpec
 	mcpRelay           *claudeMCPRelay
+	mcpEndpoint        string
 	cliRelay           *agentCLIRelay
 	cancelBase         context.CancelFunc
 	closeOnce          sync.Once

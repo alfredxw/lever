@@ -25,9 +25,11 @@ import {
   formatCommandLine,
   hasPlaywrightExtensionToken,
   isBrowserCapabilityMcpId,
+  isRemoteMcpTransport,
   isSystemCapabilityMcpId,
   looksLikeSecretKey,
   mcpEndpointSummary,
+  mcpTransportBadge,
   normalizePlaywrightExtensionToken,
   parseCommandLine,
   parseKeyValueLines,
@@ -437,4 +439,34 @@ test("Cua Driver existing-profile grant helpers toggle flag while preserving oth
     "--grant",
     "existing-profile",
   ]);
+});
+
+test("SSE transport is preserved in JSON import and endpoint helpers", () => {
+  assert.equal(isRemoteMcpTransport("sse"), true);
+  assert.equal(isRemoteMcpTransport("http"), true);
+  assert.equal(isRemoteMcpTransport("stdio"), false);
+  assert.equal(mcpTransportBadge("sse"), "SSE");
+  assert.equal(mcpTransportBadge("http"), "HTTP");
+  assert.equal(mcpTransportBadge("stdio"), "Stdio");
+  assert.equal(
+    mcpEndpointSummary({ transport: "sse", url: "https://example.com/sse" }),
+    "https://example.com/sse",
+  );
+
+  const parsed = parseMcpServersJson(
+    JSON.stringify({
+      mcpServers: {
+        legacy: {
+          type: "sse",
+          url: "https://example.com/sse",
+          headers: { Authorization: "Bearer sse-tok" },
+        },
+      },
+    }),
+  );
+  assert.equal(parsed.error, undefined);
+  assert.equal(parsed.entries?.length, 1);
+  assert.equal(parsed.entries?.[0].input.transport, "sse");
+  assert.equal(parsed.entries?.[0].input.url, "https://example.com/sse");
+  assert.deepEqual(parsed.entries?.[0].secretKeys, ["Authorization"]);
 });

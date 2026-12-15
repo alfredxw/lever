@@ -2179,6 +2179,7 @@ export interface MCPToolSummary {
   name: string;
   description?: string;
   tokens?: number /* int */;
+  readOnly?: boolean;
 }
 /**
  * MCPProbeResult records the latest on-demand tool discovery attempt for a managed MCP server.
@@ -2187,14 +2188,43 @@ export interface MCPProbeResult {
   ok: boolean;
   probedAt: string;
   error?: string;
-  errorCode?: 'chrome_macos_permission' | 'chrome_remote_debugging_off' | '';
+  errorCode?: 'chrome_macos_permission' | 'chrome_remote_debugging_off' | 'oauth_required' | '';
+  authRequired?: boolean;
   toolCount: number /* int */;
   estimatedTokens: number /* int */;
   tools?: MCPToolSummary[];
 }
+/**
+ * MCPOAuthConfig stores optional OAuth 2.1 client overrides for a remote HTTP/SSE MCP server.
+ */
+export interface MCPOAuthConfig {
+  clientId?: string;
+  scopes?: string[];
+  resource?: string;
+  callbackPort?: number /* int */;
+}
+/**
+ * MCPOAuthStartResult is returned when initiating an OAuth 2.1 login flow for a managed MCP server.
+ */
+export interface MCPOAuthStartResult {
+  authorizeUrl: string;
+  state: string;
+  redirectUri: string;
+  expiresAt: string;
+  openedBrowser?: boolean;
+  manualFallback?: boolean;
+}
 export const AgentScopeAll = "all";
 export const AgentScopeSelected = "selected";
-export type AgentScope = typeof AgentScopeAll | typeof AgentScopeSelected;
+export const MCPIsolationShared = "shared";
+export const MCPIsolationWorkspace = "workspace";
+export const MCPAuthModeNone = "none";
+export const MCPAuthModeHeaders = "headers";
+export const MCPAuthModeOAuth = "oauth";
+export const MCPAuthStatusNone = "none";
+export const MCPAuthStatusAuthenticated = "authenticated";
+export const MCPAuthStatusNeedsAuth = "needs_auth";
+export const MCPAuthStatusExpired = "expired";
 /**
  * MCPServer is a Lever-managed external MCP server definition. Secret values are
  * stored in private 0600 files outside SQLite and are never returned to clients.
@@ -2203,9 +2233,16 @@ export interface MCPServer {
   id: string;
   name: string;
   description?: string;
-  transport: 'stdio' | 'http';
+  transport: 'stdio' | 'http' | 'sse';
   enabled: boolean;
   agentScope?: 'all' | 'selected';
+  authMode?: 'none' | 'headers' | 'oauth' | '';
+  authStatus?: 'none' | 'authenticated' | 'needs_auth' | 'expired' | '';
+  oauth?: MCPOAuthConfig;
+  isolation?: 'shared' | 'workspace' | '';
+  disabledTools?: string[];
+  runtimeStatus?: 'idle' | 'connecting' | 'ready' | 'needs_auth' | 'backoff' | '';
+  runtimeError?: string;
   command?: string;
   args?: string[];
   env?: { [key: string]: string};
@@ -2226,9 +2263,13 @@ export interface MCPServerInput {
   id: string;
   name: string;
   description?: string;
-  transport: 'stdio' | 'http';
+  transport: 'stdio' | 'http' | 'sse';
   enabled: boolean;
   agentScope?: 'all' | 'selected' | '';
+  authMode?: 'none' | 'headers' | 'oauth' | '';
+  oauth?: MCPOAuthConfig;
+  isolation?: 'shared' | 'workspace' | '';
+  disabledTools?: string[];
   command?: string;
   args?: string[];
   env?: { [key: string]: string};
@@ -2250,7 +2291,9 @@ export interface DiscoveredMCPServer {
   key: string;
   suggestedId: string;
   name: string;
-  transport: 'stdio' | 'http';
+  transport: 'stdio' | 'http' | 'sse';
+  disabled?: boolean;
+  oauth?: boolean;
   command?: string;
   args?: string[];
   env?: { [key: string]: string};
@@ -2271,6 +2314,7 @@ export interface ImportDiscoveredMCPInput {
   id?: string;
   name?: string;
   description?: string;
+  enabled?: boolean;
 }
 /**
  * ChromeReadiness summarizes live, non-intrusive host checks for connecting to

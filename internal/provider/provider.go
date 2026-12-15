@@ -36,8 +36,10 @@ var ErrSteerRejected = errors.New("runtime rejected steering message")
 // only on background commands after a reply.
 var ErrNotWaitingBackground = errors.New("not waiting on background commands")
 
-// ManagedMCPServer is a resolved Lever-managed MCP server (including secrets)
-// injected into provider runtimes for a single execution.
+// ManagedMCPServer is a resolved Lever-managed MCP server injected into
+// provider runtimes for an execution. When Gateway is true, URL points at
+// Lever Host's loopback gateway (/mcp/s/{id}) and no external secrets are
+// included in the payload.
 type ManagedMCPServer struct {
 	ID        string            `json:"id"`
 	Name      string            `json:"name,omitempty"`
@@ -47,6 +49,8 @@ type ManagedMCPServer struct {
 	Env       map[string]string `json:"env,omitempty"`
 	URL       string            `json:"url,omitempty"`
 	Headers   map[string]string `json:"headers,omitempty"`
+	Gateway   bool              `json:"gateway,omitempty"`
+	Revision  string            `json:"revision,omitempty"`
 }
 
 type Input struct {
@@ -61,6 +65,7 @@ type Input struct {
 	MCPServers                                     []ManagedMCPServer `json:"-"`
 	Steers                                         <-chan struct{}    `json:"-"`
 	RunID, Text, Assets, MCPURL, MCPToken, History string
+	StableMCPToken                                 bool   `json:",omitempty"`
 	ContextToken                                   string `json:",omitempty"`
 	ChannelPrompt                                  string `json:",omitempty"`
 	TaskPrompt                                     string `json:",omitempty"`

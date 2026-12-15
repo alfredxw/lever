@@ -5,6 +5,7 @@ import type {
   CuaDriverSetup,
   DiscoveredMCPServer,
   ImportDiscoveredMCPInput,
+  MCPOAuthStartResult,
   MCPProbeResult,
   MCPServer,
   MCPServerInput,
@@ -115,6 +116,55 @@ export function probeMcpServer(
     `/mcp-servers/${encodeURIComponent(id)}/probe`,
     {},
     "POST",
+  );
+}
+
+export function reconnectMcpServer(
+  id: string,
+  client: QueryClient = localQueryClient,
+) {
+  return clientApi<MCPServer>(
+    client,
+    `/mcp-servers/${encodeURIComponent(id)}/reconnect`,
+    {},
+    "POST",
+  );
+}
+
+export function startMcpOAuth(
+  id: string,
+  openBrowser = true,
+  client: QueryClient = localQueryClient,
+) {
+  return clientApi<MCPOAuthStartResult>(
+    client,
+    `/mcp-servers/${encodeURIComponent(id)}/oauth/start`,
+    { openBrowser },
+    "POST",
+  );
+}
+
+export function cancelMcpOAuth(
+  id: string,
+  client: QueryClient = localQueryClient,
+) {
+  return clientApi<{ cancelled: boolean }>(
+    client,
+    `/mcp-servers/${encodeURIComponent(id)}/oauth/cancel`,
+    {},
+    "POST",
+  );
+}
+
+export function logoutMcpOAuth(
+  id: string,
+  client: QueryClient = localQueryClient,
+) {
+  return clientApi<MCPServer>(
+    client,
+    `/mcp-servers/${encodeURIComponent(id)}/oauth`,
+    undefined,
+    "DELETE",
   );
 }
 

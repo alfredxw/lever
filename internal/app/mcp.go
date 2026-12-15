@@ -10,6 +10,70 @@ import (
 	"lever/internal/provider"
 )
 
+func (a *App) sessionMCPToken(sessionID string) string {
+	if sessionID == "" {
+		return ID()
+	}
+	a.mcpSessionMu.Lock()
+	defer a.mcpSessionMu.Unlock()
+	if a.mcpSessionTokens == nil {
+		a.mcpSessionTokens = map[string]string{}
+	}
+	if tok := a.mcpSessionTokens[sessionID]; tok != "" {
+		return tok
+	}
+	tok := ID()
+	a.mcpSessionTokens[sessionID] = tok
+	return tok
+}
+
+func (a *App) lookupSessionMCPToken(sessionID string) string {
+	if sessionID == "" {
+		return ""
+	}
+	a.mcpSessionMu.Lock()
+	tok := a.mcpSessionTokens[sessionID]
+	a.mcpSessionMu.Unlock()
+	return tok
+}
+
+func (a *App) revokeSessionMCPToken(sessionID string) {
+	a.mcpSessionMu.Lock()
+	if sessionID == "" {
+		a.mcpSessionTokens = nil
+		a.mcpElicitationGrants = nil
+	} else {
+		delete(a.mcpSessionTokens, sessionID)
+		delete(a.mcpElicitationGrants, sessionID)
+	}
+	a.mcpSessionMu.Unlock()
+}
+
+func (a *App) hasMCPElicitationGrant(sessionID, grantKey string) bool {
+	if sessionID == "" || grantKey == "" {
+		return false
+	}
+	a.mcpSessionMu.Lock()
+	ok := a.mcpElicitationGrants[sessionID][grantKey]
+	a.mcpSessionMu.Unlock()
+	return ok
+}
+
+func (a *App) grantMCPElicitationSession(sessionID, grantKey string) {
+	if sessionID == "" || grantKey == "" {
+		return
+	}
+	a.mcpSessionMu.Lock()
+	if a.mcpElicitationGrants == nil {
+		a.mcpElicitationGrants = map[string]map[string]bool{}
+	}
+	if a.mcpElicitationGrants[sessionID] == nil {
+		a.mcpElicitationGrants[sessionID] = map[string]bool{}
+	}
+	a.mcpElicitationGrants[sessionID][grantKey] = true
+	a.mcpSessionMu.Unlock()
+}
+
 func (a *App) activeExecutionByToken(authHeader string) *execution {
 	return a.executionWithToken(authHeader, false)
 }
@@ -21,12 +85,20 @@ func (a *App) executionWithToken(authHeader string, tools bool) *execution {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	for _, e := range a.active {
+		if e.ctx.Err() != nil {
+			continue
+		}
 		token := e.token
 		if !tools && e.contextToken != "" {
 			token = e.contextToken
 		}
-		if token != "" && subtle.ConstantTimeCompare([]byte(authHeader), []byte("Bearer "+token)) == 1 && e.ctx.Err() == nil {
+		if token != "" && subtle.ConstantTimeCompare([]byte(authHeader), []byte("Bearer "+token)) == 1 {
 			return e
+		}
+		if tools && e.session.ID != "" {
+			if sessTok := a.lookupSessionMCPToken(e.session.ID); sessTok != "" && subtle.ConstantTimeCompare([]byte(authHeader), []byte("Bearer "+sessTok)) == 1 {
+				return e
+			}
 		}
 	}
 	return nil
@@ -69,4 +141,20 @@ func (a *App) MCP(w http.ResponseWriter, r *http.Request) {
 		a.addDelegationTools(server, owner)
 	}
 	mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{Stateless: true}).ServeHTTP(w, r)
+}
+
+// MCPServerGateway serves a single Lever-managed external MCP server over
+// loopback Streamable HTTP (/mcp/s/{id}), keeping all upstream credentials and
+// stdio child processes inside the Lever Host process.
+func (a *App) MCPServerGateway(w http.ResponseWriter, r *http.Request) {
+	owner := a.executionWithToken(r.Header.Get("Authorization"), true)
+	if owner == nil || !provider.ConfiguredCapabilities(owner.provider).MCP {
+		http.Error(w, "Invalid or expired execution capability", http.StatusUnauthorized)
+		return
+	}
+	if a.mcpGateway == nil {
+		http.Error(w, "MCP gateway unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	a.mcpGateway.serveHTTP(w, r, owner, r.PathValue("id"))
 }

@@ -120,4 +120,32 @@ func (s *Server) mcpServerRoutes(mux *http.ServeMux) {
 		v, err := a.ProbeMCPServer(r.Context(), r.PathValue("id"))
 		respond(w, v, err)
 	})
+	mux.HandleFunc("POST /api/mcp-servers/{id}/reconnect", func(w http.ResponseWriter, r *http.Request) {
+		v, err := a.ReconnectMCPServer(r.Context(), r.PathValue("id"))
+		respond(w, v, err)
+	})
+	mux.HandleFunc("POST /api/mcp-servers/{id}/oauth/start", func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			OpenBrowser *bool `json:"openBrowser"`
+		}
+		if r.ContentLength != 0 {
+			if err := read(w, r, &in); err != nil {
+				respond(w, nil, err)
+				return
+			}
+		}
+		openBrowser := true
+		if in.OpenBrowser != nil {
+			openBrowser = *in.OpenBrowser
+		}
+		v, err := a.StartMCPOAuth(r.Context(), r.PathValue("id"), openBrowser)
+		respond(w, v, err)
+	})
+	mux.HandleFunc("POST /api/mcp-servers/{id}/oauth/cancel", func(w http.ResponseWriter, r *http.Request) {
+		respond(w, map[string]bool{"cancelled": true}, a.CancelMCPOAuth(r.PathValue("id")))
+	})
+	mux.HandleFunc("DELETE /api/mcp-servers/{id}/oauth", func(w http.ResponseWriter, r *http.Request) {
+		v, err := a.LogoutMCPOAuth(r.Context(), r.PathValue("id"))
+		respond(w, v, err)
+	})
 }

@@ -212,20 +212,25 @@ func claude(ctx context.Context, in Input, sink Sink) (outcome error) {
 				}
 			}
 			if prev != nil {
-				if prev.mcpRelay != nil {
+				if prev.mcpRelay != nil && prev.mcpRelay.server != nil {
 					if err := prev.mcpRelay.set(in.MCPURL, in.MCPToken); err != nil {
 						prev.close()
 						return err
 					}
-				}
-				if prev.cliRelay != nil {
-					if err := prev.cliRelay.set(in.MCPURL, in.ContextToken); err != nil {
-						prev.close()
-						return err
-					}
-				} else if hasAgentCLIEndpoint(in.MCPURL, in.ContextToken) {
+				} else if in.MCPURL != "" && (!in.StableMCPToken || prev.mcpEndpoint != in.MCPURL+"\x00"+in.MCPToken) {
 					prev.close()
 					prev = nil
+				}
+				if prev != nil {
+					if prev.cliRelay != nil {
+						if err := prev.cliRelay.set(in.MCPURL, in.ContextToken); err != nil {
+							prev.close()
+							return err
+						}
+					} else if hasAgentCLIEndpoint(in.MCPURL, in.ContextToken) {
+						prev.close()
+						prev = nil
+					}
 				}
 			}
 			if prev != nil {
@@ -282,8 +287,15 @@ func claude(ctx context.Context, in Input, sink Sink) (outcome error) {
 			}
 		}
 		var relay *claudeMCPRelay
+		var mcpEndpoint string
 		if in.MCPURL != "" || len(in.MCPServers) > 0 {
-			relay, err = newClaudeMCPRelay(in.Assets, in.MCPURL, in.MCPToken, in.MCPServers...)
+			cfgDir := mcpConfigTempDir(stateDir, in.LeverDataDir)
+			if in.StableMCPToken {
+				relay, err = newClaudeDirectMCPConfig(cfgDir, in.MCPURL, in.MCPToken, in.MCPServers...)
+				mcpEndpoint = in.MCPURL + "\x00" + in.MCPToken
+			} else {
+				relay, err = newClaudeMCPRelay(cfgDir, in.MCPURL, in.MCPToken, in.MCPServers...)
+			}
 			if err != nil {
 				return err
 			}
@@ -358,6 +370,7 @@ func claude(ctx context.Context, in Input, sink Sink) (outcome error) {
 			binaryRealPath: resolveBinaryRealPath(path),
 			env:            slices.Clone(cmd.Env),
 			mcpRelay:       relay,
+			mcpEndpoint:    mcpEndpoint,
 			cliRelay:       cliRelay,
 		}
 	}

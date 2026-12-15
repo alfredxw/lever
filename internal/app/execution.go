@@ -833,11 +833,13 @@ func (e *execution) execute() error {
 				input.History = filepath.Join(assets, "history-"+run.ID+".jsonl")
 			}
 		}
+		sessionMCPToken := e.app.sessionMCPToken(e.session.ID)
 		input.MCPURL = e.app.URL + "/mcp"
-		input.MCPToken = e.token
+		input.MCPToken = sessionMCPToken
+		input.StableMCPToken = true
 		input.ContextToken = e.contextToken
 		if err == nil && !run.DisableWriteTools && provider.ConfiguredCapabilities(e.provider).MCP {
-			input.MCPServers, err = e.app.resolveAgentMCPServers(e.ctx, e.profile.MCPServers)
+			input.MCPServers, err = e.app.resolveAgentGatewayMCPServers(e.ctx, e.profile.MCPServers, e.app.URL, sessionMCPToken)
 		}
 		input.DelegationEnabled = e.canDelegate()
 		input.DelegationAllowWait = e.allowsDelegationWait()

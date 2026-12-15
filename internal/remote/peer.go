@@ -260,6 +260,11 @@ func (h *Host) peerRoutes() http.Handler {
 	for _, route := range []string{"providers", "providers/{id}/models", "projects", "skills", "mcp-servers", "automation/environment", "text-generators", "fs/browse"} {
 		handle("GET /peer/v1/"+route, p.AccessAdmin, "", (*peerRequest).adminInfo)
 	}
+	handle("PATCH /peer/v1/mcp-servers/{id}/enabled", p.AccessAdmin, "", (*peerRequest).setMCPServerEnabled)
+	handle("PATCH /peer/v1/mcp-servers/{id}/scope", p.AccessAdmin, "", (*peerRequest).setMCPServerScope)
+	handle("POST /peer/v1/mcp-servers/{id}/probe", p.AccessAdmin, "", (*peerRequest).probeMCPServer)
+	handle("POST /peer/v1/mcp-servers/{id}/reconnect", p.AccessAdmin, "", (*peerRequest).reconnectMCPServer)
+	handle("DELETE /peer/v1/mcp-servers/{id}/oauth", p.AccessAdmin, "", (*peerRequest).logoutMCPOAuth)
 	handle("POST /peer/v1/fs/mkdir", p.AccessAdmin, "", (*peerRequest).mkdirInBrowseRoot)
 	handle("POST /peer/v1/admin/lan-ticket", p.AccessAdmin, "", (*peerRequest).issueAdminLANTicket)
 	handle("POST /peer/v1/admin/lan-disable", p.AccessAdmin, "", (*peerRequest).disableAdminLAN)

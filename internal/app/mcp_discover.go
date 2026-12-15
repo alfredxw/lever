@@ -11,11 +11,11 @@ import (
 	"regexp"
 	"runtime"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/BurntSushi/toml"
 	"lever/internal/model"
 	"lever/internal/provider"
 	"lever/internal/store"
@@ -31,6 +31,7 @@ type discoveredRawEntry struct {
 	meta          model.DiscoveredMCPServer
 	secretEnv     map[string]string
 	secretHeaders map[string]string
+	disabledTools []string
 }
 
 type discoverySource struct {
@@ -376,12 +377,22 @@ func (a *App) importDiscoveredMCPServerFromHome(ctx context.Context, home string
 	if name == "" {
 		name = match.meta.Name
 	}
+	enabled := !match.meta.Disabled
+	if in.Enabled != nil {
+		enabled = *in.Enabled
+	}
+	authMode := ""
+	if match.meta.OAuth {
+		authMode = model.MCPAuthModeOAuth
+	}
 	return a.CreateMCPServer(ctx, model.MCPServerInput{
 		ID:            id,
 		Name:          name,
 		Description:   strings.TrimSpace(in.Description),
 		Transport:     match.meta.Transport,
-		Enabled:       true,
+		Enabled:       enabled,
+		AuthMode:      authMode,
+		DisabledTools: match.disabledTools,
 		Command:       match.meta.Command,
 		Args:          match.meta.Args,
 		Env:           match.meta.Env,
@@ -428,6 +439,9 @@ func buildDiscoveredEntry(
 	rawURL string,
 	rawEnv map[string]string,
 	rawHeaders map[string]string,
+	disabled bool,
+	hasOAuth bool,
+	disabledTools []string,
 ) (discoveredRawEntry, bool) {
 	key := strings.TrimSpace(rawKey)
 	id := sanitizeDiscoveredMCPID(key)
@@ -438,12 +452,10 @@ func buildDiscoveredEntry(
 	command = strings.TrimSpace(command)
 	rawURL = strings.TrimSpace(rawURL)
 	explicitType = strings.ToLower(strings.TrimSpace(explicitType))
-	if explicitType == "sse" {
-		return discoveredRawEntry{}, false
-	}
-	isHTTP := explicitType == "http" || explicitType == "streamable-http" || explicitType == "streamable_http" || (command == "" && rawURL != "")
-	isStdio := explicitType == "stdio" || (!isHTTP && command != "")
-	if !isHTTP && !isStdio {
+	isSSE := explicitType == "sse"
+	isHTTP := explicitType == "http" || explicitType == "streamable-http" || explicitType == "streamable_http" || (!isSSE && command == "" && rawURL != "")
+	isStdio := explicitType == "stdio" || (!isHTTP && !isSSE && command != "")
+	if !isHTTP && !isSSE && !isStdio {
 		return discoveredRawEntry{}, false
 	}
 
@@ -454,15 +466,21 @@ func buildDiscoveredEntry(
 		Key:         key,
 		SuggestedID: id,
 		Name:        key,
+		Disabled:    disabled,
+		OAuth:       hasOAuth && (isHTTP || isSSE),
 	}
-	entry := discoveredRawEntry{}
+	entry := discoveredRawEntry{disabledTools: slices.Clone(disabledTools)}
 
-	if isHTTP {
+	if isHTTP || isSSE {
 		parsed, err := url.Parse(rawURL)
 		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || parsed.User != nil {
 			return discoveredRawEntry{}, false
 		}
-		meta.Transport = "http"
+		if isSSE {
+			meta.Transport = "sse"
+		} else {
+			meta.Transport = "http"
+		}
 		meta.URL = rawURL
 		plain, secrets, secretKeys := splitDiscoveredMap(rawHeaders, true)
 		meta.Headers = plain
@@ -568,7 +586,12 @@ func parseJSONMCPConfig(src discoverySource, data []byte) []discoveredRawEntry {
 		if len(headers) == 0 {
 			headers = anyMapToStrings(cfg["http_headers"])
 		}
-		if entry, ok := buildDiscoveredEntry(src, k, explicitType, command, args, rawURL, env, headers); ok {
+		disabled, _ := cfg["disabled"].(bool)
+		if enabledVal, hasEnabled := cfg["enabled"].(bool); hasEnabled && !enabledVal {
+			disabled = true
+		}
+		_, hasOAuth := cfg["oauth"].(map[string]any)
+		if entry, ok := buildDiscoveredEntry(src, k, explicitType, command, args, rawURL, env, headers, disabled, hasOAuth, nil); ok {
 			out = append(out, entry)
 		}
 	}
@@ -594,407 +617,99 @@ func anyMapToStrings(v any) map[string]string {
 	return out
 }
 
-type codexTOMLMCPBlock struct {
-	key        string
-	command    string
-	args       []string
-	url        string
-	bearerEnv  string
-	env        map[string]string
-	headers    map[string]string
-	transport  string
+type codexTOMLMCPDoc struct {
+	MCPServers map[string]codexTOMLMCPServer `toml:"mcp_servers"`
 }
 
-// parseCodexTOMLMCPConfig extracts [mcp_servers.<name>] tables (plus nested
-// .env / .http_headers subtables and inline arrays/tables) from Codex's
-// ~/.codex/config.toml without pulling in a third-party TOML dependency.
+type codexTOMLMCPServer struct {
+	Command           string            `toml:"command"`
+	Args              []string          `toml:"args"`
+	URL               string            `toml:"url"`
+	Type              string            `toml:"type"`
+	Transport         string            `toml:"transport"`
+	Enabled           *bool             `toml:"enabled"`
+	Auth              string            `toml:"auth"`
+	OAuth             map[string]any    `toml:"oauth"`
+	BearerTokenEnvVar string            `toml:"bearer_token_env_var"`
+	Env               map[string]string `toml:"env"`
+	EnvVars           []any             `toml:"env_vars"`
+	HTTPHeaders       map[string]string `toml:"http_headers"`
+	Headers           map[string]string `toml:"headers"`
+	EnvHTTPHeaders    map[string]string `toml:"env_http_headers"`
+	DisabledTools     []string          `toml:"disabled_tools"`
+}
+
+// parseCodexTOMLMCPConfig extracts [mcp_servers.<name>] tables from Codex's
+// ~/.codex/config.toml using a standard TOML decoder, preserving enabled state,
+// dynamic env_vars / bearer_token_env_var references, and disabled_tools.
 func parseCodexTOMLMCPConfig(src discoverySource, content string) []discoveredRawEntry {
-	blocks := map[string]*codexTOMLMCPBlock{}
-	var order []string
-	ensure := func(key string) *codexTOMLMCPBlock {
-		b, ok := blocks[key]
-		if !ok {
-			b = &codexTOMLMCPBlock{key: key}
-			blocks[key] = b
-			order = append(order, key)
-		}
-		return b
+	var doc codexTOMLMCPDoc
+	if _, err := toml.Decode(content, &doc); err != nil || len(doc.MCPServers) == 0 {
+		return nil
 	}
-
-	lines := strings.Split(content, "\n")
-	var currentKey, currentSub string
-	for i := 0; i < len(lines); i++ {
-		line := strings.TrimSpace(stripTOMLComment(lines[i]))
-		if line == "" {
-			continue
-		}
-		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") && !strings.HasPrefix(line, "[[") {
-			parts := splitTOMLKeyPath(strings.TrimSpace(line[1 : len(line)-1]))
-			currentKey, currentSub = "", ""
-			if len(parts) >= 2 && parts[0] == "mcp_servers" {
-				currentKey = parts[1]
-				ensure(currentKey)
-				if len(parts) == 3 && (parts[2] == "env" || parts[2] == "http_headers" || parts[2] == "headers") {
-					currentSub = parts[2]
-				} else if len(parts) > 2 {
-					currentKey = ""
-				}
-			}
-			continue
-		}
-		if currentKey == "" {
-			continue
-		}
-		eqIdx := findTOMLEquals(line)
-		if eqIdx <= 0 {
-			continue
-		}
-		kParts := splitTOMLKeyPath(strings.TrimSpace(line[:eqIdx]))
-		if len(kParts) != 1 || kParts[0] == "" {
-			continue
-		}
-		field := kParts[0]
-		val := strings.TrimSpace(line[eqIdx+1:])
-		// Collect multiline [...] array values.
-		for strings.HasPrefix(val, "[") && !isTOMLBracketsBalanced(val) && i+1 < len(lines) {
-			i++
-			next := strings.TrimSpace(stripTOMLComment(lines[i]))
-			if next != "" {
-				val += " " + next
-			}
-		}
-
-		blk := ensure(currentKey)
-		if currentSub == "env" {
-			if s, ok := parseTOMLString(val); ok {
-				if blk.env == nil {
-					blk.env = map[string]string{}
-				}
-				blk.env[field] = s
-			}
-			continue
-		}
-		if currentSub == "http_headers" || currentSub == "headers" {
-			if s, ok := parseTOMLString(val); ok {
-				if blk.headers == nil {
-					blk.headers = map[string]string{}
-				}
-				blk.headers[field] = s
-			}
-			continue
-		}
-		switch field {
-		case "command":
-			if s, ok := parseTOMLString(val); ok {
-				blk.command = s
-			}
-		case "url":
-			if s, ok := parseTOMLString(val); ok {
-				blk.url = s
-			}
-		case "type", "transport":
-			if s, ok := parseTOMLString(val); ok {
-				blk.transport = s
-			}
-		case "bearer_token_env_var":
-			if s, ok := parseTOMLString(val); ok {
-				blk.bearerEnv = s
-			}
-		case "args":
-			if arr, ok := parseTOMLStringArray(val); ok {
-				blk.args = arr
-			}
-		case "env":
-			if tbl, ok := parseTOMLInlineTable(val); ok {
-				if blk.env == nil {
-					blk.env = map[string]string{}
-				}
-				for k, v := range tbl {
-					blk.env[k] = v
-				}
-			}
-		case "http_headers", "headers":
-			if tbl, ok := parseTOMLInlineTable(val); ok {
-				if blk.headers == nil {
-					blk.headers = map[string]string{}
-				}
-				for k, v := range tbl {
-					blk.headers[k] = v
-				}
-			}
-		}
+	keys := make([]string, 0, len(doc.MCPServers))
+	for k := range doc.MCPServers {
+		keys = append(keys, k)
 	}
+	slices.Sort(keys)
 
-	out := make([]discoveredRawEntry, 0, len(order))
-	for _, k := range order {
-		blk := blocks[k]
-		headers := blk.headers
-		if blk.bearerEnv != "" {
-			if tok := strings.TrimSpace(os.Getenv(blk.bearerEnv)); tok != "" {
-				if headers == nil {
-					headers = map[string]string{}
+	out := make([]discoveredRawEntry, 0, len(keys))
+	for _, k := range keys {
+		blk := doc.MCPServers[k]
+		transport := strings.TrimSpace(blk.Type)
+		if transport == "" {
+			transport = strings.TrimSpace(blk.Transport)
+		}
+		var env map[string]string
+		if len(blk.Env) > 0 || len(blk.EnvVars) > 0 {
+			env = make(map[string]string, len(blk.Env)+len(blk.EnvVars))
+			for ek, ev := range blk.Env {
+				env[ek] = ev
+			}
+			for _, rawVar := range blk.EnvVars {
+				var name string
+				switch v := rawVar.(type) {
+				case string:
+					name = strings.TrimSpace(v)
+				case map[string]any:
+					name, _ = v["name"].(string)
+					name = strings.TrimSpace(name)
 				}
+				if name != "" && mcpEnvKeyRe.MatchString(name) {
+					if _, exists := env[name]; !exists {
+						env[name] = "${" + name + "}"
+					}
+				}
+			}
+		}
+		var headers map[string]string
+		if len(blk.HTTPHeaders) > 0 || len(blk.Headers) > 0 || len(blk.EnvHTTPHeaders) > 0 || strings.TrimSpace(blk.BearerTokenEnvVar) != "" {
+			headers = make(map[string]string)
+			for hk, hv := range blk.Headers {
+				headers[hk] = hv
+			}
+			for hk, hv := range blk.HTTPHeaders {
+				headers[hk] = hv
+			}
+			for hk, envName := range blk.EnvHTTPHeaders {
+				envName = strings.TrimSpace(envName)
+				if envName != "" && mcpEnvKeyRe.MatchString(envName) {
+					if _, exists := headers[hk]; !exists {
+						headers[hk] = "${" + envName + "}"
+					}
+				}
+			}
+			if envName := strings.TrimSpace(blk.BearerTokenEnvVar); envName != "" && mcpEnvKeyRe.MatchString(envName) {
 				if _, exists := headers["Authorization"]; !exists {
-					headers["Authorization"] = "Bearer " + tok
+					headers["Authorization"] = "Bearer ${" + envName + "}"
 				}
 			}
 		}
-		if entry, ok := buildDiscoveredEntry(src, blk.key, blk.transport, blk.command, blk.args, blk.url, blk.env, headers); ok {
+		disabled := blk.Enabled != nil && !*blk.Enabled
+		hasOAuth := strings.EqualFold(strings.TrimSpace(blk.Auth), "oauth") || len(blk.OAuth) > 0
+		if entry, ok := buildDiscoveredEntry(src, k, transport, blk.Command, blk.Args, blk.URL, env, headers, disabled, hasOAuth, blk.DisabledTools); ok {
 			out = append(out, entry)
 		}
 	}
 	return out
-}
-
-func stripTOMLComment(line string) string {
-	var quote byte
-	escaped := false
-	for i := 0; i < len(line); i++ {
-		ch := line[i]
-		if escaped {
-			escaped = false
-			continue
-		}
-		if quote == '"' && ch == '\\' {
-			escaped = true
-			continue
-		}
-		if quote != 0 {
-			if ch == quote {
-				quote = 0
-			}
-			continue
-		}
-		if ch == '"' || ch == '\'' {
-			quote = ch
-			continue
-		}
-		if ch == '#' {
-			return line[:i]
-		}
-	}
-	return line
-}
-
-func findTOMLEquals(line string) int {
-	var quote byte
-	escaped := false
-	for i := 0; i < len(line); i++ {
-		ch := line[i]
-		if escaped {
-			escaped = false
-			continue
-		}
-		if quote == '"' && ch == '\\' {
-			escaped = true
-			continue
-		}
-		if quote != 0 {
-			if ch == quote {
-				quote = 0
-			}
-			continue
-		}
-		if ch == '"' || ch == '\'' {
-			quote = ch
-			continue
-		}
-		if ch == '=' {
-			return i
-		}
-	}
-	return -1
-}
-
-func splitTOMLKeyPath(raw string) []string {
-	var parts []string
-	var cur strings.Builder
-	var quote byte
-	escaped := false
-	hasQuoted := false
-	flush := func() {
-		if hasQuoted {
-			parts = append(parts, cur.String())
-		} else if t := strings.TrimSpace(cur.String()); t != "" {
-			parts = append(parts, t)
-		}
-		cur.Reset()
-		hasQuoted = false
-	}
-	for i := 0; i < len(raw); i++ {
-		ch := raw[i]
-		if escaped {
-			cur.WriteByte(ch)
-			escaped = false
-			continue
-		}
-		if quote == '"' && ch == '\\' {
-			escaped = true
-			continue
-		}
-		if quote != 0 {
-			if ch == quote {
-				quote = 0
-			} else {
-				cur.WriteByte(ch)
-			}
-			continue
-		}
-		if ch == '"' || ch == '\'' {
-			quote = ch
-			hasQuoted = true
-			continue
-		}
-		if ch == '.' {
-			flush()
-			continue
-		}
-		cur.WriteByte(ch)
-	}
-	flush()
-	return parts
-}
-
-func parseTOMLString(raw string) (string, bool) {
-	s := strings.TrimSpace(raw)
-	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
-		u, err := strconv.Unquote(s)
-		if err != nil {
-			return s[1 : len(s)-1], true
-		}
-		return u, true
-	}
-	if len(s) >= 2 && s[0] == '\'' && s[len(s)-1] == '\'' {
-		return s[1 : len(s)-1], true
-	}
-	return "", false
-}
-
-func isTOMLBracketsBalanced(raw string) bool {
-	depth := 0
-	var quote byte
-	escaped := false
-	for i := 0; i < len(raw); i++ {
-		ch := raw[i]
-		if escaped {
-			escaped = false
-			continue
-		}
-		if quote == '"' && ch == '\\' {
-			escaped = true
-			continue
-		}
-		if quote != 0 {
-			if ch == quote {
-				quote = 0
-			}
-			continue
-		}
-		if ch == '"' || ch == '\'' {
-			quote = ch
-		} else if ch == '[' {
-			depth++
-		} else if ch == ']' {
-			depth--
-			if depth == 0 {
-				return true
-			}
-		}
-	}
-	return depth <= 0
-}
-
-func splitTOMLTopLevel(inner string) []string {
-	var out []string
-	var cur strings.Builder
-	var quote byte
-	depth := 0
-	escaped := false
-	for i := 0; i < len(inner); i++ {
-		ch := inner[i]
-		if escaped {
-			cur.WriteByte(ch)
-			escaped = false
-			continue
-		}
-		if quote == '"' && ch == '\\' {
-			cur.WriteByte(ch)
-			escaped = true
-			continue
-		}
-		if quote != 0 {
-			if ch == quote {
-				quote = 0
-			}
-			cur.WriteByte(ch)
-			continue
-		}
-		if ch == '"' || ch == '\'' {
-			quote = ch
-			cur.WriteByte(ch)
-			continue
-		}
-		if ch == '[' || ch == '{' {
-			depth++
-			cur.WriteByte(ch)
-			continue
-		}
-		if ch == ']' || ch == '}' {
-			depth--
-			cur.WriteByte(ch)
-			continue
-		}
-		if ch == ',' && depth == 0 {
-			if t := strings.TrimSpace(cur.String()); t != "" {
-				out = append(out, t)
-			}
-			cur.Reset()
-			continue
-		}
-		cur.WriteByte(ch)
-	}
-	if t := strings.TrimSpace(cur.String()); t != "" {
-		out = append(out, t)
-	}
-	return out
-}
-
-func parseTOMLStringArray(raw string) ([]string, bool) {
-	s := strings.TrimSpace(raw)
-	if len(s) < 2 || s[0] != '[' || s[len(s)-1] != ']' {
-		return nil, false
-	}
-	items := splitTOMLTopLevel(s[1 : len(s)-1])
-	out := make([]string, 0, len(items))
-	for _, item := range items {
-		str, ok := parseTOMLString(item)
-		if !ok {
-			continue
-		}
-		out = append(out, str)
-	}
-	return out, true
-}
-
-func parseTOMLInlineTable(raw string) (map[string]string, bool) {
-	s := strings.TrimSpace(raw)
-	if len(s) < 2 || s[0] != '{' || s[len(s)-1] != '}' {
-		return nil, false
-	}
-	items := splitTOMLTopLevel(s[1 : len(s)-1])
-	out := make(map[string]string, len(items))
-	for _, item := range items {
-		eq := findTOMLEquals(item)
-		if eq <= 0 {
-			continue
-		}
-		kParts := splitTOMLKeyPath(strings.TrimSpace(item[:eq]))
-		if len(kParts) != 1 || kParts[0] == "" {
-			continue
-		}
-		if val, ok := parseTOMLString(item[eq+1:]); ok {
-			out[kParts[0]] = val
-		}
-	}
-	return out, true
 }

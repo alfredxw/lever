@@ -16,9 +16,11 @@ import {
   CUA_DRIVER_MCP_ID,
   formatTokenCount,
   isBrowserCapabilityMcpId,
+  isRemoteMcpTransport,
   isSystemCapabilityMcpId,
   mcpEndpointSummary,
   mcpFallbackDescriptionKey,
+  mcpTransportBadge,
 } from "./mcpPresets";
 import { mcpServersQuery } from "./mcpQuery";
 
@@ -101,7 +103,7 @@ export function ProfileMcpServers({
     if (srv.id === CUA_DRIVER_MCP_ID) {
       return <Monitor className="size-3.5" />;
     }
-    return srv.transport === "http" ? (
+    return isRemoteMcpTransport(srv.transport) ? (
       <Globe className="size-3.5" />
     ) : (
       <Terminal className="size-3.5" />
@@ -141,9 +143,7 @@ export function ProfileMcpServers({
                 >
                   {isHost
                     ? t("plugins.hostCapabilityPill")
-                    : srv.transport === "http"
-                      ? "HTTP"
-                      : "Stdio"}
+                    : mcpTransportBadge(srv.transport)}
                 </Badge>
                 {isAllScope && srv.enabled && (
                   <Badge
@@ -287,9 +287,7 @@ export function ProfileMcpServers({
               <Badge variant="secondary" className="text-[10px]">
                 {isHost
                   ? t("plugins.hostCapabilityPill")
-                  : srv.transport === "http"
-                    ? "HTTP"
-                    : "Stdio"}
+                  : mcpTransportBadge(srv.transport)}
               </Badge>
               {isAllScope && srv.enabled && (
                 <Badge

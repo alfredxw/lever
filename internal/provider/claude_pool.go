@@ -75,6 +75,7 @@ type claudeResident struct {
 	commands          []model.Reference
 	contextWindows    map[string]int64
 	mcpRelay          *claudeMCPRelay
+	mcpEndpoint       string
 	cliRelay          *agentCLIRelay
 	reqSeq            atomic.Uint64
 	grantsMu          sync.Mutex
@@ -335,6 +336,32 @@ func newHTTPMCPRelay(upstreamURL, upstreamToken string) (*claudeMCPRelay, error)
 
 func (r *claudeMCPRelay) endpoint() (rawURL, token string) {
 	return "http://" + r.addr + "/mcp", r.secret
+}
+
+func newClaudeDirectMCPConfig(configDir, mcpURL, mcpToken string, servers ...ManagedMCPServer) (*claudeMCPRelay, error) {
+	if configDir != "" {
+		if err := os.MkdirAll(configDir, 0700); err != nil {
+			return nil, err
+		}
+	}
+	var leverEntry object
+	if mcpURL != "" {
+		leverEntry = object{
+			"type": "http",
+			"url":  mcpURL,
+		}
+		if mcpToken != "" {
+			leverEntry["headers"] = object{"Authorization": "Bearer " + mcpToken}
+		}
+	}
+	relay := &claudeMCPRelay{}
+	config := object{"mcpServers": claudeMCPServersConfig(leverEntry, servers)}
+	relay.configPath = filepath.Join(configDir, "mcp-"+uuid.NewString()+".json")
+	if err := os.WriteFile(relay.configPath, []byte(pretty(config)), 0600); err != nil {
+		relay.close()
+		return nil, err
+	}
+	return relay, nil
 }
 
 func newClaudeMCPRelay(assets, upstreamURL, upstreamToken string, servers ...ManagedMCPServer) (*claudeMCPRelay, error) {

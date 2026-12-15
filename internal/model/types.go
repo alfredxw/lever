@@ -659,6 +659,7 @@ type MCPToolSummary struct {
 	Name        string `json:"name"`
 	Description string `json:"description,omitempty"`
 	Tokens      int    `json:"tokens,omitempty"`
+	ReadOnly    bool   `json:"readOnly,omitempty"`
 }
 
 // MCPProbeResult records the latest on-demand tool discovery attempt for a managed MCP server.
@@ -666,15 +667,46 @@ type MCPProbeResult struct {
 	OK              bool             `json:"ok"`
 	ProbedAt        string           `json:"probedAt"`
 	Error           string           `json:"error,omitempty"`
-	ErrorCode       string           `json:"errorCode,omitempty" tstype:"'chrome_macos_permission' | 'chrome_remote_debugging_off' | ''"`
+	ErrorCode       string           `json:"errorCode,omitempty" tstype:"'chrome_macos_permission' | 'chrome_remote_debugging_off' | 'oauth_required' | ''"`
+	AuthRequired    bool             `json:"authRequired,omitempty"`
 	ToolCount       int              `json:"toolCount"`
 	EstimatedTokens int              `json:"estimatedTokens"`
 	Tools           []MCPToolSummary `json:"tools,omitempty"`
 }
 
+// MCPOAuthConfig stores optional OAuth 2.1 client overrides for a remote HTTP/SSE MCP server.
+type MCPOAuthConfig struct {
+	ClientID     string   `json:"clientId,omitempty"`
+	Scopes       []string `json:"scopes,omitempty"`
+	Resource     string   `json:"resource,omitempty"`
+	CallbackPort int      `json:"callbackPort,omitempty"`
+}
+
+// MCPOAuthStartResult is returned when initiating an OAuth 2.1 login flow for a managed MCP server.
+type MCPOAuthStartResult struct {
+	AuthorizeURL   string `json:"authorizeUrl"`
+	State          string `json:"state"`
+	RedirectURI    string `json:"redirectUri"`
+	ExpiresAt      string `json:"expiresAt"`
+	OpenedBrowser  bool   `json:"openedBrowser,omitempty"`
+	ManualFallback bool   `json:"manualFallback,omitempty"`
+}
+
 const (
 	AgentScopeAll      = "all"
 	AgentScopeSelected = "selected"
+
+	MCPIsolationShared    = "shared"
+	MCPIsolationWorkspace = "workspace"
+
+	MCPAuthModeNone    = "none"
+	MCPAuthModeHeaders = "headers"
+	MCPAuthModeOAuth   = "oauth"
+
+	MCPAuthStatusNone          = "none"
+	MCPAuthStatusAuthenticated = "authenticated"
+	MCPAuthStatusNeedsAuth     = "needs_auth"
+	MCPAuthStatusExpired       = "expired"
 )
 
 // MCPServer is a Lever-managed external MCP server definition. Secret values are
@@ -683,9 +715,16 @@ type MCPServer struct {
 	ID               string            `json:"id"`
 	Name             string            `json:"name"`
 	Description      string            `json:"description,omitempty"`
-	Transport        string            `json:"transport" tstype:"'stdio' | 'http'"`
+	Transport        string            `json:"transport" tstype:"'stdio' | 'http' | 'sse'"`
 	Enabled          bool              `json:"enabled"`
 	AgentScope       string            `json:"agentScope,omitempty" tstype:"'all' | 'selected'"`
+	AuthMode         string            `json:"authMode,omitempty" tstype:"'none' | 'headers' | 'oauth' | ''"`
+	AuthStatus       string            `json:"authStatus,omitempty" tstype:"'none' | 'authenticated' | 'needs_auth' | 'expired' | ''"`
+	OAuth            *MCPOAuthConfig   `json:"oauth,omitempty"`
+	Isolation        string            `json:"isolation,omitempty" tstype:"'shared' | 'workspace' | ''"`
+	DisabledTools    []string          `json:"disabledTools,omitempty"`
+	RuntimeStatus    string            `json:"runtimeStatus,omitempty" tstype:"'idle' | 'connecting' | 'ready' | 'needs_auth' | 'backoff' | ''"`
+	RuntimeError     string            `json:"runtimeError,omitempty"`
 	Command          string            `json:"command,omitempty"`
 	Args             []string          `json:"args,omitempty"`
 	Env              map[string]string `json:"env,omitempty"`
@@ -705,9 +744,13 @@ type MCPServerInput struct {
 	ID            string            `json:"id"`
 	Name          string            `json:"name"`
 	Description   string            `json:"description,omitempty"`
-	Transport     string            `json:"transport" tstype:"'stdio' | 'http'"`
+	Transport     string            `json:"transport" tstype:"'stdio' | 'http' | 'sse'"`
 	Enabled       bool              `json:"enabled"`
 	AgentScope    string            `json:"agentScope,omitempty" tstype:"'all' | 'selected' | ''"`
+	AuthMode      string            `json:"authMode,omitempty" tstype:"'none' | 'headers' | 'oauth' | ''"`
+	OAuth         *MCPOAuthConfig   `json:"oauth,omitempty"`
+	Isolation     string            `json:"isolation,omitempty" tstype:"'shared' | 'workspace' | ''"`
+	DisabledTools []string          `json:"disabledTools,omitempty"`
 	Command       string            `json:"command,omitempty"`
 	Args          []string          `json:"args,omitempty"`
 	Env           map[string]string `json:"env,omitempty"`
@@ -728,7 +771,9 @@ type DiscoveredMCPServer struct {
 	Key              string            `json:"key"`
 	SuggestedID      string            `json:"suggestedId"`
 	Name             string            `json:"name"`
-	Transport        string            `json:"transport" tstype:"'stdio' | 'http'"`
+	Transport        string            `json:"transport" tstype:"'stdio' | 'http' | 'sse'"`
+	Disabled         bool              `json:"disabled,omitempty"`
+	OAuth            bool              `json:"oauth,omitempty"`
 	Command          string            `json:"command,omitempty"`
 	Args             []string          `json:"args,omitempty"`
 	Env              map[string]string `json:"env,omitempty"`
@@ -748,6 +793,7 @@ type ImportDiscoveredMCPInput struct {
 	ID          string `json:"id,omitempty"`
 	Name        string `json:"name,omitempty"`
 	Description string `json:"description,omitempty"`
+	Enabled     *bool  `json:"enabled,omitempty"`
 }
 
 // ChromeReadiness summarizes live, non-intrusive host checks for connecting to

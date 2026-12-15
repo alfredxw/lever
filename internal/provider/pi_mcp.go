@@ -1,26 +1,17 @@
 package provider
 
 import (
-	"context"
 	_ "embed"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"io"
-	"maps"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
-
-	"github.com/modelcontextprotocol/go-sdk/mcp"
-	"lever/internal/device"
 )
 
 const (
-	piToolFlag       = "--pi-mcp-tool"
-	piMCPServersEnv  = "LEVER_PI_MCP_SERVERS"
-	piMCPServersFile = "servers.json"
+	piMCPGatewaysEnv = "LEVER_PI_MCP_GATEWAYS"
 )
 
 func piAllowsMCP(args []string) bool {
@@ -30,9 +21,34 @@ func piAllowsMCP(args []string) bool {
 //go:embed pi_mcp.mjs
 var piMCPExtension []byte
 
+type piMCPGatewayEntry struct {
+	ID  string `json:"id"`
+	URL string `json:"url"`
+}
+
+func piMCPTempBase(in Input) string {
+	if base := strings.TrimSpace(in.LeverDataDir); base != "" {
+		dir := filepath.Join(base, "tmp")
+		if err := os.MkdirAll(dir, 0700); err == nil {
+			return dir
+		}
+	}
+	return os.TempDir()
+}
+
 func preparePiMCP(in Input) (dir string, env []string, err error) {
 	hasLever := in.MCPURL != "" && in.MCPToken != ""
-	hasManaged := len(in.MCPServers) > 0
+	var gateways []piMCPGatewayEntry
+	for _, s := range in.MCPServers {
+		if s.ID == "" || isReservedMCPServerID(s.ID) || s.URL == "" {
+			continue
+		}
+		if err := validateLoopbackMCPURL(s.URL); err != nil {
+			return "", nil, err
+		}
+		gateways = append(gateways, piMCPGatewayEntry{ID: s.ID, URL: s.URL})
+	}
+	hasManaged := len(gateways) > 0
 	if (!hasLever && !hasManaged) || !piAllowsMCP(in.Provider.Args) {
 		if in.RequireMCP {
 			return "", nil, errors.New("This Pi run needs Lever tools, but its MCP connection or tools are disabled")
@@ -46,11 +62,14 @@ func preparePiMCP(in Input) (dir string, env []string, err error) {
 	} else if in.RequireMCP {
 		return "", nil, errors.New("This Pi run needs Lever tools, but its MCP connection or tools are disabled")
 	}
+	if hasManaged && in.MCPToken == "" {
+		return "", nil, errors.New("MCP capability token is missing for Pi managed MCP servers")
+	}
 	exe, err := os.Executable()
 	if err != nil {
 		return "", nil, err
 	}
-	dir, err = os.MkdirTemp(in.Assets, ".pi-mcp-")
+	dir, err = os.MkdirTemp(piMCPTempBase(in), "pi-mcp-")
 	if err != nil {
 		return "", nil, err
 	}
@@ -61,6 +80,7 @@ func preparePiMCP(in Input) (dir string, env []string, err error) {
 	outEnv := []string{
 		"LEVER_PI_BRIDGE=" + exe,
 		"LEVER_PI_READY=" + filepath.Join(dir, "ready"),
+		mcpTokenEnv + "=" + in.MCPToken,
 	}
 	if hasLever {
 		var required []string
@@ -75,117 +95,15 @@ func preparePiMCP(in Input) (dir string, env []string, err error) {
 				required = append(required, tool)
 			}
 		}
-		outEnv = append(outEnv, mcpURLEnv+"="+in.MCPURL, mcpTokenEnv+"="+in.MCPToken, "LEVER_PI_REQUIRED="+strings.Join(required, ","))
+		outEnv = append(outEnv, mcpURLEnv+"="+in.MCPURL, "LEVER_PI_REQUIRED="+strings.Join(required, ","))
 	}
 	if hasManaged {
-		filtered := make([]ManagedMCPServer, 0, len(in.MCPServers))
-		for _, s := range in.MCPServers {
-			if s.ID != "" && !isReservedMCPServerID(s.ID) {
-				filtered = append(filtered, s)
-			}
+		raw, err := json.Marshal(gateways)
+		if err != nil {
+			os.RemoveAll(dir)
+			return "", nil, err
 		}
-		if len(filtered) > 0 {
-			raw, err := json.Marshal(filtered)
-			if err != nil {
-				os.RemoveAll(dir)
-				return "", nil, err
-			}
-			serversPath := filepath.Join(dir, piMCPServersFile)
-			if err := os.WriteFile(serversPath, raw, 0600); err != nil {
-				os.RemoveAll(dir)
-				return "", nil, err
-			}
-			outEnv = append(outEnv, piMCPServersEnv+"="+serversPath)
-		}
+		outEnv = append(outEnv, piMCPGatewaysEnv+"="+string(raw))
 	}
 	return dir, outEnv, nil
-}
-
-type piMCPRequest struct {
-	Server    string         `json:"server,omitempty"`
-	Name      string         `json:"name,omitempty"`
-	Arguments map[string]any `json:"arguments,omitempty"`
-}
-
-func loadPiManagedServer(serversPath, id string) (ManagedMCPServer, error) {
-	if serversPath == "" {
-		return ManagedMCPServer{}, errors.New("managed MCP servers file is not configured")
-	}
-	raw, err := os.ReadFile(serversPath)
-	if err != nil {
-		return ManagedMCPServer{}, err
-	}
-	var servers []ManagedMCPServer
-	if err := json.Unmarshal(raw, &servers); err != nil {
-		return ManagedMCPServer{}, err
-	}
-	for _, s := range servers {
-		if s.ID == id && !isReservedMCPServerID(s.ID) {
-			return s, nil
-		}
-	}
-	return ManagedMCPServer{}, fmt.Errorf("unknown managed MCP server %q", id)
-}
-
-func piMCPTool(ctx context.Context, endpoint, token string, input io.Reader, output io.Writer) error {
-	var req piMCPRequest
-	if err := json.NewDecoder(input).Decode(&req); err != nil {
-		return err
-	}
-	var transport mcp.Transport
-	if req.Server != "" {
-		srv, err := loadPiManagedServer(os.Getenv(piMCPServersEnv), req.Server)
-		if err != nil {
-			return err
-		}
-		switch srv.Transport {
-		case "stdio":
-			cmd := device.Command(srv.Command, srv.Args...)
-			if len(srv.Env) > 0 {
-				extra := make([]string, 0, len(srv.Env))
-				for _, k := range slices.Sorted(maps.Keys(srv.Env)) {
-					extra = append(extra, k+"="+srv.Env[k])
-				}
-				cmd.Env = replaceEnv(os.Environ(), extra)
-			}
-			transport = &mcp.CommandTransport{Command: cmd}
-		case "http":
-			ht, _, err := remoteHTTPMCPTransport(srv.URL, srv.Headers)
-			if err != nil {
-				return err
-			}
-			transport = ht
-		default:
-			return fmt.Errorf("unsupported MCP transport %q", srv.Transport)
-		}
-	} else {
-		ht, _, err := loopbackMCPTransport(endpoint, token)
-		if err != nil {
-			return err
-		}
-		transport = ht
-	}
-	session, err := mcp.NewClient(&mcp.Implementation{Name: "lever-pi", Version: "1"}, nil).Connect(ctx, transport, nil)
-	if err != nil {
-		return err
-	}
-	defer session.Close()
-	if req.Name == "" {
-		tools := []*mcp.Tool{}
-		for tool, err := range session.Tools(ctx, nil) {
-			if err != nil {
-				return err
-			}
-			tools = append(tools, tool)
-		}
-		return json.NewEncoder(output).Encode(tools)
-	}
-	result, err := session.CallTool(ctx, &mcp.CallToolParams{
-		Name:      req.Name,
-		Arguments: req.Arguments,
-	})
-	if err != nil {
-		return err
-	}
-	return json.NewEncoder(output).Encode(result)
 }

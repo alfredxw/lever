@@ -316,10 +316,24 @@ export type RecommendedMcpPreset = {
 
 export const RECOMMENDED_MCP_PRESETS: readonly RecommendedMcpPreset[] = [];
 
+export function isRemoteMcpTransport(
+  transport: MCPServer["transport"] | string,
+): boolean {
+  return transport === "http" || transport === "sse";
+}
+
+export function mcpTransportBadge(
+  transport: MCPServer["transport"] | string,
+): string {
+  if (transport === "sse") return "SSE";
+  if (transport === "http") return "HTTP";
+  return "Stdio";
+}
+
 export function mcpEndpointSummary(
   server: Pick<MCPServer, "transport" | "url" | "command" | "args">,
 ): string {
-  if (server.transport === "http") return server.url ?? "";
+  if (isRemoteMcpTransport(server.transport)) return server.url ?? "";
   return [server.command, ...(server.args ?? [])].filter(Boolean).join(" ");
 }
 
@@ -475,14 +489,20 @@ export function parseMcpServersJson(raw: string): ParseMcpJsonResult {
     const command = typeof cfg.command === "string" ? cfg.command.trim() : "";
     const explicitType =
       typeof cfg.type === "string" ? cfg.type.trim().toLowerCase() : "";
-    const isHttp = explicitType === "http" || (!command && url.length > 0);
-    const isStdio = explicitType === "stdio" || (!isHttp && command.length > 0);
-    if (!isHttp && !isStdio) {
+    const isSse = explicitType === "sse";
+    const isHttp =
+      explicitType === "http" ||
+      explicitType === "streamable_http" ||
+      explicitType === "streamable-http" ||
+      (!isSse && !command && url.length > 0);
+    const isRemote = isSse || isHttp;
+    const isStdio = explicitType === "stdio" || (!isRemote && command.length > 0);
+    if (!isRemote && !isStdio) {
       return { error: "missing_transport" };
     }
 
     const secretKeys: string[] = [];
-    if (isHttp) {
+    if (isRemote) {
       if (!/^https?:\/\//i.test(url)) {
         return { error: "invalid_url" };
       }
@@ -516,7 +536,7 @@ export function parseMcpServersJson(raw: string): ParseMcpJsonResult {
           id,
           name: rawKey.trim(),
           ...(description ? { description } : {}),
-          transport: "http",
+          transport: isSse ? "sse" : "http",
           enabled: cfg.enabled !== false,
           url,
           headers: Object.keys(headers).length ? headers : undefined,
@@ -633,7 +653,7 @@ export function formatCommandLine(command?: string, args?: string[]): string {
 
 export function parseKeyValueLines(
   raw: string,
-  transport: "http" | "stdio",
+  transport: "http" | "sse" | "stdio",
 ): Array<{ key: string; value: string; secret: boolean }> | null {
   if (!raw.includes("\n")) return null;
   const lines = raw
@@ -645,7 +665,7 @@ export function parseKeyValueLines(
   for (const line of lines) {
     const clean = line.replace(/^export\s+/, "");
     const sepIndex =
-      transport === "http" && !clean.includes("=")
+      isRemoteMcpTransport(transport) && !clean.includes("=")
         ? clean.indexOf(":")
         : clean.indexOf("=");
     if (sepIndex <= 0) return null;
