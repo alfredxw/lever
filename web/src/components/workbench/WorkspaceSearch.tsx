@@ -24,7 +24,6 @@ import {
   Globe,
   Keyboard,
   MessageCircle,
-  MessagesCircle,
   PanelRight,
   Pause,
   Plus,
@@ -422,7 +421,7 @@ function MessageSearchPreview({ parts }: { parts: MessageMatchPart[] }) {
 const icons = {
   agent: UsersRound,
   chat: MessageCircle,
-  topic: MessagesCircle,
+  topic: MessageCircle,
   comparison: Columns2,
   message: TextSearch,
   file: FileCode,

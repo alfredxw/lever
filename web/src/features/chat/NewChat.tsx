@@ -10,7 +10,7 @@ type NewChatProps = {
   agent: Agent;
   agents: Agent[];
   visible: boolean;
-  onSent: (chatId: string) => void;
+  onSent: (chatId: string, sessionId?: string) => void;
 };
 
 export function NewChatComposer({
@@ -29,9 +29,15 @@ export function NewChatComposer({
         autoFocus={autoFocus}
         visible={visible}
         draftAgentId={agent.id}
+        newSessionOnly
         profile={agent.profile}
         archived={agent.archived}
-        onSent={({ chatId }) => onSent(chatId)}
+        onSent={(result) =>
+          onSent(
+            result.chatId,
+            "sessionId" in result ? result.sessionId : undefined,
+          )
+        }
       />
     </div>
   );

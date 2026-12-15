@@ -6,7 +6,6 @@ import {
   Check,
   FileText,
   MessageCircle,
-  MessagesCircle,
   Plus,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
@@ -267,8 +266,7 @@ export default function AddToNoteDialog({
         : notesQuery.error.message
       : undefined;
 
-  const Icon =
-    target.conversation.kind === "topic" ? MessagesCircle : MessageCircle;
+  const Icon = MessageCircle;
 
   return (
     <Dialog

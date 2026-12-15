@@ -105,6 +105,72 @@ test("peerApi forwards DELETE /agents/{id}/terminal and tolerates 404/405 on leg
   assert.equal(fallback, true);
 });
 
+test("peerApi synthesizes SessionView for main sessions with title fallback and forwards agent-topics comparisons", async () => {
+  const peer = {
+    nodeId: "node-unified-1",
+    node: { ...sampleNode, nodeId: "node-unified-1" },
+    spaceId: "space-1",
+  };
+  const overview = {
+    agents: [],
+    chats: [{ id: "chat-1", agentId: "agent-1", title: "Release Notes", source: "user" }],
+    conversations: [{ id: "sess-main", chatId: "chat-1", agentId: "agent-1", kind: "main", title: "Release Notes" }],
+    runs: [],
+    requests: [],
+  };
+  const fakeQC = {
+    getQueryData: (key: unknown[]) => {
+      if (key[0] === "overview") return overview;
+      return undefined;
+    },
+    setQueryData: () => {},
+  } as never;
+
+  const topicsPage = await peerApi<{
+    sessions: Array<{ id: string; title: string }>;
+    comparisons?: Array<{ id: string }>;
+  }>(
+    peer,
+    "/agents/agent-1/topics?limit=12&includeMain=1",
+    undefined,
+    "GET",
+    undefined,
+    async () =>
+      ({
+        agentId: "agent-1",
+        chats: [{ id: "chat-1", agentId: "agent-1", title: "Release Notes" }],
+        sessions: [{ id: "sess-main", chatId: "chat-1", agentId: "agent-1", kind: "main", title: "" }],
+        entries: [{ sessionId: "sess-main", runId: "run-1", kind: "main", sequence: 1, replyCount: 0 }],
+        runs: [{ id: "run-1", sessionId: "sess-main", chatId: "chat-1", agentId: "agent-1", status: "completed", sequence: 1 }],
+        requests: [],
+        comparisons: [{ id: "cmp-1", chatId: "chat-1", sequence: 2, sessionIds: ["sess-main"], message: { id: "m1", input: "compare" } }],
+        cursor: 2,
+        hasMore: false,
+      }) as never,
+    fakeQC,
+  );
+  assert.equal(topicsPage.sessions[0].title, "Release Notes");
+  assert.equal(topicsPage.comparisons?.[0].id, "cmp-1");
+
+  const sessionView = await peerApi<{ session: { id: string; kind: string; title: string } }>(
+    peer,
+    "/sessions/sess-main",
+    undefined,
+    "GET",
+    undefined,
+    async () =>
+      ({
+        session: { id: "sess-main", chatId: "chat-1", agentId: "agent-1", kind: "main", title: "" },
+        runs: [{ id: "run-1", sessionId: "sess-main", chatId: "chat-1", agentId: "agent-1", status: "completed", sequence: 1 }],
+        requests: [],
+        cursor: 2,
+      }) as never,
+    fakeQC,
+  );
+  assert.equal(sessionView.session.kind, "main");
+  assert.equal(sessionView.session.title, "Release Notes");
+});
+
 test("peerApi GET /providers/{id}/models?refresh=true triggers live remote refresh and degrades on offline/legacy hosts", async () => {
   const fakeQC = {
     getQueryData: (key: unknown[]) =>

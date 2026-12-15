@@ -1,5 +1,5 @@
 import type { Overview } from "../../api/types.gen.ts";
-import { conversationDraftKey } from "../../features/chat/composerDraft.ts";
+import { hasConversationDraft } from "../../features/chat/composerDraft.ts";
 import { effectiveDelegationVisibility } from "../../features/agents/delegationPolicyModel.ts";
 import {
   isRunWaiting,
@@ -90,7 +90,7 @@ export function selectAgentActivity(
     (item) =>
       !item.backgroundOnly ||
       pinned.has(item.id) ||
-      Boolean(draftKeys?.has(conversationDraftKey(item))) ||
+      hasConversationDraft(draftKeys, item) ||
       pendingSessions.has(item.id) ||
       activeRunSessions.has(item.id),
   );

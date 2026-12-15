@@ -57,21 +57,28 @@ export function companionPane(
 }
 
 /**
- * Resolve where a Topic and (optionally) its parent Chat should appear.
- * When revealing the Topic in its parent Chat, guarantee they occupy opposite
- * panes so the Topic never covers the Chat it is meant to reveal.
+ * Resolve where a session tab and (optionally) its parent All-Sessions / Chat
+ * tab should appear.
+ * - Already-open session tabs stay in place unless colliding during reveal.
+ * - When the parent tab (`chats` hub or detached chat) is open in either pane,
+ *   sessions open symmetrically in the opposite pane (hub left → session right;
+ *   hub right → session left).
+ * - When the parent tab is closed, sessions follow `activePane` (or fill an
+ *   empty main pane).
  */
 export function resolveTopicPanes({
   tabs,
   chatId,
   topicTabId,
   preferredPane,
+  activePane,
   revealInChat,
 }: {
   tabs: readonly PaneTab[];
   chatId: string;
   topicTabId: string;
   preferredPane?: Pane;
+  activePane?: Pane;
   revealInChat: boolean;
 }): { topicPane: Pane; chatPane?: Pane } {
   const existing = tabs.find((item) => item.id === topicTabId);
@@ -81,16 +88,20 @@ export function resolveTopicPanes({
 
   if (revealInChat && !preferredPane) {
     if (existingPane && sourcePane && existingPane === sourcePane) {
-      return { chatPane: "main", topicPane: "side" };
+      return { chatPane: sourcePane, topicPane: oppositePane(sourcePane) };
     }
-    const topicPane = existingPane ?? (sourcePane === "side" ? "main" : "side");
+    const topicPane = existingPane ?? (sourcePane ? oppositePane(sourcePane) : "side");
     const chatPane = sourcePane ?? oppositePane(topicPane);
     return { chatPane, topicPane };
   }
 
+  const fallbackPane = tabs.some((item) => tabPane(item) === "main")
+    ? (activePane ?? "main")
+    : "main";
   const topicPane =
     preferredPane ??
-    (existingPane ?? (sourcePane === "main" ? "side" : "main"));
+    existingPane ??
+    (sourcePane ? oppositePane(sourcePane) : fallbackPane);
   const chatPane = revealInChat
     ? sourcePane && sourcePane !== topicPane
       ? sourcePane

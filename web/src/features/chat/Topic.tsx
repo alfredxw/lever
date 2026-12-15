@@ -100,7 +100,7 @@ import { Item, ItemContent, ItemGroup, ItemMedia } from "@/components/ui/item";
 import { Separator } from "@/components/ui/separator";
 import { UserMessage } from "./UserMessage";
 import { canRecoverRun, RunRecoveryButton } from "./RunRecoveryButton";
-import { canContinueRun } from "./runControls";
+import { canContinueRun, interruptReply } from "./runControls";
 import { canEditSentMessage, RunContent } from "./RunContent";
 import { estimateRunHeight } from "./estimateRunHeight";
 import {
@@ -1347,6 +1347,14 @@ function TopicConversationContent({
     forkFromRun.mutate(runId);
   });
   const { data: overview } = useChatActivity(session.chatId, enabled);
+  const parentChat = overview?.chat;
+  const isFeishuBotChat = parentChat?.channel === "feishu";
+  const effectiveTaskId =
+    session.taskId || (session.kind === "main" ? parentChat?.taskId : undefined);
+  const stopFeishuRun = useMutation({
+    mutationFn: (run: Run) => interruptReply(run, host.client),
+    onError: (error) => toast.error(error.message),
+  });
   const linkedNotes = useLinkedNotes(session.id, enabled);
   const { data: handoffSourceTitle } = useQuery({
     queryKey: ["overview"],
@@ -1623,14 +1631,20 @@ function TopicConversationContent({
     <TopicCornerButton
       icon={<ArrowLeft />}
       label={t(
-        session.taskId
+        effectiveTaskId
           ? "tasks.backToTask"
           : session.comparison
             ? "comparison.back"
             : "chat.locateTopic",
       )}
       visible={visible}
-      onClick={() => onLocate(session)}
+      onClick={() =>
+        onLocate(
+          effectiveTaskId && !session.taskId
+            ? { ...session, taskId: effectiveTaskId }
+            : session,
+        )
+      }
     />
   ) : null;
   const sessionWatches = useSessionWatches(session.id, enabled);
@@ -1652,7 +1666,9 @@ function TopicConversationContent({
   const handoffLabelTitle =
     handoffSourceTitle ||
     (handoffFrom?.kind === "topic" ? t("chat.topic") : t("workspace.chat"));
-  const delegationSource = delegations?.sources?.[session.id];
+  const delegationSource =
+    delegations?.sources?.[session.id] ??
+    (session.kind === "main" ? delegations?.source : undefined);
   const delegationSender =
     delegationSource && !delegationSource.deviceId
       ? overview.agents.find((item) => item.id === delegationSource.agentId)
@@ -2066,33 +2082,58 @@ function TopicConversationContent({
           runs={runs}
           visible={enabled}
         />
-        <Composer
-          {...(props.composerOverride ?? {
-            agentId: agent.id,
-            chatId: session.chatId,
-            session,
-            profile: agent.profile,
-            reply: true,
-            newTopicToggle: props.newTopicToggle,
-            activeRun,
-            resumableRun,
-            queuedRuns,
-            hasActiveDelegations: selectSessionDelegations(
-              delegations,
-              session.id,
-              runs,
-            ).some((d) => isDelegatedRunActive(d.status)),
-            hasHistory:
-              Boolean(props.source) ||
-              Boolean(session.handoffFrom) ||
-              runs.some((run) => isSettledHistoryStatus(run.status)) ||
-              Boolean(query.hasNextPage),
-            archived: agent.archived,
-            visible: enabled,
-            onSent: handleSent,
-            onOpenHandoffTopic: handleOpenHandoffTopic,
-          })}
-        />
+        {isFeishuBotChat && !props.composerOverride ? (
+          <div className="flex justify-center">
+            <div className="composer-dock-pill flex-wrap">
+              <p className="text-xs text-muted-foreground">
+                {t("channels.continueInFeishu")}
+              </p>
+              {activeRun &&
+                (isWorking(activeRun.status) ||
+                  activeRun.status === "waiting_user") && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={
+                      stopFeishuRun.isPending ||
+                      activeRun.status === "cancelling"
+                    }
+                    onClick={() => stopFeishuRun.mutate(activeRun)}
+                  >
+                    {t("chat.stop")}
+                  </Button>
+                )}
+            </div>
+          </div>
+        ) : (
+          <Composer
+            {...(props.composerOverride ?? {
+              agentId: agent.id,
+              chatId: session.chatId,
+              session,
+              profile: agent.profile,
+              reply: true,
+              newTopicToggle: props.newTopicToggle,
+              activeRun,
+              resumableRun,
+              queuedRuns,
+              hasActiveDelegations: selectSessionDelegations(
+                delegations,
+                session.id,
+                runs,
+              ).some((d) => isDelegatedRunActive(d.status)),
+              hasHistory:
+                Boolean(props.source) ||
+                Boolean(session.handoffFrom) ||
+                runs.some((run) => isSettledHistoryStatus(run.status)) ||
+                Boolean(query.hasNextPage),
+              archived: agent.archived,
+              visible: enabled,
+              onSent: handleSent,
+              onOpenHandoffTopic: handleOpenHandoffTopic,
+            })}
+          />
+        )}
       </footer>
     </section>
   );

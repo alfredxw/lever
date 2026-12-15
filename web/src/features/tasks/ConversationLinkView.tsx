@@ -4,7 +4,6 @@ import {
   Columns2,
   GitBranch,
   MessageCircle,
-  MessagesCircle,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { NodeViewWrapper, type NodeViewProps } from "@tiptap/react";
@@ -119,7 +118,7 @@ export function ConversationLinkView({ node, editor }: NodeViewProps) {
       : chatTitle || fallbackLabel
     : fallbackLabel;
 
-  const Icon = kind === "topic" ? MessagesCircle : MessageCircle;
+  const Icon = MessageCircle;
   const resolvedAttrs: ConversationLinkAttrs = {
     id: attrs.id,
     chatId,

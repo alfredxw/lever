@@ -378,7 +378,7 @@ export function AgentSidebarMenus({
         label: t("agents.openOtherPane"),
         run: () => navigation.onConversation(hostId, conversation, "other"),
       },
-      topic && {
+      {
         id: "locate",
         label: t(
           conversation.comparison ? "comparison.back" : "chat.locateTopic",

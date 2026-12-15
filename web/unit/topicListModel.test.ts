@@ -162,7 +162,7 @@ test("summarizeTopicDiff prefers reported turnDiff and deduplicates paths across
   });
 });
 
-test("shouldDefaultAggregateTopics enables aggregate mode only for normal user chats with multiple active chats", () => {
+test("shouldDefaultAggregateTopics enables unified all-sessions view for agents with active chats", () => {
   assert.equal(
     shouldDefaultAggregateTopics({
       chat: { source: "user" },
@@ -185,6 +185,14 @@ test("shouldDefaultAggregateTopics enables aggregate mode only for normal user c
       hasDelegationSource: false,
       activeChatCount: 1,
     }),
+    true,
+  );
+  assert.equal(
+    shouldDefaultAggregateTopics({
+      chat: { source: "user" },
+      hasDelegationSource: false,
+      activeChatCount: 0,
+    }),
     false,
   );
   assert.equal(
@@ -192,6 +200,14 @@ test("shouldDefaultAggregateTopics enables aggregate mode only for normal user c
       chat: undefined,
       hasDelegationSource: false,
       activeChatCount: 2,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldDefaultAggregateTopics({
+      chat: { source: "user", channel: "feishu" },
+      hasDelegationSource: false,
+      activeChatCount: 1,
     }),
     false,
   );
@@ -201,29 +217,13 @@ test("shouldDefaultAggregateTopics enables aggregate mode only for normal user c
       hasDelegationSource: false,
       activeChatCount: 2,
     }),
-    false,
+    true,
   );
   assert.equal(
     shouldDefaultAggregateTopics({
-      chat: { source: "user", taskId: "task-1" },
-      hasDelegationSource: false,
-      activeChatCount: 2,
-    }),
-    false,
-  );
-  assert.equal(
-    shouldDefaultAggregateTopics({
-      chat: { source: "delegation" },
-      hasDelegationSource: false,
-      activeChatCount: 2,
-    }),
-    false,
-  );
-  assert.equal(
-    shouldDefaultAggregateTopics({
-      chat: { source: "automation" },
-      hasDelegationSource: false,
-      activeChatCount: 2,
+      chat: { source: "user" },
+      hasDelegationSource: true,
+      activeChatCount: 1,
     }),
     false,
   );
@@ -233,7 +233,7 @@ test("shouldDefaultAggregateTopics enables aggregate mode only for normal user c
       hasDelegationSource: true,
       activeChatCount: 2,
     }),
-    false,
+    true,
   );
 });
 

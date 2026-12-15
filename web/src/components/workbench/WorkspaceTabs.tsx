@@ -70,11 +70,11 @@ const AddToNoteDialog = lazy(
 );
 
 export const tabIcons = {
-  chats: MessageCircle,
+  chats: MessagesCircle,
   chat: MessageCircle,
   shared: MessageCircle,
   draft: MessageCircle,
-  topic: MessagesCircle,
+  topic: MessageCircle,
   files: Folders,
   diff: GitCompare,
   terminal: TerminalSquare,
@@ -439,19 +439,6 @@ const SortableTab = memo(function SortableTab({
         ? (overview?.chats.find((item) => item.id === hubSingleChatId)?.title ||
           tab.title)
         : tab.title;
-      if (canRename) {
-        menuActions.push({
-          id: "rename",
-          label: t("agents.renameConversation") + "…",
-          run: () =>
-            setRenaming({
-              chatId: targetChatId,
-              topicId: tab.kind === "topic" ? tab.topic.sessionId : undefined,
-              title: targetTitle,
-              trigger: menu.trigger,
-            }),
-        });
-      }
       const session =
         tab.kind === "topic"
           ? overview?.conversations.find(
@@ -460,6 +447,22 @@ const SortableTab = memo(function SortableTab({
           : overview?.conversations.find(
               (item) => item.chatId === targetChatId && item.kind === "main",
             );
+      if (canRename) {
+        menuActions.push({
+          id: "rename",
+          label: t("agents.renameConversation") + "…",
+          run: () =>
+            setRenaming({
+              chatId: targetChatId,
+              topicId:
+                tab.kind === "topic" && session?.kind !== "main"
+                  ? tab.topic.sessionId
+                  : undefined,
+              title: targetTitle,
+              trigger: menu.trigger,
+            }),
+        });
+      }
       if (session && canWriteHostNotes(host)) {
         menuActions.push({
           id: "add-to-note",

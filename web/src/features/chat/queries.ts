@@ -57,6 +57,7 @@ export function useChatActivity(chatId: string, enabled: boolean) {
     select: useCallback(
       (overview: Overview) => ({
         agents: overview.agents,
+        chat: overview.chats.find((item) => item.id === chatId),
         runs: overview.runs.filter((run) => run.chatId === chatId),
         // Comparison Topics can belong to other Chats. Each reply selects its own run's requests.
         requests: overview.requests,

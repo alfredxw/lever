@@ -197,6 +197,8 @@ type ComposerProps = {
   profile: Profile;
   reply?: boolean;
   fixedSession?: boolean;
+  newSessionOnly?: boolean;
+  draftKeyOverride?: string;
   topicLauncher?: { topicId: string };
   newTopicToggle?: TopicLauncherToggle;
   activeRun?: Run;
@@ -273,6 +275,8 @@ export function areComposerPropsEqual(
     prev.profile === next.profile &&
     prev.reply === next.reply &&
     prev.fixedSession === next.fixedSession &&
+    prev.newSessionOnly === next.newSessionOnly &&
+    prev.draftKeyOverride === next.draftKeyOverride &&
     prev.topicLauncher?.topicId === next.topicLauncher?.topicId &&
     (prev.newTopicToggle === next.newTopicToggle ||
       (Boolean(prev.newTopicToggle) &&
@@ -304,6 +308,8 @@ export const Composer = memo(function Composer({
   profile,
   reply,
   fixedSession,
+  newSessionOnly,
+  draftKeyOverride,
   topicLauncher,
   newTopicToggle,
   activeRun,
@@ -326,13 +332,13 @@ export const Composer = memo(function Composer({
   const shortcuts = useComposerShortcuts();
   const reduceMotion = useReducedMotion();
   const queryClient = useQueryClient();
-  const key = reply ? session!.id : chatId;
+  const key = draftKeyOverride ?? (reply ? session!.id : chatId);
   const scope = useDraftScope();
   const draftKey = scope + key;
   useEffect(() => {
-    if (!reply && !fixedSession && !draftAgentId)
+    if (!reply && !fixedSession && !newSessionOnly && !draftAgentId)
       recoverTopicLauncherDraft(chatId, scope);
-  }, [chatId, draftAgentId, fixedSession, reply, scope]);
+  }, [chatId, draftAgentId, fixedSession, newSessionOnly, reply, scope]);
   const sending = useIsMutating({ mutationKey: ["message", key] }) > 0;
   const [draft, setDraft] = useComposerDraft(draftKey);
   const preferences = useRuntimePreferences(agentId);
@@ -366,11 +372,14 @@ export const Composer = memo(function Composer({
       ? { text: sidePrefix.text, references: sidePrefix.references }
       : prompt;
   const topicMode =
-    sideMode || (!reply && !fixedSession && (launchTopic || draft.topic));
+    sideMode ||
+    (!reply && !fixedSession && (newSessionOnly || launchTopic || draft.topic));
   const operation = sideMode
     ? "topic"
     : reply
-      ? "reply"
+      ? session?.kind === "main"
+        ? "main"
+        : "reply"
       : topicMode
         ? "topic"
         : "main";
@@ -957,6 +966,7 @@ export const Composer = memo(function Composer({
           };
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["chat", result.chatId] }),
+        queryClient.invalidateQueries({ queryKey: ["agent-topics", agentId] }),
         session &&
           queryClient.invalidateQueries({ queryKey: ["session", session.id] }),
         queryClient.invalidateQueries({ queryKey: ["overview"] }),
@@ -1485,7 +1495,11 @@ export const Composer = memo(function Composer({
       requestAnimationFrame(() => textbox.current?.focus("end"));
       return;
     }
-    const quickOperation = reply ? "reply" : "main";
+    const quickOperation = reply
+      ? session?.kind === "main"
+        ? "main"
+        : "reply"
+      : "main";
     const quickDelivery =
       !reply && topicMode ? "queue" : defaultDelivery;
     const nextSelection =
@@ -2504,6 +2518,7 @@ export const Composer = memo(function Composer({
                 )}
                 {!reply &&
                   !fixedSession &&
+                  !newSessionOnly &&
                   !topicLauncher &&
                   !editingSent &&
                   !sideMode && (

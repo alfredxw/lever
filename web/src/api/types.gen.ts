@@ -2925,6 +2925,7 @@ export interface AgentTopicsView {
   runs: Run[];
   topicPreviews?: { [key: string]: Run[]};
   requests: Request[];
+  comparisons?: Comparison[];
   delegations?: ChatDelegations;
   cursor: number /* int64 */;
   syncCursor?: SyncCursor;

@@ -15,6 +15,7 @@ import {
 } from "@/components/workbench/workbenchOverview";
 import {
   conversationDraftKey,
+  hasConversationDraft,
   draftChatId,
 } from "@/features/chat/composerDraft";
 import { parseStringList, toggleListKey } from "@/features/nodes/hostScopeLogic";
@@ -250,12 +251,13 @@ export function useAgentOrder(
         const row = byId.get(item.agentId);
         if (!row) continue;
         const key = conversationDraftKey(item);
-        recordDraft(row, key);
+        recordDraft(row, item.id);
+        if (key !== item.id) recordDraft(row, key);
         if (
           item.backgroundOnly &&
           !item.pinnedAt &&
           !visibleSessions.has(item.id) &&
-          !drafts?.has(key)
+          !hasConversationDraft(drafts, item)
         ) {
           backgroundChats.add(item.chatId);
           continue;

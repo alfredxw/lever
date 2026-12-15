@@ -86,6 +86,39 @@ test("normalizeWorkspaceChatHub preserves active draft and leaves shared workspa
   assert.equal(normalizeWorkspaceChatHub("shared", shared), shared);
 });
 
+test("normalizeWorkspaceChatHub preserves right-pane hub, standalone main tabs, and migrates legacy single-chat hub mode", () => {
+  const hubId = chatHubTabId("a3");
+  const rightHub = {
+    tabs: [
+      { id: "topic:m1", kind: "topic", title: "Main session", pane: "main" as const },
+      { id: "c1", kind: "chat", title: "Detached chat", pane: "main" as const },
+      {
+        id: hubId,
+        kind: "chats",
+        title: "全部会话",
+        pane: "side" as const,
+        chatMode: "chat" as const,
+        chatId: "c1",
+      },
+    ],
+    selected: "topic:m1",
+    sideSelected: hubId,
+  };
+  const normalized = normalizeWorkspaceChatHub("a3", rightHub);
+  assert.deepEqual(
+    normalized.tabs.map((tab) => ({ id: tab.id, kind: tab.kind, pane: tab.pane })),
+    [
+      { id: "topic:m1", kind: "topic", pane: "main" },
+      { id: "c1", kind: "chat", pane: "main" },
+      { id: hubId, kind: "chats", pane: "side" },
+    ],
+  );
+  assert.equal(normalized.tabs[2].chatMode, undefined);
+  assert.equal(normalized.selected, "topic:m1");
+  assert.equal(normalized.sideSelected, hubId);
+  assert.equal(normalizeWorkspaceChatHub("a3", normalized), normalized);
+});
+
 test("collectOpenSessionIds protects active single-chat and expanded topic inside chats hub without locking aggregate chats", () => {
   const conversations = [
     { id: "m1", chatId: "c1", kind: "main" },

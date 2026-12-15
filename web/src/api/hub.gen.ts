@@ -21,11 +21,6 @@ import type {
  * MaxPeerBody includes multipart overhead or escaped JSON for a workspace file.
  */
 export const MaxPeerBody = 21 << 20;
-export interface HubPairParams {
-  Origin: string;
-  Code: string;
-  TLSPin: string;
-}
 /**
  * MaxHistoryPageSize is the shared upper bound for paginated peer and cached history queries.
  */

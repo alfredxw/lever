@@ -360,9 +360,8 @@ export function summarizeTopicDiff(
 }
 
 /**
- * Normal user Chats default to the cross-chat aggregated topic list when the
- * Agent has 2+ active Chats. Dedicated channel, task, and delegation Chats stay
- * focused on their own single Chat by default.
+ * All-Sessions hub defaults to the cross-chat unified sessions list whenever
+ * the Agent has sessions to display (including single-chat Agents).
  */
 export function shouldDefaultAggregateTopics({
   chat,
@@ -373,10 +372,11 @@ export function shouldDefaultAggregateTopics({
   hasDelegationSource: boolean;
   activeChatCount: number;
 }): boolean {
-  if (activeChatCount < 2 || hasDelegationSource) return false;
-  if (!chat) return false;
-  if (chat.channel || chat.taskId) return false;
-  return !chat.source || chat.source === "user";
+  if (activeChatCount < 1) return false;
+  if (hasDelegationSource && activeChatCount < 2) return false;
+  if (!chat) return true;
+  if (activeChatCount >= 2) return true;
+  return !chat.channel || chat.channel !== "feishu";
 }
 
 export function extractRelatedReferences(
@@ -567,7 +567,7 @@ export function resolveDefaultSendChatId(
   }
   if (bestNormal) return bestNormal.id;
   if (fallbackChatId && !fallbackChatIsFeishu) return fallbackChatId;
-  return fallback ?? fallbackChatId;
+  return fallback ?? "";
 }
 
 /**
@@ -650,8 +650,10 @@ export function buildUnifiedSessionSwitchGroups({
     const running = runningSessions.has(conv.id);
     const waiting = waitingSessions.has(conv.id);
     const unread = conv.unreadSequence > (readCursors[conv.id] ?? 0);
-    const draftKey = kind === "topic" ? conv.id : conv.chatId;
-    const hasDraft = Boolean(draftActivity?.has(draftKey));
+    const hasDraft = Boolean(
+      draftActivity?.has(conv.id) ||
+        (kind === "main" && draftActivity?.has(conv.chatId)),
+    );
     if (!isPinned && !running && !waiting && !unread && !hasDraft) continue;
     if (!isPinned && quietChatIds.has(conv.chatId) && !waiting) continue;
 

@@ -241,12 +241,13 @@ export const ChatActiveStrip = memo(function ChatActiveStrip({
     switchGroups.live.length +
     switchGroups.chats.length +
     switchGroups.quietChats.length;
+  const isShowingAggregate = aggregateAll && canAggregate && !draftActive;
   const showActiveChats =
+    !isShowingAggregate &&
     Boolean(onSelectChat) &&
     (totalChatEntries > 0 || canAggregate || draftActive);
   const showFilters = showTopicFilters && !draftActive;
   const showNewAction = Boolean(onNewChat && !draftActive);
-  const isShowingAggregate = aggregateAll && canAggregate && !draftActive;
   const showBackToAll =
     !isShowingAggregate && !draftActive && canAggregate && Boolean(onSelectChat);
   const showPinAction =

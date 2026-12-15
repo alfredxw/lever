@@ -107,6 +107,19 @@ export function conversationDraftKey(
   return conversation.kind === "main" ? conversation.chatId : conversation.id;
 }
 
+/**
+ * Checks whether a conversation has a local draft under its unified session ID
+ * or (for legacy main-chat composers) its parent Chat ID.
+ */
+export function hasConversationDraft(
+  drafts: ReadonlySet<string> | ReadonlyMap<string, unknown> | undefined,
+  conversation: Pick<Conversation, "id" | "chatId" | "kind">,
+): boolean {
+  if (!drafts) return false;
+  if (drafts.has(conversation.id)) return true;
+  return conversation.kind === "main" && drafts.has(conversation.chatId);
+}
+
 function keyFromStorageKey(name: string): string | null {
   if (name.startsWith(composerPrefix)) return name.slice(composerPrefix.length);
   if (name.startsWith(submissionPrefix))
@@ -750,7 +763,10 @@ export function migrateDeviceDrafts(
       accept(chat.id);
       accept(`new-topic:${chat.id}`);
     }
-    for (const item of source.conversations ?? []) accept(conversationDraftKey(item));
+    for (const item of source.conversations ?? []) {
+      accept(item.id);
+      accept(conversationDraftKey(item));
+    }
   }
   for (const other of others) visit(other, (key) => pending.delete(key));
   if (!pending.size) return;

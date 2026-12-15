@@ -39,6 +39,7 @@ import {
   conversationDraftKey,
   draftUpdatedAtIso,
   formatDraftPreview,
+  hasConversationDraft,
   useComposerDraftSummary,
 } from "@/features/chat/composerDraft";
 import { draftChatId } from "@/features/chat/NewChat";
@@ -258,8 +259,10 @@ export function RecentConversations({
         // Older saved activity predates the completion timestamp.
         const finishedAt =
           conversation.finishedAt ?? (sequence ? messageAt : undefined);
-        const draftKey = conversationDraftKey(conversation);
-        const hasDraft = draftKeys.has(draftKey);
+        const draftKey = draftKeys.has(conversation.id)
+          ? conversation.id
+          : conversationDraftKey(conversation);
+        const hasDraft = hasConversationDraft(draftKeys, conversation);
         const draftIso = hasDraft
           ? draftUpdatedAtIso(draftActivity?.get(draftKey))
           : undefined;

@@ -76,7 +76,7 @@ test("resolveTopicPanes separates colliding Chat and Topic tabs when revealing i
     { chatPane: "main", topicPane: "side" },
   );
 
-  // Colliding in side or main separates them into main (Chat) + side (Topic).
+  // Colliding in side or main keeps the hub/chat in place and moves the session opposite it.
   assert.deepEqual(
     resolveTopicPanes({
       tabs: [
@@ -87,7 +87,7 @@ test("resolveTopicPanes separates colliding Chat and Topic tabs when revealing i
       topicTabId: "topic:t1",
       revealInChat: true,
     }),
-    { chatPane: "main", topicPane: "side" },
+    { chatPane: "side", topicPane: "main" },
   );
   assert.deepEqual(
     resolveTopicPanes({
@@ -128,6 +128,40 @@ test("resolveTopicPanes separates colliding Chat and Topic tabs when revealing i
       revealInChat: false,
     }),
     { chatPane: undefined, topicPane: "main" },
+  );
+
+  // Symmetric hub placement: hub on left opens session on right; hub on right opens session on left.
+  assert.deepEqual(
+    resolveTopicPanes({
+      tabs: [{ id: "chats:a1", pane: "main" }],
+      chatId: "chats:a1",
+      topicTabId: "topic:s1",
+      revealInChat: false,
+    }),
+    { chatPane: undefined, topicPane: "side" },
+  );
+  assert.deepEqual(
+    resolveTopicPanes({
+      tabs: [{ id: "chats:a1", pane: "side" }],
+      chatId: "chats:a1",
+      topicTabId: "topic:s1",
+      revealInChat: false,
+    }),
+    { chatPane: undefined, topicPane: "main" },
+  );
+  // When hub is closed, sessions respect activePane (or fill empty main).
+  assert.deepEqual(
+    resolveTopicPanes({
+      tabs: [
+        { id: "topic:s0", pane: "main" },
+        { id: "files", pane: "side" },
+      ],
+      chatId: "chats:a1",
+      topicTabId: "topic:s1",
+      activePane: "side",
+      revealInChat: false,
+    }),
+    { chatPane: undefined, topicPane: "side" },
   );
 });
 

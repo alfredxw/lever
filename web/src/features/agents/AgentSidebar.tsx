@@ -100,6 +100,7 @@ import {
   clearComposerDraft,
   conversationDraftKey,
   formatDraftPreview,
+  hasConversationDraft,
   useComposerDraftSummary,
 } from "@/features/chat/composerDraft";
 import { displayChatTitle } from "@/features/chat/conversationTitle";
@@ -498,12 +499,11 @@ export function AgentSidebar({
               (run) => run.status !== "queued" && run.status !== "paused",
             ) ?? sessionRuns?.find((run) => run.waiting);
           const pending = pendingSessions.has(conversation.id);
-          const draftKey = conversationDraftKey(conversation);
-          const hasDraft = draftKeys.has(draftKey);
-          const pinIndex =
-            conversation.kind === "topic"
-              ? pinOrder.get(conversation.id)
-              : undefined;
+          const draftKey = draftKeys.has(conversation.id)
+            ? conversation.id
+            : conversationDraftKey(conversation);
+          const hasDraft = hasConversationDraft(draftKeys, conversation);
+          const pinIndex = pinOrder.get(conversation.id);
           const watchSummary =
             hostId === LOCAL_HOST_ID
               ? sessionWatchesBySession?.get(conversation.id)

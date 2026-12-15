@@ -30,9 +30,9 @@ type NormalizableWorkspace<T extends NormalizableTab> = {
 
 /**
  * Forward-normalizes an Agent's persisted workspace (e.g. from v0.3.0 multi-chat
- * tabs) so main-pane `chat` / `draft` tabs consolidate into one primary `chats`
- * container tab. Detached `side`-pane chat tabs remain intact for side-by-side
- * reference.
+ * tabs) so legacy main-pane `chat` / `draft` tabs consolidate into one `chats`
+ * hub tab when no hub tab exists yet. Once a `chats` hub exists (in either
+ * `main` or `side` pane), standalone tabs in both panes are preserved intact.
  */
 export function normalizeWorkspaceChatHub<
   T extends NormalizableTab,
@@ -42,22 +42,83 @@ export function normalizeWorkspaceChatHub<
     return workspace;
   }
   const hubId = chatHubTabId(agentId);
+  const existingHubs = workspace.tabs.filter((tab) => tab.kind === "chats");
+  if (existingHubs.length > 0) {
+    const primaryHub =
+      existingHubs.find((tab) => tab.id === hubId) ?? existingHubs[0];
+    const hubPane = tabPane(primaryHub);
+    const needsChatModeMigration =
+      primaryHub.chatMode === "chat" && !primaryHub.expandedTopicId;
+    const needsIdOrDupFix =
+      existingHubs.length > 1 || primaryHub.id !== hubId;
+    const hubInPreview =
+      workspace.previews?.main === primaryHub.id ||
+      workspace.previews?.side === primaryHub.id ||
+      workspace.previews?.main === hubId ||
+      workspace.previews?.side === hubId;
+    if (!needsChatModeMigration && !needsIdOrDupFix && !hubInPreview) {
+      return workspace;
+    }
+    const duplicateIds = new Set(existingHubs.map((tab) => tab.id));
+    const updatedHub = {
+      ...primaryHub,
+      id: hubId,
+      pane: hubPane,
+      ...(needsChatModeMigration ? { chatMode: undefined } : {}),
+    } as T;
+    let inserted = false;
+    const tabs: T[] = [];
+    for (const tab of workspace.tabs) {
+      if (!duplicateIds.has(tab.id)) {
+        tabs.push(tab);
+        continue;
+      }
+      if (!inserted) {
+        tabs.push(updatedHub);
+        inserted = true;
+      }
+    }
+    const selected = duplicateIds.has(workspace.selected)
+      ? hubId
+      : workspace.selected;
+    const sideSelected =
+      workspace.sideSelected && duplicateIds.has(workspace.sideSelected)
+        ? hubId
+        : workspace.sideSelected;
+    const previews = hubInPreview
+      ? {
+          ...workspace.previews,
+          main:
+            workspace.previews?.main &&
+            (duplicateIds.has(workspace.previews.main) ||
+              workspace.previews.main === hubId)
+              ? undefined
+              : workspace.previews?.main,
+          side:
+            workspace.previews?.side &&
+            (duplicateIds.has(workspace.previews.side) ||
+              workspace.previews.side === hubId)
+              ? undefined
+              : workspace.previews?.side,
+        }
+      : workspace.previews;
+    return {
+      ...workspace,
+      tabs,
+      selected,
+      ...(sideSelected !== undefined ? { sideSelected } : {}),
+      previews,
+    };
+  }
+
   const mainChatTabs = workspace.tabs.filter(
     (tab) =>
       tabPane(tab) === "main" &&
-      (tab.kind === "chats" || tab.kind === "chat" || tab.kind === "draft"),
+      (tab.kind === "chat" || tab.kind === "draft"),
   );
   if (mainChatTabs.length === 0) return workspace;
-  if (
-    mainChatTabs.length === 1 &&
-    mainChatTabs[0].kind === "chats" &&
-    mainChatTabs[0].id === hubId &&
-    workspace.previews?.main !== hubId
-  ) {
-    return workspace;
-  }
 
-  const existingHub = mainChatTabs.find((tab) => tab.kind === "chats");
+  const existingHub = undefined as T | undefined;
   const mergedIds = new Set(mainChatTabs.map((tab) => tab.id));
   const picked =
     mainChatTabs.find((tab) => tab.id === workspace.selected) ??

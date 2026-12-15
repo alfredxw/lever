@@ -6,7 +6,6 @@ import {
   CornerDownLeft,
   GitBranch,
   MessageCircle,
-  MessagesCircle,
   Paperclip,
   ShieldCheck,
   Slash,
@@ -28,7 +27,7 @@ const icons = {
   compare: Columns2,
   after: Clock,
   chat: MessageCircle,
-  topic: MessagesCircle,
+  topic: MessageCircle,
   side: GitBranch,
   model: SlidersHorizontal,
 };

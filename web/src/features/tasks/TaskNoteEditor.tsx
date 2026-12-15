@@ -11,7 +11,6 @@ import {
   FileText,
   Image,
   MessageCircle,
-  MessagesCircle,
   Paperclip,
   Plus,
 } from "lucide-react";
@@ -475,7 +474,7 @@ export function TaskNoteEditor({
           description,
           label,
           subtitle: description,
-          icon: isTopic ? MessagesCircle : MessageCircle,
+          icon: MessageCircle,
           conversation: {
             id: session.id,
             chatId: session.chatId,

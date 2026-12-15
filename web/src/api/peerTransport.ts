@@ -562,14 +562,24 @@ export async function peerApi<T>(
           ]),
         )
       : undefined;
+    const chats = rawPage.chats ?? [];
+    const chatTitleById = new Map(chats.map((c) => [c.id, c.title]));
     const page: AgentTopicsView = {
       ...rawPage,
-      chats: rawPage.chats ?? [],
-      sessions: (rawPage.sessions ?? []).map(normalizeSession),
+      chats,
+      sessions: (rawPage.sessions ?? []).map((s) => {
+        const normalized = normalizeSession(s);
+        if (normalized.kind === "main" && !normalized.title) {
+          const fallbackTitle = chatTitleById.get(normalized.chatId);
+          if (fallbackTitle) return { ...normalized, title: fallbackTitle };
+        }
+        return normalized;
+      }),
       entries: rawPage.entries ?? [],
       runs: (rawPage.runs ?? []).map((r) => normalizeRun(r)),
       topicPreviews,
       requests: (rawPage.requests ?? []).map(normalizeRequest),
+      comparisons: rawPage.comparisons ?? [],
     };
     rememberRunsAndSessions(cache, page.runs, page.sessions);
     syncOverviewRunItems(queryClient, page.runs);
@@ -647,7 +657,7 @@ export async function peerApi<T>(
 
     const overview = queryClient.getQueryData<Overview>(["overview"]);
     const conv = overview?.conversations.find((c) => c.id === sessionId);
-    const session: Session = page?.session ??
+    const baseSession: Session = page?.session ??
       cachedSessions.get(sessionId) ?? {
         id: sessionId,
         chatId: conv?.chatId ?? "",
@@ -661,17 +671,38 @@ export async function peerApi<T>(
         roots: [],
         primaryRootId: conv?.primaryRootId ?? "",
       };
+    const parentChatTitle =
+      baseSession.kind === "main" && !baseSession.title
+        ? conv?.title ||
+          overview?.chats.find((c) => c.id === baseSession.chatId)?.title ||
+          ""
+        : "";
+    const session: Session = parentChatTitle
+      ? { ...baseSession, title: parentChatTitle }
+      : baseSession;
 
     let root: Run | undefined;
-    if (session.chatId) {
+    if (session.agentId) {
+      const agentData = queryClient.getQueryData<InfiniteData<AgentTopicsView>>(
+        ["agent-topics", session.agentId],
+      );
+      for (const agentPage of agentData?.pages ?? []) {
+        const entry = agentPage.entries.find((e) => e.sessionId === sessionId);
+        if (entry) {
+          root =
+            agentPage.runs.find((r) => r.id === entry.runId) ??
+            cachedRuns.get(entry.runId);
+          if (root) break;
+        }
+      }
+    }
+    if (!root && session.chatId) {
       const chatData = queryClient.getQueryData<InfiniteData<ChatView>>([
         "chat",
         session.chatId,
       ]);
       for (const chatPage of chatData?.pages ?? []) {
-        const entry = chatPage.entries.find(
-          (e) => e.kind === "topic" && e.sessionId === sessionId,
-        );
+        const entry = chatPage.entries.find((e) => e.sessionId === sessionId);
         if (entry) {
           root =
             chatPage.runs.find((r) => r.id === entry.runId) ??

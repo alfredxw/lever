@@ -17,6 +17,7 @@ import type {
   Request,
   Run,
   SessionRuns,
+  SessionView,
 } from "./types.gen";
 import { applyRunProgress, progressHistory, progressRuns } from "./runProgress.ts";
 import { subscribeChannel } from "./realtime.ts";
@@ -1315,30 +1316,35 @@ export function connectEvents(
               queryKey: ["agent-topics", conversation.agentId],
             });
           }
-          if (conversation.kind === "topic") {
-            void queryClient.cancelQueries({
-              queryKey: ["session", conversation.id],
-            });
+          void queryClient.cancelQueries({
+            queryKey: ["session", conversation.id],
+          });
+          void queryClient.invalidateQueries({
+            queryKey: ["session", conversation.id],
+          });
+        } else {
+          const sessionRunsKey = ["session", conversation.id, "runs"];
+          if (
+            hasStaleCachedCursor(
+              queryClient,
+              sessionRunsKey,
+              conversation.unreadSequence,
+            )
+          ) {
             void queryClient.invalidateQueries({
               queryKey: ["session", conversation.id],
             });
           }
-        } else {
-          const historyKey =
-            conversation.kind === "topic"
-              ? ["session", conversation.id, "runs"]
-              : conversation.chatId
-                ? ["chat", conversation.chatId]
-                : undefined;
           if (
-            historyKey &&
-            hasStaleCachedCursor(queryClient, historyKey, conversation.unreadSequence)
+            conversation.chatId &&
+            hasStaleCachedCursor(
+              queryClient,
+              ["chat", conversation.chatId],
+              conversation.unreadSequence,
+            )
           ) {
             void queryClient.invalidateQueries({
-              queryKey:
-                conversation.kind === "topic"
-                  ? ["session", conversation.id]
-                  : historyKey,
+              queryKey: ["chat", conversation.chatId],
             });
           }
         }
@@ -1437,14 +1443,53 @@ export function connectEvents(
   const pendingChatUnsubs = new Map<string, ReturnType<typeof setTimeout>>();
   const syncActiveChats = () => {
     const activeChatIds = new Set<string>();
+    const overview = queryClient.getQueryData<Overview>(["overview"]);
     for (const q of queryClient.getQueryCache().getAll()) {
+      if (q.getObserversCount() <= 0) continue;
       if (
-        q.getObserversCount() > 0 &&
         q.queryKey[0] === "chat" &&
         typeof q.queryKey[1] === "string" &&
         q.queryKey[1]
       ) {
         activeChatIds.add(q.queryKey[1]);
+      } else if (
+        q.queryKey[0] === "session" &&
+        typeof q.queryKey[1] === "string" &&
+        q.queryKey[1]
+      ) {
+        const sessionId = q.queryKey[1];
+        const convChatId = overview?.conversations.find(
+          (item) => item.id === sessionId,
+        )?.chatId;
+        if (convChatId) {
+          activeChatIds.add(convChatId);
+        } else {
+          const info = queryClient.getQueryData<SessionView>([
+            "session",
+            sessionId,
+            "info",
+          ]);
+          if (info?.session.chatId) activeChatIds.add(info.session.chatId);
+        }
+      } else if (
+        q.queryKey[0] === "agent-topics" &&
+        typeof q.queryKey[1] === "string" &&
+        q.queryKey[1]
+      ) {
+        const agentId = q.queryKey[1];
+        if (overview) {
+          for (const run of overview.runs) {
+            if (run.agentId === agentId && run.chatId) {
+              activeChatIds.add(run.chatId);
+            }
+          }
+        }
+        const data = q.state.data as InfiniteData<AgentTopicsView> | undefined;
+        for (const page of data?.pages ?? []) {
+          for (const chat of page.chats ?? []) {
+            if (chat.id) activeChatIds.add(chat.id);
+          }
+        }
       }
     }
     for (const [chatId, stopLive] of liveSubs) {
@@ -1550,11 +1595,16 @@ export function connectEvents(
 
   syncActiveChats();
   const unsubCache = queryClient.getQueryCache().subscribe((event) => {
+    const head = event.query.queryKey[0];
     if (
-      event.query.queryKey[0] === "chat" &&
+      (head === "chat" ||
+        head === "session" ||
+        head === "agent-topics" ||
+        head === "overview") &&
       (event.type === "observerAdded" ||
         event.type === "observerRemoved" ||
-        event.type === "removed")
+        event.type === "removed" ||
+        (event.type === "updated" && (head === "agent-topics" || head === "overview")))
     ) {
       syncActiveChats();
     }

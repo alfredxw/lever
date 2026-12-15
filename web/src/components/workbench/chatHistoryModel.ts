@@ -7,6 +7,7 @@ import type {
 import { effectiveDelegationVisibility } from "../../features/agents/delegationPolicyModel.ts";
 import {
   conversationDraftKey,
+  hasConversationDraft,
   draftUpdatedAtIso,
 } from "../../features/chat/composerDraft.ts";
 
@@ -292,11 +293,16 @@ export function buildChatHistory({
     let unread = false;
 
     for (const conversation of conversations) {
-      const draftKey = conversationDraftKey(conversation);
-      const conversationHasDraft = Boolean(draftActivity?.has(draftKey));
+      const conversationHasDraft = hasConversationDraft(
+        draftActivity,
+        conversation,
+      );
       if (conversationHasDraft) hasDraft = true;
       const conversationDraftMs = conversationHasDraft
-        ? (draftActivity?.get(draftKey) ?? 0)
+        ? Math.max(
+            draftActivity?.get(conversation.id) ?? 0,
+            draftActivity?.get(conversationDraftKey(conversation)) ?? 0,
+          )
         : 0;
       const conversationDraftIso = draftUpdatedAtIso(conversationDraftMs);
       const conversationUnread =

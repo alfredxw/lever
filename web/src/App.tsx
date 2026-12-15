@@ -148,6 +148,7 @@ import {
 } from "@/features/chat/ComposerContext";
 import {
   conversationDraftKey,
+  hasConversationDraft,
   hasStoredComposerInput,
   saveComposerDraft,
   scopeDraftActivity,
@@ -2015,7 +2016,7 @@ export default function App({
             {
               id: chatHubTabId(selected),
               kind: "chats",
-              title: t("workspace.chat"),
+              title: t("chat.activeChatsAll"),
               chatId: firstChat.id,
             },
           ]
@@ -2055,10 +2056,13 @@ export default function App({
     );
     for (const tab of workspace.tabs) {
       let title = tab.title;
-      if (tab.kind === "chats") title = t("workspace.chat");
+      if (tab.kind === "chats") title = t("chat.activeChatsAll");
       else if (tab.kind === "chat") title = chatTitles.get(tab.id) ?? title;
       else if (tab.kind === "topic")
-        title = topicTitles.get(tab.topic.sessionId) || title;
+        title =
+          topicTitles.get(tab.topic.sessionId) ||
+          chatTitles.get(tab.topic.chatId) ||
+          title;
       else if (tab.kind === "browser" && (tab.htmlPreview || tab.url))
         title = tab.title || tab.url || t("workspace.browser");
       else if (tab.kind === "plugin") {
@@ -2373,7 +2377,6 @@ export default function App({
             (run) => run.status === "paused" || run.status === "queued",
           ),
         );
-        const draftKey = conversationDraftKey(conversation);
         const unread =
           conversation.unreadSequence > (hostCursors[conversation.id] ?? 0);
         const clearedSequence = Math.max(
@@ -2393,7 +2396,7 @@ export default function App({
             hasActiveOrWaitingRun,
             hasPausedOrQueuedRun,
             pending: pendingSessions.has(conversation.id),
-            hasDraft: hostDrafts.has(draftKey),
+            hasDraft: hasConversationDraft(hostDrafts, conversation),
             hasActiveWatch:
               host.id === LOCAL_HOST_ID
                 ? Boolean(sessionWatchesBySession.get(conversation.id)?.hasActive)
@@ -2924,11 +2927,19 @@ export default function App({
     },
     [isHub, setPage],
   );
+  function findMainSession(hostId: HostId, chatId: string) {
+    const data =
+      registry.getHost(hostId)?.client.getQueryData<Overview>(["overview"]) ??
+      overviewsByHost.get(hostId);
+    return data?.conversations.find(
+      (item) => item.chatId === chatId && item.kind === "main",
+    );
+  }
   function openChatInHub(
     agentKey: string,
     chatId: string,
     {
-      chatMode = "chat",
+      chatMode = "all",
       pane,
       activatePane = true,
       clearExpandedTopic = false,
@@ -2962,7 +2973,7 @@ export default function App({
       {
         id: hubId,
         kind: "chats",
-        title: t("workspace.chat"),
+        title: t("chat.activeChatsAll"),
         ...(resolvedMode !== undefined
           ? { chatMode: resolvedMode }
           : { chatMode: undefined }),
@@ -3006,23 +3017,34 @@ export default function App({
   ): string {
     const agentKey = agentAddressKey(hostId, agentId);
     const tabs = workspaceFor(agentKey)?.tabs ?? [];
+    const chat = overviewsByHost
+      .get(hostId)
+      ?.chats.find((item) => item.id === chatId);
+    const displayTitle = chat ? displayChatTitle(chat, t) : title;
     const detached = tabs.find(
       (item) => item.kind === "chat" && item.id === chatId,
     );
+    const mainSession = findMainSession(hostId, chatId);
     let tabId: string;
     if (detached) {
-      const chat = overviewsByHost
-        .get(hostId)
-        ?.chats.find((item) => item.id === chatId);
       openTab(
-        { id: chatId, kind: "chat", title: chat?.title ?? title },
+        { id: chatId, kind: "chat", title: displayTitle },
         agentKey,
         paneOf(detached),
       );
       tabId = chatId;
+    } else if (mainSession) {
+      openTopicTab(
+        hostId,
+        chatId,
+        mainSession.id,
+        agentId,
+        mainSession.title || displayTitle,
+      );
+      tabId = `topic:${mainSession.id}`;
     } else {
       tabId = openChatInHub(agentKey, chatId, {
-        chatMode: "chat",
+        chatMode: "all",
         clearExpandedTopic: true,
       });
     }
@@ -3049,17 +3071,23 @@ export default function App({
       hostId === selectedHostId
     ) {
       const pane = companionPaneFor(selected, options.sourceSessionId);
-      if (run.topic) {
-        const topic = hostOverview?.conversations.find(
-          ({ id }) => id === run.sessionId,
+      const targetSessionId =
+        run.sessionId || (!run.topic ? findMainSession(hostId, run.chatId)?.id : undefined);
+      if (targetSessionId) {
+        const conv = hostOverview?.conversations.find(
+          ({ id }) => id === targetSessionId,
         );
-        const id = "topic:" + run.sessionId;
+        const chat = hostOverview?.chats.find((item) => item.id === run.chatId);
+        const id = "topic:" + targetSessionId;
         openTab(
           {
             id,
             kind: "topic",
-            title: topic?.title || title,
-            topic: { chatId: run.chatId, sessionId: run.sessionId },
+            title:
+              conv?.title ||
+              (chat ? displayChatTitle(chat, t) : title) ||
+              t("chat.topic"),
+            topic: { chatId: run.chatId, sessionId: targetSessionId },
           },
           selected,
           pane,
@@ -3083,27 +3111,33 @@ export default function App({
       return;
     }
     const targetKey = agentAddressKey(hostId, run.agentId);
-    let revealedChatTabId = run.chatId;
-    if (run.topic) {
-      const topic = hostOverview?.conversations.find(
-        ({ id }) => id === run.sessionId,
+    let revealedTabId = run.chatId;
+    const targetSessionId =
+      run.sessionId || (!run.topic ? findMainSession(hostId, run.chatId)?.id : undefined);
+    if (targetSessionId) {
+      const conv = hostOverview?.conversations.find(
+        ({ id }) => id === targetSessionId,
       );
+      const chat = hostOverview?.chats.find((item) => item.id === run.chatId);
       openTopicTab(
         hostId,
         run.chatId,
-        run.sessionId,
+        targetSessionId,
         run.agentId,
-        topic?.title || title,
+        conv?.title ||
+          (chat ? displayChatTitle(chat, t) : title) ||
+          t("chat.topic"),
       );
+      revealedTabId = "topic:" + targetSessionId;
       choose(targetKey);
       setPage("agents");
     } else {
-      revealedChatTabId = openChat(hostId, run.chatId, run.agentId, title);
+      revealedTabId = openChat(hostId, run.chatId, run.agentId, title);
     }
     requestFocusComposer(undefined);
     if (run.runId) {
       requestReveal({
-        tabId: run.topic ? "topic:" + run.sessionId : revealedChatTabId,
+        tabId: revealedTabId,
         runId: run.runId,
       });
     }
@@ -3177,6 +3211,18 @@ export default function App({
       (item): item is Extract<WorkspaceTab, { kind: "chats" }> =>
         item.id === hubId && item.kind === "chats",
     );
+    const hostOverview = overviewsByHost.get(hostId);
+    const hasAgentSessions = Boolean(
+      hostOverview?.conversations.some(
+        (conv) =>
+          conv.agentId === agentId &&
+          !conv.backgroundOnly &&
+          (conv.kind === "topic" || conv.kind === "main"),
+      ),
+    );
+    const preferredChatId =
+      existingHub?.chatId ??
+      hostOverview?.chats.find((chat) => chat.agentId === agentId)?.id;
     const openStandaloneDraft =
       pane === "side" && (!existingHub || paneOf(existingHub) === "main");
     const tab: WorkspaceTab = openStandaloneDraft
@@ -3188,15 +3234,17 @@ export default function App({
       : {
           id: hubId,
           kind: "chats",
-          title: t("workspace.chat"),
-          chatMode: "draft",
-          ...(existingHub?.chatId ? { chatId: existingHub.chatId } : {}),
+          title: t("chat.activeChatsAll"),
+          chatMode: hasAgentSessions ? "all" : "draft",
+          ...(preferredChatId ? { chatId: preferredChatId } : {}),
           expandedTopicId: undefined,
         };
     openTab(
       tab,
       agentKey,
-      openStandaloneDraft ? "side" : primaryTabPane(tabs, hubId, pane),
+      openStandaloneDraft
+        ? "side"
+        : primaryTabPane(tabs, hubId, existingHub ? undefined : pane),
       { mode: openStandaloneDraft ? "browse" : "keep" },
     );
     choose(agentKey);
@@ -3211,31 +3259,35 @@ export default function App({
   function openNewWorkspaceChat(agentKey: string) {
     const { hostId, agentId } = parseAgentAddress(agentKey);
     setPage("agents");
-    newChat(hostId, agentId, "main");
+    newChat(hostId, agentId);
   }
   function finishDraft(
     agentKey: string,
     chatId: string,
     focus: boolean,
     fallbackPane?: Pane,
+    sessionId?: string,
   ) {
     const { agentId } = parseAgentAddress(agentKey);
     const id = draftChatId(agentId);
     const tabs = workspaceFor(agentKey)?.tabs ?? [];
     if (tabs.some((tab) => tab.kind === "draft" && tab.id === id)) {
-      replaceTab(
-        id,
-        { id: chatId, kind: "chat", title: t("workspace.newChat") },
-        agentKey,
-        fallbackPane,
-      );
-      if (focus) requestFocusComposer(chatId);
+      const replacement: WorkspaceTab = sessionId
+        ? {
+            id: "topic:" + sessionId,
+            kind: "topic",
+            title: t("workspace.newChat"),
+            topic: { chatId, sessionId },
+          }
+        : { id: chatId, kind: "chat", title: t("workspace.newChat") };
+      replaceTab(id, replacement, agentKey, fallbackPane);
+      if (focus) requestFocusComposer(replacement.id);
       if (lastConversation.current.get(agentKey) === id)
-        lastConversation.current.set(agentKey, chatId);
+        lastConversation.current.set(agentKey, replacement.id);
       return;
     }
     const hubId = openChatInHub(agentKey, chatId, {
-      chatMode: "chat",
+      chatMode: "all",
       pane: fallbackPane,
       activatePane: focus,
       clearExpandedTopic: true,
@@ -3257,14 +3309,10 @@ export default function App({
         ? selectedOverview?.conversations.find(
             (item) =>
               item.agentId === rawAgentId &&
-              (item.kind === "topic" ? "topic:" + item.id : item.chatId) ===
-                preferred,
+              ("topic:" + item.id === preferred ||
+                (item.kind === "main" && item.chatId === preferred)),
           )
         : undefined;
-    if (source && source.kind !== "topic") {
-      openChatInHub(selected, source.chatId, { chatMode: "chat" });
-      return source.chatId;
-    }
     const restored: WorkspaceTab | undefined = source
       ? {
           id: "topic:" + source.id,
@@ -3288,24 +3336,18 @@ export default function App({
         ? ({
             id: chatHubTabId(selected),
             kind: "chats",
-            title: t("workspace.chat"),
+            title: t("chat.activeChatsAll"),
             chatId: chats[0].id,
           } satisfies WorkspaceTab)
-        : newChat(selectedHostId, rawAgentId, "main"));
+        : newChat(selectedHostId, rawAgentId));
     openTab(target, selected, undefined, {
       mode: target.kind === "chats" ? "keep" : "browse",
     });
     if (target.kind === "topic") return target.topic.sessionId;
     if (target.kind === "chats") {
       if (target.expandedTopicId) return target.expandedTopicId;
-      if (target.chatMode === "draft") return draftChatId(rawAgentId);
-      return (
-        (target.chatMode === "all"
-          ? (target.sendChatId ?? target.chatId)
-          : target.chatId) ??
-        chats[0]?.id ??
-        draftChatId(rawAgentId)
-      );
+      if (target.chatMode !== "chat") return draftChatId(rawAgentId);
+      return target.chatId ?? chats[0]?.id ?? draftChatId(rawAgentId);
     }
     if (target.kind === "chat" && target.expandedTopicId)
       return target.expandedTopicId;
@@ -3402,12 +3444,14 @@ export default function App({
   }
   function conversationTabState(hostId: HostId, conversation: Conversation) {
     const target = workspaceFor(agentAddressKey(hostId, conversation.agentId));
-    if (conversation.kind === "topic") {
-      const id = "topic:" + conversation.id;
-      if (target?.previews?.main === id || target?.previews?.side === id)
-        return "preview";
-      return target?.tabs.some((tab) => tab.id === id) ? "open" : "closed";
-    }
+    const sessionTabId = "topic:" + conversation.id;
+    if (
+      target?.previews?.main === sessionTabId ||
+      target?.previews?.side === sessionTabId
+    )
+      return "preview";
+    if (target?.tabs.some((tab) => tab.id === sessionTabId)) return "open";
+    if (conversation.kind === "topic") return "closed";
     const id = conversation.chatId;
     if (target?.previews?.main === id || target?.previews?.side === id)
       return "preview";
@@ -3439,7 +3483,8 @@ export default function App({
   ) {
     const agentKey = agentAddressKey(hostId, agentId);
     const id = `topic:${sessionId}`;
-    const targetTabs = workspaceFor(agentKey)?.tabs ?? [];
+    const targetWorkspace = workspaceFor(agentKey);
+    const targetTabs = targetWorkspace?.tabs ?? [];
     const detachedChat = targetTabs.find(
       (item) => item.kind === "chat" && item.id === chatId,
     );
@@ -3449,6 +3494,7 @@ export default function App({
       chatId: parentTabId,
       topicTabId: id,
       preferredPane,
+      activePane: targetWorkspace?.activePane,
       revealInChat: !!revealInChat,
     });
     if (revealInChat && chatPane) {
@@ -3457,10 +3503,10 @@ export default function App({
         openTab(detachedChat, agentKey, chatPane, { activatePane: false });
       } else {
         openChatInHub(agentKey, chatId, {
-          chatMode: "chat",
+          chatMode: "all",
           pane: chatPane,
           activatePane: false,
-          keepAggregateIfActive: !comparisonId,
+          keepAggregateIfActive: true,
         });
       }
       requestReveal({
@@ -3543,7 +3589,7 @@ export default function App({
       );
     } else {
       openChatInHub(agentKey, chat.id, {
-        chatMode: "chat",
+        chatMode: "all",
         pane: targetPane,
         clearExpandedTopic: true,
       });
@@ -3593,8 +3639,14 @@ export default function App({
       fromSidebar && !mode && target
         ? expandedChatPane(target, compactWorkbench)
         : undefined;
+    const mainSession = topicId
+      ? undefined
+      : data?.conversations.find(
+          (item) => item.chatId === chatId && item.kind === "main",
+        );
+    const targetSessionId = topicId ?? mainSession?.id;
     let openedTabId = chatHubTabId(agentKey);
-    if (inlinePane) {
+    if (inlinePane && targetSessionId) {
       const detached = targetTabs.find(
         (item) =>
           item.kind === "chat" &&
@@ -3606,30 +3658,34 @@ export default function App({
         openedTabId = detached.id;
       } else {
         openedTabId = openChatInHub(agentKey, chatId, {
-          chatMode: "chat",
+          chatMode: "all",
           pane: inlinePane,
-          keepAggregateIfActive: Boolean(topicId),
+          keepAggregateIfActive: true,
         });
       }
-      selectChatTopic(agentKey, openedTabId, topicId);
+      selectChatTopic(agentKey, openedTabId, targetSessionId);
       requestReveal(undefined);
-    } else if (topicId) {
-      const topic = data?.conversations.find((item) => item.id === topicId);
-      const comparison = topic?.comparison;
-      openedTabId = `topic:${topicId}`;
+    } else if (targetSessionId) {
+      const conv = data?.conversations.find(
+        (item) => item.id === targetSessionId,
+      );
+      const comparison = conv?.comparison;
+      openedTabId = `topic:${targetSessionId}`;
       openTopicTab(
         hostId,
         chatId,
-        topicId,
+        targetSessionId,
         chat.agentId,
-        topic?.title || t("chat.topic"),
+        conv?.kind === "main"
+          ? displayChatTitle(chat, t)
+          : conv?.title || displayChatTitle(chat, t) || t("chat.topic"),
         {
           pane,
           mode: tabMode,
           revealInChat:
             fromSidebar &&
             mode !== "other" &&
-            topic &&
+            conv &&
             (!comparison || comparison.chatId === chatId)
               ? { comparisonId: comparison?.id }
               : undefined,
@@ -3658,7 +3714,7 @@ export default function App({
         if (fromSidebar && !mode) setChatTopic(agentKey, chatId);
       } else {
         openedTabId = openChatInHub(agentKey, chatId, {
-          chatMode: "chat",
+          chatMode: "all",
           clearExpandedTopic: Boolean(
             (fromSidebar && !mode) || (runId && !topicId),
           ),
@@ -3825,7 +3881,7 @@ export default function App({
       );
     } else {
       openChatInHub(agentKey, chatId, {
-        chatMode: "chat",
+        chatMode: "all",
         pane: targetPane,
         keepAggregateIfActive: true,
         clearExpandedTopic: true,
@@ -3934,7 +3990,15 @@ export default function App({
       }
       const chat = hostOverview?.chats.find((item) => item.id === chatId);
       if (!chat) return undefined;
-      openChat(hostId, chat.id, chat.agentId, displayChatTitle(chat, t));
+      const opened = openChat(
+        hostId,
+        chat.id,
+        chat.agentId,
+        displayChatTitle(chat, t),
+      );
+      if (opened.startsWith("topic:")) return opened.slice("topic:".length);
+      if (opened === chatHubTabId(agentAddressKey(hostId, chat.agentId)))
+        return draftChatId(chat.agentId);
       return chat.id;
     };
 
@@ -6952,8 +7016,14 @@ export default function App({
                                             visible={active}
                                             agent={panelAgent}
                                             agents={panelAgents}
-                                            onSent={(chatId) =>
-                                              finishDraft(owner, chatId, active)
+                                            onSent={(chatId, sessionId) =>
+                                              finishDraft(
+                                                owner,
+                                                chatId,
+                                                active,
+                                                undefined,
+                                                sessionId,
+                                              )
                                             }
                                           />
                                         ) : t.kind === "chats" ||
