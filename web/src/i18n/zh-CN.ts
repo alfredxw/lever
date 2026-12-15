@@ -6039,6 +6039,7 @@ export const zhCN: Record<keyof typeof enUS, string> = {
   "attentionInbox.rejectCueLowerFreq": "降低这个巡检频率，改成每周一次",
   "attentionInbox.rejectCueOnlyCritical": "只推送高优先级或阻塞性异常",
   "attentionInbox.rejectTuneDispatched": "已转交 {{name}} 自主调优：「{{feedback}}」",
+  "attentionInbox.rejectTuneFailed": "已拒绝，反馈未确认送达",
   "attentionInbox.rejectTuneToast": "已拒绝并通知 {{name}} 自动调优",
   "attentionInbox.rejectTuneReceiptTitle": "拒绝即调优已派发",
   "attentionInbox.emptyPendingTitle": "所有待处理已清空",

@@ -1,5 +1,5 @@
 import type { HostRuntime } from "@/api/hostContext";
-import type { Run, SendInput } from "@/api/types.gen";
+import type { SendInput } from "@/api/types.gen";
 import type { AttentionItem } from "./attentionModel";
 
 export function buildRejectTuningPrompt(params: {
@@ -47,12 +47,7 @@ export async function dispatchRejectTuningTurn(params: {
   feedback: string;
   fallbackAgentId?: string;
   zh: boolean;
-}): Promise<{
-  sent: boolean;
-  chatId?: string;
-  sessionId?: string;
-  agentId?: string;
-}> {
+}): Promise<{ sent: boolean; error?: string }> {
   const { host, item, feedback, fallbackAgentId, zh } = params;
   const trimmed = feedback.trim();
   if (!trimmed) return { sent: false };
@@ -65,19 +60,20 @@ export async function dispatchRejectTuningTurn(params: {
   const input: SendInput = {
     commandId: `reject-tune:${crypto.randomUUID()}`,
     chatId: item.chatId ?? "",
-    ...(targetAgentId ? { agentId: targetAgentId } : {}),
+    ...(!item.chatId && targetAgentId ? { agentId: targetAgentId } : {}),
     text,
     operation: isReply ? "reply" : "main",
     delivery: "queue",
     ...(isReply && item.sessionId ? { sessionId: item.sessionId } : {}),
   };
 
-  const run = await host.api<Run>("/messages", input, "POST");
-  void host.client.invalidateQueries({ queryKey: ["overview"] });
-  return {
-    sent: true,
-    chatId: run?.chatId || item.chatId,
-    sessionId: run?.sessionId || item.sessionId,
-    agentId: targetAgentId,
-  };
+  try {
+    await host.api("/messages", input, "POST");
+    return { sent: true };
+  } catch (error) {
+    return {
+      sent: false,
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
 }

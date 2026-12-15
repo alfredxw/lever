@@ -6264,6 +6264,7 @@ export const enUS = {
   "attentionInbox.rejectCueLowerFreq": "Reduce this check's cadence to weekly",
   "attentionInbox.rejectCueOnlyCritical": "Only notify on high-priority or blocking issues",
   "attentionInbox.rejectTuneDispatched": "Sent tuning note to {{name}}: \"{{feedback}}\"",
+  "attentionInbox.rejectTuneFailed": "Rejected, feedback delivery unconfirmed",
   "attentionInbox.rejectTuneToast": "Rejected and notified {{name}} to self-tune",
   "attentionInbox.rejectTuneReceiptTitle": "Reject-to-tune dispatched",
   "attentionInbox.emptyPendingTitle": "All pending items clear",

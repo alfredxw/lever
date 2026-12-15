@@ -447,7 +447,11 @@ function DecisionStreamCard({
   zh: boolean;
   locale: string;
   secretaryAgentId?: string;
-  onResolved: (item: AttentionItem, summary: string, tuneDetail?: string) => void;
+  onResolved: (
+    item: AttentionItem,
+    summary: string,
+    tuning?: ResolvedAttentionEntry["tuning"],
+  ) => void;
   onInlineReplySent?: (item: AttentionItem, sentText: string) => void;
   onSnoozeLocal?: (itemId: string, untilMs: number) => void;
   onUnsnoozeLocal?: (itemId: string) => void;
@@ -627,32 +631,40 @@ function DecisionStreamCard({
         onUnsnoozeLocal?.(item.id);
       }
 
-      let tuneDetail: string | undefined;
+      let summary = t("attentionInbox.receiptRejected");
+      let tuning: ResolvedAttentionEntry["tuning"];
       if (feedback) {
-        const dispatched = await dispatchRejectTuningTurn({
+        const { sent, error } = await dispatchRejectTuningTurn({
           host,
           item,
           feedback,
           fallbackAgentId: secretaryAgentId,
           zh,
         });
-        if (dispatched.sent) {
-          tuneDetail = t("attentionInbox.rejectTuneDispatched", {
-            name: item.agentName,
-            feedback,
-          });
+        if (sent) {
+          tuning = {
+            sent,
+            detail: t("attentionInbox.rejectTuneDispatched", {
+              name: item.agentName,
+              feedback,
+            }),
+          };
+          toast.success(
+            t("attentionInbox.rejectTuneToast", { name: item.agentName }),
+          );
+        } else {
+          tuning = { sent, detail: feedback };
+          summary = t("attentionInbox.rejectTuneFailed");
+          toast.warning(summary, { description: error });
         }
+      } else {
+        toast.success(summary);
       }
 
       invalidateDomainQueries();
       setRejectOpen(false);
       setRejectDraft("");
-      toast.success(
-        tuneDetail
-          ? t("attentionInbox.rejectTuneToast", { name: item.agentName })
-          : t("attentionInbox.receiptRejected"),
-      );
-      onResolved(item, t("attentionInbox.receiptRejected"), tuneDetail);
+      onResolved(item, summary, tuning);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
     } finally {
@@ -1445,7 +1457,7 @@ export function AttentionInbox({
   const handleResolvedItem = (
     item: AttentionItem,
     summary: string,
-    tuneDetail?: string,
+    tuning?: ResolvedAttentionEntry["tuning"],
   ) => {
     setInlineTracked((prev) => {
       if (!prev[item.id]) return prev;
@@ -1480,7 +1492,7 @@ export function AttentionInbox({
       nodeName: item.nodeName,
       isRemote: item.isRemote,
       summary,
-      tuneDetail,
+      tuning,
       resolvedAtMs: Date.now(),
       chatId: item.chatId,
       topicId: item.topicId,
@@ -1818,13 +1830,15 @@ export function AttentionInbox({
                           </span>
                         </div>
                         <h3 className="decision-card-title">{entry.title}</h3>
-                        {entry.tuneDetail && (
+                        {entry.tuning && (
                           <div className="tune-receipt-box">
-                            <strong className="text-foreground">
-                              ✓ {t("attentionInbox.rejectTuneReceiptTitle")}
-                            </strong>
-                            <span className="text-muted-foreground">
-                              {entry.tuneDetail}
+                            {entry.tuning.sent && (
+                              <strong className="text-foreground">
+                                ✓ {t("attentionInbox.rejectTuneReceiptTitle")}
+                              </strong>
+                            )}
+                            <span className="whitespace-pre-wrap break-words text-muted-foreground">
+                              {entry.tuning.detail}
                             </span>
                           </div>
                         )}

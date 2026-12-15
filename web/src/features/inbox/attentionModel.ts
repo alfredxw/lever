@@ -93,7 +93,7 @@ export interface ResolvedAttentionEntry {
   nodeName?: string;
   isRemote: boolean;
   summary: string;
-  tuneDetail?: string;
+  tuning?: { sent: boolean; detail: string };
   resolvedAtMs: number;
   chatId?: string;
   topicId?: string;
