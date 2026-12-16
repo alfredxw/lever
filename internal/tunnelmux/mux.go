@@ -46,7 +46,7 @@ func smuxConfig() *smux.Config {
 	cfg.Version = 2
 	cfg.KeepAliveInterval = 10 * time.Second
 	cfg.KeepAliveTimeout = 30 * time.Second
-	cfg.MaxReceiveBuffer = 8 << 20
+	cfg.MaxReceiveBuffer = 16 << 20
 	cfg.MaxStreamBuffer = 2 << 20
 	return cfg
 }
@@ -213,15 +213,14 @@ func (c *ControlConn) WriteFrame(v any) error {
 	if len(raw) > maxControlFrame {
 		return fmt.Errorf("control frame exceeds %d bytes", maxControlFrame)
 	}
-	var hdr [4]byte
-	binary.BigEndian.PutUint32(hdr[:], uint32(len(raw)))
+	frame := make([]byte, 4+len(raw))
+	binary.BigEndian.PutUint32(frame[:4], uint32(len(raw)))
+	copy(frame[4:], raw)
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
 	_ = c.conn.SetWriteDeadline(time.Now().Add(20 * time.Second))
-	if _, err := c.conn.Write(hdr[:]); err != nil {
-		return err
-	}
-	_, err = c.conn.Write(raw)
+	defer func() { _ = c.conn.SetWriteDeadline(time.Time{}) }()
+	_, err = c.conn.Write(frame)
 	return err
 }
 

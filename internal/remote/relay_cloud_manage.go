@@ -81,22 +81,16 @@ func (h *Host) manageRelayCloud(ctx context.Context, in Management) (any, error)
 		return m.PairViaStandaloneRelay(ctx, cin.TargetDeviceID, ed25519.PublicKey(cin.TargetHostPub), cin.Code, cin.DeviceName)
 
 	case "cloud_status":
-		return m.CloudStatus(ctx), nil
+		includeSecurity := !strings.EqualFold(strings.TrimSpace(cin.Scope), "summary")
+		return m.CloudStatusWithOptions(ctx, includeSecurity, cin.CachedOnly), nil
+
+	case "cloud_reconnect":
+		m.invalidateHostLease()
+		m.ForceReconnect()
+		return m.CloudStatusWithOptions(ctx, false, true), nil
 
 	case "cloud_providers":
-		cfg := m.loadCloudConfig(ctx)
-		if strings.TrimSpace(cin.ControlPlaneURL) != "" {
-			cfg.ControlPlaneURL = strings.TrimRight(strings.TrimSpace(cin.ControlPlaneURL), "/")
-		}
-		cli, err := m.cloudClientFor(ctx, cfg)
-		if err != nil {
-			return nil, err
-		}
-		res, err := cli.AuthProviders(ctx)
-		if err != nil {
-			return nil, err
-		}
-		return res, nil
+		return m.AuthProvidersCached(ctx, cin.ControlPlaneURL)
 
 	case "cloud_oauth_start":
 		provider := strings.ToLower(strings.TrimSpace(cin.Provider))
@@ -304,13 +298,14 @@ func (h *Host) manageRelayCloud(ctx context.Context, in Management) (any, error)
 		if err != nil {
 			return nil, err
 		}
-		cfg.Registered = true
-		cfg.IsRoot = reg.Device.IsRoot
-		cfg.Endorsed = reg.Endorsed
-		if reg.Device.IsRoot {
-			cfg.PinnedRootPub = append([]byte(nil), reg.Device.PublicKey...)
-		}
-		if err := m.saveCloudConfig(ctx, cfg); err != nil {
+		if _, err := m.patchCloudConfig(ctx, func(cur *CloudConfig) {
+			cur.Registered = true
+			cur.IsRoot = reg.Device.IsRoot
+			cur.Endorsed = reg.Endorsed
+			if reg.Device.IsRoot {
+				cur.PinnedRootPub = append([]byte(nil), reg.Device.PublicKey...)
+			}
+		}); err != nil {
 			return nil, err
 		}
 		return reg, nil
@@ -340,11 +335,12 @@ func (h *Host) manageRelayCloud(ctx context.Context, in Management) (any, error)
 			return nil, err
 		}
 		m.purgeAllCloudDevices(ctx, cfg.AccountID)
-		cfg.Registered = true
-		cfg.IsRoot = true
-		cfg.Endorsed = true
-		cfg.PinnedRootPub = append([]byte(nil), reg.Device.PublicKey...)
-		if err := m.saveCloudConfig(ctx, cfg); err != nil {
+		if _, err := m.patchCloudConfig(ctx, func(cur *CloudConfig) {
+			cur.Registered = true
+			cur.IsRoot = true
+			cur.Endorsed = true
+			cur.PinnedRootPub = append([]byte(nil), reg.Device.PublicKey...)
+		}); err != nil {
 			return nil, err
 		}
 		views, _ := m.SyncCloudDevices(ctx)
@@ -561,7 +557,13 @@ func (h *Host) manageRelayCloud(ctx context.Context, in Management) (any, error)
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"devices": views, "status": m.CloudStatus(ctx)}, nil
+		m.mu.RLock()
+		online := m.cloudOnline
+		m.mu.RUnlock()
+		if !online {
+			m.ForceReconnect()
+		}
+		return map[string]any{"devices": views, "status": m.CloudStatusWithOptions(ctx, false, false)}, nil
 
 	case "cloud_endorse":
 		targetID := strings.TrimSpace(cin.TargetDeviceID)
@@ -669,16 +671,22 @@ func (h *Host) manageRelayCloud(ctx context.Context, in Management) (any, error)
 		if cfg.AccessToken == "" {
 			return nil, errors.New("sign in to Lever Cloud first")
 		}
-		cfg.PreferredRegion = strings.TrimSpace(cin.PreferredRegion)
-		cfg.CustomRelayURL = strings.TrimRight(strings.TrimSpace(cin.CustomRelayURL), "/")
-		cfg.RelayTLSPin = strings.TrimSpace(cin.RelayTLSPin)
-		if cfg.RelayTLSPin != "" && !p.ValidTLSPin(cfg.RelayTLSPin) {
+		preferredRegion := strings.TrimSpace(cin.PreferredRegion)
+		customRelayURL := strings.TrimRight(strings.TrimSpace(cin.CustomRelayURL), "/")
+		relayTLSPin := strings.TrimSpace(cin.RelayTLSPin)
+		if relayTLSPin != "" && !p.ValidTLSPin(relayTLSPin) {
 			return nil, errors.New("invalid relay TLS SPKI pin")
 		}
-		if err := m.saveCloudConfig(ctx, cfg); err != nil {
+		if _, err := m.patchCloudConfig(ctx, func(cur *CloudConfig) {
+			cur.PreferredRegion = preferredRegion
+			cur.CustomRelayURL = customRelayURL
+			cur.RelayTLSPin = relayTLSPin
+		}); err != nil {
 			return nil, err
 		}
-		return m.CloudStatus(ctx), nil
+		m.invalidateHostLease()
+		m.ForceReconnect()
+		return m.CloudStatusWithOptions(ctx, false, true), nil
 
 	case "cloud_approve_web_qr", "cloud_approve_qr":
 		req, ok := cloudclient.ParseWebQRAuthLink(cin.QRLink)

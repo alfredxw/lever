@@ -29,13 +29,31 @@ import (
 )
 
 const (
-	mobileRelayConfigKey  = "lever.relay.config.v1"
-	mobileCloudConfigKey  = "lever.cloud.config.v1"
-	mobileIdentityKey     = "lever.device.identity.v1"
-	mobileOAuthPendingKey = "lever.cloud.oauth.pending.v1"
+	mobileRelayConfigKey       = "lever.relay.config.v1"
+	mobileCloudConfigKey       = "lever.cloud.config.v1"
+	mobileCloudStatusCacheKey  = "lever.cloud.status.cache.v1"
+	mobileIdentityKey          = "lever.device.identity.v1"
+	mobileOAuthPendingKey      = "lever.cloud.oauth.pending.v1"
 
 	defaultMobileCloudOrigin = "https://api.lever.wang"
 )
+
+type mobileCloudDeviceView struct {
+	cloudclient.Device
+	VerifiedEndorsed bool `json:"verifiedEndorsed"`
+	Current          bool `json:"current"`
+}
+
+type mobileCloudStatusCache struct {
+	AccountID        string                     `json:"accountId,omitempty"`
+	Entitlements     *cloudclient.Entitlements  `json:"entitlements,omitempty"`
+	Devices          []mobileCloudDeviceView    `json:"devices,omitempty"`
+	Identities       []cloudclient.AuthIdentity `json:"identities,omitempty"`
+	Sessions         []cloudclient.SessionInfo  `json:"sessions,omitempty"`
+	FreshPrimaryAuth bool                       `json:"freshPrimaryAuth,omitempty"`
+	Ephemeral        bool                       `json:"ephemeral,omitempty"`
+	UpdatedAt        int64                      `json:"updatedAt,omitempty"`
+}
 
 type mobilePendingOAuth struct {
 	LoginID         string    `json:"loginId"`
@@ -153,6 +171,17 @@ func (c *core) saveMobileCloudConfigLocked(cfg mobileCloudConfig) error {
 	if err := c.secretSet(mobileCloudConfigKey, raw); err != nil {
 		return err
 	}
+	if cfg.AccessToken == "" {
+		c.cloudStateMu.Lock()
+		c.cloudSessionExpired = false
+		clear(c.cloudConnectLeases)
+		c.cloudStateMu.Unlock()
+		_ = c.secretDelete(mobileCloudStatusCacheKey)
+	} else {
+		c.cloudStateMu.Lock()
+		c.cloudSessionExpired = false
+		c.cloudStateMu.Unlock()
+	}
 	c.syncMobileCloudClientTokens(cfg)
 	return nil
 }
@@ -161,6 +190,62 @@ func (c *core) saveMobileCloudConfig(cfg mobileCloudConfig) error {
 	c.cloudCfgMu.Lock()
 	defer c.cloudCfgMu.Unlock()
 	return c.saveMobileCloudConfigLocked(cfg)
+}
+
+// patchMobileCloudConfig atomically reloads, mutates, and persists selected
+// non-token metadata fields without ever overwriting concurrently rotated
+// access/refresh tokens.
+func (c *core) patchMobileCloudConfig(mutate func(*mobileCloudConfig) bool) (mobileCloudConfig, error) {
+	c.cloudCfgMu.Lock()
+	defer c.cloudCfgMu.Unlock()
+	cur := c.loadMobileCloudConfigLocked()
+	if !mutate(&cur) {
+		return cur, nil
+	}
+	cur.ControlPlaneURL = strings.TrimRight(strings.TrimSpace(cur.ControlPlaneURL), "/")
+	if cur.ControlPlaneURL == "" {
+		cur.ControlPlaneURL = defaultMobileCloudOrigin
+	}
+	raw, _ := json.Marshal(cur)
+	if err := c.secretSet(mobileCloudConfigKey, raw); err != nil {
+		return cur, err
+	}
+	return cur, nil
+}
+
+func (c *core) loadMobileCloudStatusCache(accountID string) mobileCloudStatusCache {
+	var cache mobileCloudStatusCache
+	if accountID == "" {
+		return cache
+	}
+	if raw, err := c.secretGet(mobileCloudStatusCacheKey); err == nil {
+		if json.Unmarshal(raw, &cache) == nil && cache.AccountID == accountID {
+			return cache
+		}
+	}
+	return mobileCloudStatusCache{}
+}
+
+func (c *core) saveMobileCloudStatusCache(cache mobileCloudStatusCache) {
+	if cache.AccountID == "" {
+		return
+	}
+	cache.UpdatedAt = time.Now().Unix()
+	if raw, err := json.Marshal(cache); err == nil {
+		_ = c.secretSet(mobileCloudStatusCacheKey, raw)
+	}
+}
+
+func (c *core) invalidateMobileConnectLease(hostID string) {
+	c.cloudStateMu.Lock()
+	if c.cloudConnectLeases != nil {
+		if hostID == "" {
+			clear(c.cloudConnectLeases)
+		} else {
+			delete(c.cloudConnectLeases, hostID)
+		}
+	}
+	c.cloudStateMu.Unlock()
 }
 
 func (c *core) syncMobileCloudClientTokens(cfg mobileCloudConfig) {
@@ -175,7 +260,7 @@ func (c *core) syncMobileCloudClientTokens(cfg mobileCloudConfig) {
 		c.cloudCliDevID = ""
 		return
 	}
-	c.cloudCli.SetTokens(cfg.AccessToken, cfg.RefreshToken)
+	c.cloudCli.SetTokensWithExpiry(cfg.AccessToken, cfg.RefreshToken, cfg.AccessExpiresAt)
 }
 
 func (c *core) mobileCloudClient(cfg mobileCloudConfig) (*cloudclient.Client, error) {
@@ -197,13 +282,17 @@ func (c *core) mobileCloudClient(cfg mobileCloudConfig) (*cloudclient.Client, er
 		plat = "mobile"
 	}
 	cli := &cloudclient.Client{
-		BaseURL:      base,
-		DeviceID:     id.ID,
-		DevicePriv:   ed25519.PrivateKey(id.PrivateKey),
-		AccessToken:  cfg.AccessToken,
-		RefreshToken: cfg.RefreshToken,
-		UserAgent:    "Lever-Mobile/1 (" + plat + ")",
+		BaseURL:         base,
+		DeviceID:        id.ID,
+		DevicePriv:      ed25519.PrivateKey(id.PrivateKey),
+		AccessToken:     cfg.AccessToken,
+		RefreshToken:    cfg.RefreshToken,
+		AccessExpiresAt: cfg.AccessExpiresAt,
+		UserAgent:       "Lever-Mobile/1 (" + plat + ")",
 		OnTokensRefreshed: func(acc cloudclient.Account, toks cloudclient.SessionTokens) {
+			c.cloudStateMu.Lock()
+			c.cloudSessionExpired = false
+			c.cloudStateMu.Unlock()
 			c.cloudCfgMu.Lock()
 			cur := c.loadMobileCloudConfigLocked()
 			cur.AccessToken = toks.AccessToken
@@ -226,6 +315,11 @@ func (c *core) mobileCloudClient(cfg mobileCloudConfig) (*cloudclient.Client, er
 			raw, _ := json.Marshal(cur)
 			_ = c.secretSet(mobileCloudConfigKey, raw)
 			c.cloudCfgMu.Unlock()
+		},
+		OnAuthExpired: func(_ error) {
+			c.cloudStateMu.Lock()
+			c.cloudSessionExpired = true
+			c.cloudStateMu.Unlock()
 		},
 	}
 	c.cloudCli = cli
@@ -290,15 +384,84 @@ func extractNodeRouteFromPath(spacePath, path string) (string, string) {
 	return strings.TrimSpace(nodeID), "/" + route
 }
 
-func isColdStartPushAction(method, route string) bool {
-	if method != http.MethodPost {
-		return false
+func (c *core) getOrMintMobileConnectTicket(ctx context.Context, cli *cloudclient.Client, target string, forceFresh bool) (cloudclient.ConnectTicket, error) {
+	if !forceFresh {
+		c.cloudStateMu.RLock()
+		cached, ok := c.cloudConnectLeases[target]
+		c.cloudStateMu.RUnlock()
+		if ok && cached.Reusable && cached.Ticket != "" && time.Until(cached.ExpiresAt) > 2*time.Minute {
+			return cached, nil
+		}
 	}
-	clean, _, _ := strings.Cut(route, "?")
-	if clean == "/sessions/read" {
-		return true
+	doMint := func() (cloudclient.ConnectTicket, error) {
+		mintCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancel()
+		ct, err := cli.MintConnectTicket(mintCtx, target, relay.ProtocolMTLS)
+		if err != nil {
+			c.cloudStateMu.RLock()
+			cached, ok := c.cloudConnectLeases[target]
+			c.cloudStateMu.RUnlock()
+			if !forceFresh && ok && cached.Reusable && cached.Ticket != "" && time.Until(cached.ExpiresAt) > 15*time.Second {
+				return cached, nil
+			}
+			return cloudclient.ConnectTicket{}, err
+		}
+		if ct.Reusable {
+			c.cloudStateMu.Lock()
+			if c.cloudConnectLeases == nil {
+				c.cloudConnectLeases = map[string]cloudclient.ConnectTicket{}
+			}
+			c.cloudConnectLeases[target] = ct
+			c.cloudStateMu.Unlock()
+		}
+		return ct, nil
 	}
-	return strings.HasPrefix(clean, "/requests/") && strings.HasSuffix(clean, "/answer")
+	if forceFresh {
+		return doMint()
+	}
+	resCh := c.cloudTicketGroup.DoChan(target, func() (any, error) {
+		return doMint()
+	})
+	select {
+	case res := <-resCh:
+		if res.Err != nil {
+			return cloudclient.ConnectTicket{}, res.Err
+		}
+		return res.Val.(cloudclient.ConnectTicket), nil
+	case <-ctx.Done():
+		return cloudclient.ConnectTicket{}, ctx.Err()
+	}
+}
+
+func wrapMobileCloudTicketError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if cloudclient.IsDefinitiveAuthError(err) {
+		return &p.TransportError{Stage: multinode.DisconnectCloudAuthExpired, Message: err.Error(), Err: err}
+	}
+	return &p.TransportError{Stage: multinode.DisconnectCloudUnreachable, Message: err.Error(), Err: err}
+}
+
+func wrapMobileRelayDialError(err error, cloudMode bool) error {
+	if err == nil {
+		return nil
+	}
+	var rce relay.ConnectError
+	if errors.As(err, &rce) {
+		if rce.Status == http.StatusServiceUnavailable || strings.Contains(strings.ToLower(rce.Message), "offline") {
+			return &p.TransportError{Stage: multinode.DisconnectHostOffline, Message: rce.Message, Err: err}
+		}
+		return &p.TransportError{Stage: multinode.DisconnectRelayUnreachable, Message: rce.Message, Err: err}
+	}
+	var rae relay.AuthError
+	if errors.As(err, &rae) {
+		if cloudMode {
+			return &p.TransportError{Stage: multinode.DisconnectCloudAuthExpired, Message: rae.Message, Err: err}
+		}
+		return &p.TransportError{Stage: multinode.DisconnectRelayUnreachable, Message: rae.Message, Err: err}
+	}
+	return &p.TransportError{Stage: multinode.DisconnectRelayUnreachable, Message: err.Error(), Err: err}
 }
 
 func (c *core) dialRelayPeer(ctx context.Context, hostID, addr string) (net.Conn, error) {
@@ -315,34 +478,50 @@ func (c *core) dialRelayPeer(ctx context.Context, hostID, addr string) (net.Conn
 		if err != nil {
 			cloudErr = err
 		} else {
-			ct, err := cli.MintConnectTicket(ctx, target, relay.ProtocolMTLS)
+			ct, err := c.getOrMintMobileConnectTicket(ctx, cli, target, false)
 			if err == nil {
-				endpoint := strings.TrimRight(ct.Relay.Endpoint, "/")
-				quicPort := ct.Relay.QUICPort
-				if ct.CustomRelayURL != "" {
-					endpoint = strings.TrimRight(ct.CustomRelayURL, "/")
-					quicPort = mobileRelayQUICPort(ct.CustomRelayURL, 0)
+				dialCT := func(t cloudclient.ConnectTicket) (net.Conn, error) {
+					endpoint := strings.TrimRight(t.Relay.Endpoint, "/")
+					quicPort := t.Relay.QUICPort
+					if t.CustomRelayURL != "" {
+						endpoint = strings.TrimRight(t.CustomRelayURL, "/")
+						quicPort = mobileRelayQUICPort(t.CustomRelayURL, 0)
+					}
+					var tlsCfg *tls.Config
+					if ccfg.RelayTLSPin != "" {
+						tlsCfg = p.PinnedTLSConfig(ccfg.RelayTLSPin)
+					}
+					return relay.DialConnect(ctx, relay.DialOptions{
+						Endpoint:     endpoint,
+						QUICPort:     quicPort,
+						Ticket:       t.Ticket,
+						DeviceID:     cli.DeviceID,
+						TargetHostID: target,
+						Protocol:     relay.ProtocolMTLS,
+						TLSConfig:    tlsCfg,
+					})
 				}
-				var tlsCfg *tls.Config
-				if ccfg.RelayTLSPin != "" {
-					tlsCfg = p.PinnedTLSConfig(ccfg.RelayTLSPin)
+				conn, dErr := dialCT(ct)
+				if dErr != nil {
+					var authErr relay.AuthError
+					if errors.As(dErr, &authErr) {
+						c.invalidateMobileConnectLease(target)
+						if fresh, fErr := c.getOrMintMobileConnectTicket(ctx, cli, target, true); fErr == nil {
+							conn, dErr = dialCT(fresh)
+						}
+					}
 				}
-				return relay.DialConnect(ctx, relay.DialOptions{
-					Endpoint:     endpoint,
-					QUICPort:     quicPort,
-					Ticket:       ct.Ticket,
-					DeviceID:     cli.DeviceID,
-					TargetHostID: target,
-					Protocol:     relay.ProtocolMTLS,
-					TLSConfig:    tlsCfg,
-				})
+				if dErr != nil {
+					return nil, wrapMobileRelayDialError(dErr, true)
+				}
+				return conn, nil
 			}
-			cloudErr = err
+			cloudErr = wrapMobileCloudTicketError(err)
 			var apiErr *cloudclient.APIError
 			if !errors.As(err, &apiErr) || apiErr.Status != http.StatusNotFound {
 				rcfg := c.loadMobileRelayConfig()
 				if !rcfg.Enabled || rcfg.Endpoint == "" || rcfg.Secret == "" {
-					return nil, err
+					return nil, cloudErr
 				}
 			}
 		}
@@ -357,7 +536,7 @@ func (c *core) dialRelayPeer(ctx context.Context, hostID, addr string) (net.Conn
 		if rcfg.TLSPin != "" {
 			tlsCfg = p.PinnedTLSConfig(rcfg.TLSPin)
 		}
-		return relay.DialConnect(ctx, relay.DialOptions{
+		conn, dErr := relay.DialConnect(ctx, relay.DialOptions{
 			Endpoint:     rcfg.Endpoint,
 			QUICPort:     rcfg.QUICPort,
 			Ticket:       rcfg.Secret,
@@ -366,6 +545,10 @@ func (c *core) dialRelayPeer(ctx context.Context, hostID, addr string) (net.Conn
 			Protocol:     relay.ProtocolMTLS,
 			TLSConfig:    tlsCfg,
 		})
+		if dErr != nil {
+			return nil, wrapMobileRelayDialError(dErr, false)
+		}
+		return conn, nil
 	}
 	if cloudErr != nil {
 		return nil, cloudErr
@@ -501,9 +684,19 @@ func (c *core) handleRelayCloudRequest(reqID uint64, method, path, body string) 
 	case method == http.MethodGet && routePath == "/native/cloud/status":
 		cfg := c.loadMobileCloudConfig()
 		id, _ := c.loadOrCreateMobileIdentity()
+		cachedOnly := queryValues.Get("cached") == "1" || queryValues.Get("cached") == "true"
+		scope := strings.ToLower(strings.TrimSpace(queryValues.Get("scope")))
+		includeSecurity := scope != "summary"
+		cache := c.loadMobileCloudStatusCache(cfg.AccountID)
+		c.cloudStateMu.RLock()
+		sessionExpired := c.cloudSessionExpired
+		c.cloudStateMu.RUnlock()
+
 		out := map[string]any{
 			"enabled":         cfg.Enabled,
 			"signedIn":        cfg.AccessToken != "",
+			"sessionExpired":  sessionExpired,
+			"cached":          cachedOnly,
 			"controlPlaneUrl": cfg.ControlPlaneURL,
 			"email":           cfg.Email,
 			"displayName":     cfg.DisplayName,
@@ -519,55 +712,119 @@ func (c *core) handleRelayCloudRequest(reqID uint64, method, path, body string) 
 		if !cfg.CreatedAt.IsZero() {
 			out["createdAt"] = cfg.CreatedAt
 		}
-		if cfg.Enabled && cfg.AccessToken != "" {
+		if cache.Entitlements != nil {
+			out["entitlements"] = *cache.Entitlements
+		}
+		if len(cache.Devices) > 0 {
+			out["devices"] = cache.Devices
+		}
+		if len(cache.Identities) > 0 {
+			out["identities"] = cache.Identities
+		}
+		if len(cache.Sessions) > 0 {
+			out["sessions"] = cache.Sessions
+		}
+		if cache.FreshPrimaryAuth {
+			out["freshPrimaryAuth"] = true
+		}
+		if cache.Ephemeral {
+			out["ephemeral"] = true
+		}
+
+		if !cachedOnly && cfg.Enabled && cfg.AccessToken != "" {
 			if cli, err := c.mobileCloudClient(cfg); err == nil {
 				var (
-					wg       sync.WaitGroup
-					meAcc    cloudclient.Account
-					ent      cloudclient.Entitlements
-					meSess   *cloudclient.MeSessionMeta
-					meOK     bool
-					devRes   cloudclient.DevicesResult
-					devOK    bool
-					ids      []cloudclient.AuthIdentity
-					idsOK    bool
-					sessions []cloudclient.SessionInfo
-					sessOK   bool
+					wg        sync.WaitGroup
+					meAcc     cloudclient.Account
+					ent       cloudclient.Entitlements
+					meSess    *cloudclient.MeSessionMeta
+					meOK      bool
+					devRes    cloudclient.DevicesResult
+					devOK     bool
+					ids       []cloudclient.AuthIdentity
+					idsOK     bool
+					sessions  []cloudclient.SessionInfo
+					sessOK    bool
+					authErrMu sync.Mutex
+					authErr   error
 				)
-				wg.Add(4)
+				noteAuthErr := func(err error) {
+					if cloudclient.IsDefinitiveAuthError(err) {
+						authErrMu.Lock()
+						if authErr == nil {
+							authErr = err
+						}
+						authErrMu.Unlock()
+					}
+				}
+				wg.Add(2)
 				go func() {
 					defer wg.Done()
-					if acc, e, sess, err := cli.MeFull(ctx); err == nil {
+					acc, e, sess, err := cli.MeFull(ctx)
+					if err == nil {
 						meAcc = acc
 						ent = e
 						meSess = sess
 						meOK = true
+					} else {
+						noteAuthErr(err)
 					}
 				}()
 				go func() {
 					defer wg.Done()
-					if res, err := cli.ListDevices(ctx); err == nil {
+					res, err := cli.ListDevices(ctx)
+					if err == nil {
 						devRes = res
 						devOK = true
+					} else {
+						noteAuthErr(err)
 					}
 				}()
-				go func() {
-					defer wg.Done()
-					if res, err := cli.ListIdentities(ctx); err == nil {
-						ids = res
-						idsOK = true
-					}
-				}()
-				go func() {
-					defer wg.Done()
-					if res, err := cli.ListSessions(ctx); err == nil {
-						sessions = res
-						sessOK = true
-					}
-				}()
+				if includeSecurity {
+					wg.Add(2)
+					go func() {
+						defer wg.Done()
+						res, err := cli.ListIdentities(ctx)
+						if err == nil {
+							ids = res
+							idsOK = true
+						} else {
+							noteAuthErr(err)
+						}
+					}()
+					go func() {
+						defer wg.Done()
+						res, err := cli.ListSessions(ctx)
+						if err == nil {
+							sessions = res
+							sessOK = true
+						} else {
+							noteAuthErr(err)
+						}
+					}()
+				}
 				wg.Wait()
+
+				if authErr != nil {
+					c.cloudStateMu.Lock()
+					c.cloudSessionExpired = true
+					c.cloudStateMu.Unlock()
+					out["sessionExpired"] = true
+					out["error"] = authErr.Error()
+				}
+				cacheDirty := false
+				if cache.AccountID == "" {
+					cache.AccountID = cfg.AccountID
+				}
 				if meOK {
+					c.cloudStateMu.Lock()
+					c.cloudSessionExpired = false
+					c.cloudStateMu.Unlock()
+					out["sessionExpired"] = false
 					out["entitlements"] = ent
+					entCopy := ent
+					cache.Entitlements = &entCopy
+					cacheDirty = true
 					if meAcc.Email != "" {
 						out["email"] = meAcc.Email
 					}
@@ -583,47 +840,55 @@ func (c *core) handleRelayCloudRequest(reqID uint64, method, path, body string) 
 					if meSess != nil {
 						out["freshPrimaryAuth"] = meSess.FreshPrimaryAuth
 						out["ephemeral"] = meSess.Ephemeral
+						cache.FreshPrimaryAuth = meSess.FreshPrimaryAuth
+						cache.Ephemeral = meSess.Ephemeral
 					}
-					profileChanged := (meAcc.Email != "" && meAcc.Email != cfg.Email) ||
-						meAcc.DisplayName != cfg.DisplayName ||
-						!mobileAvatarEqual(meAcc.Avatar, cfg.Avatar) ||
-						(!meAcc.CreatedAt.IsZero() && !meAcc.CreatedAt.Equal(cfg.CreatedAt))
-					if profileChanged {
-						c.cloudCfgMu.Lock()
-						cur := c.loadMobileCloudConfigLocked()
-						if meAcc.Email != "" {
+					_, _ = c.patchMobileCloudConfig(func(cur *mobileCloudConfig) bool {
+						changed := false
+						if meAcc.Email != "" && meAcc.Email != cur.Email {
 							cur.Email = meAcc.Email
+							changed = true
 						}
-						cur.DisplayName = meAcc.DisplayName
-						cur.Avatar = meAcc.Avatar
-						if !meAcc.CreatedAt.IsZero() {
+						if meAcc.DisplayName != cur.DisplayName {
+							cur.DisplayName = meAcc.DisplayName
+							changed = true
+						}
+						if !mobileAvatarEqual(meAcc.Avatar, cur.Avatar) {
+							cur.Avatar = meAcc.Avatar
+							changed = true
+						}
+						if !meAcc.CreatedAt.IsZero() && !meAcc.CreatedAt.Equal(cur.CreatedAt) {
 							cur.CreatedAt = meAcc.CreatedAt
+							changed = true
 						}
-						_ = c.saveMobileCloudConfigLocked(cur)
-						cfg = cur
-						c.cloudCfgMu.Unlock()
-					}
+						return changed
+					})
 				}
 				if devOK {
 					verified := cloudclient.VerifyEndorsementChain(cfg.AccountID, devRes.Devices, ed25519.PublicKey(cfg.PinnedRootPub), time.Now().UTC())
 					if me, ok := verified[id.ID]; ok {
-						cfg.Endorsed = true
-						cfg.IsRoot = me.IsRoot
-						_ = c.saveMobileCloudConfig(cfg)
+						_, _ = c.patchMobileCloudConfig(func(cur *mobileCloudConfig) bool {
+							if cur.Endorsed && cur.IsRoot == me.IsRoot {
+								return false
+							}
+							cur.Endorsed = true
+							cur.IsRoot = me.IsRoot
+							return true
+						})
 						out["endorsed"] = true
 						out["isRoot"] = me.IsRoot
 					} else if cfg.Registered && len(verified) > 0 {
-						cfg.Endorsed = false
-						cfg.IsRoot = false
-						_ = c.saveMobileCloudConfig(cfg)
+						_, _ = c.patchMobileCloudConfig(func(cur *mobileCloudConfig) bool {
+							if !cur.Endorsed && !cur.IsRoot {
+								return false
+							}
+							cur.Endorsed = false
+							cur.IsRoot = false
+							return true
+						})
 						out["endorsed"] = false
 						out["isRoot"] = false
 						c.purgeCloudAccountPeers(cfg.AccountID, nil, false)
-					}
-					type mobileCloudDeviceView struct {
-						cloudclient.Device
-						VerifiedEndorsed bool `json:"verifiedEndorsed"`
-						Current          bool `json:"current"`
 					}
 					views := make([]mobileCloudDeviceView, 0, len(devRes.Devices))
 					for _, d := range devRes.Devices {
@@ -635,12 +900,21 @@ func (c *core) handleRelayCloudRequest(reqID uint64, method, path, body string) 
 						})
 					}
 					out["devices"] = views
+					cache.Devices = views
+					cacheDirty = true
 				}
 				if idsOK {
 					out["identities"] = ids
+					cache.Identities = ids
+					cacheDirty = true
 				}
 				if sessOK {
 					out["sessions"] = sessions
+					cache.Sessions = sessions
+					cacheDirty = true
+				}
+				if cacheDirty {
+					c.saveMobileCloudStatusCache(cache)
 				}
 			}
 		}
@@ -652,14 +926,36 @@ func (c *core) handleRelayCloudRequest(reqID uint64, method, path, body string) 
 		if cp := strings.TrimSpace(queryValues.Get("controlPlaneUrl")); cp != "" {
 			cfg.ControlPlaneURL = strings.TrimRight(cp, "/")
 		}
+		c.cloudStateMu.RLock()
+		if c.cloudProvidersCache != nil && c.cloudProvidersURL == cfg.ControlPlaneURL && time.Since(c.cloudProvidersAt) < 5*time.Minute {
+			cached := *c.cloudProvidersCache
+			c.cloudStateMu.RUnlock()
+			raw, err := json.Marshal(cached)
+			return raw, true, err
+		}
+		c.cloudStateMu.RUnlock()
 		cli, err := c.mobileCloudClient(cfg)
 		if err != nil {
 			return nil, true, err
 		}
 		res, err := cli.AuthProviders(ctx)
 		if err != nil {
+			c.cloudStateMu.RLock()
+			if c.cloudProvidersCache != nil && c.cloudProvidersURL == cfg.ControlPlaneURL {
+				cached := *c.cloudProvidersCache
+				c.cloudStateMu.RUnlock()
+				raw, mErr := json.Marshal(cached)
+				return raw, true, mErr
+			}
+			c.cloudStateMu.RUnlock()
 			return nil, true, err
 		}
+		c.cloudStateMu.Lock()
+		cpRes := res
+		c.cloudProvidersCache = &cpRes
+		c.cloudProvidersURL = cfg.ControlPlaneURL
+		c.cloudProvidersAt = time.Now()
+		c.cloudStateMu.Unlock()
 		raw, err := json.Marshal(res)
 		return raw, true, err
 
@@ -1277,11 +1573,13 @@ func (c *core) handleRelayCloudRequest(reqID uint64, method, path, body string) 
 			return nil, true, err
 		}
 		c.purgeCloudAccountPeers(cfg.AccountID, nil, false)
-		cfg.Registered = true
-		cfg.IsRoot = true
-		cfg.Endorsed = true
-		cfg.PinnedRootPub = append([]byte(nil), reg.Device.PublicKey...)
-		if err := c.saveMobileCloudConfig(cfg); err != nil {
+		if _, err := c.patchMobileCloudConfig(func(cur *mobileCloudConfig) bool {
+			cur.Registered = true
+			cur.IsRoot = true
+			cur.Endorsed = true
+			cur.PinnedRootPub = append([]byte(nil), reg.Device.PublicKey...)
+			return true
+		}); err != nil {
 			return nil, true, err
 		}
 		_, _ = c.syncMobileCloudHosts(ctx)
@@ -1838,32 +2136,37 @@ func (c *core) syncMobileCloudHosts(ctx context.Context) (int, error) {
 	}
 	res, err := cli.ListDevices(ctx)
 	if err != nil {
-		var apiErr *cloudclient.APIError
-		if errors.As(err, &apiErr) && apiErr.Status == http.StatusUnauthorized {
-			oldAccountID := cfg.AccountID
-			_ = c.saveMobileCloudConfig(mobileCloudConfig{ControlPlaneURL: cfg.ControlPlaneURL})
-			c.purgeCloudAccountPeers(oldAccountID, nil, true)
-			c.lan.ClearDiscoveryBackoff()
-			c.directory.Clear()
-			c.emit("refresh", "")
+		if cloudclient.IsDefinitiveAuthError(err) {
+			c.cloudStateMu.Lock()
+			c.cloudSessionExpired = true
+			c.cloudStateMu.Unlock()
 		}
 		return 0, err
 	}
 	verified := cloudclient.VerifyEndorsementChain(cfg.AccountID, res.Devices, ed25519.PublicKey(cfg.PinnedRootPub), time.Now().UTC())
+	var newRootPub []byte
 	if len(cfg.PinnedRootPub) != ed25519.PublicKeySize {
 		for _, d := range verified {
 			if d.IsRoot && len(d.PublicKey) == ed25519.PublicKeySize {
-				cfg.PinnedRootPub = append([]byte(nil), d.PublicKey...)
-				_ = c.saveMobileCloudConfig(cfg)
+				newRootPub = append([]byte(nil), d.PublicKey...)
 				break
 			}
 		}
 	}
-	if me, ok := verified[cli.DeviceID]; ok && !cfg.Endorsed {
-		cfg.Endorsed = true
-		cfg.IsRoot = me.IsRoot
-		_ = c.saveMobileCloudConfig(cfg)
-	}
+	meDev, meVerifiedNow := verified[cli.DeviceID]
+	cfg, _ = c.patchMobileCloudConfig(func(cur *mobileCloudConfig) bool {
+		changed := false
+		if len(cur.PinnedRootPub) != ed25519.PublicKeySize && len(newRootPub) == ed25519.PublicKeySize {
+			cur.PinnedRootPub = newRootPub
+			changed = true
+		}
+		if meVerifiedNow && (!cur.Endorsed || cur.IsRoot != meDev.IsRoot) {
+			cur.Endorsed = true
+			cur.IsRoot = meDev.IsRoot
+			changed = true
+		}
+		return changed
+	})
 	if !cfg.Endorsed {
 		return 0, nil
 	}
@@ -1913,9 +2216,14 @@ func (c *core) syncMobileCloudHosts(ctx context.Context) (int, error) {
 	pruned := false
 	if cfg.Registered && len(verified) > 0 {
 		if _, meVerified := verified[id.ID]; !meVerified {
-			cfg.Endorsed = false
-			cfg.IsRoot = false
-			_ = c.saveMobileCloudConfig(cfg)
+			_, _ = c.patchMobileCloudConfig(func(cur *mobileCloudConfig) bool {
+				if !cur.Endorsed && !cur.IsRoot {
+					return false
+				}
+				cur.Endorsed = false
+				cur.IsRoot = false
+				return true
+			})
 			pruned = c.purgeCloudAccountPeers(cfg.AccountID, nil, false)
 			if pruned {
 				c.lan.ClearDiscoveryBackoff()
@@ -2202,7 +2510,7 @@ func (c *core) enqueueMobileDropbox(ctx context.Context, targetHostID string, ta
 	ccfg := c.loadMobileCloudConfig()
 	if ccfg.Enabled && ccfg.AccessToken != "" && ccfg.Registered {
 		if cli, cerr := c.mobileCloudClient(ccfg); cerr == nil {
-			if ct, terr := cli.MintConnectTicket(ctx, targetHostID, relay.ProtocolMTLS); terr == nil {
+			if ct, terr := c.getOrMintMobileConnectTicket(ctx, cli, targetHostID, false); terr == nil {
 				endpoint = strings.TrimRight(ct.Relay.Endpoint, "/")
 				if ct.CustomRelayURL != "" {
 					endpoint = strings.TrimRight(ct.CustomRelayURL, "/")
@@ -2228,7 +2536,7 @@ func (c *core) enqueueMobileDropbox(ctx context.Context, targetHostID string, ta
 	req.Header.Set("X-Lever-Device-ID", id.ID)
 	req.Header.Set("X-Lever-Dropbox-Kind", kind)
 	req.Header.Set("Content-Type", "application/octet-stream")
-	httpCli := http.DefaultClient
+	httpCli := cloudclient.DefaultHTTPClient()
 	if tlsPin != "" {
 		httpCli = p.PinnedClient(tlsPin)
 	}

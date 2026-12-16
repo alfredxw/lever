@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"database/sql"
@@ -794,9 +795,26 @@ func writeLANJSON(w http.ResponseWriter, r *http.Request, v any) {
 	if err != nil {
 		return
 	}
+	// Compare the complete, freshly authorized representation, including
+	// permissions, pending requests and cursors. A cursor alone isn't a validator.
+	if r.Method == http.MethodGet && r.Header.Get(p.HeaderRevalidate) == "1" && len(raw) >= lanGzipMinBytes {
+		switch r.Pattern {
+		case "GET /peer/v1/overview", "GET /peer/v1/agents/{id}/topics", "GET /peer/v1/chats/{id}", "GET /peer/v1/sessions/{id}/runs":
+			tag := fmt.Sprintf(`W/"%x"`, sha256.Sum256(raw))
+			w.Header().Set("ETag", tag)
+			w.Header().Set("Cache-Control", "private, no-cache")
+			w.Header().Set("Vary", "Accept-Encoding, "+p.HeaderRevalidate)
+			if r.Header.Get("If-None-Match") == tag {
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+		}
+	}
 	if len(raw) >= lanGzipMinBytes && strings.Contains(strings.ToLower(r.Header.Get("Accept-Encoding")), "gzip") {
 		w.Header().Set("Content-Encoding", "gzip")
-		w.Header().Set("Vary", "Accept-Encoding")
+		if w.Header().Get("Vary") == "" {
+			w.Header().Set("Vary", "Accept-Encoding")
+		}
 		gz := lanGzipPool.Get().(*gzip.Writer)
 		gz.Reset(w)
 		_, _ = gz.Write(raw)
@@ -809,4 +827,3 @@ func writeLANJSON(w http.ResponseWriter, r *http.Request, v any) {
 	_, _ = w.Write(raw)
 	_, _ = w.Write([]byte{'\n'})
 }
-

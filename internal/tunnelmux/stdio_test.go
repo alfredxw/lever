@@ -12,6 +12,15 @@ func TestStdioHandshakeAndSMUX(t *testing.T) {
 	s2cR, s2cW := io.Pipe()
 
 	serverErr := make(chan error, 1)
+	clientDone := make(chan struct{})
+	closedClientDone := false
+	finishClient := func() {
+		if !closedClientDone {
+			closedClientDone = true
+			close(clientDone)
+		}
+	}
+	defer finishClient()
 	go func() {
 		// Simulate stray profile output before the readiness banner.
 		_, _ = io.WriteString(s2cW, "Welcome to devbox\n")
@@ -46,6 +55,11 @@ func TestStdioHandshakeAndSMUX(t *testing.T) {
 			return
 		}
 		_, err = stream.Write(bytes.ToUpper(buf[:n]))
+		if err == nil {
+			// Wait for the client to drain the response before deferred
+			// sess.Close() tears down the underlying io.Pipe.
+			<-clientDone
+		}
 		serverErr <- err
 	}()
 
@@ -83,6 +97,7 @@ func TestStdioHandshakeAndSMUX(t *testing.T) {
 	if string(got[:n]) != "HELLO DEVBOX" {
 		t.Fatalf("got %q, want %q", string(got[:n]), "HELLO DEVBOX")
 	}
+	finishClient()
 	if err := <-serverErr; err != nil {
 		t.Fatalf("server: %v", err)
 	}

@@ -8,7 +8,22 @@ import (
 	"lever/internal/model"
 )
 
-const liveTextCoalesceWindow = 60 * time.Millisecond
+const (
+	liveTextCoalesceWindow       = 60 * time.Millisecond
+	liveTextCoalesceMediumWindow = 100 * time.Millisecond
+	liveTextCoalesceLargeWindow  = 160 * time.Millisecond
+)
+
+func liveTextWindowForSize(totalBytes int) time.Duration {
+	switch {
+	case totalBytes >= 8192:
+		return liveTextCoalesceLargeWindow
+	case totalBytes >= 2048:
+		return liveTextCoalesceMediumWindow
+	default:
+		return liveTextCoalesceWindow
+	}
+}
 
 type LiveText struct {
 	mu       sync.Mutex
@@ -117,7 +132,8 @@ func (live *LiveText) Publish(run model.Run, id string, seq int64, suffix string
 	item.runID = run.ID
 
 	now := time.Now()
-	if item.lastEmit.IsZero() || now.Sub(item.lastEmit) >= liveTextCoalesceWindow {
+	window := liveTextWindowForSize(len(item.base) + len(item.append))
+	if item.lastEmit.IsZero() || now.Sub(item.lastEmit) >= window {
 		item.lastEmit = now
 		item.pending = false
 		if item.flushTick != nil {
@@ -133,11 +149,11 @@ func (live *LiveText) Publish(run model.Run, id string, seq int64, suffix string
 		return
 	}
 
-	// Within the 60ms coalescing window: mark pending and schedule a single
+	// Within the adaptive coalescing window: mark pending and schedule a single
 	// trailing flush carrying the latest-wins snapshot.
 	item.pending = true
 	if item.flushTick == nil {
-		delay := liveTextCoalesceWindow - now.Sub(item.lastEmit)
+		delay := window - now.Sub(item.lastEmit)
 		if delay < time.Millisecond {
 			delay = time.Millisecond
 		}

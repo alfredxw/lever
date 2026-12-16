@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -14,7 +15,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
+
+	"golang.org/x/sync/singleflight"
 
 	"lever/internal/bonjour"
 	p "lever/internal/remoteproto"
@@ -22,6 +26,7 @@ import (
 
 const (
 	lanDialTimeout                 = 1500 * time.Millisecond
+	relaySetupTimeout              = 10 * time.Second
 	defaultLANFastFallbackTimeout  = 450 * time.Millisecond
 	defaultRelayLANReprobeInterval = 30 * time.Second
 )
@@ -82,6 +87,7 @@ type resolvedAddr struct {
 func routePoolKey(address string, ifaceIndex int, pub []byte) string {
 	return address + "|" + strconv.Itoa(ifaceIndex) + "|" + string(pub)
 }
+
 type Client struct {
 	Discover      func(context.Context, string) (string, error)
 	DiscoverAddrs func(context.Context, string) ([]string, error)
@@ -105,13 +111,14 @@ type Client struct {
 	// attempts to upgrade back to direct LAN during HostInfo probes (default 30s).
 	RelayLANReprobeInterval time.Duration
 	mu                      sync.Mutex
-	lanDisabled       bool
-	routes            map[string]route
-	hints             map[string][]string
-	misses            map[string]time.Time
-	missCounts        map[string]int
-	staleSaved        map[string]bool
-	transports        map[string]*http.Transport
+	probes                  *hostProbes
+	lanDisabled             bool
+	routes                  map[string]route
+	hints                   map[string][]string
+	misses                  map[string]time.Time
+	missCounts              map[string]int
+	staleSaved              map[string]bool
+	transports              map[string]*http.Transport
 }
 
 func tlsConfig(pub []byte) *tls.Config {
@@ -181,6 +188,7 @@ func (c *Client) Forget(st p.ClientState) {
 	prefix := st.Membership.Hub.ID + "/" + st.Membership.SpaceID + "/" + st.Membership.DeviceID + "/"
 	var closed []*http.Transport
 	c.mu.Lock()
+	c.resetProbesLocked()
 	for key, r := range c.routes {
 		if strings.HasPrefix(key, prefix) {
 			poolKey := routePoolKey(r.address, r.ifaceIndex, r.grant.Grant.Host.PublicKey)
@@ -207,6 +215,7 @@ func (c *Client) Forget(st p.ClientState) {
 
 func (c *Client) NetworkChanged() {
 	c.mu.Lock()
+	c.resetProbesLocked()
 	clear(c.misses)
 	clear(c.missCounts)
 	clear(c.staleSaved)
@@ -241,6 +250,7 @@ func (c *Client) ActiveRouteAddress(st p.ClientState, host string) string {
 // recover cleanly from OS-suspended sockets.
 func (c *Client) ResetIdle() {
 	c.mu.Lock()
+	c.resetProbesLocked()
 	clear(c.misses)
 	clear(c.missCounts)
 	clear(c.staleSaved)
@@ -345,6 +355,13 @@ func (c *Client) dialFuncFor(r route) func(context.Context, string, string) (net
 			if custom == nil {
 				return nil, errors.New("custom peer transport is not configured")
 			}
+			// net/http detaches pooled dials from the request deadline. Bound
+			// ticket + tunnel setup even if all waiting requests go away.
+			if p.IsRelayAddr(addr) {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, relaySetupTimeout)
+				defer cancel()
+			}
 			return custom(ctx, hostID, addr)
 		}
 	}
@@ -370,8 +387,16 @@ func (c *Client) pooledTransport(r route) *http.Transport {
 		MaxIdleConns:          12,
 		MaxIdleConnsPerHost:   6,
 		IdleConnTimeout:       idleTimeout,
-		ResponseHeaderTimeout: 20 * time.Second,
+		ResponseHeaderTimeout: 35 * time.Second,
 		TLSClientConfig:       tlsConfig(r.grant.Grant.Host.PublicKey),
+	}
+	if p.IsRelayAddr(r.address) {
+		// A cold burst would otherwise mint one ticket and do two handshakes
+		// per request before the first HTTP/2 connection becomes available.
+		// Leave a second slot for HTTP/1 peers and long transfers.
+		tr.MaxConnsPerHost = 2
+		tr.TLSHandshakeTimeout = relaySetupTimeout
+		tr.HTTP2 = &http.HTTP2Config{SendPingTimeout: 20 * time.Second, PingTimeout: 12 * time.Second}
 	}
 	if c.transports == nil {
 		c.transports = map[string]*http.Transport{}
@@ -812,6 +837,10 @@ func (c *Client) readRoute(ctx context.Context, st p.ClientState, host string, r
 		}
 	}
 	c.mu.Lock()
+	if err := ctx.Err(); err != nil {
+		c.mu.Unlock()
+		return route{}, discovered, err
+	}
 	if c.routes == nil {
 		c.routes = map[string]route{}
 	}
@@ -826,37 +855,113 @@ func (c *Client) readRoute(ctx context.Context, st p.ClientState, host string, r
 	}
 	return r, discovered, nil
 }
-func (c *Client) exchange(ctx context.Context, st p.ClientState, host, method, path string, body []byte, out any) error {
+
+// withRoute retries a safe read at most once. A broken Relay stream doesn't
+// invalidate the other streams sharing its transport. net/http retires the
+// broken connection and the next attempt signs a new request.
+func (c *Client) withRoute(ctx context.Context, st p.ClientState, host string, retryRead bool, do func(route) error) error {
 	r, discovered, err := c.readRoute(ctx, st, host, false, false, "", 0)
 	if err != nil {
 		return err
 	}
-	err = c.direct(ctx, st, r, method, path, body, out)
+	err = do(r)
 	var response *p.HTTPError
-	if err != nil && !errors.As(err, &response) {
+	if err == nil || ctx.Err() != nil || errors.As(err, &response) {
+		return err
+	}
+
+	if retryRead && p.IsRelayAddr(r.address) && interruptedStream(err) {
+		err = do(r)
+	} else if !retryRead && p.IsRelayAddr(r.address) && interruptedStream(err) {
+		// Do not destroy the entire pooled relay HTTP/2 transport on a single
+		// non-GET stream interruption; net/http retires the broken connection
+		// automatically while other concurrent streams stay alive.
+		return err
+	} else {
 		c.clearRouteAddress(routeKey(st, host), r)
-		// If a saved or cached IP/port failed (e.g. OS-suspended pooled socket after
-		// background resume, Host restarted on a new port, changed Wi-Fi IP, or VPN
-		// TUN captured default routing), re-verify and retry once on a fresh transport.
-		if !p.IsSSHAddr(r.address) && !discovered && ctx.Err() == nil {
-			if fresh, _, discErr := c.readRoute(ctx, st, host, false, true, r.address, r.ifaceIndex); discErr == nil {
-				r = fresh
-				err = c.direct(ctx, st, r, method, path, body, out)
-				if err == nil {
-					return nil
-				}
-				if !errors.As(err, &response) {
-					c.clearRouteAddress(routeKey(st, host), r)
-				}
-			}
+		if !retryRead || discovered || p.IsSSHAddr(r.address) {
+			return err
 		}
+		// Re-discover a stale address, allowing a failed LAN route to fall back to Relay.
+		fresh, _, discErr := c.readRoute(ctx, st, host, false, true, r.address, r.ifaceIndex)
+		if discErr != nil {
+			return err
+		}
+		r = fresh
+		err = do(r)
+	}
+	if err != nil && ctx.Err() == nil && !errors.As(err, &response) {
+		c.clearRouteAddress(routeKey(st, host), r)
 	}
 	return err
 }
 
+func interruptedStream(err error) bool {
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE)
+}
+
+type hostProbes struct {
+	singleflight.Group
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
+func (c *Client) resetProbesLocked() {
+	if c.probes != nil {
+		c.probes.cancel()
+		c.probes = nil
+	}
+}
+
+// ProbeHost lets the directory and realtime subscriber share one authenticated
+// health check. Only the probe is shared, never a write or a realtime stream.
+func (c *Client) ProbeHost(ctx context.Context, st p.ClientState, host string) (p.Device, error) {
+	if err := ctx.Err(); err != nil {
+		return p.Device{}, err
+	}
+	viaRelay := !p.IsSSHAddr(st.LANAddr) && !relayFallbackDisabled(ctx) && c.DialCustom != nil &&
+		(p.IsRelayAddr(st.LANAddr) || (c.CanDialRelay != nil && c.CanDialRelay(host)))
+	if !viaRelay {
+		budget := 3500 * time.Millisecond
+		if p.IsSSHAddr(st.LANAddr) {
+			budget = 15 * time.Second
+		}
+		probe, cancel := context.WithTimeout(ctx, budget)
+		defer cancel()
+		return c.HostInfo(WithIgnoreCooldown(probe), st, host)
+	}
+	c.mu.Lock()
+	if c.probes == nil {
+		base, cancel := context.WithCancel(context.Background())
+		c.probes = &hostProbes{ctx: base, cancel: cancel}
+	}
+	group := c.probes
+	c.mu.Unlock()
+	key := routeKey(st, host) + "\x00" + st.DirectGrant + "\x00" + st.LANAddr
+	// A caller leaving the foreground must not cancel another caller's check.
+	result := group.DoChan(key, func() (any, error) {
+		probe, cancel := context.WithTimeout(group.ctx, relaySetupTimeout)
+		defer cancel()
+		return c.HostInfo(WithIgnoreCooldown(probe), st, host)
+	})
+	select {
+	case <-ctx.Done():
+		return p.Device{}, ctx.Err()
+	case r := <-result:
+		if group.ctx.Err() != nil {
+			return p.Device{}, context.Canceled
+		}
+		return r.Val.(p.Device), r.Err
+	}
+}
+
 func (c *Client) HostInfo(ctx context.Context, st p.ClientState, host string) (p.Device, error) {
 	var d p.Device
-	err := c.exchange(WithTryLANUpgrade(ctx), st, host, http.MethodGet, "/host", nil, &d)
+	err := c.withRoute(WithTryLANUpgrade(ctx), st, host, true, func(r route) error {
+		d = p.Device{}
+		return c.direct(ctx, st, r, http.MethodGet, "/host", nil, &d)
+	})
 	return d, err
 }
 
@@ -906,7 +1011,9 @@ func (c *Client) DirectRealtimeTarget(ctx context.Context, st p.ClientState, hos
 
 func (c *Client) UnpairDirect(ctx context.Context, st p.ClientState, host string) error {
 	var ok bool
-	return c.exchange(ctx, st, host, http.MethodPost, "/unpair", nil, &ok)
+	return c.withRoute(ctx, st, host, false, func(r route) error {
+		return c.direct(ctx, st, r, http.MethodPost, "/unpair", nil, &ok)
+	})
 }
 
 func (c *Client) direct(ctx context.Context, st p.ClientState, r route, method, path string, body []byte, out any) error {
@@ -939,39 +1046,31 @@ func isStreamingPeerRequest(path string, headers http.Header) bool {
 // OpenPeer keeps a streaming response on its authenticated route. Writes are
 // never retried after an ambiguous transport failure.
 func (c *Client) OpenPeer(ctx context.Context, st p.ClientState, host, method, path string, body []byte, headers http.Header) (*http.Response, error) {
-	r, discovered, err := c.readRoute(ctx, st, host, false, false, "", 0)
-	if err != nil {
-		return nil, err
-	}
 	streaming := isStreamingPeerRequest(path, headers)
-	transportFor := func(rt route) *http.Transport {
-		if streaming {
-			return nil
+	var resp *http.Response
+	err := c.withRoute(ctx, st, host, method == http.MethodGet && !streaming, func(r route) error {
+		var tr *http.Transport
+		if !streaming {
+			tr = c.pooledTransport(r)
 		}
-		return c.pooledTransport(rt)
-	}
-	do := func(rt route) (*http.Response, error) {
-		client, req, reqErr := c.signedLANRequest(ctx, st, rt, transportFor(rt), method, path, body, 0)
-		if reqErr != nil {
-			return nil, reqErr
+		client, req, err := c.signedLANRequest(ctx, st, r, tr, method, path, body, 0)
+		if err != nil {
+			return err
 		}
 		p.CopyPeerRequest(req.Header, headers, req.URL.Path)
-		return client.Do(req)
-	}
-	resp, err := do(r)
-	if err != nil && ctx.Err() == nil {
-		c.clearRouteAddress(routeKey(st, host), r)
-		if !discovered && !p.IsSSHAddr(r.address) && method == http.MethodGet && headers.Get("Upgrade") == "" {
-			if fresh, _, discErr := c.readRoute(ctx, st, host, false, true, r.address, r.ifaceIndex); discErr == nil {
-				resp, err = do(fresh)
-				if err != nil && ctx.Err() == nil {
-					c.clearRouteAddress(routeKey(st, host), fresh)
-				}
+		// Keep validators local to the native reader. The browser proxy strips these headers.
+		if method == http.MethodGet && headers.Get(p.HeaderRevalidate) == "1" {
+			req.Header.Set(p.HeaderRevalidate, "1")
+			if tag := headers.Get("If-None-Match"); tag != "" {
+				req.Header.Set("If-None-Match", tag)
 			}
 		}
-	}
+		resp, err = client.Do(req)
+		return err
+	})
 	return resp, err
 }
+
 func (c *Client) signedLANRequest(ctx context.Context, st p.ClientState, r route, pooled *http.Transport, method, path string, body []byte, timeout time.Duration) (*http.Client, *http.Request, error) {
 	tr := pooled
 	if tr == nil {

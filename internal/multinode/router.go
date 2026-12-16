@@ -6,20 +6,39 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
+	"lever/internal/cloudclient"
 	"lever/internal/lanclient"
 	"lever/internal/model"
+	"lever/internal/relay"
 	p "lever/internal/remoteproto"
 )
 
 const (
-	defaultOnDemandProbeTimeout  = 8 * time.Second
 	defaultOnDemandReprobeMinGap = 1500 * time.Millisecond
+
+	AccessModeCloud           = "cloud"
+	AccessModeStandaloneRelay = "standalone_relay"
+	AccessModeLANOnly         = "lan_only"
+	AccessModeSSH             = "ssh"
+
+	DisconnectLocalOffline     = "local_offline"
+	DisconnectCloudAuthExpired = "cloud_auth_expired"
+	DisconnectCloudUnreachable = "cloud_unreachable"
+	DisconnectRelayUnreachable = "relay_unreachable"
+	DisconnectHostOffline      = "host_offline"
+	DisconnectLANUnreachable   = "lan_unreachable"
+	DisconnectSSHUnreachable   = "ssh_unreachable"
+	DisconnectRevoked          = "revoked"
+	DisconnectDenied           = "denied"
 )
 
 type Target struct {
@@ -30,22 +49,29 @@ type Status struct {
 	Denied  bool `json:"-"`
 	Revoked bool `json:"-"`
 	p.NodeDescriptor
-	Route string `json:"route"`
-	RTT   int64  `json:"rttMs"`
+	Route            string `json:"route"`
+	RTT              int64  `json:"rttMs"`
+	AccessMode       string `json:"accessMode,omitempty"`
+	CloudManaged     bool   `json:"cloudManaged,omitempty"`
+	LastRoute        string `json:"lastRoute,omitempty"`
+	DisconnectStage  string `json:"disconnectStage,omitempty"`
+	DisconnectReason string `json:"disconnectReason,omitempty"`
 }
 type Node struct {
-	probeMu              sync.Mutex
-	lastRoute            string
-	mu                   sync.RWMutex
-	target               Target
-	lan                  *lanclient.Client
-	status               Status
-	lastSwitch, lastSeen time.Time
-	onDemandProbeTimeout time.Duration
-	reprobeMinGap        time.Duration
-	onRouteChanged       func()
-	probingDone          chan struct{}
-	lastProbeFailedAt    time.Time
+	lastRoute                     string
+	mu                            sync.RWMutex
+	target                        Target
+	lan                           *lanclient.Client
+	status                        Status
+	lastSwitch, lastSeen          time.Time
+	reprobeMinGap                 time.Duration
+	onRouteChanged                func()
+	probingDone       chan struct{}
+	lastProbeFailedAt time.Time
+	openFailures      int
+	mobileOverview    mobileSnapshot
+	mobileHistory     map[string]mobileSnapshot
+	mobileHistoryLRU  []string
 }
 
 func New(t Target, lan *lanclient.Client) *Node { return &Node{target: t, lan: lan} }
@@ -87,41 +113,28 @@ func isValidLANDevice(direct p.Device, info p.Device) bool {
 }
 
 func (n *Node) Probe(ctx context.Context) {
-	n.probe(ctx, nil)
+	n.mu.Lock()
+	if done := n.probingDone; done != nil {
+		n.mu.Unlock()
+		select {
+		case <-ctx.Done():
+		case <-done:
+		}
+		return
+	}
+	done := make(chan struct{})
+	n.probingDone = done
+	n.mu.Unlock()
+	n.probe(ctx, done)
 }
 
-func (n *Node) probe(ctx context.Context, ownedDone chan struct{}) {
-	if ownedDone != nil {
-		defer func() {
-			n.mu.Lock()
-			if n.probingDone == ownedDone {
-				n.probingDone = nil
-			}
-			n.mu.Unlock()
-			close(ownedDone)
-		}()
-	}
-	n.probeMu.Lock()
-	defer n.probeMu.Unlock()
-	if ownedDone == nil {
-		var localDone chan struct{}
+func (n *Node) probe(ctx context.Context, done chan struct{}) {
+	defer func() {
 		n.mu.Lock()
-		if n.probingDone == nil {
-			localDone = make(chan struct{})
-			n.probingDone = localDone
-		}
+		n.probingDone = nil
+		close(done)
 		n.mu.Unlock()
-		if localDone != nil {
-			defer func() {
-				n.mu.Lock()
-				if n.probingDone == localDone {
-					n.probingDone = nil
-				}
-				n.mu.Unlock()
-				close(localDone)
-			}()
-		}
-	}
+	}()
 	n.mu.RLock()
 	t := n.target
 	n.mu.RUnlock()
@@ -130,23 +143,90 @@ func (n *Node) probe(ctx context.Context, ownedDone chan struct{}) {
 	var direct p.Device
 	var directErr error
 	st := t.LAN
-	isSSH := st != nil && p.IsSSHAddr(st.LANAddr)
 	tryLAN := st != nil && n.lan != nil
-	probeTimeout := 3500 * time.Millisecond
-	if isSSH {
-		probeTimeout = 15 * time.Second
-	}
 	if tryLAN {
-		probe, cancel := context.WithTimeout(ctx, probeTimeout)
-		direct, directErr = n.lan.HostInfo(lanclient.WithIgnoreCooldown(probe), *st, t.Info.ID)
-		cancel()
+		direct, directErr = n.lan.ProbeHost(ctx, *st, t.Info.ID)
 	}
-	lanTime := time.Since(start)
+	if errors.Is(directErr, context.Canceled) || (ctx.Err() != nil && errors.Is(directErr, ctx.Err())) {
+		// A cancelled refresh says nothing about reachability.
+		return
+	}
+	n.recordProbe(t, direct, directErr, time.Since(start))
+}
 
+func (n *Node) accessModeFor(t Target) (string, bool) {
+	st := t.LAN
+	if st == nil {
+		return AccessModeLANOnly, false
+	}
+	if p.IsSSHAddr(st.LANAddr) {
+		return AccessModeSSH, false
+	}
+	if strings.TrimSpace(st.CloudAccountID) != "" {
+		return AccessModeCloud, true
+	}
+	if p.IsRelayAddr(st.LANAddr) || (n.lan != nil && n.lan.CanDialRelay != nil && n.lan.CanDialRelay(t.Info.ID)) {
+		return AccessModeStandaloneRelay, false
+	}
+	return AccessModeLANOnly, false
+}
+
+func classifyDisconnect(err error, accessMode string) (stage, reason string) {
+	if err == nil {
+		return "", ""
+	}
+	reason = strings.TrimSpace(err.Error())
+	var te *p.TransportError
+	if errors.As(err, &te) && te.Stage != "" {
+		return te.Stage, reason
+	}
+	var he *p.HTTPError
+	if errors.As(err, &he) {
+		if he.Revoked {
+			return DisconnectRevoked, reason
+		}
+		if he.Status == 401 || he.Status == 403 {
+			return DisconnectDenied, reason
+		}
+	}
+	if cloudclient.IsDefinitiveAuthError(err) {
+		return DisconnectCloudAuthExpired, reason
+	}
+	var ce *cloudclient.APIError
+	if errors.As(err, &ce) {
+		return DisconnectCloudUnreachable, reason
+	}
+	var rce relay.ConnectError
+	if errors.As(err, &rce) {
+		if rce.Status == http.StatusServiceUnavailable || strings.Contains(strings.ToLower(rce.Message), "offline") {
+			return DisconnectHostOffline, reason
+		}
+		return DisconnectRelayUnreachable, reason
+	}
+	var rae relay.AuthError
+	if errors.As(err, &rae) {
+		if accessMode == AccessModeCloud {
+			return DisconnectCloudAuthExpired, reason
+		}
+		return DisconnectRelayUnreachable, reason
+	}
+	switch accessMode {
+	case AccessModeSSH:
+		return DisconnectSSHUnreachable, reason
+	case AccessModeCloud, AccessModeStandaloneRelay:
+		return DisconnectRelayUnreachable, reason
+	default:
+		return DisconnectLANUnreachable, reason
+	}
+}
+
+func (n *Node) recordProbe(t Target, direct p.Device, directErr error, lanTime time.Duration) {
+	st := t.LAN
+	accessMode, cloudManaged := n.accessModeFor(t)
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	now := time.Now()
-	lanOK := isValidLANDevice(direct, t.Info)
+	lanOK := directErr == nil && isValidLANDevice(direct, t.Info)
 	var response *p.HTTPError
 	lanRevoked := st != nil && errors.As(directErr, &response) && response.Revoked
 	if lanOK {
@@ -166,19 +246,38 @@ func (n *Node) probe(ctx context.Context, ownedDone chan struct{}) {
 			NodeDescriptor: *direct.Node,
 			Route:          route,
 			RTT:            max(1, lanTime.Milliseconds()),
+			AccessMode:     accessMode,
+			CloudManaged:   cloudManaged,
+			LastRoute:      route,
 		}
 		n.status.Online = true
 		n.lastProbeFailedAt = time.Time{}
+		n.openFailures = 0
 		return
 	}
-	if tryLAN {
+	if st != nil && n.lan != nil {
+		// One slow or transiently interrupted health check must not invalidate a
+		// recently verified Relay. Keep the previous timestamp so consecutive
+		// failures cannot extend grace indefinitely.
+		if isTransientRelayFailure(directErr) && n.status.Route == "relay" &&
+			n.lastProbeFailedAt.IsZero() && now.Sub(n.lastSeen) < 30*time.Second &&
+			!n.status.RequireApproval && p.IsRelayAddr(n.lan.ActiveRouteAddress(*st, t.Info.ID)) {
+			n.lastProbeFailedAt = now
+			return
+		}
 		n.lastProbeFailedAt = now
 	}
+	stage, reason := classifyDisconnect(directErr, accessMode)
 	if errors.As(directErr, &response) && (response.Status == 401 || response.Status == 403) {
 		n.status = Status{
-			Denied:         true,
-			Revoked:        lanRevoked,
-			NodeDescriptor: p.NodeDescriptor{NodeID: t.Info.ID, Name: t.Info.Name, Platform: t.Info.Platform, PublicKey: t.Info.PublicKey},
+			Denied:           true,
+			Revoked:          lanRevoked,
+			NodeDescriptor:   p.NodeDescriptor{NodeID: t.Info.ID, Name: t.Info.Name, Platform: t.Info.Platform, PublicKey: t.Info.PublicKey},
+			AccessMode:       accessMode,
+			CloudManaged:     cloudManaged,
+			LastRoute:        n.lastRoute,
+			DisconnectStage:  stage,
+			DisconnectReason: reason,
 		}
 		return
 	}
@@ -191,6 +290,11 @@ func (n *Node) probe(ctx context.Context, ownedDone chan struct{}) {
 	// Keep the display stable during a short network transition. With no
 	// verified route, writes are blocked immediately.
 	n.status.Route = ""
+	n.status.AccessMode = accessMode
+	n.status.CloudManaged = cloudManaged
+	n.status.LastRoute = n.lastRoute
+	n.status.DisconnectStage = stage
+	n.status.DisconnectReason = reason
 	n.status.Online = now.Sub(n.lastSeen) < 12*time.Second
 }
 
@@ -211,17 +315,10 @@ func (n *Node) reprobeIfOffline(ctx context.Context) (Target, Status, bool) {
 			n.mu.Unlock()
 			return t, status, false
 		}
-		probeTimeout := n.onDemandProbeTimeout
-		if probeTimeout <= 0 {
-			probeTimeout = defaultOnDemandProbeTimeout
-		}
 		done = make(chan struct{})
 		n.probingDone = done
-		go func() {
-			probeCtx, cancel := context.WithTimeout(context.Background(), probeTimeout)
-			defer cancel()
-			n.probe(probeCtx, done)
-		}()
+		// ProbeHost owns the transport-specific timeout. Each waiter can leave independently.
+		go n.probe(context.Background(), done)
 	}
 	n.mu.Unlock()
 
@@ -244,13 +341,18 @@ func (n *Node) Open(ctx context.Context, method, path string, body []byte, heade
 	n.mu.RLock()
 	t, status := n.target, n.status
 	n.mu.RUnlock()
+	reprobed := false
 	if status.Route == "" {
 		var recovered bool
 		t, status, recovered = n.reprobeIfOffline(ctx)
+		reprobed = true
 		if recovered {
 			n.notifyRouteChanged()
 		}
 		if status.Route == "" {
+			if status.Revoked {
+				return nil, &p.HTTPError{Status: http.StatusForbidden, Message: "device authorization revoked", Revoked: true}
+			}
 			return nil, &p.HTTPError{Status: 503, Message: "target device is offline"}
 		}
 	}
@@ -261,14 +363,54 @@ func (n *Node) Open(ctx context.Context, method, path string, body []byte, heade
 		return nil, &p.HTTPError{Status: 503, Message: "target device is offline"}
 	}
 	resp, err := n.lan.OpenPeer(ctx, *t.LAN, t.Info.ID, method, "/peer/v1"+path, body, headers)
-	if err != nil && ctx.Err() == nil {
-		n.mu.Lock()
-		n.status.Route = ""
-		n.lastProbeFailedAt = time.Time{}
-		n.mu.Unlock()
+	if err != nil {
+		if ctx.Err() == nil {
+			n.mu.Lock()
+			// On a recently verified Relay route, tolerate one transient timeout/EOF
+			// without immediately tearing down the route and Desktop's live SSE stream.
+			if n.status.Route == "relay" && isTransientRelayFailure(err) && n.openFailures == 0 && time.Since(n.lastSeen) < 30*time.Second {
+				n.openFailures++
+			} else {
+				n.status.Route = ""
+				if reprobed {
+					n.lastProbeFailedAt = time.Now()
+				} else {
+					n.lastProbeFailedAt = time.Time{}
+				}
+				n.openFailures = 0
+			}
+			n.mu.Unlock()
+		}
 		return nil, err
 	}
-	return resp, err
+	n.mu.Lock()
+	n.openFailures = 0
+	n.mu.Unlock()
+	return resp, nil
+}
+
+func isTransientRelayFailure(err error) bool {
+	if err == nil {
+		return false
+	}
+	var httpErr *p.HTTPError
+	if errors.As(err, &httpErr) {
+		return false
+	}
+	var authErr relay.AuthError
+	if errors.As(err, &authErr) {
+		return false
+	}
+	var connErr relay.ConnectError
+	if errors.As(err, &connErr) {
+		return false
+	}
+	return errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.EPIPE)
 }
 
 // DelegationScope preserves a shared Chat's membership restriction and gives a

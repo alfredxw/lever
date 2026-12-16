@@ -31,6 +31,8 @@ type MobileDirectory struct {
 	mu             sync.RWMutex
 	nodes          map[string]*Node
 	refreshed      bool
+	network        context.Context
+	cancelNetwork  context.CancelFunc
 }
 
 func (d *MobileDirectory) Refresh(ctx context.Context, accounts Accounts, lan *lanclient.Client) []p.Device {
@@ -92,6 +94,11 @@ func (d *MobileDirectory) Refresh(ctx context.Context, accounts Accounts, lan *l
 				result[i].Platform = st.Platform
 				result[i].Route = st.Route
 				result[i].RTT = st.RTT
+				result[i].AccessMode = st.AccessMode
+				result[i].CloudManaged = st.CloudManaged
+				result[i].LastRoute = st.LastRoute
+				result[i].DisconnectStage = st.DisconnectStage
+				result[i].DisconnectReason = st.DisconnectReason
 				if st.Supports(p.FeaturePeer) {
 					result[i].Node = &st.NodeDescriptor
 				}
@@ -175,19 +182,21 @@ func (d *MobileDirectory) HasOfflineNode() bool {
 	}
 	return false
 }
-// EnsureNode lazily seeds and probes a single target node on cold start
-// (e.g. background push inline approvals before GET /devices has run).
-func (d *MobileDirectory) EnsureNode(ctx context.Context, accounts Accounts, lan *lanclient.Client, id string) bool {
+
+// EnsureRegistered lazily registers a paired node in the directory without
+// blocking on Probe, so the subsequent Node.Open runs single-flight on-demand
+// probing and distinguishes offline paired hosts (503) from unknown ones (404).
+func (d *MobileDirectory) EnsureRegistered(accounts Accounts, lan *lanclient.Client, id string) *Node {
 	id = strings.TrimSpace(id)
 	if id == "" {
-		return false
+		return nil
 	}
-	if d.node(id) != nil {
-		return true
+	if existing := d.node(id); existing != nil {
+		return existing
 	}
 	peer, ok := accounts.DirectPeer(id)
 	if !ok {
-		return false
+		return nil
 	}
 	pCopy := peer
 	target := Target{
@@ -212,8 +221,7 @@ func (d *MobileDirectory) EnsureNode(ctx context.Context, accounts Accounts, lan
 		d.nodes[id] = n
 	}
 	d.mu.Unlock()
-	n.Probe(ctx)
-	return n.Status().Online
+	return n
 }
 
 func (d *MobileDirectory) node(id string) *Node {
@@ -230,6 +238,68 @@ func (d *MobileDirectory) Route(id string) string {
 		return ""
 	}
 	return n.Status().Route
+}
+
+// StatusOf returns the full diagnostic Status for a tracked node.
+func (d *MobileDirectory) StatusOf(id string) (Status, bool) {
+	n := d.node(id)
+	if n == nil {
+		return Status{}, false
+	}
+	return n.Status(), true
+}
+
+// ProbeOne forces an immediate probe of a single node (clearing its hysteresis
+// first) and returns the updated p.Device view.
+func (d *MobileDirectory) ProbeOne(ctx context.Context, accounts Accounts, lan *lanclient.Client, id string) (p.Device, bool) {
+	peer, ok := accounts.DirectPeer(id)
+	if !ok {
+		return p.Device{}, false
+	}
+	pCopy := peer
+	target := Target{
+		Info: p.Device{
+			Identity: pCopy.Membership.Hub,
+			SpaceID:  pCopy.Membership.SpaceID,
+			Name:     pCopy.HostName,
+			Platform: pCopy.HostPlatform,
+			Role:     p.Workstation,
+		},
+		LAN: &pCopy,
+	}
+	d.mu.Lock()
+	if d.nodes == nil {
+		d.nodes = map[string]*Node{}
+	}
+	n := d.nodes[id]
+	if n == nil {
+		n = New(target, lan)
+		n.onRouteChanged = d.OnRouteChanged
+		d.nodes[id] = n
+	} else {
+		n.Update(target)
+	}
+	d.mu.Unlock()
+	n.ResetRouteHysteresis()
+	n.Probe(ctx)
+	st := n.Status()
+	dev := target.Info
+	if st.NodeID != "" {
+		dev.Online = st.Online
+		dev.Name = st.Name
+		dev.Platform = st.Platform
+		dev.Route = st.Route
+		dev.RTT = st.RTT
+		dev.AccessMode = st.AccessMode
+		dev.CloudManaged = st.CloudManaged
+		dev.LastRoute = st.LastRoute
+		dev.DisconnectStage = st.DisconnectStage
+		dev.DisconnectReason = st.DisconnectReason
+		if st.Supports(p.FeaturePeer) {
+			dev.Node = &st.NodeDescriptor
+		}
+	}
+	return dev, true
 }
 
 func (d *MobileDirectory) Attachment(ctx context.Context, id, attachment string) ([]byte, string, error) {
@@ -615,11 +685,16 @@ func sanitizeUploadName(raw string) string {
 }
 
 func peerRequestTimeout(method, route string) time.Duration {
+	clean := route
+	if idx := strings.IndexByte(clean, '?'); idx >= 0 {
+		clean = clean[:idx]
+	}
+	if method == http.MethodGet && strings.HasPrefix(clean, "commands/") {
+		// Receipt reconciliation after an ambiguous POST failure must fail fast
+		// rather than stacking a second 25s timeout waterfall behind POST.
+		return 5 * time.Second
+	}
 	if method == http.MethodPost || method == http.MethodPut {
-		clean := route
-		if idx := strings.IndexByte(clean, '?'); idx >= 0 {
-			clean = clean[:idx]
-		}
 		if strings.HasSuffix(clean, "/attachments") ||
 			strings.HasSuffix(clean, "/file") ||
 			strings.HasSuffix(clean, "/avatars") ||
@@ -683,6 +758,107 @@ func (d *MobileDirectory) OpenStream(ctx context.Context, id, route string, head
 	return n.Open(ctx, http.MethodGet, route, nil, headers)
 }
 
+// NetworkChanged interrupts snapshot reads on obsolete sockets. Writes and
+// streams have their own delivery semantics and never use this context.
+func (d *MobileDirectory) NetworkChanged() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.cancelNetwork != nil {
+		d.cancelNetwork()
+	}
+	d.network, d.cancelNetwork = context.WithCancel(context.Background())
+}
+
+func (d *MobileDirectory) networkContext() context.Context {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.network == nil {
+		d.network, d.cancelNetwork = context.WithCancel(context.Background())
+	}
+	return d.network
+}
+
+// Keep the latest overview plus an 8-entry LRU of latest conversation pages per
+// paired node so switching chats over Relay revalidates with 304 Not Modified.
+// Cached bytes are immutable and never served offline or on an error.
+type mobileSnapshot struct {
+	route, grant, tag string
+	body              json.RawMessage
+}
+
+const (
+	maxSnapshotBytes      = 1 << 20
+	maxMobileHistorySlots = 8
+)
+
+type snapshotKind uint8
+
+const (
+	snapshotNone snapshotKind = iota
+	snapshotOverview
+	snapshotHistory
+)
+
+func classifySnapshotRoute(route string) snapshotKind {
+	path, query, _ := strings.Cut(route, "?")
+	if path == "overview" {
+		return snapshotOverview
+	}
+	parts := strings.Split(path, "/")
+	if (len(parts) == 2 && parts[0] == "chats") ||
+		(len(parts) == 3 && ((parts[0] == "agents" && parts[2] == "topics") || (parts[0] == "sessions" && parts[2] == "runs"))) {
+		if q, err := url.ParseQuery(query); err == nil && (q.Get("before") == "" || q.Get("before") == "0") {
+			return snapshotHistory
+		}
+	}
+	return snapshotNone
+}
+
+func (n *Node) getSnapshot(kind snapshotKind, route, grant string) (mobileSnapshot, bool) {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	if kind == snapshotOverview {
+		if n.mobileOverview.route == route && n.mobileOverview.grant == grant && n.mobileOverview.tag != "" {
+			return n.mobileOverview, true
+		}
+		return mobileSnapshot{}, false
+	}
+	if kind == snapshotHistory && n.mobileHistory != nil {
+		if s, ok := n.mobileHistory[route]; ok && s.grant == grant && s.tag != "" {
+			return s, true
+		}
+	}
+	return mobileSnapshot{}, false
+}
+
+func (n *Node) putSnapshot(kind snapshotKind, snap mobileSnapshot) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if kind == snapshotOverview {
+		n.mobileOverview = snap
+		return
+	}
+	if kind != snapshotHistory {
+		return
+	}
+	if n.mobileHistory == nil {
+		n.mobileHistory = make(map[string]mobileSnapshot, maxMobileHistorySlots)
+	}
+	n.mobileHistory[snap.route] = snap
+	filtered := n.mobileHistoryLRU[:0]
+	for _, k := range n.mobileHistoryLRU {
+		if k != snap.route {
+			filtered = append(filtered, k)
+		}
+	}
+	n.mobileHistoryLRU = append(filtered, snap.route)
+	for len(n.mobileHistoryLRU) > maxMobileHistorySlots {
+		evict := n.mobileHistoryLRU[0]
+		n.mobileHistoryLRU = n.mobileHistoryLRU[1:]
+		delete(n.mobileHistory, evict)
+	}
+}
+
 func (d *MobileDirectory) Request(ctx context.Context, space, method, path, body string) (json.RawMessage, string, bool, error) {
 	suffix, ok := strings.CutPrefix(path, "/api/nodes/")
 	if !ok && space != "" {
@@ -708,6 +884,26 @@ func (d *MobileDirectory) Request(ctx context.Context, space, method, path, body
 	}
 	payload := []byte(body)
 	var headers http.Header
+	ctx, cancel := context.WithTimeout(ctx, peerRequestTimeout(method, route))
+	defer cancel()
+	if method == http.MethodGet && body == "" {
+		snapKind := classifySnapshotRoute(route)
+		network := d.networkContext()
+		attempt, stop := context.WithCancel(ctx)
+		detach := context.AfterFunc(network, stop)
+		raw, source, err := d.requestJSON(attempt, n, method, route, nil, nil, snapKind)
+		detach()
+		stop()
+		// A path change can strand any idempotent GET on an obsolete socket,
+		// and a truncated body arrives after Open has already returned success.
+		// Share one recovery attempt within the original deadline.
+		pathChanged := errors.Is(err, context.Canceled) && network.Err() != nil
+		truncated := (errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF)) && n.Status().Route == "relay"
+		if (pathChanged || truncated) && ctx.Err() == nil && d.node(id) == n {
+			raw, source, err = d.requestJSON(ctx, n, method, route, nil, nil, snapKind)
+		}
+		return raw, source, true, err
+	}
 	if isPeerAttachmentUploadRoute(method, route) {
 		var err error
 		payload, headers, err = encodePeerAttachmentUpload(body)
@@ -715,13 +911,32 @@ func (d *MobileDirectory) Request(ctx context.Context, space, method, path, body
 			return nil, "", true, err
 		}
 	}
-	ctx, cancel := context.WithTimeout(ctx, peerRequestTimeout(method, route))
-	defer cancel()
+	raw, source, err := d.requestJSON(ctx, n, method, route, payload, headers, snapshotNone)
+	return raw, source, true, err
+}
+
+func (d *MobileDirectory) requestJSON(ctx context.Context, n *Node, method, route string, payload []byte, headers http.Header, snapKind snapshotKind) (json.RawMessage, string, error) {
+	var previous mobileSnapshot
+	var grant string
+	if snapKind != snapshotNone && n.Status().Route == "relay" {
+		grant = n.DirectGrant()
+		headers = make(http.Header)
+		headers.Set(p.HeaderRevalidate, "1")
+		if cached, ok := n.getSnapshot(snapKind, route, grant); ok {
+			previous = cached
+			headers.Set("If-None-Match", previous.tag)
+		}
+	}
 	resp, err := n.Open(ctx, method, "/"+route, payload, headers)
 	if err != nil {
-		return nil, "", true, err
+		return nil, "", err
 	}
 	defer resp.Body.Close()
+	source := resp.Header.Get("X-Lever-Source")
+	if resp.StatusCode == http.StatusNotModified && previous.tag != "" &&
+		resp.Header.Get("ETag") == previous.tag && n.DirectGrant() == grant && resp.Header.Get(p.HeaderRevoked) != "1" {
+		return bytes.Clone(previous.body), source, nil
+	}
 	if resp.StatusCode != http.StatusOK {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		revoked := resp.Header.Get(p.HeaderRevoked) == "1"
@@ -730,10 +945,12 @@ func (d *MobileDirectory) Request(ctx context.Context, space, method, path, body
 				d.OnRevoked(peer)
 			}
 		}
-		return nil, "", true, &p.HTTPError{Status: resp.StatusCode, Message: strings.TrimSpace(string(b)), Revoked: revoked}
+		return nil, "", &p.HTTPError{Status: resp.StatusCode, Message: strings.TrimSpace(string(b)), Revoked: revoked}
 	}
-	source := resp.Header.Get("X-Lever-Source")
 	var raw json.RawMessage
 	err = json.NewDecoder(resp.Body).Decode(&raw)
-	return raw, source, true, err
+	if tag := resp.Header.Get("ETag"); err == nil && snapKind != snapshotNone && grant != "" && tag != "" && len(raw) <= maxSnapshotBytes && grant == n.DirectGrant() {
+		n.putSnapshot(snapKind, mobileSnapshot{route: route, grant: grant, tag: tag, body: bytes.Clone(raw)})
+	}
+	return raw, source, err
 }

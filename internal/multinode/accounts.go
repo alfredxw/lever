@@ -124,6 +124,31 @@ func (a Accounts) DirectIDs() []string {
 	return ids
 }
 
+// CloudIDs returns host IDs synced through Lever Cloud.
+func (a Accounts) CloudIDs() []string {
+	peers := a.direct()
+	ids := make([]string, 0, len(peers))
+	for _, st := range peers {
+		if strings.TrimSpace(st.CloudAccountID) != "" {
+			ids = append(ids, st.Membership.Hub.ID)
+		}
+	}
+	return ids
+}
+
+// LANOnlyIDs returns direct peers that are NOT managed by Lever Cloud and NOT
+// explicitly bound to a relay:// address.
+func (a Accounts) LANOnlyIDs() []string {
+	peers := a.direct()
+	ids := make([]string, 0, len(peers))
+	for _, st := range peers {
+		if strings.TrimSpace(st.CloudAccountID) == "" && !p.IsRelayAddr(st.LANAddr) {
+			ids = append(ids, st.Membership.Hub.ID)
+		}
+	}
+	return ids
+}
+
 func (a Accounts) DirectPeer(hostID string) (p.ClientState, bool) {
 	if hostID == "" {
 		return p.ClientState{}, false

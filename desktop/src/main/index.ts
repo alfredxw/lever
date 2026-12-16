@@ -3,6 +3,7 @@ import {
   BrowserWindow,
   dialog,
   nativeImage,
+  powerMonitor,
   type WebContents,
 } from "electron";
 import {
@@ -159,7 +160,55 @@ let trayService: TrayService | null = null;
 let updatesService: UpdatesService | null = null;
 let pendingSecondInstance = false;
 let appQuitting = false;
+let lastSystemResumeNotifyAt = 0;
+let unregisterPowerListeners: (() => void) | null = null;
 const browserService = new BrowserService();
+
+function extractPairToken(pairUrl: string): string {
+  try {
+    const hash = new URL(pairUrl).hash.replace(/^#/, "");
+    return new URLSearchParams(hash).get("token")?.trim() ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function backendAuthHeaders(current: AttachedBackend): Record<string, string> {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    "X-Lever-Surface": "desktop",
+  };
+  const token = extractPairToken(current.pairUrl);
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  return headers;
+}
+
+function notifyBackendSystemResume(trigger: string): void {
+  const current = backend;
+  if (!current?.url || appQuitting) return;
+  const now = Date.now();
+  // Coalesce back-to-back resume + unlock-screen events into one backend wake.
+  if (now - lastSystemResumeNotifyAt < 3_000) return;
+  lastSystemResumeNotifyAt = now;
+  const endpoint = `${new URL(current.url).origin}/api/remote`;
+  writeLog(`notifying backend of OS ${trigger}`);
+  void fetch(endpoint, {
+    method: "POST",
+    headers: backendAuthHeaders(current),
+    body: JSON.stringify({ action: "system_resume" }),
+    signal: AbortSignal.timeout(5_000),
+  })
+    .then((res) => {
+      if (!res.ok) {
+        writeLog(`backend system_resume (${trigger}) failed: HTTP ${res.status}`);
+      }
+    })
+    .catch((err) => {
+      writeLog(`backend system_resume (${trigger}) failed: ${String(err)}`);
+    });
+}
 
 function writeLog(message: string): void {
   const line = `${new Date().toISOString()} ${message}\n`;
@@ -272,6 +321,8 @@ app.on("will-quit", () => {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
   }
+  unregisterPowerListeners?.();
+  unregisterPowerListeners = null;
   browserService.reset();
   updatesService?.stop();
   trayService?.stop();
@@ -513,13 +564,13 @@ async function boot(): Promise<void> {
       try {
         const res = await fetch(endpoint, {
           method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "X-Lever-Surface": "desktop",
-          },
+          headers: backendAuthHeaders(current),
           body: JSON.stringify({ allow, answers: {} }),
           signal: AbortSignal.timeout(8_000),
         });
+        if (!res.ok) {
+          writeLog(`inline notification answer failed: HTTP ${res.status}`);
+        }
         return res.ok;
       } catch (err) {
         writeLog(`inline notification answer failed: ${String(err)}`);
@@ -626,6 +677,15 @@ async function boot(): Promise<void> {
 
   tray.start();
   updates.start();
+
+  const onPowerResume = () => notifyBackendSystemResume("resume");
+  const onScreenUnlock = () => notifyBackendSystemResume("unlock-screen");
+  powerMonitor.on("resume", onPowerResume);
+  powerMonitor.on("unlock-screen", onScreenUnlock);
+  unregisterPowerListeners = () => {
+    powerMonitor.off("resume", onPowerResume);
+    powerMonitor.off("unlock-screen", onScreenUnlock);
+  };
 
   if (process.platform === "win32" && !app.isPackaged && flags.devOrigin) {
     listenForWindowsDevQuit(dataDir);

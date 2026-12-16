@@ -97,12 +97,10 @@ func WritePreamble(w io.Writer, p StreamPreamble) error {
 	if len(raw) > maxPreambleBytes {
 		return fmt.Errorf("stream preamble exceeds %d bytes", maxPreambleBytes)
 	}
-	var hdr [2]byte
-	binary.BigEndian.PutUint16(hdr[:], uint16(len(raw)))
-	if _, err := w.Write(hdr[:]); err != nil {
-		return err
-	}
-	_, err = w.Write(raw)
+	frame := make([]byte, 2+len(raw))
+	binary.BigEndian.PutUint16(frame[:2], uint16(len(raw)))
+	copy(frame[2:], raw)
+	_, err = w.Write(frame)
 	return err
 }
 

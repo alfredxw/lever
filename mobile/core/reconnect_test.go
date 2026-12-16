@@ -1,11 +1,13 @@
 package main
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"math/big"
 	"net"
 	"net/http"
@@ -20,6 +22,10 @@ import (
 )
 
 func startTestDirectHost(t *testing.T, hostID, name string, priv ed25519.PrivateKey) (string, func()) {
+	return startTestPeer(t, hostID, name, priv, http.NotFoundHandler())
+}
+
+func startTestPeer(t *testing.T, hostID, name string, priv ed25519.PrivateKey, peer http.Handler) (string, func()) {
 	t.Helper()
 	pub := priv.Public().(ed25519.PublicKey)
 	sn, _ := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
@@ -48,10 +54,11 @@ func startTestDirectHost(t *testing.T, hostID, name string, priv ed25519.Private
 				Platform: "darwin",
 				Role:     p.Workstation,
 				Online:   true,
+				Node:     &p.NodeDescriptor{NodeID: hostID, PublicKey: pub, ProtocolVersion: p.Version, MinCompatibleProtocol: p.Version, Features: []string{p.FeaturePeer}},
 			})
 			return
 		}
-		http.NotFound(w, r)
+		peer.ServeHTTP(w, r)
 	})}
 	go srv.Serve(tls.NewListener(l, &tls.Config{
 		MinVersion:   tls.VersionTLS13,
@@ -267,5 +274,225 @@ func TestCloudPushLifecycleWithZeroSyncedHosts(t *testing.T) {
 	}
 	if deleteCalls.Load() != 1 || c.pushPreference().Token != "" {
 		t.Fatalf("expected 1 Cloud push delete and cleared token, got calls=%d tok=%q", deleteCalls.Load(), c.pushPreference().Token)
+	}
+}
+
+func mobileRelayState() (p.ClientState, ed25519.PrivateKey) {
+	host := p.NewID()
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	ctrlPub, ctrlPriv, _ := ed25519.GenerateKey(rand.Reader)
+	id := p.Identity{ID: host, PublicKey: pub}
+	ctrl := p.Identity{ID: p.NewID(), PublicKey: ctrlPub}
+	st := p.ClientState{
+		Direct: true, LANAddr: p.RelayAddrPrefix + host, Key: ctrlPriv,
+		Membership:  p.Membership{Hub: id, SpaceID: host, DeviceID: ctrl.ID, UserID: "local", Role: p.Controller},
+		DirectGrant: p.IssueGrant(p.Grant{HubID: host, SpaceID: host, UserID: "local", Controller: ctrl, Host: id, Policy: 1, Expires: time.Now().Add(time.Hour).Unix()}, priv),
+	}
+	return st, priv
+}
+
+func TestForegroundPreservesWarmRelayUntilManualReconnect(t *testing.T) {
+	c := newCore()
+	st, priv := mobileRelayState()
+	host := st.Membership.Hub.ID
+	addr, stop := startTestDirectHost(t, host, "Mac", priv)
+	defer stop()
+	var dials atomic.Int32
+	c.lan.SetLANAvailable(false)
+	c.lan.DialCustom = func(ctx context.Context, _, _ string) (net.Conn, error) {
+		dials.Add(1)
+		return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+	}
+	probe := func(want int32) {
+		t.Helper()
+		if _, err := c.lan.ProbeHost(t.Context(), st, host); err != nil {
+			t.Fatal(err)
+		}
+		if got := dials.Load(); got != want {
+			t.Fatalf("expected %d dials, got %d", want, got)
+		}
+	}
+	probe(1)
+	c.prepareReconnect(false)
+	probe(1)
+	c.prepareReconnect(true)
+	probe(2)
+}
+
+func TestColdStartOpensPairedChatBeforeDeviceList(t *testing.T) {
+	c := newCore()
+	st, priv := mobileRelayState()
+	host := st.Membership.Hub.ID
+	addr, stop := startTestPeer(t, host, "Mac", priv, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/peer/v1/chats/active" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte(`{"chat":"active"}`))
+	}))
+	defer stop()
+	c.lan.SetLANAvailable(false)
+	c.lan.DialCustom = func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+	}
+	accounts := multinode.Accounts{ClientState: st}
+	raw, err := json.Marshal(accounts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.secretSet(accountKey, raw); err != nil {
+		t.Fatal(err)
+	}
+	path := accounts.SpacePath() + "/nodes/" + host + "/chats/active?before=0"
+	got, _, err := c.request(0, http.MethodGet, path, "")
+	if err != nil || string(got) != `{"chat":"active"}` {
+		t.Fatalf("opening paired chat without /devices: body %s, err %v", got, err)
+	}
+}
+
+func TestColdStartWritesMediaAndOffline503BeforeDeviceList(t *testing.T) {
+	// 1. Online paired host: POST /messages and FetchBinary (media) work on cold
+	// start before GET /devices has ever populated MobileDirectory.
+	c := newCore()
+	st, priv := mobileRelayState()
+	host := st.Membership.Hub.ID
+	addr, stop := startTestPeer(t, host, "Mac", priv, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/peer/v1/messages":
+			_, _ = w.Write([]byte(`{"id":"cmd-1","status":"accepted"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/peer/v1/attachments/att-1":
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write([]byte("PNGDATA"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer stop()
+	c.lan.SetLANAvailable(false)
+	c.lan.DialCustom = func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+	}
+	accounts := multinode.Accounts{ClientState: st}
+	raw, err := json.Marshal(accounts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.secretSet(accountKey, raw); err != nil {
+		t.Fatal(err)
+	}
+	msgPath := accounts.SpacePath() + "/nodes/" + host + "/messages"
+	got, _, err := c.request(0, http.MethodPost, msgPath, `{"text":"hi"}`)
+	if err != nil || string(got) != `{"id":"cmd-1","status":"accepted"}` {
+		t.Fatalf("cold-start POST /messages without /devices: body %s, err %v", got, err)
+	}
+	// Fresh core with empty directory for cold-start media fetch.
+	cMedia := newCore()
+	cMedia.lan.SetLANAvailable(false)
+	cMedia.lan.DialCustom = c.lan.DialCustom
+	if err := cMedia.secretSet(accountKey, raw); err != nil {
+		t.Fatal(err)
+	}
+	bin, mime, err := cMedia.media(0, "/api/nodes/"+host+"/attachments/att-1")
+	if err != nil || string(bin) != "PNGDATA" || mime != "image/png" {
+		t.Fatalf("cold-start media without /devices: data=%q mime=%q err=%v", bin, mime, err)
+	}
+
+	// 2. Offline paired host: cold-start POST must return 503 (never local 404 "unknown device"),
+	// while an actually unpaired host ID still returns 404 "unknown device".
+	cOffline := newCore()
+	cOffline.lan.SetLANAvailable(false)
+	cOffline.lan.DialCustom = func(_ context.Context, _, _ string) (net.Conn, error) {
+		return nil, errors.New("host offline")
+	}
+	if err := cOffline.secretSet(accountKey, raw); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = cOffline.request(0, http.MethodPost, msgPath, `{"text":"offline"}`)
+	var he *p.HTTPError
+	if !errors.As(err, &he) || he.Status != http.StatusServiceUnavailable {
+		t.Fatalf("cold-start POST to offline paired host: got err=%v, want 503", err)
+	}
+	_, _, err = cOffline.request(0, http.MethodPost, accounts.SpacePath()+"/nodes/unpaired-id/messages", `{"text":"nope"}`)
+	he = nil
+	if !errors.As(err, &he) || he.Status != http.StatusNotFound {
+		t.Fatalf("POST to unpaired host: got err=%v, want 404", err)
+	}
+}
+
+func TestRelaySnapshotRecoversTruncatedResponse(t *testing.T) {
+	for _, recoverable := range []bool{true, false} {
+		c := newCore()
+		st, priv := mobileRelayState()
+		host := st.Membership.Hub.ID
+		var attempts atomic.Int32
+		addr, stop := startTestPeer(t, host, "Mac", priv, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if attempts.Add(1) == 1 || !recoverable {
+				w.Header().Set("Content-Length", "1000")
+				_, _ = w.Write([]byte(`{"partial":`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"fresh":true}`))
+		}))
+		c.lan.SetLANAvailable(false)
+		c.lan.DialCustom = func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+		}
+		c.directory.Refresh(t.Context(), multinode.Accounts{ClientState: st}, &c.lan)
+		got, _, _, err := c.directory.Request(t.Context(), "", http.MethodGet, "/api/nodes/"+host+"/chats/active?before=0", "")
+		stop()
+		if attempts.Load() != 2 || (recoverable && (err != nil || string(got) != `{"fresh":true}`)) || (!recoverable && (err == nil || got != nil)) {
+			t.Errorf("recoverable=%t attempts=%d body=%s err=%v", recoverable, attempts.Load(), got, err)
+		}
+	}
+}
+
+func TestMobileSnapshotNetworkTransition(t *testing.T) {
+	c := newCore()
+	st, priv := mobileRelayState()
+	host := st.Membership.Hub.ID
+	started := make(chan struct{})
+	var attempts atomic.Int32
+	addr, stop := startTestPeer(t, host, "Mac", priv, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if attempts.Add(1) == 1 {
+			close(started)
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(2 * time.Second):
+				_, _ = w.Write([]byte(`{"old":true}`))
+				return
+			}
+		}
+		_, _ = w.Write([]byte(`{"fresh":true}`))
+	}))
+	defer stop()
+	c.lan.SetLANAvailable(false)
+	c.lan.DialCustom = func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+	}
+	accounts := multinode.Accounts{ClientState: st}
+	c.directory.Refresh(t.Context(), accounts, &c.lan)
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	done := make(chan string, 1)
+	go func() {
+		raw, _, _, err := c.directory.Request(ctx, "", http.MethodGet, "/api/nodes/"+host+"/overview?progress=1", "")
+		if err != nil {
+			done <- err.Error()
+			return
+		}
+		done <- string(raw)
+	}()
+	select {
+	case <-started:
+	case result := <-done:
+		t.Fatalf("did not read: %s", result)
+	}
+	start := time.Now()
+	c.networkChanged()
+	got := <-done
+	t.Logf("after path change: %v, %s", time.Since(start), got)
+	if got != `{"fresh":true}` || attempts.Load() != 2 {
+		t.Fatal("did not recover on new path")
 	}
 }

@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -55,9 +56,12 @@ func run(args []string) error {
 
 	// TLS modes
 	domain := fs.String("tls-domain", strings.TrimSpace(os.Getenv("LEVER_RELAY_ACME_DOMAIN")), "ACME TLS-ALPN-01 domain for automatic HTTPS & QUIC")
-	tlsCert := fs.String("tls-cert", strings.TrimSpace(os.Getenv("LEVER_RELAY_TLS_CERT")), "static TLS certificate PEM file")
-	tlsKey := fs.String("tls-key", strings.TrimSpace(os.Getenv("LEVER_RELAY_TLS_KEY")), "static TLS private key PEM file")
+	tlsCert := fs.String("tls-cert", strings.TrimSpace(os.Getenv("LEVER_RELAY_TLS_CERT")), "static TLS certificate PEM file (auto-reloads on change)")
+	tlsKey := fs.String("tls-key", strings.TrimSpace(os.Getenv("LEVER_RELAY_TLS_KEY")), "static TLS private key PEM file (auto-reloads on change)")
 	tlsSelfSigned := fs.Bool("tls-self-signed", parseEnvBool("LEVER_RELAY_TLS_SELF_SIGNED"), "serve HTTPS & QUIC with a persistent self-signed ECDSA cert and SPKI pin")
+	quicListen := fs.String("quic-listen", strings.TrimSpace(os.Getenv("LEVER_RELAY_QUIC_LISTEN")), "optional separate UDP bind address for QUIC (e.g. :8443 when TCP runs behind a reverse proxy)")
+	quicTLSCert := fs.String("quic-tls-cert", strings.TrimSpace(os.Getenv("LEVER_RELAY_QUIC_TLS_CERT")), "TLS certificate PEM file for standalone QUIC listener (auto-reloads on change)")
+	quicTLSKey := fs.String("quic-tls-key", strings.TrimSpace(os.Getenv("LEVER_RELAY_QUIC_TLS_KEY")), "TLS private key PEM file for standalone QUIC listener (auto-reloads on change)")
 
 	// Cloud mode settings
 	relayID := fs.String("id", strings.TrimSpace(os.Getenv("LEVER_RELAY_ID")), "relay node identifier (e.g. tokyo-1)")
@@ -111,6 +115,9 @@ func run(args []string) error {
 
 	if (*tlsCert == "") != (*tlsKey == "") {
 		return errors.New("both --tls-cert and --tls-key are required")
+	}
+	if (*quicTLSCert == "") != (*quicTLSKey == "") {
+		return errors.New("both --quic-tls-cert and --quic-tls-key are required")
 	}
 	tlsModes := 0
 	if *domain != "" {
@@ -197,17 +204,22 @@ func run(args []string) error {
 	server := &http.Server{
 		Addr:              *listen,
 		Handler:           handler,
-		ReadHeaderTimeout: 5 * time.Second,
+		ReadHeaderTimeout: 15 * time.Second,
 		IdleTimeout:       90 * time.Second,
 		MaxHeaderBytes:    32 << 10,
+	}
+
+	quicAddr := *listen
+	if *quicListen != "" {
+		quicAddr = *quicListen
 	}
 
 	ended := make(chan error, 1)
 	go func() {
 		startQUIC := func(cfg *tls.Config) {
 			go func() {
-				if err := r.ServeQUIC(ctx, *listen, cfg); err != nil {
-					slog.Warn("QUIC relay listener stopped", "addr", *listen, "error", err)
+				if err := r.ServeQUIC(ctx, quicAddr, cfg); err != nil {
+					slog.Warn("QUIC relay listener stopped", "addr", quicAddr, "error", err)
 				}
 			}()
 		}
@@ -226,16 +238,23 @@ func run(args []string) error {
 			startQUIC(&tls.Config{MinVersion: tls.VersionTLS13, GetCertificate: manager.GetCertificate})
 			ended <- server.ListenAndServeTLS("", "")
 		case *tlsCert != "":
-			server.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12, NextProtos: []string{"h2", "http/1.1"}}
-			if cert, err := tls.LoadX509KeyPair(*tlsCert, *tlsKey); err == nil {
-				startQUIC(&tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}})
+			reloader := newCertReloader(*tlsCert, *tlsKey)
+			server.TLSConfig = &tls.Config{
+				MinVersion:     tls.VersionTLS12,
+				GetCertificate: reloader.GetCertificate,
+				NextProtos:     []string{"h2", "http/1.1"},
 			}
-			ended <- server.ListenAndServeTLS(*tlsCert, *tlsKey)
+			startQUIC(&tls.Config{MinVersion: tls.VersionTLS13, GetCertificate: reloader.GetCertificate})
+			ended <- server.ListenAndServeTLS("", "")
 		case *tlsSelfSigned:
 			server.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: selfSignedGetCert, NextProtos: []string{"h2", "http/1.1"}}
 			startQUIC(&tls.Config{MinVersion: tls.VersionTLS13, GetCertificate: selfSignedGetCert})
 			ended <- server.ListenAndServeTLS("", "")
 		default:
+			if *quicTLSCert != "" {
+				reloader := newCertReloader(*quicTLSCert, *quicTLSKey)
+				startQUIC(&tls.Config{MinVersion: tls.VersionTLS13, GetCertificate: reloader.GetCertificate})
+			}
 			ended <- server.ListenAndServe()
 		}
 	}()
@@ -399,6 +418,75 @@ func envInt(key string, fallback int) int {
 		return fallback
 	}
 	return n
+}
+
+// certReloader dynamically loads and caches a PEM certificate/key pair,
+// checking file mtimes periodically so certs managed by an external reverse
+// proxy (e.g. Caddy) reload automatically with zero downtime.
+type certReloader struct {
+	certPath      string
+	keyPath       string
+	checkInterval time.Duration
+
+	mu          sync.Mutex
+	cert        *tls.Certificate
+	certModTime time.Time
+	keyModTime  time.Time
+	lastCheck   time.Time
+}
+
+func newCertReloader(certPath, keyPath string) *certReloader {
+	r := &certReloader{
+		certPath:      certPath,
+		keyPath:       keyPath,
+		checkInterval: 10 * time.Second,
+	}
+	// Best-effort eager load; if the external proxy hasn't finished initial ACME
+	// issuance yet, GetCertificate will load it cleanly on the first handshake.
+	_, _ = r.loadLocked()
+	return r
+}
+
+func (r *certReloader) GetCertificate(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.cert != nil && time.Since(r.lastCheck) < r.checkInterval {
+		return r.cert, nil
+	}
+	return r.loadLocked()
+}
+
+func (r *certReloader) loadLocked() (*tls.Certificate, error) {
+	r.lastCheck = time.Now()
+	certInfo, err := os.Stat(r.certPath)
+	if err != nil {
+		if r.cert != nil {
+			return r.cert, nil
+		}
+		return nil, fmt.Errorf("stat tls cert %s: %w", r.certPath, err)
+	}
+	keyInfo, err := os.Stat(r.keyPath)
+	if err != nil {
+		if r.cert != nil {
+			return r.cert, nil
+		}
+		return nil, fmt.Errorf("stat tls key %s: %w", r.keyPath, err)
+	}
+	if r.cert != nil && certInfo.ModTime().Equal(r.certModTime) && keyInfo.ModTime().Equal(r.keyModTime) {
+		return r.cert, nil
+	}
+	pair, err := tls.LoadX509KeyPair(r.certPath, r.keyPath)
+	if err != nil {
+		if r.cert != nil {
+			slog.Warn("TLS cert reload failed; keeping previous certificate", "cert", r.certPath, "error", err)
+			return r.cert, nil
+		}
+		return nil, fmt.Errorf("load tls keypair: %w", err)
+	}
+	r.cert = &pair
+	r.certModTime = certInfo.ModTime()
+	r.keyModTime = keyInfo.ModTime()
+	return r.cert, nil
 }
 
 func wrapStaticWebWorkbench(relayHandler http.Handler, dir string) http.Handler {

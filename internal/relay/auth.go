@@ -26,6 +26,7 @@ type TicketClaims struct {
 	Protocol     string `json:"proto,omitempty"` // "mtls-v1" | "web-e2ee-v1"
 	Plan         string `json:"plan"`
 	MaxBytes     int64  `json:"maxBytes,omitempty"`
+	Reusable     bool   `json:"reuse,omitempty"`
 	IssuedAt     int64  `json:"iat"`
 	ExpiresAt    int64  `json:"exp"`
 	JWTID        string `json:"jti"`
@@ -341,6 +342,7 @@ type authPrincipal struct {
 	Action       string
 	Plan         string
 	MaxBytes     int64
+	Reusable     bool
 	JWTID        string
 	ExpiresAt    time.Time
 }
@@ -445,6 +447,11 @@ func (r *Relay) authenticate(ctx context.Context, action, token, deviceID, targe
 	if !validDeviceID(claims.Subject) {
 		return authPrincipal{}, http.StatusBadRequest, errors.New("invalid ticket subject")
 	}
+	if r.isRevoked(claims.AccountID, claims.Subject, claims.IssuedAt) ||
+		(action == ActionConnect && r.isRevoked(claims.AccountID, claims.TargetHostID, claims.IssuedAt)) {
+		r.metrics.rejectedAuth.Add(1)
+		return authPrincipal{}, http.StatusUnauthorized, errors.New("device or account has been revoked")
+	}
 	if action == ActionConnect {
 		if !validDeviceID(claims.TargetHostID) {
 			return authPrincipal{}, http.StatusBadRequest, errors.New("ticket missing valid target host")
@@ -455,7 +462,7 @@ func (r *Relay) authenticate(ctx context.Context, action, token, deviceID, targe
 		if !validProtocol(claims.Protocol) {
 			return authPrincipal{}, http.StatusBadRequest, errors.New("unsupported ticket protocol")
 		}
-		if checkUsed && r.jti.isUsed(claims.JWTID, now.Unix()) {
+		if checkUsed && !claims.Reusable && r.jti.isUsed(claims.JWTID, now.Unix()) {
 			r.metrics.rejectedAuth.Add(1)
 			return authPrincipal{}, http.StatusUnauthorized, errors.New("ticket already used")
 		}
@@ -468,6 +475,7 @@ func (r *Relay) authenticate(ctx context.Context, action, token, deviceID, targe
 		Action:       claims.Action,
 		Plan:         claims.Plan,
 		MaxBytes:     claims.MaxBytes,
+		Reusable:     claims.Reusable,
 		JWTID:        claims.JWTID,
 		ExpiresAt:    time.Unix(claims.ExpiresAt, 0).UTC(),
 	}, http.StatusOK, nil
@@ -475,9 +483,10 @@ func (r *Relay) authenticate(ctx context.Context, action, token, deviceID, targe
 
 // consumeConnectTicket atomically marks a single-use cloud connect ticket as
 // spent once the target host has been confirmed online, so a 503 offline reply
-// never burns the caller's ticket.
+// never burns the caller's ticket. Reusable Connect Leases skip single-use burn
+// (end-to-end replay protection is enforced by the inner mtls-v1 / web-e2ee-v2 handshake).
 func (r *Relay) consumeConnectTicket(p authPrincipal) error {
-	if r.cfg.Mode != ModeCloud || p.Action != ActionConnect {
+	if r.cfg.Mode != ModeCloud || p.Action != ActionConnect || p.Reusable {
 		return nil
 	}
 	if !r.jti.consume(p.JWTID, p.ExpiresAt.Unix(), time.Now().UTC().Unix()) {

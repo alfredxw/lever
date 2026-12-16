@@ -178,8 +178,9 @@ func New(cfg Config) (*Broker, error) {
 	}
 	b.wsHandler = centrifuge.NewWebsocketHandler(node, centrifuge.WebsocketConfig{
 		CheckOrigin:        checkOrigin,
-		WriteTimeout:       5 * time.Second,
+		WriteTimeout:       12 * time.Second,
 		UseWriteBufferPool: true,
+		Compression:        true,
 		MessageSizeLimit:   256 << 10,
 	})
 	return b, nil

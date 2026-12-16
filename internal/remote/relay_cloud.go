@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
@@ -103,6 +104,8 @@ type CloudStatus struct {
 	CustomRelayURL   string                     `json:"customRelayUrl,omitempty"`
 	RelayTLSPin      string                     `json:"relayTlsPin,omitempty"`
 	Error            string                     `json:"error,omitempty"`
+	SessionExpired   bool                       `json:"sessionExpired,omitempty"`
+	Cached           bool                       `json:"cached,omitempty"`
 	PolicyVersion    int64                      `json:"policyVersion,omitempty"`
 	FreshPrimaryAuth bool                       `json:"freshPrimaryAuth"`
 	Ephemeral        bool                       `json:"ephemeral,omitempty"`
@@ -155,9 +158,11 @@ type DropboxEnvelope struct {
 }
 
 type relayCloudManager struct {
-	host       *Host
-	wakeCh     chan struct{}
-	httpClient *http.Client
+	host           *Host
+	wakeCh         chan struct{}
+	reconnectCh    chan struct{}
+	presencePushCh chan struct{}
+	httpClient     *http.Client
 
 	cloudCfgMu    sync.Mutex
 	cloudCliMu    sync.Mutex
@@ -165,22 +170,41 @@ type relayCloudManager struct {
 	cloudCliBase  string
 	cloudCliDevID string
 
+	activeConnMu           sync.Mutex
+	activeCloudCancel      context.CancelFunc
+	activeStandaloneCancel context.CancelFunc
+	lastNetReconnectAt     time.Time
+
+	leaseMu       sync.Mutex
+	hostLease     cloudclient.HostTicket
+	hostLeaseKey  string
+	connectLeases map[string]cloudclient.ConnectTicket
+
 	mu               sync.RWMutex
 	standaloneOnline bool
 	standaloneTrans  string
 	standaloneErr    string
 
-	cloudOnline        bool
-	cloudDraining      bool
-	cloudDeviceName    string
-	cloudTrans         string
-	cloudRelayID       string
-	cloudRelayEndpoint string
-	cloudErr           string
-	verifiedDevices    map[string]cloudclient.Device
-	cloudHostIDs       map[string]bool
-	lastEntitlements   *cloudclient.Entitlements
-	activeInvites      map[string]activeCloudInvite
+	cloudOnline          bool
+	cloudSessionExpired  bool
+	cloudDraining        bool
+	cloudDeviceName      string
+	cloudTrans           string
+	cloudRelayID         string
+	cloudRelayEndpoint   string
+	cloudErr             string
+	verifiedDevices      map[string]cloudclient.Device
+	cloudHostIDs         map[string]bool
+	lastEntitlements     *cloudclient.Entitlements
+	lastDevices          []CloudDeviceView
+	lastIdentities       []cloudclient.AuthIdentity
+	lastSessions         []cloudclient.SessionInfo
+	lastFreshPrimaryAuth bool
+	lastEphemeral        bool
+	lastProviders        *cloudclient.AuthProvidersResult
+	lastProvidersURL     string
+	lastProvidersAt      time.Time
+	activeInvites        map[string]activeCloudInvite
 }
 
 type activeCloudInvite struct {
@@ -220,7 +244,10 @@ func newRelayCloudManager(h *Host) *relayCloudManager {
 	return &relayCloudManager{
 		host:            h,
 		wakeCh:          make(chan struct{}, 1),
-		httpClient:      &http.Client{Timeout: 15 * time.Second},
+		reconnectCh:     make(chan struct{}, 1),
+		presencePushCh:  make(chan struct{}, 1),
+		httpClient:      cloudclient.DefaultHTTPClient(),
+		connectLeases:   map[string]cloudclient.ConnectTicket{},
 		verifiedDevices: map[string]cloudclient.Device{},
 		cloudHostIDs:    map[string]bool{},
 		activeInvites:   map[string]activeCloudInvite{},
@@ -232,6 +259,126 @@ func (m *relayCloudManager) wake() {
 	case m.wakeCh <- struct{}{}:
 	default:
 	}
+}
+
+func (m *relayCloudManager) pushPresenceNow() {
+	select {
+	case m.presencePushCh <- struct{}{}:
+	default:
+	}
+}
+
+// ForceReconnect immediately aborts any stuck tunnel, clears cached transport
+// hints/leases as needed, interrupts reconnect backoff, and wakes both loops.
+func (m *relayCloudManager) ForceReconnect() {
+	relay.ResetTransportHints()
+	cloudclient.ResetIdleConnections()
+	m.host.lanClient.ResetIdle()
+	m.activeConnMu.Lock()
+	cCancel := m.activeCloudCancel
+	sCancel := m.activeStandaloneCancel
+	m.activeConnMu.Unlock()
+	if cCancel != nil {
+		cCancel()
+	}
+	if sCancel != nil {
+		sCancel()
+	}
+	select {
+	case m.reconnectCh <- struct{}{}:
+	default:
+	}
+	m.wake()
+}
+
+// OnNetworkChanged responds to local Wi-Fi / IP transitions by clearing QUIC
+// hints, recycling stale control-plane sockets, pushing updated LAN hints, and
+// proactively re-establishing tunnels (debounced) so half-open sockets after an
+// interface handoff recover in ~1-2s instead of waiting 30-55s for idle timeout.
+func (m *relayCloudManager) OnNetworkChanged() {
+	cloudclient.ResetIdleConnections()
+	m.pushPresenceNow()
+	m.activeConnMu.Lock()
+	recentlyReconnected := !m.lastNetReconnectAt.IsZero() && time.Since(m.lastNetReconnectAt) < 2*time.Second
+	if !recentlyReconnected {
+		m.lastNetReconnectAt = time.Now()
+	}
+	m.activeConnMu.Unlock()
+	if !recentlyReconnected {
+		m.ForceReconnect()
+		return
+	}
+	m.mu.RLock()
+	online := m.cloudOnline || m.standaloneOnline
+	m.mu.RUnlock()
+	if !online {
+		select {
+		case m.reconnectCh <- struct{}{}:
+		default:
+		}
+		m.wake()
+	}
+}
+
+// HandleSystemResume is invoked when the host OS wakes from sleep (e.g. macOS
+// lid open). Half-open TCP/QUIC sockets are proactively recycled and peer
+// watchers are woken immediately so recovery takes 1-2s instead of 30-60s.
+func (h *Host) HandleSystemResume() {
+	relay.ResetTransportHints()
+	h.lanClient.NetworkChanged()
+	h.lanClient.ResetIdle()
+	if h.relayCloud != nil {
+		h.relayCloud.ForceReconnect()
+	}
+	h.nodesMu.RLock()
+	nodes := make([]*connectedNode, 0, len(h.nodes))
+	for _, n := range h.nodes {
+		nodes = append(nodes, n)
+	}
+	h.nodesMu.RUnlock()
+	for _, n := range nodes {
+		n.wakeWatch()
+	}
+	h.reload()
+}
+
+func (m *relayCloudManager) invalidateHostLease() {
+	m.leaseMu.Lock()
+	m.hostLease = cloudclient.HostTicket{}
+	m.hostLeaseKey = ""
+	m.leaseMu.Unlock()
+}
+
+func (m *relayCloudManager) invalidateConnectLease(targetHostID string) {
+	m.leaseMu.Lock()
+	if targetHostID == "" {
+		clear(m.connectLeases)
+	} else {
+		delete(m.connectLeases, targetHostID)
+	}
+	m.leaseMu.Unlock()
+}
+
+func (m *relayCloudManager) clearStatusCaches() {
+	m.mu.Lock()
+	m.cloudSessionExpired = false
+	m.lastEntitlements = nil
+	m.lastDevices = nil
+	m.lastIdentities = nil
+	m.lastSessions = nil
+	m.lastFreshPrimaryAuth = false
+	m.lastEphemeral = false
+	m.mu.Unlock()
+	m.invalidateHostLease()
+	m.invalidateConnectLease("")
+}
+
+func jitteredBackoff(base time.Duration) time.Duration {
+	if base <= 0 {
+		return time.Second
+	}
+	jitter := time.Duration(rand.IntN(400)) * time.Millisecond
+	return base + jitter
 }
 
 func (m *relayCloudManager) hostIdentity(ctx context.Context) (string, ed25519.PrivateKey, ed25519.PublicKey, error) {
@@ -326,7 +473,7 @@ func (m *relayCloudManager) syncCloudClientTokens(cfg CloudConfig) {
 		m.cloudCliDevID = ""
 		return
 	}
-	m.cloudCli.SetTokens(cfg.AccessToken, cfg.RefreshToken)
+	m.cloudCli.SetTokensWithExpiry(cfg.AccessToken, cfg.RefreshToken, cfg.AccessExpiresAt)
 }
 
 func (m *relayCloudManager) saveCloudConfig(ctx context.Context, cfg CloudConfig) error {
@@ -334,12 +481,37 @@ func (m *relayCloudManager) saveCloudConfig(ctx context.Context, cfg CloudConfig
 	err := m.persistCloudConfigLocked(ctx, cfg)
 	m.cloudCfgMu.Unlock()
 	if err == nil {
+		if cfg.AccessToken == "" {
+			m.clearStatusCaches()
+		} else {
+			m.mu.Lock()
+			m.cloudSessionExpired = false
+			m.mu.Unlock()
+		}
 		m.syncCloudClientTokens(cfg)
 		m.wake()
 		m.host.wakeDirectPush()
 		m.host.reload()
 	}
 	return err
+}
+
+// patchCloudConfig atomically mutates selected CloudConfig fields under lock
+// without clobbering access/refresh tokens that may have rotated concurrently
+// during an API call.
+func (m *relayCloudManager) patchCloudConfig(ctx context.Context, mutate func(cfg *CloudConfig)) (CloudConfig, error) {
+	m.cloudCfgMu.Lock()
+	cur := m.loadCloudConfigLocked(ctx)
+	mutate(&cur)
+	err := m.persistCloudConfigLocked(ctx, cur)
+	m.cloudCfgMu.Unlock()
+	if err == nil {
+		m.syncCloudClientTokens(cur)
+		m.wake()
+		m.host.wakeDirectPush()
+		m.host.reload()
+	}
+	return cur, err
 }
 
 // updateCloudConfigQuiet atomically mutates non-topology CloudConfig metadata
@@ -370,15 +542,19 @@ func (m *relayCloudManager) cloudClientFor(ctx context.Context, cfg CloudConfig)
 		return m.cloudCli, nil
 	}
 	cli := &cloudclient.Client{
-		BaseURL:      base,
-		HTTPClient:   m.httpClient,
-		UserAgent:    "Lever-Desktop/1 (" + runtime.GOOS + ")",
-		DeviceID:     devID,
-		DevicePriv:   priv,
-		AccessToken:  cfg.AccessToken,
-		RefreshToken: cfg.RefreshToken,
+		BaseURL:         base,
+		HTTPClient:      m.httpClient,
+		UserAgent:       "Lever-Desktop/1 (" + runtime.GOOS + ")",
+		DeviceID:        devID,
+		DevicePriv:      priv,
+		AccessToken:     cfg.AccessToken,
+		RefreshToken:    cfg.RefreshToken,
+		AccessExpiresAt: cfg.AccessExpiresAt,
 		OnTokensRefreshed: func(acc cloudclient.Account, toks cloudclient.SessionTokens) {
-			_ = m.updateCloudConfigQuiet(m.host.ctx, func(cur *CloudConfig) bool {
+			m.mu.Lock()
+			m.cloudSessionExpired = false
+			m.mu.Unlock()
+			if err := m.updateCloudConfigQuiet(m.host.ctx, func(cur *CloudConfig) bool {
 				cur.AccessToken = toks.AccessToken
 				cur.RefreshToken = toks.RefreshToken
 				cur.AccessExpiresAt = toks.AccessExpiresAt
@@ -395,7 +571,15 @@ func (m *relayCloudManager) cloudClientFor(ctx context.Context, cfg CloudConfig)
 					cur.CreatedAt = acc.CreatedAt
 				}
 				return true
-			})
+			}); err != nil {
+				slog.Warn("failed to persist refreshed cloud tokens", "error", err)
+			}
+		},
+		OnAuthExpired: func(err error) {
+			m.mu.Lock()
+			m.cloudSessionExpired = true
+			m.cloudErr = err.Error()
+			m.mu.Unlock()
 		},
 	}
 	m.cloudCli = cli
@@ -525,9 +709,11 @@ func (m *relayCloudManager) runStandaloneLoop(ctx context.Context, cfg RelayConf
 		case <-ctx.Done():
 			m.setStandaloneStatus(false, "", "")
 			return
-		case <-time.After(backoff):
-			if backoff < 30*time.Second {
-				backoff = min(30*time.Second, backoff*2)
+		case <-m.reconnectCh:
+			backoff = time.Second
+		case <-time.After(jitteredBackoff(backoff)):
+			if backoff < 15*time.Second {
+				backoff = min(15*time.Second, backoff*2)
 			}
 		}
 	}
@@ -561,6 +747,14 @@ func (m *relayCloudManager) connectStandaloneOnce(ctx context.Context, cfg Relay
 
 	connCtx, connCancel := context.WithCancel(ctx)
 	defer connCancel()
+	m.activeConnMu.Lock()
+	m.activeStandaloneCancel = connCancel
+	m.activeConnMu.Unlock()
+	defer func() {
+		m.activeConnMu.Lock()
+		m.activeStandaloneCancel = nil
+		m.activeConnMu.Unlock()
+	}()
 
 	drainFn := func() {
 		dCtx, cancel := context.WithTimeout(connCtx, 15*time.Second)
@@ -601,9 +795,11 @@ func (m *relayCloudManager) runCloudLoop(ctx context.Context) {
 		case <-ctx.Done():
 			m.setCloudStatus(false, "", "", "", "")
 			return
-		case <-time.After(backoff):
-			if backoff < 30*time.Second {
-				backoff = min(30*time.Second, backoff*2)
+		case <-m.reconnectCh:
+			backoff = time.Second
+		case <-time.After(jitteredBackoff(backoff)):
+			if backoff < 15*time.Second {
+				backoff = min(15*time.Second, backoff*2)
 			}
 		}
 	}
@@ -629,6 +825,37 @@ func effectiveRelayQUICPort(customRelayURL string, fallbackPort int) int {
 	return 0
 }
 
+func (m *relayCloudManager) getOrMintHostTicket(ctx context.Context, cli *cloudclient.Client, cfg CloudConfig, forceFresh bool) (cloudclient.HostTicket, error) {
+	leaseKey := cfg.AccountID + "|" + cfg.ControlPlaneURL + "|" + cfg.PreferredRegion + "|" + cfg.CustomRelayURL
+	if !forceFresh {
+		m.leaseMu.Lock()
+		cached := m.hostLease
+		keyOK := m.hostLeaseKey == leaseKey
+		m.leaseMu.Unlock()
+		if keyOK && cached.Ticket != "" && time.Until(cached.ExpiresAt) > 10*time.Minute {
+			return cached, nil
+		}
+	}
+	ticket, err := cli.MintHostTicket(ctx, cfg.PreferredRegion, "")
+	if err != nil {
+		// If control plane is momentarily unreachable but we still have a non-expired
+		// lease with at least 30s left, allow reconnecting directly to the Relay.
+		m.leaseMu.Lock()
+		cached := m.hostLease
+		keyOK := m.hostLeaseKey == leaseKey
+		m.leaseMu.Unlock()
+		if !forceFresh && keyOK && cached.Ticket != "" && time.Until(cached.ExpiresAt) > 30*time.Second {
+			return cached, nil
+		}
+		return cloudclient.HostTicket{}, err
+	}
+	m.leaseMu.Lock()
+	m.hostLease = ticket
+	m.hostLeaseKey = leaseKey
+	m.leaseMu.Unlock()
+	return ticket, nil
+}
+
 func (m *relayCloudManager) connectCloudOnce(ctx context.Context, cfg CloudConfig) (time.Time, error) {
 	cli, err := m.cloudClientFor(ctx, cfg)
 	if err != nil {
@@ -637,30 +864,57 @@ func (m *relayCloudManager) connectCloudOnce(ctx context.Context, cfg CloudConfi
 	if _, _, err := m.host.ensureDirectScope(ctx, true); err != nil {
 		return time.Time{}, err
 	}
-	// Sync and cryptographically verify account devices before accepting tunnels.
-	_, _ = m.SyncCloudDevices(ctx)
 
-	ticket, err := cli.MintHostTicket(ctx, cfg.PreferredRegion, "")
+	// Only block on initial device sync if we haven't loaded any verified devices yet;
+	// otherwise refresh asynchronously so control-plane latency never stalls reconnect.
+	m.mu.RLock()
+	hasVerified := len(m.verifiedDevices) > 0
+	m.mu.RUnlock()
+	if !hasVerified {
+		_, _ = m.SyncCloudDevices(ctx)
+	} else {
+		go func() {
+			sCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			_, _ = m.SyncCloudDevices(sCtx)
+		}()
+	}
+
+	ticket, err := m.getOrMintHostTicket(ctx, cli, cfg, false)
 	if err != nil {
 		return time.Time{}, err
 	}
-	endpoint := strings.TrimRight(ticket.Relay.Endpoint, "/")
-	quicPort := ticket.Relay.QUICPort
-	if cfg.CustomRelayURL != "" {
-		endpoint = strings.TrimRight(cfg.CustomRelayURL, "/")
-		quicPort = effectiveRelayQUICPort(cfg.CustomRelayURL, 0)
+	dialWithTicket := func(t cloudclient.HostTicket) (*relay.HostConn, string, error) {
+		ep := strings.TrimRight(t.Relay.Endpoint, "/")
+		qp := t.Relay.QUICPort
+		if cfg.CustomRelayURL != "" {
+			ep = strings.TrimRight(cfg.CustomRelayURL, "/")
+			qp = effectiveRelayQUICPort(cfg.CustomRelayURL, 0)
+		}
+		var tlsCfg *tls.Config
+		if cfg.RelayTLSPin != "" {
+			tlsCfg = p.PinnedTLSConfig(cfg.RelayTLSPin)
+		}
+		hc, dErr := relay.DialHost(ctx, relay.DialOptions{
+			Endpoint:  ep,
+			QUICPort:  qp,
+			Ticket:    t.Ticket,
+			DeviceID:  cli.DeviceID,
+			TLSConfig: tlsCfg,
+		})
+		return hc, ep, dErr
 	}
-	var tlsCfg *tls.Config
-	if cfg.RelayTLSPin != "" {
-		tlsCfg = p.PinnedTLSConfig(cfg.RelayTLSPin)
+	hc, endpoint, err := dialWithTicket(ticket)
+	if err != nil {
+		var authErr relay.AuthError
+		if errors.As(err, &authErr) {
+			m.invalidateHostLease()
+			if fresh, fErr := m.getOrMintHostTicket(ctx, cli, cfg, true); fErr == nil {
+				ticket = fresh
+				hc, endpoint, err = dialWithTicket(ticket)
+			}
+		}
 	}
-	hc, err := relay.DialHost(ctx, relay.DialOptions{
-		Endpoint:  endpoint,
-		QUICPort:  quicPort,
-		Ticket:    ticket.Ticket,
-		DeviceID:  cli.DeviceID,
-		TLSConfig: tlsCfg,
-	})
 	if err != nil {
 		return time.Time{}, err
 	}
@@ -669,6 +923,14 @@ func (m *relayCloudManager) connectCloudOnce(ctx context.Context, cfg CloudConfi
 
 	connCtx, connCancel := context.WithCancel(ctx)
 	defer connCancel()
+	m.activeConnMu.Lock()
+	m.activeCloudCancel = connCancel
+	m.activeConnMu.Unlock()
+	defer func() {
+		m.activeConnMu.Lock()
+		m.activeCloudCancel = nil
+		m.activeConnMu.Unlock()
+	}()
 
 	m.setCloudStatus(true, hc.Transport, ticket.Relay.ID, endpoint, "")
 	m.host.wakeDirectPush()
@@ -682,17 +944,22 @@ func (m *relayCloudManager) connectCloudOnce(ctx context.Context, cfg CloudConfi
 		m.host.mu.Unlock()
 		_ = cli.UpdatePresence(pCtx, online, ticket.Relay.Region, ticket.Relay.ID, cfg.CustomRelayURL, hints)
 	}
-	pubPresence(true)
+	go pubPresence(true)
 	defer func() {
-		offCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		_ = cli.UpdatePresence(offCtx, false, ticket.Relay.Region, ticket.Relay.ID, cfg.CustomRelayURL, nil)
+		// Only advertise immediate offline on intentional shutdown/disable/sign-out.
+		// On transient drops, keep presence stable while reconnecting (Relay's
+		// event-driven active-host report reconciles genuine offline states).
+		if ctx.Err() != nil {
+			offCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = cli.UpdatePresence(offCtx, false, ticket.Relay.Region, ticket.Relay.ID, cfg.CustomRelayURL, nil)
+		}
 	}()
 
 	drainFn := func() {
 		dCtx, cancel := context.WithTimeout(connCtx, 15*time.Second)
 		defer cancel()
-		fresh, err := cli.MintHostTicket(dCtx, ticket.Relay.Region, ticket.Relay.ID)
+		fresh, err := m.getOrMintHostTicket(dCtx, cli, cfg, false)
 		if err != nil {
 			return
 		}
@@ -703,7 +970,7 @@ func (m *relayCloudManager) connectCloudOnce(ctx context.Context, cfg CloudConfi
 	}
 
 	// Event-driven pure-count Live Activity reporting (<400ms latency, 90s
-	// completion dwell, 45s keepalive while active) + periodic presence refresh.
+	// completion dwell, 45s keepalive while active) + periodic presence & lease refresh.
 	hbCtx, hbCancel := context.WithCancel(connCtx)
 	defer hbCancel()
 	go func() {
@@ -735,9 +1002,19 @@ func (m *relayCloudManager) connectCloudOnce(ctx context.Context, cfg CloudConfi
 			select {
 			case <-hbCtx.Done():
 				return
+			case <-m.presencePushCh:
+				pubPresence(true)
 			case <-presenceTicker.C:
 				pubPresence(true)
 				_, _ = m.SyncCloudDevices(hbCtx)
+				// Proactively refresh cached Host Lease when <1h remains so future
+				// reconnects never stall on the control plane.
+				m.leaseMu.Lock()
+				exp := m.hostLease.ExpiresAt
+				m.leaseMu.Unlock()
+				if !exp.IsZero() && time.Until(exp) < time.Hour {
+					_, _ = m.getOrMintHostTicket(hbCtx, cli, cfg, true)
+				}
 			case <-storeChanged:
 				if debounce == nil {
 					debounce = time.NewTimer(350 * time.Millisecond)
@@ -758,6 +1035,9 @@ func (m *relayCloudManager) connectCloudOnce(ctx context.Context, cfg CloudConfi
 			go drainFn()
 		case "revoke":
 			slog.Warn("Lever Relay severed host tunnel", "reason", f.Reason)
+			if f.Reason != "replaced by newer tunnel" {
+				m.invalidateHostLease()
+			}
 		}
 	})
 }
@@ -862,9 +1142,15 @@ func (m *relayCloudManager) serveHostConnOverLAN(ctx context.Context, hc *relay.
 	httpSrv := &http.Server{
 		Handler:           http.HandlerFunc(m.host.ServeLAN),
 		TLSConfig:         tlsCfg,
-		ReadHeaderTimeout: 5 * time.Second,
+		ReadHeaderTimeout: 15 * time.Second,
 		IdleTimeout:       180 * time.Second,
 		MaxHeaderBytes:    16 << 10,
+		HTTP2: &http.HTTP2Config{
+			MaxReceiveBufferPerConnection: 3 << 20,
+			MaxReceiveBufferPerStream:     2 << 20,
+			SendPingTimeout:               25 * time.Second,
+			PingTimeout:                   12 * time.Second,
+		},
 	}
 	serveErr := make(chan error, 1)
 	go func() {
@@ -956,6 +1242,34 @@ func (h *Host) dialCustomPeer(ctx context.Context, hostID, addr string) (net.Con
 	return nil, fmt.Errorf("unsupported custom peer address %q", addr)
 }
 
+func (m *relayCloudManager) getOrMintConnectTicket(ctx context.Context, cli *cloudclient.Client, targetHostID string, forceFresh bool) (cloudclient.ConnectTicket, error) {
+	if !forceFresh {
+		m.leaseMu.Lock()
+		cached, ok := m.connectLeases[targetHostID]
+		m.leaseMu.Unlock()
+		if ok && cached.Reusable && cached.Ticket != "" && time.Until(cached.ExpiresAt) > 2*time.Minute {
+			return cached, nil
+		}
+	}
+	ct, err := cli.MintConnectTicket(ctx, targetHostID, relay.ProtocolMTLS)
+	if err != nil {
+		// Fall back to a still-valid cached lease if control plane is momentarily down.
+		m.leaseMu.Lock()
+		cached, ok := m.connectLeases[targetHostID]
+		m.leaseMu.Unlock()
+		if !forceFresh && ok && cached.Reusable && cached.Ticket != "" && time.Until(cached.ExpiresAt) > 15*time.Second {
+			return cached, nil
+		}
+		return cloudclient.ConnectTicket{}, err
+	}
+	if ct.Reusable {
+		m.leaseMu.Lock()
+		m.connectLeases[targetHostID] = ct
+		m.leaseMu.Unlock()
+	}
+	return ct, nil
+}
+
 func (m *relayCloudManager) dialPeerViaRelay(ctx context.Context, targetHostID string) (net.Conn, error) {
 	var cloudErr error
 	ccfg := m.loadCloudConfig(ctx)
@@ -964,34 +1278,50 @@ func (m *relayCloudManager) dialPeerViaRelay(ctx context.Context, targetHostID s
 		if err != nil {
 			cloudErr = err
 		} else {
-			ct, err := cli.MintConnectTicket(ctx, targetHostID, relay.ProtocolMTLS)
+			ct, err := m.getOrMintConnectTicket(ctx, cli, targetHostID, false)
 			if err == nil {
-				endpoint := strings.TrimRight(ct.Relay.Endpoint, "/")
-				quicPort := ct.Relay.QUICPort
-				if ct.CustomRelayURL != "" {
-					endpoint = strings.TrimRight(ct.CustomRelayURL, "/")
-					quicPort = effectiveRelayQUICPort(ct.CustomRelayURL, 0)
+				dialCT := func(t cloudclient.ConnectTicket) (net.Conn, error) {
+					endpoint := strings.TrimRight(t.Relay.Endpoint, "/")
+					quicPort := t.Relay.QUICPort
+					if t.CustomRelayURL != "" {
+						endpoint = strings.TrimRight(t.CustomRelayURL, "/")
+						quicPort = effectiveRelayQUICPort(t.CustomRelayURL, 0)
+					}
+					var tlsCfg *tls.Config
+					if ccfg.RelayTLSPin != "" {
+						tlsCfg = p.PinnedTLSConfig(ccfg.RelayTLSPin)
+					}
+					return relay.DialConnect(ctx, relay.DialOptions{
+						Endpoint:     endpoint,
+						QUICPort:     quicPort,
+						Ticket:       t.Ticket,
+						DeviceID:     cli.DeviceID,
+						TargetHostID: targetHostID,
+						Protocol:     relay.ProtocolMTLS,
+						TLSConfig:    tlsCfg,
+					})
 				}
-				var tlsCfg *tls.Config
-				if ccfg.RelayTLSPin != "" {
-					tlsCfg = p.PinnedTLSConfig(ccfg.RelayTLSPin)
+				conn, dErr := dialCT(ct)
+				if dErr != nil {
+					var authErr relay.AuthError
+					if errors.As(dErr, &authErr) {
+						m.invalidateConnectLease(targetHostID)
+						if fresh, fErr := m.getOrMintConnectTicket(ctx, cli, targetHostID, true); fErr == nil {
+							conn, dErr = dialCT(fresh)
+						}
+					}
 				}
-				return relay.DialConnect(ctx, relay.DialOptions{
-					Endpoint:     endpoint,
-					QUICPort:     quicPort,
-					Ticket:       ct.Ticket,
-					DeviceID:     cli.DeviceID,
-					TargetHostID: targetHostID,
-					Protocol:     relay.ProtocolMTLS,
-					TLSConfig:    tlsCfg,
-				})
+				if dErr != nil {
+					return nil, wrapRelayDialStageError(dErr, true)
+				}
+				return conn, nil
 			}
-			cloudErr = err
+			cloudErr = wrapCloudTicketStageError(err)
 			// If cloud ticket minting failed because target is not a cloud host, fall through to standalone.
 			var apiErr *cloudclient.APIError
 			if !errors.As(err, &apiErr) || apiErr.Status != http.StatusNotFound {
 				if !m.loadRelayConfig(ctx).Enabled {
-					return nil, err
+					return nil, cloudErr
 				}
 			}
 		}
@@ -1007,7 +1337,7 @@ func (m *relayCloudManager) dialPeerViaRelay(ctx context.Context, targetHostID s
 		if rcfg.TLSPin != "" {
 			tlsCfg = p.PinnedTLSConfig(rcfg.TLSPin)
 		}
-		return relay.DialConnect(ctx, relay.DialOptions{
+		conn, dErr := relay.DialConnect(ctx, relay.DialOptions{
 			Endpoint:     rcfg.Endpoint,
 			QUICPort:     rcfg.QUICPort,
 			Ticket:       rcfg.Secret,
@@ -1016,11 +1346,46 @@ func (m *relayCloudManager) dialPeerViaRelay(ctx context.Context, targetHostID s
 			Protocol:     relay.ProtocolMTLS,
 			TLSConfig:    tlsCfg,
 		})
+		if dErr != nil {
+			return nil, wrapRelayDialStageError(dErr, false)
+		}
+		return conn, nil
 	}
 	if cloudErr != nil {
 		return nil, cloudErr
 	}
 	return nil, errors.New("no cloud or standalone relay is configured")
+}
+
+func wrapCloudTicketStageError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if cloudclient.IsDefinitiveAuthError(err) {
+		return &p.TransportError{Stage: "cloud_auth_expired", Message: err.Error(), Err: err}
+	}
+	return &p.TransportError{Stage: "cloud_unreachable", Message: err.Error(), Err: err}
+}
+
+func wrapRelayDialStageError(err error, cloudMode bool) error {
+	if err == nil {
+		return nil
+	}
+	var rce relay.ConnectError
+	if errors.As(err, &rce) {
+		if rce.Status == http.StatusServiceUnavailable || strings.Contains(strings.ToLower(rce.Message), "offline") {
+			return &p.TransportError{Stage: "host_offline", Message: rce.Message, Err: err}
+		}
+		return &p.TransportError{Stage: "relay_unreachable", Message: rce.Message, Err: err}
+	}
+	var rae relay.AuthError
+	if errors.As(err, &rae) {
+		if cloudMode {
+			return &p.TransportError{Stage: "cloud_auth_expired", Message: rae.Message, Err: err}
+		}
+		return &p.TransportError{Stage: "relay_unreachable", Message: rae.Message, Err: err}
+	}
+	return &p.TransportError{Stage: "relay_unreachable", Message: err.Error(), Err: err}
 }
 
 // --- Zero-Code Cloud Device Sync, Local Chain Verification & Auto-Handshake ---
@@ -1062,8 +1427,10 @@ func (m *relayCloudManager) SyncCloudDevices(ctx context.Context) ([]CloudDevice
 	}
 	res, err := cli.ListDevices(ctx)
 	if err != nil {
-		var apiErr *cloudclient.APIError
-		if errors.As(err, &apiErr) && apiErr.Status == http.StatusUnauthorized {
+		if cloudclient.IsDefinitiveAuthError(err) {
+			m.mu.Lock()
+			m.cloudSessionExpired = true
+			m.mu.Unlock()
 			m.purgeAllCloudDevices(ctx, cfg.AccountID)
 		}
 		return nil, err
@@ -1637,7 +2004,7 @@ func (m *relayCloudManager) EnqueueDropbox(ctx context.Context, targetHostID str
 	ccfg := m.loadCloudConfig(ctx)
 	if ccfg.Enabled && ccfg.AccessToken != "" && ccfg.Registered {
 		if cli, cerr := m.cloudClientFor(ctx, ccfg); cerr == nil {
-			if ct, terr := cli.MintConnectTicket(ctx, targetHostID, relay.ProtocolMTLS); terr == nil {
+			if ct, terr := m.getOrMintConnectTicket(ctx, cli, targetHostID, false); terr == nil {
 				endpoint = strings.TrimRight(ct.Relay.Endpoint, "/")
 				if ct.CustomRelayURL != "" {
 					endpoint = strings.TrimRight(ct.CustomRelayURL, "/")
@@ -1775,11 +2142,57 @@ func (m *relayCloudManager) RelayStatus(ctx context.Context) RelayStatus {
 	}
 }
 
+func (m *relayCloudManager) AuthProvidersCached(ctx context.Context, controlPlaneURL string) (cloudclient.AuthProvidersResult, error) {
+	cfg := m.loadCloudConfig(ctx)
+	if strings.TrimSpace(controlPlaneURL) != "" {
+		cfg.ControlPlaneURL = strings.TrimRight(strings.TrimSpace(controlPlaneURL), "/")
+	}
+	m.mu.RLock()
+	if m.lastProviders != nil && m.lastProvidersURL == cfg.ControlPlaneURL && time.Since(m.lastProvidersAt) < 5*time.Minute {
+		cached := *m.lastProviders
+		m.mu.RUnlock()
+		return cached, nil
+	}
+	m.mu.RUnlock()
+	cli, err := m.cloudClientFor(ctx, cfg)
+	if err != nil {
+		return cloudclient.AuthProvidersResult{}, err
+	}
+	res, err := cli.AuthProviders(ctx)
+	if err != nil {
+		m.mu.RLock()
+		if m.lastProviders != nil && m.lastProvidersURL == cfg.ControlPlaneURL {
+			cached := *m.lastProviders
+			m.mu.RUnlock()
+			return cached, nil
+		}
+		m.mu.RUnlock()
+		return cloudclient.AuthProvidersResult{}, err
+	}
+	m.mu.Lock()
+	cp := res
+	m.lastProviders = &cp
+	m.lastProvidersURL = cfg.ControlPlaneURL
+	m.lastProvidersAt = time.Now()
+	m.mu.Unlock()
+	return res, nil
+}
+
 func (m *relayCloudManager) CloudStatus(ctx context.Context) CloudStatus {
+	return m.CloudStatusWithOptions(ctx, true, false)
+}
+
+func (m *relayCloudManager) CloudStatusWithOptions(ctx context.Context, includeSecurity, cachedOnly bool) CloudStatus {
 	cfg := m.loadCloudConfig(ctx)
 	m.mu.RLock()
 	online, trans, rid, rep, errMsg := m.cloudOnline, m.cloudTrans, m.cloudRelayID, m.cloudRelayEndpoint, m.cloudErr
+	sessExpired := m.cloudSessionExpired
 	ent := m.lastEntitlements
+	cachedDevices := append([]CloudDeviceView(nil), m.lastDevices...)
+	cachedIdentities := append([]cloudclient.AuthIdentity(nil), m.lastIdentities...)
+	cachedSessions := append([]cloudclient.SessionInfo(nil), m.lastSessions...)
+	freshPrimary := m.lastFreshPrimaryAuth
+	ephemeral := m.lastEphemeral
 	m.mu.RUnlock()
 	var createdPtr *time.Time
 	if !cfg.CreatedAt.IsZero() {
@@ -1787,128 +2200,187 @@ func (m *relayCloudManager) CloudStatus(ctx context.Context) CloudStatus {
 		createdPtr = &t
 	}
 	st := CloudStatus{
-		Enabled:         cfg.Enabled,
-		SignedIn:        cfg.AccessToken != "",
-		ControlPlaneURL: cfg.ControlPlaneURL,
-		Email:           cfg.Email,
-		DisplayName:     cfg.DisplayName,
-		Avatar:          cfg.Avatar,
-		CreatedAt:       createdPtr,
-		AccountID:       cfg.AccountID,
-		DeviceID:        m.host.App.Store.DeviceID,
-		Registered:      cfg.Registered,
-		IsRoot:          cfg.IsRoot,
-		Endorsed:        cfg.Endorsed,
-		Online:          online,
-		Transport:       trans,
-		RelayID:         rid,
-		RelayEndpoint:   rep,
-		PreferredRegion: cfg.PreferredRegion,
-		CustomRelayURL:  cfg.CustomRelayURL,
-		RelayTLSPin:     cfg.RelayTLSPin,
-		Error:           errMsg,
-		PolicyVersion:   cfg.PolicyVersion,
-		Entitlements:    ent,
+		Enabled:          cfg.Enabled,
+		SignedIn:         cfg.AccessToken != "",
+		ControlPlaneURL:  cfg.ControlPlaneURL,
+		Email:            cfg.Email,
+		DisplayName:      cfg.DisplayName,
+		Avatar:           cfg.Avatar,
+		CreatedAt:        createdPtr,
+		AccountID:        cfg.AccountID,
+		DeviceID:         m.host.App.Store.DeviceID,
+		Registered:       cfg.Registered,
+		IsRoot:           cfg.IsRoot,
+		Endorsed:         cfg.Endorsed,
+		Online:           online,
+		Transport:        trans,
+		RelayID:          rid,
+		RelayEndpoint:    rep,
+		PreferredRegion:  cfg.PreferredRegion,
+		CustomRelayURL:   cfg.CustomRelayURL,
+		RelayTLSPin:      cfg.RelayTLSPin,
+		Error:            errMsg,
+		SessionExpired:   sessExpired,
+		Cached:           cachedOnly,
+		PolicyVersion:    cfg.PolicyVersion,
+		FreshPrimaryAuth: freshPrimary,
+		Ephemeral:        ephemeral,
+		Entitlements:     ent,
+		Devices:          cachedDevices,
+		Identities:       cachedIdentities,
+		Sessions:         cachedSessions,
 	}
-	if cfg.Enabled && cfg.AccessToken != "" {
-		if cli, err := m.cloudClientFor(ctx, cfg); err == nil {
-			var (
-				wg        sync.WaitGroup
-				freshAcc  cloudclient.Account
-				freshEnt  cloudclient.Entitlements
-				freshSess *cloudclient.MeSessionMeta
-				meOK      bool
-				views     []CloudDeviceView
-				viewsOK   bool
-				ids       []cloudclient.AuthIdentity
-				idsOK     bool
-				sessions  []cloudclient.SessionInfo
-				sessOK    bool
-			)
-			wg.Add(4)
-			go func() {
-				defer wg.Done()
-				if accRes, entRes, sessRes, err := cli.MeFull(ctx); err == nil {
-					freshAcc = accRes
-					freshEnt = entRes
-					freshSess = sessRes
-					meOK = true
+	if cachedOnly || !cfg.Enabled || cfg.AccessToken == "" {
+		return st
+	}
+	if cli, err := m.cloudClientFor(ctx, cfg); err == nil {
+		var (
+			wg        sync.WaitGroup
+			freshAcc  cloudclient.Account
+			freshEnt  cloudclient.Entitlements
+			freshSess *cloudclient.MeSessionMeta
+			meOK      bool
+			views     []CloudDeviceView
+			viewsOK   bool
+			ids       []cloudclient.AuthIdentity
+			idsOK     bool
+			sessions  []cloudclient.SessionInfo
+			sessOK    bool
+			authErr   error
+			authErrMu sync.Mutex
+		)
+		recordAuthErr := func(err error) {
+			if cloudclient.IsDefinitiveAuthError(err) {
+				authErrMu.Lock()
+				if authErr == nil {
+					authErr = err
 				}
-			}()
+				authErrMu.Unlock()
+			}
+		}
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			accRes, entRes, sessRes, err := cli.MeFull(ctx)
+			if err == nil {
+				freshAcc = accRes
+				freshEnt = entRes
+				freshSess = sessRes
+				meOK = true
+			} else {
+				recordAuthErr(err)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			v, err := m.SyncCloudDevices(ctx)
+			if err == nil {
+				views = v
+				viewsOK = true
+			} else {
+				recordAuthErr(err)
+			}
+		}()
+		if includeSecurity {
+			wg.Add(2)
 			go func() {
 				defer wg.Done()
-				if v, err := m.SyncCloudDevices(ctx); err == nil {
-					views = v
-					viewsOK = true
-				}
-			}()
-			go func() {
-				defer wg.Done()
-				if res, err := cli.ListIdentities(ctx); err == nil {
+				res, err := cli.ListIdentities(ctx)
+				if err == nil {
 					ids = res
 					idsOK = true
+				} else {
+					recordAuthErr(err)
 				}
 			}()
 			go func() {
 				defer wg.Done()
-				if res, err := cli.ListSessions(ctx); err == nil {
+				res, err := cli.ListSessions(ctx)
+				if err == nil {
 					sessions = res
 					sessOK = true
+				} else {
+					recordAuthErr(err)
 				}
 			}()
-			wg.Wait()
-			if meOK {
-				st.Entitlements = &freshEnt
-				if freshAcc.Email != "" {
-					st.Email = freshAcc.Email
+		}
+		wg.Wait()
+		if authErr != nil {
+			st.SessionExpired = true
+			if st.Error == "" {
+				st.Error = authErr.Error()
+			}
+			m.mu.Lock()
+			m.cloudSessionExpired = true
+			m.mu.Unlock()
+		}
+		if meOK {
+			st.SessionExpired = false
+			st.Entitlements = &freshEnt
+			if freshAcc.Email != "" {
+				st.Email = freshAcc.Email
+			}
+			st.DisplayName = freshAcc.DisplayName
+			st.Avatar = freshAcc.Avatar
+			if !freshAcc.CreatedAt.IsZero() {
+				t := freshAcc.CreatedAt
+				st.CreatedAt = &t
+			}
+			if freshSess != nil {
+				st.FreshPrimaryAuth = freshSess.FreshPrimaryAuth
+				st.Ephemeral = freshSess.Ephemeral
+			}
+			_ = m.updateCloudConfigQuiet(ctx, func(cur *CloudConfig) bool {
+				changed := false
+				if freshAcc.Email != "" && cur.Email != freshAcc.Email {
+					cur.Email = freshAcc.Email
+					changed = true
 				}
-				st.DisplayName = freshAcc.DisplayName
-				st.Avatar = freshAcc.Avatar
-				if !freshAcc.CreatedAt.IsZero() {
-					t := freshAcc.CreatedAt
-					st.CreatedAt = &t
+				if cur.DisplayName != freshAcc.DisplayName {
+					cur.DisplayName = freshAcc.DisplayName
+					changed = true
 				}
-				if freshSess != nil {
-					st.FreshPrimaryAuth = freshSess.FreshPrimaryAuth
-					st.Ephemeral = freshSess.Ephemeral
+				if !sameAccountAvatar(cur.Avatar, freshAcc.Avatar) {
+					cur.Avatar = freshAcc.Avatar
+					changed = true
 				}
-				_ = m.updateCloudConfigQuiet(ctx, func(cur *CloudConfig) bool {
-					changed := false
-					if freshAcc.Email != "" && cur.Email != freshAcc.Email {
-						cur.Email = freshAcc.Email
-						changed = true
-					}
-					if cur.DisplayName != freshAcc.DisplayName {
-						cur.DisplayName = freshAcc.DisplayName
-						changed = true
-					}
-					if !sameAccountAvatar(cur.Avatar, freshAcc.Avatar) {
-						cur.Avatar = freshAcc.Avatar
-						changed = true
-					}
-					if !freshAcc.CreatedAt.IsZero() && !cur.CreatedAt.Equal(freshAcc.CreatedAt) {
-						cur.CreatedAt = freshAcc.CreatedAt
-						changed = true
-					}
-					return changed
-				})
-				m.mu.Lock()
-				m.lastEntitlements = &freshEnt
-				m.mu.Unlock()
+				if !freshAcc.CreatedAt.IsZero() && !cur.CreatedAt.Equal(freshAcc.CreatedAt) {
+					cur.CreatedAt = freshAcc.CreatedAt
+					changed = true
+				}
+				return changed
+			})
+			m.mu.Lock()
+			m.cloudSessionExpired = false
+			entCopy := freshEnt
+			m.lastEntitlements = &entCopy
+			if freshSess != nil {
+				m.lastFreshPrimaryAuth = freshSess.FreshPrimaryAuth
+				m.lastEphemeral = freshSess.Ephemeral
 			}
-			if viewsOK {
-				st.Devices = views
-				cfg = m.loadCloudConfig(ctx)
-				st.Endorsed = cfg.Endorsed
-				st.IsRoot = cfg.IsRoot
-				st.PolicyVersion = cfg.PolicyVersion
-			}
-			if idsOK {
-				st.Identities = ids
-			}
-			if sessOK {
-				st.Sessions = sessions
-			}
+			m.mu.Unlock()
+		}
+		if viewsOK {
+			st.Devices = views
+			cfg = m.loadCloudConfig(ctx)
+			st.Endorsed = cfg.Endorsed
+			st.IsRoot = cfg.IsRoot
+			st.PolicyVersion = cfg.PolicyVersion
+			m.mu.Lock()
+			m.lastDevices = append([]CloudDeviceView(nil), views...)
+			m.mu.Unlock()
+		}
+		if idsOK {
+			st.Identities = ids
+			m.mu.Lock()
+			m.lastIdentities = append([]cloudclient.AuthIdentity(nil), ids...)
+			m.mu.Unlock()
+		}
+		if sessOK {
+			st.Sessions = sessions
+			m.mu.Lock()
+			m.lastSessions = append([]cloudclient.SessionInfo(nil), sessions...)
+			m.mu.Unlock()
 		}
 	}
 	return st

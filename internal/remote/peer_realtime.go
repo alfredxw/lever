@@ -104,6 +104,10 @@ func (h *Host) ensurePeerRealtime(scope model.SharedScope) *realtime.Broker {
 	h.rtMu.Lock()
 	defer h.rtMu.Unlock()
 	if existing := h.rtByScope[scope]; existing != nil {
+		if h.rtLastActive == nil {
+			h.rtLastActive = make(map[model.SharedScope]time.Time)
+		}
+		h.rtLastActive[scope] = time.Now()
 		return existing
 	}
 	broker, err := realtime.New(realtime.Config{
@@ -129,22 +133,61 @@ func (h *Host) ensurePeerRealtime(scope model.SharedScope) *realtime.Broker {
 	if h.rtByScope == nil {
 		h.rtByScope = make(map[model.SharedScope]*realtime.Broker)
 	}
+	if h.rtLastActive == nil {
+		h.rtLastActive = make(map[model.SharedScope]time.Time)
+	}
 	h.rtByScope[scope] = broker
+	h.rtLastActive[scope] = time.Now()
 	h.ensurePeerRealtimeWatcherLocked()
 	return broker
 }
+
+const peerRealtimeRecoveryGrace = 3 * time.Minute
 
 type activePeerBroker struct {
 	scope  model.SharedScope
 	broker *realtime.Broker
 }
 
+func (h *Host) brokerRetainingHistoryLocked(scope model.SharedScope, broker *realtime.Broker, now time.Time) bool {
+	if broker == nil {
+		return false
+	}
+	if broker.NumClients() > 0 {
+		if h.rtLastActive == nil {
+			h.rtLastActive = make(map[model.SharedScope]time.Time)
+		}
+		h.rtLastActive[scope] = now
+		return true
+	}
+	last := h.rtLastActive[scope]
+	return !last.IsZero() && now.Sub(last) < peerRealtimeRecoveryGrace
+}
+
 func (h *Host) activePeerBrokers() []activePeerBroker {
+	now := time.Now()
+	h.rtMu.Lock()
+	defer h.rtMu.Unlock()
+	var out []activePeerBroker
+	for scope, broker := range h.rtByScope {
+		if h.brokerRetainingHistoryLocked(scope, broker, now) {
+			out = append(out, activePeerBroker{scope: scope, broker: broker})
+		}
+	}
+	return out
+}
+
+func (h *Host) connectedPeerBrokers() []activePeerBroker {
+	now := time.Now()
 	h.rtMu.Lock()
 	defer h.rtMu.Unlock()
 	var out []activePeerBroker
 	for scope, broker := range h.rtByScope {
 		if broker != nil && broker.NumClients() > 0 {
+			if h.rtLastActive == nil {
+				h.rtLastActive = make(map[model.SharedScope]time.Time)
+			}
+			h.rtLastActive[scope] = now
 			out = append(out, activePeerBroker{scope: scope, broker: broker})
 		}
 	}
@@ -152,10 +195,11 @@ func (h *Host) activePeerBrokers() []activePeerBroker {
 }
 
 func (h *Host) hasPeerRealtimeClients() bool {
+	now := time.Now()
 	h.rtMu.Lock()
 	defer h.rtMu.Unlock()
-	for _, broker := range h.rtByScope {
-		if broker != nil && broker.NumClients() > 0 {
+	for scope, broker := range h.rtByScope {
+		if h.brokerRetainingHistoryLocked(scope, broker, now) {
 			return true
 		}
 	}
@@ -166,14 +210,15 @@ func (h *Host) clearPeerRealtimeHistory(nodeID string, inactiveOnly bool) {
 	if nodeID == "" {
 		return
 	}
+	now := time.Now()
 	prefix := "node:" + nodeID + ":"
 	h.rtMu.Lock()
 	brokers := make([]*realtime.Broker, 0, len(h.rtByScope))
-	for _, broker := range h.rtByScope {
+	for scope, broker := range h.rtByScope {
 		if broker == nil {
 			continue
 		}
-		if inactiveOnly && broker.NumClients() > 0 {
+		if inactiveOnly && h.brokerRetainingHistoryLocked(scope, broker, now) {
 			continue
 		}
 		brokers = append(brokers, broker)
@@ -216,7 +261,7 @@ func (h *Host) runPeerRealtimeWatcher(ctx context.Context) {
 			}
 			now := time.Now()
 			ver := h.policyVersion.Load()
-			for _, target := range h.activePeerBrokers() {
+			for _, target := range h.connectedPeerBrokers() {
 				key := liveVisKey{scope: target.scope, chatID: e.ChatID}
 				var visible bool
 				if c, ok := liveVisCache[key]; ok && c.version == ver && now.Before(c.until) {
@@ -245,7 +290,7 @@ func (h *Host) runPeerRealtimeWatcher(ctx context.Context) {
 			if reset || len(events) > 0 {
 				h.clearPeerRealtimeHistory(nodeID, true)
 			}
-			for _, target := range h.activePeerBrokers() {
+			for _, target := range h.connectedPeerBrokers() {
 				if reset {
 					resetEv := model.Event{Type: "reset", Sequence: cursor, Epoch: h.App.Store.Epoch(), NodeID: nodeID}
 					realtime.RouteRemoteEvent(target.broker, nodeID, resetEv)

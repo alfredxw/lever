@@ -3,10 +3,13 @@ package remoteproto
 import (
 	"context"
 	"crypto/tls"
+	"encoding/hex"
 	"errors"
 	"net"
 	"time"
 )
+
+var lanTLSSessionCache = tls.NewLRUClientSessionCache(64)
 
 const defaultRouteHeadStart = 80 * time.Millisecond
 
@@ -54,7 +57,7 @@ func LANTLSConfig(expectedPub []byte) *tls.Config {
 	if len(expectedPub) > 0 {
 		pinned = append([]byte(nil), expectedPub...)
 	}
-	return &tls.Config{
+	cfg := &tls.Config{
 		MinVersion:         tls.VersionTLS13,
 		InsecureSkipVerify: true,
 		VerifyConnection: func(cs tls.ConnectionState) error {
@@ -62,6 +65,13 @@ func LANTLSConfig(expectedPub []byte) *tls.Config {
 			return err
 		},
 	}
+	if len(pinned) > 0 {
+		// Unique per-host SNI key enables safe TLS 1.3 session resumption across
+		// reconnects without colliding tickets between different pinned hosts.
+		cfg.ServerName = hex.EncodeToString(pinned) + ".lever.local"
+		cfg.ClientSessionCache = lanTLSSessionCache
+	}
+	return cfg
 }
 
 // VerifyLANTLS establishes a TLS 1.3 connection to addr, verifies its Ed25519

@@ -847,6 +847,7 @@ type PageOptions struct {
 	LazySteps            bool
 	IncludeTopicPreviews bool
 	IncludeMain          bool
+	PeerScope            *model.SharedScope
 }
 
 // unmarshalRun decodes a stored Run JSON blob. When lazySteps is true and the

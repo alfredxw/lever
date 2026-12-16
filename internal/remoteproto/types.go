@@ -67,10 +67,44 @@ type Device struct {
 	Revoked       bool   `json:"revoked"`
 	LastSeen      int64  `json:"lastSeen"`
 	// Always 0; kept on the wire so installed v0.3.0 iOS clients decode DeviceInfo safely.
-	Version int64  `json:"version"`
-	Route   string `json:"route,omitempty"`
-	RTT     int64  `json:"rttMs,omitempty"`
+	Version          int64  `json:"version"`
+	Route            string `json:"route,omitempty"`
+	RTT              int64  `json:"rttMs,omitempty"`
+	AccessMode       string `json:"accessMode,omitempty"` // "cloud" | "standalone_relay" | "lan_only" | "ssh"
+	CloudManaged     bool   `json:"cloudManaged,omitempty"`
+	LastRoute        string `json:"lastRoute,omitempty"`
+	DisconnectStage  string `json:"disconnectStage,omitempty"` // "local_offline" | "cloud_auth_expired" | "cloud_unreachable" | "relay_unreachable" | "host_offline" | "lan_unreachable" | "ssh_unreachable" | "revoked" | "denied"
+	DisconnectReason string `json:"disconnectReason,omitempty"`
 }
+
+// TransportError attaches a structured three-segment disconnect stage so UIs
+// can distinguish control-plane auth/network issues, relay outages, and offline target hosts.
+type TransportError struct {
+	Stage   string
+	Message string
+	Err     error `tstype:"unknown"`
+}
+
+func (e *TransportError) Error() string {
+	if e == nil {
+		return ""
+	}
+	if e.Message != "" {
+		return e.Message
+	}
+	if e.Err != nil {
+		return e.Err.Error()
+	}
+	return e.Stage
+}
+
+func (e *TransportError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
 type AvatarSource struct {
 	Kind  string `json:"kind"`
 	Value string `json:"value,omitempty"`
@@ -445,37 +479,37 @@ type DelegationOrigin struct {
 // Intent is a proposed user action. Execution credentials, providers and paths
 // are never chosen by a controller. Only the owning Host can record a receipt.
 type Intent struct {
-	Private        bool              `json:"private,omitempty"`
-	ID             string            `json:"id"`
-	Kind           string            `json:"kind"`
-	DeviceID       string            `json:"deviceId"`
-	AgentID        string            `json:"agentId,omitempty"`
-	WorkingCopyID  string            `json:"workingCopyId,omitempty"`
-	ChatID         string            `json:"chatId,omitempty"`
-	SessionID      string            `json:"sessionId,omitempty"`
-	RunID          string            `json:"runId,omitempty"`
-	RequestID      string            `json:"requestId,omitempty"`
-	TaskID         string            `json:"taskId,omitempty"`
-	Operation       string            `json:"operation,omitempty"`
-	Delivery        string            `json:"delivery,omitempty"`
-	SteerRunID      string            `json:"steerRunId,omitempty"`
-	AfterRunIDs     []string          `json:"afterRunIds,omitempty"`
+	Private              bool              `json:"private,omitempty"`
+	ID                   string            `json:"id"`
+	Kind                 string            `json:"kind"`
+	DeviceID             string            `json:"deviceId"`
+	AgentID              string            `json:"agentId,omitempty"`
+	WorkingCopyID        string            `json:"workingCopyId,omitempty"`
+	ChatID               string            `json:"chatId,omitempty"`
+	SessionID            string            `json:"sessionId,omitempty"`
+	RunID                string            `json:"runId,omitempty"`
+	RequestID            string            `json:"requestId,omitempty"`
+	TaskID               string            `json:"taskId,omitempty"`
+	Operation            string            `json:"operation,omitempty"`
+	Delivery             string            `json:"delivery,omitempty"`
+	SteerRunID           string            `json:"steerRunId,omitempty"`
+	AfterRunIDs          []string          `json:"afterRunIds,omitempty"`
 	EditRunID            string            `json:"editRunId,omitempty"`
 	ReplaceRunID         string            `json:"replaceRunId,omitempty"`
 	HandoffFromSessionID string            `json:"handoffFromSessionId,omitempty"`
 	ReferenceSource      bool              `json:"referenceSource,omitempty"`
-	Quiet           bool              `json:"quiet,omitempty"`
-	AllowApprovals  *bool             `json:"allowApprovals,omitempty"`
-	Permission      string            `json:"permission,omitempty"`
-	Text            string            `json:"text,omitempty"`
-	Selection      *ModelSelection   `json:"selection,omitempty"`
-	AttachmentIDs  []string          `json:"attachmentIds,omitempty"`
-	References     []Reference       `json:"references,omitempty"`
-	Quote          *MessageQuote     `json:"quote,omitempty"`
-	Answer         *Answer           `json:"answer,omitempty"`
-	Delegation     *DelegationOrigin `json:"delegation,omitempty"`
-	ActorUserID    string            `json:"actorUserId,omitempty"`
-	OriginDeviceID string            `json:"originDeviceId,omitempty"`
+	Quiet                bool              `json:"quiet,omitempty"`
+	AllowApprovals       *bool             `json:"allowApprovals,omitempty"`
+	Permission           string            `json:"permission,omitempty"`
+	Text                 string            `json:"text,omitempty"`
+	Selection            *ModelSelection   `json:"selection,omitempty"`
+	AttachmentIDs        []string          `json:"attachmentIds,omitempty"`
+	References           []Reference       `json:"references,omitempty"`
+	Quote                *MessageQuote     `json:"quote,omitempty"`
+	Answer               *Answer           `json:"answer,omitempty"`
+	Delegation           *DelegationOrigin `json:"delegation,omitempty"`
+	ActorUserID          string            `json:"actorUserId,omitempty"`
+	OriginDeviceID       string            `json:"originDeviceId,omitempty"`
 }
 type Receipt struct {
 	ID        string `json:"id"`

@@ -10,17 +10,25 @@ import (
 	"lever/internal/model"
 )
 
-func agentTopicsFilterSQL(includeMain bool) string {
+func peerChatVisibilitySQL(peerScoped bool, hubParam, spaceParam, chatExpr string) string {
+	if !peerScoped {
+		return ""
+	}
+	return "\nAND EXISTS(SELECT 1 FROM peer_chats pc WHERE pc.hub=" + hubParam + " AND pc.space=" + spaceParam + " AND pc.chat_id=" + chatExpr + ")"
+}
+
+func agentTopicsFilterSQL(includeMain bool, posCond string, peerScoped bool, hubParam, spaceParam string) string {
 	kindCond := "s.kind='topic'"
 	if includeMain {
 		kindCond = "s.kind IN ('topic','main')"
 	}
-	return ` WHERE r.agent_id=?1 AND r.position BETWEEN ?2 AND ?3 AND r.status NOT IN ('steering','steered','cancelled')
+	return ` WHERE r.agent_id=?1 AND ` + posCond + ` AND r.status NOT IN ('steering','steered','cancelled')
 AND ` + kindCond + `
 AND json_extract(s.data,'$.sourceRunId') IS NULL
-AND COALESCE(json_extract(s.data,'$.comparison.chatId'),'')!=r.chat_id
-AND r.position=(
-  SELECT MIN(position) FROM runs WHERE session_id=s.id AND status NOT IN ('steering','steered','cancelled')
+AND COALESCE(json_extract(s.data,'$.comparison.chatId'),'')!=r.chat_id` +
+		peerChatVisibilitySQL(peerScoped, hubParam, spaceParam, "r.chat_id") + `
+AND NOT EXISTS(
+  SELECT 1 FROM runs r2 WHERE r2.session_id=s.id AND r2.position IS NOT NULL AND r2.position<r.position AND r2.status NOT IN ('steering','steered','cancelled')
 )`
 }
 
@@ -76,8 +84,13 @@ func (s *Store) loadTopicPreviews(ctx context.Context, tx *sql.Tx, entries []mod
 LEFT JOIN channel_deliveries d ON d.run_id=r.id AND d.part='answer'
 WHERE r.session_id=? AND r.position<? AND r.status NOT IN ('queued','steering','steered','cancelled')
 ORDER BY r.position DESC LIMIT 5`
+	stmt, err := tx.PrepareContext(ctx, previewQuery)
+	if err != nil {
+		return nil, err
+	}
+	defer stmt.Close()
 	for _, sid := range previewIDs {
-		pRows, err := tx.QueryContext(ctx, previewQuery, sid, int64(1)<<62)
+		pRows, err := stmt.QueryContext(ctx, sid, int64(1)<<62)
 		if err != nil {
 			return nil, err
 		}
@@ -101,30 +114,51 @@ ORDER BY r.position DESC LIMIT 5`
 		if len(preview) == 0 {
 			continue
 		}
-		if !opts.LazyToolOutputs {
-			if err := HydrateRunsToolOutputs(ctx, tx, preview); err != nil {
+		previews[sid] = preview
+	}
+	if !opts.LazyToolOutputs && len(previews) > 0 {
+		var offloaded []*model.Run
+		for _, preview := range previews {
+			for i := range preview {
+				if hasOffloadedToolItems(&preview[i]) {
+					offloaded = append(offloaded, &preview[i])
+				}
+			}
+		}
+		if len(offloaded) > 0 {
+			if err := HydrateRunToolOutputs(ctx, tx, offloaded...); err != nil {
 				return nil, err
 			}
 		}
+	}
+	for sid, preview := range previews {
 		s.LiveText.overlayRuns(preview)
 		previews[sid] = preview
 	}
 	return previews, nil
 }
 
-const agentComparisonHistoryFrom = ` FROM comparisons comp JOIN chats c ON c.id=comp.chat_id WHERE c.agent_id=?1 AND comp.position BETWEEN ?2 AND ?3`
+func agentComparisonHistoryFromSQL(posCond string, peerScoped bool, hubParam, spaceParam string) string {
+	return ` FROM comparisons comp JOIN chats c ON c.id=comp.chat_id WHERE c.agent_id=?1 AND ` + posCond +
+		peerChatVisibilitySQL(peerScoped, hubParam, spaceParam, "comp.chat_id")
+}
 
-func resolveAgentTopicRevealPosition(ctx context.Context, tx *sql.Tx, agentID, targetID string, includeMain bool) (int64, error) {
+func resolveAgentTopicRevealPosition(ctx context.Context, tx *sql.Tx, agentID, targetID string, includeMain bool, peerScope *model.SharedScope) (int64, error) {
 	kindCond := "kind='topic'"
 	sessionKindCond := "s.kind='topic'"
 	if includeMain {
 		kindCond = "kind IN ('topic','main')"
 		sessionKindCond = "s.kind IN ('topic','main')"
 	}
+	peerScoped := peerScope != nil
+	args := []any{agentID, targetID}
+	if peerScoped {
+		args = append(args, peerScope.HubID, peerScope.SpaceID)
+	}
 	var position int64
 	err := tx.QueryRowContext(ctx, `SELECT COALESCE((
   SELECT MIN(r2.position) FROM runs r2
-  WHERE r2.session_id=s.id AND r2.status NOT IN ('steering','steered','cancelled')
+  WHERE r2.session_id=s.id AND r2.position IS NOT NULL AND r2.status NOT IN ('steering','steered','cancelled')
 ),0)
 FROM (
   SELECT id AS session_id FROM sessions WHERE id=?2 AND `+kindCond+`
@@ -136,14 +170,16 @@ JOIN chats c ON c.id=s.chat_id
 WHERE c.agent_id=?1
   AND `+sessionKindCond+`
   AND json_extract(s.data,'$.sourceRunId') IS NULL
-  AND COALESCE(json_extract(s.data,'$.comparison.chatId'),'')!=s.chat_id
-LIMIT 1`, agentID, targetID).Scan(&position)
+  AND COALESCE(json_extract(s.data,'$.comparison.chatId'),'')!=s.chat_id`+
+		peerChatVisibilitySQL(peerScoped, "?3", "?4", "s.chat_id")+`
+LIMIT 1`, args...).Scan(&position)
 	if errors.Is(err, sql.ErrNoRows) {
 		if includeMain {
 			cErr := tx.QueryRowContext(ctx, `SELECT comp.position FROM comparisons comp
 JOIN chats c ON c.id=comp.chat_id
-WHERE c.agent_id=?1 AND comp.id=?2
-LIMIT 1`, agentID, targetID).Scan(&position)
+WHERE c.agent_id=?1 AND comp.id=?2`+
+				peerChatVisibilitySQL(peerScoped, "?3", "?4", "comp.chat_id")+`
+LIMIT 1`, args...).Scan(&position)
 			if errors.Is(cErr, sql.ErrNoRows) {
 				return 0, nil
 			}
@@ -184,34 +220,42 @@ func (s *Store) AgentTopicsPageWithOptions(ctx context.Context, agentID string, 
 		return v, sql.ErrNoRows
 	}
 
+	peerScoped := opts.PeerScope != nil
+	var peerArgs []any
+	if peerScoped {
+		peerArgs = []any{opts.PeerScope.HubID, opts.PeerScope.SpaceID}
+	}
+
 	var target int64
 	if opts.ThroughID != "" {
-		target, err = resolveAgentTopicRevealPosition(ctx, tx, agentID, opts.ThroughID, opts.IncludeMain)
+		target, err = resolveAgentTopicRevealPosition(ctx, tx, agentID, opts.ThroughID, opts.IncludeMain, opts.PeerScope)
 		if err != nil {
 			return v, err
 		}
 	}
 
-	filterSQL := agentTopicsFilterSQL(opts.IncludeMain)
-	positionsSQL := `SELECT r.position FROM runs r JOIN sessions s ON r.session_id=s.id` + filterSQL
+	rangeFilterSQL := agentTopicsFilterSQL(opts.IncludeMain, "r.position BETWEEN ?2 AND ?3", peerScoped, "?5", "?6")
+	positionsSQL := `SELECT r.position FROM runs r JOIN sessions s ON r.session_id=s.id` + rangeFilterSQL
 	if opts.IncludeMain {
-		positionsSQL += ` UNION ALL SELECT comp.position` + agentComparisonHistoryFrom
+		positionsSQL += ` UNION ALL SELECT comp.position` + agentComparisonHistoryFromSQL("comp.position BETWEEN ?2 AND ?3", peerScoped, "?5", "?6")
 	}
-	window, err := readHistoryWindow(ctx, tx, positionsSQL, agentID, before, opts.After, target, limit)
+	window, err := readHistoryWindow(ctx, tx, positionsSQL, agentID, before, opts.After, target, limit, peerArgs...)
 	if err != nil {
 		return v, err
 	}
 	v.HasMore, v.NextAfter = window.nextBefore != 0, window.nextAfter
 
-	if window.first > 0 {
+	if len(window.positions) > 0 {
+		exactFilterSQL := agentTopicsFilterSQL(opts.IncludeMain, "r.position IN (SELECT value FROM json_each(?2))", peerScoped, "?3", "?4")
 		querySQL := `SELECT r.position, 'session', ` + RunWithWaitingOn + `, s.data
 FROM runs r JOIN sessions s ON r.session_id=s.id
-LEFT JOIN channel_deliveries d ON d.run_id=r.id AND d.part='answer'` + filterSQL
+LEFT JOIN channel_deliveries d ON d.run_id=r.id AND d.part='answer'` + exactFilterSQL
 		if opts.IncludeMain {
-			querySQL += ` UNION ALL SELECT comp.position, 'comparison', comp.data, ''` + agentComparisonHistoryFrom
+			querySQL += ` UNION ALL SELECT comp.position, 'comparison', comp.data, ''` + agentComparisonHistoryFromSQL("comp.position IN (SELECT value FROM json_each(?2))", peerScoped, "?3", "?4")
 		}
 		querySQL += ` ORDER BY 1 DESC`
-		rows, err := tx.QueryContext(ctx, querySQL, agentID, window.first, window.last)
+		queryArgs := append([]any{agentID, JSON(window.positions)}, peerArgs...)
+		rows, err := tx.QueryContext(ctx, querySQL, queryArgs...)
 		if err != nil {
 			return v, err
 		}
@@ -316,25 +360,11 @@ LEFT JOIN channel_deliveries d ON d.run_id=r.id AND d.part='answer'` + filterSQL
 		}
 		s.LiveText.overlayRuns(v.Runs)
 
-		mergedDelegations := model.ChatDelegations{
-			Outgoing: map[string][]model.DelegatedRun{},
-			Sources:  map[string]model.DelegationTarget{},
+		mergedDelegations, err := chatDelegationsForChatsTx(ctx, tx, chatIDs)
+		if err != nil {
+			return v, err
 		}
-		for _, cid := range chatIDs {
-			d, err := chatDelegationsTx(ctx, tx, cid)
-			if err != nil {
-				return v, err
-			}
-			for parentID, children := range d.Outgoing {
-				mergedDelegations.Outgoing[parentID] = append(mergedDelegations.Outgoing[parentID], children...)
-			}
-			for sid, src := range d.Sources {
-				mergedDelegations.Sources[sid] = src
-			}
-		}
-		if len(mergedDelegations.Sources) == 0 {
-			mergedDelegations.Sources = nil
-		}
+		mergedDelegations.Source = nil
 		if len(mergedDelegations.Outgoing) > 0 || len(mergedDelegations.Sources) > 0 {
 			v.Delegations = &mergedDelegations
 		}
@@ -344,14 +374,16 @@ LEFT JOIN channel_deliveries d ON d.run_id=r.id AND d.part='answer'` + filterSQL
 	for _, run := range v.Runs {
 		runIDs = append(runIDs, run.ID)
 	}
+	reqArgs := append([]any{agentID, JSON(runIDs)}, peerArgs...)
 	v.Requests, err = List[model.Request](ctx, tx, `SELECT data FROM (
   SELECT q.rowid AS rid, q.data FROM requests q
   CROSS JOIN runs r ON r.id=q.run_id
-  WHERE q.status='pending' AND r.agent_id=?1
+  WHERE q.status='pending' AND r.agent_id=?1`+
+		peerChatVisibilitySQL(peerScoped, "?3", "?4", "q.chat_id")+`
   UNION
   SELECT q.rowid AS rid, q.data FROM requests q
   WHERE q.run_id IN (SELECT value FROM json_each(?2))
-) ORDER BY rid`, agentID, JSON(runIDs))
+) ORDER BY rid`, reqArgs...)
 	if err != nil {
 		return v, err
 	}

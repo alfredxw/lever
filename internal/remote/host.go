@@ -32,6 +32,7 @@ type Host struct {
 	peerMux                   http.Handler
 	rtMu                      sync.Mutex
 	rtByScope                 map[model.SharedScope]*realtime.Broker
+	rtLastActive              map[model.SharedScope]time.Time
 	rtCancel                  context.CancelFunc
 	webE2EEMu                 sync.Mutex
 	webE2EESessions           map[*webE2EESession]struct{}
@@ -133,7 +134,12 @@ func Start(a *app.App, works http.Handler) *Host {
 	h.relayCloud = newRelayCloudManager(h)
 	h.lanClient.DialCustom = h.dialCustomPeer
 	h.lanClient.CanDialRelay = h.canDialRelayPeer
-	h.lanClient.OnNetworkChanged = relay.ResetTransportHints
+	h.lanClient.OnNetworkChanged = func() {
+		relay.ResetTransportHints()
+		if h.relayCloud != nil {
+			h.relayCloud.OnNetworkChanged()
+		}
+	}
 	h.loadInitialPushConfig()
 	h.lanClient.OnAddressResolved = func(_ p.ClientState, host, addr string) {
 		if host == "" || addr == "" {

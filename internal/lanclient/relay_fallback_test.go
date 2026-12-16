@@ -7,9 +7,13 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
+	"io"
 	"math/big"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -17,7 +21,7 @@ import (
 	p "lever/internal/remoteproto"
 )
 
-func startPinnedTestHost(t *testing.T, hostID, name string, priv ed25519.PrivateKey) (string, func()) {
+func pinnedTestCertificate(t *testing.T, priv ed25519.PrivateKey) tls.Certificate {
 	t.Helper()
 	pub := priv.Public().(ed25519.PublicKey)
 	sn, _ := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
@@ -33,6 +37,13 @@ func startPinnedTestHost(t *testing.T, hostID, name string, priv ed25519.Private
 	if err != nil {
 		t.Fatal(err)
 	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv}
+}
+
+func startPinnedTestHost(t *testing.T, hostID, name string, priv ed25519.PrivateKey) (string, func()) {
+	t.Helper()
+	pub := priv.Public().(ed25519.PublicKey)
+	cert := pinnedTestCertificate(t, priv)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -53,7 +64,7 @@ func startPinnedTestHost(t *testing.T, hostID, name string, priv ed25519.Private
 	go func() {
 		_ = srv.Serve(tls.NewListener(ln, &tls.Config{
 			MinVersion:   tls.VersionTLS13,
-			Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: priv}},
+			Certificates: []tls.Certificate{cert},
 		}))
 	}()
 	return ln.Addr().String(), func() { _ = srv.Close() }
@@ -218,5 +229,175 @@ func TestCachedRelayRouteUpgradesBackToLAN(t *testing.T) {
 	}
 	if relayDialed.Load() != beforeRelay {
 		t.Fatalf("expected upgraded HostInfo to bypass Relay, relayDialed went %d -> %d", beforeRelay, relayDialed.Load())
+	}
+}
+
+func TestRelayProbeSharedAcrossSlowHandshakeAndCallerCancellation(t *testing.T) {
+	t.Parallel()
+	host := p.NewID()
+	_, priv, _ := ed25519.GenerateKey(rand.Reader)
+	st := makeDirectState(t, host, priv, p.RelayAddrPrefix+host)
+	var requests, dials atomic.Int32
+	addr, stop := startFakeLANHost(t, host, priv, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		_ = json.NewEncoder(w).Encode(p.Device{Identity: st.Membership.Hub})
+	}))
+	defer stop()
+	started := make(chan struct{})
+	c := &Client{DialCustom: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		if dials.Add(1) == 1 {
+			close(started)
+			// Remote setup exceeds the old 3.5s LAN budget.
+			time.Sleep(4 * time.Second)
+		}
+		return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+	}}
+	c.SetLANAvailable(false)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { _, err := c.ProbeHost(ctx, st, host); done <- err }()
+	select {
+	case <-started:
+	case err := <-done:
+		t.Fatalf("probe did not dial: %v", err)
+	}
+	cancel()
+	if err := <-done; err != context.Canceled {
+		t.Fatalf("cancelled probe: %v", err)
+	}
+	if dev, err := c.ProbeHost(t.Context(), st, host); err != nil || dev.ID != host {
+		t.Fatalf("shared probe: %v, %v", dev, err)
+	}
+	if dials.Load() != 1 || requests.Load() != 1 {
+		t.Fatalf("dials=%d requests=%d", dials.Load(), requests.Load())
+	}
+}
+
+func TestRelayProbeNetworkChangeAndTimeout(t *testing.T) {
+	host := p.NewID()
+	_, priv, _ := ed25519.GenerateKey(rand.Reader)
+	st := makeDirectState(t, host, priv, p.RelayAddrPrefix+host)
+	started := make(chan struct{})
+	var requests atomic.Int32
+	addr, stop := startFakeLANHost(t, host, priv, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch requests.Add(1) {
+		case 1:
+			close(started)
+			<-r.Context().Done()
+		case 2:
+			<-r.Context().Done()
+		default:
+			_ = json.NewEncoder(w).Encode(p.Device{Identity: st.Membership.Hub})
+		}
+	}))
+	defer stop()
+	c := &Client{DialCustom: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+	}}
+	c.SetLANAvailable(false)
+	done := make(chan error, 1)
+	go func() { _, err := c.ProbeHost(t.Context(), st, host); done <- err }()
+	select {
+	case <-started:
+	case err := <-done:
+		t.Fatalf("probe did not reach host: %v", err)
+	}
+	c.NetworkChanged()
+	if err := <-done; err != context.Canceled {
+		t.Fatalf("old network probe: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 250*time.Millisecond)
+	defer cancel()
+	if _, err := c.HostInfo(ctx, st, host); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("timeout: %v", err)
+	}
+	if c.ActiveRouteAddress(st, host) != st.LANAddr || len(c.transports) != 1 {
+		t.Fatal("caller deadline discarded shared route or pool")
+	}
+	if dev, err := c.ProbeHost(t.Context(), st, host); err != nil || dev.ID != host {
+		t.Fatalf("fresh probe: %v, %v", dev, err)
+	}
+}
+
+func TestRelayColdBurstMultiplexesRequests(t *testing.T) {
+	host := p.NewID()
+	_, priv, _ := ed25519.GenerateKey(rand.Reader)
+	st := makeDirectState(t, host, priv, p.RelayAddrPrefix+host)
+	const burst = 8
+	var dials, reads atomic.Int32
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor != 2 {
+			t.Errorf("expected HTTP/2, got %s", r.Proto)
+		}
+		reads.Add(1)
+		_, _ = io.WriteString(w, "ok")
+	}))
+	srv.EnableHTTP2 = true
+	srv.TLS = &tls.Config{Certificates: []tls.Certificate{pinnedTestCertificate(t, priv)}}
+	srv.StartTLS()
+	defer srv.Close()
+	c := &Client{DialCustom: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		dials.Add(1)
+		time.Sleep(180 * time.Millisecond)
+		return (&net.Dialer{}).DialContext(ctx, "tcp", srv.Listener.Addr().String())
+	}}
+	c.SetLANAvailable(false)
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	var wg sync.WaitGroup
+	for range burst {
+		wg.Go(func() {
+			resp, err := c.OpenPeer(ctx, st, host, http.MethodGet, "/peer/v1/overview", nil, nil)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer resp.Body.Close()
+			if data, err := io.ReadAll(resp.Body); err != nil || string(data) != "ok" {
+				t.Errorf("bad response: %q (%v)", data, err)
+			}
+		})
+	}
+	wg.Wait()
+	t.Logf("reads=%d relay dials=%d", reads.Load(), dials.Load())
+	if reads.Load() != burst || dials.Load() > 2 {
+		t.Fatal("cold start did not share relay transports")
+	}
+}
+
+func TestRelayRecoversReadAfterBrokenConnection(t *testing.T) {
+	host := p.NewID()
+	_, priv, _ := ed25519.GenerateKey(rand.Reader)
+	st := makeDirectState(t, host, priv, p.RelayAddrPrefix+host)
+	addr, stop := startFakeLANHost(t, host, priv, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, "ok") }))
+	defer stop()
+	for _, tc := range []struct {
+		method    string
+		failure   error
+		wantDials int32
+	}{
+		{http.MethodGet, io.ErrUnexpectedEOF, 2},
+		{http.MethodPost, io.ErrUnexpectedEOF, 1},
+		{http.MethodGet, errors.New("access denied"), 1},
+	} {
+		var dials atomic.Int32
+		c := &Client{DialCustom: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			if dials.Add(1) == 1 {
+				return nil, tc.failure
+			}
+			return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+		}}
+		c.SetLANAvailable(false)
+		if _, err := c.DirectRealtimeTarget(t.Context(), st, host); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := c.OpenPeer(t.Context(), st, host, tc.method, "/peer/v1/overview", nil, nil)
+		if resp != nil {
+			resp.Body.Close()
+		}
+		if dials.Load() != tc.wantDials || (err == nil) != (tc.wantDials == 2) {
+			t.Errorf("%s %v: dials=%d err=%v", tc.method, tc.failure, dials.Load(), err)
+		}
 	}
 }

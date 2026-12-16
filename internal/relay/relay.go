@@ -103,6 +103,33 @@ func (h *hostTunnel) removeBridge(b *activeBridge) {
 	h.mu.Unlock()
 }
 
+func (h *hostTunnel) bridgeCount() int {
+	h.mu.Lock()
+	n := len(h.bridges)
+	h.mu.Unlock()
+	return n
+}
+
+func (h *hostTunnel) drainAndClose(r *Relay, reason string, grace time.Duration) {
+	if grace > 0 && h.bridgeCount() > 0 {
+		deadline := time.Now().Add(grace)
+		ticker := time.NewTicker(50 * time.Millisecond)
+		defer ticker.Stop()
+		for h.bridgeCount() > 0 && time.Now().Before(deadline) {
+			if r != nil && r.isRevoked(h.key.accountID, h.key.hostID, h.connected.Unix()) {
+				break
+			}
+			select {
+			case <-h.session.CloseChan():
+				goto done
+			case <-ticker.C:
+			}
+		}
+	}
+done:
+	h.closeWithNotice(reason)
+}
+
 func (h *hostTunnel) closeAllBridges() {
 	h.mu.Lock()
 	list := make([]*activeBridge, 0, len(h.bridges))
@@ -220,6 +247,11 @@ type Relay struct {
 	mu    sync.RWMutex
 	hosts map[hostKey]*hostTunnel
 
+	revokedMu sync.RWMutex
+	revokedAt map[string]int64 // "acc:<aid>" or "dev:<aid>:<did>" -> unix revocation timestamp
+
+	presenceNotifyCh chan struct{}
+
 	bgCancel context.CancelFunc
 	bgWG     sync.WaitGroup
 }
@@ -298,8 +330,10 @@ func New(cfg Config) (*Relay, error) {
 		push:       cfg.Push,
 		corsSet:    corsSet,
 		corsAny:    corsAny,
-		startedAt:  time.Now().UTC(),
-		hosts:      map[hostKey]*hostTunnel{},
+		startedAt:        time.Now().UTC(),
+		hosts:            map[hostKey]*hostTunnel{},
+		revokedAt:        map[string]int64{},
+		presenceNotifyCh: make(chan struct{}, 1),
 	}
 	if cfg.AdvertiseQUICPort > 0 {
 		r.quicPort.Store(int32(cfg.AdvertiseQUICPort))
@@ -350,7 +384,7 @@ func (r *Relay) Start(ctx context.Context) error {
 			}
 		}()
 
-		// Periodic heartbeat + byte usage reporting
+		// Periodic heartbeat + byte usage reporting + event-driven presence flush
 		if r.cfg.InternalToken != "" {
 			r.bgWG.Add(1)
 			go func() {
@@ -361,6 +395,20 @@ func (r *Relay) Start(ctx context.Context) error {
 					select {
 					case <-bgCtx.Done():
 						return
+					case <-r.presenceNotifyCh:
+						// Coalesce burst reconnects for 400ms before pushing presence snapshot.
+						timer := time.NewTimer(400 * time.Millisecond)
+						select {
+						case <-bgCtx.Done():
+							timer.Stop()
+							return
+						case <-timer.C:
+						}
+						rCtx, c := context.WithTimeout(bgCtx, 10*time.Second)
+						if err := r.ReportUsage(rCtx, true); err != nil {
+							r.logger.Warn("event-driven presence report failed", "error", err)
+						}
+						c()
 					case <-t.C:
 						rCtx, c := context.WithTimeout(bgCtx, 10*time.Second)
 						if err := r.ReportUsage(rCtx, true); err != nil {
@@ -373,7 +421,7 @@ func (r *Relay) Start(ctx context.Context) error {
 		}
 	}
 
-	// Periodic JTI cache & dropbox TTL cleanup
+	// Periodic JTI cache, revocation watermark & dropbox TTL cleanup
 	r.bgWG.Add(1)
 	go func() {
 		defer r.bgWG.Done()
@@ -384,7 +432,9 @@ func (r *Relay) Start(ctx context.Context) error {
 			case <-bgCtx.Done():
 				return
 			case <-t.C:
-				r.jti.prune(time.Now().UTC().Unix())
+				nowUnix := time.Now().UTC().Unix()
+				r.jti.prune(nowUnix)
+				r.pruneRevocations(nowUnix)
 				if r.dropbox != nil {
 					r.dropbox.PruneAll()
 				}
@@ -475,6 +525,7 @@ func (r *Relay) wrapMiddleware(next http.Handler) http.Handler {
 				w.Header().Set("Vary", "Origin")
 				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
 				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Lever-Device-ID, X-Lever-Target-Host, X-Lever-Protocol, X-Lever-Dropbox-Kind")
+				w.Header().Set("Access-Control-Max-Age", "86400")
 			}
 			if req.Method == http.MethodOptions {
 				if !r.originAllowed(origin, req.Host) {
@@ -671,9 +722,62 @@ func (r *Relay) handleInternalDisconnect(w http.ResponseWriter, req *http.Reques
 	})
 }
 
+func (r *Relay) notifyPresenceChanged() {
+	if r.presenceNotifyCh == nil {
+		return
+	}
+	select {
+	case r.presenceNotifyCh <- struct{}{}:
+	default:
+	}
+}
+
+func (r *Relay) recordRevocation(accountID, deviceID string) {
+	nowUnix := time.Now().UTC().Unix()
+	r.revokedMu.Lock()
+	if deviceID == "" {
+		r.revokedAt["acc:"+accountID] = nowUnix
+	} else {
+		r.revokedAt["dev:"+accountID+":"+deviceID] = nowUnix
+	}
+	r.revokedMu.Unlock()
+}
+
+func (r *Relay) isRevoked(accountID, deviceID string, issuedAtUnix int64) bool {
+	if accountID == "" {
+		return false
+	}
+	r.revokedMu.RLock()
+	defer r.revokedMu.RUnlock()
+	if ts, ok := r.revokedAt["acc:"+accountID]; ok && issuedAtUnix <= ts {
+		return true
+	}
+	if deviceID != "" {
+		if ts, ok := r.revokedAt["dev:"+accountID+":"+deviceID]; ok && issuedAtUnix <= ts {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *Relay) pruneRevocations(nowUnix int64) {
+	// Retain revocation watermarks slightly longer than max 24h Host Lease TTL.
+	const maxRetentionSeconds = 26 * 3600
+	r.revokedMu.Lock()
+	for k, ts := range r.revokedAt {
+		if nowUnix-ts > maxRetentionSeconds {
+			delete(r.revokedAt, k)
+		}
+	}
+	r.revokedMu.Unlock()
+}
+
 // Disconnect immediately severs active host tunnels and/or client bridges for an
 // account or specific device. Used when devices are revoked or accounts suspended.
 func (r *Relay) Disconnect(accountID, deviceID, reason string) (hostsClosed, bridgesClosed int) {
+	if r.cfg.Mode == ModeCloud && accountID != "" {
+		r.recordRevocation(accountID, deviceID)
+	}
 	var toCloseHosts []*hostTunnel
 	var remainingAccountHosts []*hostTunnel
 
@@ -725,7 +829,7 @@ func (r *Relay) handleHostWS(w http.ResponseWriter, req *http.Request) {
 	}
 	defer ws.CloseNow()
 
-	conn := websocket.NetConn(req.Context(), ws, websocket.MessageBinary)
+	conn := tunnelmux.WebSocketNetConn(req.Context(), ws)
 	session, err := tunnelmux.NewSMUXClient(conn)
 	if err != nil {
 		return
@@ -777,7 +881,7 @@ func (r *Relay) handleConnectWS(w http.ResponseWriter, req *http.Request) {
 	defer ws.CloseNow()
 
 	clientConn := &wsBridgeConn{
-		Conn: websocket.NetConn(req.Context(), ws, websocket.MessageBinary),
+		Conn: tunnelmux.WebSocketNetConn(req.Context(), ws),
 		ws:   ws,
 	}
 	if err := r.bridgeClientToHost(req.Context(), p, host, clientConn); err != nil {
@@ -790,11 +894,14 @@ type wsBridgeConn struct {
 	ws *websocket.Conn
 }
 
-// CloseWrite sends a WebSocket NormalClosure frame before netConn.Close cancels
-// the reader context, preventing an abrupt TCP close race when the host closes
-// its stream cleanly after sending a response.
+// CloseWrite triggers a WebSocket NormalClosure frame asynchronously so a clean
+// host EOF reaches healthy clients without blocking bridge teardown for 5-10s
+// inside coder/websocket's close handshake when the client socket is dead.
 func (c *wsBridgeConn) CloseWrite() error {
-	return c.ws.Close(websocket.StatusNormalClosure, "")
+	go func() {
+		_ = c.ws.Close(websocket.StatusNormalClosure, "")
+	}()
+	return nil
 }
 
 // --- QUIC Listener & Connection Handler ---
@@ -853,26 +960,12 @@ func (r *Relay) HandleQUICConn(parent context.Context, conn *quic.Conn) {
 	}
 	_ = ctrl.SetReadDeadline(time.Time{})
 
-	reject := func(status int, msg string) {
-		_ = ctrl.WriteFrame(QUICReply{OK: false, Status: status, Error: msg})
-		_ = ctrl.Close()
-		_ = st.SetReadDeadline(time.Now().Add(250 * time.Millisecond))
-		var drain [1]byte
-		_, _ = st.Read(drain[:])
-	}
-
-	if hs.Action != ActionHost && hs.Action != ActionConnect {
-		reject(http.StatusBadRequest, "unsupported action")
-		return
-	}
-	singleUse := hs.Action == ActionConnect
-	p, status, err := r.authenticate(ctx, hs.Action, hs.Ticket, hs.DeviceID, hs.TargetHostID, hs.Protocol, singleUse)
-	if err != nil {
-		reject(status, err.Error())
-		return
-	}
-
 	if hs.Action == ActionHost {
+		p, status, err := r.authenticate(ctx, hs.Action, hs.Ticket, hs.DeviceID, hs.TargetHostID, hs.Protocol, false)
+		if err != nil {
+			r.rejectQUICStream(st, ctrl, status, err.Error())
+			return
+		}
 		if err := ctrl.WriteFrame(QUICReply{OK: true, RelayID: r.cfg.RelayID}); err != nil {
 			return
 		}
@@ -880,20 +973,74 @@ func (r *Relay) HandleQUICConn(parent context.Context, conn *quic.Conn) {
 		return
 	}
 
-	// ActionConnect over QUIC: after QUICReply{OK:true}, stream #1 immediately
-	// becomes the raw blind byte stream bridged to the target Host!
+	if hs.Action != ActionConnect {
+		r.rejectQUICStream(st, ctrl, http.StatusBadRequest, "unsupported action")
+		return
+	}
+
+	// ActionConnect over QUIC supports multiplexing multiple blind streams over
+	// one QUIC connection. Each stream begins with its own QUICHandshake and
+	// receives QUICReply before raw byte bridging starts.
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		r.handleQUICConnectStream(ctx, st, ctrl, hs)
+	}()
+	for {
+		nextSt, err := session.Accept()
+		if err != nil {
+			break
+		}
+		wg.Add(1)
+		go func(stream net.Conn) {
+			defer wg.Done()
+			c := tunnelmux.NewControlConn(stream)
+			_ = c.SetReadDeadline(time.Now().Add(10 * time.Second))
+			var nextHS QUICHandshake
+			if err := c.ReadFrame(&nextHS); err != nil {
+				_ = stream.Close()
+				return
+			}
+			_ = c.SetReadDeadline(time.Time{})
+			if nextHS.Action != ActionConnect {
+				r.rejectQUICStream(stream, c, http.StatusBadRequest, "expected connect action")
+				return
+			}
+			r.handleQUICConnectStream(ctx, stream, c, nextHS)
+		}(nextSt)
+	}
+	wg.Wait()
+}
+
+func (r *Relay) rejectQUICStream(st net.Conn, ctrl *tunnelmux.ControlConn, status int, msg string) {
+	_ = ctrl.WriteFrame(QUICReply{OK: false, Status: status, Error: msg})
+	_ = ctrl.Close()
+	_ = st.SetReadDeadline(time.Now().Add(250 * time.Millisecond))
+	var drain [1]byte
+	_, _ = st.Read(drain[:])
+}
+
+func (r *Relay) handleQUICConnectStream(ctx context.Context, st net.Conn, ctrl *tunnelmux.ControlConn, hs QUICHandshake) {
+	defer st.Close()
+	p, status, err := r.authenticate(ctx, hs.Action, hs.Ticket, hs.DeviceID, hs.TargetHostID, hs.Protocol, true)
+	if err != nil {
+		r.rejectQUICStream(st, ctrl, status, err.Error())
+		return
+	}
 	host := r.lookupHost(p.AccountID, p.TargetHostID)
 	if host == nil {
-		reject(http.StatusServiceUnavailable, "target host is offline")
+		r.rejectQUICStream(st, ctrl, http.StatusServiceUnavailable, "target host is offline")
 		return
 	}
 	if err := r.consumeConnectTicket(p); err != nil {
-		reject(http.StatusUnauthorized, err.Error())
+		r.rejectQUICStream(st, ctrl, http.StatusUnauthorized, err.Error())
 		return
 	}
 	if err := ctrl.WriteFrame(QUICReply{OK: true, RelayID: r.cfg.RelayID}); err != nil {
 		return
 	}
+	_ = st.SetDeadline(time.Time{})
 	_ = r.bridgeClientToHost(ctx, p, host, st)
 }
 
@@ -920,18 +1067,28 @@ func (r *Relay) serveHostTunnel(parent context.Context, p authPrincipal, session
 	r.hosts[key] = ht
 	r.mu.Unlock()
 	if old != nil {
-		old.closeWithNotice("replaced by newer tunnel")
+		if old.bridgeCount() == 0 {
+			old.closeWithNotice("replaced by newer tunnel")
+		} else {
+			go old.drainAndClose(r, "replaced by newer tunnel", 5*time.Second)
+		}
 	}
 
 	r.metrics.activeHosts.Add(1)
 	r.metrics.totalHosts.Add(1)
+	r.notifyPresenceChanged()
 	defer func() {
 		r.metrics.activeHosts.Add(-1)
 		r.mu.Lock()
+		removed := false
 		if r.hosts[key] == ht {
 			delete(r.hosts, key)
+			removed = true
 		}
 		r.mu.Unlock()
+		if removed {
+			r.notifyPresenceChanged()
+		}
 		ht.closeAllBridges()
 		_ = ctrl.Close()
 		_ = session.Close()
@@ -957,7 +1114,7 @@ func (r *Relay) serveHostTunnel(parent context.Context, p authPrincipal, session
 
 	// Keepalive ping loop
 	go func() {
-		ticker := time.NewTicker(25 * time.Second)
+		ticker := time.NewTicker(20 * time.Second)
 		defer ticker.Stop()
 		for {
 			select {
@@ -980,7 +1137,7 @@ func (r *Relay) serveHostTunnel(parent context.Context, p authPrincipal, session
 
 	// Control frame read loop
 	for {
-		_ = ctrl.SetReadDeadline(time.Now().Add(55 * time.Second))
+		_ = ctrl.SetReadDeadline(time.Now().Add(50 * time.Second))
 		var frame ControlFrame
 		if err := ctrl.ReadFrame(&frame); err != nil {
 			return
@@ -1115,7 +1272,7 @@ func (r *Relay) bridgeClientToHost(parent context.Context, p authPrincipal, host
 				ab.close()
 				<-done
 				return bridgeCtx.Err()
-			case <-time.After(5 * time.Second):
+			case <-time.After(3 * time.Second):
 				ab.close()
 				<-done
 				return nil
@@ -1134,18 +1291,28 @@ func (r *Relay) bridgeClientToHost(parent context.Context, p authPrincipal, host
 
 var errQuotaExceeded = errors.New("relay bandwidth quota exceeded")
 
+const bridgeWriteTimeout = 30 * time.Second
+
 type meteredWriter struct {
-	dst       io.Writer
-	relay     *Relay
-	accountID string
-	inbound   bool
-	enforced  bool
-	remaining *atomic.Int64
+	dst              io.Writer
+	relay            *Relay
+	accountID        string
+	inbound          bool
+	enforced         bool
+	remaining        *atomic.Int64
+	lastDeadlineBump time.Time
 }
 
 func (m *meteredWriter) Write(p []byte) (int, error) {
 	if m.enforced && m.remaining.Add(-int64(len(p))) < 0 {
 		return 0, errQuotaExceeded
+	}
+	if conn, ok := m.dst.(net.Conn); ok {
+		now := time.Now()
+		if now.Sub(m.lastDeadlineBump) >= 5*time.Second {
+			_ = conn.SetWriteDeadline(now.Add(bridgeWriteTimeout))
+			m.lastDeadlineBump = now
+		}
 	}
 	n, err := m.dst.Write(p)
 	if n > 0 {

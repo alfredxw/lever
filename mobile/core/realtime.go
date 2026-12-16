@@ -19,7 +19,10 @@ import (
 func subscribeNodeOverviewPair(client *cgo.Client, c *core, nodeID string) []*cgo.Subscription {
 	var created []*cgo.Subscription
 	for _, ch := range []string{realtime.NodeOverviewChannel(nodeID), realtime.NodeWorksChannel(nodeID)} {
-		sub, err := client.NewSubscription(ch)
+		sub, err := client.NewSubscription(ch, cgo.SubscriptionConfig{
+			Positioned:  true,
+			Recoverable: true,
+		})
 		if err != nil {
 			continue
 		}
@@ -41,7 +44,10 @@ func subscribeNodeOverviewPair(client *cgo.Client, c *core, nodeID string) []*cg
 
 func subscribeChatPair(client *cgo.Client, c *core, nodeID, chatID string) []*cgo.Subscription {
 	var created []*cgo.Subscription
-	if chatSub, err := client.NewSubscription(realtime.NodeChatChannel(nodeID, chatID)); err == nil {
+	if chatSub, err := client.NewSubscription(realtime.NodeChatChannel(nodeID, chatID), cgo.SubscriptionConfig{
+		Positioned:  true,
+		Recoverable: true,
+	}); err == nil {
 		chatSub.OnPublication(func(e cgo.PublicationEvent) {
 			if len(e.Data) == 0 {
 				return
@@ -208,26 +214,27 @@ func (dr *directPeerRealtime) WatchChat(chatID string) {
 }
 
 func (dr *directPeerRealtime) supervise(ctx context.Context) {
-	var wasDisconnected atomic.Bool
-	wasDisconnected.Store(true)
+	// Only trigger a full refresh when recovering from a real disconnect/cycle
+	// where the Centrifuge client lost its recovery offset; initial startup
+	// already runs refreshAll concurrently in Swift/Kotlin, and brief in-client
+	// reconnects recover missed publications via Centrifuge Positioned/Recoverable.
+	var needsFullRefresh atomic.Bool
 	for delay := time.Second; ctx.Err() == nil; delay = min(delay*2, 15*time.Second) {
-		probeCtx, probeCancel := context.WithTimeout(ctx, 3500*time.Millisecond)
-		info, err := dr.core.lan.HostInfo(probeCtx, dr.st, dr.nodeID)
-		probeCancel()
+		info, err := dr.core.lan.ProbeHost(ctx, dr.st, dr.nodeID)
 		if err != nil {
 			var he *p.HTTPError
 			if errors.As(err, &he) && he.Revoked {
 				dr.core.handleDirectRevoked(dr.st)
 				return
 			}
-			wasDisconnected.Store(true)
+			needsFullRefresh.Store(true)
 			if !dr.waitRetry(ctx, delay) {
 				return
 			}
 			continue
 		}
 		if info.Node == nil || !info.Node.Supports(p.FeaturePeer) {
-			wasDisconnected.Store(true)
+			needsFullRefresh.Store(true)
 			if !dr.waitRetry(ctx, delay) {
 				return
 			}
@@ -239,7 +246,7 @@ func (dr *directPeerRealtime) supervise(ctx context.Context) {
 		dialCancel()
 		if err != nil {
 			dr.viaRelay.Store(false)
-			wasDisconnected.Store(true)
+			needsFullRefresh.Store(true)
 			if !dr.waitRetry(ctx, delay) {
 				return
 			}
@@ -261,9 +268,10 @@ func (dr *directPeerRealtime) supervise(ctx context.Context) {
 		client := cgo.NewJsonClient(target.URL, cgo.Config{
 			TLSConfig:         target.TLSConfig,
 			NetDialContext:    target.DialContext,
-			HandshakeTimeout:  8 * time.Second,
-			ReadTimeout:       10 * time.Second,
-			WriteTimeout:      5 * time.Second,
+			HandshakeTimeout:  15 * time.Second,
+			ReadTimeout:       20 * time.Second,
+			WriteTimeout:      12 * time.Second,
+			EnableCompression: true,
 			MinReconnectDelay: 500 * time.Millisecond,
 			MaxReconnectDelay: 10 * time.Second,
 			GetToken: func(_ cgo.ConnectionTokenEvent) (string, error) {
@@ -272,7 +280,7 @@ func (dr *directPeerRealtime) supervise(ctx context.Context) {
 		})
 		client.OnConnecting(func(e cgo.ConnectingEvent) {
 			if e.Code == realtime.DisconnectInvalidated.Code {
-				wasDisconnected.Store(true)
+				needsFullRefresh.Store(true)
 			}
 			if dr.connected.Swap(false) {
 				go dr.core.reconcileRealtimeRoutes()
@@ -283,7 +291,7 @@ func (dr *directPeerRealtime) supervise(ctx context.Context) {
 			if !dr.connected.Swap(true) {
 				go dr.core.reconcileRealtimeRoutes()
 			}
-			if wasDisconnected.Swap(false) {
+			if needsFullRefresh.Swap(false) {
 				dr.core.emit("refresh", "")
 				dr.mu.Lock()
 				activeChat := dr.chatID
@@ -294,7 +302,10 @@ func (dr *directPeerRealtime) supervise(ctx context.Context) {
 			}
 		})
 		client.OnError(func(_ cgo.ErrorEvent) {
-			if errCount.Add(1) >= 3 {
+			// Allow transient weak-network/elevator drops enough attempts for
+			// centrifuge-go to reconnect in-place and preserve (offset, epoch)
+			// stream recovery before recycling the client and re-probing.
+			if errCount.Add(1) >= 6 {
 				// Host IP/port may have rotated or authorization changed; re-resolve via HostInfo.
 				triggerCycle()
 			}
@@ -334,10 +345,10 @@ func (dr *directPeerRealtime) supervise(ctx context.Context) {
 			dr.detachClient(client)
 			return
 		case <-cycleCh:
-			wasDisconnected.Store(true)
+			needsFullRefresh.Store(true)
 			dr.detachClient(client)
 		case <-dr.reconnect:
-			wasDisconnected.Store(true)
+			needsFullRefresh.Store(true)
 			dr.detachClient(client)
 			delay = time.Second
 		}

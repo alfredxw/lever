@@ -416,25 +416,162 @@ func (q *peerRequest) overview(_ http.ResponseWriter, r *http.Request) (any, err
 	}
 	defer tx.Rollback()
 	args := []any{scope.HubID, scope.SpaceID}
-	out.Agents, err = store.List[model.Agent](ctx, tx, "SELECT data FROM agents WHERE id IN (SELECT agent_id FROM peer_agents WHERE hub=? AND space=?) ORDER BY id", args...)
-	if err != nil {
-		return nil, err
-	}
-	for i := range out.Agents {
-		sanitizePeerAgent(&out.Agents[i], q.policy.level)
-	}
 	visible := "(SELECT chat_id FROM peer_chats WHERE hub=? AND space=?)"
-	out.Chats, err = store.List[model.Chat](ctx, tx, "SELECT "+store.ChatDisplayData+" FROM chats WHERE id IN "+visible+" ORDER BY json_extract(data,'$.updatedAt') DESC", args...)
+
+	cursor, err := st.CurrentCursorTx(ctx, tx)
 	if err != nil {
 		return nil, err
 	}
-	out.Conversations, err = store.List[model.Conversation](ctx, tx, store.ConversationQuery+" WHERE s.activity IS NOT NULL AND c.id IN "+visible, args...)
-	if err != nil {
-		return nil, err
+
+	reqEpoch := strings.TrimSpace(r.URL.Query().Get("epoch"))
+	var reqAfter int64
+	if rawAfter := strings.TrimSpace(r.URL.Query().Get("after")); rawAfter != "" {
+		if parsed, parseErr := strconv.ParseInt(rawAfter, 10, 64); parseErr == nil && parsed > 0 {
+			reqAfter = parsed
+		}
 	}
-	if !q.policy.level.Allows(p.AccessWorkspace) {
-		for i := range out.Conversations {
-			out.Conversations[i].PrimaryRootID, out.Conversations[i].UsesAgentScope = "", false
+
+	handledIncremental := false
+	if reqAfter > 0 && reqEpoch != "" && reqEpoch == cursor.Epoch && reqAfter <= cursor.Sequence {
+		if reqAfter == cursor.Sequence {
+			out.Incremental = true
+			out.NoChanges = true
+			out.Agents = []model.Agent{}
+			out.Chats = []model.Chat{}
+			out.Conversations = []model.Conversation{}
+			handledIncremental = true
+		} else {
+			var minSeq int64
+			_ = tx.QueryRowContext(ctx, "SELECT coalesce(min(sequence), 0) FROM events").Scan(&minSeq)
+			if minSeq > 0 && reqAfter >= minSeq-1 {
+				rows, evErr := tx.QueryContext(ctx, "SELECT data FROM events WHERE sequence > ? ORDER BY sequence ASC", reqAfter)
+				if evErr == nil {
+					changedChats := map[string]struct{}{}
+					agentsDirty := false
+					fullReset := false
+					for rows.Next() {
+						var raw string
+						if err := rows.Scan(&raw); err != nil {
+							fullReset = true
+							break
+						}
+						var ev struct {
+							Type    string `json:"type"`
+							ChatID  string `json:"chatId"`
+							AgentID string `json:"agentId"`
+						}
+						if json.Unmarshal([]byte(raw), &ev) != nil {
+							fullReset = true
+							break
+						}
+						if ev.Type == "reset" {
+							fullReset = true
+							break
+						}
+						if ev.Type == "agents" || ev.AgentID != "" {
+							agentsDirty = true
+						}
+						if ev.ChatID != "" {
+							changedChats[ev.ChatID] = struct{}{}
+						}
+						if len(changedChats) > 40 {
+							fullReset = true
+							break
+						}
+					}
+					_ = rows.Close()
+					if !fullReset {
+						out.Incremental = true
+						if agentsDirty {
+							out.Agents, err = store.List[model.Agent](ctx, tx, "SELECT data FROM agents WHERE id IN (SELECT agent_id FROM peer_agents WHERE hub=? AND space=?) ORDER BY id", args...)
+							if err != nil {
+								return nil, err
+							}
+							for i := range out.Agents {
+								sanitizePeerAgent(&out.Agents[i], q.policy.level)
+							}
+							allAgentIDs := make([]string, 0, len(out.Agents))
+							for _, a := range out.Agents {
+								allAgentIDs = append(allAgentIDs, a.ID)
+							}
+							out.AllAgentIDs = allAgentIDs
+						} else {
+							out.Agents = []model.Agent{}
+						}
+						allChatIDs, idErr := store.List[string](ctx, tx, "SELECT json_quote(id) FROM chats WHERE id IN "+visible, args...)
+						if idErr != nil {
+							return nil, idErr
+						}
+						allConvIDs, convIDErr := store.List[string](ctx, tx, "SELECT json_quote(s.id) FROM sessions s JOIN chats c ON c.id=s.chat_id WHERE s.activity IS NOT NULL AND c.id IN "+visible, args...)
+						if convIDErr != nil {
+							return nil, convIDErr
+						}
+						if allChatIDs == nil {
+							allChatIDs = []string{}
+						}
+						if allConvIDs == nil {
+							allConvIDs = []string{}
+						}
+						out.AllChatIDs = allChatIDs
+						out.AllConversationIDs = allConvIDs
+						if len(changedChats) > 0 {
+							placeholders := make([]string, 0, len(changedChats))
+							chatArgs := append([]any{}, args...)
+							for cid := range changedChats {
+								placeholders = append(placeholders, "?")
+								chatArgs = append(chatArgs, cid)
+							}
+							inClause := "(" + strings.Join(placeholders, ",") + ")"
+							out.Chats, err = store.List[model.Chat](ctx, tx, "SELECT "+store.ChatDisplayData+" FROM chats WHERE id IN "+visible+" AND id IN "+inClause+" ORDER BY json_extract(data,'$.updatedAt') DESC", chatArgs...)
+							if err != nil {
+								return nil, err
+							}
+							out.Conversations, err = store.List[model.Conversation](ctx, tx, store.ConversationQuery+" WHERE s.activity IS NOT NULL AND c.id IN "+visible+" AND c.id IN "+inClause, chatArgs...)
+							if err != nil {
+								return nil, err
+							}
+							if !q.policy.level.Allows(p.AccessWorkspace) {
+								for i := range out.Conversations {
+									out.Conversations[i].PrimaryRootID, out.Conversations[i].UsesAgentScope = "", false
+								}
+							}
+						}
+						if out.Chats == nil {
+							out.Chats = []model.Chat{}
+						}
+						if out.Conversations == nil {
+							out.Conversations = []model.Conversation{}
+						}
+						handledIncremental = true
+					}
+				}
+			}
+		}
+	}
+
+	if !handledIncremental {
+		if reqAfter > 0 || reqEpoch != "" {
+			out.Reset = true
+		}
+		out.Agents, err = store.List[model.Agent](ctx, tx, "SELECT data FROM agents WHERE id IN (SELECT agent_id FROM peer_agents WHERE hub=? AND space=?) ORDER BY id", args...)
+		if err != nil {
+			return nil, err
+		}
+		for i := range out.Agents {
+			sanitizePeerAgent(&out.Agents[i], q.policy.level)
+		}
+		out.Chats, err = store.List[model.Chat](ctx, tx, "SELECT "+store.ChatDisplayData+" FROM chats WHERE id IN "+visible+" ORDER BY json_extract(data,'$.updatedAt') DESC", args...)
+		if err != nil {
+			return nil, err
+		}
+		out.Conversations, err = store.List[model.Conversation](ctx, tx, store.ConversationQuery+" WHERE s.activity IS NOT NULL AND c.id IN "+visible, args...)
+		if err != nil {
+			return nil, err
+		}
+		if !q.policy.level.Allows(p.AccessWorkspace) {
+			for i := range out.Conversations {
+				out.Conversations[i].PrimaryRootID, out.Conversations[i].UsesAgentScope = "", false
+			}
 		}
 	}
 	if r.URL.Query().Get("progress") == "1" {
@@ -486,11 +623,10 @@ func (q *peerRequest) overview(_ http.ResponseWriter, r *http.Request) (any, err
 		}
 		out.Requests = requests
 	}
-	cursor, err := st.CurrentCursorTx(ctx, tx)
 	out.Cursor = cursor.Sequence
 	out.SyncCursor = &cursor
 	out.TagResources()
-	return out, err
+	return out, nil
 }
 
 func peerPage(r *http.Request) (int64, int, error) {
@@ -600,6 +736,7 @@ func (q *peerRequest) agentTopics(_ http.ResponseWriter, r *http.Request) (any, 
 	lazySteps := steps == "lazy" || steps == "collapsed"
 	lazy := lazySteps || r.URL.Query().Get("toolOutput") == "lazy"
 	allowWorkspace := q.policy.level.Allows(p.AccessWorkspace)
+	scope := q.actor.scope
 	page, e := q.host.App.Store.AgentTopicsPageWithOptions(r.Context(), r.PathValue("id"), b, l, store.PageOptions{
 		ThroughID:            r.URL.Query().Get("through"),
 		After:                afterSeq,
@@ -607,6 +744,7 @@ func (q *peerRequest) agentTopics(_ http.ResponseWriter, r *http.Request) (any, 
 		LazySteps:            lazySteps,
 		IncludeTopicPreviews: true,
 		IncludeMain:          r.URL.Query().Get("includeMain") == "1",
+		PeerScope:            &scope,
 	})
 	if e != nil {
 		return nil, e

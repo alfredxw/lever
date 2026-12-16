@@ -5,6 +5,9 @@ import (
 	"slices"
 )
 
+// HeaderRevalidate opts a native reader into conditional peer snapshot responses.
+const HeaderRevalidate = "X-Lever-Revalidate"
+
 // MaxPeerBody includes multipart overhead or escaped JSON for a workspace file.
 const MaxPeerBody = 21 << 20
 
@@ -41,6 +44,12 @@ type NodeOverview struct {
 	Conversations        []model.Conversation        `json:"conversations"`
 	Cursor               int64                       `json:"cursor"`
 	SyncCursor           *model.SyncCursor           `json:"syncCursor,omitempty"`
+	Incremental          bool                        `json:"incremental,omitempty"`
+	NoChanges            bool                        `json:"noChanges,omitempty"`
+	Reset                bool                        `json:"reset,omitempty"`
+	AllAgentIDs          []string                    `json:"allAgentIds,omitempty"`
+	AllChatIDs           []string                    `json:"allChatIds,omitempty"`
+	AllConversationIDs   []string                    `json:"allConversationIds,omitempty"`
 }
 
 func (v *NodeOverview) TagResources() {

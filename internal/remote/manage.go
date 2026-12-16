@@ -19,6 +19,7 @@ import (
 	"lever/internal/cloudclient"
 	"lever/internal/device"
 	"lever/internal/model"
+	"lever/internal/relay"
 	p "lever/internal/remoteproto"
 )
 
@@ -83,6 +84,8 @@ type CloudManageInput struct {
 	AvatarSet       bool                       `json:"avatarSet,omitempty"`
 	Avatar          *cloudclient.AccountAvatar `json:"avatar,omitempty"`
 	SessionID       string                     `json:"sessionId,omitempty"`
+	Scope           string                     `json:"scope,omitempty"`      // "summary" | "security" | "full"
+	CachedOnly      bool                       `json:"cachedOnly,omitempty"` // return local cached snapshot immediately
 }
 
 func (h *Host) Paired() bool {
@@ -194,18 +197,26 @@ func (h *Host) Manage(ctx context.Context, in Management) (any, error) {
 		return h.sshPeerConfigs(ctx)
 	case "ssh_deploy":
 		return h.RedeploySSHHost(ctx, in.ID, in.Rebuild, in.BinaryPath)
-	case "ssh_reconnect":
+	case "ssh_reconnect", "peer_reconnect":
 		if strings.TrimSpace(in.ID) == "" {
-			return nil, errors.New("select an SSH host")
+			return nil, errors.New("select a remote host")
 		}
 		if h.sshPool != nil {
 			h.sshPool.Reset(in.ID)
 		}
+		relay.ResetTransportHints()
+		h.lanClient.ResetIdle()
+		if h.relayCloud != nil {
+			h.relayCloud.invalidateConnectLease(in.ID)
+		}
 		h.wakeNode(in.ID)
 		h.reload()
 		return true, nil
+	case "system_resume":
+		h.HandleSystemResume()
+		return map[string]any{"ok": true}, nil
 	case "relay_status", "relay_save", "relay_disconnect", "relay_pair",
-		"cloud_status", "cloud_providers", "cloud_email_start", "cloud_email_verify",
+		"cloud_status", "cloud_providers", "cloud_reconnect", "cloud_email_start", "cloud_email_verify",
 		"cloud_oauth_start", "cloud_oauth_poll", "cloud_identities", "cloud_unlink_identity",
 		"cloud_register", "cloud_reset_root", "cloud_recover_root",
 		"cloud_qr_login_start", "cloud_qr_login_poll",

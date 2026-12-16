@@ -61,6 +61,8 @@ import (
 	"time"
 	"unsafe"
 
+	"golang.org/x/sync/singleflight"
+
 	"lever/internal/bonjour"
 	"lever/internal/cloudclient"
 	"lever/internal/lanclient"
@@ -111,14 +113,21 @@ type core struct {
 	secretCacheMu sync.RWMutex
 	secretCache   map[string][]byte
 
-	cloudCfgMu    sync.Mutex
-	cloudCliMu    sync.Mutex
-	cloudCli      *cloudclient.Client
-	cloudCliBase  string
-	cloudCliDevID string
-	oauthMu            sync.Mutex
-	pendingOAuth       map[string]mobilePendingOAuth
-	activeCloudInvites map[string]mobileActiveCloudInvite
+	cloudCfgMu           sync.Mutex
+	cloudCliMu           sync.Mutex
+	cloudCli             *cloudclient.Client
+	cloudCliBase         string
+	cloudCliDevID        string
+	cloudStateMu         sync.RWMutex
+	cloudSessionExpired  bool
+	cloudConnectLeases   map[string]cloudclient.ConnectTicket
+	cloudTicketGroup     singleflight.Group
+	cloudProvidersCache  *cloudclient.AuthProvidersResult
+	cloudProvidersURL    string
+	cloudProvidersAt     time.Time
+	oauthMu              sync.Mutex
+	pendingOAuth         map[string]mobilePendingOAuth
+	activeCloudInvites   map[string]mobileActiveCloudInvite
 
 	cbMu         sync.RWMutex
 	getFn        C.lever_secret_get_fn
@@ -234,7 +243,10 @@ func newCore() *core {
 	c.lan.LoadGrant = c.loadGrant
 	c.lan.SaveGrant = c.saveGrant
 	c.lan.OnAddressResolved = c.rememberDirectAddr
-	c.lan.OnNetworkChanged = relay.ResetTransportHints
+	c.lan.OnNetworkChanged = func() {
+		relay.ResetTransportHints()
+		c.directory.NetworkChanged()
+	}
 	c.lan.DialCustom = c.dialRelayPeer
 	c.lan.CanDialRelay = c.canDialRelayPeer
 	c.directory.OnRevoked = c.handleDirectRevoked
@@ -421,11 +433,17 @@ func (c *core) saveGrant(key, token string) {
 }
 
 type directPeerSummary struct {
-	NodeID       string   `json:"nodeId"`
-	HostName     string   `json:"hostName"`
-	HostPlatform string   `json:"hostPlatform"`
-	LANAddr      string   `json:"lanAddr,omitempty"`
-	LANAddrs     []string `json:"lanAddrs,omitempty"`
+	NodeID           string   `json:"nodeId"`
+	HostName         string   `json:"hostName"`
+	HostPlatform     string   `json:"hostPlatform"`
+	LANAddr          string   `json:"lanAddr,omitempty"`
+	LANAddrs         []string `json:"lanAddrs,omitempty"`
+	CloudManaged     bool     `json:"cloudManaged,omitempty"`
+	AccessMode       string   `json:"accessMode,omitempty"`
+	Route            string   `json:"route,omitempty"`
+	LastRoute        string   `json:"lastRoute,omitempty"`
+	DisconnectStage  string   `json:"disconnectStage,omitempty"`
+	DisconnectReason string   `json:"disconnectReason,omitempty"`
 }
 
 func (c *core) listDirectPeers(accounts multinode.Accounts) []directPeerSummary {
@@ -437,15 +455,64 @@ func (c *core) listDirectPeers(accounts multinode.Accounts) []directPeerSummary 
 		if primary == "" && len(addrs) > 0 {
 			primary = addrs[0]
 		}
-		out = append(out, directPeerSummary{
+		cloudManaged := strings.TrimSpace(st.CloudAccountID) != ""
+		accessMode := multinode.AccessModeLANOnly
+		if p.IsSSHAddr(st.LANAddr) {
+			accessMode = multinode.AccessModeSSH
+		} else if cloudManaged {
+			accessMode = multinode.AccessModeCloud
+		} else if p.IsRelayAddr(st.LANAddr) || c.canDialRelayPeer(st.Membership.Hub.ID) {
+			accessMode = multinode.AccessModeStandaloneRelay
+		}
+		item := directPeerSummary{
 			NodeID:       st.Membership.Hub.ID,
 			HostName:     st.HostName,
 			HostPlatform: st.HostPlatform,
 			LANAddr:      primary,
 			LANAddrs:     addrs,
-		})
+			CloudManaged: cloudManaged,
+			AccessMode:   accessMode,
+		}
+		if status, ok := c.directory.StatusOf(st.Membership.Hub.ID); ok {
+			if status.AccessMode != "" {
+				item.AccessMode = status.AccessMode
+			}
+			item.Route = status.Route
+			item.LastRoute = status.LastRoute
+			item.DisconnectStage = status.DisconnectStage
+			item.DisconnectReason = status.DisconnectReason
+		}
+		out = append(out, item)
 	}
 	return out
+}
+
+func (c *core) reconnectAnyPeer(ctx context.Context, hostID string) (p.Device, error) {
+	accounts, err := c.accounts()
+	if err != nil {
+		return p.Device{}, err
+	}
+	if _, ok := accounts.DirectPeer(hostID); !ok {
+		return p.Device{}, errors.New(c.tr("未找到对应的已配对设备", "Paired device not found"))
+	}
+	c.invalidateMobileConnectLease(hostID)
+	relay.ResetTransportHints()
+	c.lan.ClearDiscoveryBackoff()
+	c.lan.ResetIdle()
+	c.directory.ResetRouteHysteresis()
+	dev, ok := c.directory.ProbeOne(ctx, accounts, &c.lan, hostID)
+	if !ok {
+		return p.Device{}, errors.New(c.tr("未找到对应的已配对设备", "Paired device not found"))
+	}
+	c.mu.Lock()
+	dr := c.directRTs[hostID]
+	c.mu.Unlock()
+	if dr != nil {
+		dr.Reconnect()
+	} else {
+		c.restartWatchIfActive()
+	}
+	return dev, nil
 }
 
 func (c *core) reconnectDirectPeer(ctx context.Context, hostID, rawInput string) (map[string]any, error) {
@@ -552,7 +619,7 @@ func (c *core) closeRealtimeLocked() {
 	}
 }
 
-func (c *core) restartWatchIfActive() {
+func (c *core) restartWatchIfActive() bool {
 	c.mu.Lock()
 	active := c.stopWatch != nil
 	gen := c.watchGen
@@ -565,16 +632,22 @@ func (c *core) restartWatchIfActive() {
 	if active {
 		_ = c.watch(true, gen)
 	}
+	return active
 }
 
 func (c *core) networkChanged() {
 	if c.isDemoMode() {
 		return
 	}
+	cloudclient.ResetIdleConnections()
 	c.lan.NetworkChanged()
 	c.directory.ResetRouteHysteresis()
-	c.restartWatchIfActive()
-	c.restartChatWatchIfActive()
+	// c.watch() already calls reconcileRealtimeRoutes() to re-attach chatWatchKey
+	// on the freshly created directPeerRealtime instances; only nudge chat watch
+	// if overview watch wasn't active so we don't double-teardown the fresh WS.
+	if !c.restartWatchIfActive() {
+		c.restartChatWatchIfActive()
+	}
 	c.emit("refresh", "")
 }
 
@@ -582,13 +655,26 @@ func (c *core) prepareReconnect(forceRestart bool) {
 	if c.isDemoMode() {
 		return
 	}
-	c.lan.ResetIdle()
-	if forceRestart || c.directory.HasOfflineNode() {
-		c.directory.ResetRouteHysteresis()
+	// A brief resume preserves warm HTTP/2 relay sockets so quick app switches
+	// don't pay a redundant dial. Long background resumes or manual retries pass
+	// forceRestart=true to recycle potentially NAT-dead idle sockets immediately.
+	if !forceRestart {
 		if c.directory.HasOfflineNode() {
-			c.lan.NetworkChanged()
+			cloudclient.ResetIdleConnections()
+			c.directory.ResetRouteHysteresis()
+			c.lan.ResetIdle()
 		}
-		c.restartWatchIfActive()
+		return
+	}
+	relay.ResetTransportHints()
+	cloudclient.ResetIdleConnections()
+	c.directory.ResetRouteHysteresis()
+	if c.directory.HasOfflineNode() {
+		c.lan.NetworkChanged()
+	} else {
+		c.lan.ResetIdle()
+	}
+	if !c.restartWatchIfActive() {
 		c.restartChatWatchIfActive()
 	}
 }
@@ -1008,6 +1094,7 @@ func (c *core) request(reqID uint64, method, path, body string) (json.RawMessage
 			})
 			c.emit("transfer.progress", string(b))
 		}
+		c.directory.EnsureRegistered(accounts, &c.lan, args.DeviceID)
 		att, err := c.directory.UploadFileChunked(ctx, args.DeviceID, args.ChatID, args.AgentID, args.Name, args.Path, emitProgress)
 		if err != nil {
 			return nil, "", err
@@ -1040,6 +1127,7 @@ func (c *core) request(reqID uint64, method, path, body string) (json.RawMessage
 			})
 			c.emit("transfer.progress", string(b))
 		}
+		c.directory.EnsureRegistered(accounts, &c.lan, args.DeviceID)
 		ct, written, err := c.directory.DownloadToFile(ctx, args.DeviceID, "/attachments/"+url.PathEscape(args.AttachmentID), args.DestPath, model.MaxAttachmentBytes, emitProgress)
 		if err != nil {
 			return nil, "", err
@@ -1067,6 +1155,18 @@ func (c *core) request(reqID uint64, method, path, body string) (json.RawMessage
 			return nil, "", err
 		}
 		raw, err := json.Marshal(res)
+		return raw, "", err
+	}
+	if method == "POST" && strings.HasPrefix(path, "/native/peers/") && strings.HasSuffix(path, "/reconnect") {
+		id := strings.TrimSuffix(strings.TrimPrefix(path, "/native/peers/"), "/reconnect")
+		if id == "" || strings.Contains(id, "/") {
+			return nil, "", errors.New("missing node id")
+		}
+		dev, err := c.reconnectAnyPeer(ctx, id)
+		if err != nil {
+			return nil, "", err
+		}
+		raw, err := json.Marshal(dev)
 		return raw, "", err
 	}
 	if method == "POST" && strings.HasPrefix(path, "/native/direct-peers/") && strings.HasSuffix(path, "/reconnect") {
@@ -1126,6 +1226,7 @@ func (c *core) request(reqID uint64, method, path, body string) (json.RawMessage
 		if err := json.Unmarshal([]byte(body), &args); err != nil {
 			return nil, "", err
 		}
+		c.directory.EnsureRegistered(accounts, &c.lan, args.Node)
 		info, err := c.ports.Start(&c.directory, args.Node, args.Port)
 		if err != nil {
 			return nil, "", err
@@ -1141,19 +1242,14 @@ func (c *core) request(reqID uint64, method, path, body string) (json.RawMessage
 	if raw, ok, e := c.handlePushRequest(ctx, accounts, true, method, path, body); ok {
 		return raw, "", e
 	}
+	// Lazily register any paired target node before routing so cold-start reads,
+	// writes, and push actions never fail with local 404 "unknown device" ahead
+	// of GET /devices, and offline paired hosts cleanly surface 503 (enabling
+	// Dropbox fallback where permitted).
+	if nodeID, _ := extractNodeRouteFromPath(accounts.SpacePath(), path); nodeID != "" {
+		c.directory.EnsureRegistered(accounts, &c.lan, nodeID)
+	}
 	if raw, source, ok, e := c.directory.Request(ctx, accounts.SpacePath(), method, path, body); ok {
-		if e != nil {
-			var he *p.HTTPError
-			if errors.As(e, &he) && he.Status == http.StatusNotFound && he.Message == "unknown device" {
-				// Cold-start background push / Live Activity inline action (approval answer
-				// or mark-read) before GET /devices has run: lazily probe just this target host.
-				if nodeID, route := extractNodeRouteFromPath(accounts.SpacePath(), path); nodeID != "" && isColdStartPushAction(method, route) && c.directory.EnsureNode(ctx, accounts, &c.lan, nodeID) {
-					if retryRaw, retrySource, retryOK, retryErr := c.directory.Request(ctx, accounts.SpacePath(), method, path, body); retryOK {
-						raw, source, e = retryRaw, retrySource, retryErr
-					}
-				}
-			}
-		}
 		if e != nil && isOfflineTransportError(e) {
 			if nodeID, route := extractNodeRouteFromPath(accounts.SpacePath(), path); nodeID != "" && route != "" {
 				if peer, okPeer := accounts.DirectPeer(nodeID); okPeer {
@@ -2255,6 +2351,9 @@ func (c *core) media(reqID uint64, path string) ([]byte, string, error) {
 	rawPath := u.Path
 	if suffix, ok := strings.CutPrefix(rawPath, "/api/nodes/"); ok && !strings.ContainsAny(suffix, "%\\") && !strings.Contains(suffix, "..") {
 		parts := strings.Split(suffix, "/")
+		if len(parts) >= 2 && parts[0] != "" {
+			c.directory.EnsureRegistered(accounts, &c.lan, parts[0])
+		}
 		if len(parts) == 2 && parts[0] != "" && parts[1] == "host-file" {
 			q := u.Query()
 			filePath := q.Get("path")
@@ -2324,11 +2423,13 @@ func (c *core) media(reqID uint64, path string) ([]byte, string, error) {
 		return nil, "", errors.New(c.tr("无效的媒体路径", "Invalid media path"))
 	}
 	if len(parts) == 4 && parts[0] == "nodes" && parts[2] == "attachments" && parts[3] != "" {
+		c.directory.EnsureRegistered(accounts, &c.lan, parts[1])
 		ctx, finish := c.beginRequestContext(reqID, 45*time.Second)
 		defer finish()
 		return c.directory.Attachment(ctx, parts[1], parts[3])
 	}
 	if len(parts) == 3 && parts[0] == "avatars" && parts[1] != "" && parts[2] != "" {
+		c.directory.EnsureRegistered(accounts, &c.lan, parts[1])
 		pctx, finish := c.beginRequestContext(reqID, 10*time.Second)
 		data, mime, bErr := c.directory.Binary(pctx, parts[1], "/avatars/"+parts[2])
 		finish()
@@ -2361,17 +2462,19 @@ func LeverCore_Status() *C.char {
 	}
 	pref := instance.pushPreference()
 	return okJSON(map[string]any{
-		"paired":        true,
-		"directPeerIds": st.DirectIDs(),
-		"direct":        st.IsDirect(),
-		"hostName":      st.HostName,
-		"hostPlatform":  st.HostPlatform,
-		"origin":        st.Origin,
-		"hubId":         st.Membership.Hub.ID,
-		"spaceId":       st.Membership.SpaceID,
-		"deviceId":      st.Membership.DeviceID,
-		"userId":        st.Membership.UserID,
-		"pushEnabled":   pref.DeviceID == st.Membership.DeviceID && pref.Token != "",
+		"paired":         true,
+		"directPeerIds":  st.DirectIDs(),
+		"lanOnlyPeerIds": st.LANOnlyIDs(),
+		"cloudPeerIds":   st.CloudIDs(),
+		"direct":         st.IsDirect(),
+		"hostName":       st.HostName,
+		"hostPlatform":   st.HostPlatform,
+		"origin":         st.Origin,
+		"hubId":          st.Membership.Hub.ID,
+		"spaceId":        st.Membership.SpaceID,
+		"deviceId":       st.Membership.DeviceID,
+		"userId":         st.Membership.UserID,
+		"pushEnabled":    pref.DeviceID == st.Membership.DeviceID && pref.Token != "",
 	})
 }
 

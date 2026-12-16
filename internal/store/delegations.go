@@ -62,7 +62,20 @@ func (s *Store) ChatDelegations(ctx context.Context, chatID string) (model.ChatD
 }
 
 func chatDelegationsTx(ctx context.Context, tx *sql.Tx, chatID string) (model.ChatDelegations, error) {
+	return chatDelegationsForChatsTx(ctx, tx, []string{chatID})
+}
+
+func chatDelegationsForChatsTx(ctx context.Context, tx *sql.Tx, chatIDs []string) (model.ChatDelegations, error) {
 	view := model.ChatDelegations{Outgoing: map[string][]model.DelegatedRun{}}
+	if len(chatIDs) == 0 {
+		return view, nil
+	}
+	chatPred := "=?"
+	var chatArg any = chatIDs[0]
+	if len(chatIDs) > 1 {
+		chatPred = " IN (SELECT value FROM json_each(?))"
+		chatArg = JSON(chatIDs)
+	}
 
 	// Collect delegated runs recorded in delegation_runs (multi-turn aware) and
 	// fall back to legacy delegations rows created before delegation_runs existed.
@@ -96,7 +109,7 @@ FROM (
   JOIN chats chat ON chat.id=child.chat_id
   LEFT JOIN agents ca ON ca.id=child.agent_id
   LEFT JOIN sessions cs ON cs.id=child.session_id
-  WHERE parent.chat_id=?
+  WHERE parent.chat_id`+chatPred+`
   UNION ALL
   SELECT d.parent_run_id AS parent_run_id,
     COALESCE(NULLIF(json_extract(d.data,'$.parentSessionId'),''), parent.session_id) AS parent_session_id,
@@ -124,9 +137,9 @@ FROM (
   JOIN chats chat ON chat.id=child.chat_id
   LEFT JOIN agents ca ON ca.id=child.agent_id
   LEFT JOIN sessions cs ON cs.id=child.session_id
-  WHERE parent.chat_id=?
+  WHERE parent.chat_id`+chatPred+`
     AND NOT EXISTS(SELECT 1 FROM delegation_runs dr WHERE dr.child_run_id=child.id)
-) ORDER BY sort_pos, sort_at`, chatID, model.DelegationCommandPrefix, chatID)
+) ORDER BY sort_pos, sort_at`, chatArg, model.DelegationCommandPrefix, chatArg)
 	if err != nil {
 		return view, err
 	}
@@ -157,8 +170,8 @@ FROM (
   dr.provider, dr.model, dr.working_copy_name, dr.summary, dr.error, dr.requests
 FROM runs parent
 JOIN remote_delegation_runs dr ON dr.parent_run_id=parent.id
-WHERE parent.chat_id=?
-ORDER BY dr.created_at, dr.turn`, chatID)
+WHERE parent.chat_id`+chatPred+`
+ORDER BY dr.created_at, dr.turn`, chatArg)
 	if err != nil {
 		return view, err
 	}
@@ -198,7 +211,7 @@ JOIN runs parent ON parent.id=json_extract(child.data,'$.parentRunId')
 JOIN chats chat ON chat.id=parent.chat_id
 JOIN sessions owner ON owner.id=parent.session_id
 LEFT JOIN agents pa ON pa.id=parent.agent_id
-WHERE child.chat_id=?`, chatID)
+WHERE child.chat_id`+chatPred, chatArg)
 	if err != nil {
 		return view, err
 	}
@@ -210,7 +223,7 @@ WHERE child.chat_id=?`, chatID)
 			return view, err
 		}
 		sources[childID] = source
-		if childKind == "main" {
+		if len(chatIDs) == 1 && childKind == "main" {
 			copied := source
 			view.Source = &copied
 		}
@@ -224,7 +237,7 @@ WHERE child.chat_id=?`, chatID)
 
 	remoteSourceRows, err := tx.QueryContext(ctx, `SELECT id, kind, json_extract(data,'$.delegatedFrom')
 FROM sessions
-WHERE chat_id=? AND json_type(data,'$.delegatedFrom')='object'`, chatID)
+WHERE chat_id`+chatPred+` AND json_type(data,'$.delegatedFrom')='object'`, chatArg)
 	if err != nil {
 		return view, err
 	}
@@ -250,7 +263,7 @@ WHERE chat_id=? AND json_type(data,'$.delegatedFrom')='object'`, chatID)
 				AgentName:  from.AgentName,
 			}
 			sources[childID] = target
-			if childKind == "main" && view.Source == nil {
+			if len(chatIDs) == 1 && childKind == "main" && view.Source == nil {
 				copied := target
 				view.Source = &copied
 			}

@@ -22,12 +22,125 @@ import (
 )
 
 const (
-	quicHostDialTimeout     = 3 * time.Second
-	quicConnectDialTimeout  = 600 * time.Millisecond
-	quicConnectMinWSReserve = 1200 * time.Millisecond
-	quicNegativeCacheTTL    = 5 * time.Minute
-	hostControlReadTimeout  = 60 * time.Second
+	quicHostDialTimeout    = 4 * time.Second
+	quicHostWSStagger      = 450 * time.Millisecond
+	quicConnectDialTimeout = 4 * time.Second
+	quicConnectWSStagger   = 300 * time.Millisecond
+	quicNegativeCacheTTL   = 90 * time.Second
+	hostControlReadTimeout = 55 * time.Second
 )
+
+var (
+	relayTLSSessionCache = tls.NewLRUClientSessionCache(64)
+
+	sharedWSTransportMu sync.Mutex
+	sharedWSTransport   *http.Transport
+)
+
+func getSharedWSTransport() *http.Transport {
+	sharedWSTransportMu.Lock()
+	defer sharedWSTransportMu.Unlock()
+	if sharedWSTransport == nil {
+		sharedWSTransport = &http.Transport{
+			Proxy: http.ProxyFromEnvironment,
+			DialContext: (&net.Dialer{
+				Timeout:       10 * time.Second,
+				KeepAlive:     30 * time.Second,
+				FallbackDelay: 150 * time.Millisecond,
+			}).DialContext,
+			ForceAttemptHTTP2: false,
+			MaxIdleConns:      16,
+			IdleConnTimeout:   45 * time.Second,
+			TLSClientConfig: &tls.Config{
+				MinVersion:         tls.VersionTLS12,
+				ClientSessionCache: relayTLSSessionCache,
+			},
+		}
+	}
+	return sharedWSTransport
+}
+
+type quicPoolKey struct {
+	endpoint string
+	port     int
+	tlsCfg   *tls.Config
+}
+
+type quicConnectPool struct {
+	mu       sync.Mutex
+	sessions map[quicPoolKey]tunnelmux.Session
+}
+
+var clientQUICPool = &quicConnectPool{
+	sessions: map[quicPoolKey]tunnelmux.Session{},
+}
+
+func makeQUICPoolKey(opts DialOptions) quicPoolKey {
+	return quicPoolKey{
+		endpoint: strings.TrimRight(strings.TrimSpace(opts.Endpoint), "/"),
+		port:     opts.QUICPort,
+		tlsCfg:   opts.TLSConfig,
+	}
+}
+
+func (p *quicConnectPool) get(key quicPoolKey) tunnelmux.Session {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	s := p.sessions[key]
+	if s == nil {
+		return nil
+	}
+	select {
+	case <-s.CloseChan():
+		delete(p.sessions, key)
+		return nil
+	default:
+		return s
+	}
+}
+
+func (p *quicConnectPool) put(key quicPoolKey, s tunnelmux.Session) {
+	p.mu.Lock()
+	old := p.sessions[key]
+	p.sessions[key] = s
+	p.mu.Unlock()
+	if old != nil && old != s {
+		// Leave existing streams on old to finish naturally; do not force-close active streams.
+	}
+}
+
+func (p *quicConnectPool) evict(key quicPoolKey, s tunnelmux.Session) {
+	p.mu.Lock()
+	if cur := p.sessions[key]; cur == s {
+		delete(p.sessions, key)
+	}
+	p.mu.Unlock()
+	if s != nil {
+		_ = s.Close()
+	}
+}
+
+func (p *quicConnectPool) closeAll() {
+	p.mu.Lock()
+	list := make([]tunnelmux.Session, 0, len(p.sessions))
+	for k, s := range p.sessions {
+		list = append(list, s)
+		delete(p.sessions, k)
+	}
+	p.mu.Unlock()
+	for _, s := range list {
+		_ = s.Close()
+	}
+}
+
+func endpointUsesHTTPProxy(endpoint string) bool {
+	u, err := url.Parse(strings.TrimSpace(endpoint))
+	if err != nil || u.Host == "" {
+		return false
+	}
+	p, err := http.ProxyFromEnvironment(&http.Request{URL: u})
+	return err == nil && p != nil
+}
 
 type quicCooldownCache struct {
 	gen     atomic.Uint64
@@ -72,13 +185,21 @@ func (c *quicCooldownCache) markBlocked(endpoint string, port int, gen uint64) {
 	c.mu.Unlock()
 }
 
-// ResetTransportHints clears cached QUIC reachability failures so the next dial
-// after a network transition (e.g. corporate Wi-Fi -> cellular/home Wi-Fi) retries QUIC.
+// ResetTransportHints clears cached QUIC reachability failures, closes pooled
+// client QUIC sessions, and recycles idle WS transport sockets so the next dial
+// after a network transition (e.g. corporate Wi-Fi -> cellular/home Wi-Fi) starts fresh.
 func ResetTransportHints() {
 	quicCooldown.gen.Add(1)
 	quicCooldown.mu.Lock()
 	clear(quicCooldown.blocked)
 	quicCooldown.mu.Unlock()
+	clientQUICPool.closeAll()
+	sharedWSTransportMu.Lock()
+	tr := sharedWSTransport
+	sharedWSTransportMu.Unlock()
+	if tr != nil {
+		tr.CloseIdleConnections()
+	}
 }
 
 // DialOptions configures a Host or Client connection to a Lever Relay.
@@ -154,9 +275,15 @@ func (h *HostConn) AcceptStream() (IncomingStream, error) {
 func (h *HostConn) RunControlLoop(ctx context.Context, onFrame func(ControlFrame)) error {
 	done := make(chan struct{})
 	defer close(done)
+	var sessionClosed <-chan struct{}
+	if h.Session != nil {
+		sessionClosed = h.Session.CloseChan()
+	}
 	go func() {
 		select {
 		case <-ctx.Done():
+			_ = h.Close()
+		case <-sessionClosed:
 			_ = h.Close()
 		case <-done:
 		}
@@ -168,7 +295,9 @@ func (h *HostConn) RunControlLoop(ctx context.Context, onFrame func(ControlFrame
 			return err
 		}
 		if f.Type == "ping" {
-			_ = h.Ctrl.WriteFrame(ControlFrame{Type: "pong", Timestamp: time.Now().Unix()})
+			if err := h.Ctrl.WriteFrame(ControlFrame{Type: "pong", Timestamp: time.Now().Unix()}); err != nil {
+				return err
+			}
 			continue
 		}
 		if onFrame != nil {
@@ -195,7 +324,9 @@ type AuthError struct {
 	Message string
 }
 
-func (e AuthError) Error() string { return fmt.Sprintf("relay auth error (%d): %s", e.Status, e.Message) }
+func (e AuthError) Error() string {
+	return fmt.Sprintf("relay auth error (%d): %s", e.Status, e.Message)
+}
 
 // ConnectError reports an explicit non-auth rejection from the Relay itself
 // (such as 503 target host is offline, 402 quota exceeded, or 429 rate limited),
@@ -215,21 +346,100 @@ func isTerminalRelayError(err error) bool {
 	return errors.As(err, &authErr) || errors.As(err, &connErr)
 }
 
-// DialHost establishes a Host reverse tunnel to a Lever Relay (QUIC-first when
-// QUICPort > 0 and Endpoint is https://, otherwise WebSocket).
+// DialHost establishes a Host reverse tunnel to a Lever Relay using Happy Eyeballs
+// QUIC-first racing when QUICPort > 0 and Endpoint is https://, otherwise WebSocket.
 func DialHost(ctx context.Context, opts DialOptions) (*HostConn, error) {
-	if opts.QUICPort > 0 && strings.HasPrefix(opts.Endpoint, "https://") && !quicCooldown.isBlocked(opts.Endpoint, opts.QUICPort) {
-		gen := quicCooldown.generation()
-		hc, err := dialHostQUIC(ctx, opts)
-		if err == nil {
-			return hc, nil
-		}
-		if isTerminalRelayError(err) || ctx.Err() != nil {
-			return nil, err
-		}
-		quicCooldown.markBlocked(opts.Endpoint, opts.QUICPort, gen)
+	if opts.QUICPort > 0 && strings.HasPrefix(opts.Endpoint, "https://") && !endpointUsesHTTPProxy(opts.Endpoint) && !quicCooldown.isBlocked(opts.Endpoint, opts.QUICPort) {
+		return dialHostHappyEyeballs(ctx, opts)
 	}
 	return dialHostWS(ctx, opts)
+}
+
+func dialHostHappyEyeballs(ctx context.Context, opts DialOptions) (*HostConn, error) {
+	gen := quicCooldown.generation()
+	quicCtx, quicCancel := context.WithCancel(ctx)
+	wsCtx, wsCancel := context.WithCancel(ctx)
+	defer quicCancel()
+	defer wsCancel()
+
+	type dialRes struct {
+		hc        *HostConn
+		err       error
+		transport string
+	}
+	resCh := make(chan dialRes, 2)
+	quicFailed := make(chan struct{})
+	var claimed atomic.Bool
+
+	// Start QUIC handshake first (no ticket is sent until UDP+TLS 1.3 completes).
+	go func() {
+		conn, err := dialRelayQUIC(quicCtx, opts, quicHostDialTimeout)
+		if err != nil {
+			close(quicFailed)
+			resCh <- dialRes{err: err, transport: "quic"}
+			return
+		}
+		if !claimed.CompareAndSwap(false, true) {
+			_ = conn.CloseWithError(0, "superseded")
+			resCh <- dialRes{err: context.Canceled, transport: "quic"}
+			return
+		}
+		wsCancel()
+		hc, err := completeHostQUIC(ctx, conn, opts)
+		resCh <- dialRes{hc: hc, err: err, transport: "quic"}
+	}()
+
+	// Start WSS after stagger (or immediately if QUIC dial errors early).
+	go func() {
+		timer := time.NewTimer(quicHostWSStagger)
+		defer timer.Stop()
+		select {
+		case <-wsCtx.Done():
+			resCh <- dialRes{err: wsCtx.Err(), transport: "ws"}
+			return
+		case <-quicFailed:
+		case <-timer.C:
+		}
+		if claimed.Load() {
+			resCh <- dialRes{err: context.Canceled, transport: "ws"}
+			return
+		}
+		hc, err := dialHostWS(wsCtx, opts)
+		if err != nil {
+			resCh <- dialRes{err: err, transport: "ws"}
+			return
+		}
+		if !claimed.CompareAndSwap(false, true) {
+			_ = hc.Close()
+			resCh <- dialRes{err: context.Canceled, transport: "ws"}
+			return
+		}
+		quicCancel()
+		quicCooldown.markBlocked(opts.Endpoint, opts.QUICPort, gen)
+		resCh <- dialRes{hc: hc, transport: "ws"}
+	}()
+
+	var firstErr error
+	for i := 0; i < 2; i++ {
+		r := <-resCh
+		if r.hc != nil {
+			return r.hc, nil
+		}
+		if r.err != nil {
+			if isTerminalRelayError(r.err) || ctx.Err() != nil {
+				quicCancel()
+				wsCancel()
+				return nil, r.err
+			}
+			if firstErr == nil || r.transport == "ws" {
+				firstErr = r.err
+			}
+		}
+	}
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	return nil, context.Canceled
 }
 
 func deadlineFromCtx(ctx context.Context, fallback time.Duration) time.Time {
@@ -240,13 +450,9 @@ func deadlineFromCtx(ctx context.Context, fallback time.Duration) time.Time {
 	return d
 }
 
-func dialHostQUIC(ctx context.Context, opts DialOptions) (*HostConn, error) {
-	conn, err := dialRelayQUIC(ctx, opts, quicHostDialTimeout)
-	if err != nil {
-		return nil, err
-	}
+func completeHostQUIC(ctx context.Context, conn *quic.Conn, opts DialOptions) (*HostConn, error) {
 	session := tunnelmux.NewQUICSession(conn)
-	openCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	openCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	st, err := session.OpenStream(openCtx)
 	cancel()
 	if err != nil {
@@ -262,7 +468,7 @@ func dialHostQUIC(ctx context.Context, opts DialOptions) (*HostConn, error) {
 		_ = session.Close()
 		return nil, err
 	}
-	_ = ctrl.SetReadDeadline(deadlineFromCtx(ctx, 5*time.Second))
+	_ = ctrl.SetReadDeadline(deadlineFromCtx(ctx, 10*time.Second))
 	var reply QUICReply
 	err = ctrl.ReadFrame(&reply)
 	_ = ctrl.SetReadDeadline(time.Time{})
@@ -277,7 +483,7 @@ func dialHostQUIC(ctx context.Context, opts DialOptions) (*HostConn, error) {
 		}
 		return nil, ConnectError{Status: reply.Status, Message: reply.Error}
 	}
-	_ = ctrl.SetReadDeadline(deadlineFromCtx(ctx, 5*time.Second))
+	_ = ctrl.SetReadDeadline(deadlineFromCtx(ctx, 10*time.Second))
 	var hello ControlFrame
 	err = ctrl.ReadFrame(&hello)
 	_ = ctrl.SetReadDeadline(time.Time{})
@@ -303,7 +509,7 @@ func dialHostWS(ctx context.Context, opts DialOptions) (*HostConn, error) {
 		return nil, wrapWSAuthErr(resp, err)
 	}
 	// Detach the long-lived NetConn from the dial context; HostConn.Close tears it down.
-	netConn := websocket.NetConn(context.Background(), ws, websocket.MessageBinary)
+	netConn := tunnelmux.WebSocketNetConn(context.Background(), ws)
 	session, err := tunnelmux.NewSMUXServer(netConn)
 	if err != nil {
 		_ = ws.CloseNow()
@@ -315,7 +521,7 @@ func dialHostWS(ctx context.Context, opts DialOptions) (*HostConn, error) {
 		return nil, err
 	}
 	ctrl := tunnelmux.NewControlConn(ctrlStream)
-	_ = ctrl.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_ = ctrl.SetReadDeadline(deadlineFromCtx(ctx, 10*time.Second))
 	var hello ControlFrame
 	err = ctrl.ReadFrame(&hello)
 	_ = ctrl.SetReadDeadline(time.Time{})
@@ -326,42 +532,130 @@ func dialHostWS(ctx context.Context, opts DialOptions) (*HostConn, error) {
 	return &HostConn{Session: session, Ctrl: ctrl, Hello: hello, Transport: "ws"}, nil
 }
 
-func connectQUICBudget(ctx context.Context) (time.Duration, bool) {
-	deadline, hasDeadline := ctx.Deadline()
-	if !hasDeadline {
-		return quicConnectDialTimeout, true
-	}
-	remaining := time.Until(deadline)
-	if remaining <= quicConnectMinWSReserve {
-		return 0, false
-	}
-	budget := min(quicConnectDialTimeout, remaining/3)
-	if budget < 200*time.Millisecond {
-		return 0, false
-	}
-	return budget, true
-}
-
 // DialConnect opens a raw blind net.Conn bridged through the Relay to the target
 // Host. The caller runs end-to-end TLS / E2EE directly over the returned net.Conn.
 func DialConnect(ctx context.Context, opts DialOptions) (net.Conn, error) {
 	if opts.Protocol == "" {
 		opts.Protocol = ProtocolMTLS
 	}
-	if opts.QUICPort > 0 && strings.HasPrefix(opts.Endpoint, "https://") && !quicCooldown.isBlocked(opts.Endpoint, opts.QUICPort) {
-		if quicTimeout, ok := connectQUICBudget(ctx); ok {
-			gen := quicCooldown.generation()
-			conn, err := dialConnectQUIC(ctx, opts, quicTimeout)
-			if err == nil {
-				return conn, nil
+	if opts.QUICPort > 0 && strings.HasPrefix(opts.Endpoint, "https://") && !endpointUsesHTTPProxy(opts.Endpoint) && !quicCooldown.isBlocked(opts.Endpoint, opts.QUICPort) {
+		canPool := opts.TLSConfig == nil
+		poolKey := makeQUICPoolKey(opts)
+		if canPool {
+			if pooled := clientQUICPool.get(poolKey); pooled != nil {
+				conn, err := openConnectStreamQUIC(ctx, pooled, opts, false)
+				if err == nil {
+					return conn, nil
+				}
+				if isTerminalRelayError(err) || ctx.Err() != nil {
+					return nil, err
+				}
+				clientQUICPool.evict(poolKey, pooled)
 			}
-			if isTerminalRelayError(err) || ctx.Err() != nil {
-				return nil, err
-			}
-			quicCooldown.markBlocked(opts.Endpoint, opts.QUICPort, gen)
 		}
+		return dialConnectHappyEyeballs(ctx, opts, poolKey, canPool)
 	}
 	return dialConnectWS(ctx, opts)
+}
+
+func dialConnectHappyEyeballs(ctx context.Context, opts DialOptions, poolKey quicPoolKey, canPool bool) (net.Conn, error) {
+	gen := quicCooldown.generation()
+	quicCtx, quicCancel := context.WithCancel(ctx)
+	wsCtx, wsCancel := context.WithCancel(ctx)
+	defer quicCancel()
+	defer wsCancel()
+
+	type dialRes struct {
+		conn      net.Conn
+		err       error
+		transport string
+	}
+	resCh := make(chan dialRes, 2)
+	quicFailed := make(chan struct{})
+	var claimed atomic.Bool
+
+	// Start QUIC UDP+TLS 1.3 handshake immediately (no ticket sent until handshake succeeds).
+	go func() {
+		qconn, err := dialRelayQUIC(quicCtx, opts, quicConnectDialTimeout)
+		if err != nil {
+			close(quicFailed)
+			resCh <- dialRes{err: err, transport: "quic"}
+			return
+		}
+		session := tunnelmux.NewQUICSession(qconn)
+		if !claimed.CompareAndSwap(false, true) {
+			if canPool {
+				// WSS already won; keep the newly established QUIC session pooled for subsequent streams.
+				clientQUICPool.put(poolKey, session)
+			} else {
+				_ = session.Close()
+			}
+			resCh <- dialRes{err: context.Canceled, transport: "quic"}
+			return
+		}
+		wsCancel()
+		if canPool {
+			clientQUICPool.put(poolKey, session)
+		}
+		st, err := openConnectStreamQUIC(ctx, session, opts, !canPool)
+		if err != nil && canPool && !isTerminalRelayError(err) {
+			clientQUICPool.evict(poolKey, session)
+		}
+		resCh <- dialRes{conn: st, err: err, transport: "quic"}
+	}()
+
+	// Stagger WSS dial behind QUIC so high-RTT UDP still wins without blacklisting QUIC,
+	// while UDP-blackholed networks fail over to WSS in ~300ms + TCP/TLS/WS RTT.
+	go func() {
+		timer := time.NewTimer(quicConnectWSStagger)
+		defer timer.Stop()
+		select {
+		case <-wsCtx.Done():
+			resCh <- dialRes{err: wsCtx.Err(), transport: "ws"}
+			return
+		case <-quicFailed:
+		case <-timer.C:
+		}
+		if claimed.Load() {
+			resCh <- dialRes{err: context.Canceled, transport: "ws"}
+			return
+		}
+		wsConn, err := dialConnectWS(wsCtx, opts)
+		if err != nil {
+			resCh <- dialRes{err: err, transport: "ws"}
+			return
+		}
+		if !claimed.CompareAndSwap(false, true) {
+			_ = wsConn.Close()
+			resCh <- dialRes{err: context.Canceled, transport: "ws"}
+			return
+		}
+		quicCancel()
+		quicCooldown.markBlocked(opts.Endpoint, opts.QUICPort, gen)
+		resCh <- dialRes{conn: wsConn, err: nil, transport: "ws"}
+	}()
+
+	var firstErr error
+	for i := 0; i < 2; i++ {
+		r := <-resCh
+		if r.conn != nil {
+			return r.conn, nil
+		}
+		if r.err != nil {
+			if isTerminalRelayError(r.err) || ctx.Err() != nil {
+				quicCancel()
+				wsCancel()
+				return nil, r.err
+			}
+			if firstErr == nil || r.transport == "ws" {
+				firstErr = r.err
+			}
+		}
+	}
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	return nil, context.Canceled
 }
 
 type quicClientConn struct {
@@ -378,17 +672,14 @@ func (c *quicClientConn) Close() error {
 	return err2
 }
 
-func dialConnectQUIC(ctx context.Context, opts DialOptions, dialTimeout time.Duration) (net.Conn, error) {
-	conn, err := dialRelayQUIC(ctx, opts, dialTimeout)
-	if err != nil {
-		return nil, err
-	}
-	session := tunnelmux.NewQUICSession(conn)
-	openCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+func openConnectStreamQUIC(ctx context.Context, session tunnelmux.Session, opts DialOptions, ownsSession bool) (net.Conn, error) {
+	openCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	st, err := session.OpenStream(openCtx)
 	cancel()
 	if err != nil {
-		_ = session.Close()
+		if ownsSession {
+			_ = session.Close()
+		}
 		return nil, err
 	}
 	ctrl := tunnelmux.NewControlConn(st)
@@ -399,25 +690,37 @@ func dialConnectQUIC(ctx context.Context, opts DialOptions, dialTimeout time.Dur
 		TargetHostID: opts.TargetHostID,
 		Protocol:     opts.Protocol,
 	}); err != nil {
-		_ = session.Close()
+		_ = st.Close()
+		if ownsSession {
+			_ = session.Close()
+		}
 		return nil, err
 	}
-	_ = ctrl.SetReadDeadline(deadlineFromCtx(ctx, 5*time.Second))
+	_ = ctrl.SetReadDeadline(deadlineFromCtx(ctx, 10*time.Second))
 	var reply QUICReply
 	err = ctrl.ReadFrame(&reply)
-	_ = ctrl.SetReadDeadline(time.Time{})
+	_ = st.SetDeadline(time.Time{})
 	if err != nil {
-		_ = session.Close()
+		_ = st.Close()
+		if ownsSession {
+			_ = session.Close()
+		}
 		return nil, err
 	}
 	if !reply.OK {
-		_ = session.Close()
+		_ = st.Close()
+		if ownsSession {
+			_ = session.Close()
+		}
 		if reply.Status == http.StatusUnauthorized || reply.Status == http.StatusForbidden {
 			return nil, AuthError{Status: reply.Status, Message: reply.Error}
 		}
 		return nil, ConnectError{Status: reply.Status, Message: reply.Error}
 	}
-	return &quicClientConn{Conn: st, session: session}, nil
+	if ownsSession {
+		return &quicClientConn{Conn: st, session: session}, nil
+	}
+	return st, nil
 }
 
 func dialConnectWS(ctx context.Context, opts DialOptions) (net.Conn, error) {
@@ -437,7 +740,7 @@ func dialConnectWS(ctx context.Context, opts DialOptions) (net.Conn, error) {
 	// Do NOT bind NetConn's lifetime to the caller's dial ctx: net/http.Transport
 	// and gorilla/websocket cancel their dial context as soon as dialing or the
 	// first request finishes, which would immediately kill pooled or realtime streams.
-	return websocket.NetConn(context.Background(), ws, websocket.MessageBinary), nil
+	return tunnelmux.WebSocketNetConn(context.Background(), ws), nil
 }
 
 func dialRelayQUIC(ctx context.Context, opts DialOptions, timeout time.Duration) (*quic.Conn, error) {
@@ -451,10 +754,16 @@ func dialRelayQUIC(ctx context.Context, opts DialOptions, timeout time.Duration)
 	}
 	tlsCfg := opts.TLSConfig
 	if tlsCfg == nil {
-		tlsCfg = &tls.Config{MinVersion: tls.VersionTLS13}
+		tlsCfg = &tls.Config{
+			MinVersion:         tls.VersionTLS13,
+			ClientSessionCache: relayTLSSessionCache,
+		}
 	} else {
 		tlsCfg = tlsCfg.Clone()
 		tlsCfg.MinVersion = tls.VersionTLS13
+		if tlsCfg.ClientSessionCache == nil {
+			tlsCfg.ClientSessionCache = relayTLSSessionCache
+		}
 	}
 	if tlsCfg.ServerName == "" {
 		tlsCfg.ServerName = host
@@ -496,9 +805,25 @@ func buildWSDialParams(opts DialOptions, path string) (string, http.Header, *htt
 		hdr.Set("X-Lever-Protocol", opts.Protocol)
 	}
 	client := opts.HTTPClient
-	if client == nil && opts.TLSConfig != nil {
-		client = &http.Client{
-			Transport: &http.Transport{TLSClientConfig: opts.TLSConfig.Clone()},
+	if client == nil {
+		if opts.TLSConfig == nil {
+			client = &http.Client{Transport: getSharedWSTransport()}
+		} else {
+			tlsCfg := opts.TLSConfig.Clone()
+			if tlsCfg.ClientSessionCache == nil {
+				tlsCfg.ClientSessionCache = relayTLSSessionCache
+			}
+			tr := &http.Transport{
+				Proxy: http.ProxyFromEnvironment,
+				DialContext: (&net.Dialer{
+					Timeout:       10 * time.Second,
+					KeepAlive:     30 * time.Second,
+					FallbackDelay: 150 * time.Millisecond,
+				}).DialContext,
+				ForceAttemptHTTP2: false,
+				TLSClientConfig:   tlsCfg,
+			}
+			client = &http.Client{Transport: tr}
 		}
 	}
 	return u.String(), hdr, client, nil

@@ -45,7 +45,7 @@ const (
 	webE2EEReadDeadlineRefresh    = 5 * time.Second
 	webE2EEHandshakeTimeout       = 10 * time.Second
 	webE2EEIdleReadTimeout        = 120 * time.Second
-	webE2EEWriteTimeout           = 5 * time.Second
+	webE2EEWriteTimeout           = 15 * time.Second
 	webE2EEMaxInflightReqs     = 16
 	webE2EEMaxOpenWS           = 16
 	webE2EECtrlQueueMaxFrames  = 256

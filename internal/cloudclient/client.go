@@ -27,6 +27,41 @@ import (
 	p "lever/internal/remoteproto"
 )
 
+var (
+	defaultCloudTransportMu sync.Mutex
+	defaultCloudTransport   *http.Transport
+)
+
+func sharedCloudTransport() *http.Transport {
+	defaultCloudTransportMu.Lock()
+	defer defaultCloudTransportMu.Unlock()
+	if defaultCloudTransport == nil {
+		defaultCloudTransport = p.HubTransport()
+	}
+	return defaultCloudTransport
+}
+
+// DefaultHTTPClient returns a shared HTTP client tuned for Lever Cloud control
+// plane requests under weak/mobile networks (fast IPv6->IPv4 fallback, TLS
+// session resumption, and HTTP/2 keepalive pings).
+func DefaultHTTPClient() *http.Client {
+	return &http.Client{
+		Timeout:   15 * time.Second,
+		Transport: sharedCloudTransport(),
+	}
+}
+
+// ResetIdleConnections closes cached idle TCP/TLS sockets to Lever Cloud so
+// network handoffs (Wi-Fi <-> 5G / system resume) never stall on dead sockets.
+func ResetIdleConnections() {
+	defaultCloudTransportMu.Lock()
+	tr := defaultCloudTransport
+	defaultCloudTransportMu.Unlock()
+	if tr != nil {
+		tr.CloseIdleConnections()
+	}
+}
+
 // APIError represents a structured HTTP error from lever-cloud.
 type APIError struct {
 	Status  int
@@ -48,6 +83,18 @@ func IsReauthRequired(err error) bool {
 		return false
 	}
 	return apiErr.Code == "reauth_required" || strings.Contains(strings.ToLower(apiErr.Message), "recent sign-in verification")
+}
+
+// IsDefinitiveAuthError reports whether err represents a confirmed credential
+// rejection (HTTP 401 or 403 account suspended) from lever-cloud, as opposed to
+// a transient network error, timeout, cancellation, or 5xx outage.
+func IsDefinitiveAuthError(err error) bool {
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	return apiErr.Status == http.StatusUnauthorized ||
+		(apiErr.Status == http.StatusForbidden && strings.Contains(strings.ToLower(apiErr.Message), "suspended"))
 }
 
 // AccountAvatar stores lightweight structured avatar metadata (monogram or emoji).
@@ -168,6 +215,7 @@ type HostTicket struct {
 type ConnectTicket struct {
 	Ticket         string    `json:"ticket"`
 	ExpiresAt      time.Time `json:"expiresAt"`
+	Reusable       bool      `json:"reusable,omitempty"`
 	Relay          RelayNode `json:"relay"`
 	TargetHostPub  []byte    `json:"targetHostPub"`
 	TargetLANHints []string  `json:"targetLanHints,omitempty"`
@@ -270,20 +318,35 @@ type Client struct {
 	refreshMu         sync.Mutex
 	AccessToken       string
 	RefreshToken      string
+	AccessExpiresAt   time.Time
 	OnTokensRefreshed func(Account, SessionTokens)
+	OnAuthExpired     func(error)
 }
 
 func (c *Client) httpClient() *http.Client {
 	if c.HTTPClient != nil {
 		return c.HTTPClient
 	}
-	return &http.Client{Timeout: 15 * time.Second}
+	return DefaultHTTPClient()
 }
 
 func (c *Client) SetTokens(access, refresh string) {
 	c.mu.Lock()
+	access = strings.TrimSpace(access)
+	refresh = strings.TrimSpace(refresh)
+	if access != c.AccessToken {
+		c.AccessExpiresAt = time.Time{}
+	}
+	c.AccessToken = access
+	c.RefreshToken = refresh
+	c.mu.Unlock()
+}
+
+func (c *Client) SetTokensWithExpiry(access, refresh string, accessExp time.Time) {
+	c.mu.Lock()
 	c.AccessToken = strings.TrimSpace(access)
 	c.RefreshToken = strings.TrimSpace(refresh)
+	c.AccessExpiresAt = accessExp
 	c.mu.Unlock()
 }
 
@@ -291,6 +354,12 @@ func (c *Client) tokens() (string, string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.AccessToken, c.RefreshToken
+}
+
+func (c *Client) tokensWithExpiry() (string, string, time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.AccessToken, c.RefreshToken, c.AccessExpiresAt
 }
 
 // --- Cryptographic canonical messages (wire-identical to lever-cloud/internal/crypto) ---
@@ -388,6 +457,8 @@ func verifyOneDevice(accountID string, target Device, byID map[string]Device, pi
 
 // --- Core HTTP transport with automatic PoP signing & session refresh ---
 
+const proactiveRefreshLead = 5 * time.Minute
+
 func (c *Client) do(ctx context.Context, method, path string, body any, out any, auth, pop bool) error {
 	var raw []byte
 	if body != nil {
@@ -399,40 +470,63 @@ func (c *Client) do(ctx context.Context, method, path string, body any, out any,
 	}
 	var usedAccess string
 	if auth {
+		acc, ref, exp := c.tokensWithExpiry()
+		// Proactively rotate before access token expiry so steady-state RPCs do not
+		// trip reactive 401 bursts. Ignore transient refresh errors here while the
+		// current access token still has time remaining.
+		if acc != "" && ref != "" && !exp.IsZero() && time.Until(exp) <= proactiveRefreshLead {
+			if _, refreshErr := c.refreshIfStale(ctx, acc); refreshErr != nil && IsDefinitiveAuthError(refreshErr) && time.Now().After(exp) {
+				return refreshErr
+			}
+		}
 		usedAccess, _ = c.tokens()
 	}
 	err := c.doOnce(ctx, method, path, raw, out, auth, pop)
 	var apiErr *APIError
 	if auth && errors.As(err, &apiErr) && apiErr.Status == http.StatusUnauthorized {
-		if c.refreshIfStale(ctx, usedAccess) {
+		refreshed, refreshErr := c.refreshIfStale(ctx, usedAccess)
+		if refreshed {
 			return c.doOnce(ctx, method, path, raw, out, auth, pop)
+		}
+		if refreshErr != nil {
+			// Return the refresh error (e.g. network timeout / 503) instead of the
+			// original 401 so callers never misinterpret a transient outage as revoked auth.
+			return refreshErr
 		}
 	}
 	return err
 }
 
-// refreshIfStale serializes concurrent 401 session refreshes on this Client so
-// rotating refresh tokens are never submitted twice in parallel.
-func (c *Client) refreshIfStale(ctx context.Context, failedAccess string) bool {
+// refreshIfStale serializes concurrent 401/proactive session refreshes on this
+// Client and detaches the refresh HTTP call from short caller contexts so a
+// rotating refresh token response is never dropped mid-flight.
+func (c *Client) refreshIfStale(ctx context.Context, failedAccess string) (bool, error) {
 	c.refreshMu.Lock()
 	defer c.refreshMu.Unlock()
 
 	curAccess, curRefresh := c.tokens()
-	if curAccess != "" && curAccess != failedAccess {
-		return true
+	if curAccess != "" && failedAccess != "" && curAccess != failedAccess {
+		return true, nil
 	}
 	if curRefresh == "" {
-		return false
+		return false, nil
 	}
-	acc, toks, err := c.Refresh(ctx, curRefresh)
+	// Detach from caller cancellation (e.g. settings tab switch or 5s presence timeout)
+	// so once lever-cloud rotates the session we always read and persist the new tokens.
+	refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
+	acc, toks, err := c.Refresh(refreshCtx, curRefresh)
 	if err != nil {
-		return false
+		if IsDefinitiveAuthError(err) && c.OnAuthExpired != nil {
+			c.OnAuthExpired(err)
+		}
+		return false, err
 	}
-	c.SetTokens(toks.AccessToken, toks.RefreshToken)
+	c.SetTokensWithExpiry(toks.AccessToken, toks.RefreshToken, toks.AccessExpiresAt)
 	if c.OnTokensRefreshed != nil {
 		c.OnTokensRefreshed(acc, toks)
 	}
-	return true
+	return true, nil
 }
 
 func (c *Client) doOnce(ctx context.Context, method, path string, raw []byte, out any, auth, pop bool) error {

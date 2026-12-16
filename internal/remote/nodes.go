@@ -59,12 +59,32 @@ func (n *connectedNode) pokeWatch() {
 }
 type NodeView struct {
 	NodeOverview
-	Route string `json:"route,omitempty"`
-	RTT   int64  `json:"rttMs,omitempty"`
+	Route            string `json:"route,omitempty"`
+	RTT              int64  `json:"rttMs,omitempty"`
+	AccessMode       string `json:"accessMode,omitempty"`
+	CloudManaged     bool   `json:"cloudManaged,omitempty"`
+	LastRoute        string `json:"lastRoute,omitempty"`
+	DisconnectStage  string `json:"disconnectStage,omitempty"`
+	DisconnectReason string `json:"disconnectReason,omitempty"`
 }
 
 func (h *Host) directPeers(ctx context.Context) ([]p.ClientState, error) {
-	return store.List[p.ClientState](ctx, h.App.Store.ReadDB(), `SELECT json_object('membership',json(membership),'directGrant',grant,'lanAddr',address,'hostName',name,'hostPlatform',platform,'direct',json('true')) FROM remote_peers ORDER BY node_id`)
+	peers, err := store.List[p.ClientState](ctx, h.App.Store.ReadDB(), `SELECT json_object('membership',json(membership),'directGrant',grant,'lanAddr',address,'hostName',name,'hostPlatform',platform,'direct',json('true')) FROM remote_peers ORDER BY node_id`)
+	if err != nil {
+		return nil, err
+	}
+	if h.relayCloud != nil {
+		cfg := h.relayCloud.loadCloudConfig(ctx)
+		h.relayCloud.mu.RLock()
+		cloudIDs := h.relayCloud.cloudHostIDs
+		for i := range peers {
+			if cfg.AccountID != "" && cloudIDs[peers[i].Membership.Hub.ID] {
+				peers[i].CloudAccountID = cfg.AccountID
+			}
+		}
+		h.relayCloud.mu.RUnlock()
+	}
+	return peers, nil
 }
 
 func (h *Host) directPeerLookup(ctx context.Context) ([]byte, []p.ClientState, error) {
@@ -228,22 +248,30 @@ func (h *Host) followNode(ctx context.Context, n *connectedNode) {
 	overviewDirty.Store(true)
 	var lastOverviewAt time.Time
 	var lastProbeAt time.Time
+	var lastOverviewETag string
 	var watchCursorMu sync.Mutex
 	var watchCursor int64
 	var watchEpoch string
 	var offlineBackoff time.Duration
 	const minOverviewRefreshGap = 500 * time.Millisecond
+	const minRelayOverviewRefreshGap = 1500 * time.Millisecond
 	n.probeDirty.Store(true)
 	for ctx.Err() == nil {
 		status := n.router.Status()
 		watchAlive := watchDone != nil && !closed(watchDone)
+		probeInterval := nodeOnlineProbeInterval
+		if status.Route == "relay" && watchAlive && probeInterval >= 2*time.Second {
+			// When the SSE event stream is live over Relay, back off /host probes
+			// from 4s to 20s to avoid steady control chatter on high-RTT links.
+			probeInterval = 20 * time.Second
+		}
 		needProbe := lastProbeAt.IsZero() ||
 			n.probeDirty.Swap(false) ||
 			!status.Online ||
 			status.Route == "" ||
 			status.Denied ||
 			!watchAlive ||
-			time.Since(lastProbeAt) >= nodeOnlineProbeInterval
+			time.Since(lastProbeAt) >= probeInterval
 		if needProbe {
 			n.router.Probe(ctx)
 			lastProbeAt = time.Now()
@@ -267,6 +295,7 @@ func (h *Host) followNode(ctx context.Context, n *connectedNode) {
 			h.nodesMu.Unlock()
 			previousRoute = ""
 			previousLevel = ""
+			lastOverviewETag = ""
 			overviewDirty.Store(true)
 			watchCursorMu.Lock()
 			watchCursor, watchEpoch = 0, ""
@@ -278,21 +307,43 @@ func (h *Host) followNode(ctx context.Context, n *connectedNode) {
 		routeOrLevelChanged := previousRoute != status.Route || previousLevel != status.AccessLevel
 		wantOverview := !status.Denied && status.Route != "" && (routeOrLevelChanged || overviewDirty.Load())
 		var overviewCooldown time.Duration
+		refreshGap := minOverviewRefreshGap
+		if status.Route == "relay" && watchAlive {
+			refreshGap = minRelayOverviewRefreshGap
+		}
 		if wantOverview && !routeOrLevelChanged && !lastOverviewAt.IsZero() {
-			if gap := minOverviewRefreshGap - time.Since(lastOverviewAt); gap > 0 {
+			if gap := refreshGap - time.Since(lastOverviewAt); gap > 0 {
 				wantOverview = false
 				overviewCooldown = gap
 			}
 		}
 		if wantOverview {
-			timeout, cancel := context.WithTimeout(ctx, 5*time.Second)
-			resp, err := n.router.Open(timeout, "GET", "/overview?requests=1&runs=1", nil, nil)
+			overviewTimeout := 8 * time.Second
+			if status.Route == "relay" {
+				overviewTimeout = 15 * time.Second
+			}
+			timeout, cancel := context.WithTimeout(ctx, overviewTimeout)
+			var reqHeaders http.Header
+			if status.Route == "relay" {
+				reqHeaders = http.Header{}
+				reqHeaders.Set(p.HeaderRevalidate, "1")
+				if lastOverviewETag != "" && !routeOrLevelChanged {
+					reqHeaders.Set("If-None-Match", lastOverviewETag)
+				}
+			}
+			resp, err := n.router.Open(timeout, "GET", "/overview?requests=1&runs=1", nil, reqHeaders)
 			var view NodeOverview
 			discard := false
+			notModified := false
+			var respETag string
 			if err == nil {
-				if resp.StatusCode == 200 {
+				respETag = resp.Header.Get("ETag")
+				switch resp.StatusCode {
+				case http.StatusOK:
 					err = json.NewDecoder(resp.Body).Decode(&view)
-				} else {
+				case http.StatusNotModified:
+					notModified = true
+				default:
 					discard = resp.StatusCode == 401 || resp.StatusCode == 403
 					err = errors.New(resp.Status)
 				}
@@ -303,11 +354,16 @@ func (h *Host) followNode(ctx context.Context, n *connectedNode) {
 			h.nodesMu.Lock()
 			if discard {
 				n.view = NodeOverview{}
+				lastOverviewETag = ""
 				overviewDirty.Store(true)
 				n.probeDirty.Store(true)
+			} else if notModified {
+				previousRoute, previousLevel = status.Route, status.AccessLevel
+				overviewDirty.Store(false)
 			} else if err == nil && view.Node.NodeID == status.NodeID && bytes.Equal(view.Node.PublicKey, status.PublicKey) {
 				view.TagResources()
 				n.view = view
+				lastOverviewETag = respETag
 				previousRoute, previousLevel = status.Route, status.AccessLevel
 				overviewDirty.Store(false)
 				watchCursorMu.Lock()
@@ -406,7 +462,7 @@ func (h *Host) followNode(ctx context.Context, n *connectedNode) {
 				}(watchDone, cursor, cursorEpoch)
 			}
 		}
-		wait := nodeOnlineProbeInterval
+		wait := probeInterval
 		if status.Online && status.Route != "" && !status.Denied {
 			offlineBackoff = 0
 			if overviewCooldown > 0 && overviewCooldown < wait {
@@ -468,7 +524,16 @@ func (h *Host) Nodes() []NodeView {
 		if !v.Node.Online {
 			v.Requests = nil
 		}
-		out = append(out, NodeView{NodeOverview: v, Route: status.Route, RTT: status.RTT})
+		out = append(out, NodeView{
+			NodeOverview:     v,
+			Route:            status.Route,
+			RTT:              status.RTT,
+			AccessMode:       status.AccessMode,
+			CloudManaged:     status.CloudManaged,
+			LastRoute:        status.LastRoute,
+			DisconnectStage:  status.DisconnectStage,
+			DisconnectReason: status.DisconnectReason,
+		})
 	}
 	slices.SortFunc(out, func(a, b NodeView) int { return strings.Compare(a.Node.NodeID, b.Node.NodeID) })
 	return out

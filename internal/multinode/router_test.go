@@ -360,3 +360,53 @@ func TestNodeOpenReprobesOfflineRouteViaLANCoalesced(t *testing.T) {
 		}
 	}
 }
+
+func TestRelayProbeGraceAndRevocation(t *testing.T) {
+	host := p.NewID()
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	ctrl, _, _ := ed25519.GenerateKey(rand.Reader)
+	id := p.Identity{ID: host, PublicKey: pub}
+	controller := p.Identity{ID: p.NewID(), PublicKey: ctrl}
+	st := p.ClientState{
+		Direct: true, LANAddr: p.RelayAddrPrefix + host,
+		Membership:  p.Membership{Hub: id, SpaceID: host, DeviceID: controller.ID},
+		DirectGrant: p.IssueGrant(p.Grant{HubID: host, SpaceID: host, UserID: "local", Controller: controller, Host: id, Policy: 1, Expires: time.Now().Add(time.Hour).Unix()}, priv),
+	}
+	lan := &lanclient.Client{DialCustom: func(context.Context, string, string) (net.Conn, error) { return nil, errors.New("unexpected dial") }}
+	lan.SetLANAvailable(false)
+	if _, err := lan.DirectRealtimeTarget(t.Context(), st, host); err != nil {
+		t.Fatal(err)
+	}
+	target := Target{Info: p.Device{Identity: id}, LAN: &st}
+	n := New(target, lan)
+	online := p.Device{Identity: id, Node: &p.NodeDescriptor{NodeID: host, PublicKey: pub, ProtocolVersion: p.Version, MinCompatibleProtocol: p.Version, Features: []string{p.FeaturePeer}}}
+	success := func() { n.recordProbe(target, online, nil, time.Second) }
+	timeout := func() { n.recordProbe(target, p.Device{}, context.DeadlineExceeded, 10*time.Second) }
+	success()
+	timeout()
+	if s := n.Status(); s.Route != "relay" || !s.Online {
+		t.Fatalf("first timeout lost route: %+v", s)
+	}
+	timeout()
+	if n.Status().Route != "" {
+		t.Fatal("consecutive timeouts kept route")
+	}
+	success()
+	n.lastSeen = time.Now().Add(-time.Minute)
+	timeout()
+	if n.Status().Route != "" {
+		t.Fatal("stale route survived timeout")
+	}
+	online.Node.RequireApproval = true
+	success()
+	timeout()
+	if n.Status().Route != "" {
+		t.Fatal("approval-gated route survived timeout")
+	}
+	online.Node.RequireApproval = false
+	success()
+	n.recordProbe(target, p.Device{}, &p.HTTPError{Status: 403, Revoked: true}, time.Second)
+	if s := n.Status(); !s.Denied || !s.Revoked || s.Route != "" || s.Online {
+		t.Fatalf("revocation ignored: %+v", s)
+	}
+}
