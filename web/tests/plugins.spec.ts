@@ -1,5 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 import { readFileSync } from "node:fs";
+import { openSettings } from "./openSettings";
 
 async function openPlugins(page: Page) {
   const { url } = JSON.parse(
@@ -221,10 +222,7 @@ test("runtime settings show detected instances, explicit types, and compact back
     ),
   );
   await page.goto(url);
-  await page
-    .getByRole("navigation", { name: "主导航" })
-    .getByRole("button", { name: "设置", exact: true })
-    .click();
+  await openSettings(page);
   await page
     .getByRole("navigation", { name: "设置分类" })
     .getByRole("button", { name: "运行时", exact: true })
@@ -1267,10 +1265,7 @@ test("ACP runtimes toggle native session titles with immediate auto-save", async
   );
   async function openRuntimes() {
     await page.goto(url);
-    await page
-      .getByRole("navigation", { name: "主导航" })
-      .getByRole("button", { name: "设置", exact: true })
-      .click();
+    await openSettings(page);
     await page
       .getByRole("navigation", { name: "设置分类" })
       .getByRole("button", { name: "运行时", exact: true })

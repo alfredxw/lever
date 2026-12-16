@@ -2,6 +2,7 @@ import { createServer } from "node:http";
 import { readFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { expect, test } from "@playwright/test";
+import { openSettings } from "./openSettings";
 
 function startMockTextGenServer() {
   const state = {
@@ -94,7 +95,7 @@ test("Add text model connection auto-fetches models, lets user pick or type cust
 
     const nav = page.getByRole("navigation", { name: "主导航" });
     await expect(nav).toBeVisible();
-    await nav.getByRole("button", { name: "设置", exact: true }).click();
+    await openSettings(page);
     await page.getByRole("button", { name: "辅助模型", exact: true }).click();
 
     // Open "Add text model connection" dialog and select Custom preset.

@@ -1,5 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  keepPreviousData,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import {
   AlertTriangle,
@@ -8,17 +13,14 @@ import {
   Cloud,
   Copy,
   ExternalLink,
+  Globe,
   Laptop,
   Loader2,
   LogOut,
   Mail,
-  Monitor,
   Pencil,
-  RefreshCw,
   ShieldCheck,
   Smartphone,
-  Trash2,
-  X,
 } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "@/api/client";
@@ -28,6 +30,14 @@ import {
 } from "@/cloud/OAuthProviderButtons";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { FieldGroup } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import {
   SettingsGroup,
@@ -42,6 +52,7 @@ import {
   StepUpReauthDialog,
 } from "./AccountDialogs";
 import {
+  CLOUD_SECURITY_QUERY_KEY,
   CLOUD_STATUS_QUERY_KEY,
   accountDisplayName,
   activeCloudDevices,
@@ -63,10 +74,12 @@ import {
 
 export function AccountSettingsSection({
   visible,
+  titleId = "settings-section-account",
   openEditProfileNonce,
   onOpenRemoteDevices,
 }: {
   visible: boolean;
+  titleId?: string;
   openEditProfileNonce?: number;
   onOpenRemoteDevices?: () => void;
 }) {
@@ -76,9 +89,14 @@ export function AccountSettingsSection({
   const cloudQuery = useQuery({
     queryKey: CLOUD_STATUS_QUERY_KEY,
     enabled: visible,
-    queryFn: () => api<CloudStatus>("/remote", { action: "cloud_status" }),
+    queryFn: () =>
+      api<CloudStatus>("/remote", {
+        action: "cloud_status",
+        cloud: { scope: "summary" },
+      }),
+    placeholderData: keepPreviousData,
     refetchInterval: visible ? 15_000 : false,
-    staleTime: 5_000,
+    staleTime: 15_000,
     retry: false,
   });
 
@@ -94,11 +112,25 @@ export function AccountSettingsSection({
   const [customControlPlane, setCustomControlPlane] = useState("");
 
   // Dialogs & OAuth state
+  const [securityDialogOpen, setSecurityDialogOpen] = useState(false);
   const [editProfileOpen, setEditProfileOpen] = useState(false);
   const [changeEmailOpen, setChangeEmailOpen] = useState(false);
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
   const [reauthOpen, setReauthOpen] = useState(false);
   const pendingRetryRef = useRef<(() => Promise<void>) | null>(null);
+
+  const securityQuery = useQuery({
+    queryKey: CLOUD_SECURITY_QUERY_KEY,
+    enabled: visible && signedIn && securityDialogOpen,
+    queryFn: () =>
+      api<CloudStatus>("/remote", {
+        action: "cloud_status",
+        cloud: { scope: "security" },
+      }),
+    placeholderData: keepPreviousData,
+    staleTime: 30_000,
+    retry: false,
+  });
 
   const [pendingOAuth, setPendingOAuth] = useState<PendingDesktopOAuth | null>(
     null,
@@ -130,7 +162,7 @@ export function AccountSettingsSection({
 
   const providersQuery = useQuery({
     queryKey: ["remote", "cloud-providers", effectiveControlPlaneUrl],
-    enabled: visible,
+    enabled: visible && (!signedIn || securityDialogOpen),
     queryFn: () =>
       api<CloudAuthProvidersResponse>("/remote", {
         action: "cloud_providers",
@@ -138,7 +170,7 @@ export function AccountSettingsSection({
           ? { controlPlaneUrl: effectiveControlPlaneUrl }
           : undefined,
       }),
-    staleTime: 60_000,
+    staleTime: 300_000,
     retry: false,
   });
 
@@ -333,6 +365,8 @@ export function AccountSettingsSection({
       const action = String(payload.action ?? "");
       if (action === "cloud_sync") {
         toast.success(t("cloudNav.syncedToast"));
+      } else if (action === "cloud_reconnect") {
+        toast.success(t("cloudNav.reconnectingToast"));
       } else if (action === "cloud_logout") {
         setPendingOAuth(null);
         setOtpSent(false);
@@ -443,13 +477,31 @@ export function AccountSettingsSection({
     t("cloudAccount.defaultUserName"),
   );
   const hasCustomName = isCustomDisplayName(cloud?.displayName);
-  const identities = cloud?.identities ?? [];
-  const hasEmailIdentity = identities.some((id) => id.provider === "email");
-  const linkedProviderSet = new Set(identities.map((id) => id.provider));
-  const linkableOAuth = oauthProviders.filter(
-    (p) => !linkedProviderSet.has(p.id),
+  const securityCloud = securityQuery.data ?? cloud;
+  const identities = securityCloud?.identities ?? [];
+  const emailIdentity = identities.find((id) => id.provider === "email");
+  const hasEmailIdentity = Boolean(emailIdentity);
+  const identityByProvider = new Map(
+    identities.map((id) => [id.provider, id]),
   );
-  const sessions = cloud?.sessions ?? [];
+  const oauthMethodIds = useMemo(() => {
+    const ordered: string[] = [];
+    const seen = new Set<string>();
+    for (const p of oauthProviders) {
+      if (!seen.has(p.id)) {
+        seen.add(p.id);
+        ordered.push(p.id);
+      }
+    }
+    for (const id of identities) {
+      if (id.provider !== "email" && !seen.has(id.provider)) {
+        seen.add(id.provider);
+        ordered.push(id.provider);
+      }
+    }
+    return ordered;
+  }, [oauthProviders, identities]);
+  const sessions = securityCloud?.sessions ?? [];
   const otherSessionCount = sessions.filter((s) => !s.current).length;
   const devices = useMemo(
     () => activeCloudDevices(cloud?.devices),
@@ -461,9 +513,30 @@ export function AccountSettingsSection({
   const entitlements = cloud?.entitlements;
   const usedBytes = cloudUsedBytes(entitlements);
   const usagePercent = cloudUsagePercent(entitlements);
+  const devicePercent =
+    entitlements && entitlements.maxDevices > 0
+      ? Math.min(100, (devices.length / entitlements.maxDevices) * 100)
+      : 0;
+  const hostPercent =
+    entitlements && entitlements.maxOnlineHosts > 0
+      ? Math.min(100, (onlineHosts / entitlements.maxOnlineHosts) * 100)
+      : 0;
   const isSyncing =
     cloudActionMutation.isPending &&
-    cloudActionMutation.variables?.action === "cloud_sync";
+    (cloudActionMutation.variables?.action === "cloud_sync" ||
+      cloudActionMutation.variables?.action === "cloud_reconnect");
+
+  const planTierBadge = (() => {
+    const plan = (entitlements?.plan ?? "").toLowerCase();
+    if (plan === "free") return t("cloudAccount.planPersonalFree");
+    if (plan === "pro") return t("cloudAccount.planProBadge");
+    return entitlements?.plan ? entitlements.plan.toUpperCase() : "";
+  })();
+
+  const formattedPlanName = entitlements?.plan
+    ? entitlements.plan.charAt(0).toUpperCase() +
+      entitlements.plan.slice(1).toLowerCase()
+    : "";
 
   const showPrivateRelayHint =
     signedIn &&
@@ -499,25 +572,54 @@ export function AccountSettingsSection({
   const sessionIcon = (platform?: string) => {
     const p = (platform ?? "").toLowerCase();
     if (p === "ios" || p === "android") {
-      return <Smartphone className="size-3.5 text-muted-foreground" />;
+      return <Smartphone className="size-4 text-foreground/85" />;
     }
     if (p === "web" || p === "web_ephemeral") {
-      return <Cloud className="size-3.5 text-muted-foreground" />;
+      return <Globe className="size-4 text-foreground/85" />;
     }
-    return <Laptop className="size-3.5 text-muted-foreground" />;
+    return <Laptop className="size-4 text-foreground/85" />;
   };
+
+  const pageHeader = (
+    <div className="flex flex-wrap items-start justify-between gap-4">
+      <div className="min-w-0 flex-1">
+        <h2
+          id={titleId}
+          className="text-[length:var(--page-title-size)] leading-[1.4] font-semibold tracking-[-0.025em]"
+        >
+          {t("settings.account")}
+        </h2>
+        <p className="mt-1 text-[13px] text-muted-foreground">
+          {t("cloudAccount.pageSubtitle")}
+        </p>
+      </div>
+      {onOpenRemoteDevices && (
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          onClick={onOpenRemoteDevices}
+        >
+          <Laptop data-icon="inline-start" />
+          {t("cloudAccount.manageDevicesLink")}
+          <ArrowUpRight className="size-3.5 opacity-70" />
+        </Button>
+      )}
+    </div>
+  );
 
   if (!signedIn) {
     return (
-      <div className="space-y-4">
-        <div className="rounded-xl border border-border/80 bg-card p-5">
+      <div className="flex flex-col gap-6">
+        {pageHeader}
+        <div className="panel-surface p-5">
           <div className="flex items-start gap-3.5">
-            <span className="inline-flex size-10 shrink-0 items-center justify-center rounded-xl border border-border/80 bg-muted/40 text-foreground">
+            <span className="account-method-icon size-10 rounded-xl">
               <Cloud className="size-5" />
             </span>
             <div className="min-w-0 flex-1 space-y-1">
               <div className="flex flex-wrap items-center gap-2">
-                <h3 className="text-sm font-semibold text-foreground">
+                <h3 className="text-[15px] font-semibold text-foreground">
                   {t("cloudAccount.signedOutTitle")}
                 </h3>
                 <Badge variant="secondary" className="gap-1 font-normal">
@@ -532,7 +634,7 @@ export function AccountSettingsSection({
           </div>
 
           {pendingOAuth && (
-            <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/40 px-3 py-2 text-xs">
+            <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--surface-border)] bg-background px-3 py-2 text-xs">
               <span className="flex items-center gap-2 text-foreground">
                 <Loader2 className="size-3.5 animate-spin" />
                 {t("cloudNav.oauthWaiting", {
@@ -620,6 +722,7 @@ export function AccountSettingsSection({
                 value={loginEmail}
                 onChange={(e) => setLoginEmail(e.target.value)}
                 disabled={startOtpMutation.isPending}
+                className="bg-background"
               />
               <Button
                 type="submit"
@@ -643,7 +746,7 @@ export function AccountSettingsSection({
               >
                 <Input
                   inputMode="numeric"
-                  className="font-mono tracking-widest"
+                  className="bg-background font-mono tracking-widest"
                   placeholder={t("cloudNav.otpPlaceholder")}
                   value={loginCode}
                   onChange={(e) => setLoginCode(e.target.value)}
@@ -683,10 +786,10 @@ export function AccountSettingsSection({
             </div>
           )}
 
-          <div className="mt-4 border-t border-border/60 pt-3">
+          <div className="mt-4 border-t border-[var(--surface-border)] pt-3">
             <button
               type="button"
-              className="text-xs text-muted-foreground hover:text-foreground"
+              className="text-xs text-muted-foreground transition-colors hover:text-foreground"
               onClick={() => setShowAdvanced((v) => !v)}
             >
               {showAdvanced
@@ -699,6 +802,7 @@ export function AccountSettingsSection({
                   placeholder="https://api.lever.wang"
                   value={customControlPlane}
                   onChange={(e) => setCustomControlPlane(e.target.value)}
+                  className="bg-background font-mono text-xs"
                 />
                 <p className="text-[11px] text-muted-foreground">
                   {t("cloudAccount.advancedOriginHint")}
@@ -712,9 +816,11 @@ export function AccountSettingsSection({
   }
 
   return (
-    <div className="space-y-5">
-      {/* Profile Hero Card */}
-      <div className="account-hero-card">
+    <div className="flex flex-col gap-6">
+      {pageHeader}
+
+      {/* Unified Identity Card (panel-surface aligned with Settings rhythm) */}
+      <div className="panel-surface px-5 py-4">
         <div className="flex flex-wrap items-center gap-4">
           <button
             type="button"
@@ -728,9 +834,14 @@ export function AccountSettingsSection({
               email={cloud?.email}
               avatar={cloud?.avatar}
               size="lg"
-              editable
-              className="transition-transform group-hover:scale-[1.03]"
+              className="size-11 text-[17px] transition-transform group-hover:scale-[1.03]"
             />
+            <span
+              className="pointer-events-none absolute inset-0 flex items-center justify-center rounded-full bg-black/45 text-white opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100"
+              aria-hidden="true"
+            >
+              <Pencil className="size-3.5" />
+            </span>
           </button>
 
           <div className="min-w-0 flex-1 space-y-1">
@@ -738,29 +849,21 @@ export function AccountSettingsSection({
               <span className="truncate text-base font-semibold tracking-tight text-foreground">
                 {resolvedName}
               </span>
-              {!hasCustomName && (
-                <Badge variant="secondary" className="text-[10.5px] font-normal">
-                  {t("cloudAccount.defaultNameBadge")}
-                </Badge>
-              )}
               {entitlements?.plan && (
-                <Badge variant="outline" className="text-[10.5px] uppercase">
+                <Badge
+                  variant="secondary"
+                  className="h-[19px] px-1.5 text-[10.5px] uppercase"
+                >
                   {entitlements.plan}
                 </Badge>
               )}
-              {cloud?.freshPrimaryAuth && (
-                <span className="inline-flex items-center gap-1 rounded-md bg-emerald-500/10 px-1.5 py-0.5 text-[10.5px] font-medium text-emerald-600 dark:text-emerald-400">
-                  <CheckCircle2 className="size-3" />
-                  {t("cloudAccount.freshAuthActive")}
-                </span>
-              )}
             </div>
 
-            {cloud?.email && (
-              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted-foreground">
+            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-muted-foreground">
+              {cloud?.email && (
                 <button
                   type="button"
-                  className="inline-flex items-center gap-1 rounded px-1 -ml-1 py-0.5 transition-colors hover:bg-accent hover:text-foreground"
+                  className="-ml-1 inline-flex items-center gap-1 rounded px-1 py-0.5 transition-colors hover:bg-control-hover hover:text-foreground focus-visible:bg-control-focus focus-visible:text-foreground"
                   title={t("cloudNav.copyEmail")}
                   onClick={() =>
                     void handleCopy(
@@ -772,66 +875,54 @@ export function AccountSettingsSection({
                   <span className="truncate">{cloud.email}</span>
                   <Copy className="size-3 opacity-70" />
                 </button>
-              </div>
-            )}
-
-            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
+              )}
               {formattedCreatedAt && (
-                <span>
-                  {t("cloudAccount.memberSince", { date: formattedCreatedAt })}
-                </span>
+                <>
+                  {cloud?.email && <span className="opacity-45">·</span>}
+                  <span>
+                    {t("cloudAccount.memberSince", {
+                      date: formattedCreatedAt,
+                    })}
+                  </span>
+                </>
               )}
               {shortAccountId && cloud?.accountId && (
-                <button
-                  type="button"
-                  className="inline-flex items-center gap-1 font-mono transition-colors hover:text-foreground"
-                  title={cloud.accountId}
-                  onClick={() =>
-                    void handleCopy(
-                      cloud.accountId!,
-                      t("cloudAccount.accountIdCopied"),
-                    )
-                  }
-                >
-                  <span>ID: {shortAccountId}</span>
-                  <Copy className="size-2.5 opacity-70" />
-                </button>
+                <>
+                  <span className="opacity-45">·</span>
+                  <button
+                    type="button"
+                    className="inline-flex h-[20px] items-center gap-1 rounded-[5px] bg-control-hover px-1.5 font-mono text-[11px] text-muted-foreground transition-colors hover:bg-control-selected hover:text-foreground focus-visible:bg-control-focus focus-visible:text-foreground"
+                    title={cloud.accountId}
+                    onClick={() =>
+                      void handleCopy(
+                        cloud.accountId!,
+                        t("cloudAccount.accountIdCopied"),
+                      )
+                    }
+                  >
+                    <span>{shortAccountId}</span>
+                    <Copy className="size-2.5 opacity-75" />
+                  </button>
+                </>
               )}
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              disabled={isSyncing}
-              onClick={() =>
-                cloudActionMutation.mutate({ action: "cloud_sync" })
-              }
-            >
-              <RefreshCw
-                className={
-                  isSyncing ? "mr-1.5 size-3.5 animate-spin" : "mr-1.5 size-3.5"
-                }
-              />
-              {isSyncing ? t("cloudNav.syncing") : t("cloudNav.syncNow")}
-            </Button>
-            <Button
-              type="button"
-              size="sm"
-              onClick={() => setEditProfileOpen(true)}
-            >
-              <Pencil className="mr-1.5 size-3.5" />
-              {t("cloudAccount.editProfileAction")}
-            </Button>
-          </div>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={() => setEditProfileOpen(true)}
+          >
+            <Pencil data-icon="inline-start" />
+            {t("cloudAccount.editProfileAction")}
+          </Button>
         </div>
       </div>
 
       {/* Contextual guidance banners */}
       {showPrivateRelayHint && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/80 bg-muted/35 px-3.5 py-2.5 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--surface-border)] bg-[var(--panel-background)] px-4 py-2.5 text-xs">
           <span className="text-muted-foreground">
             {t("cloudAccount.privateRelayHint")}
           </span>
@@ -857,9 +948,9 @@ export function AccountSettingsSection({
       )}
 
       {visualState === "pending" && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-500/8 px-3.5 py-2.5 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[color-mix(in_srgb,var(--status-attention)_28%,transparent)] bg-[color-mix(in_srgb,var(--status-attention)_10%,transparent)] px-4 py-2.5 text-xs">
           <span className="flex items-center gap-2 text-foreground">
-            <AlertTriangle className="size-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+            <AlertTriangle className="size-3.5 shrink-0 text-[var(--status-attention)]" />
             {t("cloudNav.pendingBanner")}
           </span>
           {onOpenRemoteDevices && (
@@ -875,384 +966,181 @@ export function AccountSettingsSection({
         </div>
       )}
 
-      {visualState === "error" && cloud?.error && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-destructive/30 bg-destructive/6 px-3.5 py-2.5 text-xs">
+      {visualState === "error" && (cloud?.sessionExpired || cloud?.error) && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-destructive/30 bg-destructive/6 px-4 py-2.5 text-xs">
           <span className="text-foreground">
-            {t("cloudAccount.offlineCachedHint", { error: cloud.error })}
+            {cloud?.sessionExpired
+              ? t("cloudAccount.sessionExpiredBanner")
+              : t("cloudAccount.offlineCachedHint", { error: cloud?.error ?? "" })}
           </span>
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            disabled={isSyncing}
-            onClick={() => cloudActionMutation.mutate({ action: "cloud_sync" })}
-          >
-            {t("cloudNav.reconnect")}
-          </Button>
-        </div>
-      )}
-
-      {/* Group 1: Sign-in & Security */}
-      <SettingsGroup title={t("cloudAccount.securityGroup")}>
-        <SettingsRow
-          title={t("cloudAccount.primaryEmailRow")}
-          description={
-            hasEmailIdentity
-              ? cloud?.email || t("cloudAccount.noEmailYet")
-              : t("cloudAccount.linkEmailRowHint")
-          }
-        >
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            onClick={() => setChangeEmailOpen(true)}
-          >
-            <Mail className="mr-1.5 size-3.5" />
-            {hasEmailIdentity
-              ? t("cloudAccount.changeEmailBtn")
-              : t("cloudAccount.linkEmailBtn")}
-          </Button>
-        </SettingsRow>
-
-        <SettingsRow
-          title={t("cloudAccount.linkedMethodsRow")}
-          description={t("cloudAccount.linkedMethodsDescription")}
-        >
-          <div className="flex flex-col items-end gap-2">
-            {identities.length > 0 && (
-              <div className="flex flex-wrap gap-1.5">
-                {identities.map((id) => {
-                  const canUnlink = identities.length > 1;
-                  const unlinking = unlinkingProvider === id.provider;
-                  return (
-                    <span
-                      key={id.provider}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-border/80 bg-muted/35 px-2.5 py-1 text-xs text-foreground"
-                    >
-                      {id.provider === "email" ? (
-                        <Mail className="size-3.5 text-muted-foreground" />
-                      ) : (
-                        <OAuthProviderIcon
-                          provider={id.provider}
-                          className="size-3.5"
-                        />
-                      )}
-                      <span className="font-medium">
-                        {id.provider === "email"
-                          ? t("cloudAccount.emailProviderLabel")
-                          : oauthProviderLabel(id.provider)}
-                      </span>
-                      {id.email && (
-                        <span className="max-w-[180px] truncate text-muted-foreground">
-                          {id.email}
-                        </span>
-                      )}
-                      {canUnlink && (
-                        <button
-                          type="button"
-                          className="ml-0.5 inline-flex size-4 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-                          title={t("cloudAccount.unlinkMethodTitle", {
-                            provider: oauthProviderLabel(id.provider),
-                          })}
-                          aria-label={t("cloudAccount.unlinkMethodTitle", {
-                            provider: oauthProviderLabel(id.provider),
-                          })}
-                          disabled={unlinking}
-                          onClick={() => void handleUnlinkIdentity(id.provider)}
-                        >
-                          {unlinking ? (
-                            <Loader2 className="size-3 animate-spin" />
-                          ) : (
-                            <X className="size-3" />
-                          )}
-                        </button>
-                      )}
-                    </span>
-                  );
-                })}
-              </div>
-            )}
-
-            {linkableOAuth.length > 0 && (
-              <div className="flex flex-wrap gap-1.5">
-                {linkableOAuth.map((provider) => {
-                  const busy =
-                    startingOAuthProvider === provider.id ||
-                    (pendingOAuth?.intent === "link" &&
-                      pendingOAuth.provider === provider.id);
-                  return (
-                    <Button
-                      key={provider.id}
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      disabled={Boolean(startingOAuthProvider)}
-                      onClick={() => void startOAuth(provider.id, "link")}
-                    >
-                      {busy ? (
-                        <Loader2 className="mr-1.5 size-3.5 animate-spin" />
-                      ) : (
-                        <OAuthProviderIcon
-                          provider={provider.id}
-                          className="mr-1.5 size-3.5"
-                        />
-                      )}
-                      {t("cloudAccount.linkProviderBtn", {
-                        provider: oauthProviderLabel(provider.id),
-                      })}
-                    </Button>
-                  );
-                })}
-              </div>
-            )}
-
-            {pendingOAuth && pendingOAuth.intent === "link" && (
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/40 px-3 py-2 text-xs">
-                <span className="flex items-center gap-2">
-                  <Loader2 className="size-3.5 animate-spin" />
-                  {t("cloudNav.oauthWaiting", {
-                    provider: oauthProviderLabel(pendingOAuth.provider),
-                  })}
-                </span>
-                <div className="flex items-center gap-1.5">
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    onClick={() =>
-                      window.open(
-                        pendingOAuth.authUrl,
-                        "_blank",
-                        "noopener,noreferrer",
-                      )
-                    }
-                  >
-                    {t("cloudNav.oauthOpenBrowser")}
-                  </Button>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="ghost"
-                    onClick={() => setPendingOAuth(null)}
-                  >
-                    {t("cloudNav.oauthCancel")}
-                  </Button>
-                </div>
-              </div>
-            )}
-          </div>
-        </SettingsRow>
-
-        <SettingsRow
-          title={t("cloudAccount.reauthRowTitle")}
-          description={
-            cloud?.freshPrimaryAuth
-              ? t("cloudAccount.reauthRowActiveDesc")
-              : t("cloudAccount.reauthRowIdleDesc")
-          }
-        >
-          {cloud?.freshPrimaryAuth ? (
-            <Badge variant="secondary" className="gap-1 font-normal">
-              <CheckCircle2 className="size-3 text-emerald-600 dark:text-emerald-400" />
-              {t("cloudAccount.freshAuthActive")}
-            </Badge>
+          {cloud?.sessionExpired ? (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={cloudActionMutation.isPending}
+              onClick={() =>
+                cloudActionMutation.mutate({ action: "cloud_logout" })
+              }
+            >
+              {t("cloudNav.signOut")}
+            </Button>
           ) : (
             <Button
               type="button"
               size="sm"
               variant="outline"
-              onClick={() => triggerStepUpReauth()}
+              disabled={isSyncing}
+              onClick={() =>
+                cloudActionMutation.mutate({ action: "cloud_reconnect" })
+              }
             >
-              <ShieldCheck className="mr-1.5 size-3.5" />
-              {t("cloudAccount.verifyNowBtn")}
+              {t("cloudNav.reconnect")}
             </Button>
           )}
-        </SettingsRow>
-      </SettingsGroup>
-
-      {/* Group 2: Active Sessions */}
-      <SettingsGroup title={t("cloudAccount.sessionsGroup")}>
-        {sessions.length === 0 ? (
-          <div className="px-4 py-4 text-xs text-muted-foreground">
-            <div className="font-medium text-foreground">
-              {t("cloudAccount.noSessionsTitle")}
-            </div>
-            <div className="mt-0.5">{t("cloudAccount.noSessionsDescription")}</div>
-          </div>
-        ) : (
-          sessions.map((s) => {
-            const label = formatSessionLabel(
-              s,
-              t("cloudAccount.unknownClient"),
-            );
-            const createdStr = new Date(s.createdAt).toLocaleDateString(
-              i18n.resolvedLanguage,
-            );
-            const expiresStr = new Date(s.refreshExpiresAt).toLocaleDateString(
-              i18n.resolvedLanguage,
-            );
-            return (
-              <SettingsRow
-                key={s.id}
-                title={
-                  <span className="inline-flex flex-wrap items-center gap-1.5">
-                    {sessionIcon(s.devicePlatform)}
-                    <span>{label}</span>
-                    {s.current && (
-                      <Badge variant="secondary" className="text-[10.5px]">
-                        {t("cloudAccount.currentSessionBadge")}
-                      </Badge>
-                    )}
-                    {s.ephemeral && (
-                      <Badge variant="outline" className="text-[10.5px]">
-                        {t("cloudAccount.ephemeralSessionBadge")}
-                      </Badge>
-                    )}
-                  </span>
-                }
-                description={t("cloudAccount.sessionMeta", {
-                  created: createdStr,
-                  expires: expiresStr,
-                })}
-              >
-                {!s.current && (
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    disabled={busySessionId === s.id || revokingOthers}
-                    onClick={() => void handleRevokeSession(s.id)}
-                  >
-                    {busySessionId === s.id && (
-                      <Loader2 className="mr-1.5 size-3 animate-spin" />
-                    )}
-                    {t("cloudAccount.signOutSessionBtn")}
-                  </Button>
-                )}
-              </SettingsRow>
-            );
-          })
-        )}
-
-        <SettingsRow
-          title={
-            otherSessionCount > 0
-              ? t("cloudAccount.revokeOthersTitle")
-              : t("cloudAccount.devicesDistinctionTitle")
-          }
-          description={t("cloudAccount.devicesDistinctionDesc")}
-        >
-          <div className="flex flex-wrap items-center gap-2">
-            {onOpenRemoteDevices && (
-              <Button
-                type="button"
-                size="sm"
-                variant="ghost"
-                onClick={onOpenRemoteDevices}
-              >
-                <Monitor className="mr-1.5 size-3.5" />
-                {t("cloudAccount.manageDevicesLink")}
-                <ArrowUpRight className="ml-1 size-3" />
-              </Button>
-            )}
-            {otherSessionCount > 0 && (
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                disabled={revokingOthers}
-                onClick={() => void handleRevokeOtherSessions()}
-              >
-                {revokingOthers && (
-                  <Loader2 className="mr-1.5 size-3.5 animate-spin" />
-                )}
-                {t("cloudAccount.revokeOthersBtn", {
-                  count: otherSessionCount,
-                })}
-              </Button>
-            )}
-          </div>
-        </SettingsRow>
-      </SettingsGroup>
-
-      {/* Group 3: Plan & Quota */}
-      {entitlements && (
-        <SettingsGroup title={t("cloudAccount.planGroup")}>
-          <SettingsRow
-            title={
-              <span className="inline-flex items-center gap-2">
-                <span>
-                  {t("cloudAccount.planTierLabel", {
-                    plan: entitlements.plan.toUpperCase(),
-                  })}
-                </span>
-                <Badge variant="secondary" className="text-[10.5px] uppercase">
-                  {entitlements.status || "active"}
-                </Badge>
-              </span>
-            }
-            description={t("cloudAccount.planQuotaSummary", {
-              devices: devices.length,
-              maxDevices: entitlements.maxDevices,
-              hosts: onlineHosts,
-              maxHosts: entitlements.maxOnlineHosts,
-            })}
-          >
-            {canShowCloudUpgrade(entitlements) ? (
-              <Button
-                type="button"
-                size="sm"
-                disabled={cloudActionMutation.isPending}
-                onClick={() =>
-                  cloudActionMutation.mutate({
-                    action: "cloud_checkout",
-                    cloud: { plan: "pro" },
-                  })
-                }
-              >
-                <ExternalLink className="mr-1.5 size-3.5" />
-                {t("cloudNav.upgradePro")}
-              </Button>
-            ) : canShowCloudBillingPortal(entitlements) ? (
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                disabled={cloudActionMutation.isPending}
-                onClick={() =>
-                  cloudActionMutation.mutate({ action: "cloud_portal" })
-                }
-              >
-                <ExternalLink className="mr-1.5 size-3.5" />
-                {t("cloudNav.manageBilling")}
-              </Button>
-            ) : null}
-          </SettingsRow>
-
-          {entitlements.monthlyRelayBytes > 0 && (
-            <SettingsRow
-              title={t("cloudNav.monthlyTraffic")}
-              description={`${formatCloudBytes(usedBytes)} / ${formatCloudBytes(entitlements.monthlyRelayBytes)}`}
-            >
-              <div className="flex w-44 items-center gap-2">
-                <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-muted">
-                  <div
-                    className="h-full rounded-full bg-foreground/75 transition-all"
-                    style={{ width: `${usagePercent}%` }}
-                  />
-                </div>
-                <span className="text-[11px] tabular-nums text-muted-foreground">
-                  {Math.round(usagePercent)}%
-                </span>
-              </div>
-            </SettingsRow>
-          )}
-        </SettingsGroup>
+        </div>
       )}
 
-      {/* Group 4: Account Actions */}
+      {/* Group 1: Plan & Quota (3-column structured metric card) */}
+      {entitlements && (
+        <section className="settings-section" aria-labelledby="account-plan-heading">
+          <div className="settings-section-heading">
+            <h3 id="account-plan-heading">{t("cloudAccount.planGroup")}</h3>
+          </div>
+
+          <div className="panel-surface overflow-hidden">
+            <div className="flex flex-wrap items-center justify-between gap-3.5 px-5 py-4">
+              <div className="min-w-0 flex-1 space-y-1">
+                <div className="flex flex-wrap items-center gap-2 text-[14px] font-medium text-foreground">
+                  <span>Lever Cloud {formattedPlanName}</span>
+                  {planTierBadge && (
+                    <Badge
+                      variant="secondary"
+                      className="h-[19px] px-1.5 text-[10.5px] font-medium"
+                    >
+                      {planTierBadge}
+                    </Badge>
+                  )}
+                </div>
+                <p className="text-xs leading-relaxed text-muted-foreground">
+                  {t("cloudAccount.planQuotaNote")}
+                </p>
+              </div>
+
+              {canShowCloudUpgrade(entitlements) ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={cloudActionMutation.isPending}
+                  onClick={() =>
+                    cloudActionMutation.mutate({
+                      action: "cloud_checkout",
+                      cloud: { plan: "pro" },
+                    })
+                  }
+                >
+                  <ExternalLink data-icon="inline-start" />
+                  {t("cloudNav.upgradePro")}
+                </Button>
+              ) : canShowCloudBillingPortal(entitlements) ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={cloudActionMutation.isPending}
+                  onClick={() =>
+                    cloudActionMutation.mutate({ action: "cloud_portal" })
+                  }
+                >
+                  <ExternalLink data-icon="inline-start" />
+                  {t("cloudNav.manageBilling")}
+                </Button>
+              ) : null}
+            </div>
+
+            <div className="account-quota-grid">
+              {entitlements.monthlyRelayBytes > 0 && (
+                <div className="account-quota-metric">
+                  <span className="text-[11.5px] font-medium text-muted-foreground">
+                    {t("cloudAccount.quotaRelayTraffic")}
+                  </span>
+                  <div className="flex items-baseline gap-1 text-[15px] font-semibold tracking-tight text-foreground tabular-nums">
+                    <span>{formatCloudBytes(usedBytes)}</span>
+                    <span className="text-xs font-normal text-muted-foreground">
+                      / {formatCloudBytes(entitlements.monthlyRelayBytes)}
+                    </span>
+                  </div>
+                  <div className="h-1 overflow-hidden rounded-full bg-control-selected">
+                    <div
+                      className="h-full rounded-full bg-foreground/72 transition-all"
+                      style={{
+                        width: `${Math.max(usedBytes > 0 ? 4 : 0, usagePercent)}%`,
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
+
+              <div className="account-quota-metric">
+                <span className="text-[11.5px] font-medium text-muted-foreground">
+                  {t("cloudAccount.quotaDevicesLabel")}
+                </span>
+                <div className="flex items-baseline gap-1 text-[15px] font-semibold tracking-tight text-foreground tabular-nums">
+                  <span>{devices.length}</span>
+                  <span className="text-xs font-normal text-muted-foreground">
+                    {t("cloudAccount.quotaCountOf", {
+                      max: entitlements.maxDevices,
+                    })}
+                  </span>
+                </div>
+                <div className="h-1 overflow-hidden rounded-full bg-control-selected">
+                  <div
+                    className="h-full rounded-full bg-foreground/72 transition-all"
+                    style={{ width: `${devicePercent}%` }}
+                  />
+                </div>
+              </div>
+
+              <div className="account-quota-metric">
+                <span className="text-[11.5px] font-medium text-muted-foreground">
+                  {t("cloudAccount.quotaHostsLabel")}
+                </span>
+                <div className="flex items-baseline gap-1 text-[15px] font-semibold tracking-tight text-foreground tabular-nums">
+                  <span>{onlineHosts}</span>
+                  <span className="text-xs font-normal text-muted-foreground">
+                    {t("cloudAccount.quotaCountOf", {
+                      max: entitlements.maxOnlineHosts,
+                    })}
+                  </span>
+                </div>
+                <div className="h-1 overflow-hidden rounded-full bg-control-selected">
+                  <div
+                    className="h-full rounded-full bg-foreground/72 transition-all"
+                    style={{ width: `${hostPercent}%` }}
+                  />
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+      )}
+
+      {/* Group 2: Security & Account Actions (low-frequency sign-in channels & sessions tucked into tertiary dialog) */}
       <SettingsGroup title={t("cloudAccount.actionsGroup")}>
+        <SettingsRow
+          title={t("cloudAccount.securityGroup")}
+          description={t("cloudAccount.securityEntryDesc")}
+        >
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={() => setSecurityDialogOpen(true)}
+          >
+            <ShieldCheck data-icon="inline-start" />
+            {t("cloudAccount.manageSecurityBtn")}
+          </Button>
+        </SettingsRow>
         <SettingsRow
           title={t("cloudNav.signOut")}
           description={t("cloudAccount.signOutDescription")}
@@ -1266,28 +1154,356 @@ export function AccountSettingsSection({
               cloudActionMutation.mutate({ action: "cloud_logout" })
             }
           >
-            <LogOut className="mr-1.5 size-3.5" />
+            <LogOut data-icon="inline-start" />
             {t("cloudNav.signOut")}
           </Button>
         </SettingsRow>
 
         <SettingsRow
-          title={t("cloudAccount.deleteRowTitle")}
-          description={t("cloudAccount.deleteRowDescription")}
+          title={
+            <span className="text-destructive">
+              {t("cloudAccount.permanentDeleteTitle")}
+            </span>
+          }
+          description={t("cloudAccount.permanentDeleteDesc")}
         >
           <Button
             type="button"
             size="sm"
-            variant="destructive"
+            variant="outline"
+            className="border-destructive/35 text-destructive hover:bg-destructive/10 hover:text-destructive"
             onClick={() => setDeleteDialogOpen(true)}
           >
-            <Trash2 className="mr-1.5 size-3.5" />
             {t("cloudAccount.deleteAccountBtn")}
           </Button>
         </SettingsRow>
       </SettingsGroup>
 
       {/* Dialogs */}
+      <Dialog open={securityDialogOpen} onOpenChange={setSecurityDialogOpen}>
+        <DialogContent className="max-h-[82vh] max-w-xl overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle>{t("cloudAccount.securityGroup")}</DialogTitle>
+            <DialogDescription>
+              {t("cloudAccount.securityEntryDesc")}
+            </DialogDescription>
+          </DialogHeader>
+
+          {securityQuery.isPending && !securityQuery.data ? (
+            <div className="flex items-center justify-center gap-2 py-8 text-xs text-muted-foreground">
+              <Loader2 className="size-4 animate-spin" />
+              <span>{t("cloudAccount.securityLoading")}</span>
+            </div>
+          ) : (
+            <div className="flex flex-col gap-5 pt-1">
+              <section className="settings-section" aria-labelledby="dialog-methods-heading">
+                <div className="settings-section-heading">
+                  <h3 id="dialog-methods-heading">
+                    {t("cloudAccount.loginMethodsGroup")}
+                  </h3>
+                  {securityCloud?.freshPrimaryAuth ? (
+                    <span className="inline-flex items-center gap-1 rounded-md bg-[color-mix(in_srgb,var(--status-positive)_12%,transparent)] px-2 py-0.5 text-[11px] font-medium text-[var(--status-positive)]">
+                      <CheckCircle2 className="size-3" />
+                      {t("cloudAccount.freshAuthActive")}
+                    </span>
+                  ) : (
+                    <span className="text-xs text-muted-foreground">
+                      {t("cloudAccount.reauthAutoHint")}
+                    </span>
+                  )}
+                </div>
+
+                <FieldGroup className="settings-group panel-surface">
+                  <SettingsRow
+                    title={
+                      <span className="flex items-center gap-3">
+                        <span className="account-method-icon" aria-hidden="true">
+                          <Mail className="size-4 text-foreground/85" />
+                        </span>
+                        <span className="min-w-0">
+                          <span className="flex flex-wrap items-center gap-1.5">
+                            <span>{t("cloudAccount.emailProviderLabel")}</span>
+                            {hasEmailIdentity && (
+                              <Badge
+                                variant="secondary"
+                                className="h-[19px] px-1.5 text-[10.5px] font-medium"
+                              >
+                                {t("cloudAccount.primaryEmailBadge")}
+                              </Badge>
+                            )}
+                          </span>
+                          <span className="mt-0.5 block text-xs font-normal text-muted-foreground">
+                            {hasEmailIdentity
+                              ? emailIdentity?.email ||
+                                cloud?.email ||
+                                t("cloudAccount.noEmailYet")
+                              : t("cloudAccount.linkEmailRowHint")}
+                          </span>
+                        </span>
+                      </span>
+                    }
+                  >
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => setChangeEmailOpen(true)}
+                    >
+                      {hasEmailIdentity
+                        ? t("cloudAccount.changeEmailBtn")
+                        : t("cloudAccount.linkEmailBtn")}
+                    </Button>
+                  </SettingsRow>
+
+                  {oauthMethodIds.map((providerId) => {
+                    const linked = identityByProvider.get(providerId);
+                    const canUnlink = identities.length > 1;
+                    const unlinking = unlinkingProvider === providerId;
+                    const linkingBusy =
+                      startingOAuthProvider === providerId ||
+                      (pendingOAuth?.intent === "link" &&
+                        pendingOAuth.provider === providerId);
+                    const label = oauthProviderLabel(providerId);
+
+                    return (
+                      <SettingsRow
+                        key={providerId}
+                        title={
+                          <span className="flex items-center gap-3">
+                            <span className="account-method-icon" aria-hidden="true">
+                              <OAuthProviderIcon
+                                provider={providerId}
+                                className="size-4"
+                              />
+                            </span>
+                            <span className="min-w-0">
+                              <span className="flex flex-wrap items-center gap-1.5">
+                                <span>{label}</span>
+                                {linked && (
+                                  <Badge
+                                    variant="secondary"
+                                    className="h-[19px] bg-[color-mix(in_srgb,var(--status-positive)_12%,transparent)] px-1.5 text-[10.5px] font-medium text-[var(--status-positive)]"
+                                  >
+                                    {t("cloudAccount.linkedBadge")}
+                                  </Badge>
+                                )}
+                              </span>
+                              <span className="mt-0.5 block text-xs font-normal text-muted-foreground">
+                                {linked
+                                  ? [
+                                      linked.email,
+                                      t("cloudAccount.linkedOneClickHint"),
+                                    ]
+                                      .filter(Boolean)
+                                      .join(" · ")
+                                  : t("cloudAccount.unlinkedOAuthHint")}
+                              </span>
+                            </span>
+                          </span>
+                        }
+                      >
+                        {linked ? (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="ghost"
+                            disabled={!canUnlink || unlinking}
+                            title={
+                              canUnlink
+                                ? t("cloudAccount.unlinkMethodTitle", {
+                                    provider: label,
+                                  })
+                                : t("cloudAccount.linkedMethodsDescription")
+                            }
+                            onClick={() => void handleUnlinkIdentity(providerId)}
+                          >
+                            {unlinking && (
+                              <Loader2 className="mr-1.5 size-3.5 animate-spin" />
+                            )}
+                            {t("cloudAccount.unlinkBtn")}
+                          </Button>
+                        ) : (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            disabled={
+                              Boolean(startingOAuthProvider) ||
+                              Boolean(pendingOAuth)
+                            }
+                            onClick={() => void startOAuth(providerId, "link")}
+                          >
+                            {linkingBusy && (
+                              <Loader2 className="mr-1.5 size-3.5 animate-spin" />
+                            )}
+                            {t("cloudAccount.linkBtn")}
+                          </Button>
+                        )}
+                      </SettingsRow>
+                    );
+                  })}
+
+                  {pendingOAuth && pendingOAuth.intent === "link" && (
+                    <div className="border-t border-[var(--surface-border)] py-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--surface-border)] bg-background px-3 py-2 text-xs">
+                        <span className="flex items-center gap-2 text-foreground">
+                          <Loader2 className="size-3.5 animate-spin text-muted-foreground" />
+                          {t("cloudNav.oauthWaiting", {
+                            provider: oauthProviderLabel(pendingOAuth.provider),
+                          })}
+                        </span>
+                        <div className="flex items-center gap-1.5">
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            onClick={() =>
+                              window.open(
+                                pendingOAuth.authUrl,
+                                "_blank",
+                                "noopener,noreferrer",
+                              )
+                            }
+                          >
+                            {t("cloudNav.oauthOpenBrowser")}
+                          </Button>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="ghost"
+                            onClick={() => setPendingOAuth(null)}
+                          >
+                            {t("cloudNav.oauthCancel")}
+                          </Button>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </FieldGroup>
+              </section>
+
+              <section className="settings-section" aria-labelledby="dialog-sessions-heading">
+                <div className="settings-section-heading">
+                  <div className="flex items-center gap-2">
+                    <h3 id="dialog-sessions-heading">
+                      {t("cloudAccount.sessionsGroup")}
+                    </h3>
+                    {sessions.length > 0 && (
+                      <span className="inline-flex h-5 items-center rounded-full bg-control-hover px-2 text-[11px] font-medium text-muted-foreground tabular-nums">
+                        {sessions.length}
+                      </span>
+                    )}
+                  </div>
+                  {otherSessionCount > 0 ? (
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="ghost"
+                      disabled={revokingOthers}
+                      onClick={() => void handleRevokeOtherSessions()}
+                    >
+                      {revokingOthers && (
+                        <Loader2 className="mr-1 size-3 animate-spin" />
+                      )}
+                      {t("cloudAccount.revokeOthersBtn", {
+                        count: otherSessionCount,
+                      })}
+                    </Button>
+                  ) : sessions.length > 0 ? (
+                    <span className="text-xs text-muted-foreground">
+                      {t("cloudAccount.onlyCurrentSession")}
+                    </span>
+                  ) : null}
+                </div>
+
+                <FieldGroup className="settings-group panel-surface">
+                  {sessions.length === 0 ? (
+                    <div className="py-4 text-xs text-muted-foreground">
+                      <div className="font-medium text-foreground">
+                        {t("cloudAccount.noSessionsTitle")}
+                      </div>
+                      <div className="mt-0.5">
+                        {t("cloudAccount.noSessionsDescription")}
+                      </div>
+                    </div>
+                  ) : (
+                    sessions.map((s) => {
+                      const label = formatSessionLabel(
+                        s,
+                        t("cloudAccount.unknownClient"),
+                      );
+                      const createdStr = new Date(s.createdAt).toLocaleDateString(
+                        i18n.resolvedLanguage,
+                      );
+                      const expiresStr = new Date(
+                        s.refreshExpiresAt,
+                      ).toLocaleDateString(i18n.resolvedLanguage);
+                      return (
+                        <SettingsRow
+                          key={s.id}
+                          title={
+                            <span className="flex items-center gap-3">
+                              <span
+                                className="account-method-icon"
+                                aria-hidden="true"
+                              >
+                                {sessionIcon(s.devicePlatform)}
+                              </span>
+                              <span className="min-w-0">
+                                <span className="flex flex-wrap items-center gap-1.5">
+                                  <span className="truncate">{label}</span>
+                                  {s.current && (
+                                    <Badge
+                                      variant="secondary"
+                                      className="h-[19px] px-1.5 text-[10.5px]"
+                                    >
+                                      {t("cloudAccount.currentSessionBadge")}
+                                    </Badge>
+                                  )}
+                                  {s.ephemeral && (
+                                    <Badge
+                                      variant="outline"
+                                      className="h-[19px] px-1.5 text-[10.5px]"
+                                    >
+                                      {t("cloudAccount.ephemeralSessionBadge")}
+                                    </Badge>
+                                  )}
+                                </span>
+                                <span className="mt-0.5 block text-xs font-normal text-muted-foreground tabular-nums">
+                                  {t("cloudAccount.sessionMeta", {
+                                    created: createdStr,
+                                    expires: expiresStr,
+                                  })}
+                                </span>
+                              </span>
+                            </span>
+                          }
+                        >
+                          {!s.current && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="ghost"
+                              disabled={busySessionId === s.id || revokingOthers}
+                              onClick={() => void handleRevokeSession(s.id)}
+                            >
+                              {busySessionId === s.id && (
+                                <Loader2 className="mr-1.5 size-3 animate-spin" />
+                              )}
+                              {t("cloudAccount.signOutSessionBtn")}
+                            </Button>
+                          )}
+                        </SettingsRow>
+                      );
+                    })
+                  )}
+                </FieldGroup>
+              </section>
+            </div>
+          )}
+        </DialogContent>
+      </Dialog>
+
       <EditProfileDialog
         open={editProfileOpen}
         onOpenChange={setEditProfileOpen}

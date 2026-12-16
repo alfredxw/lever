@@ -1,5 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 import { readFileSync } from "node:fs";
+import { openSettings } from "./openSettings";
 
 // Keep real desktop scrollbars rendered in headless Chromium so custom
 // ::-webkit-scrollbar dimensions are verified accurately.
@@ -137,7 +138,7 @@ test("desktop scrollbars and color-scheme adapt consistently in light and dark t
   expect(hiddenMetrics).toEqual({ width: 0, height: 0 });
 
   // Open Settings, verify settings-scroll width, and verify theme toggles sync color-scheme.
-  await page.getByRole("button", { name: "设置", exact: true }).click();
+  await openSettings(page);
   await expect(page.locator(".settings-scroll")).toBeVisible();
   const settingsScrollbarWidth = await page
     .locator(".settings-scroll")

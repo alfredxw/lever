@@ -1615,6 +1615,7 @@ export function SettingsPage({
         return (
           <AccountSettingsSection
             visible={visible && (!!query || section === "account")}
+            titleId="settings-section-account"
             onOpenRemoteDevices={() => {
               setSection("remoteDevices");
               setSearch("");
@@ -1927,7 +1928,8 @@ export function SettingsPage({
                   className="settings-category"
                   aria-labelledby={`settings-section-${id}`}
                 >
-                  {id !== "remoteDevices" &&
+                  {id !== "account" &&
+                    id !== "remoteDevices" &&
                     id !== "usageStats" &&
                     id !== "textModels" &&
                     id !== "browserComputer" && (

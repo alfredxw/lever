@@ -566,6 +566,8 @@ function SortablePluginNavItem({
   );
 }
 
+const navPointerSensorOptions = { activationConstraint: { distance: 6 } };
+
 const PrimaryNavigation = memo(function PrimaryNavigation({
   page,
   providers,
@@ -597,7 +599,7 @@ const PrimaryNavigation = memo(function PrimaryNavigation({
     "openSettings",
   );
   const sensors = useSensors(
-    useSensor(PointerSensor, { activationConstraint: { distance: 6 } }),
+    useSensor(PointerSensor, navPointerSensorOptions),
   );
   const pluginViewKeys = pluginViews.map((item) => item.key);
   const { sizing, restingWidth, width, resizing, toggle, handleProps } =
@@ -745,8 +747,11 @@ const PrimaryNavigation = memo(function PrimaryNavigation({
             ? `${t("nav.settings")} (${formatShortcut(settingsShortcut)})`
             : t("nav.settings")
         }
+        settingsShortcutLabel={
+          settingsShortcut ? formatShortcut(settingsShortcut) : undefined
+        }
         settingsShortcutAria={ariaShortcut(settingsShortcut)}
-        settingsIcon={<NavIcon name="settings" size={18} />}
+        settingsIcon={<NavIcon name="settings" size={15} />}
         onSettings={onSettings}
         onOpenCloudSettings={onOpenCloudSettings}
         onOpenAccountSettings={onOpenAccountSettings}

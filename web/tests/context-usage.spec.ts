@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { expect, test, type APIRequestContext } from "@playwright/test";
 import type { Agent, Run } from "../src/api/types.gen";
+import { openSettings } from "./openSettings";
 
 function testFixture() {
   return JSON.parse(
@@ -101,7 +102,7 @@ test("context meter is off by default, renders simplified usage when reported, a
   ).toHaveCount(0);
 
   // 2. Enable "显示上下文用量" in Settings -> General -> Conversation.
-  await page.getByRole("button", { name: "设置" }).click();
+  await openSettings(page);
   const contextSwitch = page.getByRole("switch", { name: "显示上下文用量" });
   await expect(contextSwitch).toBeVisible();
   await expect(contextSwitch).not.toBeChecked();

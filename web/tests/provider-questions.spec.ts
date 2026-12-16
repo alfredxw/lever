@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { expect, test, type APIRequestContext } from "@playwright/test";
 import type { Agent, Run } from "../src/api/types.gen";
+import { openSettings } from "./openSettings";
 
 function testFixture() {
   return JSON.parse(
@@ -303,7 +304,7 @@ test("question timeout setting persists and auto-proceeds with recommendation on
   await page.waitForURL((address) => !address.hash);
 
   // 1. Open Settings -> verify default 3m timeout and adjust in UI.
-  await page.getByRole("button", { name: "设置" }).click();
+  await openSettings(page);
   const timeoutGroup = page.getByRole("radiogroup", { name: "提问超时自动继续" });
   await expect(timeoutGroup).toBeVisible();
   await expect(
@@ -317,7 +318,7 @@ test("question timeout setting persists and auto-proceeds with recommendation on
 
   // Reload and verify persisted setting.
   await page.reload();
-  await page.getByRole("button", { name: "设置" }).click();
+  await openSettings(page);
   await expect(
     page
       .getByRole("radiogroup", { name: "提问超时自动继续" })

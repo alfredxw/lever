@@ -1,5 +1,10 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  keepPreviousData,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import {
   Cloud,
@@ -48,6 +53,7 @@ export function CloudAccountFooter({
   settingsAlertLabel,
   settingsLabel,
   settingsTitle,
+  settingsShortcutLabel,
   settingsShortcutAria,
   settingsIcon,
   onSettings,
@@ -59,6 +65,7 @@ export function CloudAccountFooter({
   settingsAlertLabel?: string;
   settingsLabel: string;
   settingsTitle: string;
+  settingsShortcutLabel?: string;
   settingsShortcutAria?: string;
   settingsIcon: ReactNode;
   onSettings: () => void;
@@ -83,9 +90,14 @@ export function CloudAccountFooter({
 
   const cloudQuery = useQuery({
     queryKey: CLOUD_STATUS_QUERY_KEY,
-    queryFn: () => api<CloudStatus>("/remote", { action: "cloud_status" }),
-    refetchInterval: open ? 8_000 : 30_000,
-    staleTime: 5_000,
+    queryFn: () =>
+      api<CloudStatus>("/remote", {
+        action: "cloud_status",
+        cloud: { scope: "summary" },
+      }),
+    placeholderData: keepPreviousData,
+    refetchInterval: open ? 10_000 : 30_000,
+    staleTime: 10_000,
     retry: false,
   });
 
@@ -251,6 +263,8 @@ export function CloudAccountFooter({
       const action = String(payload.action ?? "");
       if (action === "cloud_sync") {
         toast.success(t("cloudNav.syncedToast"));
+      } else if (action === "cloud_reconnect") {
+        toast.success(t("cloudNav.reconnectingToast"));
       } else if (action === "cloud_logout") {
         setPendingOAuth(null);
         setOtpSent(false);
@@ -302,40 +316,20 @@ export function CloudAccountFooter({
     }
   })();
 
-  const statusPill = (() => {
+  const connectionStatusText = (() => {
     switch (visualState) {
       case "online":
-        return {
-          tone: "positive" as const,
-          text: cloud?.transport
-            ? t("cloudNav.statusConnectedTransport", {
-                transport: cloud.transport.toUpperCase(),
-              })
-            : t("cloudNav.statusConnected"),
-        };
+        return cloud?.relayId
+          ? `${t("cloudNav.statusConnected")} · ${cloud.relayId}`
+          : t("cloudNav.relayControlPlane");
       case "pending":
-        return {
-          tone: "attention" as const,
-          text: t("cloudNav.statusPending"),
-        };
+        return t("cloudNav.statusPending");
       case "error":
-        return {
-          tone: "danger" as const,
-          text: t("cloudNav.statusError"),
-        };
+        return t("cloudNav.statusError");
       default:
-        return {
-          tone: "neutral" as const,
-          text: t("cloudNav.statusOffline"),
-        };
+        return t("cloudNav.statusOffline");
     }
   })();
-
-  const roleLabel = cloud?.isRoot
-    ? t("cloudNav.roleRoot")
-    : cloud?.endorsed
-      ? t("cloudNav.roleEndorsed")
-      : t("cloudNav.rolePending");
 
   const openCloudSettings = () => {
     setOpen(false);
@@ -347,6 +341,11 @@ export function CloudAccountFooter({
     setOpen(false);
     if (onOpenAccountSettings) onOpenAccountSettings();
     else openCloudSettings();
+  };
+
+  const openGeneralSettings = () => {
+    setOpen(false);
+    onSettings();
   };
 
   const handleSaveProfile = async (patch: {
@@ -570,11 +569,28 @@ export function CloudAccountFooter({
       <div className="cloud-pop-menu">
         <button
           type="button"
-          className="cloud-pop-menu-item"
-          onClick={openCloudSettings}
+          className="cloud-pop-menu-item is-settings-anchor"
+          aria-label={settingsLabel}
+          aria-keyshortcuts={settingsShortcutAria}
+          title={settingsTitle}
+          onClick={openGeneralSettings}
         >
-          <Laptop className="size-3.5" />
-          <span>{t("cloudNav.openCloudSettings")}</span>
+          {settingsIcon}
+          <span>{settingsLabel}</span>
+          <span className="cloud-pop-menu-right">
+            {settingsAlert && (
+              <span
+                className="cloud-pop-pill"
+                data-tone="attention"
+                aria-label={settingsAlertLabel}
+              >
+                {t("cloudNav.updatesAvailableShort")}
+              </span>
+            )}
+            {settingsShortcutLabel && (
+              <kbd className="cloud-pop-kbd">{settingsShortcutLabel}</kbd>
+            )}
+          </span>
         </button>
       </div>
     </>
@@ -593,9 +609,14 @@ export function CloudAccountFooter({
           <div className="cloud-pop-id-meta">
             <div className="account-pop-name-row">
               <span className="account-pop-name">{displayName}</span>
+              {entitlements?.plan && (
+                <span className="cloud-pop-pill cloud-pop-plan-tag">
+                  {entitlements.plan.toUpperCase()}
+                </span>
+              )}
               <button
                 type="button"
-                className="account-pop-edit-btn"
+                className="account-pop-edit-btn ms-auto"
                 title={t("cloudAccount.editProfileAction")}
                 aria-label={t("cloudAccount.editProfileAction")}
                 onClick={() => {
@@ -617,17 +638,6 @@ export function CloudAccountFooter({
                 <Copy className="size-[10.5px] shrink-0 text-muted-foreground" />
               </button>
             )}
-            <div className="cloud-pop-badges">
-              <span className="cloud-pop-pill" data-tone={statusPill.tone}>
-                {statusPill.text}
-              </span>
-              {entitlements?.plan && (
-                <span className="cloud-pop-pill">
-                  {entitlements.plan.toUpperCase()}
-                </span>
-              )}
-              <span className="cloud-pop-pill">{roleLabel}</span>
-            </div>
           </div>
         </div>
 
@@ -647,26 +657,58 @@ export function CloudAccountFooter({
         {visualState === "error" && (
           <div className="cloud-pop-alert" data-tone="danger">
             <span>
-              {t("cloudNav.errorBanner", { error: cloud?.error ?? "" })}
+              {cloud?.sessionExpired
+                ? t("cloudAccount.sessionExpiredBanner")
+                : t("cloudNav.errorBanner", { error: cloud?.error ?? "" })}
             </span>
-            <button
-              type="button"
-              className="cloud-pop-alert-cta"
-              disabled={cloudActionMutation.isPending}
-              onClick={() =>
-                cloudActionMutation.mutate({ action: "cloud_sync" })
-              }
-            >
-              {t("cloudNav.reconnect")}
-            </button>
+            {cloud?.sessionExpired ? (
+              <button
+                type="button"
+                className="cloud-pop-alert-cta"
+                onClick={openAccountSettings}
+              >
+                {t("cloudAccount.accountAndSecurityMenu")}
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="cloud-pop-alert-cta"
+                disabled={cloudActionMutation.isPending}
+                onClick={() =>
+                  cloudActionMutation.mutate({ action: "cloud_reconnect" })
+                }
+              >
+                {t("cloudNav.reconnect")}
+              </button>
+            )}
           </div>
         )}
       </div>
 
       <div className="cloud-pop-section cloud-pop-telemetry">
         <div className="cloud-pop-stat-row">
-          <span>{t("cloudNav.relayNode")}</span>
-          <strong>{cloud?.relayId || t("cloudNav.relayControlPlane")}</strong>
+          <span className="cloud-pop-conn-status">
+            <span
+              className="cloud-pop-status-dot"
+              data-state={visualState}
+              aria-hidden="true"
+            />
+            <span className="truncate">{connectionStatusText}</span>
+          </span>
+          <button
+            type="button"
+            className="account-pop-edit-btn"
+            title={isSyncing ? t("cloudNav.syncing") : t("cloudNav.syncNow")}
+            aria-label={
+              isSyncing ? t("cloudNav.syncing") : t("cloudNav.syncNow")
+            }
+            disabled={cloudActionMutation.isPending}
+            onClick={() => cloudActionMutation.mutate({ action: "cloud_sync" })}
+          >
+            <RefreshCw
+              className={isSyncing ? "size-3 animate-spin" : "size-3"}
+            />
+          </button>
         </div>
         {entitlements && entitlements.monthlyRelayBytes > 0 && (
           <>
@@ -691,6 +733,7 @@ export function CloudAccountFooter({
               <span
                 key={dev.id}
                 className="cloud-pop-device-chip"
+                data-online={dev.online ? "true" : "false"}
                 title={dev.name}
               >
                 <span
@@ -727,24 +770,10 @@ export function CloudAccountFooter({
         <button
           type="button"
           className="cloud-pop-menu-item"
-          disabled={cloudActionMutation.isPending}
-          onClick={() => cloudActionMutation.mutate({ action: "cloud_sync" })}
-        >
-          <RefreshCw
-            className={isSyncing ? "size-3.5 animate-spin" : "size-3.5"}
-          />
-          <span>
-            {isSyncing ? t("cloudNav.syncing") : t("cloudNav.syncNow")}
-          </span>
-        </button>
-
-        <button
-          type="button"
-          className="cloud-pop-menu-item"
           onClick={openCloudSettings}
         >
           <Laptop className="size-3.5" />
-          <span>{t("cloudNav.manageCloud")}</span>
+          <span>{t("settings.remoteDevices")}</span>
           {devices.length > 0 && (
             <span className="cloud-pop-menu-right">
               {t("cloudNav.deviceCount", { count: devices.length })}
@@ -781,8 +810,6 @@ export function CloudAccountFooter({
           </button>
         ) : null}
 
-        <div className="cloud-pop-menu-sep" role="separator" />
-
         <button
           type="button"
           className="cloud-pop-menu-item is-danger"
@@ -791,6 +818,34 @@ export function CloudAccountFooter({
         >
           <LogOut className="size-3.5" />
           <span>{t("cloudNav.signOut")}</span>
+        </button>
+
+        <div className="cloud-pop-menu-sep" role="separator" />
+
+        <button
+          type="button"
+          className="cloud-pop-menu-item is-settings-anchor"
+          aria-label={settingsLabel}
+          aria-keyshortcuts={settingsShortcutAria}
+          title={settingsTitle}
+          onClick={openGeneralSettings}
+        >
+          {settingsIcon}
+          <span>{settingsLabel}</span>
+          <span className="cloud-pop-menu-right">
+            {settingsAlert && (
+              <span
+                className="cloud-pop-pill"
+                data-tone="attention"
+                aria-label={settingsAlertLabel}
+              >
+                {t("cloudNav.updatesAvailableShort")}
+              </span>
+            )}
+            {settingsShortcutLabel && (
+              <kbd className="cloud-pop-kbd">{settingsShortcutLabel}</kbd>
+            )}
+          </span>
         </button>
       </div>
     </>
@@ -818,23 +873,15 @@ export function CloudAccountFooter({
             />
           ) : undefined
         }
-        plan={entitlements?.plan}
         sublabel={shortStatusLabel}
+        active={settingsActive}
+        alert={settingsAlert}
+        alertLabel={settingsAlertLabel}
         accountTitle={accountTitle}
         accountAriaLabel={accountTitle}
         popoverOpen={open}
         onPopoverOpenChange={setOpen}
         popoverContent={popoverContent}
-        settings={{
-          active: settingsActive,
-          alert: settingsAlert,
-          alertLabel: settingsAlertLabel,
-          label: settingsLabel,
-          title: settingsTitle,
-          ariaKeyShortcuts: settingsShortcutAria,
-          icon: settingsIcon,
-          onClick: onSettings,
-        }}
       />
       <EditProfileDialog
         open={editProfileOpen}

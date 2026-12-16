@@ -20,7 +20,11 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { api, localApi } from "@/api/client";
-import { clearNodeState, type NodeOverview } from "@/features/nodes/nodes";
+import {
+  clearNodeState,
+  formatDisconnectSummary,
+  type NodeOverview,
+} from "@/features/nodes/nodes";
 import type {
   Agent,
   Chat,
@@ -35,9 +39,10 @@ import {
   type SSHPeerConfig,
 } from "./SSHHostDialog";
 import {
-  CloudAccountDialog,
   CloudAddDevicePanel,
-  CloudHeroCard,
+  CloudReachabilityStrip,
+  CloudRelayPreferencesBlock,
+  CloudResetRootDialog,
   StandaloneRelayBlock,
   useCloudRelayController,
   type ChannelSummaryPill,
@@ -173,6 +178,10 @@ interface UnifiedDevice {
   sshLastError?: string;
   route?: string;
   rttMs?: number;
+  accessMode?: string;
+  lastRoute?: string;
+  disconnectStage?: string;
+  disconnectReason?: string;
   peerAddress?: string;
   accessLevel?: string;
 }
@@ -499,6 +508,10 @@ export function RemoteDevices({
         viaSSH: false,
         route: liveEntry?.route,
         rttMs: liveEntry?.rttMs,
+        accessMode: liveEntry?.accessMode,
+        lastRoute: liveEntry?.lastRoute,
+        disconnectStage: liveEntry?.disconnectStage,
+        disconnectReason: liveEntry?.disconnectReason,
         accessLevel: liveNode?.accessLevel,
       });
     }
@@ -530,6 +543,12 @@ export function RemoteDevices({
           existing.online = existing.online || liveNode.online;
           existing.route = liveEntry?.route ?? existing.route;
           existing.rttMs = liveEntry?.rttMs ?? existing.rttMs;
+          existing.accessMode = liveEntry?.accessMode ?? existing.accessMode;
+          existing.lastRoute = liveEntry?.lastRoute ?? existing.lastRoute;
+          existing.disconnectStage =
+            liveEntry?.disconnectStage ?? existing.disconnectStage;
+          existing.disconnectReason =
+            liveEntry?.disconnectReason ?? existing.disconnectReason;
           existing.accessLevel = liveNode.accessLevel || existing.accessLevel;
         }
         if (!existing.platform || existing.platform === "unknown") {
@@ -558,6 +577,10 @@ export function RemoteDevices({
           sshLastError: sshInfo?.lastError,
           route: liveEntry?.route,
           rttMs: liveEntry?.rttMs,
+          accessMode: liveEntry?.accessMode,
+          lastRoute: liveEntry?.lastRoute,
+          disconnectStage: liveEntry?.disconnectStage,
+          disconnectReason: liveEntry?.disconnectReason,
           peerAddress: peer.address,
           accessLevel: liveNode?.accessLevel,
         });
@@ -690,12 +713,25 @@ export function RemoteDevices({
   }, [cloud, effectivePolicy.lan, lanAddr, relay]);
 
   const selfHostedSummary = useMemo(() => {
-    return relay?.enabled
-      ? relay.online
-        ? "独立盲中继在线"
-        : "独立盲中继连接中"
-      : "独立盲中继未启用";
-  }, [relay]);
+    const parts: string[] = [];
+    if (cloud?.signedIn) {
+      parts.push(
+        cloud.preferredRegion
+          ? `云中继区域：${cloud.preferredRegion}`
+          : cloud.relayId
+            ? `云中继区域：自动就近（${cloud.relayId}）`
+            : "云中继区域：自动就近",
+      );
+    }
+    parts.push(
+      relay?.enabled
+        ? relay.online
+          ? "独立盲中继在线"
+          : "独立盲中继连接中"
+        : "独立盲中继未启用",
+    );
+    return parts.join(" · ");
+  }, [cloud?.signedIn, cloud?.preferredRegion, cloud?.relayId, relay]);
 
   const copyText = async (text: string, msg: string) => {
     try {
@@ -761,8 +797,8 @@ export function RemoteDevices({
         </p>
       )}
 
-      {/* Focal Point: Live Lever Cloud & Host Reachability Strip */}
-      <CloudHeroCard
+      {/* Slim Live Channel Status Strip (no duplicate Account card) */}
+      <CloudReachabilityStrip
         controller={cloudRelay}
         channelPills={channelPills}
         onOpenApproveLink={() => openAddDevice("cloud", "approve")}
@@ -931,6 +967,15 @@ export function RemoteDevices({
                       : d.route.toUpperCase();
                 return `${routeName}${d.rttMs && d.rttMs > 0 ? ` ${d.rttMs}ms` : ""}`;
               }
+              if (!d.isSelf && !d.online && d.disconnectStage) {
+                return formatDisconnectSummary({
+                  accessMode: d.accessMode,
+                  route: d.route,
+                  lastRoute: d.lastRoute,
+                  disconnectStage: d.disconnectStage,
+                  disconnectReason: d.disconnectReason,
+                }).headline;
+              }
               if (d.peerAddress) return d.peerAddress;
               return d.online ? "" : "离线";
             })();
@@ -1019,6 +1064,29 @@ export function RemoteDevices({
                 </div>
 
                 <div className="flex items-center gap-1.5">
+                  {!d.isSelf &&
+                    !d.online &&
+                    !isPendingEndorse &&
+                    (d.viaCloud || d.viaDirectPeer || d.viaSSH) && (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={mutation.isPending}
+                        onClick={() =>
+                          mutation.mutate(
+                            { action: "peer_reconnect", id: d.id },
+                            {
+                              onSuccess: () => {
+                                toast.success(`已重新发起与「${d.name}」的连接`);
+                              },
+                            },
+                          )
+                        }
+                      >
+                        <RefreshCw data-icon="inline-start" />
+                        重连
+                      </Button>
+                    )}
                   {isPendingEndorse && cloud?.endorsed && (
                     <Button
                       variant="outline"
@@ -1483,7 +1551,7 @@ export function RemoteDevices({
               >
                 <div className="min-w-0 flex-1">
                   <div className="text-[14px] font-medium text-foreground">
-                    高级与自托管通道
+                    高级中继与自托管通道
                   </div>
                   <div className="mt-0.5 text-xs text-muted-foreground">
                     {selfHostedSummary}
@@ -1502,7 +1570,13 @@ export function RemoteDevices({
             </CollapsibleTrigger>
 
             <CollapsibleContent>
-              <div className="mb-4 flex flex-col gap-3.5 rounded-[9px] border border-[var(--surface-border)] bg-background p-3.5">
+              <div className="mb-4 flex flex-col gap-4 rounded-[9px] border border-[var(--surface-border)] bg-background p-3.5">
+                {cloud?.signedIn && (
+                  <>
+                    <CloudRelayPreferencesBlock controller={cloudRelay} />
+                    <div className="border-t border-[var(--surface-border)]" />
+                  </>
+                )}
                 <StandaloneRelayBlock controller={cloudRelay} />
               </div>
             </CollapsibleContent>
@@ -1510,8 +1584,8 @@ export function RemoteDevices({
         </FieldGroup>
       </section>
 
-      {/* Lever Cloud Account, Relay & Danger Zone Dialogs */}
-      <CloudAccountDialog controller={cloudRelay} />
+      {/* Reset Root Trust Dialog */}
+      <CloudResetRootDialog controller={cloudRelay} />
 
       {/* Lightweight Local LAN Address QR Dialog */}
       <Dialog open={lanAddrModalOpen} onOpenChange={setLanAddrModalOpen}>

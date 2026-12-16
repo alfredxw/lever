@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { expect, test } from "@playwright/test";
 import type { Editor } from "@tiptap/core";
+import { openSettings } from "./openSettings";
 import type {
   Agent,
   Automation,
@@ -2803,7 +2804,7 @@ test("Task deadlines prioritize earlier DDL on Board & List, configure custom re
   await expect(overdueRow).toHaveCount(0);
 
   // Settings page exposes global default reminder lead time & all-day wall time.
-  await page.getByRole("button", { name: "设置", exact: true }).click();
+  await openSettings(page);
   await expect(
     page.getByRole("heading", { name: "通知与提醒" }),
   ).toBeVisible();

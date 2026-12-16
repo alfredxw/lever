@@ -97,6 +97,8 @@ export interface CloudStatus {
   customRelayUrl?: string;
   relayTlsPin?: string;
   error?: string;
+  sessionExpired?: boolean;
+  cached?: boolean;
   policyVersion?: number;
   entitlements?: CloudEntitlements;
   devices?: CloudDeviceView[];
@@ -112,6 +114,11 @@ export type CloudVisualState =
   | "error";
 
 export const CLOUD_STATUS_QUERY_KEY = ["remote", "cloud-status"] as const;
+export const CLOUD_SECURITY_QUERY_KEY = [
+  "remote",
+  "cloud-status",
+  "security",
+] as const;
 
 export interface AccountAvatarColorSpec {
   id: string;
@@ -358,6 +365,7 @@ export function activeCloudDevices(
 
 export function deriveCloudVisualState(cloud?: CloudStatus): CloudVisualState {
   if (!cloud?.signedIn) return "signed-out";
+  if (cloud.sessionExpired) return "error";
   if (!cloud.endorsed) return "pending";
   if (cloud.online) return "online";
   if (cloud.error?.trim()) return "error";

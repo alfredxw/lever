@@ -1,42 +1,28 @@
 import { useEffect, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  keepPreviousData,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { QRCodeSVG } from "qrcode.react";
 import {
+  ArrowUpRight,
   Cloud,
   Copy,
-  ExternalLink,
   Loader2,
-  LogOut,
   QrCode,
   RefreshCw,
   RotateCcw,
-  Settings2,
   ShieldCheck,
   Unlink,
-  User,
 } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "@/api/client";
 import {
-  OAuthProviderButtons,
-  OAuthProviderIcon,
-  oauthProviderLabel,
-} from "@/cloud/OAuthProviderButtons";
-import { AccountAvatar } from "@/features/cloud/AccountAvatar";
-import {
   CLOUD_STATUS_QUERY_KEY,
-  accountDisplayName,
   activeCloudDevices,
-  canShowCloudBillingPortal,
-  canShowCloudUpgrade,
-  cloudUsagePercent,
-  cloudUsedBytes,
-  formatCloudBytes as formatBytes,
-  isCustomDisplayName,
-  type CloudAuthProvidersResponse,
-  type CloudDeviceView,
   type CloudStatus,
-  type PendingDesktopOAuth,
 } from "@/features/cloud/cloudStatusModel";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -79,38 +65,31 @@ export function useCloudRelayController(visible = true) {
   const cloudQuery = useQuery({
     queryKey: CLOUD_STATUS_QUERY_KEY,
     enabled: visible,
-    queryFn: () => api<CloudStatus>("/remote", { action: "cloud_status" }),
-    refetchInterval: visible ? 8000 : false,
+    queryFn: () =>
+      api<CloudStatus>("/remote", {
+        action: "cloud_status",
+        cloud: { scope: "summary" },
+      }),
+    placeholderData: keepPreviousData,
+    staleTime: 10_000,
+    refetchInterval: visible ? 15_000 : false,
   });
 
   const relayQuery = useQuery({
     queryKey: ["remote", "relay-status"],
     enabled: visible,
     queryFn: () => api<RelayStatus>("/remote", { action: "relay_status" }),
-    refetchInterval: visible ? 8000 : false,
+    placeholderData: keepPreviousData,
+    staleTime: 10_000,
+    refetchInterval: visible ? 15_000 : false,
   });
 
-  // Cloud login & OTP state
-  const [email, setEmail] = useState("");
-  const [code, setCode] = useState("");
-  const [otpSent, setOtpSent] = useState(false);
-  const [showAdvancedCloud, setShowAdvancedCloud] = useState(false);
-  const [controlPlaneUrl, setControlPlaneUrl] = useState("");
-
-  // Cloud account / relay preference state
-  const [cloudAccountOpen, setCloudAccountOpen] = useState(false);
+  // Cloud relay preference & reset-root state
   const [resetRootDialogOpen, setResetRootDialogOpen] = useState(false);
-  const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
   const [cloudPreferredRegion, setCloudPreferredRegion] = useState("");
   const [cloudCustomRelayUrl, setCloudCustomRelayUrl] = useState("");
   const [cloudRelayTlsPin, setCloudRelayTlsPin] = useState("");
   const [cloudSettingsInit, setCloudSettingsInit] = useState(false);
-  const [pendingOAuth, setPendingOAuth] = useState<PendingDesktopOAuth | null>(
-    null,
-  );
-  const [startingOAuthProvider, setStartingOAuthProvider] = useState<
-    string | null
-  >(null);
 
   // Standalone relay state
   const [relayExpanded, setRelayExpanded] = useState(false);
@@ -120,23 +99,6 @@ export function useCloudRelayController(visible = true) {
   const [relayTlsPin, setRelayTlsPin] = useState("");
   const [relayInitialized, setRelayInitialized] = useState(false);
   const [issuingRelayLink, setIssuingRelayLink] = useState(false);
-
-  const effectiveControlPlaneUrl =
-    controlPlaneUrl.trim() || cloudQuery.data?.controlPlaneUrl || "";
-
-  const providersQuery = useQuery({
-    queryKey: ["remote", "cloud-providers", effectiveControlPlaneUrl],
-    enabled: visible,
-    queryFn: () =>
-      api<CloudAuthProvidersResponse>("/remote", {
-        action: "cloud_providers",
-        cloud: effectiveControlPlaneUrl
-          ? { controlPlaneUrl: effectiveControlPlaneUrl }
-          : undefined,
-      }),
-    staleTime: 60_000,
-    retry: false,
-  });
 
   useEffect(() => {
     const data = relayQuery.data;
@@ -150,7 +112,11 @@ export function useCloudRelayController(visible = true) {
 
   useEffect(() => {
     const data = cloudQuery.data;
-    if (!data?.signedIn || cloudSettingsInit) return;
+    if (!data?.signedIn) {
+      if (cloudSettingsInit) setCloudSettingsInit(false);
+      return;
+    }
+    if (cloudSettingsInit) return;
     setCloudPreferredRegion(data.preferredRegion ?? "");
     setCloudCustomRelayUrl(data.customRelayUrl ?? "");
     setCloudRelayTlsPin(data.relayTlsPin ?? "");
@@ -162,152 +128,15 @@ export function useCloudRelayController(visible = true) {
     void qc.invalidateQueries({ queryKey: ["nodes"] });
   };
 
-  // Poll active browser OAuth login/link flow until completed, failed, or expired.
-  useEffect(() => {
-    if (!pendingOAuth) return;
-    let cancelled = false;
-    let inFlight = false;
-
-    const pollOnce = async () => {
-      if (cancelled || inFlight) return;
-      inFlight = true;
-      try {
-        const res = await api<{
-          status: "pending" | "completed" | "failed" | "expired";
-          intent?: "login" | "link";
-          provider?: string;
-          error?: string;
-        }>("/remote", {
-          action: "cloud_oauth_poll",
-          cloud: {
-            loginId: pendingOAuth.loginId,
-            pollSecret: pendingOAuth.pollSecret,
-            codeVerifier: pendingOAuth.codeVerifier,
-            controlPlaneUrl: pendingOAuth.controlPlaneUrl || undefined,
-          },
-        });
-        if (cancelled) return;
-        if (res.status === "completed") {
-          setPendingOAuth(null);
-          toast.success(
-            pendingOAuth.intent === "link"
-              ? `已关联 ${oauthProviderLabel(pendingOAuth.provider)} 登录`
-              : `已通过 ${oauthProviderLabel(pendingOAuth.provider)} 登录 Lever Cloud`,
-          );
-          invalidateAll();
-        } else if (res.status === "failed") {
-          setPendingOAuth(null);
-          toast.error(res.error || "授权登录失败，请重试");
-        } else if (res.status === "expired") {
-          setPendingOAuth(null);
-          toast.error("授权链接已过期，请重新发起登录");
-        }
-      } catch {
-        // Ignore transient polling errors while user finishes browser consent.
-      } finally {
-        inFlight = false;
-      }
-    };
-
-    const timer = window.setInterval(() => {
-      void pollOnce();
-    }, 1500);
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-    };
-  }, [pendingOAuth]);
-
-  const startOAuth = async (provider: string, intent: "login" | "link") => {
-    setStartingOAuthProvider(provider);
-    try {
-      const res = await api<{
-        loginId: string;
-        provider: string;
-        authUrl: string;
-        pollSecret: string;
-        codeVerifier: string;
-        expiresAt: string;
-        controlPlaneUrl: string;
-      }>("/remote", {
-        action: "cloud_oauth_start",
-        cloud: {
-          provider,
-          intent,
-          clientType: "desktop",
-          controlPlaneUrl:
-            intent === "login"
-              ? controlPlaneUrl.trim() || undefined
-              : undefined,
-        },
-      });
-      setPendingOAuth({
-        provider: res.provider || provider,
-        intent,
-        loginId: res.loginId,
-        pollSecret: res.pollSecret,
-        codeVerifier: res.codeVerifier,
-        authUrl: res.authUrl,
-        controlPlaneUrl: res.controlPlaneUrl || effectiveControlPlaneUrl,
-        expiresAt: res.expiresAt,
-      });
-      window.open(res.authUrl, "_blank", "noopener,noreferrer");
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
-    } finally {
-      setStartingOAuthProvider(null);
-    }
-  };
-
-  const startOtpMutation = useMutation({
-    mutationFn: () =>
-      api<{ challengeId: string; expiresIn: number }>("/remote", {
-        action: "cloud_email_start",
-        cloud: {
-          email: email.trim(),
-          controlPlaneUrl: controlPlaneUrl.trim() || undefined,
-        },
-      }),
-    onSuccess: () => {
-      setOtpSent(true);
-      toast.success("验证码已发送到邮箱");
-    },
-    onError: (err) => {
-      toast.error(err instanceof Error ? err.message : String(err));
-    },
-  });
-
-  const verifyOtpMutation = useMutation({
-    mutationFn: () =>
-      api<{
-        status: CloudStatus;
-        devices?: CloudDeviceView[];
-      }>("/remote", {
-        action: "cloud_email_verify",
-        cloud: {
-          email: email.trim(),
-          code: code.trim(),
-          controlPlaneUrl: controlPlaneUrl.trim() || undefined,
-        },
-      }),
-    onSuccess: () => {
-      setCode("");
-      setOtpSent(false);
-      toast.success("已登录 Lever Cloud");
-      invalidateAll();
-    },
-    onError: (err) => {
-      toast.error(err instanceof Error ? err.message : String(err));
-    },
-  });
-
   const cloudActionMutation = useMutation({
     mutationFn: (payload: Record<string, unknown>) =>
       api<Record<string, unknown>>("/remote", payload),
-    onSuccess: (res, payload) => {
+    onSuccess: (_res, payload) => {
       const action = String(payload.action ?? "");
       if (action === "cloud_sync") {
         toast.success("已同步云端设备");
+      } else if (action === "cloud_reconnect") {
+        toast.success("已重新发起 Lever Cloud 连接");
       } else if (action === "cloud_endorse") {
         const cloudIn = payload.cloud as { persistent?: boolean } | undefined;
         toast.success(
@@ -332,25 +161,9 @@ export function useCloudRelayController(visible = true) {
         }
       } else if (action === "cloud_update_settings") {
         toast.success("云端中继偏好已保存并重连");
-      } else if (action === "cloud_logout") {
-        setCloudSettingsInit(false);
-        setCloudAccountOpen(false);
-        toast.success("已退出 Lever Cloud");
-      } else if (action === "cloud_delete_account") {
-        setDeleteDialogOpen(false);
-        setCloudSettingsInit(false);
-        setCloudAccountOpen(false);
-        toast.success("已注销 Lever Cloud 账号");
       } else if (action === "cloud_reset_root") {
         setResetRootDialogOpen(false);
         toast.success("已重置设备信任并将本机设为新根设备");
-      } else if (action === "cloud_unlink_identity") {
-        toast.success("已解除关联该登录方式");
-      } else if (action === "cloud_checkout" || action === "cloud_portal") {
-        const url = typeof res?.url === "string" ? res.url : "";
-        if (url) {
-          window.open(url, "_blank", "noopener,noreferrer");
-        }
       }
       invalidateAll();
     },
@@ -426,50 +239,22 @@ export function useCloudRelayController(visible = true) {
 
   const cloud = cloudQuery.data;
   const relay = relayQuery.data;
-  const oauthProviders = (providersQuery.data?.oauth ?? []).filter(
-    (p) => p.webFlow,
-  );
-  const cloudIdentities = cloud?.identities ?? [];
-  const linkedProviderSet = new Set(cloudIdentities.map((i) => i.provider));
-  const linkableOAuthProviders = oauthProviders.filter(
-    (p) => !linkedProviderSet.has(p.id),
-  );
   const cloudDevices = activeCloudDevices(cloud?.devices);
+  const controlPlaneUrl = cloud?.controlPlaneUrl ?? "";
 
   return {
     cloud,
     relay,
     cloudDevices,
-    oauthProviders,
-    cloudIdentities,
-    linkableOAuthProviders,
-    email,
-    setEmail,
-    code,
-    setCode,
-    otpSent,
-    showAdvancedCloud,
-    setShowAdvancedCloud,
     controlPlaneUrl,
-    setControlPlaneUrl,
-    cloudAccountOpen,
-    setCloudAccountOpen,
     resetRootDialogOpen,
     setResetRootDialogOpen,
-    deleteDialogOpen,
-    setDeleteDialogOpen,
     cloudPreferredRegion,
     setCloudPreferredRegion,
     cloudCustomRelayUrl,
     setCloudCustomRelayUrl,
     cloudRelayTlsPin,
     setCloudRelayTlsPin,
-    pendingOAuth,
-    setPendingOAuth,
-    startingOAuthProvider,
-    startOAuth,
-    startOtpMutation,
-    verifyOtpMutation,
     cloudActionMutation,
     relayExpanded,
     setRelayExpanded,
@@ -491,7 +276,7 @@ export function useCloudRelayController(visible = true) {
 
 export type CloudRelayController = ReturnType<typeof useCloudRelayController>;
 
-export function CloudHeroCard({
+export function CloudReachabilityStrip({
   controller,
   channelPills,
   onOpenApproveLink,
@@ -504,219 +289,52 @@ export function CloudHeroCard({
   onOpenQrLogin: () => void;
   onOpenAccountSettings?: () => void;
 }) {
-  const {
-    cloud,
-    oauthProviders,
-    email,
-    setEmail,
-    code,
-    setCode,
-    otpSent,
-    showAdvancedCloud,
-    setShowAdvancedCloud,
-    controlPlaneUrl,
-    setControlPlaneUrl,
-    pendingOAuth,
-    setPendingOAuth,
-    startingOAuthProvider,
-    startOAuth,
-    startOtpMutation,
-    verifyOtpMutation,
-    cloudActionMutation,
-    setCloudAccountOpen,
-    setResetRootDialogOpen,
-  } = controller;
-
-  const copyAuthLink = async (text: string) => {
-    try {
-      await copyTextToClipboard(text);
-      toast.success("已复制授权链接");
-    } catch {
-      toast.error("复制失败");
-    }
-  };
+  const { cloud, cloudActionMutation, setResetRootDialogOpen } = controller;
 
   if (!cloud?.signedIn) {
     return (
       <section
-        className="panel-surface overflow-hidden"
-        aria-label="Lever Cloud 登录"
+        className="panel-surface flex flex-wrap items-center justify-between gap-3 px-[18px] py-3.5"
+        aria-label="Lever Cloud 状态"
       >
-        <div className="flex flex-col gap-3 px-[18px] py-4">
-          <div className="flex flex-wrap items-start justify-between gap-3">
-            <div className="flex min-w-0 flex-1 items-start gap-3">
-              <span className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg border border-[var(--surface-border)] bg-background text-foreground">
-                <Cloud className="size-4" />
-              </span>
-              <div className="min-w-0 flex-1">
-                <div className="flex flex-wrap items-center gap-2 text-[14px] font-medium">
-                  <span>登录 Lever Cloud</span>
-                  <Badge variant="outline">零知识端到端加密</Badge>
-                </div>
-                <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
-                  跨网自动发现名下设备、建立加密盲中继并接收手机锁屏推送，云端无法解密任何内容。
-                </p>
-              </div>
+        <div className="flex min-w-0 flex-1 items-center gap-3">
+          <span className="account-method-icon" aria-hidden="true">
+            <Cloud className="size-4 text-foreground/85" />
+          </span>
+          <div className="min-w-0">
+            <div className="text-[13.5px] font-medium text-foreground">
+              尚未登录 Lever Cloud
             </div>
+            <p className="mt-0.5 text-xs text-muted-foreground">
+              登录后自动发现名下设备并跨网端到端连接；也可仅使用下方局域网或
+              SSH 直连。
+            </p>
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={onOpenQrLogin}
+          >
+            <QrCode data-icon="inline-start" />
+            扫码登录
+          </Button>
+          {onOpenAccountSettings && (
             <Button
               type="button"
-              variant="outline"
               size="sm"
-              onClick={onOpenQrLogin}
+              onClick={onOpenAccountSettings}
             >
-              <QrCode data-icon="inline-start" />
-              已有设备扫码登录
+              前往登录
             </Button>
-          </div>
-
-          {pendingOAuth && pendingOAuth.intent === "login" && (
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--surface-border)] bg-background px-3 py-2 text-xs">
-              <div className="flex items-center gap-2 text-foreground">
-                <Loader2 className="size-3.5 animate-spin text-muted-foreground" />
-                <span>
-                  请在浏览器中完成 {oauthProviderLabel(pendingOAuth.provider)}{" "}
-                  授权…
-                </span>
-              </div>
-              <div className="flex items-center gap-1.5">
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  onClick={() =>
-                    window.open(
-                      pendingOAuth.authUrl,
-                      "_blank",
-                      "noopener,noreferrer",
-                    )
-                  }
-                >
-                  <ExternalLink data-icon="inline-start" />
-                  打开浏览器
-                </Button>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => void copyAuthLink(pendingOAuth.authUrl)}
-                >
-                  <Copy data-icon="inline-start" />
-                  复制链接
-                </Button>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => setPendingOAuth(null)}
-                >
-                  取消
-                </Button>
-              </div>
-            </div>
-          )}
-
-          {oauthProviders.length > 0 && (
-            <>
-              <OAuthProviderButtons
-                providers={oauthProviders}
-                layout="row"
-                activeProvider={
-                  startingOAuthProvider ??
-                  (pendingOAuth?.intent === "login"
-                    ? pendingOAuth.provider
-                    : null)
-                }
-                disabled={
-                  startOtpMutation.isPending || verifyOtpMutation.isPending
-                }
-                onSelect={(provider) => void startOAuth(provider, "login")}
-              />
-              <div className="flex items-center gap-2.5 text-[11.5px] text-muted-foreground">
-                <span className="h-px flex-1 bg-[var(--surface-border)]" />
-                <span>或使用邮箱验证码</span>
-                <span className="h-px flex-1 bg-[var(--surface-border)]" />
-              </div>
-            </>
-          )}
-
-          <div className="flex flex-wrap items-center gap-2">
-            <Input
-              type="email"
-              placeholder="输入邮箱地址"
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-              disabled={
-                startOtpMutation.isPending || verifyOtpMutation.isPending
-              }
-              className="min-w-[200px] flex-1 bg-background"
-            />
-            {!otpSent ? (
-              <Button
-                size="sm"
-                disabled={!email.trim() || startOtpMutation.isPending}
-                onClick={() => startOtpMutation.mutate()}
-              >
-                {startOtpMutation.isPending ? "发送中…" : "发送验证码"}
-              </Button>
-            ) : (
-              <>
-                <Input
-                  inputMode="numeric"
-                  placeholder="6 位验证码"
-                  value={code}
-                  onChange={(e) => setCode(e.target.value)}
-                  disabled={verifyOtpMutation.isPending}
-                  className="w-[126px] bg-background font-mono"
-                />
-                <Button
-                  size="sm"
-                  disabled={!code.trim() || verifyOtpMutation.isPending}
-                  onClick={() => verifyOtpMutation.mutate()}
-                >
-                  {verifyOtpMutation.isPending ? "验证中…" : "验证登录"}
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  disabled={startOtpMutation.isPending}
-                  onClick={() => startOtpMutation.mutate()}
-                >
-                  重发
-                </Button>
-              </>
-            )}
-          </div>
-
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-[11.5px] text-muted-foreground">
-              {channelPills.length > 0
-                ? `当前本地通道：${channelPills.map((p) => p.label).join(" · ")}`
-                : "无需 Cloud 也可通过右上角使用局域网直连、SSH 或独立盲中继。"}
-            </span>
-            <button
-              type="button"
-              className="text-xs text-muted-foreground transition-colors hover:text-foreground"
-              onClick={() => setShowAdvancedCloud((v) => !v)}
-            >
-              {showAdvancedCloud ? "隐藏控制面地址" : "自定义控制面地址"}
-            </button>
-          </div>
-          {showAdvancedCloud && (
-            <Input
-              placeholder={cloud?.controlPlaneUrl || "https://api.lever.wang"}
-              value={controlPlaneUrl}
-              onChange={(e) => setControlPlaneUrl(e.target.value)}
-              className="bg-background font-mono text-xs"
-            />
           )}
         </div>
       </section>
     );
   }
 
-  const entitlements = cloud.entitlements;
-  const usedBytes = cloudUsedBytes(entitlements);
-  const usedPct = cloudUsagePercent(entitlements);
   const syncing =
     cloudActionMutation.isPending &&
     (cloudActionMutation.variables as { action?: string } | undefined)
@@ -725,167 +343,10 @@ export function CloudHeroCard({
   return (
     <section
       className="panel-surface overflow-hidden"
-      aria-label="Lever Cloud 状态概览"
+      aria-label="实时连接通道概览"
     >
-      <div className="flex flex-wrap items-center justify-between gap-3.5 px-[18px] py-[15px]">
-        <div className="flex min-w-0 flex-1 items-center gap-3">
-          <AccountAvatar
-            displayName={cloud.displayName}
-            email={cloud.email}
-            avatar={cloud.avatar}
-            size="md"
-          />
-          <div className="min-w-0 flex-1">
-            <div className="flex flex-wrap items-center gap-1.5 text-[14px] font-medium">
-              <span
-                className={`size-[7px] shrink-0 rounded-full ${
-                  cloud.online
-                    ? "bg-[var(--status-positive)]"
-                    : !cloud.endorsed
-                      ? "bg-[var(--status-attention)]"
-                      : cloud.error
-                        ? "bg-destructive"
-                        : "bg-muted-foreground/50"
-                }`}
-                aria-hidden="true"
-              />
-              <span className="truncate">
-                {accountDisplayName(cloud.displayName, cloud.email)}
-              </span>
-              {isCustomDisplayName(cloud.displayName) && cloud.email && (
-                <span className="truncate text-xs font-normal text-muted-foreground">
-                  {cloud.email}
-                </span>
-              )}
-              {entitlements?.plan && (
-                <Badge variant="secondary">
-                  {entitlements.plan.toUpperCase()}
-                </Badge>
-              )}
-              {cloud.isRoot ? (
-                <Badge variant="outline">根设备</Badge>
-              ) : cloud.endorsed ? (
-                <Badge variant="outline">已背书</Badge>
-              ) : (
-                <Badge
-                  variant="outline"
-                  className="border-transparent bg-[color-mix(in_srgb,var(--status-attention)_12%,transparent)] text-[var(--status-attention)]"
-                >
-                  待背书
-                </Badge>
-              )}
-            </div>
-
-            {cloud.error ? (
-              <p className="mt-0.5 text-xs text-destructive">
-                连接异常：{cloud.error}
-              </p>
-            ) : !cloud.endorsed ? (
-              <p className="mt-0.5 text-xs text-muted-foreground">
-                请在一台已背书设备（或根设备）上批准此设备，之后自动接通中继。
-              </p>
-            ) : (
-              <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground tabular-nums">
-                <span>
-                  {cloud.relayId
-                    ? `中继 ${cloud.relayId}${cloud.transport ? ` (${cloud.transport.toUpperCase()})` : ""}`
-                    : "已连接控制面"}
-                </span>
-                {entitlements && entitlements.monthlyRelayBytes > 0 && (
-                  <>
-                    <span className="opacity-45">·</span>
-                    <span className="inline-flex items-center gap-2">
-                      <span>
-                        本月 {formatBytes(usedBytes)} /{" "}
-                        {formatBytes(entitlements.monthlyRelayBytes)}
-                      </span>
-                      <span
-                        className="inline-block h-1 w-14 overflow-hidden rounded-full bg-control-selected"
-                        aria-hidden="true"
-                      >
-                        <span
-                          className="block h-full rounded-full bg-foreground/70 transition-[width] duration-200"
-                          style={{
-                            width: `${Math.max(usedBytes > 0 ? 4 : 0, usedPct)}%`,
-                          }}
-                        />
-                      </span>
-                    </span>
-                  </>
-                )}
-              </div>
-            )}
-          </div>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon-sm"
-            aria-label="同步云端设备"
-            title="立即同步云端设备"
-            disabled={cloudActionMutation.isPending}
-            onClick={() => cloudActionMutation.mutate({ action: "cloud_sync" })}
-          >
-            <RefreshCw className={syncing ? "animate-spin" : undefined} />
-          </Button>
-          {canShowCloudUpgrade(entitlements) ? (
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={cloudActionMutation.isPending}
-              onClick={() =>
-                cloudActionMutation.mutate({
-                  action: "cloud_checkout",
-                  cloud: { plan: "pro" },
-                })
-              }
-            >
-              <ExternalLink data-icon="inline-start" />
-              升级 Pro
-            </Button>
-          ) : canShowCloudBillingPortal(entitlements) ? (
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={cloudActionMutation.isPending}
-              onClick={() =>
-                cloudActionMutation.mutate({ action: "cloud_portal" })
-              }
-            >
-              <ExternalLink data-icon="inline-start" />
-              订阅管理
-            </Button>
-          ) : null}
-          {onOpenAccountSettings && (
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={onOpenAccountSettings}
-            >
-              <User data-icon="inline-start" />
-              账号与安全
-            </Button>
-          )}
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            onClick={() => setCloudAccountOpen(true)}
-          >
-            <Settings2 data-icon="inline-start" />
-            {onOpenAccountSettings ? "中继偏好" : "账号与中继"}
-          </Button>
-        </div>
-      </div>
-
-      {/* Bottom Live Reachability Strip */}
-      <div className="flex flex-wrap items-center justify-between gap-2.5 border-t border-[var(--surface-border)] bg-foreground/[0.015] px-[18px] py-2.5 text-xs">
-        <div className="flex flex-wrap items-center gap-x-3.5 gap-y-1.5">
+      <div className="flex flex-wrap items-center justify-between gap-3 px-[18px] py-3 text-xs">
+        <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1.5">
           {channelPills.map((pill) => (
             <span
               key={pill.id}
@@ -909,391 +370,240 @@ export function CloudHeroCard({
           ))}
         </div>
 
-        {cloud.endorsed ? (
+        <div className="flex flex-wrap items-center gap-1">
           <Button
             type="button"
             variant="ghost"
             size="xs"
-            className="text-foreground"
-            onClick={onOpenApproveLink}
+            disabled={cloudActionMutation.isPending}
+            onClick={() => cloudActionMutation.mutate({ action: "cloud_sync" })}
           >
-            <ShieldCheck data-icon="inline-start" />
-            批准网页 / 新设备链接
+            <RefreshCw
+              data-icon="inline-start"
+              className={syncing ? "animate-spin" : undefined}
+            />
+            同步
           </Button>
-        ) : (
-          <Button
-            type="button"
-            variant="ghost"
-            size="xs"
-            className="text-foreground"
-            onClick={() => setResetRootDialogOpen(true)}
-          >
-            <RotateCcw data-icon="inline-start" />
-            重置信任并设为新根设备
-          </Button>
-        )}
+          {cloud.endorsed ? (
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              onClick={onOpenApproveLink}
+            >
+              <ShieldCheck data-icon="inline-start" />
+              批准链接
+            </Button>
+          ) : (
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              onClick={() => setResetRootDialogOpen(true)}
+            >
+              <RotateCcw data-icon="inline-start" />
+              重置信任
+            </Button>
+          )}
+          {onOpenAccountSettings && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              onClick={onOpenAccountSettings}
+            >
+              账号与额度
+              <ArrowUpRight className="size-3 opacity-70" />
+            </Button>
+          )}
+        </div>
       </div>
+
+      {(cloud.error || cloud.sessionExpired || !cloud.endorsed) && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--surface-border)] bg-foreground/[0.015] px-[18px] py-2 text-xs">
+          {cloud.sessionExpired ? (
+            <span className="text-destructive">
+              云端登录已过期，请前往「账号与额度」重新登录。
+            </span>
+          ) : cloud.error ? (
+            <span className="text-destructive">连接异常：{cloud.error}</span>
+          ) : (
+            <span className="text-muted-foreground">
+              当前设备尚未背书。请在一台已背书设备上批准此设备，或点击「重置信任」将本机设为新根设备。
+            </span>
+          )}
+          {cloud.error && !cloud.sessionExpired && (
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              disabled={cloudActionMutation.isPending}
+              onClick={() =>
+                cloudActionMutation.mutate({ action: "cloud_reconnect" })
+              }
+            >
+              <RefreshCw data-icon="inline-start" />
+              重连
+            </Button>
+          )}
+        </div>
+      )}
     </section>
   );
 }
 
-export function CloudAccountDialog({
+export function CloudRelayPreferencesBlock({
   controller,
 }: {
   controller: CloudRelayController;
 }) {
   const {
     cloud,
-    cloudIdentities,
-    linkableOAuthProviders,
-    cloudAccountOpen,
-    setCloudAccountOpen,
-    resetRootDialogOpen,
-    setResetRootDialogOpen,
-    deleteDialogOpen,
-    setDeleteDialogOpen,
     cloudPreferredRegion,
     setCloudPreferredRegion,
     cloudCustomRelayUrl,
     setCloudCustomRelayUrl,
     cloudRelayTlsPin,
     setCloudRelayTlsPin,
-    pendingOAuth,
-    setPendingOAuth,
-    startingOAuthProvider,
-    startOAuth,
+    setResetRootDialogOpen,
     cloudActionMutation,
   } = controller;
 
-  const entitlements = cloud?.entitlements;
-  const usedBytes = cloudUsedBytes(entitlements);
+  if (!cloud?.signedIn) return null;
 
   return (
-    <>
-      <Dialog open={cloudAccountOpen} onOpenChange={setCloudAccountOpen}>
-        <DialogContent className="sm:max-w-[540px]">
-          <DialogHeader>
-            <DialogTitle>Lever Cloud 账号与中继</DialogTitle>
-            <DialogDescription className="tabular-nums">
-              {[
-                cloud?.email,
-                entitlements?.plan ? entitlements.plan.toUpperCase() : null,
-                entitlements && entitlements.monthlyRelayBytes > 0
-                  ? `本月已用 ${formatBytes(usedBytes)} / ${formatBytes(entitlements.monthlyRelayBytes)}`
-                  : null,
-              ]
-                .filter(Boolean)
-                .join(" · ")}
-            </DialogDescription>
-          </DialogHeader>
-
-          <div className="flex flex-col gap-4 py-1">
-            {(cloudIdentities.length > 0 ||
-              linkableOAuthProviders.length > 0) && (
-              <div className="flex flex-col gap-2">
-                <span className="text-xs font-semibold text-muted-foreground">
-                  已关联登录方式
-                </span>
-                <div className="flex flex-col gap-2.5 rounded-xl border border-[var(--surface-border)] bg-[var(--panel-background)] p-3.5">
-                  <p className="text-xs leading-relaxed text-muted-foreground">
-                    绑定多个登录方式后，可在各端免收验证码一键登录，也便于将
-                    Apple 隐藏邮箱绑定至当前账号。
-                  </p>
-                  <div className="flex flex-wrap items-center gap-2">
-                    {cloudIdentities.map((id) => (
-                      <span
-                        key={`${id.provider}-${id.email ?? ""}`}
-                        className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[var(--surface-border)] bg-background px-2.5 text-xs"
-                      >
-                        <OAuthProviderIcon
-                          provider={id.provider}
-                          className="size-3.5 shrink-0"
-                        />
-                        <span>{oauthProviderLabel(id.provider)}</span>
-                        {cloudIdentities.length > 1 && (
-                          <button
-                            type="button"
-                            className="ml-0.5 flex size-4 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive"
-                            disabled={cloudActionMutation.isPending}
-                            onClick={() =>
-                              cloudActionMutation.mutate({
-                                action: "cloud_unlink_identity",
-                                cloud: { provider: id.provider },
-                              })
-                            }
-                            aria-label={`解绑 ${oauthProviderLabel(id.provider)}`}
-                          >
-                            ×
-                          </button>
-                        )}
-                      </span>
-                    ))}
-                    {linkableOAuthProviders.map((p) => (
-                      <Button
-                        key={p.id}
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        disabled={
-                          Boolean(startingOAuthProvider) ||
-                          Boolean(pendingOAuth) ||
-                          cloudActionMutation.isPending
-                        }
-                        onClick={() => void startOAuth(p.id, "link")}
-                      >
-                        <OAuthProviderIcon
-                          provider={p.id}
-                          className="size-3.5 shrink-0"
-                        />
-                        关联 {p.name || oauthProviderLabel(p.id)}
-                      </Button>
-                    ))}
-                  </div>
-
-                  {pendingOAuth && pendingOAuth.intent === "link" && (
-                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--surface-border)] bg-background px-3 py-2 text-xs">
-                      <div className="flex items-center gap-2 text-foreground">
-                        <Loader2 className="size-3.5 animate-spin text-muted-foreground" />
-                        <span>
-                          请在浏览器中完成{" "}
-                          {oauthProviderLabel(pendingOAuth.provider)} 关联授权…
-                        </span>
-                      </div>
-                      <div className="flex items-center gap-1.5">
-                        <Button
-                          type="button"
-                          variant="outline"
-                          size="xs"
-                          onClick={() =>
-                            window.open(
-                              pendingOAuth.authUrl,
-                              "_blank",
-                              "noopener,noreferrer",
-                            )
-                          }
-                        >
-                          <ExternalLink data-icon="inline-start" />
-                          打开浏览器
-                        </Button>
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="xs"
-                          onClick={() => setPendingOAuth(null)}
-                        >
-                          取消
-                        </Button>
-                      </div>
-                    </div>
-                  )}
-                </div>
-              </div>
-            )}
-
-            <div className="flex flex-col gap-2">
-              <span className="text-xs font-semibold text-muted-foreground">
-                中继区域与自建私有中继
-              </span>
-              <div className="flex flex-col gap-3 rounded-xl border border-[var(--surface-border)] bg-[var(--panel-background)] p-3.5">
-                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                  <div className="flex flex-col gap-1">
-                    <label
-                      htmlFor="cloud-preferred-region"
-                      className="text-xs font-medium text-muted-foreground"
-                    >
-                      首选区域（可选）
-                    </label>
-                    <Input
-                      id="cloud-preferred-region"
-                      placeholder="留空自动就近"
-                      value={cloudPreferredRegion}
-                      onChange={(e) => setCloudPreferredRegion(e.target.value)}
-                      className="bg-background font-mono text-xs"
-                    />
-                  </div>
-                  <div className="flex flex-col gap-1">
-                    <label
-                      htmlFor="cloud-custom-relay"
-                      className="text-xs font-medium text-muted-foreground"
-                    >
-                      自建私有中继 URL（可选）
-                    </label>
-                    <Input
-                      id="cloud-custom-relay"
-                      placeholder="https://relay.example.com"
-                      value={cloudCustomRelayUrl}
-                      onChange={(e) => setCloudCustomRelayUrl(e.target.value)}
-                      className="bg-background font-mono text-xs"
-                    />
-                  </div>
-                </div>
-                <div className="flex flex-col gap-1">
-                  <label
-                    htmlFor="cloud-relay-tls-pin"
-                    className="text-xs font-medium text-muted-foreground"
-                  >
-                    自签 TLS SPKI 指纹（可选）
-                  </label>
-                  <Input
-                    id="cloud-relay-tls-pin"
-                    placeholder="sha256:..."
-                    value={cloudRelayTlsPin}
-                    onChange={(e) => setCloudRelayTlsPin(e.target.value)}
-                    className="bg-background font-mono text-xs"
-                  />
-                </div>
-                <div className="flex justify-end">
-                  <Button
-                    type="button"
-                    size="sm"
-                    disabled={cloudActionMutation.isPending}
-                    onClick={() =>
-                      cloudActionMutation.mutate({
-                        action: "cloud_update_settings",
-                        cloud: {
-                          preferredRegion: cloudPreferredRegion.trim(),
-                          customRelayUrl: cloudCustomRelayUrl.trim(),
-                          relayTlsPin: cloudRelayTlsPin.trim(),
-                        },
-                      })
-                    }
-                  >
-                    保存并重连
-                  </Button>
-                </div>
-              </div>
-            </div>
-
-            <div className="flex flex-col gap-2">
-              <span className="text-xs font-semibold text-muted-foreground">
-                账号操作
-              </span>
-              <div className="flex flex-col gap-3 rounded-xl border border-[var(--surface-border)] bg-[var(--panel-background)] p-3.5">
-                {!cloud?.endorsed && (
-                  <div className="flex items-center justify-between gap-3 border-b border-[var(--surface-border)] pb-3">
-                    <div className="min-w-0">
-                      <div className="text-[13px] font-medium">
-                        重置设备信任
-                      </div>
-                      <p className="text-xs text-muted-foreground">
-                        若所有旧设备已丢失，可将本机设为新根设备并吊销旧设备。
-                      </p>
-                    </div>
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      onClick={() => setResetRootDialogOpen(true)}
-                    >
-                      <RotateCcw data-icon="inline-start" />
-                      设为新根设备
-                    </Button>
-                  </div>
-                )}
-
-                <div className="flex items-center justify-between gap-3">
-                  <div className="min-w-0">
-                    <div className="text-[13px] font-medium">退出当前账号</div>
-                    <p className="text-xs text-muted-foreground">
-                      仅断开本机云端连接，保留云端账号与本地数据。
-                    </p>
-                  </div>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    disabled={cloudActionMutation.isPending}
-                    onClick={() =>
-                      cloudActionMutation.mutate({ action: "cloud_logout" })
-                    }
-                  >
-                    <LogOut data-icon="inline-start" />
-                    退出
-                  </Button>
-                </div>
-
-                <div className="flex items-center justify-between gap-3 border-t border-[var(--surface-border)] pt-3">
-                  <div className="min-w-0">
-                    <div className="text-[13px] font-medium text-destructive">
-                      注销 Lever Cloud 账号
-                    </div>
-                    <p className="text-xs text-muted-foreground">
-                      永久删除云端账号与所有设备背书并断开中继，本地数据不受影响。
-                    </p>
-                  </div>
-                  <Button
-                    type="button"
-                    variant="destructive"
-                    size="sm"
-                    onClick={() => setDeleteDialogOpen(true)}
-                  >
-                    注销账号
-                  </Button>
-                </div>
-              </div>
-            </div>
+    <div className="flex flex-col gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="min-w-0">
+          <div className="text-[13px] font-medium text-foreground">
+            Lever Cloud 中继偏好
           </div>
-        </DialogContent>
-      </Dialog>
+          <p className="mt-0.5 text-xs text-muted-foreground">
+            留空默认自动就近接入；也可指定区域或自建私有中继节点。
+          </p>
+        </div>
+        {!cloud.endorsed && (
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => setResetRootDialogOpen(true)}
+          >
+            <RotateCcw data-icon="inline-start" />
+            设为新根设备
+          </Button>
+        )}
+      </div>
 
-      {/* Reset Root Trust Confirmation Dialog */}
-      <Dialog open={resetRootDialogOpen} onOpenChange={setResetRootDialogOpen}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>重置设备信任并设为新根设备？</DialogTitle>
-            <DialogDescription>
-              将吊销此账号下所有旧设备与登录会话并立即断开旧中继，仅保留本机作为新的根设备。旧电脑需重新登录并获得本机背书；你的账号与订阅不受影响。
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <Button
-              variant="outline"
-              onClick={() => setResetRootDialogOpen(false)}
-            >
-              取消
-            </Button>
-            <Button
-              variant="destructive"
-              disabled={cloudActionMutation.isPending}
-              onClick={() =>
-                cloudActionMutation.mutate({ action: "cloud_reset_root" })
-              }
-            >
-              确认重置并接管
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+        <div className="flex flex-col gap-1">
+          <label
+            htmlFor="cloud-preferred-region"
+            className="text-xs font-medium text-muted-foreground"
+          >
+            首选区域（可选）
+          </label>
+          <Input
+            id="cloud-preferred-region"
+            placeholder="留空自动就近"
+            value={cloudPreferredRegion}
+            onChange={(e) => setCloudPreferredRegion(e.target.value)}
+            className="bg-background font-mono text-xs"
+          />
+        </div>
+        <div className="flex flex-col gap-1">
+          <label
+            htmlFor="cloud-custom-relay"
+            className="text-xs font-medium text-muted-foreground"
+          >
+            自建私有中继 URL（可选）
+          </label>
+          <Input
+            id="cloud-custom-relay"
+            placeholder="https://relay.example.com"
+            value={cloudCustomRelayUrl}
+            onChange={(e) => setCloudCustomRelayUrl(e.target.value)}
+            className="bg-background font-mono text-xs"
+          />
+        </div>
+      </div>
 
-      {/* Delete Account Confirmation Dialog */}
-      <Dialog open={deleteDialogOpen} onOpenChange={setDeleteDialogOpen}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>确认注销 Lever Cloud 账号？</DialogTitle>
-            <DialogDescription>
-              此操作不可撤销，会永久删除云端账号与全部设备背书记录，并立即断开所有云中继隧道。本地工作区与对话数据不受影响。
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <Button
-              variant="outline"
-              onClick={() => setDeleteDialogOpen(false)}
-            >
-              取消
-            </Button>
-            <Button
-              variant="destructive"
-              disabled={cloudActionMutation.isPending}
-              onClick={() =>
-                cloudActionMutation.mutate({ action: "cloud_delete_account" })
-              }
-            >
-              确认注销
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-    </>
+      <div className="flex flex-col gap-1">
+        <label
+          htmlFor="cloud-relay-tls-pin"
+          className="text-xs font-medium text-muted-foreground"
+        >
+          自签 TLS SPKI 指纹（可选）
+        </label>
+        <Input
+          id="cloud-relay-tls-pin"
+          placeholder="sha256:..."
+          value={cloudRelayTlsPin}
+          onChange={(e) => setCloudRelayTlsPin(e.target.value)}
+          className="bg-background font-mono text-xs"
+        />
+      </div>
+
+      <div className="flex justify-end">
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          disabled={cloudActionMutation.isPending}
+          onClick={() =>
+            cloudActionMutation.mutate({
+              action: "cloud_update_settings",
+              cloud: {
+                preferredRegion: cloudPreferredRegion.trim(),
+                customRelayUrl: cloudCustomRelayUrl.trim(),
+                relayTlsPin: cloudRelayTlsPin.trim(),
+              },
+            })
+          }
+        >
+          保存并重连
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+export function CloudResetRootDialog({
+  controller,
+}: {
+  controller: CloudRelayController;
+}) {
+  const { resetRootDialogOpen, setResetRootDialogOpen, cloudActionMutation } =
+    controller;
+
+  return (
+    <Dialog open={resetRootDialogOpen} onOpenChange={setResetRootDialogOpen}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>重置设备信任并设为新根设备？</DialogTitle>
+          <DialogDescription>
+            将吊销此账号下所有旧设备与登录会话并立即断开旧中继，仅保留本机作为新的根设备。旧电脑需重新登录并获得本机背书；你的账号与订阅不受影响。
+          </DialogDescription>
+        </DialogHeader>
+        <DialogFooter>
+          <Button
+            variant="outline"
+            onClick={() => setResetRootDialogOpen(false)}
+          >
+            取消
+          </Button>
+          <Button
+            variant="destructive"
+            disabled={cloudActionMutation.isPending}
+            onClick={() =>
+              cloudActionMutation.mutate({ action: "cloud_reset_root" })
+            }
+          >
+            确认重置并接管
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }
 

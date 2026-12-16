@@ -5,6 +5,7 @@ import {
   type Page,
   type WebSocket,
 } from "@playwright/test";
+import { openSettings } from "./openSettings";
 import {
   existsSync,
   mkdirSync,
@@ -593,10 +594,7 @@ test("shows each detected subscription above Settings", async ({
   await page.goto(context().url);
   const navigation = page.getByRole("navigation", { name: "主导航" });
   const usage = navigation.getByRole("button", { name: "订阅用量" });
-  const settings = navigation.getByRole("button", {
-    name: "设置",
-    exact: true,
-  });
+  const settings = navigation.locator(".navigation-account-trigger");
   await expect(usage).toBeVisible();
   expect((await usage.boundingBox())!.y).toBeLessThan(
     (await settings.boundingBox())!.y,
@@ -3554,7 +3552,7 @@ test("Agent activity stays compact, preserves navigation and supports default co
   expect(await ids()).toEqual(reordered);
   await page.screenshot({ path: "../output/e2e/agent-activity.png" });
 
-  await page.getByRole("button", { name: "设置", exact: true }).click();
+  await openSettings(page);
   await page
     .getByRole("navigation", { name: "设置分类" })
     .getByRole("button", { name: "常规", exact: true })
@@ -3570,7 +3568,7 @@ test("Agent activity stays compact, preserves navigation and supports default co
   await expect(runningRow).not.toBeVisible();
   await page.reload();
   await expect(runningRow).not.toBeVisible();
-  await page.getByRole("button", { name: "设置", exact: true }).click();
+  await openSettings(page);
   await page
     .getByRole("navigation", { name: "设置分类" })
     .getByRole("button", { name: "常规", exact: true })
@@ -3788,7 +3786,7 @@ test("Agent sidebar supports single-row steady actions, whole-row toggle, steady
   expect((await toggle.boundingBox())!.x).toBeCloseTo(toggleBoxBefore.x, 1);
 
   // Switch preference to two-line layout (方案 D) in Settings and verify persistence.
-  await page.getByRole("button", { name: "设置", exact: true }).click();
+  await openSettings(page);
   await page
     .getByRole("navigation", { name: "设置分类" })
     .getByRole("button", { name: "常规", exact: true })
@@ -4289,7 +4287,7 @@ test("Agents sidebar Topic list defaults to growing downward and supports newest
     ]);
 
   // Settings reflects the preference and switching back to "按创建顺序" restores downward growth.
-  await page.getByRole("button", { name: "设置", exact: true }).click();
+  await openSettings(page);
   await page
     .getByRole("navigation", { name: "设置分类" })
     .getByRole("button", { name: "常规", exact: true })
@@ -4702,7 +4700,7 @@ test("Agent menu clears only read activity and can archive after a sidebar pause
   await expect(agent).toHaveCount(0);
 
   // Archived Agents are recovered or inspected from Settings -> Archived Agents.
-  await page.getByRole("button", { name: "设置", exact: true }).click();
+  await openSettings(page);
   const settings = page.locator(".settings-page");
   await settings
     .getByRole("button", { name: /已归档 Agent/ })
@@ -4720,7 +4718,7 @@ test("Agent menu clears only read activity and can archive after a sidebar pause
       .getByRole("button", { name: "添加附件、命令或引用" }),
   ).toBeDisabled();
 
-  await page.getByRole("button", { name: "设置", exact: true }).click();
+  await openSettings(page);
   await archivedRow
     .getByRole("button", { name: "恢复 Agent", exact: true })
     .click();
@@ -5555,7 +5553,7 @@ test("running sends default to Steer and honor the saved action and shortcut", a
   await expect(queue).toContainText("queued by the other button");
 
   const navigation = page.getByRole("navigation", { name: "主导航" });
-  await navigation.getByRole("button", { name: "设置", exact: true }).click();
+  await openSettings(page);
   const followUp = page.getByRole("radiogroup", {
     name: "运行中发送",
     exact: true,
@@ -6915,7 +6913,7 @@ test("disabling automatic Topic opening persists and keeps the current Topic", a
 }) => {
   await createAgent(page, "话题打开偏好");
   const navigation = page.getByRole("navigation", { name: "主导航" });
-  await navigation.getByRole("button", { name: "设置", exact: true }).click();
+  await openSettings(page);
   const preference = page.getByRole("switch", { name: "创建后打开新话题" });
   await expect(preference).toBeChecked();
   await preference.press("Space");
@@ -8346,7 +8344,7 @@ test("language switches live, preserves drafts and tab overflow stays usable", a
   await expect(
     page.getByRole("button", { name: "话题", exact: true }),
   ).toHaveText("对话");
-  await page.getByRole("button", { name: "设置", exact: true }).click();
+  await openSettings(page);
   await expect(page.getByRole("dialog")).not.toBeVisible();
   const settingsNav = page.getByRole("navigation", { name: "设置分类" });
   await expect(settingsNav).toBeVisible();
@@ -8370,8 +8368,8 @@ test("language switches live, preserves drafts and tab overflow stays usable", a
     zhNav.getByRole("button", { name: "技能", exact: true }),
   ).toBeVisible();
   await expect(
-    zhNav.getByRole("button", { name: "设置", exact: true }),
-  ).toHaveAttribute("aria-current", "page");
+    zhNav.locator(".navigation-account-trigger"),
+  ).toHaveClass(/\bactive\b/);
   await page
     .getByRole("radiogroup", { name: "语言", exact: true })
     .getByRole("radio", { name: "English", exact: true })
@@ -12779,13 +12777,13 @@ test("per-pane tab limit applies independently per Agent and pane and evicts ear
   const { scope } = context();
 
   // Default per-pane tab limit is 5, and clearing it to unlimited persists across reload.
-  await page.getByRole("button", { name: "设置", exact: true }).click();
+  await openSettings(page);
   const initialLimitInput = page.getByLabel("单分栏标签页上限", { exact: true });
   await expect(initialLimitInput).toHaveValue("5");
   await initialLimitInput.fill("");
   await initialLimitInput.press("Enter");
   await page.reload();
-  await page.getByRole("button", { name: "设置", exact: true }).click();
+  await openSettings(page);
   await expect(initialLimitInput).toHaveValue("");
   await page.getByRole("button", { name: "智能体", exact: true }).click();
 
@@ -12841,7 +12839,7 @@ test("per-pane tab limit applies independently per Agent and pane and evicts ear
   const sideStrip = page.locator('.tab-strip[data-pane="side"]');
 
   // Set per-pane tab limit to 2 in Settings.
-  await page.getByRole("button", { name: "设置", exact: true }).click();
+  await openSettings(page);
   const limitInput = page.getByLabel("单分栏标签页上限", { exact: true });
   await limitInput.fill("2");
   await limitInput.press("Enter");
@@ -13167,7 +13165,7 @@ test("Sidebar two-phase auto-clear warns before clearing, protects active contex
     page.getByRole("menuitem", { name, exact: true });
 
   // Phase A: default OFF and dynamic lead-time option clamping in Settings.
-  await page.getByRole("button", { name: "设置", exact: true }).click();
+  await openSettings(page);
   const autoClearGroup = settings.getByRole("radiogroup", {
     name: "自动清理已读会话",
     exact: true,
@@ -13299,7 +13297,7 @@ test("Sidebar two-phase auto-clear warns before clearing, protects active contex
   }
 
   // Phase C: enable 3-day auto-clear (with 1-day pre-clear hint) and verify Undo + Stage 1 + guardrails.
-  await page.getByRole("button", { name: "设置", exact: true }).click();
+  await openSettings(page);
   await autoClearGroup.getByRole("radio", { name: "3 天", exact: true }).click();
   await expect(
     noticeGroup.getByRole("radio", { name: "提前 1 天", exact: true }),
@@ -13360,7 +13358,7 @@ test("Sidebar two-phase auto-clear warns before clearing, protects active contex
   await expect(warnTopic.row).not.toHaveAttribute("data-auto-clear-warning");
 
   // Trigger Stage 2 again for dueTopic and verify Toast "查看" jumps to Cleared Lens.
-  await page.getByRole("button", { name: "设置", exact: true }).click();
+  await openSettings(page);
   await autoClearGroup.getByRole("radio", { name: "关闭", exact: true }).click();
   await page.evaluate((id) => {
     const saved = JSON.parse(
@@ -13370,7 +13368,7 @@ test("Sidebar two-phase auto-clear warns before clearing, protects active contex
     localStorage.setItem("lever:recent-conversations", JSON.stringify(saved));
   }, dueTopic.id);
   await page.reload();
-  await page.getByRole("button", { name: "设置", exact: true }).click();
+  await openSettings(page);
   await autoClearGroup.getByRole("radio", { name: "3 天", exact: true }).click();
 
   const secondToast = page

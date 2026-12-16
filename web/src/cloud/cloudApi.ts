@@ -151,6 +151,7 @@ export interface CloudOAuthExchangeResponse {
 export interface CloudConnectTicket {
   ticket: string;
   expiresAt: string;
+  reusable?: boolean;
   relay: {
     id: string;
     region: string;
@@ -178,6 +179,8 @@ export function normalizeOrigin(raw: string): string {
   return raw.trim().replace(/\/+$/, "");
 }
 
+const DEFAULT_CLOUD_FETCH_TIMEOUT_MS = 15_000;
+
 async function cloudFetch<T>(
   baseUrl: string,
   method: string,
@@ -188,6 +191,7 @@ async function cloudFetch<T>(
     body?: unknown;
     extraHeaders?: Record<string, string>;
     signal?: AbortSignal;
+    timeoutMs?: number;
   } = {},
 ): Promise<T> {
   const url = `${normalizeOrigin(baseUrl)}${path}`;
@@ -213,13 +217,46 @@ async function cloudFetch<T>(
     headers["X-Lever-Signature"] = b64urlEncode(sig);
   }
 
-  const resp = await fetch(url, {
-    method,
-    headers,
-    body: opts.body !== undefined ? rawBodyStr : undefined,
-    signal: opts.signal,
-  });
-  const text = await resp.text();
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_CLOUD_FETCH_TIMEOUT_MS;
+  const controller = new AbortController();
+  const onCallerAbort = () => controller.abort(opts.signal?.reason);
+  if (opts.signal) {
+    if (opts.signal.aborted) {
+      controller.abort(opts.signal.reason);
+    } else {
+      opts.signal.addEventListener("abort", onCallerAbort, { once: true });
+    }
+  }
+  const timer =
+    timeoutMs > 0
+      ? setTimeout(() => {
+          controller.abort(new DOMException("Cloud request timed out", "TimeoutError"));
+        }, timeoutMs)
+      : null;
+
+  let resp: Response;
+  let text: string;
+  try {
+    resp = await fetch(url, {
+      method,
+      headers,
+      body: opts.body !== undefined ? rawBodyStr : undefined,
+      signal: controller.signal,
+    });
+    text = await resp.text();
+  } catch (err) {
+    if (
+      timer !== null &&
+      controller.signal.aborted &&
+      !opts.signal?.aborted
+    ) {
+      throw new Error("云端请求超时，请检查网络连接");
+    }
+    throw err;
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+    opts.signal?.removeEventListener("abort", onCallerAbort);
+  }
   if (!resp.ok) {
     let msg = text;
     let code: string | undefined;

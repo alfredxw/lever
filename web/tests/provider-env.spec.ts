@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import { openSettings } from "./openSettings";
 import { readFileSync } from "node:fs";
 
 test("Settings configures per-provider execution environment variables with paste, validation, and persistence", async ({
@@ -14,7 +15,7 @@ test("Settings configures per-provider execution environment variables with past
 
   const nav = page.getByRole("navigation", { name: "主导航" });
   await expect(nav).toBeVisible();
-  await nav.getByRole("button", { name: "设置", exact: true }).click();
+  await openSettings(page);
   await page.getByRole("button", { name: "运行时", exact: true }).click();
 
   // Select Antigravity and add an environment variable via inputs.
@@ -80,7 +81,7 @@ test("Settings configures per-provider execution environment variables with past
 
   // Reload and verify all 3 variables are rendered back from the backend.
   await page.reload();
-  await nav.getByRole("button", { name: "设置", exact: true }).click();
+  await openSettings(page);
   await page.getByRole("button", { name: "运行时", exact: true }).click();
   await page
     .getByRole("navigation", { name: "我的连接" })

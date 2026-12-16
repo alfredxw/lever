@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { Cloud } from "lucide-react";
+import { ChevronsUpDown, User } from "lucide-react";
 import {
   Popover,
   PopoverContent,
@@ -13,23 +13,15 @@ export interface NavigationSplitFooterProps {
   label: string;
   initial: string;
   avatar?: ReactNode;
-  plan?: string;
   sublabel?: string;
+  active?: boolean;
+  alert?: boolean;
+  alertLabel?: string;
   accountTitle: string;
   accountAriaLabel: string;
   popoverOpen: boolean;
   onPopoverOpenChange: (open: boolean) => void;
   popoverContent: ReactNode;
-  settings: {
-    active: boolean;
-    alert?: boolean;
-    alertLabel?: string;
-    label: string;
-    title: string;
-    ariaKeyShortcuts?: string;
-    icon: ReactNode;
-    onClick: () => void;
-  };
 }
 
 export function NavigationSplitFooter({
@@ -37,14 +29,15 @@ export function NavigationSplitFooter({
   label,
   initial,
   avatar,
-  plan,
   sublabel,
+  active = false,
+  alert = false,
+  alertLabel,
   accountTitle,
   accountAriaLabel,
   popoverOpen,
   onPopoverOpenChange,
   popoverContent,
-  settings,
 }: NavigationSplitFooterProps) {
   const signedOut = visualState === "signed-out";
 
@@ -57,17 +50,19 @@ export function NavigationSplitFooter({
             className={cn(
               "navigation-account-trigger",
               signedOut && "is-signed-out",
+              active && "active",
             )}
             title={accountTitle}
             aria-label={accountAriaLabel}
             aria-haspopup="dialog"
+            data-alert={alert ? "true" : undefined}
           >
             {signedOut ? (
               <span
                 className="cloud-nav-avatar is-signed-out"
                 aria-hidden="true"
               >
-                <Cloud className="size-[11px]" strokeWidth={2.1} />
+                <User className="size-[12px]" strokeWidth={2} />
               </span>
             ) : avatar ? (
               avatar
@@ -81,14 +76,7 @@ export function NavigationSplitFooter({
               </span>
             )}
             <span className="navigation-account-meta">
-              <span className="navigation-account-name-row">
-                <span className="navigation-account-name">{label}</span>
-                {!signedOut && plan && (
-                  <span className="navigation-account-plan">
-                    {plan.toUpperCase()}
-                  </span>
-                )}
-              </span>
+              <span className="navigation-account-name">{label}</span>
               {sublabel && (
                 <span
                   className="navigation-account-sub"
@@ -98,6 +86,26 @@ export function NavigationSplitFooter({
                 </span>
               )}
             </span>
+            <span className="navigation-account-trailing">
+              {alert && (
+                <span
+                  className="navigation-account-alert-dot"
+                  aria-label={alertLabel}
+                  title={alertLabel}
+                />
+              )}
+              <ChevronsUpDown
+                className="navigation-account-chevron size-[13px]"
+                aria-hidden="true"
+              />
+            </span>
+            {alert && (
+              <span
+                className="navigation-account-rail-dot"
+                aria-label={alertLabel}
+                title={alertLabel}
+              />
+            )}
           </button>
         </PopoverTrigger>
         <PopoverContent
@@ -109,27 +117,6 @@ export function NavigationSplitFooter({
           {popoverContent}
         </PopoverContent>
       </Popover>
-
-      <button
-        type="button"
-        className={cn(
-          "navigation-settings-compact",
-          settings.active && "active",
-        )}
-        aria-label={settings.label}
-        aria-keyshortcuts={settings.ariaKeyShortcuts}
-        title={settings.title}
-        aria-current={settings.active ? "page" : undefined}
-        onClick={settings.onClick}
-      >
-        {settings.icon}
-        {settings.alert && (
-          <span
-            className="navigation-item-dot"
-            aria-label={settings.alertLabel}
-          />
-        )}
-      </button>
     </div>
   );
 }

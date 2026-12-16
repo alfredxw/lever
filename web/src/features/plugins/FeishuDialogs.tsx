@@ -403,8 +403,7 @@ export function FeishuAddBotDialog({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <ToggleGroup
               type="single"
-              variant="outline"
-              spacing={1}
+              variant="segmented"
               value={mode}
               disabled={manualBusy}
               onValueChange={(v) => {
@@ -422,8 +421,8 @@ export function FeishuAddBotDialog({
             {mode === "manual" && (
               <ToggleGroup
                 type="single"
-                variant="outline"
-                spacing={1}
+                variant="segmented"
+                aria-label={t("channels.platform")}
                 value={brand}
                 disabled={manualBusy}
                 onValueChange={(v) => {
@@ -629,10 +628,9 @@ export function FeishuAddBotDialog({
                     </span>
                     <ToggleGroup
                       type="single"
-                      variant="outline"
+                      variant="segmented"
                       size="sm"
-                      spacing={1}
-                      className="flex-wrap"
+                      aria-label={t("channels.bot.dmAccess")}
                       value={config.dmAccess}
                       disabled={manualBusy}
                       onValueChange={(v) => {
@@ -680,9 +678,9 @@ export function FeishuAddBotDialog({
                     </span>
                     <ToggleGroup
                       type="single"
-                      variant="outline"
+                      variant="segmented"
                       size="sm"
-                      spacing={1}
+                      aria-label={t("channels.bot.dmMode")}
                       value={config.dmMode}
                       disabled={manualBusy}
                       onValueChange={(v) => {
@@ -709,9 +707,9 @@ export function FeishuAddBotDialog({
                     </span>
                     <ToggleGroup
                       type="single"
-                      variant="outline"
+                      variant="segmented"
                       size="sm"
-                      spacing={1}
+                      aria-label={t("channels.bot.replyStyle")}
                       value={config.replyStyle}
                       disabled={manualBusy}
                       onValueChange={(v) => {
@@ -768,9 +766,9 @@ export function FeishuAddBotDialog({
                           </span>
                           <ToggleGroup
                             type="single"
-                            variant="outline"
+                            variant="segmented"
                             size="sm"
-                            spacing={1}
+                            aria-label={t("channels.bot.groupAccess")}
                             value={config.groupAccess}
                             disabled={manualBusy}
                             onValueChange={(v) => {
@@ -796,9 +794,9 @@ export function FeishuAddBotDialog({
                           </span>
                           <ToggleGroup
                             type="single"
-                            variant="outline"
+                            variant="segmented"
                             size="sm"
-                            spacing={1}
+                            aria-label={t("channels.bot.groupSessionMode")}
                             value={config.groupSessionMode}
                             disabled={manualBusy}
                             onValueChange={(v) => {
@@ -827,10 +825,9 @@ export function FeishuAddBotDialog({
                           </span>
                           <ToggleGroup
                             type="single"
-                            variant="outline"
+                            variant="segmented"
                             size="sm"
-                            spacing={1}
-                            className="flex-wrap"
+                            aria-label={t("channels.bot.groupMention")}
                             value={config.groupMention}
                             disabled={manualBusy}
                             onValueChange={(v) => {
@@ -871,9 +868,9 @@ export function FeishuAddBotDialog({
                           </span>
                           <ToggleGroup
                             type="single"
-                            variant="outline"
+                            variant="segmented"
                             size="sm"
-                            spacing={1}
+                            aria-label={t("channels.bot.groupReplyTarget")}
                             value={config.groupReplyTarget}
                             disabled={manualBusy}
                             onValueChange={(v) => {
@@ -1079,10 +1076,9 @@ export function FeishuGroupRuleDialog({
               <FieldLabel>{t("channels.bot.ruleSessionMode")}</FieldLabel>
               <ToggleGroup
                 type="single"
-                variant="outline"
+                variant="segmented"
                 size="sm"
-                spacing={1}
-                className="flex-wrap"
+                aria-label={t("channels.bot.ruleSessionMode")}
                 value={draft.sessionMode || "inherit"}
                 onValueChange={(v) => {
                   if (!v) return;
@@ -1142,10 +1138,9 @@ export function FeishuGroupRuleDialog({
                       </span>
                       <ToggleGroup
                         type="single"
-                        variant="outline"
+                        variant="segmented"
                         size="sm"
-                        spacing={1}
-                        className="flex-wrap"
+                        aria-label={t("channels.bot.ruleIdleReset")}
                         value={
                           draft.idleResetHours === undefined
                             ? "inherit"
@@ -1189,9 +1184,9 @@ export function FeishuGroupRuleDialog({
               </FieldLabel>
               <ToggleGroup
                 type="single"
-                variant="outline"
+                variant="segmented"
                 size="sm"
-                spacing={1}
+                aria-label={t("channels.bot.rulePrompt")}
                 value={draft.promptMode || "append"}
                 onValueChange={(v) => {
                   if (v === "append" || v === "replace") {
@@ -1235,9 +1230,9 @@ export function FeishuGroupRuleDialog({
                   </span>
                   <ToggleGroup
                     type="single"
-                    variant="outline"
+                    variant="segmented"
                     size="sm"
-                    spacing={1}
+                    aria-label={t("channels.bot.ruleGroupModel")}
                     value={draft.selection ? "override" : "inherit"}
                     onValueChange={(v) => {
                       if (!v) return;
@@ -1250,10 +1245,18 @@ export function FeishuGroupRuleDialog({
                       }));
                     }}
                   >
-                    <ToggleGroupItem value="inherit">
-                      {t("channels.bot.ruleFollowDefaultModel", {
+                    <ToggleGroupItem
+                      value="inherit"
+                      className="shrink overflow-hidden"
+                      title={t("channels.bot.ruleFollowDefaultModel", {
                         model: inheritedModelLabel,
                       })}
+                    >
+                      <span className="truncate">
+                        {t("channels.bot.ruleFollowDefaultModel", {
+                          model: inheritedModelLabel,
+                        })}
+                      </span>
                     </ToggleGroupItem>
                     <ToggleGroupItem value="override">
                       {t("channels.bot.modelOverride")}
@@ -1296,10 +1299,9 @@ export function FeishuGroupRuleDialog({
                   </span>
                   <ToggleGroup
                     type="single"
-                    variant="outline"
+                    variant="segmented"
                     size="sm"
-                    spacing={1}
-                    className="flex-wrap"
+                    aria-label={t("channels.bot.groupMention")}
                     value={draft.groupMention || "inherit"}
                     onValueChange={(v) => {
                       if (!v) return;
@@ -1331,10 +1333,9 @@ export function FeishuGroupRuleDialog({
                   </span>
                   <ToggleGroup
                     type="single"
-                    variant="outline"
+                    variant="segmented"
                     size="sm"
-                    spacing={1}
-                    className="flex-wrap"
+                    aria-label={t("channels.bot.ruleHistoryLimit")}
                     value={
                       draft.historyLimit === undefined
                         ? "inherit"
@@ -1373,10 +1374,9 @@ export function FeishuGroupRuleDialog({
                   </span>
                   <ToggleGroup
                     type="single"
-                    variant="outline"
+                    variant="segmented"
                     size="sm"
-                    spacing={1}
-                    className="flex-wrap"
+                    aria-label={t("channels.bot.groupReplyTarget")}
                     value={draft.groupReplyTarget || "inherit"}
                     onValueChange={(v) => {
                       if (!v) return;
@@ -1410,6 +1410,7 @@ export function FeishuGroupRuleDialog({
                     type="single"
                     variant="segmented"
                     size="sm"
+                    aria-label={t("channels.bot.replyStyle")}
                     value={draft.replyStyle || "inherit"}
                     onValueChange={(v) => {
                       if (!v) return;
@@ -1441,6 +1442,7 @@ export function FeishuGroupRuleDialog({
                     type="single"
                     variant="segmented"
                     size="sm"
+                    aria-label={t("channels.bot.showThinking")}
                     value={
                       draft.showThinking === undefined
                         ? "inherit"

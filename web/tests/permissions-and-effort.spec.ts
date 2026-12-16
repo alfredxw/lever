@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { openSettings } from "./openSettings";
 import { delimiter, join } from "node:path";
 import { expect, test } from "@playwright/test";
 import type { Agent, Catalog } from "../src/api/types.gen";
@@ -180,7 +181,7 @@ test("first launch offers Auto vs YOLO, applies across runtimes, and can be adju
     await page.keyboard.press("Escape");
 
     // Settings -> General shows YOLO and lets the user switch to Auto.
-    await page.getByRole("button", { name: "设置", exact: true }).click();
+    await openSettings(page);
     const settingsPerm = page.getByRole("radiogroup", {
       name: "默认权限模式",
     });

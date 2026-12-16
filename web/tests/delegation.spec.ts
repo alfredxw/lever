@@ -1,6 +1,7 @@
 import { test, expect } from "@playwright/test";
 import { readFileSync } from "node:fs";
 import type { Agent, DelegationSettings } from "../src/api/types.gen";
+import { openSettings } from "./openSettings";
 
 function context() {
   return JSON.parse(
@@ -135,7 +136,7 @@ test("Agent delegation policy defaults to off, supports global default and per-A
     ).toHaveCount(0);
 
     // 4. Global setting: 新建 Agent 默认委派协作 -> 全部 Agent（含新增）applies to unconfigured Agents.
-    await page.getByRole("button", { name: "设置", exact: true }).click();
+    await openSettings(page);
     const globalPolicy = page.getByRole("radiogroup", {
       name: "新建 Agent 默认委派协作",
     });
@@ -215,7 +216,7 @@ test("Delegation defaults to quiet sidebar and unified Topic chat, and supports 
 
     // 1. Verify settings UI defaults (静默 + 统一对话) and 3-tier controls.
     await page.reload();
-    await page.getByRole("button", { name: "设置", exact: true }).click();
+    await openSettings(page);
     const visibilityGroup = page.getByRole("radiogroup", {
       name: "委派会话侧栏显示",
     });
@@ -290,7 +291,7 @@ test("Delegation defaults to quiet sidebar and unified Topic chat, and supports 
 
     // 3. Switch visibility to 仅运行中 (running) and chatMode to 按发起方 (bySender),
     //    verify active delegation appears in sidebar while running and vanishes cleanly after completion.
-    await page.getByRole("button", { name: "设置", exact: true }).click();
+    await openSettings(page);
     const savedVis = page.waitForResponse(
       (resp) =>
         resp.url().endsWith("/api/settings/delegation") &&
