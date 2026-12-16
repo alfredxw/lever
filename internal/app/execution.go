@@ -61,6 +61,7 @@ type execution struct {
 	requests           map[string]chan model.Answer
 	setPermission      func(context.Context, string) error
 	finishWaiting      func() error
+	modelQueueUntil     time.Time
 	permissionChange   chan struct{}
 	token              string
 	contextToken       string
@@ -311,6 +312,27 @@ func (e *execution) SetIdleExempt(exempt bool) {
 func (e *execution) SetFinishWaiting(fn func() error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+// ACP reports position changes, not periodic heartbeats. Allow a stationary
+// queue 45 minutes, then resume the usual 15-minute silence check.
+const modelQueueGrace = 45 * time.Minute
+
+func (e *execution) SetModelQueue(position *int) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.finished || e.run.Status == "cancelling" {
+		return
+	}
+	now := time.Now()
+	if position != nil {
+		e.modelQueueUntil = now.Add(modelQueueGrace)
+	}
+	e.guardrail.noteActivity(now)
+	if !reflect.DeepEqual(e.run.ModelQueuePosition, position) {
+		e.run.ModelQueuePosition = position
+		e.dirty = true
+	}
+}
+
 	e.finishWaiting = fn
 	enabled := fn != nil
 	if e.run.CanFinishWaiting != enabled {
@@ -325,7 +347,14 @@ func (e *execution) HasPendingRequest() bool {
 	return len(e.requests) > 0
 }
 
-func (e *execution) guardrailPausedLocked() bool {
+func (e *execution) guardrailPausedLocked(now time.Time) bool {
+	if e.run.ModelQueuePosition != nil {
+		if now.Before(e.modelQueueUntil) {
+			return true
+		}
+		e.run.ModelQueuePosition = nil
+		e.dirty = true
+	}
 	if (e.run.Status != "running" && e.run.Status != "starting") || len(e.requests) > 0 {
 		return true
 	}
@@ -514,7 +543,7 @@ func (e *execution) pollItems(now time.Time) error {
 	var runSnap model.Run
 
 	e.mu.Lock()
-	if tripped := e.guardrail.tick(now, e.guardrailPausedLocked()); tripped != nil {
+	if tripped := e.guardrail.tick(now, e.guardrailPausedLocked(now)); tripped != nil {
 		e.tripGuardrailLocked(tripped)
 	}
 	if !e.dirty && !e.itemsChanged {
@@ -932,6 +961,7 @@ func finalizeRunItems(run *model.Run) {
 				run.Items[i].Status = run.Status
 			}
 		}
+	run.ModelQueuePosition = nil
 	}
 }
 
@@ -995,6 +1025,7 @@ func (e *execution) finalizeOutcome(err error) {
 		e.run.Status, e.run.FinishedAt = "paused", ""
 		e.run.ResumeAfterShutdown = e.suspendForRestart
 		err = nil
+	e.run.ModelQueuePosition = nil
 	case e.suspendForRestart && (e.ctx.Err() != nil || errors.Is(err, context.Canceled) || (pauseRequested && errors.Is(err, provider.ErrUnconfirmed))):
 		e.run.Status = "interrupted"
 		e.run.ResumeAfterShutdown = true

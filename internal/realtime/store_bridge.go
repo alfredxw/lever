@@ -192,6 +192,7 @@ func overviewSignal(e model.Event) model.Event {
 	if e.Run != nil && !e.Run.Superseded {
 		out.RunStatus = e.Run.Status
 		out.RunWaiting = len(e.Run.WaitingOn) > 0
+		out.RunModelQueuePosition = e.Run.ModelQueuePosition
 		out.RunCanPause = e.Run.CanPause
 	}
 	return out

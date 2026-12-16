@@ -22,6 +22,7 @@ type recordingSink struct {
 	titles        []string
 	runtime       model.SessionRuntime
 	finishWaiting func() error
+	queuePosition *int
 }
 
 func newRecordingSink() *recordingSink {
@@ -60,6 +61,7 @@ func (s *recordingSink) getFinishWaiting() func() error {
 	return s.finishWaiting
 }
 func (s *recordingSink) SetSteerState(SteerState) error                              { return nil }
+func (s *recordingSink) SetModelQueue(position *int)    { s.queuePosition = position }
 func (s *recordingSink) SetIdleExempt(bool)                                          {}
 func (s *recordingSink) NextSteer() (*Input, error)                                  { return nil, nil }
 func (s *recordingSink) Steered(string, error) error                                 { return nil }
@@ -594,4 +596,39 @@ func TestACPAntigravityImageGeneratorSubagent(t *testing.T) {
 	if !strings.Contains(final.Text, "![](<"+childOut+">)") {
 		t.Fatalf("parent reply missing projected subagent image: %q", final.Text)
 	}
+}
+
+func TestTraeModelQueue(t *testing.T) {
+	sink := newRecordingSink()
+	c := &acpRuntime{session: "s", active: true, sink: sink, items: map[string]model.Item{},
+		provider: model.Provider{Type: "acp", Command: "traex", Args: []string{"acp", "serve"}}}
+	update := func(session, payload string, want int) {
+		t.Helper()
+		raw := json.RawMessage(`{"sessionId":"` + session + `","update":` + payload + `}`)
+		if _, err := c.handle(context.Background(), "session/update", raw); err != nil {
+			t.Fatal(err)
+		}
+		got := -1
+		if sink.queuePosition != nil {
+			got = *sink.queuePosition
+		}
+		if got != want {
+			t.Fatalf("%s: queue position %d, want %d", payload, got, want)
+		}
+	}
+	queued := `{"sessionUpdate":"session_info_update","_meta":{"trae":{"queueStatus":{"state":"queued","position":null}}}}`
+	waiting := `{"sessionUpdate":"session_info_update","_meta":{"trae":{"queueStatus":{"state":"waiting","position":706}}}}`
+	ready := `{"sessionUpdate":"session_info_update","_meta":{"trae":{"queueStatus":{"state":"ready"}}}}`
+	update("other", waiting, -1)
+	c.provider.Command = "other"
+	update("s", waiting, -1)
+	c.provider.Command = "traex"
+	update("s", queued, 0)
+	update("s", waiting, 706)
+	update("other", ready, 706)
+	update("s", ready, -1)
+	update("s", waiting, 706)
+	update("s", `{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"OK"}}`, -1)
+	c.active = false
+	update("s", waiting, -1)
 }

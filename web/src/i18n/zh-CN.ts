@@ -4279,6 +4279,8 @@ export const zhCN: Record<keyof typeof enUS, string> = {
   "chat.questionDescription": "需要你的回答才能继续。",
   "chat.conversation": "对话记录",
   "chat.copied": "已复制",
+  "chat.modelQueued": "模型排队中",
+  "chat.modelQueuePosition": "模型排队中 · 第 {{position}} 位",
   "chat.thinking": "正在思考",
   "chat.thought": "思考过程",
   "chat.confirmStopped": "我已确认外部运行时停止执行",

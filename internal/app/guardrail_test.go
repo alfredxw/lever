@@ -392,3 +392,35 @@ func TestGuardrailFinalizeOutcomePrecedence(t *testing.T) {
 	}
 	e7.cancel()
 }
+
+func TestGuardrailModelQueue(t *testing.T) {
+	e := &execution{run: model.Run{Status: "running"}, guardrail: newRunGuardrail(true, testGuardrailCfg(), time.Now())}
+	position := 706
+	e.SetModelQueue(&position)
+	start := e.guardrail.lastProgressAt
+	if !e.dirty || e.run.ModelQueuePosition == nil {
+		t.Fatal("missing queue snapshot")
+	}
+	e.dirty = false
+	e.SetModelQueue(&position)
+	if e.dirty {
+		t.Fatal("duplicate queue update wrote a snapshot")
+	}
+	for i := time.Second; i <= time.Hour+time.Second; i += time.Second {
+		now := start.Add(i)
+		if hit := e.guardrail.tick(now, e.guardrailPausedLocked(now)); hit != nil {
+			if i < time.Hour-time.Second || hit.Kind != "stall" {
+				t.Fatalf("premature stop at %v: %+v", i, hit)
+			}
+			break
+		}
+	}
+	if e.guardrail.tripped == nil || e.run.ModelQueuePosition != nil {
+		t.Fatal("stale queue kept the run alive")
+	}
+	e.SetModelQueue(&position)
+	e.SetModelQueue(nil)
+	if e.guardrailPausedLocked(time.Now()) || e.run.ModelQueuePosition != nil {
+		t.Fatal("queue did not clear")
+	}
+}

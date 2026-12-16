@@ -37,6 +37,7 @@ type acpRuntime struct {
 	cwd           string
 	antigravity        bool
 	session            acp.SessionId
+	modelQueued            bool
 	active             bool
 	prompted           bool
 	modeTouched        bool
@@ -630,6 +631,10 @@ func runACP(ctx context.Context, in Input, sink Sink) (err error) {
 	}
 	cwd := workspace.CWD(in.Session.Scope)
 	if isTraeCLI(in.Provider) {
+		// Connections created by the original plugin retain its old manifest arguments.
+		if slices.Equal(in.Provider.Args, []string{"acp", "serve"}) {
+			in.Provider.Args = []string{"acp", "serve", "-c", "features.headless_queue_status=true"}
+		}
 		in.Provider.Args = traeSkillArguments(in.Provider.Args, in.Skills)
 	}
 	stateDir, _ := ctx.Value(stateDirKey{}).(string)
@@ -1072,6 +1077,7 @@ func (c *acpRuntime) prompt(ctx context.Context, prompt []acp.ContentBlock, outc
 		c.err = c.projectGeneratedImages()
 	}
 	outputErr := c.err
+	c.setModelQueue(nil)
 	c.active = false
 	c.mu.Unlock()
 	if outputErr != nil {
@@ -1291,6 +1297,30 @@ func acpResource(path, name, mediaType string, caps model.ProviderCapabilities) 
 	return acp.ContentBlock{Resource: &acp.ContentBlockResource{Resource: acp.EmbeddedResourceResource{BlobResourceContents: &acp.BlobResourceContents{Uri: uri, MimeType: &mediaType, Blob: base64.StdEncoding.EncodeToString(data)}}}}, nil
 }
 
+func (c *acpRuntime) setModelQueue(position *int) {
+	if position == nil && !c.modelQueued {
+		return
+	}
+	c.modelQueued = position != nil
+	c.sink.SetModelQueue(position)
+}
+
+// Called under c.mu for the active TRAE session only. Never parse localized messages.
+func (c *acpRuntime) traeQueueStatus(meta map[string]any) {
+	trae, _ := meta["trae"].(map[string]any)
+	status, _ := trae["queueStatus"].(map[string]any)
+	switch status["state"] {
+	case "queued", "waiting":
+		position := 0
+		if n, ok := status["position"].(float64); ok && n > 0 && n <= 2147483647 && n == float64(int(n)) {
+			position = int(n)
+		}
+		c.setModelQueue(&position)
+	case "ready":
+		c.setModelQueue(nil)
+	}
+}
+
 func (c *acpRuntime) handle(ctx context.Context, method string, raw json.RawMessage) (any, *acp.RequestError) {
 	switch method {
 	case "session/request_permission":
@@ -1465,6 +1495,9 @@ func (c *acpRuntime) handle(ctx context.Context, method string, raw json.RawMess
 			return nil, nil
 		}
 		if u := update.Update.SessionInfoUpdate; u != nil {
+			if c.active && update.SessionId == c.session && isTraeCLI(c.provider) {
+				c.traeQueueStatus(u.Meta)
+			}
 			if !c.provider.UsesNativeTitles() {
 				return nil, nil
 			}
@@ -1523,6 +1556,9 @@ func (c *acpRuntime) handle(ctx context.Context, method string, raw json.RawMess
 		if c.promptStarted != nil && (u.UserMessageChunk != nil || u.AgentMessageChunk != nil || u.AgentThoughtChunk != nil || u.ToolCall != nil || u.Plan != nil) {
 			close(c.promptStarted)
 			c.promptStarted = nil
+		}
+		if c.modelQueued && (u.AgentMessageChunk != nil || u.AgentThoughtChunk != nil || u.ToolCall != nil || u.Plan != nil) {
+			c.setModelQueue(nil)
 		}
 		c.observeAntigravitySteerBoundaryLocked(update.Update)
 		if err := c.update(update.Update); err != nil {

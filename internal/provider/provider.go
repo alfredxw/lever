@@ -250,6 +250,7 @@ type Sink interface {
 	EnablePermissionChanges(func(context.Context, string) error)
 	SetFinishWaiting(func() error)
 	SetSteerState(SteerState) error
+	SetModelQueue(position *int)
 	SetIdleExempt(bool)
 	NextSteer() (*Input, error)
 	Steered(string, error) error

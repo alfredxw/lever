@@ -813,6 +813,7 @@ AND NOT (
 		}
 		for _, run := range runs {
 			run.Status = "unknown"
+			run.ModelQueuePosition = nil
 			run.CanSteer, run.SteerPending = false, false
 			for i := range run.Items {
 				if (run.Items[i].Kind == "user" || run.Items[i].Kind == "subagent") && run.Items[i].Status == "running" {

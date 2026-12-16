@@ -2700,6 +2700,7 @@ export interface Run {
   autoRetryReason?: '' | 'transient' | 'usage_limit';
   guardrail?: RunGuardrail;
   operation?: string;
+  modelQueuePosition?: number /* int */; // Zero means queued without a known position.
   delivery?: string;
   steerRunId?: string;
   afterRunIds?: string[];
@@ -3159,6 +3160,7 @@ export interface Event {
   run?: Run;
   request?: Request;
   conversation?: Conversation;
+  runModelQueuePosition?: number /* int */;
   taskReminder?: TaskReminderNotice;
   scriptDecision?: ScriptDecision;
   scriptNotification?: ScriptNotification;

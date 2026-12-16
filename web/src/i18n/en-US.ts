@@ -4456,6 +4456,8 @@ export const enUS = {
   "chat.questionDescription": "Your answer is needed to continue.",
   "chat.conversation": "Conversation",
   "chat.copied": "Copied",
+  "chat.modelQueued": "Waiting for model capacity",
+  "chat.modelQueuePosition": "Model queue · Position {{position}}",
   "chat.thinking": "Thinking",
   "chat.thought": "Thought process",
   "chat.confirmStopped": "I have confirmed the external runtime has stopped",

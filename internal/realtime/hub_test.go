@@ -456,3 +456,16 @@ func TestRouteRemoteEventRoutesProviderUsageToOverviewWithoutHistory(t *testing.
 		t.Fatalf("unexpected provider-usage routing: %+v", got[0])
 	}
 }
+
+func TestOverviewSignalModelQueue(t *testing.T) {
+	position := 706
+	run := &model.Run{Status: "running", ModelQueuePosition: &position}
+	event := model.Event{Type: "run", Run: run}
+	if got := overviewSignal(event); got.RunModelQueuePosition == nil || *got.RunModelQueuePosition != position || got.RunWaiting {
+		t.Fatalf("queue position lost or mistaken for a user request: %+v", got)
+	}
+	run.ModelQueuePosition = nil
+	if overviewSignal(event).RunModelQueuePosition != nil {
+		t.Fatal("ready run still in queue")
+	}
+}

@@ -1212,6 +1212,7 @@ type Run struct {
 	// An empty ID records a continuation whose delivery has yet to be confirmed.
 	NativeTurnID          *string             `json:"nativeTurnId,omitempty"`
 	CanPause              bool                `json:"canPause,omitempty"`
+	ModelQueuePosition    *int                `json:"modelQueuePosition,omitempty"` // Zero means queued without a known position.
 	CanFinishWaiting      bool                `json:"canFinishWaiting,omitempty"`
 	CanSteer              bool                `json:"canSteer,omitempty"`
 	SteerPending          bool                `json:"steerPending,omitempty"`
@@ -1714,6 +1715,7 @@ type Event struct {
 	RunID           string              `json:"runId,omitempty"`
 	RunStatus       string              `json:"runStatus,omitempty"`
 	RunWaiting      bool                `json:"runWaiting,omitempty"`
+	RunModelQueuePosition *int                `json:"runModelQueuePosition,omitempty"`
 	RunCanPause     bool                `json:"runCanPause,omitempty"`
 	RequestID       string              `json:"requestId,omitempty"`
 	Sequence     int64               `json:"sequence"`

@@ -5,6 +5,7 @@ import {
   FilePenLine,
   Files,
   FileText,
+  Hourglass,
   Image as ImageIcon,
   ListTodo,
   Search,
@@ -131,6 +132,7 @@ export function RunActivity({
   backgroundCommand,
   onFinishWaiting,
   finishingWaiting = false,
+  modelQueuePosition,
   thinking = false,
   detailPath,
   previewEndpoint,
@@ -144,6 +146,7 @@ export function RunActivity({
   backgroundCommand?: Item;
   onFinishWaiting?: () => void;
   finishingWaiting?: boolean;
+  modelQueuePosition?: number;
   thinking?: boolean;
   detailPath?: string;
   previewEndpoint?: string;
@@ -168,7 +171,13 @@ export function RunActivity({
   let label: string;
   let titleAttr: string | undefined;
 
-  if (state.mode === "active_tool" && state.liveTool) {
+  if (live && modelQueuePosition != null) {
+    Icon = Hourglass;
+    label =
+      modelQueuePosition > 0
+        ? t("chat.modelQueuePosition", { position: modelQueuePosition })
+        : t("chat.modelQueued");
+  } else if (state.mode === "active_tool" && state.liveTool) {
     const action = toolAction(state.liveTool);
     Icon = actionIcons[action];
     label = liveToolLabel(state.liveTool, "running", t);

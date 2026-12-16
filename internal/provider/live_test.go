@@ -116,6 +116,7 @@ func TestLiveComposer(t *testing.T) {
 }
 
 func (s *liveSink) SetSteerState(SteerState) error                              { return nil }
+func (s *liveSink) SetModelQueue(*int)                                          {}
 func (s *liveSink) SetIdleExempt(bool)                                          {}
 func (s *liveSink) NextSteer() (*Input, error)                                  { return nil, nil }
 func (s *liveSink) Steered(string, error) error                                 { return nil }
