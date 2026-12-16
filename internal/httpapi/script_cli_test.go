@@ -16,6 +16,7 @@ func TestScriptCLIAskDecisionAndNotify(t *testing.T) {
 	t.Setenv("LEVER_AGENT_URL", "")
 	t.Setenv("LEVER_EXECUTION_TOKEN", "")
 	dir := t.TempDir()
+	t.Setenv("LEVER_DATA_DIR", dir)
 	a, err := app.Open(dir)
 	if err != nil {
 		t.Fatal(err)

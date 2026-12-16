@@ -147,6 +147,17 @@ func TestAutomationSelectionOverridesAndPermissions(t *testing.T) {
 	}
 }
 
+func TestLocalCLIFixtureIsolation(t *testing.T) {
+	t.Setenv("LEVER_AGENT_URL", "http://127.0.0.1:1/agent-cli")
+	t.Setenv("LEVER_EXECUTION_TOKEN", "host-token")
+	t.Setenv("LEVER_DATA_DIR", t.TempDir())
+	f := newFixture(t)
+	if os.Getenv("LEVER_AGENT_URL") != "" || os.Getenv("LEVER_EXECUTION_TOKEN") != "" ||
+		os.Getenv("LEVER_DATA_DIR") != f.a.Store.Dir {
+		t.Fatal("local CLI must only use the fixture's data directory")
+	}
+}
+
 func TestLocalCLIFullModulesAndCommunication(t *testing.T) {
 	f := newFixture(t)
 	if err := f.s.StartLocalCLI(nil); err != nil {

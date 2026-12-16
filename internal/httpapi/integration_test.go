@@ -41,6 +41,13 @@ func TestMain(m *testing.M) {
 		}
 		return
 	}
+	// CLI subprocesses above need their supplied environment. The test runner
+	// must never inherit a host Agent's endpoint, credentials or data directory.
+	for _, key := range []string{"LEVER_AGENT_URL", "LEVER_EXECUTION_TOKEN", "LEVER_DATA_DIR"} {
+		if err := os.Unsetenv(key); err != nil {
+			panic(err)
+		}
+	}
 	bin, err := os.MkdirTemp("", "lever-runtime-fixture-")
 	if err != nil {
 		panic(err)
@@ -122,7 +129,9 @@ func openFixture(t *testing.T, open func(string) (*app.App, error)) *fixture {
 	// Prevent tests run inside an active Lever Agent session from dialing the host Lever instance.
 	t.Setenv("LEVER_AGENT_URL", "")
 	t.Setenv("LEVER_EXECUTION_TOKEN", "")
-	a, err := open(t.TempDir())
+	dir := t.TempDir()
+	t.Setenv("LEVER_DATA_DIR", dir)
+	a, err := open(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
