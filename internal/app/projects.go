@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"maps"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -86,7 +87,7 @@ func (a *App) projectWorktreeOwner(ctx context.Context, q store.Queryer, project
 	}, nil
 }
 
-func (a *App) normalizeScopeAndSetup(scope *model.Scope, setup map[string]string) error {
+func (a *App) normalizeScopeAndSetup(scope *model.Scope, setup map[string]string, existing []model.Root) error {
 	if len(scope.Roots) == 0 {
 		return invalid("At least one scope directory is required")
 	}
@@ -98,7 +99,10 @@ func (a *App) normalizeScopeAndSetup(scope *model.Scope, setup map[string]string
 			return invalid("Scope path is required")
 		}
 		path, err := workspace.Canonical(r.Path)
-		if err != nil {
+		// A deleted directory may be retained only under its original root ID and path.
+		if errors.Is(err, os.ErrNotExist) && slices.Contains(existing, *r) {
+			path = r.Path
+		} else if err != nil {
 			return invalid(err.Error())
 		}
 		r.Path = path
@@ -167,7 +171,7 @@ func (a *App) SaveProject(ctx context.Context, project model.Project) (model.Pro
 		project.ID = ID()
 		project.CreatedAt = now()
 	}
-	if err := a.normalizeScopeAndSetup(&project.Scope, project.WorktreeSetup); err != nil {
+	if err := a.normalizeScopeAndSetup(&project.Scope, project.WorktreeSetup, nil); err != nil {
 		return project, err
 	}
 	if len(project.WorktreeSetup) == 0 {

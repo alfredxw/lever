@@ -582,7 +582,15 @@ func (a *App) saveAgentLocked(ctx context.Context, agent model.Agent, afterSave 
 		p.WorktreeSetup = cloneSetup(project.WorktreeSetup)
 		p.ChangeActions = cloneChangeActions(project.ChangeActions)
 	} else {
-		if err := a.normalizeScopeAndSetup(&p.Scope, p.WorktreeSetup); err != nil {
+		var existing []model.Root
+		if !creating {
+			current, err := store.Get[model.Agent](ctx, a.Store.DB, "SELECT data FROM agents WHERE id=?", agent.ID)
+			if err != nil {
+				return agent, err
+			}
+			existing = current.Profile.Roots
+		}
+		if err := a.normalizeScopeAndSetup(&p.Scope, p.WorktreeSetup, existing); err != nil {
 			return agent, err
 		}
 		normalizedActions, err := normalizeScopedChangeActions(p.ChangeActions)

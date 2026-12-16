@@ -141,6 +141,49 @@ func TestWorkspaceCLIManagement(t *testing.T) {
 	}
 }
 
+func TestAgentUpdateWithMissingRoot(t *testing.T) {
+	f, run := workspaceFixture(t)
+	agent := f.agent("codex")
+	root := agent.Profile.Roots[0]
+	if err := os.Remove(root.Path); err != nil {
+		t.Fatal(err)
+	}
+	create := agent
+	create.ID = ""
+	f.request("POST", "/agents", create, 400, nil)
+
+	path := "/agents/" + agent.ID
+	saved := agent
+	saved.Name = "Renamed"
+	saved.Profile.Permission = "full_access"
+	f.request("PUT", path, saved, 200, &saved)
+	if saved.Name != "Renamed" || saved.Profile.Permission != "full_access" {
+		t.Fatal("profile changes were not saved")
+	}
+	f.request("PUT", path, agent, 409, nil)
+	raw := run(0, "agent", "update", "--id", agent.ID, "--archive=true")
+	if err := json.Unmarshal([]byte(raw), &saved); err != nil || !saved.Archived ||
+		len(saved.Profile.Roots) != 1 || saved.Profile.Roots[0] != root {
+		t.Fatalf("archive must preserve the missing root: %v %s", err, raw)
+	}
+	for _, roots := range [][]model.Root{
+		nil,
+		{{ID: root.ID, Path: root.Path + "-changed"}},
+		{{ID: "new", Path: root.Path}},
+		{root, {ID: "new", Path: root.Path + "-added"}},
+	} {
+		bad := saved
+		bad.Profile.Roots = roots
+		bad.Profile.PrimaryRootID = ""
+		f.request("PUT", path, bad, 400, nil)
+	}
+	raw = run(0, "agent", "update", "--id", agent.ID, "--remove-root", root.ID, "--add-root", t.TempDir())
+	if err := json.Unmarshal([]byte(raw), &saved); err != nil || len(saved.Profile.Roots) != 1 ||
+		saved.Profile.Roots[0].ID == root.ID || saved.Profile.PrimaryRootID != saved.Profile.Roots[0].ID {
+		t.Fatalf("replace missing root: %v %s", err, raw)
+	}
+}
+
 func TestWorkspaceCLIAgentScope(t *testing.T) {
 	f, run := workspaceFixture(t)
 	agent := f.agent("pi")
