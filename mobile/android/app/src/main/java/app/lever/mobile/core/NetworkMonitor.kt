@@ -16,6 +16,7 @@ import java.net.Inet4Address
  */
 class NetworkMonitor(
     context: Context,
+    private val onInitialState: ((isConnected: Boolean, hasLan: Boolean) -> Unit)? = null,
     private val onNetworkChanged: (isConnected: Boolean, hasLan: Boolean) -> Unit,
 ) {
     private val cm = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
@@ -48,7 +49,9 @@ class NetworkMonitor(
     private fun evaluate(emitInitial: Boolean = true) {
         val active = cm.activeNetwork
         val caps = active?.let { cm.getNetworkCapabilities(it) }
-        val connected = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+        val hasInternet = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+        val isCaptivePortal = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL) == true
+        val connected = hasInternet && !isCaptivePortal
         val hasLan = caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true ||
             caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true
 
@@ -66,7 +69,11 @@ class NetworkMonitor(
         if (sig == lastSignature) return
         val wasInitialized = lastSignature != null
         lastSignature = sig
-        if (emitInitial && wasInitialized) {
+        if (!wasInitialized) {
+            onInitialState?.invoke(connected, hasLan)
+            return
+        }
+        if (emitInitial) {
             onNetworkChanged(connected, hasLan)
         }
     }

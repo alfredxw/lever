@@ -18,7 +18,7 @@ import java.io.File
 /**
  * Native SQLite WAL + FTS4 database mirroring iOS GRDB AppDatabase.swift:
  * - WAL mode enabled for concurrent multi-reader + single serialized writer queue
- * - Tables: kv, records + record_search (FTS4 unicode61), run_steps, note_docs + note_search (FTS4), outbox
+ * - Tables: kv, records + record_search (FTS4 unicode61), run_steps, note_docs + note_search (FTS4)
  * - CJK ideographic character spacing for millisecond unspaced Chinese prefix search
  */
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -116,46 +116,16 @@ class AppDatabase(context: Context) {
                 END
                 """.trimIndent(),
             )
-            db.execSQL(
-                """
-                CREATE TABLE IF NOT EXISTS outbox(
-                    id TEXT PRIMARY KEY,
-                    device_id TEXT NOT NULL,
-                    scope_key TEXT NOT NULL,
-                    kind TEXT NOT NULL,
-                    payload BLOB NOT NULL,
-                    state TEXT NOT NULL DEFAULT 'queued',
-                    enqueue_started INTEGER NOT NULL DEFAULT 0,
-                    attempts INTEGER NOT NULL DEFAULT 0,
-                    error TEXT NOT NULL DEFAULT '',
-                    created_at REAL NOT NULL,
-                    updated_at REAL NOT NULL
-                )
-                """.trimIndent(),
-            )
-            db.execSQL(
-                "CREATE INDEX IF NOT EXISTS idx_outbox_pending ON outbox(state, created_at ASC)",
-            )
         }
 
         override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
             onCreate(db)
+            if (oldVersion < 2) {
+                db.execSQL("DROP INDEX IF EXISTS idx_outbox_pending")
+                db.execSQL("DROP TABLE IF EXISTS outbox")
+            }
         }
     }
-
-    data class OutboxRow(
-        val id: String,
-        val deviceId: String,
-        val scopeKey: String,
-        val kind: String,
-        val payload: ByteArray,
-        val state: String,
-        val enqueueStarted: Boolean,
-        val attempts: Int,
-        val error: String,
-        val createdAt: Double,
-        val updatedAt: Double,
-    )
 
     data class SearchMatch(
         val scope: String,
@@ -203,102 +173,6 @@ class AppDatabase(context: Context) {
     suspend fun deleteKV(key: String) = withContext(writerDispatcher) {
         runCatching { helper.writableDatabase.delete("kv", "key = ?", arrayOf(key)) }
         Unit
-    }
-
-    // MARK: - Durable Outbox
-
-    suspend fun upsertOutbox(row: OutboxRow) = withContext(writerDispatcher) {
-        runCatching {
-            val db = helper.writableDatabase
-            db.execSQL(
-                """
-                INSERT INTO outbox(id, device_id, scope_key, kind, payload, state, enqueue_started, attempts, error, created_at, updated_at)
-                VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(id) DO UPDATE SET
-                    state = excluded.state,
-                    enqueue_started = MAX(outbox.enqueue_started, excluded.enqueue_started),
-                    attempts = excluded.attempts,
-                    error = excluded.error,
-                    updated_at = excluded.updated_at
-                """.trimIndent(),
-                arrayOf<Any>(
-                    row.id,
-                    row.deviceId,
-                    row.scopeKey,
-                    row.kind,
-                    row.payload,
-                    row.state,
-                    if (row.enqueueStarted) 1 else 0,
-                    row.attempts,
-                    row.error,
-                    row.createdAt,
-                    row.updatedAt,
-                ),
-            )
-        }.onFailure { Log.e(TAG, "upsertOutbox failed", it) }
-        Unit
-    }
-
-    suspend fun markOutboxEnqueueStarted(id: String) = withContext(writerDispatcher) {
-        runCatching {
-            val now = System.currentTimeMillis() / 1000.0
-            helper.writableDatabase.execSQL(
-                "UPDATE outbox SET enqueue_started = 1, state = 'sending', updated_at = ? WHERE id = ?",
-                arrayOf<Any>(now, id),
-            )
-        }
-        Unit
-    }
-
-    suspend fun updateOutboxState(id: String, state: String, attempts: Int, error: String) =
-        withContext(writerDispatcher) {
-            runCatching {
-                val now = System.currentTimeMillis() / 1000.0
-                helper.writableDatabase.execSQL(
-                    "UPDATE outbox SET state = ?, attempts = ?, error = ?, updated_at = ? WHERE id = ?",
-                    arrayOf<Any>(state, attempts, error, now, id),
-                )
-            }
-            Unit
-        }
-
-    suspend fun deleteOutbox(id: String) = withContext(writerDispatcher) {
-        runCatching { helper.writableDatabase.delete("outbox", "id = ?", arrayOf(id)) }
-        Unit
-    }
-
-    suspend fun loadPendingOutbox(): List<OutboxRow> = withContext(readerDispatcher) {
-        runCatching {
-            val out = mutableListOf<OutboxRow>()
-            helper.readableDatabase.rawQuery(
-                """
-                SELECT id, device_id, scope_key, kind, payload, state, enqueue_started, attempts, error, created_at, updated_at
-                FROM outbox
-                WHERE state IN ('queued', 'sending')
-                ORDER BY created_at ASC, id ASC
-                """.trimIndent(),
-                null,
-            ).use { c ->
-                while (c.moveToNext()) {
-                    out.add(
-                        OutboxRow(
-                            id = c.getString(0),
-                            deviceId = c.getString(1),
-                            scopeKey = c.getString(2),
-                            kind = c.getString(3),
-                            payload = c.getBlob(4),
-                            state = c.getString(5),
-                            enqueueStarted = c.getInt(6) != 0,
-                            attempts = c.getInt(7),
-                            error = c.getString(8) ?: "",
-                            createdAt = c.getDouble(9),
-                            updatedAt = c.getDouble(10),
-                        ),
-                    )
-                }
-            }
-            out
-        }.getOrDefault(emptyList())
     }
 
     // MARK: - Run Steps (Lazy Hydration Cache)
@@ -534,7 +408,6 @@ class AppDatabase(context: Context) {
                 db.delete("kv", null, null)
                 db.delete("run_steps", null, null)
                 db.delete("note_docs", null, null)
-                db.delete("outbox", null, null)
                 db.setTransactionSuccessful()
             } finally {
                 db.endTransaction()
@@ -548,7 +421,7 @@ class AppDatabase(context: Context) {
     companion object {
         private const val TAG = "LeverAppDatabase"
         private const val DB_NAME = "lever_mobile_v2.sqlite"
-        private const val DB_VERSION = 1
+        private const val DB_VERSION = 2
 
         /** Separate CJK ideographs so unicode61 matches phrases inside unspaced Chinese text. */
         fun searchTerms(text: String): String {

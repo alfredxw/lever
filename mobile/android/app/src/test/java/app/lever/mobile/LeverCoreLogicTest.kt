@@ -308,6 +308,85 @@ class LeverCoreLogicTest {
     }
 
     @Test
+    fun treatsBackgroundOnlySessionsAsQuietUnlessPromotedByPinOrPending() {
+        val indexRecords = listOf(
+            ArchiveRecord(
+                kind = "chat",
+                id = "chat-auto",
+                agentId = "ag-1",
+                title = "Nightly Check",
+                updatedAt = "2026-12-04T00:01:00Z",
+            ),
+            ArchiveRecord(
+                kind = "session",
+                id = "sess-quiet",
+                agentId = "ag-1",
+                chatId = "chat-auto",
+                type = "topic",
+                title = "Quiet Run",
+                preview = "No action needed",
+                backgroundOnly = true,
+                unreadSequence = 2L,
+                clearedSequence = 2L,
+                replyCount = 1,
+                messageAt = "2026-12-04T00:01:00Z",
+            ),
+            ArchiveRecord(
+                kind = "session",
+                id = "sess-quiet-pinned",
+                agentId = "ag-1",
+                chatId = "chat-auto",
+                type = "main",
+                title = "Pinned Background",
+                preview = "Keep visible",
+                backgroundOnly = true,
+                pinnedAt = 1700000001L,
+                replyCount = 1,
+                messageAt = "2026-12-04T00:02:00Z",
+            ),
+        )
+        val snapshot = LeverStoreProjections.buildAgentSessionsSnapshot(
+            deviceId = "mac-1",
+            agentId = "ag-1",
+            indexRecords = indexRecords,
+            chatRecordsByChatId = emptyMap(),
+            queuedRunsByChatId = emptyMap(),
+            comparisonsByChatId = emptyMap(),
+            pendingSends = emptyList(),
+            localReadCursors = emptyMap(),
+            localClearedCursors = emptyMap(),
+            localRestoreBase = emptyMap(),
+            localPinOverrides = emptyMap(),
+            composerDrafts = emptyMap(),
+        )
+        val quietCard = snapshot.topics.first { it.id == "sess-quiet" }
+        assertTrue(quietCard.isQuiet)
+        assertFalse(quietCard.isUnread)
+        assertFalse(quietCard.isCleared)
+        assertFalse(quietCard.canClear)
+
+        val pinnedCard = snapshot.topics.first { it.id == "sess-quiet-pinned" }
+        assertFalse(pinnedCard.isQuiet)
+        assertTrue(pinnedCard.isPinned)
+        assertFalse(pinnedCard.canClear)
+
+        val drawer = LeverStoreProjections.buildAgentDrawerData(
+            deviceId = "mac-1",
+            agentId = "ag-1",
+            indexRecords = indexRecords,
+            localReadCursors = emptyMap(),
+            localClearedCursors = emptyMap(),
+            localRestoreBase = emptyMap(),
+            localPinOverrides = emptyMap(),
+            composerDrafts = emptyMap(),
+            topicSortPreference = TopicSortPreference.RECENT,
+        )
+        // Quiet session stays out of drawer active list; pinned background main session is promoted.
+        assertEquals(listOf("sess-quiet-pinned"), drawer.activeTopics.map { it.id })
+        assertTrue(drawer.clearedTopics.isEmpty())
+    }
+
+    @Test
     fun decodesAndPreservesOpeningBriefAndClearableZeroUnreadTopic() {
         val rawHistory = """
             {

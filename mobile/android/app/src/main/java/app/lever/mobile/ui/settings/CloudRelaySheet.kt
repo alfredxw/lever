@@ -73,10 +73,14 @@ fun CloudRelaySheet(
     val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
     val pendingOAuth by store.pendingOAuthCallback.collectAsState()
+    val uiState by store.state.collectAsState()
 
-    var cloudStatus by remember { mutableStateOf<CloudStatusResponse?>(null) }
-    var relayStatus by remember { mutableStateOf<RelayConfigStatus?>(null) }
+    var cloudStatus by remember { mutableStateOf<CloudStatusResponse?>(uiState.cloudStatus) }
+    var relayStatus by remember { mutableStateOf<RelayConfigStatus?>(uiState.relayConfigStatus) }
     var authProviders by remember { mutableStateOf<List<CloudAuthProviderInfo>>(emptyList()) }
+    var isLoadingInitial by remember { mutableStateOf(uiState.cloudStatus == null) }
+    var showLoginSecurityDialog by remember { mutableStateOf(false) }
+    var isLoadingSecurity by remember { mutableStateOf(false) }
     var activeOAuthProvider by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
     var bannerText by remember { mutableStateOf<String?>(null) }
@@ -189,15 +193,26 @@ fun CloudRelaySheet(
 
     suspend fun loadAll() {
         var cpForProviders = controlPlaneInput
-        runCatching { LeverBridge.request<CloudStatusResponse>("GET", "/native/cloud/status") }
+        if (cloudStatus == null) {
+            runCatching { LeverBridge.request<CloudStatusResponse>("GET", "/native/cloud/status?cached=1&scope=summary") }
+                .onSuccess { st ->
+                    cloudStatus = st
+                    store.updateCachedCloudStatus(st)
+                    if (controlPlaneInput.isBlank() && st.controlPlaneUrl.isNotBlank()) {
+                        controlPlaneInput = st.controlPlaneUrl
+                        cpForProviders = st.controlPlaneUrl
+                    }
+                }
+        }
+        runCatching { LeverBridge.request<CloudStatusResponse>("GET", "/native/cloud/status?scope=summary") }
             .onSuccess { st ->
                 cloudStatus = st
+                store.updateCachedCloudStatus(st)
                 if (controlPlaneInput.isBlank() && st.controlPlaneUrl.isNotBlank()) {
                     controlPlaneInput = st.controlPlaneUrl
                     cpForProviders = st.controlPlaneUrl
                 }
             }
-        loadProviders(cpForProviders)
         runCatching { LeverBridge.request<RelayConfigStatus>("GET", "/native/relay/config") }
             .onSuccess { rs ->
                 relayStatus = rs
@@ -209,6 +224,21 @@ fun CloudRelaySheet(
                     relayFormLoaded = true
                 }
             }
+        isLoadingInitial = false
+        if (cloudStatus?.signedIn != true) {
+            loadProviders(cpForProviders)
+        }
+    }
+
+    suspend fun loadSecurityDetails() {
+        isLoadingSecurity = true
+        runCatching { LeverBridge.request<CloudStatusResponse>("GET", "/native/cloud/status?scope=security") }
+            .onSuccess { st ->
+                cloudStatus = st
+                store.updateCachedCloudStatus(st)
+            }
+        loadProviders(controlPlaneInput)
+        isLoadingSecurity = false
     }
 
     fun triggerReauth(retry: suspend () -> Unit) {
@@ -508,6 +538,13 @@ fun CloudRelaySheet(
 
                 val st = cloudStatus
                 if (st != null && st.signedIn) {
+                    if (st.sessionExpired) {
+                        Text(
+                            text = L("云端登录态已过期，请退出后重新登录以恢复远程连接。", "Cloud session expired. Sign out and sign in again to restore remote access."),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.approvalAmber,
+                        )
+                    }
                     val resolvedName = resolveCloudDisplayName(st.displayName, st.email)
                     val hasCustomName = st.displayName.trim().isNotEmpty()
                     Row(
@@ -820,24 +857,28 @@ fun CloudRelaySheet(
                         }
                     }
 
-                    val linkedIds = st.identities
-                    val linkedSet = linkedIds.map { it.provider }.toSet()
-                    val linkable = authProviders.filter { !linkedSet.contains(it.id) }
-                    val hasEmailId = linkedSet.contains("email")
                     HorizontalDivider(color = colors.hairline, thickness = 0.5.dp)
                     Row(
-                        modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .iosPressClickable {
+                                showLoginSecurityDialog = true
+                                scope.launch { loadSecurityDetails() }
+                            }
+                            .padding(vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = L("主邮箱", "Primary Email"),
+                                text = L("登录方式与安全", "Sign-In & Security"),
                                 style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
                                 color = colors.inkPrimary,
                             )
                             Text(
-                                text = st.email.ifBlank { L("未设置", "Not set") },
+                                text = st.email.ifBlank { L("主邮箱、第三方登录与活跃会话", "Email, OAuth providers & active sessions") },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = colors.inkTertiary,
                                 maxLines = 1,
@@ -845,204 +886,11 @@ fun CloudRelaySheet(
                             )
                         }
                         Text(
-                            text = if (hasEmailId) L("更换邮箱", "Change") else L("绑定邮箱", "Link"),
+                            text = L("管理 ›", "Manage ›"),
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Medium,
-                            color = colors.inkPrimary,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(colors.surfaceInset)
-                                .iosPressClickable(enabled = !busy) { openChangeEmail() }
-                                .padding(horizontal = 10.dp, vertical = 5.dp),
-                        )
-                    }
-
-                    if (linkedIds.isNotEmpty() || linkable.isNotEmpty()) {
-                        HorizontalDivider(color = colors.hairline, thickness = 0.5.dp)
-                        Text(
-                            L("已关联登录方式", "Linked Sign-In Methods"),
-                            style = MaterialTheme.typography.labelMedium,
                             color = colors.inkSecondary,
                         )
-                        linkedIds.forEach { identity ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = cloudProviderLabel(identity.provider),
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = colors.inkPrimary,
-                                    )
-                                    if (identity.email.isNotBlank()) {
-                                        Text(
-                                            text = identity.email,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = colors.inkTertiary,
-                                        )
-                                    }
-                                }
-                                if (linkedIds.size > 1) {
-                                    Text(
-                                        text = L("解绑", "Unlink"),
-                                        fontSize = 12.sp,
-                                        color = colors.unreadRed,
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(8.dp))
-                                            .background(colors.surfaceInset)
-                                            .iosPressClickable(enabled = !busy) {
-                                                fun doUnlink() {
-                                                    scope.launch {
-                                                        busy = true; errorText = null; bannerText = null
-                                                        runCatching { LeverBridge.requestVoid("DELETE", "/native/cloud/identities/${identity.provider}") }
-                                                            .onSuccess {
-                                                                bannerText = L("已解绑 ${cloudProviderLabel(identity.provider)} 登录", "Unlinked ${cloudProviderLabel(identity.provider)}")
-                                                                loadAll()
-                                                            }
-                                                            .onFailure { err ->
-                                                                if (isReauthRequiredMessage(err.message)) {
-                                                                    triggerReauth { doUnlink() }
-                                                                } else {
-                                                                    errorText = err.message
-                                                                }
-                                                            }
-                                                        busy = false
-                                                    }
-                                                }
-                                                doUnlink()
-                                            }
-                                            .padding(horizontal = 9.dp, vertical = 5.dp),
-                                    )
-                                }
-                            }
-                        }
-                        if (linkable.isNotEmpty()) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                linkable.forEach { p ->
-                                    OutlinedButton(
-                                        enabled = !busy,
-                                        onClick = { startOAuth(p.id, "link") },
-                                        modifier = Modifier.weight(1f),
-                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
-                                    ) {
-                                        Text(
-                                            text = L("关联 ${cloudProviderLabel(p.id)}", "Link ${cloudProviderLabel(p.id)}"),
-                                            fontSize = 12.sp,
-                                            maxLines = 1,
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    if (st.sessions.isNotEmpty()) {
-                        val otherCount = st.sessions.count { !it.current }
-                        HorizontalDivider(color = colors.hairline, thickness = 0.5.dp)
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Text(
-                                L("活跃登录会话 (${st.sessions.size})", "Active Sessions (${st.sessions.size})"),
-                                style = MaterialTheme.typography.labelMedium,
-                                color = colors.inkSecondary,
-                            )
-                            if (otherCount > 0) {
-                                Text(
-                                    text = L("下线其余 $otherCount 个", "Sign out $otherCount other"),
-                                    fontSize = 12.sp,
-                                    color = colors.inkSecondary,
-                                    modifier = Modifier.iosPressClickable(enabled = !busy) {
-                                        fun doRevokeOthers() {
-                                            scope.launch {
-                                                busy = true; errorText = null; bannerText = null
-                                                runCatching { LeverBridge.requestVoid("POST", "/native/cloud/sessions/revoke-others") }
-                                                    .onSuccess {
-                                                        bannerText = L("已下线其他所有会话", "Signed out all other sessions")
-                                                        loadAll()
-                                                    }
-                                                    .onFailure { err ->
-                                                        if (isReauthRequiredMessage(err.message)) {
-                                                            triggerReauth { doRevokeOthers() }
-                                                        } else {
-                                                            errorText = err.message
-                                                        }
-                                                    }
-                                                busy = false
-                                            }
-                                        }
-                                        doRevokeOthers()
-                                    },
-                                )
-                            }
-                        }
-                        st.sessions.forEach { sess ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    val tags = buildList {
-                                        if (sess.current) add(L("当前", "Current"))
-                                        if (sess.ephemeral) add(L("7 天临时", "7-day"))
-                                    }.joinToString(" · ")
-                                    Text(
-                                        text = formatCloudSessionLabel(sess) + if (tags.isNotEmpty()) " ($tags)" else "",
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = colors.inkPrimary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    if (sess.refreshExpiresAt.isNotBlank()) {
-                                        Text(
-                                            text = L("有效期至 ${sess.refreshExpiresAt.take(10)}", "Expires ${sess.refreshExpiresAt.take(10)}"),
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = colors.inkTertiary,
-                                        )
-                                    }
-                                }
-                                if (!sess.current) {
-                                    Text(
-                                        text = L("下线", "Sign Out"),
-                                        fontSize = 12.sp,
-                                        color = colors.inkSecondary,
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(8.dp))
-                                            .background(colors.surfaceInset)
-                                            .iosPressClickable(enabled = !busy) {
-                                                fun doRevokeOne() {
-                                                    scope.launch {
-                                                        busy = true; errorText = null; bannerText = null
-                                                        runCatching { LeverBridge.requestVoid("DELETE", "/native/cloud/sessions/${sess.id}") }
-                                                            .onSuccess {
-                                                                bannerText = L("已下线该会话", "Session signed out")
-                                                                loadAll()
-                                                            }
-                                                            .onFailure { err ->
-                                                                if (isReauthRequiredMessage(err.message)) {
-                                                                    triggerReauth { doRevokeOne() }
-                                                                } else {
-                                                                    errorText = err.message
-                                                                }
-                                                            }
-                                                        busy = false
-                                                    }
-                                                }
-                                                doRevokeOne()
-                                            }
-                                            .padding(horizontal = 9.dp, vertical = 5.dp),
-                                    )
-                                }
-                            }
-                        }
                     }
 
                     HorizontalDivider(color = colors.hairline, thickness = 0.5.dp)
@@ -1055,6 +903,211 @@ fun CloudRelaySheet(
                     ) {
                         Text(L("注销 Lever Cloud 账号", "Delete Cloud Account"), color = colors.unreadRed)
                     }
+
+                    if (showLoginSecurityDialog) {
+                        val linkedIds = st.identities
+                        val linkedSet = linkedIds.map { it.provider }.toSet()
+                        val linkable = authProviders.filter { !linkedSet.contains(it.id) }
+                        val hasEmailId = linkedSet.contains("email")
+                        AlertDialog(
+                            onDismissRequest = { showLoginSecurityDialog = false },
+                            containerColor = colors.surface,
+                            title = { Text(L("登录方式与安全", "Sign-In & Security"), color = colors.inkPrimary) },
+                            text = {
+                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    if (isLoadingSecurity && linkedIds.isEmpty() && st.sessions.isEmpty()) {
+                                        Text(L("正在加载…", "Loading…"), style = MaterialTheme.typography.bodySmall, color = colors.inkTertiary)
+                                    }
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(L("主邮箱", "Primary Email"), style = MaterialTheme.typography.bodyMedium, color = colors.inkPrimary)
+                                            Text(st.email.ifBlank { L("未设置", "Not set") }, style = MaterialTheme.typography.bodySmall, color = colors.inkTertiary)
+                                        }
+                                        Text(
+                                            text = if (hasEmailId) L("更换", "Change") else L("绑定", "Link"),
+                                            fontSize = 12.sp,
+                                            color = colors.inkPrimary,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .background(colors.surfaceInset)
+                                                .iosPressClickable(enabled = !busy) {
+                                                    showLoginSecurityDialog = false
+                                                    openChangeEmail()
+                                                }
+                                                .padding(horizontal = 9.dp, vertical = 5.dp),
+                                        )
+                                    }
+                                    if (linkedIds.isNotEmpty() || linkable.isNotEmpty()) {
+                                        HorizontalDivider(color = colors.hairline, thickness = 0.5.dp)
+                                        Text(L("登录方式", "Sign-In Methods"), style = MaterialTheme.typography.labelMedium, color = colors.inkSecondary)
+                                        linkedIds.forEach { identity ->
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                            ) {
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text(cloudProviderLabel(identity.provider), style = MaterialTheme.typography.bodyMedium, color = colors.inkPrimary)
+                                                    if (identity.email.isNotBlank()) {
+                                                        Text(identity.email, style = MaterialTheme.typography.bodySmall, color = colors.inkTertiary)
+                                                    }
+                                                }
+                                                if (linkedIds.size > 1) {
+                                                    Text(
+                                                        text = L("解绑", "Unlink"),
+                                                        fontSize = 12.sp,
+                                                        color = colors.unreadRed,
+                                                        modifier = Modifier
+                                                            .clip(RoundedCornerShape(8.dp))
+                                                            .background(colors.surfaceInset)
+                                                            .iosPressClickable(enabled = !busy) {
+                                                                fun doUnlink() {
+                                                                    scope.launch {
+                                                                        busy = true; errorText = null; bannerText = null
+                                                                        runCatching { LeverBridge.requestVoid("DELETE", "/native/cloud/identities/${identity.provider}") }
+                                                                            .onSuccess {
+                                                                                bannerText = L("已解绑 ${cloudProviderLabel(identity.provider)} 登录", "Unlinked ${cloudProviderLabel(identity.provider)}")
+                                                                                loadSecurityDetails()
+                                                                            }
+                                                                            .onFailure { err ->
+                                                                                if (isReauthRequiredMessage(err.message)) {
+                                                                                    triggerReauth { doUnlink() }
+                                                                                } else {
+                                                                                    errorText = err.message
+                                                                                }
+                                                                            }
+                                                                        busy = false
+                                                                    }
+                                                                }
+                                                                doUnlink()
+                                                            }
+                                                            .padding(horizontal = 9.dp, vertical = 5.dp),
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        if (linkable.isNotEmpty()) {
+                                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                linkable.forEach { p ->
+                                                    OutlinedButton(
+                                                        enabled = !busy,
+                                                        onClick = { startOAuth(p.id, "link") },
+                                                        modifier = Modifier.weight(1f),
+                                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                                                    ) {
+                                                        Text(L("关联 ${cloudProviderLabel(p.id)}", "Link ${cloudProviderLabel(p.id)}"), fontSize = 12.sp, maxLines = 1)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if (st.sessions.isNotEmpty()) {
+                                        val otherCount = st.sessions.count { !it.current }
+                                        HorizontalDivider(color = colors.hairline, thickness = 0.5.dp)
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                        ) {
+                                            Text(L("活跃会话 (${st.sessions.size})", "Active Sessions (${st.sessions.size})"), style = MaterialTheme.typography.labelMedium, color = colors.inkSecondary)
+                                            if (otherCount > 0) {
+                                                Text(
+                                                    text = L("下线其余 $otherCount 个", "Sign out $otherCount other"),
+                                                    fontSize = 12.sp,
+                                                    color = colors.inkSecondary,
+                                                    modifier = Modifier.iosPressClickable(enabled = !busy) {
+                                                        fun doRevokeOthers() {
+                                                            scope.launch {
+                                                                busy = true; errorText = null; bannerText = null
+                                                                runCatching { LeverBridge.requestVoid("POST", "/native/cloud/sessions/revoke-others") }
+                                                                    .onSuccess {
+                                                                        bannerText = L("已下线其他所有会话", "Signed out all other sessions")
+                                                                        loadSecurityDetails()
+                                                                    }
+                                                                    .onFailure { err ->
+                                                                        if (isReauthRequiredMessage(err.message)) {
+                                                                            triggerReauth { doRevokeOthers() }
+                                                                        } else {
+                                                                            errorText = err.message
+                                                                        }
+                                                                    }
+                                                                busy = false
+                                                            }
+                                                        }
+                                                        doRevokeOthers()
+                                                    },
+                                                )
+                                            }
+                                        }
+                                        st.sessions.forEach { sess ->
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                            ) {
+                                                Text(
+                                                    text = formatCloudSessionLabel(sess) + if (sess.current) " (${L("当前", "Current")})" else "",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = colors.inkPrimary,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.weight(1f),
+                                                )
+                                                if (!sess.current) {
+                                                    Text(
+                                                        text = L("下线", "Sign Out"),
+                                                        fontSize = 11.sp,
+                                                        color = colors.inkSecondary,
+                                                        modifier = Modifier
+                                                            .clip(RoundedCornerShape(8.dp))
+                                                            .background(colors.surfaceInset)
+                                                            .iosPressClickable(enabled = !busy) {
+                                                                fun doRevokeOne() {
+                                                                    scope.launch {
+                                                                        busy = true; errorText = null; bannerText = null
+                                                                        runCatching { LeverBridge.requestVoid("DELETE", "/native/cloud/sessions/${sess.id}") }
+                                                                            .onSuccess {
+                                                                                bannerText = L("已下线该会话", "Session signed out")
+                                                                                loadSecurityDetails()
+                                                                            }
+                                                                            .onFailure { err ->
+                                                                                if (isReauthRequiredMessage(err.message)) {
+                                                                                    triggerReauth { doRevokeOne() }
+                                                                                } else {
+                                                                                    errorText = err.message
+                                                                                }
+                                                                            }
+                                                                        busy = false
+                                                                    }
+                                                                }
+                                                                doRevokeOne()
+                                                            }
+                                                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                            confirmButton = {
+                                TextButton(onClick = { showLoginSecurityDialog = false }) {
+                                    Text(L("完成", "Done"), color = colors.inkPrimary)
+                                }
+                            },
+                        )
+                    }
+                } else if (st == null && isLoadingInitial) {
+                    Text(
+                        text = L("正在加载账号状态…", "Loading account status…"),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.inkTertiary,
+                        modifier = Modifier.padding(vertical = 12.dp),
+                    )
                 } else {
                     Text(
                         text = if (authProviders.isEmpty()) {

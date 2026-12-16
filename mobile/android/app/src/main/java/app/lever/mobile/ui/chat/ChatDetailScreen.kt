@@ -1,8 +1,13 @@
 package app.lever.mobile.ui.chat
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -30,6 +35,7 @@ import app.lever.mobile.store.LeverStore
 import app.lever.mobile.store.LeverUiState
 import app.lever.mobile.theme.LeverHaptics
 import app.lever.mobile.theme.LeverTheme
+import app.lever.mobile.theme.TabularNumberStyle
 import app.lever.mobile.theme.iosPressClickable
 import kotlinx.coroutines.launch
 
@@ -79,6 +85,42 @@ fun ChatDetailScreen(
         store.worksStore.sessionWatches(route.deviceId, mainSessionId)
     }
     val canMutatePeer = device?.online != false && device?.node?.readOnlyFs != true
+    val isMasterChat = remember(state.feedRows, agent, route.deviceId, route.agentId) {
+        MasterAgentIdentity.isMasterAgent(state.feedRows, agent, route.deviceId, route.agentId)
+    }
+    val masterSnapshot = remember(
+        isMasterChat,
+        state.devices,
+        state.feedRows,
+        state.pendingAttentionRequests,
+        state.pendingScriptDecisions,
+        state.masterOptimisticDismissedIds,
+        state.masterSnoozedAutomationsMs,
+        worksState.automationsByDevice,
+        worksState.unifiedTasks,
+    ) {
+        if (!isMasterChat) {
+            MasterAttentionSnapshot()
+        } else {
+            MasterAttentionProjector.project(
+                devices = state.devices,
+                feedRows = state.feedRows,
+                pendingRequests = state.pendingAttentionRequests,
+                pendingScripts = state.pendingScriptDecisions,
+                automationsByDevice = worksState.automationsByDevice,
+                unifiedTasks = worksState.unifiedTasks,
+                dismissedIds = state.masterOptimisticDismissedIds,
+                snoozedAutomationUntilMs = state.masterSnoozedAutomationsMs,
+            )
+        }
+    }
+    var masterDeckMode by remember(route.deviceId, route.agentId) { mutableStateOf(MasterFloatingDeckMode.FOCUSED) }
+    var showMasterHistory by remember { mutableStateOf(false) }
+    val isImeVisible = WindowInsets.isImeVisible
+    val showMasterExpandedScrim = isMasterChat &&
+        masterDeckMode == MasterFloatingDeckMode.EXPANDED &&
+        masterSnapshot.pending.isNotEmpty() &&
+        !isImeVisible
 
     BackHandler { store.closeChat() }
 
@@ -139,6 +181,15 @@ fun ChatDetailScreen(
             isSyncing = isLoading || state.isSyncing,
             device = device,
             showDrawerUnreadDot = state.activeDrawer.activeTopics.any { it.isUnread },
+            masterHistoryCount = if (isMasterChat) {
+                masterSnapshot.snoozed.size + state.masterResolvedReceipts.size
+            } else null,
+            onOpenMasterHistory = if (isMasterChat) {
+                {
+                    LeverHaptics.light(view)
+                    showMasterHistory = true
+                }
+            } else null,
             onRename = if (!isAllSessions && canMutatePeer && !route.chatId.isNullOrEmpty()) {
                 { showRenameDialog = true }
             } else {
@@ -366,18 +417,62 @@ fun ChatDetailScreen(
                             }
                         }
                     }
-                    item(key = "bottom-spacer") { Spacer(Modifier.height(8.dp)) }
+                    item(key = "bottom-spacer") {
+                        val extraDeckPad = when {
+                            !isMasterChat || masterSnapshot.pending.isEmpty() -> 8.dp
+                            isImeVisible || masterDeckMode == MasterFloatingDeckMode.MINIMIZED -> 54.dp
+                            else -> 240.dp
+                        }
+                        Spacer(Modifier.height(extraDeckPad))
+                    }
                 }
             }
 
             ScrollToBottomPill(
-                visible = anchor.showJumpButton,
+                visible = anchor.showJumpButton && !showMasterExpandedScrim,
                 isStreaming = timeline.mainActiveRun != null,
                 onClick = { scope.launch { anchor.scrollToBottom(animated = true) } },
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
-                    .padding(end = 14.dp, bottom = 12.dp),
+                    .padding(end = 14.dp, bottom = if (isMasterChat && masterSnapshot.pending.isNotEmpty()) 58.dp else 12.dp),
             )
+
+            // Soft tap-to-fold scrim behind Master's expanded flat deck
+            androidx.compose.animation.AnimatedVisibility(
+                visible = showMasterExpandedScrim,
+                enter = fadeIn(),
+                exit = fadeOut(),
+                modifier = Modifier.matchParentSize(),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .matchParentSize()
+                        .background(colors.canvas.copy(alpha = 0.72f))
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                        ) {
+                            LeverHaptics.light(view)
+                            masterDeckMode = MasterFloatingDeckMode.FOCUSED
+                        },
+                )
+            }
+
+            if (isMasterChat && masterSnapshot.pending.isNotEmpty()) {
+                MasterFloatingDecisionDeck(
+                    store = store,
+                    state = state,
+                    snapshot = masterSnapshot,
+                    isImeVisible = isImeVisible,
+                    showDeviceBadge = state.hostDevices.size > 1,
+                    deckMode = masterDeckMode,
+                    onDeckModeChange = { masterDeckMode = it },
+                    onAskMaster = { quote ->
+                        quotedMessage = quote
+                    },
+                    modifier = Modifier.align(Alignment.BottomCenter),
+                )
+            }
         }
 
         if (timeline.mainQueuedRuns.isNotEmpty() && route.chatId != null) {
@@ -425,6 +520,7 @@ fun ChatDetailScreen(
                 scope.launch { anchor.scrollToBottom(animated = true) }
                 val activeSentEdit = editingSentRun
                 val activeQuote = quotedMessage
+                val sourceDraftKey = draftKey
                 editingSentRun = null
                 quotedMessage = null
                 val targetChatId = if (isAllSessions) allSessionsSendChatId else (route.chatId ?: activeSentEdit?.chatId)
@@ -446,12 +542,24 @@ fun ChatDetailScreen(
                     quote = activeQuote,
                     selection = selection,
                     replaceRunId = activeSentEdit?.id,
+                    onError = {
+                        store.saveDraft(
+                            sourceDraftKey,
+                            ComposerDraft(
+                                text = text,
+                                composeNewTopic = newTopic,
+                                references = references,
+                                attachments = attachments.map { PersistedDraftAttachment(it.id, it.name, it.isImage, it) },
+                            ),
+                        )
+                    },
                 )
             },
             onSendWithDelivery = { text, newTopic, attachments, references, selection, delivery, steerRunId ->
                 scope.launch { anchor.scrollToBottom(animated = true) }
                 val activeSentEdit = editingSentRun
                 val activeQuote = quotedMessage
+                val sourceDraftKey = draftKey
                 editingSentRun = null
                 quotedMessage = null
                 val targetChatId = if (isAllSessions) allSessionsSendChatId else (route.chatId ?: activeSentEdit?.chatId)
@@ -475,6 +583,17 @@ fun ChatDetailScreen(
                     delivery = if (activeSentEdit != null || isAllSessions) null else delivery,
                     steerRunId = if (activeSentEdit != null || isAllSessions) null else steerRunId,
                     replaceRunId = activeSentEdit?.id,
+                    onError = {
+                        store.saveDraft(
+                            sourceDraftKey,
+                            ComposerDraft(
+                                text = text,
+                                composeNewTopic = newTopic,
+                                references = references,
+                                attachments = attachments.map { PersistedDraftAttachment(it.id, it.name, it.isImage, it) },
+                            ),
+                        )
+                    },
                 )
             },
             onStopActiveRun = if (isAllSessions) {
@@ -575,6 +694,15 @@ fun ChatDetailScreen(
             onDismiss = { forwardQuote = null },
         )
     }
+
+    if (isMasterChat && showMasterHistory) {
+        MasterAttentionHistorySheet(
+            store = store,
+            state = state,
+            snapshot = masterSnapshot,
+            onDismiss = { showMasterHistory = false },
+        )
+    }
     }
 }
 
@@ -584,6 +712,8 @@ fun ConversationTopBar(
     isSyncing: Boolean,
     device: DeviceInfo?,
     showDrawerUnreadDot: Boolean,
+    masterHistoryCount: Int? = null,
+    onOpenMasterHistory: (() -> Unit)? = null,
     onRename: (() -> Unit)? = null,
     onBack: () -> Unit,
     onOpenDrawer: () -> Unit,
@@ -638,6 +768,37 @@ fun ConversationTopBar(
             }
             if (isSyncing) {
                 CircularProgressIndicator(modifier = Modifier.size(13.dp), strokeWidth = 1.6.dp, color = colors.inkTertiary)
+            }
+        }
+
+        if (onOpenMasterHistory != null) {
+            val historyCount = masterHistoryCount ?: 0
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier
+                    .height(38.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(colors.surface)
+                    .border(0.5.dp, colors.hairline, RoundedCornerShape(999.dp))
+                    .iosPressClickable { onOpenMasterHistory() }
+                    .padding(horizontal = if (historyCount > 0) 11.dp else 10.dp),
+            ) {
+                Icon(
+                    Icons.Outlined.History,
+                    contentDescription = L("延后与已处理", "Snoozed & History"),
+                    tint = colors.inkPrimary,
+                    modifier = Modifier.size(17.dp),
+                )
+                if (historyCount > 0) {
+                    Text(
+                        text = "$historyCount",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.inkPrimary,
+                        style = TabularNumberStyle,
+                    )
+                }
             }
         }
 

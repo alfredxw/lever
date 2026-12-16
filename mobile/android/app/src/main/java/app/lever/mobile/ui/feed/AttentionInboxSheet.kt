@@ -170,6 +170,8 @@ fun AttentionInboxSheet(
     var tab by remember { mutableStateOf(AttentionSheetTab.PENDING) }
     var selectedEntryId by remember { mutableStateOf<String?>(null) }
     var armedDangerOptionKey by remember { mutableStateOf<String?>(null) }
+    val submissions = remember { mutableStateMapOf<String, String>() }
+    LaunchedEffect(Unit) { store.refreshAll(silent = true) }
     val resolvedItems = remember { mutableStateListOf<ResolvedAttentionReceipt>() }
 
     val entries = remember(state.pendingAttentionRequests, state.pendingScriptDecisions, includedDeviceIds) {
@@ -533,11 +535,15 @@ fun AttentionInboxSheet(
                                 }
 
                                 key(item.id) {
+                                    val submitting = submissions[item.id] == ""
                                     InteractiveRequestCard(
                                         request = item.request,
-                                        disabled = !item.canControl,
+                                        disabled = !item.canControl || submitting,
                                         onSubmitAnswer = { answer, allowRun ->
+                                            if (submissions[item.id] == "") return@InteractiveRequestCard
+                                            submissions[item.id] = ""
                                             val summary = when {
+                                                item.isQuestion && answer?.allow == false -> L("已忽略", "Dismissed")
                                                 allowRun -> L("已允许本轮后续审批", "Allowed remaining in run")
                                                 answer?.allow == false -> L("已拒绝", "Denied")
                                                 item.isQuestion -> L("已提交回答", "Submitted answer")
@@ -550,22 +556,28 @@ fun AttentionInboxSheet(
                                                 request = item.request,
                                                 answer = answer,
                                                 allowRun = allowRun,
-                                            )
-                                            recordResolved(
-                                                ResolvedAttentionReceipt(
-                                                    id = "req:${item.id}",
-                                                    title = item.request.title?.takeIf { it.isNotBlank() }
-                                                        ?: if (item.isQuestion) L("提问", "Question") else L("审批", "Approval"),
-                                                    subtitle = listOfNotNull(item.agentName, item.topicTitle).joinToString(" · "),
-                                                    summary = summary,
-                                                    deviceId = item.deviceId,
-                                                    agentId = item.agentId,
-                                                    chatId = item.chatId,
-                                                    sessionId = item.sessionId,
-                                                    isPrivate = item.isPrivate,
-                                                    isTopicSession = item.isTopicSession,
-                                                ),
-                                            )
+                                            ) { error ->
+                                                if (error != null) {
+                                                    submissions[item.id] = error
+                                                    return@answerRequest
+                                                }
+                                                submissions.remove(item.id)
+                                                recordResolved(
+                                                    ResolvedAttentionReceipt(
+                                                        id = "req:${item.id}",
+                                                        title = item.request.title?.takeIf { it.isNotBlank() }
+                                                            ?: if (item.isQuestion) L("提问", "Question") else L("审批", "Approval"),
+                                                        subtitle = listOfNotNull(item.agentName, item.topicTitle).joinToString(" · "),
+                                                        summary = summary,
+                                                        deviceId = item.deviceId,
+                                                        agentId = item.agentId,
+                                                        chatId = item.chatId,
+                                                        sessionId = item.sessionId,
+                                                        isPrivate = item.isPrivate,
+                                                        isTopicSession = item.isTopicSession,
+                                                    ),
+                                                )
+                                            }
                                         },
                                         onCancelTimeout = if (item.canControl) {
                                             {
@@ -589,6 +601,9 @@ fun AttentionInboxSheet(
                                             }
                                         } else null,
                                     )
+                                    submissions[item.id]?.let { message ->
+                                        Text(message.ifEmpty { L("正在提交…", "Submitting…") }, fontSize = 13.sp)
+                                    }
                                 }
                             }
 

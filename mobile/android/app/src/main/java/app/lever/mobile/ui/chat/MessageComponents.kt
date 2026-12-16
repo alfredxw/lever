@@ -726,7 +726,10 @@ private fun RunStatusHeader(run: ArchiveRecord, isActive: Boolean) {
         if (isActive || run.status == "failed" || run.status == "paused") {
             Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(statusColor))
             Text(
-                text = runStatusLabel(run.status),
+                text = run.modelQueuePosition?.takeIf { run.status == "running" }?.let { position ->
+                    if (position > 0) L("模型排队中 · 第 $position 位", "Model queue · Position $position")
+                    else L("模型排队中", "Waiting for model capacity")
+                } ?: runStatusLabel(run.status),
                 fontSize = 11.5.sp,
                 fontWeight = FontWeight.Medium,
                 color = statusColor,
@@ -1209,6 +1212,17 @@ fun TopicTimelineCard(
                 )
             }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (topic.isCleared || topic.isQuiet) {
+                    Text(
+                        text = if (topic.isCleared) L("已清理", "Cleared") else L("静默", "Quiet"),
+                        fontSize = 10.5.sp,
+                        color = colors.inkTertiary,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(colors.surfaceInset)
+                            .padding(horizontal = 6.dp, vertical = 1.5.dp),
+                    )
+                }
                 if (topic.isPinned) {
                     Icon(Icons.Outlined.PushPin, contentDescription = null, tint = colors.inkTertiary, modifier = Modifier.size(12.dp))
                 }

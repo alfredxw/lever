@@ -10,12 +10,18 @@ import app.lever.mobile.model.NativeDownloadResult
 import app.lever.mobile.model.NativeUploadRequest
 import app.lever.mobile.model.PushNotice
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonElement
@@ -166,36 +172,48 @@ object LeverBridge {
         requestVoid(method, path, LeverJson.encodeToString(body))
     }
 
+    private val jniIoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     suspend fun executeRawRequest(method: String, path: String, bodyJson: String = ""): String? {
         val reqId = nextRequestId.getAndIncrement()
-        return withContext(Dispatchers.IO) {
-            try {
-                LeverCoreNative.nativeRequest(reqId, method, path, bodyJson)
-            } catch (ce: CancellationException) {
+        return suspendCancellableCoroutine { cont ->
+            cont.invokeOnCancellation {
                 LeverCoreNative.nativeCancelRequest(reqId)
-                throw ce
+            }
+            jniIoScope.launch {
+                try {
+                    val result = LeverCoreNative.nativeRequest(reqId, method, path, bodyJson)
+                    if (cont.isActive) cont.resume(result)
+                } catch (t: Throwable) {
+                    if (cont.isActive) cont.resumeWithException(t)
+                }
             }
         }
     }
 
     suspend fun fetchBinary(path: String): BinaryPayload {
         val reqId = nextRequestId.getAndIncrement()
-        return withContext(Dispatchers.IO) {
-            val res = try {
-                LeverCoreNative.nativeFetchBinary(reqId, path)
-            } catch (ce: CancellationException) {
+        val res = suspendCancellableCoroutine<NativeBinaryResult?> { cont ->
+            cont.invokeOnCancellation {
                 LeverCoreNative.nativeCancelRequest(reqId)
-                throw ce
-            } ?: throw LeverCoreException.InvalidResponse()
-            if (!res.error.isNullOrEmpty()) {
-                if (res.status > 0) throw LeverCoreException.Http(res.status, res.error)
-                throw LeverCoreException.Message(res.error)
             }
-            BinaryPayload(
-                data = res.data ?: ByteArray(0),
-                contentType = res.contentType ?: "application/octet-stream",
-            )
+            jniIoScope.launch {
+                try {
+                    val result = LeverCoreNative.nativeFetchBinary(reqId, path)
+                    if (cont.isActive) cont.resume(result)
+                } catch (t: Throwable) {
+                    if (cont.isActive) cont.resumeWithException(t)
+                }
+            }
+        } ?: throw LeverCoreException.InvalidResponse()
+        if (!res.error.isNullOrEmpty()) {
+            if (res.status > 0) throw LeverCoreException.Http(res.status, res.error)
+            throw LeverCoreException.Message(res.error)
         }
+        return BinaryPayload(
+            data = res.data ?: ByteArray(0),
+            contentType = res.contentType ?: "application/octet-stream",
+        )
     }
 
     suspend fun uploadAttachmentFile(

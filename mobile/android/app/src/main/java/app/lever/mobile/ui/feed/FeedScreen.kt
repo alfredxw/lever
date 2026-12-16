@@ -71,18 +71,53 @@ fun FeedScreen(
 
     // Option A: Hidden agents still surface pending approvals/questions in Attention Inbox
     // so background agents never stall waiting for user confirmation.
+    val worksState by store.worksStore.state.collectAsState()
     val attentionDeviceFilter = remember(isDeviceFiltered, activeDeviceIds) {
         if (!isDeviceFiltered || activeDeviceIds.isEmpty()) null else activeDeviceIds
     }
-    val filteredAttentionRequests = remember(state.pendingAttentionRequests, attentionDeviceFilter) {
-        if (attentionDeviceFilter == null) state.pendingAttentionRequests
-        else state.pendingAttentionRequests.filter { it.deviceId in attentionDeviceFilter }
+    val masterSnapshot = remember(
+        state.devices,
+        state.feedRows,
+        state.pendingAttentionRequests,
+        state.pendingScriptDecisions,
+        state.masterOptimisticDismissedIds,
+        state.masterSnoozedAutomationsMs,
+        worksState.automationsByDevice,
+        worksState.unifiedTasks,
+        attentionDeviceFilter,
+    ) {
+        MasterAttentionProjector.project(
+            devices = state.devices,
+            feedRows = state.feedRows,
+            pendingRequests = state.pendingAttentionRequests,
+            pendingScripts = state.pendingScriptDecisions,
+            automationsByDevice = worksState.automationsByDevice,
+            unifiedTasks = worksState.unifiedTasks,
+            includedDeviceIds = attentionDeviceFilter,
+            dismissedIds = state.masterOptimisticDismissedIds,
+            snoozedAutomationUntilMs = state.masterSnoozedAutomationsMs,
+        )
     }
-    val filteredAttentionScripts = remember(state.pendingScriptDecisions, attentionDeviceFilter) {
-        if (attentionDeviceFilter == null) state.pendingScriptDecisions
-        else state.pendingScriptDecisions.filter { it.deviceId in attentionDeviceFilter }
+    val masterRow = remember(filteredRows) { MasterAgentIdentity.findMasterRow(filteredRows) }
+    val totalAttentionCount = masterSnapshot.totalCount
+
+    fun openMasterAttentionEntry() {
+        LeverHaptics.light(view)
+        val master = masterRow
+        if (master != null) {
+            store.openChat(
+                ChatRoute(
+                    deviceId = master.device.id,
+                    agentId = master.agentId,
+                    chatId = master.latestChat?.id,
+                    isPrivate = master.isPrivate,
+                    scope = if (master.latestChat != null) ChatViewScope.SINGLE_CHAT else ChatViewScope.ALL_SESSIONS,
+                ),
+            )
+        } else {
+            showAttentionSheet = true
+        }
     }
-    val totalAttentionCount = filteredAttentionRequests.size + filteredAttentionScripts.size
 
     Column(
         modifier = Modifier
@@ -112,21 +147,37 @@ fun FeedScreen(
                     )
                 }
                 if (totalAttentionCount > 0) {
-                    Text(
-                        text = L("$totalAttentionCount 待处理", "$totalAttentionCount pending"),
-                        fontSize = 11.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = colors.approvalAmber,
-                        style = TabularNumberStyle,
+                    val hasBlockers = masterSnapshot.hasBlockers
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
                         modifier = Modifier
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(colors.approvalAmberSoft)
-                            .iosPressClickable {
-                                LeverHaptics.light(view)
-                                showAttentionSheet = true
-                            }
-                            .padding(horizontal = 8.dp, vertical = 3.dp),
-                    )
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(if (hasBlockers) colors.approvalAmberSoft else colors.surfaceInset)
+                            .border(
+                                0.5.dp,
+                                if (hasBlockers) colors.approvalAmber.copy(alpha = 0.30f) else colors.hairline,
+                                RoundedCornerShape(999.dp),
+                            )
+                            .iosPressClickable { openMasterAttentionEntry() }
+                            .padding(horizontal = 9.dp, vertical = 4.dp),
+                    ) {
+                        if (hasBlockers) {
+                            Box(
+                                modifier = Modifier
+                                    .size(6.dp)
+                                    .clip(CircleShape)
+                                    .background(colors.approvalAmber),
+                            )
+                        }
+                        Text(
+                            text = L("$totalAttentionCount 待处理", "$totalAttentionCount pending"),
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (hasBlockers) colors.approvalAmber else colors.inkPrimary,
+                            style = TabularNumberStyle,
+                        )
+                    }
                 }
             }
 
@@ -277,18 +328,7 @@ fun FeedScreen(
             }
         }
 
-        // Unified Attention Entry Bar (only visible when pending approvals/questions/script decisions exist)
-        if (totalAttentionCount > 0) {
-            FeedAttentionBanner(
-                requestCount = filteredAttentionRequests.size,
-                scriptCount = filteredAttentionScripts.size,
-                leadTitle = filteredAttentionRequests.firstOrNull()?.agentName
-                    ?: filteredAttentionScripts.firstOrNull()?.decision?.title.orEmpty(),
-                onOpen = { showAttentionSheet = true },
-            )
-        }
-
-        // Pull-to-refresh Agent Feed
+        // Pull-to-refresh Agent Feed (Scheme M1: Master lives as a regular scrollable Agent row, no standalone banner)
         PullToRefreshBox(
             isRefreshing = state.isSyncing,
             onRefresh = {
@@ -394,6 +434,7 @@ fun FeedScreen(
                     }
                     items(filteredRows, key = { it.id }) { row ->
                         val isPinned = row.id in state.pinnedAgentKeys
+                        val isMasterRow = masterRow?.id == row.id
                         SwipeableAgentRow(
                             isPinned = isPinned,
                             hasUnread = row.unreadSessionCount > 0,
@@ -407,6 +448,11 @@ fun FeedScreen(
                                 spaceId = state.spaceId,
                                 showDeviceTag = showDeviceTag,
                                 isPinned = isPinned,
+                                masterAttentionCount = if (isMasterRow) masterSnapshot.totalCount else 0,
+                                masterAttentionHasBlocker = isMasterRow && masterSnapshot.hasBlockers,
+                                masterAttentionSummary = if (isMasterRow && masterSnapshot.totalCount > 0) {
+                                    masterSnapshot.breakdownSummary
+                                } else null,
                                 store = store,
                                 onTogglePin = { store.togglePinAgent(row.id) },
                                 onHide = { store.hideAgent(row.id, row.name) },
@@ -420,7 +466,11 @@ fun FeedScreen(
                                             agentId = row.agentId,
                                             chatId = row.latestChat?.id,
                                             isPrivate = row.isPrivate,
-                                            scope = ChatViewScope.ALL_SESSIONS,
+                                            scope = if (isMasterRow && row.latestChat != null) {
+                                                ChatViewScope.SINGLE_CHAT
+                                            } else {
+                                                ChatViewScope.ALL_SESSIONS
+                                            },
                                         ),
                                     )
                                 },
@@ -617,6 +667,9 @@ private fun AgentFeedCard(
     spaceId: String?,
     showDeviceTag: Boolean,
     isPinned: Boolean,
+    masterAttentionCount: Int = 0,
+    masterAttentionHasBlocker: Boolean = false,
+    masterAttentionSummary: String? = null,
     store: LeverStore,
     onTogglePin: () -> Unit,
     onHide: () -> Unit,
@@ -733,6 +786,7 @@ private fun AgentFeedCard(
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     val subtitleText = when {
+                        masterAttentionSummary != null && masterAttentionCount > 0 -> masterAttentionSummary
                         row.chatDraftPreview != null -> L("[草稿] ${row.chatDraftPreview}", "[Draft] ${row.chatDraftPreview}")
                         row.cleanPreview.isNotBlank() -> row.cleanPreview
                         !row.model.isNullOrBlank() -> compactModelDisplayName(row.model)
@@ -741,7 +795,12 @@ private fun AgentFeedCard(
                     Text(
                         text = subtitleText,
                         style = MaterialTheme.typography.bodySmall,
-                        color = if (row.chatDraftPreview != null) colors.approvalAmber else colors.inkSecondary,
+                        fontWeight = if (masterAttentionSummary != null && masterAttentionHasBlocker) FontWeight.Medium else FontWeight.Normal,
+                        color = when {
+                            masterAttentionSummary != null && masterAttentionHasBlocker -> colors.inkPrimary
+                            row.chatDraftPreview != null -> colors.approvalAmber
+                            else -> colors.inkSecondary
+                        },
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
@@ -750,7 +809,19 @@ private fun AgentFeedCard(
                     Spacer(Modifier.width(8.dp))
 
                     Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
-                        if (row.pendingApprovalCount > 0) {
+                        if (masterAttentionCount > 0) {
+                            Text(
+                                text = "$masterAttentionCount",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (masterAttentionHasBlocker) colors.approvalAmber else colors.inkSecondary,
+                                style = TabularNumberStyle,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(if (masterAttentionHasBlocker) colors.approvalAmberSoft else colors.surfaceInset)
+                                    .padding(horizontal = 7.dp, vertical = 2.dp),
+                            )
+                        } else if (row.pendingApprovalCount > 0) {
                             Text(
                                 text = L("待审批", "Approval"),
                                 fontSize = 10.5.sp,

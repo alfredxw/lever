@@ -48,6 +48,21 @@ object LeverStoreProjections {
         return if (ov != null && server == ov.baseServerPinnedAt) ov.pinnedAt else server
     }
 
+    private fun isSessionForeground(
+        sess: ArchiveRecord,
+        isPinned: Boolean,
+        hasDraft: Boolean,
+        pending: Int,
+        status: String?,
+    ): Boolean {
+        if (sess.backgroundOnly != true) return true
+        return isPinned ||
+            hasDraft ||
+            pending > 0 ||
+            status == "waiting_user" ||
+            status == "unknown"
+    }
+
     fun buildFeedRows(
         devices: List<DeviceInfo>,
         indexByDevice: Map<String, List<ArchiveRecord>>,
@@ -69,7 +84,7 @@ object LeverStoreProjections {
             val records = indexByDevice[device.id].orEmpty()
             val agents = records.filter { it.kind == "agent" && it.archived != true }
             val chatsByAgent = records.filter { it.kind == "chat" }.groupBy { it.agentId.orEmpty() }
-            val sessionsByAgent = records.filter { it.kind == "session" && it.backgroundOnly != true }
+            val sessionsByAgent = records.filter { it.kind == "session" }
                 .groupBy { it.agentId.orEmpty() }
 
             for (agent in agents) {
@@ -98,10 +113,19 @@ object LeverStoreProjections {
                     )
                     val pinnedAt = effectivePinnedAt(device.id, sess.id, sess.pinnedAt, localPinOverrides)
                     val isPinned = pinnedAt > 0L
-                    val isCleared = clearSeq > 0L && clearSeq >= unreadSeq
-                    val isUnread = unreadSeq > readSeq && !isCleared
+                    val isMain = sess.type == "main"
+                    val draftKey = "${device.id}|topic|${sess.id}"
+                    val legacyMainDraftKey = if (isMain && !sess.chatId.isNullOrEmpty()) "${device.id}|chat|${sess.chatId}" else null
+                    val draft = composerDrafts[draftKey]?.takeIf { it.hasInput }
+                        ?: legacyMainDraftKey?.let { composerDrafts[it]?.takeIf { d -> d.hasInput } }
+                    val activeDraftKey = if (composerDrafts[draftKey]?.hasInput == true) draftKey else legacyMainDraftKey
                     val activeSt = sess.activeStatus
                     val sessPending = sess.pendingCount ?: 0
+                    if (!isSessionForeground(sess, isPinned, draft != null, sessPending, activeSt)) {
+                        continue
+                    }
+                    val isCleared = clearSeq > 0L && clearSeq >= unreadSeq
+                    val isUnread = unreadSeq > readSeq && !isCleared
                     val sessRunning = isActiveRunStatus(activeSt)
                     val hasActivity = unreadSeq > 0L || !sess.messageAt.isNullOrBlank()
                     val canClear = !isCleared && !blocksClearingRunStatus(activeSt) && sessPending == 0 && !isPinned && hasActivity
@@ -126,12 +150,6 @@ object LeverStoreProjections {
                     }
 
                     if (sess.type == "topic" || sess.type == "main") {
-                        val isMain = sess.type == "main"
-                        val draftKey = "${device.id}|topic|${sess.id}"
-                        val legacyMainDraftKey = if (isMain && !sess.chatId.isNullOrEmpty()) "${device.id}|chat|${sess.chatId}" else null
-                        val draft = composerDrafts[draftKey]?.takeIf { it.hasInput }
-                            ?: legacyMainDraftKey?.let { composerDrafts[it]?.takeIf { d -> d.hasInput } }
-                        val activeDraftKey = if (composerDrafts[draftKey]?.hasInput == true) draftKey else legacyMainDraftKey
                         if (isPinned) pinnedTopics++
                         if (!isCleared || sessRunning || sessPending > 0 || isPinned || draft != null) {
                             val cueStatus = when {
@@ -313,8 +331,23 @@ object LeverStoreProjections {
                 deviceId, sess.id, sess.clearedSequence, localClearedCursors, localRestoreBase,
             )
             val pinnedAt = effectivePinnedAt(deviceId, sess.id, sess.pinnedAt, localPinOverrides)
-            val isCleared = clearSeq > 0L && clearSeq >= unreadSeq && pinnedAt == 0L
-            val isUnread = unreadSeq > readSeq && !isCleared
+            val topicDraftKey = "$deviceId|topic|${sess.id}"
+            val legacyMainDraftKey = if (isMain) "$deviceId|chat|${sess.chatId ?: chatId.orEmpty()}" else null
+            val draft = composerDrafts[topicDraftKey]?.takeIf { it.hasInput }
+                ?: legacyMainDraftKey?.let { composerDrafts[it]?.takeIf { d -> d.hasInput } }
+            val activeDraftKey = if (composerDrafts[topicDraftKey]?.hasInput == true) topicDraftKey else legacyMainDraftKey
+            val effectivePending = maxOf(sess.pendingCount ?: 0, if (pendingReq != null) 1 else 0)
+            val effectiveStatus = activeRun?.status ?: sess.activeStatus
+            val isForeground = isSessionForeground(
+                sess = sess,
+                isPinned = pinnedAt > 0L,
+                hasDraft = draft != null,
+                pending = effectivePending,
+                status = effectiveStatus,
+            )
+            val isQuiet = !isForeground
+            val isCleared = isForeground && clearSeq > 0L && clearSeq >= unreadSeq && pinnedAt == 0L
+            val isUnread = isForeground && unreadSeq > readSeq && !isCleared
 
             val status = when {
                 pendingReq != null || activeRun?.status == "waiting_user" || sess.activeStatus == "waiting_user" -> "approval"
@@ -337,11 +370,6 @@ object LeverStoreProjections {
             }.takeLast(3)
 
             val lastReply = previewLines.lastOrNull()
-            val topicDraftKey = "$deviceId|topic|${sess.id}"
-            val legacyMainDraftKey = if (isMain) "$deviceId|chat|${sess.chatId ?: chatId.orEmpty()}" else null
-            val draft = composerDrafts[topicDraftKey]?.takeIf { it.hasInput }
-                ?: legacyMainDraftKey?.let { composerDrafts[it]?.takeIf { d -> d.hasInput } }
-            val activeDraftKey = if (composerDrafts[topicDraftKey]?.hasInput == true) topicDraftKey else legacyMainDraftKey
             val resolvedChatId = sess.chatId ?: chatId.orEmpty()
             val parentChatTitle = if (isMain) chatTitleById[resolvedChatId]?.takeIf { it.isNotBlank() } else null
 
@@ -368,7 +396,7 @@ object LeverStoreProjections {
                 unreadSequence = unreadSeq,
                 isUnread = isUnread,
                 isCleared = isCleared,
-                canClear = !isCleared && !blocksClearingRunStatus(sess.activeStatus) && pendingReq == null && pinnedAt == 0L,
+                canClear = isForeground && !isCleared && !blocksClearingRunStatus(sess.activeStatus) && pendingReq == null && pinnedAt == 0L && draft == null,
                 isPinned = pinnedAt > 0L,
                 pinnedAt = pinnedAt,
                 anchorTimestamp = tRuns.firstOrNull()?.createdAt?.let(LeverDate::timestamp)?.takeIf { it > 0.0 }
@@ -387,6 +415,7 @@ object LeverStoreProjections {
                 handoffFrom = sess.handoffFrom,
                 evidences = sortSessionEvidences(sess.evidences),
                 isMainSession = isMain,
+                isQuiet = isQuiet,
             )
         }
 
@@ -400,6 +429,7 @@ object LeverStoreProjections {
             val summary = buildSessionSummary(main, isMain = true)
             val hasContent = summary.runs.isNotEmpty() ||
                 summary.queuedRuns.isNotEmpty() ||
+                summary.replyCount > 0 ||
                 !main.preview.isNullOrBlank() ||
                 summary.draftKey != null ||
                 summary.isPinned ||
@@ -569,6 +599,7 @@ object LeverStoreProjections {
                                 messageAt = r.messageAt ?: prev.messageAt,
                                 activeStatus = r.activeStatus ?: prev.activeStatus,
                                 pendingCount = r.pendingCount ?: prev.pendingCount,
+                                backgroundOnly = r.backgroundOnly ?: prev.backgroundOnly,
                             )
                         } else {
                             r
@@ -657,7 +688,7 @@ object LeverStoreProjections {
     ): AgentDrawerData {
         val chats = indexRecords.filter { it.kind == "chat" && it.agentId == agentId }
         val chatTitleMap = chats.associate { it.id to (it.title?.takeIf { t -> t.isNotBlank() } ?: L("主对话", "Main chat")) }
-        val sessions = indexRecords.filter { it.kind == "session" && it.agentId == agentId && it.backgroundOnly != true }
+        val sessions = indexRecords.filter { it.kind == "session" && it.agentId == agentId }
 
         val activeTopics = mutableListOf<AgentDrawerTopicItem>()
         val clearedTopics = mutableListOf<AgentDrawerTopicItem>()
@@ -672,18 +703,21 @@ object LeverStoreProjections {
                 deviceId, sess.id, sess.clearedSequence, localClearedCursors, localRestoreBase,
             )
             val pinnedAt = effectivePinnedAt(deviceId, sess.id, sess.pinnedAt, localPinOverrides)
-            val isCleared = clearSeq > 0L && clearSeq >= unreadSeq && pinnedAt == 0L
-            val isUnread = unreadSeq > readSeq && !isCleared
             val pending = sess.pendingCount ?: 0
-            val running = isActiveRunStatus(sess.activeStatus)
-            val hasActivity = unreadSeq > 0L || !sess.messageAt.isNullOrBlank()
-            val canClear = !isCleared && !blocksClearingRunStatus(sess.activeStatus) && pending == 0 && pinnedAt == 0L && hasActivity
-            val (rawTime, ts) = sess.latestSessionActivity
             val draftKey = "$deviceId|topic|${sess.id}"
             val legacyMainDraftKey = if (isMain && !sess.chatId.isNullOrEmpty()) "$deviceId|chat|${sess.chatId}" else null
             val draft = composerDrafts[draftKey]?.takeIf { it.hasInput }
                 ?: legacyMainDraftKey?.let { composerDrafts[it]?.takeIf { d -> d.hasInput } }
             val activeDraftKey = if (composerDrafts[draftKey]?.hasInput == true) draftKey else legacyMainDraftKey
+            if (!isSessionForeground(sess, pinnedAt > 0L, draft != null, pending, sess.activeStatus)) {
+                continue
+            }
+            val isCleared = clearSeq > 0L && clearSeq >= unreadSeq && pinnedAt == 0L
+            val isUnread = unreadSeq > readSeq && !isCleared
+            val running = isActiveRunStatus(sess.activeStatus)
+            val hasActivity = unreadSeq > 0L || !sess.messageAt.isNullOrBlank()
+            val canClear = !isCleared && !blocksClearingRunStatus(sess.activeStatus) && pending == 0 && pinnedAt == 0L && hasActivity
+            val (rawTime, ts) = sess.latestSessionActivity
 
             val status = when {
                 pending > 0 || sess.activeStatus == "waiting_user" -> "approval"

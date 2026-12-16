@@ -45,6 +45,8 @@ data class CoreStatus(
     val userId: String? = null,
     val pushEnabled: Boolean? = null,
     val directPeerIds: List<String>? = null,
+    val lanOnlyPeerIds: List<String>? = null,
+    val cloudPeerIds: List<String>? = null,
 )
 
 @Immutable
@@ -55,6 +57,12 @@ data class DirectPeerEndpoint(
     val hostPlatform: String = "",
     val lanAddr: String? = null,
     val lanAddrs: List<String>? = null,
+    val cloudManaged: Boolean? = null,
+    val accessMode: String? = null,
+    val route: String? = null,
+    val lastRoute: String? = null,
+    val disconnectStage: String? = null,
+    val disconnectReason: String? = null,
 ) {
     val savedAddresses: List<String>
         get() {
@@ -145,6 +153,11 @@ data class DeviceInfo(
     val version: Long = 0L,
     val route: String? = null,
     val rttMs: Long? = null,
+    val accessMode: String? = null,
+    val cloudManaged: Boolean? = null,
+    val lastRoute: String? = null,
+    val disconnectStage: String? = null,
+    val disconnectReason: String? = null,
     val node: PeerNodeInfo? = null,
 ) {
     val isDesktopActive: Boolean get() = online && desktopActive == true
@@ -161,6 +174,10 @@ data class DeviceInfo(
             draining == other.draining &&
             revoked == other.revoked &&
             route == other.route &&
+            accessMode == other.accessMode &&
+            cloudManaged == other.cloudManaged &&
+            disconnectStage == other.disconnectStage &&
+            disconnectReason == other.disconnectReason &&
             node == other.node
 }
 
@@ -1311,6 +1328,7 @@ data class ArchiveRecord(
     val continued: Boolean? = null,
     val canSteer: Boolean? = null,
     val steerPending: Boolean? = null,
+    val modelQueuePosition: Int? = null,
     val canPause: Boolean? = null,
     val pauseRequested: Boolean? = null,
     val allowApprovals: Boolean? = null,
@@ -1795,6 +1813,9 @@ data class CloudReauthStartResponse(
 data class CloudStatusResponse(
     val enabled: Boolean = false,
     val signedIn: Boolean = false,
+    val sessionExpired: Boolean = false,
+    val cached: Boolean = false,
+    val error: String = "",
     val controlPlaneUrl: String = "",
     val email: String = "",
     val displayName: String = "",
@@ -1919,6 +1940,12 @@ data class PeerIndex(
     val requests: List<PeerHistory.Request>? = null,
     val cursor: Long? = null,
     val syncCursor: SyncCursor? = null,
+    val incremental: Boolean? = null,
+    val noChanges: Boolean? = null,
+    val reset: Boolean? = null,
+    val allAgentIds: List<String>? = null,
+    val allChatIds: List<String>? = null,
+    val allConversationIds: List<String>? = null,
 ) {
     @Serializable
     data class Agent(
@@ -2173,6 +2200,7 @@ data class PeerHistory(
         val continued: Boolean? = null,
         val canSteer: Boolean? = null,
         val steerPending: Boolean? = null,
+        val modelQueuePosition: Int? = null,
         val canPause: Boolean? = null,
         val pauseRequested: Boolean? = null,
         val allowApprovals: Boolean? = null,
@@ -2216,6 +2244,7 @@ data class PeerHistory(
             continued = continued,
             canSteer = canSteer,
             steerPending = steerPending,
+            modelQueuePosition = modelQueuePosition,
             canPause = canPause,
             pauseRequested = pauseRequested,
             allowApprovals = allowApprovals,
@@ -2827,6 +2856,7 @@ data class TopicSummary(
     val handoffFrom: SessionHandoff? = null,
     val evidences: List<SessionEvidence> = emptyList(),
     val isMainSession: Boolean = false,
+    val isQuiet: Boolean = false,
 )
 
 @Immutable

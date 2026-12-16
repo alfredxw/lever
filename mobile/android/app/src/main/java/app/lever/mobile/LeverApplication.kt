@@ -22,9 +22,11 @@ class LeverApplication : Application() {
         store = LeverStore(this)
         store.bootstrap()
 
-        networkMonitor = NetworkMonitor(this) { connected, _ ->
-            store.onNetworkChanged(connected)
-        }.also { it.start() }
+        networkMonitor = NetworkMonitor(
+            context = this,
+            onInitialState = { connected, _ -> store.setInitialNetworkConnected(connected) },
+            onNetworkChanged = { connected, _ -> store.onNetworkChanged(connected) },
+        ).also { it.start() }
 
         ProcessLifecycleOwner.get().lifecycle.addObserver(
             object : DefaultLifecycleObserver {

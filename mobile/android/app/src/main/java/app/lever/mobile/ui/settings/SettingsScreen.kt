@@ -72,8 +72,6 @@ fun SettingsScreen(
     var showCloudRelaySheet by remember { mutableStateOf(false) }
     var showAgentCollabSheet by remember { mutableStateOf(false) }
     var showArchivedAgentsSheet by remember { mutableStateOf(false) }
-    var cloudStatus by remember { mutableStateOf<CloudStatusResponse?>(null) }
-    var relayStatus by remember { mutableStateOf<RelayConfigStatus?>(null) }
     var cloudRefreshTick by remember { mutableIntStateOf(0) }
     var showQuickScanner by remember { mutableStateOf(false) }
     var pendingWebQrLink by remember { mutableStateOf<String?>(null) }
@@ -81,6 +79,8 @@ fun SettingsScreen(
     var pendingWebQrIsWeb by remember { mutableStateOf(true) }
     var showUnpairDialog by remember { mutableStateOf(false) }
     val pendingOAuth by store.pendingOAuthCallback.collectAsState()
+    val cloudStatus = state.cloudStatus
+    val relayStatus = state.relayConfigStatus
 
     LaunchedEffect(pendingOAuth) {
         if (pendingOAuth != null) {
@@ -89,8 +89,7 @@ fun SettingsScreen(
     }
 
     LaunchedEffect(showCloudRelaySheet, cloudRefreshTick) {
-        cloudStatus = runCatching { LeverBridge.request<CloudStatusResponse>("GET", "/native/cloud/status") }.getOrNull()
-        relayStatus = runCatching { LeverBridge.request<RelayConfigStatus>("GET", "/native/relay/config") }.getOrNull()
+        store.refreshCloudSummary(cachedFirst = true, includeSecurity = false)
     }
 
     val cameraPermissionLauncher = rememberLauncherForActivityResult(
@@ -250,24 +249,26 @@ fun SettingsScreen(
                         Column {
                             Text(dev.name.ifBlank { dev.id }, style = MaterialTheme.typography.titleSmall, color = colors.inkPrimary)
                             val level = dev.node?.accessLevel ?: "chat"
-                            val statusText = if (dev.online) L("在线", "Online") else L("离线", "Offline")
+                            val statusText = if (dev.online) L("在线", "Online") else state.conciseOfflineLabel(dev)
                             val route = dev.route?.trim().orEmpty()
                             val routeText = if (dev.online && route.isNotEmpty()) {
                                 val label = when (route) {
                                     "lan" -> L("局域网", "LAN")
-                                    "relay" -> L("盲中继", "Relay")
+                                    "relay" -> L("云端中继", "Relay")
                                     "ssh" -> "SSH"
                                     else -> route.uppercase()
                                 }
                                 val rtt = dev.rttMs?.takeIf { it > 0L }?.let { " ${it}ms" }.orEmpty()
                                 " · $label$rtt"
+                            } else if (!dev.online && state.isCloudOrRelayPeer(dev)) {
+                                if (dev.accessMode == "standalone_relay") " · ${L("独立中继", "Relay")}" else " · Lever Cloud"
                             } else {
                                 ""
                             }
                             Text(
                                 text = L("$statusText$routeText · 权限：$level", "$statusText$routeText · Access: $level") + (dev.node?.leverVersion?.let { " · v$it" }.orEmpty()),
                                 style = MaterialTheme.typography.bodySmall,
-                                color = colors.inkTertiary,
+                                color = if (dev.online) colors.inkTertiary else colors.approvalAmber,
                             )
                         }
                     }
@@ -670,48 +671,117 @@ fun SettingsScreen(
     }
 
     reconnectPeer?.let { peer ->
+        val liveDev = state.hostDevices.firstOrNull { it.id == peer.nodeId }
+        val isCloudOrRelay = liveDev?.let { state.isCloudOrRelayPeer(it) }
+            ?: (peer.cloudManaged == true || peer.accessMode == "cloud" || peer.accessMode == "standalone_relay")
+        val stage = liveDev?.let { state.effectiveDisconnectStage(it) }
+            ?: (peer.disconnectStage?.takeIf { it.isNotBlank() } ?: if (isCloudOrRelay) "relay_unreachable" else "lan_unreachable")
+        val diagnosisText = when {
+            liveDev?.online == true -> L("当前已在线，可点按立即刷新连接状态。", "Connected. Tap below to refresh the connection.")
+            stage == "local_offline" -> L("本机无可用网络，请检查 Wi-Fi 或移动数据后重试。", "No internet on this phone. Check Wi-Fi or mobile data and retry.")
+            stage == "cloud_auth_expired" -> L("Lever Cloud 登录态已过期，请前往账号页重新登录。", "Lever Cloud session expired. Sign in again to restore access.")
+            stage == "cloud_unreachable" -> L("本机无法连接 Lever Cloud 控制面，请检查网络后重试。", "Cannot reach Lever Cloud control plane. Check network and retry.")
+            stage == "relay_unreachable" -> L("本机 ↔ 云端中继连接中断，请检查当前网络/代理后点击立即重连。", "Phone ↔ Cloud Relay disconnected. Check network/proxy and retry.")
+            stage == "host_offline" -> L("本机已连上云端中继，但目标电脑当前离线（可能已休眠或未启动 Lever）。", "Phone ↔ Cloud Relay is reachable, but the target computer is offline.")
+            else -> L("局域网未连接，可点按立即重试或在下方更新电脑的局域网 IP:Port。", "LAN disconnected. Retry or update the computer's LAN IP:Port below.")
+        }
         var addrInput by remember(peer.nodeId) { mutableStateOf(peer.lanAddr.orEmpty()) }
+        var showLanOverride by remember(peer.nodeId) { mutableStateOf(!isCloudOrRelay) }
         var busy by remember { mutableStateOf(false) }
+        var retryErr by remember(peer.nodeId) { mutableStateOf<String?>(null) }
         AlertDialog(
             onDismissRequest = { reconnectPeer = null },
             containerColor = colors.surface,
-            title = { Text(L("重连 ${peer.hostName.ifBlank { peer.nodeId }}", "Reconnect ${peer.hostName.ifBlank { peer.nodeId }}"), color = colors.inkPrimary) },
+            title = {
+                Text(
+                    if (isCloudOrRelay) L("连接诊断与重连", "Connection & Reconnect")
+                    else L("局域网重连 ${peer.hostName.ifBlank { peer.nodeId }}", "LAN Reconnect ${peer.hostName.ifBlank { peer.nodeId }}"),
+                    color = colors.inkPrimary,
+                )
+            },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (isCloudOrRelay) {
+                        val hop1Ok = liveDev?.online == true || stage == "host_offline"
+                        val hop2Ok = liveDev?.online == true
+                        Text(
+                            text = "${L("本机", "Phone")} ${if (hop1Ok) "✓" else "✗"} → ${L("云端中继", "Cloud Relay")} ${if (hop2Ok) "✓" else if (hop1Ok) "✗" else "?"} → ${peer.hostName.ifBlank { L("目标电脑", "Host") }}",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (hop2Ok) colors.runningEmerald else if (hop1Ok) colors.approvalAmber else colors.unreadRed,
+                        )
+                    }
                     Text(
-                        L(
-                            "若电脑更换了局域网 IP，请输入新的 IP:Port 或粘贴直连地址链接：",
-                            "If your computer's LAN IP changed, enter the new IP:Port or paste a direct link:",
-                        ),
+                        diagnosisText,
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.inkSecondary,
                     )
-                    OutlinedTextField(
-                        value = addrInput,
-                        onValueChange = { addrInput = it },
-                        placeholder = { Text("192.168.x.x:4779") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(10.dp),
-                    )
+                    if (!retryErr.isNullOrBlank()) {
+                        Text(
+                            retryErr.orEmpty(),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.unreadRed,
+                        )
+                    }
+                    if (isCloudOrRelay && stage == "cloud_auth_expired") {
+                        TextButton(
+                            onClick = {
+                                reconnectPeer = null
+                                showCloudRelaySheet = true
+                            },
+                        ) {
+                            Text(L("前往重新登录 Lever Cloud", "Open Lever Cloud Sign-In"), color = colors.inkPrimary, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                    if (isCloudOrRelay && !showLanOverride) {
+                        Text(
+                            text = L("高级：手动填写同局域网直连 IP ▾", "Advanced: Manual LAN IP ▾"),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.inkTertiary,
+                            modifier = Modifier.iosPressClickable { showLanOverride = true },
+                        )
+                    }
+                    if (showLanOverride) {
+                        OutlinedTextField(
+                            value = addrInput,
+                            onValueChange = { addrInput = it },
+                            placeholder = { Text("192.168.x.x:4779") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(10.dp),
+                        )
+                    }
                 }
             },
             confirmButton = {
                 TextButton(
-                    enabled = addrInput.isNotBlank() && !busy,
+                    enabled = !busy,
                     onClick = {
                         busy = true
+                        retryErr = null
                         scope.launch {
-                            store.reconnectDirectPeer(peer.nodeId, addrInput)
-                                .onSuccess { reconnectPeer = null }
-                                .onFailure { store.showBanner(it.message ?: L("重连失败", "Reconnect failed")) }
+                            if (showLanOverride && addrInput.isNotBlank() && (!isCloudOrRelay || addrInput.trim() != peer.lanAddr.orEmpty())) {
+                                store.reconnectDirectPeer(peer.nodeId, addrInput)
+                                    .onSuccess { reconnectPeer = null }
+                                    .onFailure { retryErr = it.message ?: L("重连失败", "Reconnect failed") }
+                            } else {
+                                store.reconnectPeer(peer.nodeId)
+                                    .onSuccess { dev ->
+                                        if (dev.online) {
+                                            reconnectPeer = null
+                                        } else {
+                                            retryErr = state.conciseOfflineLabel(dev)
+                                        }
+                                    }
+                                    .onFailure { retryErr = it.message ?: L("重连失败", "Reconnect failed") }
+                            }
                             busy = false
                         }
                     },
-                ) { Text(if (busy) L("连接中…", "Connecting…") else L("重连", "Reconnect"), color = colors.inkPrimary, fontWeight = FontWeight.SemiBold) }
+                ) { Text(if (busy) L("重连中…", "Retrying…") else L("立即重连", "Retry Now"), color = colors.inkPrimary, fontWeight = FontWeight.SemiBold) }
             },
             dismissButton = {
-                TextButton(onClick = { reconnectPeer = null }) { Text(L("取消", "Cancel"), color = colors.inkSecondary) }
+                TextButton(onClick = { reconnectPeer = null }) { Text(L("关闭", "Close"), color = colors.inkSecondary) }
             },
         )
     }

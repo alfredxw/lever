@@ -645,6 +645,7 @@ fun TopicDetailScreen(
                 editingSentRun = null
                 quotedMessage = null
                 if (activeSentEdit != null) {
+                    val sourceDraftKey = activeDraftKey
                     scope.launch { anchor.scrollToBottom(animated = true) }
                     store.sendMessage(
                         deviceId = route.deviceId,
@@ -658,6 +659,17 @@ fun TopicDetailScreen(
                         quote = activeQuote,
                         selection = selection,
                         replaceRunId = activeSentEdit.id,
+                        onError = {
+                            store.saveDraft(
+                                sourceDraftKey,
+                                ComposerDraft(
+                                    text = text,
+                                    composeNewTopic = false,
+                                    references = references,
+                                    attachments = attachments.map { PersistedDraftAttachment(it.id, it.name, it.isImage, it) },
+                                ),
+                            )
+                        },
                     )
                 } else if (isLaunchingNewTopic) {
                     val originTopicId = route.topicId
@@ -709,6 +721,7 @@ fun TopicDetailScreen(
                         },
                     )
                 } else {
+                    val sourceDraftKey = activeDraftKey
                     scope.launch { anchor.scrollToBottom(animated = true) }
                     store.sendMessage(
                         deviceId = route.deviceId,
@@ -721,6 +734,17 @@ fun TopicDetailScreen(
                         references = references,
                         quote = activeQuote,
                         selection = selection,
+                        onError = {
+                            store.saveDraft(
+                                sourceDraftKey,
+                                ComposerDraft(
+                                    text = text,
+                                    composeNewTopic = false,
+                                    references = references,
+                                    attachments = attachments.map { PersistedDraftAttachment(it.id, it.name, it.isImage, it) },
+                                ),
+                            )
+                        },
                     )
                 }
             },
@@ -730,6 +754,7 @@ fun TopicDetailScreen(
                 editingSentRun = null
                 quotedMessage = null
                 if (activeSentEdit != null) {
+                    val sourceDraftKey = activeDraftKey
                     scope.launch { anchor.scrollToBottom(animated = true) }
                     store.sendMessage(
                         deviceId = route.deviceId,
@@ -743,6 +768,17 @@ fun TopicDetailScreen(
                         quote = activeQuote,
                         selection = selection,
                         replaceRunId = activeSentEdit.id,
+                        onError = {
+                            store.saveDraft(
+                                sourceDraftKey,
+                                ComposerDraft(
+                                    text = text,
+                                    composeNewTopic = false,
+                                    references = references,
+                                    attachments = attachments.map { PersistedDraftAttachment(it.id, it.name, it.isImage, it) },
+                                ),
+                            )
+                        },
                     )
                 } else if (isLaunchingNewTopic) {
                     val originTopicId = route.topicId
@@ -794,6 +830,7 @@ fun TopicDetailScreen(
                         },
                     )
                 } else {
+                    val sourceDraftKey = activeDraftKey
                     scope.launch { anchor.scrollToBottom(animated = true) }
                     store.sendMessage(
                         deviceId = route.deviceId,
@@ -808,6 +845,17 @@ fun TopicDetailScreen(
                         selection = selection,
                         delivery = delivery,
                         steerRunId = steerRunId,
+                        onError = {
+                            store.saveDraft(
+                                sourceDraftKey,
+                                ComposerDraft(
+                                    text = text,
+                                    composeNewTopic = false,
+                                    references = references,
+                                    attachments = attachments.map { PersistedDraftAttachment(it.id, it.name, it.isImage, it) },
+                                ),
+                            )
+                        },
                     )
                 }
             },

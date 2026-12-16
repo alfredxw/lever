@@ -106,6 +106,7 @@ data class TaskExecution(
     val status: String = "",
     val activityAt: String? = null,
     val done: Boolean = false,
+    val notificationState: String? = null,
 )
 
 @Immutable
@@ -451,8 +452,13 @@ data class AutomationRun(
     val changeSummary: AutomationChangeSummary? = null,
     val scopePath: String? = null,
     val replyCount: Int? = null,
+    val notificationState: String? = null,
     val workItemIds: List<String>? = null,
     val execution: TaskExecution? = null,
+    val pendingNotificationRunId: String? = null,
+    val latestNotificationState: String? = null,
+    val latestStatus: String? = null,
+    val latestError: String? = null,
 )
 
 @Immutable

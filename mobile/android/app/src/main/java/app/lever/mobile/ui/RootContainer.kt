@@ -205,7 +205,16 @@ fun RootContainer(store: LeverStore) {
             }
         }
 
-        if (state.isPaired && state.pendingScriptDecisions.isNotEmpty() && terminalTarget == null && openedNote == null) {
+        val isViewingMasterChat = state.activeChatRoute?.let { route ->
+            state.activeTopicRoute == null && MasterAgentIdentity.isMasterAgent(
+                rows = state.feedRows,
+                record = store.agentRecord(route.deviceId, route.agentId),
+                deviceId = route.deviceId,
+                agentId = route.agentId,
+            )
+        } == true
+
+        if (state.isPaired && !isViewingMasterChat && state.pendingScriptDecisions.isNotEmpty() && terminalTarget == null && openedNote == null) {
             val bottomOffset = if (state.activeChatRoute != null || state.activeTopicRoute != null) 88.dp else 72.dp
             ScriptDecisionsBanner(
                 state = state,
