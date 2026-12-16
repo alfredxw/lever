@@ -403,11 +403,24 @@ struct LeverApp: App {
                     .filter { $0.type == .wifi || $0.type == .wiredEthernet }
                     .map(\.name)
             )
+            let trackedIPv4Names = Set(
+                physicalInterfaces
+                    .filter { $0.type == .wifi || $0.type == .wiredEthernet || $0.type == .cellular }
+                    .map(\.name)
+            )
             LeverBridge.shared.setLANAvailable(!lanNames.isEmpty)
-            let ipv4s = NetworkFingerprintTracker.physicalIPv4Fingerprint(allowedNames: lanNames)
+            let ipv4s = NetworkFingerprintTracker.physicalIPv4Fingerprint(allowedNames: trackedIPv4Names)
             let signature = "\(path.status)|\(ifaces)|\(ipv4s)|\(path.isExpensive)|\(path.isConstrained)"
-            guard tracker.recordPathUpdate(signature: signature, ipv4s: ipv4s, lanNames: lanNames) else { return }
             let isSatisfied = path.status == .satisfied
+            let changed = tracker.recordPathUpdate(signature: signature, ipv4s: ipv4s, trackedNames: trackedIPv4Names)
+            if !changed {
+                // Propagate initial path status on cold launch (e.g. starting in
+                // Airplane Mode) without triggering a redundant cold-start reconnect.
+                Task { @MainActor in
+                    store.setInitialNetworkSatisfied(isSatisfied)
+                }
+                return
+            }
             Task { @MainActor in
                 store.handleNetworkChanged(isSatisfied: isSatisfied)
             }
@@ -421,20 +434,20 @@ private final class NetworkFingerprintTracker: @unchecked Sendable {
     private let lock = NSLock()
     private var lastSignature: String?
     private var lastIPv4s: String?
-    private var lastLANNames: Set<String>?
+    private var lastTrackedNames: Set<String>?
 
-    func recordPathUpdate(signature: String, ipv4s: String, lanNames: Set<String>) -> Bool {
+    func recordPathUpdate(signature: String, ipv4s: String, trackedNames: Set<String>) -> Bool {
         lock.lock()
         defer { lock.unlock() }
         let previous = lastSignature
         lastSignature = signature
         lastIPv4s = ipv4s
-        lastLANNames = lanNames
+        lastTrackedNames = trackedNames
         return previous != nil && previous != signature
     }
 
     func consumeForegroundIPv4Change() -> Bool {
-        let allowed = lock.withLock { lastLANNames }
+        let allowed = lock.withLock { lastTrackedNames }
         let current = Self.physicalIPv4Fingerprint(allowedNames: allowed)
         lock.lock()
         defer { lock.unlock() }
@@ -471,7 +484,7 @@ private final class NetworkFingerprintTracker: @unchecked Sendable {
             if let allowedNames {
                 guard allowedNames.contains(name) else { continue }
             } else {
-                guard name.hasPrefix("en") else { continue }
+                guard name.hasPrefix("en") || name.hasPrefix("pdp_ip") else { continue }
             }
             var sin = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
             var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
@@ -880,10 +893,20 @@ private struct RootContainerView: View {
         }
         .environment(\.locale, AppLocalization.shared.locale)
 
+        let isViewingMasterChat: Bool = {
+            if let active = liveChatRoute {
+                return MasterAgentIdentity.isMasterAgent(store: store, deviceId: active.deviceId, agentId: active.agentId)
+            }
+            if case .chat(let route) = navPath.last {
+                return MasterAgentIdentity.isMasterAgent(store: store, deviceId: route.deviceId, agentId: route.agentId)
+            }
+            return false
+        }()
+
         let withOverlays = rootContent
         .overlay(alignment: .bottom) {
             VStack(spacing: 8) {
-                if store.isPaired && !searchPresentation.isExpanded && !worksSearchPresentation.isExpanded && !automationsSearchPresentation.isExpanded {
+                if store.isPaired && !isViewingMasterChat && !searchPresentation.isExpanded && !worksSearchPresentation.isExpanded && !automationsSearchPresentation.isExpanded {
                     ScriptDecisionsBannerView(store: store)
                         .padding(.bottom, navPath.isEmpty ? 64 : max(toastMetrics.chatBottomBarHeight, toastMetrics.topicBottomBarHeight, 76) + 10)
                 }

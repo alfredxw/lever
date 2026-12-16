@@ -1474,7 +1474,7 @@ extension LeverStore {
 
         let item: InboxItem
         do {
-            item = try await enqueueDurableCommand(intent, space: sPath)
+            item = try await submit(intent, space: sPath)
             clearFailedCommandId(forFingerprint: fingerprint)
         } catch {
             if isDefinitiveRejection(error) {
@@ -1531,7 +1531,7 @@ extension LeverStore {
             selection: nil,
             answer: nil
         )
-        let _: InboxItem = try await enqueueDurableCommand(intent, space: sPath)
+        let _: InboxItem = try await submit(intent, space: sPath)
         Haptics.light()
         if let tid = activeTopicId, tid == sessionId {
             await refreshTopic(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate, topicId: tid, forceFresh: true)
@@ -1565,7 +1565,7 @@ extension LeverStore {
             selection: nil,
             answer: nil
         )
-        let _: InboxItem = try await enqueueDurableCommand(intent, space: sPath)
+        let _: InboxItem = try await submit(intent, space: sPath)
         if var list = overviewRequestsByDevice[deviceId],
            let idx = list.firstIndex(where: { $0.id == requestId }) {
             list[idx].expiresAt = nil
@@ -1822,19 +1822,25 @@ extension LeverStore {
             selection: nil,
             answer: allowRun ? nil : answer
         )
-        let _: InboxItem = try await enqueueDurableCommand(intent, space: sPath)
+        let _: InboxItem = try await submit(intent, space: sPath)
         Haptics.success()
         if allowRun {
             removeOverviewRequests(deviceId: deviceId, runId: request.runId)
         } else {
             removeOverviewRequests(deviceId: deviceId, requestId: request.id)
         }
-        if let tid = activeTopicId, tid == request.sessionId {
-            await refreshTopic(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate, topicId: tid)
-        } else {
-            await refreshChatByKey(chatKey(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate))
+        // Refresh visible conversation & overview in the background instead of
+        // blocking the user behind 2-3 additional round-trips over high-RTT relays.
+        let tid = activeTopicId
+        Task { [weak self] in
+            guard let self else { return }
+            if let tid, tid == request.sessionId {
+                await self.refreshTopic(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate, topicId: tid)
+            } else {
+                await self.refreshChatByKey(self.chatKey(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate))
+            }
+            self.scheduleTargetedIndexSync(deviceId: deviceId)
         }
-        await refreshAll(silent: true)
     }
 
     func stopRun(deviceId: String, chatId: String, isPrivate: Bool, runId: String) async throws {
@@ -1884,7 +1890,7 @@ extension LeverStore {
             selection: nil,
             answer: nil
         )
-        let _: InboxItem = try await enqueueDurableCommand(intent, space: sPath)
+        let _: InboxItem = try await submit(intent, space: sPath)
         Haptics.success()
         if let sid = sessionId, activeTopicId == sid {
             await refreshTopic(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate, topicId: sid)
@@ -1921,7 +1927,7 @@ extension LeverStore {
             selection: nil,
             answer: nil
         )
-        let _: InboxItem = try await enqueueDurableCommand(intent, space: sPath)
+        let _: InboxItem = try await submit(intent, space: sPath)
         Haptics.success()
         if let sid = sessionId, activeTopicId == sid {
             await refreshTopic(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate, topicId: sid)
@@ -1950,14 +1956,18 @@ extension LeverStore {
             selection: nil,
             answer: nil
         )
-        let _: InboxItem = try await enqueueDurableCommand(intent, space: sPath)
+        let _: InboxItem = try await submit(intent, space: sPath)
         Haptics.medium()
-        if let tid = activeTopicId {
-            await refreshTopic(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate, topicId: tid, forceFresh: true)
-        } else {
-            await refreshChatByKey(chatKey(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate), forceFresh: true)
+        let tid = activeTopicId
+        Task { [weak self] in
+            guard let self else { return }
+            if let tid {
+                await self.refreshTopic(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate, topicId: tid, forceFresh: true)
+            } else {
+                await self.refreshChatByKey(self.chatKey(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate), forceFresh: true)
+            }
+            self.scheduleTargetedIndexSync(deviceId: deviceId)
         }
-        await refreshAll(silent: true)
     }
 
     func resumeQueue(deviceId: String, chatId: String, isPrivate: Bool, sessionId: String) async throws {
@@ -1979,7 +1989,7 @@ extension LeverStore {
             selection: nil,
             answer: nil
         )
-        let _: InboxItem = try await enqueueDurableCommand(intent, space: sPath)
+        let _: InboxItem = try await submit(intent, space: sPath)
         Haptics.light()
         if let tid = activeTopicId, tid == sessionId {
             await refreshTopic(deviceId: deviceId, chatId: chatId, isPrivate: isPrivate, topicId: tid, forceFresh: true)

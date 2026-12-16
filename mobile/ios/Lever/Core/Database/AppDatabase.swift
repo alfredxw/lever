@@ -114,6 +114,12 @@ final class AppDatabase: Sendable {
                 CREATE INDEX IF NOT EXISTS idx_outbox_pending ON outbox(state, created_at ASC);
                 """)
         }
+        migrator.registerMigration("drop-legacy-outbox-v2") { db in
+            try db.execute(sql: """
+                DROP INDEX IF EXISTS idx_outbox_pending;
+                DROP TABLE IF EXISTS outbox;
+                """)
+        }
         try migrator.migrate(pool)
         try LegacyCacheMigrator.migrate(legacy, into: pool)
         return pool
@@ -138,101 +144,6 @@ final class AppDatabase: Sendable {
                 do { try Self.pool.get().write(work) }
                 catch { Self.log.error("Cache write failed: \(error.localizedDescription, privacy: .private)") }
                 continuation.resume()
-            }
-        }
-    }
-
-    // MARK: - Durable Outbox
-
-    struct OutboxRow: Sendable {
-        let id: String
-        let deviceId: String
-        let scopeKey: String
-        let kind: String
-        let payload: Data
-        let state: String
-        let enqueueStarted: Bool
-        let attempts: Int
-        let error: String
-        let createdAt: Double
-        let updatedAt: Double
-    }
-
-    func upsertOutbox(_ row: OutboxRow) async {
-        await writeAwait { db in
-            try db.execute(sql: """
-                INSERT INTO outbox(id, device_id, scope_key, kind, payload, state, enqueue_started, attempts, error, created_at, updated_at)
-                VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(id) DO UPDATE SET
-                    state = excluded.state,
-                    enqueue_started = MAX(outbox.enqueue_started, excluded.enqueue_started),
-                    attempts = excluded.attempts,
-                    error = excluded.error,
-                    updated_at = excluded.updated_at
-                """, arguments: [
-                    row.id,
-                    row.deviceId,
-                    row.scopeKey,
-                    row.kind,
-                    row.payload,
-                    row.state,
-                    row.enqueueStarted ? 1 : 0,
-                    row.attempts,
-                    row.error,
-                    row.createdAt,
-                    row.updatedAt,
-                ])
-        }
-    }
-
-    func markOutboxEnqueueStarted(id: String) async {
-        let now = Date().timeIntervalSince1970
-        await writeAwait { db in
-            try db.execute(
-                sql: "UPDATE outbox SET enqueue_started = 1, state = 'sending', updated_at = ? WHERE id = ?",
-                arguments: [now, id]
-            )
-        }
-    }
-
-    func updateOutboxState(id: String, state: String, attempts: Int, error: String) {
-        let now = Date().timeIntervalSince1970
-        write { db in
-            try db.execute(
-                sql: "UPDATE outbox SET state = ?, attempts = ?, error = ?, updated_at = ? WHERE id = ?",
-                arguments: [state, attempts, error, now, id]
-            )
-        }
-    }
-
-    func deleteOutbox(id: String) {
-        write { db in
-            try db.execute(sql: "DELETE FROM outbox WHERE id = ?", arguments: [id])
-        }
-    }
-
-    func loadPendingOutbox() async -> [OutboxRow] {
-        await read([]) { db in
-            let rows = try Row.fetchAll(db, sql: """
-                SELECT id, device_id, scope_key, kind, payload, state, enqueue_started, attempts, error, created_at, updated_at
-                FROM outbox
-                WHERE state IN ('queued', 'sending')
-                ORDER BY created_at ASC, id ASC
-                """)
-            return rows.map { row in
-                OutboxRow(
-                    id: row["id"],
-                    deviceId: row["device_id"],
-                    scopeKey: row["scope_key"],
-                    kind: row["kind"],
-                    payload: row["payload"],
-                    state: row["state"],
-                    enqueueStarted: (row["enqueue_started"] as Int64? ?? 0) != 0,
-                    attempts: Int(row["attempts"] as Int64? ?? 0),
-                    error: row["error"] ?? "",
-                    createdAt: row["created_at"] ?? 0,
-                    updatedAt: row["updated_at"] ?? 0
-                )
             }
         }
     }
@@ -325,12 +236,13 @@ final class AppDatabase: Sendable {
         var composerDrafts: [String: ComposerDraft] = [:]
         var account: AccountInfo? = nil
         var devices: [DeviceInfo] = []
+        var syncCursorByDevice: [String: SyncCursor] = [:]
+        var cloudStatus: MobileCloudStatus? = nil
         var indexByDevice: [String: [ArchiveRecord]] = [:]
-        var outboxPendingCount: Int = 0
     }
 
-    /// Loads the entire cold-start workspace cache (all KV entries, host index records,
-    /// and pending outbox count) in a single WAL snapshot read instead of 20+ serial hops.
+    /// Loads the entire cold-start workspace cache (all KV entries and host index records)
+    /// in a single WAL snapshot read instead of 20+ serial hops.
     func loadWorkspaceBootstrapSnapshot() async -> WorkspaceBootstrapSnapshot {
         await withCheckedContinuation { continuation in
             writer.async(qos: .userInitiated) {
@@ -356,6 +268,8 @@ final class AppDatabase: Sendable {
                                 "composer_drafts",
                                 "account",
                                 "devices",
+                                "sync_cursor_by_device",
+                                "cloud_status_snapshot",
                             ]
                             let placeholders = keys.map { _ in "?" }.joined(separator: ",")
                             let kvRows = try Row.fetchAll(
@@ -392,6 +306,8 @@ final class AppDatabase: Sendable {
                             snap.composerDrafts = decode("composer_drafts", as: [String: ComposerDraft].self) ?? [:]
                             snap.account = decode("account", as: AccountInfo.self)
                             snap.devices = decode("devices", as: [DeviceInfo].self) ?? []
+                            snap.syncCursorByDevice = decode("sync_cursor_by_device", as: [String: SyncCursor].self) ?? [:]
+                            snap.cloudStatus = decode("cloud_status_snapshot", as: MobileCloudStatus.self)
 
                             let hostIds = snap.devices.filter { $0.role != "controller" && !$0.revoked }.map(\.id)
                             if !hostIds.isEmpty {
@@ -415,11 +331,6 @@ final class AppDatabase: Sendable {
                                 }
                                 snap.indexByDevice = byDevice
                             }
-
-                            snap.outboxPendingCount = try Int.fetchOne(
-                                db,
-                                sql: "SELECT COUNT(*) FROM outbox WHERE state IN ('queued', 'sending')"
-                            ) ?? 0
                             continuation.resume(returning: snap)
                         } catch {
                             Self.log.error("Bootstrap snapshot read failed: \(error.localizedDescription, privacy: .private)")
@@ -783,9 +694,6 @@ final class AppDatabase: Sendable {
             for device in try String.fetchAll(db, sql: "SELECT DISTINCT device_id FROM note_docs") where !ids.contains(device) {
                 try db.execute(sql: "DELETE FROM note_docs WHERE device_id=?", arguments: [device])
             }
-            for device in try String.fetchAll(db, sql: "SELECT DISTINCT device_id FROM outbox") where !ids.contains(device) {
-                try db.execute(sql: "DELETE FROM outbox WHERE device_id=?", arguments: [device])
-            }
             for key in try String.fetchAll(db, sql: "SELECT key FROM kv")
             where ((key.hasPrefix("index_cursor:") || key.hasPrefix("chat_cursor:") || key.hasPrefix("works:") || key.hasPrefix("automations:") || key.hasPrefix("handover:")) &&
                 !ids.contains(where: {
@@ -808,7 +716,7 @@ final class AppDatabase: Sendable {
             self.pendingStream.byScope.removeAll(keepingCapacity: false)
             do {
                 try Self.pool.get().write { db in
-                    try db.execute(sql: "DELETE FROM records; DELETE FROM kv; DELETE FROM run_steps; DELETE FROM note_docs; DELETE FROM outbox")
+                    try db.execute(sql: "DELETE FROM records; DELETE FROM kv; DELETE FROM run_steps; DELETE FROM note_docs")
                     let support = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: false)
                     let legacy = support.appendingPathComponent("LeverCache", isDirectory: true)
                     if FileManager.default.fileExists(atPath: legacy.path) { try? FileManager.default.removeItem(at: legacy) }

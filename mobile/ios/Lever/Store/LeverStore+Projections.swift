@@ -1604,12 +1604,6 @@ extension LeverStore {
         }
 
         let chats = chatsForAgent(deviceId: deviceId, agentId: agentId)
-        let records = indexByDevice[deviceId] ?? []
-        let activeOverlay = activeSessionOverlay(for: deviceId)
-        var sessionRecordById: [String: ArchiveRecord] = [:]
-        for r in records where r.kind == "session" {
-            sessionRecordById[r.id] = r
-        }
 
         var collectedTopics: [TopicSummary] = []
         var seenTopicIds = Set<String>()
@@ -1622,19 +1616,6 @@ extension LeverStore {
             let sessionCards = (snap.mainSessionSummary.map { [$0] } ?? []) + snap.topics
             for rawTopic in sessionCards {
                 guard seenTopicIds.insert(rawTopic.id).inserted else { continue }
-                if let idxSess = sessionRecordById[rawTopic.id] {
-                    let state = effectiveSessionActiveState(deviceId: deviceId, session: idxSess, overlay: activeOverlay)
-                    let pending = state.pending + (state.status == "waiting_user" && state.pending == 0 ? 1 : 0)
-                    guard isSessionVisibleInForeground(
-                        deviceId: deviceId,
-                        session: idxSess,
-                        hasDraft: rawTopic.hasDraft,
-                        pending: pending,
-                        status: state.status
-                    ) else {
-                        continue
-                    }
-                }
                 var topic = rawTopic
                 topic.isPrivateChat = chat.isPrivate
                 if let badge = specialBadge {
@@ -1716,7 +1697,7 @@ extension LeverStore {
         for topic in collectedTopics {
             if topic.isCleared {
                 clearedCount += 1
-            } else {
+            } else if !topic.isQuiet {
                 activeCount += 1
             }
             if topic.hasActiveWatch {
@@ -2203,13 +2184,22 @@ extension LeverStore {
             let pinnedAt = effectiveTopicPinnedAt(deviceId: deviceId, session: effectiveSess)
             let isPinned = pinnedAt > 0
             let hasActiveWatch = isSessionProtectedByWatch(deviceId: deviceId, sessionId: effectiveSess.id)
-            let cleared = isSessionCleared(deviceId: deviceId, session: effectiveSess, isActiveRun: isActive, overlay: activeOverlay)
             let tDraftKey = topicDraftKey(deviceId: deviceId, topicId: effectiveSess.id)
             let cDraftKey = isMain ? chatDraftKey(deviceId: deviceId, chatId: chatId) : nil
             let tDraftPreview = composerDraftPreview(forKey: tDraftKey)
                 ?? cDraftKey.flatMap { composerDraftPreview(forKey: $0) }
             let activeDraftKey = composerDraftPreview(forKey: tDraftKey) != nil ? tDraftKey : cDraftKey
             let hasTopicDraft = tDraftPreview != nil
+            let effectivePending = max(sessActiveState.pending, pendingReq != nil ? 1 : 0)
+            let isForeground = isPinned || isSessionVisibleInForeground(
+                deviceId: deviceId,
+                session: effectiveSess,
+                hasDraft: hasTopicDraft,
+                pending: effectivePending,
+                status: sessActiveState.status
+            )
+            let isQuiet = !isForeground
+            let cleared = isForeground && isSessionCleared(deviceId: deviceId, session: effectiveSess, isActiveRun: isActive, overlay: activeOverlay)
             let delegationSource = chatDelegationsByKey[key]?.sources?[effectiveSess.id]
                 ?? (isMain ? chatDelegationsByKey[key]?.source : nil)
 
@@ -2231,9 +2221,9 @@ extension LeverStore {
                 permission: topicPermission,
                 replyCount: max(tRuns.count, effectiveSess.replyCount ?? 0),
                 unreadSequence: effectiveSess.unreadSequence ?? 0,
-                isUnread: unread,
+                isUnread: isForeground ? unread : false,
                 isCleared: cleared,
-                canClear: !cleared && !isActive && !hasTopicDraft && !isPinned && !hasActiveWatch,
+                canClear: isForeground && !cleared && !isActive && !hasTopicDraft && !isPinned && !hasActiveWatch,
                 isPinned: isPinned,
                 pinnedAt: pinnedAt,
                 anchorTimestamp: anchorTime,
@@ -2253,7 +2243,8 @@ extension LeverStore {
                 draftPreview: tDraftPreview,
                 draftKey: hasTopicDraft ? activeDraftKey : nil,
                 hasActiveWatch: hasActiveWatch,
-                isMainSession: isMain
+                isMainSession: isMain,
+                isQuiet: isQuiet
             )
         }
 
@@ -2270,6 +2261,7 @@ extension LeverStore {
             let summary = buildSessionSummary(for: main, isMain: true)
             let hasContent = !summary.runs.isEmpty
                 || !summary.queuedRuns.isEmpty
+                || summary.replyCount > 0
                 || !(main.preview?.isEmpty ?? true)
                 || summary.hasDraft
                 || summary.isPinned

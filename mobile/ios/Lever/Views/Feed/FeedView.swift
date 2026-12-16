@@ -105,6 +105,30 @@ struct FeedView: View {
         pendingAttentionRequests.count + pendingAttentionScripts.count
     }
 
+    private var masterAttentionSnapshot: MasterAttentionSnapshot {
+        MasterAttentionProjector.project(
+            store: store,
+            works: works,
+            includedDeviceIds: attentionDeviceFilter,
+            dismissedIds: store.masterOptimisticDismissedIds,
+            snoozedAutomationUntil: store.masterSnoozedAutomations
+        )
+    }
+
+    private var masterFeedRow: AgentFeedRow? {
+        MasterAgentIdentity.findMasterRow(in: allRows)
+    }
+
+    private func openMasterAttentionEntry() {
+        Haptics.light()
+        swipeCoordinator.closeOpenRow()
+        if let master = masterFeedRow {
+            openAgent(master, topicId: nil, chatIdOverride: master.latestChat?.id, isPrivateOverride: master.isPrivate)
+        } else {
+            showAttentionSheet = true
+        }
+    }
+
     private func unreadCount(forDevice deviceId: String) -> Int {
         let hidden = Set(store.hiddenAgentKeys)
         return store.cachedFeedRows
@@ -176,21 +200,6 @@ struct FeedView: View {
                             onOpenSearch: openInlineSearch
                         )
 
-                        if totalAttentionCount > 0 {
-                            FeedAttentionBanner(
-                                requestCount: pendingAttentionRequests.count,
-                                scriptCount: pendingAttentionScripts.count,
-                                leadTitle: pendingAttentionRequests.first?.agentName
-                                    ?? pendingAttentionScripts.first?.decision.title
-                                    ?? "",
-                                onOpen: {
-                                    Haptics.light()
-                                    swipeCoordinator.closeOpenRow()
-                                    showAttentionSheet = true
-                                }
-                            )
-                        }
-
                         if rows.isEmpty {
                             emptyFeedView
                                 .padding(.top, 72)
@@ -200,8 +209,11 @@ struct FeedView: View {
                                 .fill(LeverTheme.hairline)
                                 .frame(height: 0.5)
 
+                            let activeMasterSnapshot = masterAttentionSnapshot
+                            let activeMasterRowId = masterFeedRow?.id
                             ForEach(rows) { row in
                                 let expanded = isAgentTopicsExpanded(row)
+                                let isMasterRow = row.id == activeMasterRowId
                                 AgentWeChatGroupView(
                                     store: store,
                                     works: works,
@@ -211,10 +223,19 @@ struct FeedView: View {
                                     canReorder: canReorderRows,
                                     isTopicsExpanded: expanded,
                                     showDeviceBadge: showDeviceBadge,
+                                    masterAttentionCount: isMasterRow ? activeMasterSnapshot.totalCount : 0,
+                                    masterAttentionHasBlocker: isMasterRow && activeMasterSnapshot.hasBlockers,
+                                    masterAttentionSummary: isMasterRow && activeMasterSnapshot.totalCount > 0
+                                        ? activeMasterSnapshot.breakdownSummary
+                                        : nil,
                                     swipeCoordinator: swipeCoordinator,
                                     onOpenChat: {
                                         swipeCoordinator.closeOpenRow()
-                                        openAgent(row, topicId: nil)
+                                        if isMasterRow {
+                                            openAgent(row, topicId: nil, chatIdOverride: row.latestChat?.id, isPrivateOverride: row.isPrivate)
+                                        } else {
+                                            openAgent(row, topicId: nil)
+                                        }
                                     },
                                     onOpenMainChat: { mainCue in
                                         swipeCoordinator.closeOpenRow()
@@ -406,8 +427,13 @@ struct FeedView: View {
                     .foregroundStyle(LeverTheme.inkPrimary)
                     .fixedSize()
 
-                connectionDotPill
-                    .layoutPriority(-1)
+                if masterAttentionSnapshot.totalCount > 0 {
+                    feedHeaderAttentionPill(snapshot: masterAttentionSnapshot)
+                        .fixedSize()
+                } else {
+                    connectionDotPill
+                        .layoutPriority(-1)
+                }
 
                 Spacer(minLength: 4)
 
@@ -436,6 +462,53 @@ struct FeedView: View {
                 )
             }
         }
+    }
+
+    @ViewBuilder
+    private func feedHeaderAttentionPill(snapshot: MasterAttentionSnapshot) -> some View {
+        let fg = snapshot.hasBlockers ? LeverTheme.approvalAmber : LeverTheme.inkPrimary
+        let content = HStack(spacing: 5) {
+            if snapshot.hasBlockers {
+                Circle()
+                    .fill(LeverTheme.approvalAmberDot)
+                    .frame(width: 6, height: 6)
+            }
+            Text(L("\(snapshot.totalCount) 待处理", "\(snapshot.totalCount) pending"))
+                .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                .foregroundStyle(fg)
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 27)
+        .contentShape(Capsule())
+
+        Button(action: openMasterAttentionEntry) {
+            if #available(iOS 26.0, *) {
+                content
+                    .glassEffect(.regular.interactive(), in: Capsule())
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(
+                                snapshot.hasBlockers ? LeverTheme.approvalAmber.opacity(0.35) : Color.clear,
+                                lineWidth: 0.75
+                            )
+                    )
+            } else {
+                content
+                    .background(
+                        snapshot.hasBlockers ? LeverTheme.approvalAmberSoft : LeverTheme.surfaceInset,
+                        in: Capsule()
+                    )
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(
+                                snapshot.hasBlockers ? LeverTheme.approvalAmber.opacity(0.32) : LeverTheme.hairline,
+                                lineWidth: 0.75
+                            )
+                    )
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(L("\(snapshot.totalCount) 项待处理，点此进入 Master 处理", "\(snapshot.totalCount) pending items, open Master"))
     }
 
     @ViewBuilder
@@ -569,15 +642,18 @@ struct FeedView: View {
             ? store.hostDevices.filter { activeDeviceIds.contains($0.id) }
             : store.hostDevices
         let online = host?.online ?? activeHosts.contains(where: \.online)
-        let offlineDirect = activeHosts.first { !$0.online && store.isDirectPeer($0.id) }
+        let offlineDirect = activeHosts.first { !$0.online && (store.isDirectPeer($0.id) || store.isCloudOrRelayPeer($0)) }
         let pillLabel: String = {
             if isSyncing { return L("同步中…", "Syncing…") }
-            if let host { return host.name }
+            if let host { return host.online ? host.name : "\(host.name) · \(store.conciseOfflineLabel(for: host))" }
             if isDeviceFiltered {
                 if activeDeviceIds.isEmpty {
                     return L("未选设备", "No Devices")
                 }
                 return L("\(activeDeviceIds.count)/\(store.hostDevices.count) 台设备", "\(activeDeviceIds.count)/\(store.hostDevices.count) devices")
+            }
+            if !online, let offlineDirect {
+                return store.conciseOfflineLabel(for: offlineDirect)
             }
             return store.connectionSummary
         }()
@@ -1270,6 +1346,9 @@ private struct AgentWeChatGroupView: View {
     let canReorder: Bool
     let isTopicsExpanded: Bool
     let showDeviceBadge: Bool
+    var masterAttentionCount: Int = 0
+    var masterAttentionHasBlocker: Bool = false
+    var masterAttentionSummary: String? = nil
     let swipeCoordinator: SwipeRowCoordinator
     let onOpenChat: () -> Void
     let onOpenMainChat: (ActiveMainSessionCue) -> Void
@@ -1585,7 +1664,17 @@ private struct AgentWeChatGroupView: View {
                             let visibleDraftPreview = row.chatDraftPreview ?? (!isTopicsExpanded ? row.topicDraftPreview : nil)
                             Button(action: onOpenChat) {
                                 HStack(spacing: 5) {
-                                    if row.pendingApprovalCount > 0 {
+                                    if let masterSummary = masterAttentionSummary, masterAttentionCount > 0 {
+                                        if masterAttentionHasBlocker {
+                                            Circle()
+                                                .fill(LeverTheme.approvalAmberDot)
+                                                .frame(width: 6.5, height: 6.5)
+                                        }
+                                        Text(masterSummary)
+                                            .font(.system(size: 13.5, weight: masterAttentionHasBlocker ? .medium : .regular))
+                                            .foregroundStyle(masterAttentionHasBlocker ? LeverTheme.inkPrimary : LeverTheme.inkSecondary)
+                                            .lineLimit(1)
+                                    } else if row.pendingApprovalCount > 0 {
                                         Circle()
                                             .fill(LeverTheme.approvalAmberDot)
                                             .frame(width: 6.5, height: 6.5)
@@ -1643,6 +1732,18 @@ private struct AgentWeChatGroupView: View {
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+
+                            if masterAttentionCount > 0 {
+                                Text("\(masterAttentionCount)")
+                                    .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                                    .foregroundStyle(masterAttentionHasBlocker ? LeverTheme.approvalAmber : LeverTheme.inkSecondary)
+                                    .padding(.horizontal, 7)
+                                    .frame(minWidth: 22, minHeight: 20)
+                                    .background(
+                                        masterAttentionHasBlocker ? LeverTheme.approvalAmberSoft : LeverTheme.surfaceInset,
+                                        in: Capsule()
+                                    )
+                            }
 
                             if row.totalVisibleSubRowCount > 0 {
                                 Button(action: onToggleTopics) {
@@ -2339,6 +2440,8 @@ private struct FeedAttentionSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var tab: AttentionSheetTab = .pending
     @State private var selectedEntryId: String? = nil
+    @State private var submittingRequests: Set<String> = []
+    @State private var requestErrors: [String: String] = [:]
     @State private var resolvedItems: [ResolvedAttentionReceipt] = []
     @State private var armedDangerOptionKey: String? = nil
 
@@ -2413,6 +2516,11 @@ private struct FeedAttentionSheet: View {
         }
         .presentationDetents([.large, .medium])
         .presentationDragIndicator(.visible)
+        .task {
+            for device in store.hostDevices where device.online && (includedDeviceIds?.contains(device.id) ?? true) {
+                store.scheduleTargetedIndexSync(deviceId: device.id, delayNs: 0)
+            }
+        }
         .onChange(of: entries.map(\.id)) { _, ids in
             if let current = selectedEntryId, !ids.contains(current) {
                 selectedEntryId = ids.first
@@ -2611,20 +2719,23 @@ private struct FeedAttentionSheet: View {
 
             RequestActionCard(
                 request: item.request,
-                disabled: !item.canControl,
+                disabled: !item.canControl || submittingRequests.contains(item.id),
                 sourceLabel: item.isQuestion ? L("待回答", "Question") : L("待审批", "Approval"),
                 onSubmit: { answer, allowRun in
+                    guard submittingRequests.insert(item.id).inserted else { return }
+                    requestErrors[item.id] = nil
                     let summary: String
                     if allowRun {
                         summary = L("已允许本轮后续审批", "Allowed remaining in run")
                     } else if answer?.allow == false {
-                        summary = L("已拒绝", "Denied")
+                        summary = item.isQuestion ? L("已忽略", "Dismissed") : L("已拒绝", "Denied")
                     } else if item.isQuestion {
                         summary = L("已提交回答", "Submitted answer")
                     } else {
                         summary = L("已允许", "Allowed")
                     }
                     Task {
+                        defer { submittingRequests.remove(item.id) }
                         do {
                             try await store.answerRequest(
                                 deviceId: item.deviceId,
@@ -2647,7 +2758,8 @@ private struct FeedAttentionSheet: View {
                                 isTopicSession: item.isTopicSession
                             )
                         } catch {
-                            store.errorMessage = error.localizedDescription
+                            requestErrors[item.id] = error.localizedDescription
+                            store.scheduleTargetedIndexSync(deviceId: item.deviceId, delayNs: 0)
                         }
                     }
                 },
@@ -2676,6 +2788,13 @@ private struct FeedAttentionSheet: View {
                 } : nil
             )
             .id(item.id)
+            if submittingRequests.contains(item.id) {
+                ProgressView(L("正在提交…", "Submitting…"))
+            } else if let message = requestErrors[item.id] {
+                Text(message)
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+            }
         }
     }
 

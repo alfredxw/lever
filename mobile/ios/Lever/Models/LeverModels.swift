@@ -15,6 +15,8 @@ struct CoreStatus: Codable, Sendable, Equatable {
     let userId: String?
     let pushEnabled: Bool?
     var directPeerIds: [String]? = nil
+    var lanOnlyPeerIds: [String]? = nil
+    var cloudPeerIds: [String]? = nil
 }
 
 struct DirectPeerEndpoint: Codable, Sendable, Equatable, Identifiable {
@@ -23,6 +25,12 @@ struct DirectPeerEndpoint: Codable, Sendable, Equatable, Identifiable {
     let hostPlatform: String
     let lanAddr: String?
     let lanAddrs: [String]?
+    var cloudManaged: Bool? = nil
+    var accessMode: String? = nil
+    var route: String? = nil
+    var lastRoute: String? = nil
+    var disconnectStage: String? = nil
+    var disconnectReason: String? = nil
 
     var id: String { nodeId }
 
@@ -79,6 +87,11 @@ struct DeviceInfo: Codable, Sendable, Equatable, Identifiable {
     let version: Int64
     var route: String? = nil
     var rttMs: Int64? = nil
+    var accessMode: String? = nil
+    var cloudManaged: Bool? = nil
+    var lastRoute: String? = nil
+    var disconnectStage: String? = nil
+    var disconnectReason: String? = nil
 
     var isDesktopActive: Bool {
         online && desktopActive == true
@@ -98,6 +111,10 @@ struct DeviceInfo: Codable, Sendable, Equatable, Identifiable {
             && draining == other.draining
             && revoked == other.revoked
             && route == other.route
+            && accessMode == other.accessMode
+            && cloudManaged == other.cloudManaged
+            && disconnectStage == other.disconnectStage
+            && disconnectReason == other.disconnectReason
             && node == other.node
     }
 }
@@ -1375,6 +1392,7 @@ struct ArchiveRecord: Codable, Sendable, Equatable, Identifiable {
     var continued: Bool?
     var canSteer: Bool?
     var steerPending: Bool?
+    var modelQueuePosition: Int?
     var canPause: Bool?
     var pauseRequested: Bool?
     var allowApprovals: Bool?
@@ -1459,7 +1477,7 @@ struct ArchiveRecord: Codable, Sendable, Equatable, Identifiable {
         case kind, id, agentId, chatId, sessionId, runId, taskId, dispatchId
         case title, status, type, model, effort, fast, speed, provider, models, avatar, avatarSpec, description, permission
         case workspaceRoots, primaryRootId
-        case groups, attachments, text, items, stepCount, files, diff, error, truncated, superseded, continued, canSteer, steerPending, canPause, pauseRequested
+        case groups, attachments, text, items, stepCount, files, diff, error, truncated, superseded, continued, canSteer, steerPending, modelQueuePosition, canPause, pauseRequested
         case allowApprovals, permissionMutable, operation, delivery, steerRunId, afterRunIds, waitingOn, scopePaths, references, comparisonId, comparison, automationId, quiet
         case queuePaused, workingCopyId, workingCopyName, answeredByUserId
         case unreadSequence, readSequence, clearedSequence, pinnedAt, preview, messageAt, startedAt, finishedAt, activeStatus
@@ -2579,6 +2597,7 @@ struct TopicSummary: Identifiable, Equatable {
     var draftKey: String? = nil
     var hasActiveWatch: Bool = false
     var isMainSession: Bool = false
+    var isQuiet: Bool = false
 
     var hasDraft: Bool { draftKey != nil }
 
@@ -2590,7 +2609,7 @@ struct TopicSummary: Identifiable, Equatable {
         switch filter {
         case .all: return true
         case .watching: return hasActiveWatch
-        case .active: return !isCleared
+        case .active: return !isCleared && !isQuiet
         case .running: return isRunningLike
         case .cleared: return isCleared
         }
@@ -3753,6 +3772,12 @@ struct PeerIndex: Decodable {
     let requests: [PeerHistory.Request]?
     let cursor: Int64?
     let syncCursor: SyncCursor?
+    let incremental: Bool?
+    let noChanges: Bool?
+    let reset: Bool?
+    let allAgentIds: [String]?
+    let allChatIds: [String]?
+    let allConversationIds: [String]?
     var records: [ArchiveRecord] {
         let visibility = delegationSettings?.effectiveVisibility ?? "silent"
         let showRunningDelegations = visibility == "running" || visibility == "always"
@@ -3810,6 +3835,7 @@ struct PeerHistory: Decodable {
         let continued: Bool?
         let canSteer: Bool?
         let steerPending: Bool?
+        let modelQueuePosition: Int?
         let canPause: Bool?
         let pauseRequested: Bool?
         let allowApprovals: Bool?
@@ -3844,6 +3870,7 @@ struct PeerHistory: Decodable {
             r.continued = continued
             r.canSteer = canSteer
             r.steerPending = steerPending
+            r.modelQueuePosition = modelQueuePosition
             r.canPause = canPause
             r.pauseRequested = pauseRequested
             r.allowApprovals = allowApprovals
@@ -4069,6 +4096,7 @@ struct PeerSignalEvent: Decodable, Sendable {
     let sequence: Int64?
     let runStatus: String?
     let runWaiting: Bool?
+    let runModelQueuePosition: Int?
     let runCanPause: Bool?
     let conversation: PeerSignalConversation?
     let scriptNotification: PeerScriptNotification?

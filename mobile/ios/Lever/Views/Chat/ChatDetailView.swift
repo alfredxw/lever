@@ -221,6 +221,35 @@ struct ChatDetailView: View {
     @State private var wasCoveredOrHidden = false
     @State private var inputFocused = false
     @State private var composerController = MarkdownEditorController()
+    @State private var masterDeckMode: MasterFloatingDeckMode = .focused
+    @State private var showMasterHistorySheet = false
+    @State private var isKeyboardVisible = false
+
+    private var isMasterChat: Bool {
+        MasterAgentIdentity.isMasterAgent(store: store, deviceId: route.deviceId, agentId: route.agentId)
+    }
+
+    private var masterAttentionSnapshot: MasterAttentionSnapshot {
+        guard isMasterChat else { return .empty }
+        return MasterAttentionProjector.project(
+            store: store,
+            works: works,
+            includedDeviceIds: nil,
+            dismissedIds: store.masterOptimisticDismissedIds,
+            snoozedAutomationUntil: store.masterSnoozedAutomations
+        )
+    }
+
+    private var isMasterKeyboardActive: Bool {
+        inputFocused || isKeyboardVisible
+    }
+
+    private var showMasterExpandedScrim: Bool {
+        isMasterChat
+            && masterDeckMode == .expanded
+            && !masterAttentionSnapshot.pending.isEmpty
+            && !isMasterKeyboardActive
+    }
 
     private var isAllTopicsMode: Bool {
         currentScope == .allTopics
@@ -926,6 +955,13 @@ struct ChatDetailView: View {
                     stamped.activitySequence = isAllTopicsMode ? 0 : (snapshot.mainSession?.unreadSequence ?? 0)
                     stamped.tailViewID = items.last?.id
                     store.saveScrollState(stamped, forKey: key)
+                },
+                showDimScrim: showMasterExpandedScrim,
+                onTapDimScrim: {
+                    Haptics.light()
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                        masterDeckMode = .focused
+                    }
                 }
             ) { _, item in
                 chatTimelineRow(for: item)
@@ -1063,6 +1099,39 @@ struct ChatDetailView: View {
                             }
                         )
                         .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
+
+                    if isMasterChat {
+                        let snap = masterAttentionSnapshot
+                        if !snap.pending.isEmpty {
+                            MasterFloatingDeckView(
+                                store: store,
+                                works: works,
+                                snapshot: snap,
+                                isKeyboardActive: isMasterKeyboardActive,
+                                showDeviceBadge: store.hostDevices.count > 1,
+                                deckMode: $masterDeckMode,
+                                onAskMaster: { quote in
+                                    quotedMessage = quote
+                                    inputFocused = true
+                                },
+                                onOpenOriginChat: { originChat in
+                                    if let onOpenChat {
+                                        onOpenChat(originChat)
+                                    } else {
+                                        store.pendingNavigationRoute = originChat
+                                    }
+                                },
+                                onOpenOriginTopic: { originTopic in
+                                    onOpenTopic(originTopic)
+                                },
+                                onOpenAutomationPlan: onOpenAutomationPlan,
+                                onDismissKeyboard: {
+                                    dismissComposerKeyboard()
+                                }
+                            )
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                        }
                     }
 
                     desktopAlignedComposer
@@ -1317,6 +1386,19 @@ struct ChatDetailView: View {
                 }
             }
             markMainSessionRead()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
+            if isMasterChat { isKeyboardVisible = true }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
+            if isKeyboardVisible { isKeyboardVisible = false }
+        }
+        .sheet(isPresented: $showMasterHistorySheet) {
+            MasterAttentionHistorySheet(
+                store: store,
+                works: works,
+                snapshot: masterAttentionSnapshot
+            )
         }
         .onChange(of: store.activeTopicId) { _, activeTopic in
             if activeTopic != nil {
@@ -1695,6 +1777,13 @@ struct ChatDetailView: View {
                 sessionId: isAllTopicsMode ? nil : snapshot.mainSession?.id,
                 showDrawerUnreadDot: hasDrawerUnreadDot,
                 showTitleChevron: true,
+                masterHistoryCount: isMasterChat
+                    ? (masterAttentionSnapshot.snoozed.count + store.masterResolvedReceipts.count)
+                    : nil,
+                onOpenMasterHistory: isMasterChat ? {
+                    dismissComposerKeyboard()
+                    showMasterHistorySheet = true
+                } : nil,
                 onBack: {
                     dismissKeyboardOnNavigation()
                     dismiss()

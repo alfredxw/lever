@@ -1047,7 +1047,7 @@ struct AgentCollaborationSettingsView: View {
 
 // MARK: - 5. Lever Cloud 与独立盲中继
 
-struct MobileCloudEntitlements: Decodable, Equatable {
+struct MobileCloudEntitlements: Codable, Sendable, Equatable {
     let plan: String?
     let status: String?
     let monthlyRelayBytes: Int64?
@@ -1055,7 +1055,7 @@ struct MobileCloudEntitlements: Decodable, Equatable {
     let usedBytesOut: Int64?
 }
 
-struct MobileCloudDevice: Decodable, Identifiable, Equatable {
+struct MobileCloudDevice: Codable, Sendable, Identifiable, Equatable {
     let id: String
     let name: String
     let platform: String
@@ -1067,19 +1067,19 @@ struct MobileCloudDevice: Decodable, Identifiable, Equatable {
     let current: Bool?
 }
 
-struct MobileCloudAuthProvider: Decodable, Identifiable, Equatable {
+struct MobileCloudAuthProvider: Codable, Sendable, Identifiable, Equatable {
     let id: String
     let name: String
     let webFlow: Bool
     let nativeIos: Bool?
 }
 
-struct MobileCloudAuthProvidersResponse: Decodable, Equatable {
+struct MobileCloudAuthProvidersResponse: Codable, Sendable, Equatable {
     let emailOtp: Bool
     let oauth: [MobileCloudAuthProvider]
 }
 
-struct MobileCloudAuthIdentity: Decodable, Identifiable, Equatable {
+struct MobileCloudAuthIdentity: Codable, Sendable, Identifiable, Equatable {
     let provider: String
     let email: String?
     let createdAt: String?
@@ -1093,13 +1093,13 @@ private struct MobileCloudOAuthStartResponse: Decodable {
     let authUrl: String
 }
 
-struct MobileCloudAvatar: Codable, Equatable {
+struct MobileCloudAvatar: Codable, Sendable, Equatable {
     let kind: String
     let color: String?
     let value: String?
 }
 
-struct MobileCloudSession: Decodable, Equatable, Identifiable {
+struct MobileCloudSession: Codable, Sendable, Equatable, Identifiable {
     let id: String
     let deviceId: String?
     let deviceName: String?
@@ -1114,9 +1114,12 @@ struct MobileCloudSession: Decodable, Equatable, Identifiable {
     let current: Bool
 }
 
-struct MobileCloudStatus: Decodable, Equatable {
+struct MobileCloudStatus: Codable, Sendable, Equatable {
     let enabled: Bool
     let signedIn: Bool
+    let sessionExpired: Bool?
+    let cached: Bool?
+    let error: String?
     let controlPlaneUrl: String?
     let email: String?
     let displayName: String?
@@ -1315,7 +1318,7 @@ struct CloudAccountAvatarView: View {
     }
 }
 
-struct MobileRelayConfigStatus: Decodable, Equatable {
+struct MobileRelayConfigStatus: Codable, Sendable, Equatable {
     let enabled: Bool
     let endpoint: String?
     let quicPort: Int?
@@ -1374,6 +1377,8 @@ struct CloudRelaySettingsView: View {
     @State private var cloudStatus: MobileCloudStatus?
     @State private var relayStatus: MobileRelayConfigStatus?
     @State private var isLoading = false
+    @State private var isLoadingSecurity = false
+    @State private var showLoginSecuritySheet = false
     @State private var isBusy = false
     @State private var bannerMessage: String?
     @State private var errorMessage: String?
@@ -1428,8 +1433,12 @@ struct CloudRelaySettingsView: View {
     @State private var relayTlsPin = ""
     @State private var relayFormLoaded = false
 
+    private var effectiveCloudStatus: MobileCloudStatus? {
+        cloudStatus ?? store.cloudStatus
+    }
+
     private var activeCloudDevices: [MobileCloudDevice] {
-        (cloudStatus?.devices ?? []).filter { ($0.revokedAt ?? "").isEmpty }
+        (effectiveCloudStatus?.devices ?? []).filter { ($0.revokedAt ?? "").isEmpty }
     }
 
     private var availableIOSProviders: [MobileCloudAuthProvider] {
@@ -1454,7 +1463,7 @@ struct CloudRelaySettingsView: View {
     }
 
     private var linkedIdentities: [MobileCloudAuthIdentity] {
-        cloudStatus?.identities ?? []
+        effectiveCloudStatus?.identities ?? []
     }
 
     private var linkableProviders: [MobileCloudAuthProvider] {
@@ -1510,8 +1519,42 @@ struct CloudRelaySettingsView: View {
                     }
                 }
 
-                if cloudStatus?.signedIn == true {
+                if effectiveCloudStatus?.signedIn == true {
+                    if effectiveCloudStatus?.sessionExpired == true {
+                        HStack(alignment: .top, spacing: 10) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 14))
+                                .foregroundStyle(LeverTheme.approvalAmber)
+                                .padding(.top, 1)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(L("云端登录态已过期", "Cloud Session Expired"))
+                                    .font(.system(size: 13.5, weight: .semibold))
+                                    .foregroundStyle(LeverTheme.inkPrimary)
+                                Text(L("请退出并重新登录，以恢复跨网远程连接与设备同步。", "Sign out and sign in again to restore remote relay access and device sync."))
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(LeverTheme.inkSecondary)
+                            }
+                            Spacer(minLength: 4)
+                        }
+                        .padding(12)
+                        .background(LeverTheme.surface)
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .strokeBorder(LeverTheme.approvalAmber.opacity(0.45), lineWidth: 0.75)
+                        )
+                    }
                     signedInContent
+                } else if effectiveCloudStatus == nil && isLoading {
+                    VStack(spacing: 10) {
+                        ProgressView()
+                            .tint(LeverTheme.inkSecondary)
+                        Text(L("正在加载账号状态…", "Loading account…"))
+                            .font(.system(size: 13))
+                            .foregroundStyle(LeverTheme.inkTertiary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 48)
                 } else {
                     signedOutContent
                 }
@@ -1528,7 +1571,7 @@ struct CloudRelaySettingsView: View {
                 backSystemImage: dismissOnPair ? "xmark" : "chevron.left",
                 onBack: { dismiss() }
             ) {
-                if cloudStatus?.signedIn == true {
+                if effectiveCloudStatus?.signedIn == true {
                     LiquidGlassIconButton(
                         systemImage: "pencil",
                         accessibilityLabel: L("编辑昵称与头像", "Edit Nickname & Avatar"),
@@ -1578,6 +1621,14 @@ struct CloudRelaySettingsView: View {
         }
         .sheet(isPresented: $showControlPlaneSheet) {
             controlPlaneSheet
+        }
+        .sheet(isPresented: $showLoginSecuritySheet) {
+            loginSecuritySheet
+        }
+        .onChange(of: showLoginSecuritySheet) { _, presented in
+            if presented {
+                Task { await loadSecurityDetails() }
+            }
         }
         .alert(L("重置设备信任并设为新根设备？", "Reset Device Trust?"), isPresented: $showResetRootConfirm) {
             Button(L("取消", "Cancel"), role: .cancel) {}
@@ -2388,248 +2439,7 @@ struct CloudRelaySettingsView: View {
         )
         .shadow(color: cardShadowColor, radius: 12, x: 0, y: 4)
 
-        // 2. Primary Email & Linked Sign-In Methods (Official Icons)
-        VStack(alignment: .leading, spacing: 7) {
-            sectionKicker(L("邮箱与登录方式", "Email & Sign-In Methods"))
-
-            VStack(spacing: 0) {
-                let hasEmailId = linkedIdentities.contains { $0.provider == "email" }
-                HStack(spacing: 11) {
-                    Image(systemName: "envelope.fill")
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(LeverTheme.inkPrimary)
-                        .frame(width: 30, height: 30)
-                        .background(LeverTheme.surfaceInset)
-                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(L("主邮箱", "Primary Email"))
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(LeverTheme.inkPrimary)
-                        Text(cloudStatus?.email ?? L("未设置", "Not set"))
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(LeverTheme.inkTertiary)
-                            .lineLimit(1)
-                    }
-
-                    Spacer(minLength: 6)
-
-                    Button {
-                        Haptics.light()
-                        openChangeEmailSheet()
-                    } label: {
-                        Text(hasEmailId ? L("更换", "Change") : L("绑定邮箱", "Link"))
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(LeverTheme.inkPrimary)
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 5)
-                            .background(LeverTheme.surfaceInset)
-                            .clipShape(Capsule())
-                    }
-                    .buttonStyle(CloudTactileButtonStyle())
-                    .disabled(isBusy)
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 11)
-
-                let totalLinked = linkedIdentities.count
-                ForEach(Array(linkedIdentities.enumerated()), id: \.element.id) { _, identity in
-                    insetRowDivider(leading: 54)
-                    HStack(spacing: 11) {
-                        OAuthProviderIconView(provider: identity.provider, size: 16)
-                            .foregroundStyle(LeverTheme.inkPrimary)
-                            .frame(width: 30, height: 30)
-                            .background(LeverTheme.surfaceInset)
-                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(Self.providerDisplayName(identity.provider))
-                                .font(.system(size: 14, weight: .semibold))
-                                .foregroundStyle(LeverTheme.inkPrimary)
-                            if let email = identity.email, !email.isEmpty {
-                                Text(email)
-                                    .font(.system(size: 11.5))
-                                    .foregroundStyle(LeverTheme.inkTertiary)
-                                    .lineLimit(1)
-                            }
-                        }
-
-                        Spacer(minLength: 6)
-
-                        Text(L("已关联", "Linked"))
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(LeverTheme.runningEmerald)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(LeverTheme.runningEmeraldSoft)
-                            .clipShape(Capsule())
-
-                        if totalLinked > 1 {
-                            Button {
-                                Haptics.light()
-                                pendingUnlinkIdentity = identity
-                            } label: {
-                                Text(L("解绑", "Unlink"))
-                                    .font(.system(size: 11.5, weight: .medium))
-                                    .foregroundStyle(LeverTheme.inkSecondary)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 4)
-                                    .background(LeverTheme.surfaceInset)
-                                    .clipShape(Capsule())
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(isBusy)
-                        }
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 11)
-                }
-
-                ForEach(Array(linkableProviders.enumerated()), id: \.element.id) { _, provider in
-                    insetRowDivider(leading: 54)
-                    HStack(spacing: 11) {
-                        OAuthProviderIconView(provider: provider.id, size: 16)
-                            .foregroundStyle(LeverTheme.inkPrimary)
-                            .frame(width: 30, height: 30)
-                            .background(LeverTheme.surfaceInset)
-                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(Self.providerDisplayName(provider.id))
-                                .font(.system(size: 14, weight: .semibold))
-                                .foregroundStyle(LeverTheme.inkPrimary)
-                            Text(L("未关联", "Not linked"))
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(LeverTheme.inkTertiary)
-                        }
-
-                        Spacer(minLength: 6)
-
-                        Button {
-                            Haptics.light()
-                            Task { await performOAuth(provider: provider, intent: "link") }
-                        } label: {
-                            HStack(spacing: 4) {
-                                if activeOAuthProvider == provider.id {
-                                    ProgressView()
-                                        .controlSize(.mini)
-                                        .tint(LeverTheme.inkPrimary)
-                                }
-                                Text(L("关联", "Link"))
-                                    .font(.system(size: 12, weight: .semibold))
-                            }
-                            .foregroundStyle(LeverTheme.inkPrimary)
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 5)
-                            .background(LeverTheme.surfaceInset)
-                            .clipShape(Capsule())
-                        }
-                        .buttonStyle(CloudTactileButtonStyle())
-                        .disabled(isBusy)
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 11)
-                }
-            }
-            .background(LeverTheme.surface)
-            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .strokeBorder(LeverTheme.hairline, lineWidth: 0.5)
-            )
-            .shadow(color: cardShadowColor, radius: 10, x: 0, y: 3)
-        }
-
-        // 2.5 Active Login Sessions
-        if let sessions = cloudStatus?.sessions, !sessions.isEmpty {
-            let otherCount = sessions.filter { !$0.current }.count
-            VStack(alignment: .leading, spacing: 7) {
-                HStack {
-                    sectionKicker(L("活跃登录会话（\(sessions.count)）", "Active Sessions (\(sessions.count))"))
-                    Spacer()
-                    if otherCount > 0 {
-                        Button {
-                            Haptics.light()
-                            Task { await revokeOtherSessions() }
-                        } label: {
-                            Text(L("下线其他 \(otherCount) 个", "Sign out \(otherCount) other"))
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundStyle(LeverTheme.inkSecondary)
-                                .padding(.top, 4)
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(isBusy)
-                    }
-                }
-
-                VStack(spacing: 0) {
-                    ForEach(Array(sessions.enumerated()), id: \.element.id) { idx, sess in
-                        if idx > 0 {
-                            insetRowDivider(leading: 54)
-                        }
-                        HStack(spacing: 11) {
-                            Image(systemName: Self.devicePlatformIcon(sess.devicePlatform ?? ""))
-                                .font(.system(size: 14.5, weight: .medium))
-                                .foregroundStyle(LeverTheme.inkPrimary)
-                                .frame(width: 30, height: 30)
-                                .background(LeverTheme.surfaceInset)
-                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-
-                            VStack(alignment: .leading, spacing: 2) {
-                                HStack(spacing: 5) {
-                                    Text(CloudAccountProfileHelper.formatSessionLabel(sess))
-                                        .font(.system(size: 13.5, weight: .semibold))
-                                        .foregroundStyle(LeverTheme.inkPrimary)
-                                        .lineLimit(1)
-                                    if sess.current {
-                                        miniTag(L("当前", "Current"))
-                                    }
-                                    if sess.ephemeral == true {
-                                        miniTag(L("7 天临时", "7-day"))
-                                    }
-                                }
-                                if let exp = sess.refreshExpiresAt, !exp.isEmpty {
-                                    Text(L("有效期至 \(String(exp.prefix(10)))", "Expires \(String(exp.prefix(10)))"))
-                                        .font(.system(size: 11.5))
-                                        .foregroundStyle(LeverTheme.inkTertiary)
-                                        .lineLimit(1)
-                                }
-                            }
-
-                            Spacer(minLength: 6)
-
-                            if !sess.current {
-                                Button {
-                                    Haptics.light()
-                                    Task { await revokeSession(sess.id) }
-                                } label: {
-                                    Text(L("下线", "Sign Out"))
-                                        .font(.system(size: 11.5, weight: .medium))
-                                        .foregroundStyle(LeverTheme.inkSecondary)
-                                        .padding(.horizontal, 9)
-                                        .padding(.vertical, 4.5)
-                                        .background(LeverTheme.surfaceInset)
-                                        .clipShape(Capsule())
-                                }
-                                .buttonStyle(.plain)
-                                .disabled(isBusy)
-                            }
-                        }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 11)
-                    }
-                }
-                .background(LeverTheme.surface)
-                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .strokeBorder(LeverTheme.hairline, lineWidth: 0.5)
-                )
-                .shadow(color: cardShadowColor, radius: 10, x: 0, y: 3)
-            }
-        }
-
-        // 3. Cloud Devices
+        // 2. Cloud Devices (High-Frequency Core Content)
         if !activeCloudDevices.isEmpty {
             VStack(alignment: .leading, spacing: 7) {
                 sectionKicker(L("云端设备（\(activeCloudDevices.count)）", "Cloud Devices (\(activeCloudDevices.count))"))
@@ -2726,19 +2536,36 @@ struct CloudRelaySettingsView: View {
             }
         }
 
-        // 4. Standalone Blind Relay Entry
+        // 3. Low-frequency Account & Connection Entries (Login Methods & Sessions moved to tertiary sheet)
         VStack(alignment: .leading, spacing: 7) {
-            sectionKicker(L("高级连接", "Advanced Connection"))
+            sectionKicker(L("安全与高级设置", "Security & Advanced"))
 
-            utilityRow(
-                icon: "server.rack",
-                title: L("独立盲中继（自部署）", "Standalone Blind Relay"),
-                subtitle: L("无需账号 · 自建 lever-relay", "Accountless self-hosted lever-relay"),
-                statusText: isStandaloneRelayActive ? L("已启用", "On") : L("未启用", "Off"),
-                statusActive: isStandaloneRelayActive
-            ) {
-                Haptics.light()
-                showRelaySheet = true
+            VStack(spacing: 0) {
+                utilityRow(
+                    icon: "lock.shield",
+                    title: L("登录方式与安全", "Sign-In & Security"),
+                    subtitle: (effectiveCloudStatus?.email?.isEmpty == false)
+                        ? (effectiveCloudStatus?.email ?? "")
+                        : L("主邮箱、第三方登录与活跃会话", "Email, OAuth providers & active sessions"),
+                    statusText: L("管理", "Manage"),
+                    statusActive: false
+                ) {
+                    Haptics.light()
+                    showLoginSecuritySheet = true
+                }
+
+                insetRowDivider(leading: 54)
+
+                utilityRow(
+                    icon: "server.rack",
+                    title: L("独立盲中继（自部署）", "Standalone Blind Relay"),
+                    subtitle: L("无需账号 · 自建 lever-relay", "Accountless self-hosted lever-relay"),
+                    statusText: isStandaloneRelayActive ? L("已启用", "On") : L("未启用", "Off"),
+                    statusActive: isStandaloneRelayActive
+                ) {
+                    Haptics.light()
+                    showRelaySheet = true
+                }
             }
             .background(LeverTheme.surface)
             .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
@@ -3172,20 +2999,333 @@ struct CloudRelaySettingsView: View {
         return f.string(fromByteCount: max(0, bytes))
     }
 
+    // MARK: - Tertiary Login Methods & Active Sessions Sheet
+
+    private var loginSecuritySheet: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 14) {
+                    if isLoadingSecurity && linkedIdentities.isEmpty && (cloudStatus?.sessions ?? []).isEmpty {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text(L("正在加载登录方式与会话…", "Loading sign-in methods & sessions…"))
+                                .font(.system(size: 13))
+                                .foregroundStyle(LeverTheme.inkSecondary)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 20)
+                    }
+
+                    // Primary Email & Linked Sign-In Methods
+                    VStack(alignment: .leading, spacing: 7) {
+                        sectionKicker(L("邮箱与登录方式", "Email & Sign-In Methods"))
+
+                        VStack(spacing: 0) {
+                            let hasEmailId = linkedIdentities.contains { $0.provider == "email" }
+                            HStack(spacing: 11) {
+                                Image(systemName: "envelope.fill")
+                                    .font(.system(size: 14, weight: .medium))
+                                    .foregroundStyle(LeverTheme.inkPrimary)
+                                    .frame(width: 30, height: 30)
+                                    .background(LeverTheme.surfaceInset)
+                                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(L("主邮箱", "Primary Email"))
+                                        .font(.system(size: 14, weight: .semibold))
+                                        .foregroundStyle(LeverTheme.inkPrimary)
+                                    Text(effectiveCloudStatus?.email ?? L("未设置", "Not set"))
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(LeverTheme.inkTertiary)
+                                        .lineLimit(1)
+                                }
+
+                                Spacer(minLength: 6)
+
+                                Button {
+                                    Haptics.light()
+                                    showLoginSecuritySheet = false
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                                        openChangeEmailSheet()
+                                    }
+                                } label: {
+                                    Text(hasEmailId ? L("更换", "Change") : L("绑定邮箱", "Link"))
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundStyle(LeverTheme.inkPrimary)
+                                        .padding(.horizontal, 11)
+                                        .padding(.vertical, 5)
+                                        .background(LeverTheme.surfaceInset)
+                                        .clipShape(Capsule())
+                                }
+                                .buttonStyle(CloudTactileButtonStyle())
+                                .disabled(isBusy)
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 11)
+
+                            let totalLinked = linkedIdentities.count
+                            ForEach(Array(linkedIdentities.enumerated()), id: \.element.id) { _, identity in
+                                insetRowDivider(leading: 54)
+                                HStack(spacing: 11) {
+                                    OAuthProviderIconView(provider: identity.provider, size: 16)
+                                        .foregroundStyle(LeverTheme.inkPrimary)
+                                        .frame(width: 30, height: 30)
+                                        .background(LeverTheme.surfaceInset)
+                                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(Self.providerDisplayName(identity.provider))
+                                            .font(.system(size: 14, weight: .semibold))
+                                            .foregroundStyle(LeverTheme.inkPrimary)
+                                        if let email = identity.email, !email.isEmpty {
+                                            Text(email)
+                                                .font(.system(size: 11.5))
+                                                .foregroundStyle(LeverTheme.inkTertiary)
+                                                .lineLimit(1)
+                                        }
+                                    }
+
+                                    Spacer(minLength: 6)
+
+                                    Text(L("已关联", "Linked"))
+                                        .font(.system(size: 11.5, weight: .medium))
+                                        .foregroundStyle(LeverTheme.runningEmerald)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3)
+                                        .background(LeverTheme.runningEmeraldSoft)
+                                        .clipShape(Capsule())
+
+                                    if totalLinked > 1 {
+                                        Button {
+                                            Haptics.light()
+                                            showLoginSecuritySheet = false
+                                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                                                pendingUnlinkIdentity = identity
+                                            }
+                                        } label: {
+                                            Text(L("解绑", "Unlink"))
+                                                .font(.system(size: 11.5, weight: .medium))
+                                                .foregroundStyle(LeverTheme.inkSecondary)
+                                                .padding(.horizontal, 8)
+                                                .padding(.vertical, 4)
+                                                .background(LeverTheme.surfaceInset)
+                                                .clipShape(Capsule())
+                                        }
+                                        .buttonStyle(.plain)
+                                        .disabled(isBusy)
+                                    }
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 11)
+                            }
+
+                            ForEach(Array(linkableProviders.enumerated()), id: \.element.id) { _, provider in
+                                insetRowDivider(leading: 54)
+                                HStack(spacing: 11) {
+                                    OAuthProviderIconView(provider: provider.id, size: 16)
+                                        .foregroundStyle(LeverTheme.inkPrimary)
+                                        .frame(width: 30, height: 30)
+                                        .background(LeverTheme.surfaceInset)
+                                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(Self.providerDisplayName(provider.id))
+                                            .font(.system(size: 14, weight: .semibold))
+                                            .foregroundStyle(LeverTheme.inkPrimary)
+                                        Text(L("未关联", "Not linked"))
+                                            .font(.system(size: 11.5))
+                                            .foregroundStyle(LeverTheme.inkTertiary)
+                                    }
+
+                                    Spacer(minLength: 6)
+
+                                    Button {
+                                        Haptics.light()
+                                        Task {
+                                            await performOAuth(provider: provider, intent: "link")
+                                            await loadSecurityDetails()
+                                        }
+                                    } label: {
+                                        HStack(spacing: 4) {
+                                            if activeOAuthProvider == provider.id {
+                                                ProgressView()
+                                                    .controlSize(.mini)
+                                                    .tint(LeverTheme.inkPrimary)
+                                            }
+                                            Text(L("关联", "Link"))
+                                                .font(.system(size: 12, weight: .semibold))
+                                        }
+                                        .foregroundStyle(LeverTheme.inkPrimary)
+                                        .padding(.horizontal, 11)
+                                        .padding(.vertical, 5)
+                                        .background(LeverTheme.surfaceInset)
+                                        .clipShape(Capsule())
+                                    }
+                                    .buttonStyle(CloudTactileButtonStyle())
+                                    .disabled(isBusy)
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 11)
+                            }
+                        }
+                        .background(LeverTheme.surface)
+                        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                .strokeBorder(LeverTheme.hairline, lineWidth: 0.5)
+                        )
+                    }
+
+                    // Active Login Sessions
+                    if let sessions = effectiveCloudStatus?.sessions, !sessions.isEmpty {
+                        let otherCount = sessions.filter { !$0.current }.count
+                        VStack(alignment: .leading, spacing: 7) {
+                            HStack {
+                                sectionKicker(L("活跃登录会话（\(sessions.count)）", "Active Sessions (\(sessions.count))"))
+                                Spacer()
+                                if otherCount > 0 {
+                                    Button {
+                                        Haptics.light()
+                                        Task {
+                                            await revokeOtherSessions()
+                                            await loadSecurityDetails()
+                                        }
+                                    } label: {
+                                        Text(L("下线其他 \(otherCount) 个", "Sign out \(otherCount) other"))
+                                            .font(.system(size: 11.5, weight: .medium))
+                                            .foregroundStyle(LeverTheme.inkSecondary)
+                                            .padding(.top, 4)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(isBusy)
+                                }
+                            }
+
+                            VStack(spacing: 0) {
+                                ForEach(Array(sessions.enumerated()), id: \.element.id) { idx, sess in
+                                    if idx > 0 {
+                                        insetRowDivider(leading: 54)
+                                    }
+                                    HStack(spacing: 11) {
+                                        Image(systemName: Self.devicePlatformIcon(sess.devicePlatform ?? ""))
+                                            .font(.system(size: 14.5, weight: .medium))
+                                            .foregroundStyle(LeverTheme.inkPrimary)
+                                            .frame(width: 30, height: 30)
+                                            .background(LeverTheme.surfaceInset)
+                                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            HStack(spacing: 5) {
+                                                Text(CloudAccountProfileHelper.formatSessionLabel(sess))
+                                                    .font(.system(size: 13.5, weight: .semibold))
+                                                    .foregroundStyle(LeverTheme.inkPrimary)
+                                                    .lineLimit(1)
+                                                if sess.current {
+                                                    miniTag(L("当前", "Current"))
+                                                }
+                                                if sess.ephemeral == true {
+                                                    miniTag(L("7 天临时", "7-day"))
+                                                }
+                                            }
+                                            if let exp = sess.refreshExpiresAt, !exp.isEmpty {
+                                                Text(L("有效期至 \(String(exp.prefix(10)))", "Expires \(String(exp.prefix(10)))"))
+                                                    .font(.system(size: 11.5))
+                                                    .foregroundStyle(LeverTheme.inkTertiary)
+                                                    .lineLimit(1)
+                                            }
+                                        }
+
+                                        Spacer(minLength: 6)
+
+                                        if !sess.current {
+                                            Button {
+                                                Haptics.light()
+                                                Task {
+                                                    await revokeSession(sess.id)
+                                                    await loadSecurityDetails()
+                                                }
+                                            } label: {
+                                                Text(L("下线", "Sign Out"))
+                                                    .font(.system(size: 11.5, weight: .medium))
+                                                    .foregroundStyle(LeverTheme.inkSecondary)
+                                                    .padding(.horizontal, 9)
+                                                    .padding(.vertical, 4.5)
+                                                    .background(LeverTheme.surfaceInset)
+                                                    .clipShape(Capsule())
+                                            }
+                                            .buttonStyle(.plain)
+                                            .disabled(isBusy)
+                                        }
+                                    }
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 11)
+                                }
+                            }
+                            .background(LeverTheme.surface)
+                            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                    .strokeBorder(LeverTheme.hairline, lineWidth: 0.5)
+                            )
+                        }
+                    }
+                }
+                .padding(.horizontal, 18)
+                .padding(.top, 10)
+                .padding(.bottom, 28)
+            }
+            .background(LeverTheme.canvas.ignoresSafeArea())
+            .navigationTitle(L("登录方式与安全", "Sign-In & Security"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(L("完成", "Done")) { showLoginSecuritySheet = false }
+                        .foregroundStyle(LeverTheme.inkSecondary)
+                }
+            }
+        }
+    }
+
     @MainActor
     private func loadAll() async {
+        // Hydrate immediately from store/Keychain cache so signed-in views open in 0ms without flicker.
+        if cloudStatus == nil, let shared = store.cloudStatus {
+            cloudStatus = shared
+            if controlPlaneInput.isEmpty, let url = shared.controlPlaneUrl {
+                controlPlaneInput = url
+            }
+        }
+        if relayStatus == nil, let sharedRelay = store.relayConfigStatus {
+            relayStatus = sharedRelay
+        }
+
         isLoading = true
         defer { isLoading = false }
         LeverBridge.shared.start()
-        if let st: MobileCloudStatus = try? await LeverBridge.shared.request("GET", path: "/native/cloud/status") {
+
+        if cloudStatus == nil {
+            if let cached: MobileCloudStatus = try? await LeverBridge.shared.request("GET", path: "/native/cloud/status?cached=1&scope=summary") {
+                cloudStatus = cached
+                store.updateCachedCloudStatus(cached)
+                if controlPlaneInput.isEmpty, let url = cached.controlPlaneUrl {
+                    controlPlaneInput = url
+                }
+            }
+        }
+
+        async let liveCloudTask: MobileCloudStatus? = try? await LeverBridge.shared.request("GET", path: "/native/cloud/status?scope=summary")
+        async let liveRelayTask: MobileRelayConfigStatus? = try? await LeverBridge.shared.request("GET", path: "/native/relay/config")
+
+        if let st = await liveCloudTask {
             cloudStatus = st
+            store.updateCachedCloudStatus(st)
             if controlPlaneInput.isEmpty, let url = st.controlPlaneUrl {
                 controlPlaneInput = url
             }
         }
-        await loadProviders()
-        if let rs: MobileRelayConfigStatus = try? await LeverBridge.shared.request("GET", path: "/native/relay/config") {
+        if let rs = await liveRelayTask {
             relayStatus = rs
+            store.relayConfigStatus = rs
             if !relayFormLoaded {
                 relayEnabled = rs.enabled
                 relayEndpoint = rs.endpoint ?? ""
@@ -3194,6 +3334,22 @@ struct CloudRelaySettingsView: View {
                 relayFormLoaded = true
             }
         }
+        if effectiveCloudStatus?.signedIn != true {
+            await loadProviders()
+        }
+    }
+
+    @MainActor
+    private func loadSecurityDetails() async {
+        isLoadingSecurity = true
+        defer { isLoadingSecurity = false }
+        async let fullTask: MobileCloudStatus? = try? await LeverBridge.shared.request("GET", path: "/native/cloud/status?scope=security")
+        async let providersTask: Void = loadProviders()
+        if let st = await fullTask {
+            cloudStatus = st
+            store.updateCachedCloudStatus(st)
+        }
+        await providersTask
     }
 
     @MainActor

@@ -3165,6 +3165,16 @@ final class WorksStore {
             return .snoozed
         }
         if task.status == .review {
+            if task.record == "automation",
+               task.execution?.status == "completed" {
+                let state = task.execution?.notificationState
+                let legacySilent = state == nil
+                    ? task.automationId.flatMap { plan(task.deviceId, $0) }.map { notifyPolicy(of: $0) == "silent" } ?? false
+                    : false
+                if state == "quiet" || state == "handled" || legacySilent {
+                    return nil
+                }
+            }
             return .review
         }
         if task.status == .unconfirmed {
@@ -3388,7 +3398,10 @@ final class WorksStore {
         if run.status == "failed" || run.status == "waiting_user" { return false }
         if let ids = run.workItemIds, !ids.isEmpty { return false }
         if run.status == "skipped" { return true }
-        if let plan, notifyPolicy(of: plan) == "silent", run.status == "completed" { return true }
+        if run.status != "completed" { return false }
+        if run.notificationState == "quiet" { return true }
+        if run.notificationState == "active" { return false }
+        if let plan, notifyPolicy(of: plan) == "silent" { return true }
         return false
     }
 

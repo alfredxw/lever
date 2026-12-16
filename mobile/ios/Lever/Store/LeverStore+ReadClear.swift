@@ -377,7 +377,7 @@ extension LeverStore {
         pending: Int,
         status: String
     ) -> Bool {
-        if session.type == "topic" && isTopicPinned(deviceId: deviceId, session: session) {
+        if isTopicPinned(deviceId: deviceId, session: session) {
             return true
         }
         if isSessionProtectedByWatch(deviceId: deviceId, sessionId: session.id) {

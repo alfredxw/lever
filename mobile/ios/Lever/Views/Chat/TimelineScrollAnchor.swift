@@ -2907,6 +2907,8 @@ struct TimelineScaffold<
     var onUserScrollInteraction: (() -> Void)? = nil
     var onAnchorFinished: ((String) -> Void)? = nil
     var onSaveScrollState: ((String, SavedTimelineScrollState) -> Void)? = nil
+    var showDimScrim: Bool = false
+    var onTapDimScrim: (() -> Void)? = nil
     @ViewBuilder var rowContent: (Int, Item) -> RowContent
     @ViewBuilder var emptyContent: () -> EmptyContent
     @ViewBuilder var topBar: () -> TopBar
@@ -3030,7 +3032,21 @@ struct TimelineScaffold<
                 reduceMotion ? .easeOut(duration: 0.15) : .spring(response: 0.26, dampingFraction: 0.88),
                 value: initialContentVisible && !items.isEmpty && !following && farFromBottom
             )
+
+            if showDimScrim {
+                Rectangle()
+                    .fill(LeverTheme.canvas.opacity(0.62))
+                    .background(.ultraThinMaterial)
+                    .ignoresSafeArea()
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        onTapDimScrim?()
+                    }
+                    .transition(.opacity)
+                    .zIndex(2)
+            }
         }
+        .animation(.easeOut(duration: 0.18), value: showDimScrim)
         .floatingTopBar {
             topBar()
         }

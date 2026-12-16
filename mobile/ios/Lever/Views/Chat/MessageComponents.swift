@@ -346,6 +346,16 @@ struct RunTurnView: View, Equatable {
         return run.status
     }
 
+    private var activeRunLabel: String {
+        if run.pauseRequested == true { return L("暂停中…", "Pausing…") }
+        if effectiveStatus == "running", let position = run.modelQueuePosition {
+            return position > 0
+                ? L("模型排队中 · 第 \(position) 位", "Model queue · Position \(position)")
+                : L("模型排队中", "Waiting for model capacity")
+        }
+        return runStatusLabel(effectiveStatus)
+    }
+
     private var isSendingPending: Bool {
         effectiveStatus == "sending"
     }
@@ -1048,7 +1058,7 @@ struct RunTurnView: View, Equatable {
                                 ProgressView()
                                     .scaleEffect(0.72)
                                     .tint(effectiveStatus == "unknown" ? LeverTheme.approvalAmber : LeverTheme.runningEmerald)
-                                Text(run.pauseRequested == true ? L("暂停中…", "Pausing…") : runStatusLabel(effectiveStatus))
+                                Text(activeRunLabel)
                                     .font(.system(size: 12, weight: .medium))
                                     .foregroundStyle((effectiveStatus == "waiting_user" || effectiveStatus == "unknown") ? LeverTheme.approvalAmber : LeverTheme.runningEmerald)
                                 Spacer()
@@ -2683,6 +2693,15 @@ struct InlineTopicCardView: View, Equatable {
                             .transition(.opacity)
                     } else if topic.isCleared {
                         Text(L("已清理", "Cleared"))
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(LeverTheme.inkTertiary)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2.5)
+                            .background(LeverTheme.surfaceInset)
+                            .clipShape(Capsule())
+                            .transition(.opacity)
+                    } else if topic.isQuiet {
+                        Text(L("静默", "Quiet"))
                             .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(LeverTheme.inkTertiary)
                             .padding(.horizontal, 7)

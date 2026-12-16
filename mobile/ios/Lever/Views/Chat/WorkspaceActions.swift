@@ -135,6 +135,8 @@ struct ConversationTopBar<TitleMenu: View>: View {
     let sessionId: String?
     let showDrawerUnreadDot: Bool
     var showTitleChevron: Bool = false
+    var masterHistoryCount: Int? = nil
+    var onOpenMasterHistory: (() -> Void)? = nil
     let onBack: () -> Void
     let onOpenDrawer: () -> Void
     var onSendTerminalReference: ((MessageReference) -> Void)? = nil
@@ -153,6 +155,8 @@ struct ConversationTopBar<TitleMenu: View>: View {
         sessionId: String?,
         showDrawerUnreadDot: Bool,
         showTitleChevron: Bool = false,
+        masterHistoryCount: Int? = nil,
+        onOpenMasterHistory: (() -> Void)? = nil,
         onBack: @escaping () -> Void,
         onOpenDrawer: @escaping () -> Void,
         onSendTerminalReference: ((MessageReference) -> Void)? = nil,
@@ -169,6 +173,8 @@ struct ConversationTopBar<TitleMenu: View>: View {
         self.sessionId = sessionId
         self.showDrawerUnreadDot = showDrawerUnreadDot
         self.showTitleChevron = showTitleChevron
+        self.masterHistoryCount = masterHistoryCount
+        self.onOpenMasterHistory = onOpenMasterHistory
         self.onBack = onBack
         self.onOpenDrawer = onOpenDrawer
         self.onSendTerminalReference = onSendTerminalReference
@@ -226,6 +232,17 @@ struct ConversationTopBar<TitleMenu: View>: View {
             Spacer(minLength: 0)
 
             HStack(spacing: 8) {
+                if let onOpenMasterHistory {
+                    Button {
+                        Haptics.light()
+                        onOpenMasterHistory()
+                    } label: {
+                        masterHistoryGlyph
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(L("查看延后与已处理记录", "View snoozed and resolved history"))
+                }
+
                 WorkspaceActions(
                     device: device,
                     agent: agentId,
@@ -300,6 +317,31 @@ struct ConversationTopBar<TitleMenu: View>: View {
             icon
                 .background(LeverTheme.surfaceInset, in: Circle())
                 .overlay(Circle().strokeBorder(LeverTheme.hairline, lineWidth: 0.5))
+        }
+    }
+
+    @ViewBuilder
+    private var masterHistoryGlyph: some View {
+        let count = masterHistoryCount ?? 0
+        let content = HStack(spacing: 4) {
+            Image(systemName: "clock.arrow.circlepath")
+                .font(.system(size: 14.5, weight: .medium))
+            if count > 0 {
+                Text("\(count)")
+                    .font(.system(size: 12, weight: .semibold).monospacedDigit())
+            }
+        }
+        .foregroundStyle(LeverTheme.inkPrimary)
+        .padding(.horizontal, count > 0 ? 11 : 0)
+        .frame(minWidth: 38, minHeight: 38)
+        .contentShape(Capsule())
+
+        if #available(iOS 26.0, *) {
+            content.glassEffect(.regular.interactive(), in: Capsule())
+        } else {
+            content
+                .background(LeverTheme.surfaceInset, in: Capsule())
+                .overlay(Capsule().strokeBorder(LeverTheme.hairline, lineWidth: 0.5))
         }
     }
 

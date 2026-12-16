@@ -157,6 +157,7 @@ struct TaskExecution: Codable, Sendable, Hashable {
     let runId: String
     var status: String
     var activityAt: String? = nil
+    var notificationState: String? = nil
     var done: Bool
 }
 
@@ -545,6 +546,7 @@ struct AutomationRun: Codable, Sendable, Hashable, Identifiable {
     var changeSummary: AutomationChangeSummary? = nil
     var scopePath: String? = nil
     var replyCount: Int? = nil
+    var notificationState: String? = nil
     var workItemIds: [String]? = nil
     var execution: TaskExecution? = nil
 }

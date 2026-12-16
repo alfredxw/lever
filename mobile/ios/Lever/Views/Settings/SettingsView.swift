@@ -19,8 +19,6 @@ struct SettingsView: View {
     @State private var pairAnother = false
     @State private var reconnectTarget: DeviceInfo?
     @State private var unpairTarget: String?
-    @State private var cloudStatus: MobileCloudStatus?
-    @State private var relayStatus: MobileRelayConfigStatus?
     @State private var showQuickScanner = false
     @State private var pendingWebQRLink: String?
     @State private var pendingWebQRName: String = ""
@@ -142,8 +140,8 @@ struct SettingsView: View {
             // Scheme A: Lever Cloud Identity Card (Apple Settings Profile Card style)
             Section {
                 MeAccountIdentityCard(
-                    cloud: cloudStatus,
-                    relay: relayStatus
+                    cloud: store.cloudStatus,
+                    relay: store.relayConfigStatus
                 ) {
                     onOpenSettings(.cloudRelay)
                 }
@@ -157,6 +155,8 @@ struct SettingsView: View {
                 } else {
                     ForEach(store.hostDevices) { host in
                         let isDirect = store.isDirectPeer(host.id)
+                        let isCloudOrRelay = store.isCloudOrRelayPeer(host)
+                        let canInspect = isDirect || isCloudOrRelay
                         let rowContent = HStack(spacing: 10) {
                             Image(systemName: host.platform == "darwin" ? "laptopcomputer" : "desktopcomputer")
                                 .font(.system(size: 17))
@@ -169,13 +169,13 @@ struct SettingsView: View {
                                     .foregroundStyle(LeverTheme.inkPrimary)
                                 Text(hostSubtitle(host))
                                     .font(.system(size: 12))
-                                    .foregroundStyle(LeverTheme.inkTertiary)
+                                    .foregroundStyle(host.online ? LeverTheme.inkTertiary : LeverTheme.approvalAmber)
                                     .lineLimit(1)
                             }
 
                             Spacer()
 
-                            if isDirect && !host.online {
+                            if canInspect && !host.online {
                                 Text(L("重连", "Reconnect"))
                                     .font(.system(size: 12.5, weight: .semibold))
                                     .foregroundStyle(LeverTheme.inkPrimary)
@@ -194,7 +194,7 @@ struct SettingsView: View {
                                 }
                             }
 
-                            if isDirect {
+                            if canInspect {
                                 Image(systemName: "chevron.right")
                                     .font(.system(size: 12, weight: .semibold))
                                     .foregroundStyle(LeverTheme.inkTertiary)
@@ -204,7 +204,7 @@ struct SettingsView: View {
                         .contentShape(Rectangle())
 
                         Group {
-                            if isDirect {
+                            if canInspect {
                                 Button {
                                     Haptics.light()
                                     reconnectTarget = host
@@ -217,7 +217,7 @@ struct SettingsView: View {
                             }
                         }
                         .swipeActions {
-                            if isDirect {
+                            if isDirect && !isCloudOrRelay {
                                 Button(L("解除直连", "Unpair"), role: .destructive) {
                                     unpairTarget = host.id
                                     confirmUnpair = true
@@ -387,9 +387,6 @@ struct SettingsView: View {
             await refreshDiagnostics()
             await refreshCloudRelaySummary()
         }
-        .onAppear {
-            Task { await refreshCloudRelaySummary() }
-        }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
             Task {
                 await refreshDiagnostics()
@@ -399,7 +396,7 @@ struct SettingsView: View {
         .sheet(isPresented: $showQuickScanner) {
             QRScannerSheet(
                 title: L("扫一扫", "Scan QR Code"),
-                hint: cloudStatus?.signedIn == true
+                hint: store.cloudStatus?.signedIn == true
                     ? L("对准网页登录、新设备添加或电脑配对二维码", "Align a web login, device invite, or pairing QR code")
                     : L("对准已有设备的添加二维码或电脑配对二维码", "Align a cloud invite QR or computer pairing QR code"),
                 validator: { raw in
@@ -463,7 +460,9 @@ struct SettingsView: View {
             PairingView(store: store)
         }
         .sheet(item: $reconnectTarget) { device in
-            DirectReconnectSheet(store: store, device: device)
+            DirectReconnectSheet(store: store, device: device) {
+                onOpenSettings(.cloudRelay)
+            }
         }
         .alert(
             store.isDemoMode
@@ -504,8 +503,7 @@ struct SettingsView: View {
 
     @MainActor
     private func refreshCloudRelaySummary() async {
-        cloudStatus = try? await LeverBridge.shared.request("GET", path: "/native/cloud/status")
-        relayStatus = try? await LeverBridge.shared.request("GET", path: "/native/relay/config")
+        await store.refreshCloudSummary(cachedFirst: true, includeSecurity: false)
     }
 
     private func handleQuickScannedQR(_ raw: String) {
@@ -619,10 +617,10 @@ struct SettingsView: View {
         if activeRoutes.contains("lan") {
             return L("局域网直连", "LAN Direct")
         }
-        if cloudStatus?.signedIn == true {
+        if store.cloudStatus?.signedIn == true || store.hostDevices.contains(where: { $0.cloudManaged == true || $0.accessMode == "cloud" }) {
             return "Lever Cloud"
         }
-        if relayStatus?.enabled == true {
+        if store.relayConfigStatus?.enabled == true || store.hostDevices.contains(where: { $0.accessMode == "standalone_relay" }) {
             return L("独立盲中继", "Standalone Relay")
         }
         return L("局域网直连", "LAN Direct")
@@ -635,7 +633,7 @@ struct SettingsView: View {
         let label: String
         switch raw {
         case "lan": label = L("局域网", "LAN")
-        case "relay": label = L("盲中继", "Relay")
+        case "relay": label = L("云端中继", "Relay")
         case "ssh": label = "SSH"
         default: label = L("远程", "Remote")
         }
@@ -648,7 +646,7 @@ struct SettingsView: View {
     private func hostSubtitle(_ host: DeviceInfo) -> String {
         let presence: String
         if !host.online {
-            presence = L("离线", "Offline")
+            presence = store.conciseOfflineLabel(for: host)
         } else if host.isDesktopActive {
             presence = L("桌面打开活跃", "Desktop Active")
         } else {
@@ -657,9 +655,11 @@ struct SettingsView: View {
         var parts = [host.platform]
         if host.online, let routeText = routeBadgeText(route: host.route, rttMs: host.rttMs) {
             parts.append(routeText)
+        } else if !host.online && store.isCloudOrRelayPeer(host) {
+            parts.append(host.accessMode == "standalone_relay" ? L("独立中继", "Relay") : "Lever Cloud")
         }
         parts.append(presence)
-        if let lanAddr = store.directPeerEndpoints[host.id]?.lanAddr, !lanAddr.isEmpty {
+        if !store.isCloudOrRelayPeer(host), let lanAddr = store.directPeerEndpoints[host.id]?.lanAddr, !lanAddr.isEmpty {
             parts.append(lanAddr)
         }
         return parts.joined(separator: " · ")
@@ -705,10 +705,13 @@ private struct MeAccountIdentityCard: View {
 
     private var signedInMetaText: String {
         guard let cloud, cloud.signedIn else { return "" }
+        if cloud.sessionExpired == true {
+            return L("登录态已过期 · 点击重新登录", "Session expired · Tap to sign in again")
+        }
         if !cloud.endorsed {
             return L("等待已有设备批准背书", "Waiting for device endorsement")
         }
-        var parts: [String] = [L("在线", "Online")]
+        var parts: [String] = []
         if activeDeviceCount > 0 {
             parts.append(L("\(activeDeviceCount) 台设备", "\(activeDeviceCount) devices"))
         } else {
@@ -770,9 +773,9 @@ private struct MeAccountIdentityCard: View {
                         }
 
                         Text(signedInMetaText)
-                            .font(.system(size: 11.5, weight: cloud?.endorsed == true ? .regular : .medium))
+                            .font(.system(size: 11.5, weight: (cloud?.endorsed == true && cloud?.sessionExpired != true) ? .regular : .medium))
                             .monospacedDigit()
-                            .foregroundStyle(cloud?.endorsed == true ? LeverTheme.inkTertiary : LeverTheme.approvalAmber)
+                            .foregroundStyle((cloud?.endorsed == true && cloud?.sessionExpired != true) ? LeverTheme.inkTertiary : LeverTheme.approvalAmber)
                             .lineLimit(1)
                             .padding(.top, 1)
                     } else {
@@ -808,7 +811,7 @@ private struct MeAccountIdentityCard: View {
                 email: cloud?.email,
                 avatar: cloud?.avatar,
                 size: 48,
-                statusColor: cloud?.endorsed == true ? LeverTheme.runningEmerald : LeverTheme.approvalAmber,
+                statusColor: (cloud?.endorsed == true && cloud?.sessionExpired != true) ? LeverTheme.runningEmerald : LeverTheme.approvalAmber,
                 showEditBadge: false
             )
         } else {
@@ -889,212 +892,260 @@ struct DirectReconnectSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Bindable var store: LeverStore
     let device: DeviceInfo
+    var onOpenCloudAccount: (() -> Void)? = nil
 
     @State private var addressText = ""
     @State private var isConnecting = false
+    @State private var isRetryingChannel = false
     @State private var activeSavedAddress: String?
     @State private var errorMessage: String?
+    @State private var statusBanner: String?
     @State private var showScanner = false
+    @State private var showAdvancedLAN = false
     @State private var confirmUnpair = false
 
     private var liveDevice: DeviceInfo {
         store.hostDevices.first { $0.id == device.id } ?? device
     }
 
+    private var isCloudOrRelay: Bool {
+        store.isCloudOrRelayPeer(liveDevice)
+    }
+
+    private var disconnectStage: String {
+        store.effectiveDisconnectStage(for: liveDevice)
+    }
+
     private var savedAddresses: [String] {
         store.directPeerEndpoints[device.id]?.savedAddresses ?? []
+    }
+
+    private enum HopState {
+        case ok, failed, unknown
+    }
+
+    private var phoneToRelayState: HopState {
+        if liveDevice.online { return .ok }
+        switch disconnectStage {
+        case "host_offline":
+            return .ok
+        case "local_offline", "cloud_auth_expired", "cloud_unreachable", "relay_unreachable":
+            return .failed
+        default:
+            return .failed
+        }
+    }
+
+    private var relayToHostState: HopState {
+        if liveDevice.online { return .ok }
+        switch disconnectStage {
+        case "host_offline", "revoked", "denied":
+            return .failed
+        case "local_offline", "cloud_auth_expired", "cloud_unreachable", "relay_unreachable":
+            return .unknown
+        default:
+            return .unknown
+        }
+    }
+
+    private var diagnosisTitle: String {
+        if liveDevice.online {
+            if liveDevice.route == "lan" {
+                return L("已通过局域网直连", "Connected via LAN Direct")
+            }
+            if liveDevice.route == "relay" {
+                return liveDevice.accessMode == "standalone_relay"
+                    ? L("已通过独立盲中继连接", "Connected via Standalone Relay")
+                    : L("已通过 Lever Cloud 中继连接", "Connected via Lever Cloud Relay")
+            }
+            return L("当前在线", "Connected")
+        }
+        return store.conciseOfflineLabel(for: liveDevice)
+    }
+
+    private var diagnosisDetail: String {
+        if liveDevice.online {
+            return isCloudOrRelay
+                ? L("同局域网时会自动升级直连，跨网时自动经加密盲中继转发。", "Automatically upgrades to LAN direct on the same Wi-Fi, and relays end-to-end encrypted across networks.")
+                : L("当前已与电脑保持局域网直连。", "Currently connected directly over LAN.")
+        }
+        switch disconnectStage {
+        case "local_offline":
+            return L("当前手机无可用网络连接，请检查 Wi-Fi 或蜂窝网络后重试。", "This device has no network connection. Check Wi-Fi or cellular data and retry.")
+        case "cloud_auth_expired":
+            return L("Lever Cloud 登录态已失效，无法获取中继凭证。请重新登录后恢复远程连接。", "Your Lever Cloud sign-in has expired and cannot mint relay credentials. Sign in again to restore remote access.")
+        case "cloud_unreachable":
+            return L("手机暂时无法连接到 Lever Cloud 控制面，可能是当前网络受限或服务短暂波动，可直接点击重试。", "Unable to reach Lever Cloud control plane right now. Check your network or retry shortly.")
+        case "relay_unreachable":
+            return L("手机无法连接到云端中继节点（本机 ↔ Relay 中断），请检查当前网络、VPN 或代理设置后重试。", "Cannot reach the Cloud Relay server (Phone ↔ Relay disconnected). Check your network, VPN, or proxy and retry.")
+        case "host_offline":
+            return L("手机已连上云端中继，但目标电脑「\(liveDevice.name)」当前未在线（可能已休眠、断网或未启动 Lever）。", "Connected to Cloud Relay, but \"\(liveDevice.name)\" is offline (it may be asleep, disconnected, or Lever is not running).")
+        case "revoked", "denied":
+            return L("目标电脑已撤销本设备的访问授权，请在电脑端重新背书或重新配对。", "Access for this device was revoked by the host computer. Re-endorse or pair again from Desktop.")
+        default:
+            return L("无法在当前局域网连接到电脑，确认在同一 Wi-Fi 后可点击重试或更新局域网地址。", "Could not reach this computer on the current LAN. Retry on the same Wi-Fi or update its LAN address.")
+        }
     }
 
     var body: some View {
         NavigationStack {
             List {
+                // 1. Device & Three-Segment Topology Card
                 Section {
-                    HStack(spacing: 12) {
-                        Image(systemName: liveDevice.platform == "darwin" ? "laptopcomputer" : "desktopcomputer")
-                            .font(.system(size: 20))
-                            .foregroundStyle(LeverTheme.inkPrimary)
-                            .frame(width: 36, height: 36)
-                            .background(LeverTheme.surfaceInset)
-                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(liveDevice.name)
-                                .font(.system(size: 16, weight: .semibold))
+                    VStack(alignment: .leading, spacing: 14) {
+                        HStack(spacing: 12) {
+                            Image(systemName: liveDevice.platform == "darwin" ? "laptopcomputer" : "desktopcomputer")
+                                .font(.system(size: 20))
                                 .foregroundStyle(LeverTheme.inkPrimary)
-                            HStack(spacing: 5) {
-                                Circle()
-                                    .fill(liveDevice.online ? LeverTheme.runningEmerald : LeverTheme.inkTertiary)
-                                    .frame(width: 7, height: 7)
-                                Text(liveDevice.online ? L("当前在线", "Online") : L("局域网未连接", "LAN Disconnected"))
-                                    .font(.system(size: 12.5))
-                                    .foregroundStyle(liveDevice.online ? LeverTheme.runningEmerald : LeverTheme.inkSecondary)
+                                .frame(width: 38, height: 38)
+                                .background(LeverTheme.surfaceInset)
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(liveDevice.name)
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .foregroundStyle(LeverTheme.inkPrimary)
+                                HStack(spacing: 5) {
+                                    Circle()
+                                        .fill(liveDevice.online ? LeverTheme.runningEmerald : (disconnectStage == "host_offline" ? LeverTheme.approvalAmber : LeverTheme.unreadRed))
+                                        .frame(width: 7, height: 7)
+                                    Text(diagnosisTitle)
+                                        .font(.system(size: 12.5, weight: .medium))
+                                        .foregroundStyle(liveDevice.online ? LeverTheme.runningEmerald : LeverTheme.inkSecondary)
+                                }
+                            }
+                            Spacer()
+                            if let rtt = liveDevice.rttMs, liveDevice.online, rtt > 0 {
+                                Text("\(rtt) ms")
+                                    .font(.system(size: 11.5, design: .monospaced))
+                                    .foregroundStyle(LeverTheme.inkTertiary)
                             }
                         }
-                        Spacer()
+
+                        if isCloudOrRelay {
+                            threeSegmentChainView
+                        }
+
+                        Text(diagnosisDetail)
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(LeverTheme.inkSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        if let rawErr = liveDevice.disconnectReason, !rawErr.isEmpty, !liveDevice.online {
+                            Text(rawErr)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(LeverTheme.inkTertiary)
+                                .lineLimit(2)
+                        }
                     }
-                    .padding(.vertical, 2)
-                } footer: {
-                    Text(L(
-                        "设备身份与配对凭证保持不变，换网后只需更新当前局域网地址即可恢复直连，无需重新配对。",
-                        "Device identity and pairing credentials stay intact. Update the current LAN address after switching networks to reconnect without re-pairing."
-                    ))
+                    .padding(.vertical, 4)
                 }
 
+                // 2. Primary One-Tap Retry / Reconnect Action
                 Section {
+                    if disconnectStage == "cloud_auth_expired", let onOpenCloudAccount {
+                        Button {
+                            Haptics.light()
+                            dismiss()
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                                onOpenCloudAccount()
+                            }
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "person.badge.key.fill")
+                                    .font(.system(size: 15, weight: .semibold))
+                                Text(L("前往重新登录 Lever Cloud", "Sign In to Lever Cloud"))
+                                    .font(.system(size: 15, weight: .semibold))
+                            }
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 44)
+                            .background(LeverTheme.inkPrimary)
+                            .foregroundStyle(LeverTheme.surface)
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
+                    }
+
                     Button {
                         Haptics.light()
-                        errorMessage = nil
-                        showScanner = true
+                        Task { await retryPeerConnection() }
                     } label: {
-                        HStack(spacing: 10) {
-                            Image(systemName: "qrcode.viewfinder")
-                                .font(.system(size: 16, weight: .semibold))
-                            Text(L("扫描电脑端地址码", "Scan Desktop Address QR"))
+                        HStack(spacing: 8) {
+                            if isRetryingChannel {
+                                ProgressView()
+                                    .controlSize(.small)
+                                    .tint(disconnectStage == "cloud_auth_expired" ? LeverTheme.inkPrimary : LeverTheme.surface)
+                            } else {
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.system(size: 15, weight: .semibold))
+                            }
+                            Text(isRetryingChannel
+                                ? L("正在重试连接…", "Retrying connection…")
+                                : (liveDevice.online ? L("刷新连接状态", "Refresh Connection") : L("立即重试重连", "Retry Connection Now")))
                                 .font(.system(size: 15, weight: .semibold))
                         }
                         .frame(maxWidth: .infinity)
                         .frame(height: 44)
-                        .background(LeverTheme.inkPrimary)
-                        .foregroundStyle(LeverTheme.surface)
+                        .background(disconnectStage == "cloud_auth_expired" ? LeverTheme.surfaceInset : LeverTheme.inkPrimary)
+                        .foregroundStyle(disconnectStage == "cloud_auth_expired" ? LeverTheme.inkPrimary : LeverTheme.surface)
                         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
                     .buttonStyle(.plain)
-                    .disabled(isConnecting)
+                    .disabled(isRetryingChannel || isConnecting)
                     .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
-                } footer: {
-                    Text(L(
-                        "在电脑端「设置 → 远程与设备」点击本机旁的「地址码」即可扫码。",
-                        "On Desktop, open Settings → Remote & Devices and click Address QR next to this computer."
-                    ))
-                }
 
-                Section {
-                    HStack(spacing: 8) {
-                        TextField(L("输入电脑 IP（如 192.0.2.10）", "Enter computer IP (e.g. 192.0.2.10)"), text: $addressText)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .keyboardType(.URL)
-                            .font(.system(size: 14, design: .monospaced))
-                            .foregroundStyle(LeverTheme.inkPrimary)
-                            .submitLabel(.go)
-                            .onSubmit {
-                                let trimmed = addressText.trimmingCharacters(in: .whitespacesAndNewlines)
-                                if !trimmed.isEmpty {
-                                    Task { await connect(using: trimmed) }
-                                }
-                            }
-
-                        if addressText.isEmpty {
-                            Button(L("粘贴", "Paste")) {
-                                if let pasted = UIPasteboard.general.string {
-                                    addressText = pasted.trimmingCharacters(in: .whitespacesAndNewlines)
-                                    Haptics.light()
-                                }
-                            }
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(LeverTheme.inkSecondary)
-                        } else {
-                            Button {
-                                addressText = ""
-                            } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .foregroundStyle(LeverTheme.inkTertiary)
-                            }
-                            .buttonStyle(.plain)
-                        }
+                    if let statusBanner, !statusBanner.isEmpty {
+                        Text(statusBanner)
+                            .font(.system(size: 13))
+                            .foregroundStyle(LeverTheme.runningEmerald)
                     }
-
-                    Button {
-                        let trimmed = addressText.trimmingCharacters(in: .whitespacesAndNewlines)
-                        Task { await connect(using: trimmed) }
-                    } label: {
-                        HStack(spacing: 8) {
-                            Spacer()
-                            if isConnecting && activeSavedAddress == nil {
-                                ProgressView().controlSize(.small)
-                            }
-                            Text(isConnecting && activeSavedAddress == nil
-                                ? L("正在校验并连接…", "Verifying & connecting…")
-                                : L("连接并更新地址", "Connect & Update Address"))
-                                .font(.system(size: 15, weight: .semibold))
-                                .foregroundStyle(LeverTheme.inkPrimary)
-                            Spacer()
-                        }
-                    }
-                    .disabled(isConnecting || addressText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-
                     if let err = errorMessage, !err.isEmpty {
                         Text(err)
                             .font(.system(size: 13))
                             .foregroundStyle(LeverTheme.unreadRed)
                     }
-                } header: {
-                    Text(L("手动输入局域网地址", "Manual LAN Address"))
-                } footer: {
-                    Text(L(
-                        "默认使用固定端口 4779，直接输入电脑 IP 即可；也可输入完整 IP:端口。连接前会校验设备 Ed25519 公钥，不会误连其他设备。",
-                        "Defaults to port 4779—just enter the computer's IP, or specify IP:port. Verifies the device's Ed25519 public key before connecting."
-                    ))
                 }
 
-                if !savedAddresses.isEmpty {
+                // 3. LAN Direct Address Override (Primary for LAN-only peers; collapsed advanced option for Cloud/Relay peers)
+                if !isCloudOrRelay {
+                    lanManualSections
+                } else {
                     Section {
-                        ForEach(Array(savedAddresses.enumerated()), id: \.element) { index, addr in
-                            Button {
-                                Task { await connect(using: addr, savedAddress: addr) }
-                            } label: {
-                                HStack(spacing: 10) {
-                                    Text(addr)
-                                        .font(.system(size: 13.5, design: .monospaced))
-                                        .foregroundStyle(LeverTheme.inkPrimary)
-                                        .lineLimit(1)
-
-                                    if index == 0 {
-                                        Text(L("最近使用", "Recent"))
-                                            .font(.system(size: 11, weight: .medium))
-                                            .foregroundStyle(LeverTheme.inkSecondary)
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 2)
-                                            .background(LeverTheme.surfaceInset)
-                                            .clipShape(Capsule())
-                                    }
-
-                                    Spacer()
-
-                                    if isConnecting && activeSavedAddress == addr {
-                                        ProgressView().controlSize(.small)
-                                    } else {
-                                        Text(L("尝试", "Try"))
-                                            .font(.system(size: 12.5, weight: .medium))
-                                            .foregroundStyle(LeverTheme.inkSecondary)
-                                    }
-                                }
+                        DisclosureGroup(isExpanded: $showAdvancedLAN) {
+                            lanQuickControls
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "wifi")
+                                    .font(.system(size: 13, weight: .medium))
+                                    .foregroundStyle(LeverTheme.inkSecondary)
+                                Text(L("高级：手动指定同局域网直连地址", "Advanced: Manual LAN Direct Address"))
+                                    .font(.system(size: 14, weight: .medium))
+                                    .foregroundStyle(LeverTheme.inkPrimary)
                             }
-                            .disabled(isConnecting)
                         }
-                    } header: {
-                        Text(L("已记住的局域网地址", "Saved LAN Addresses"))
                     } footer: {
-                        Text(L(
-                            "回到常用局域网时会自动并发尝试这些地址，也可以点按任意一条立即重连。",
-                            "These addresses are tried automatically on known networks, or tap any entry to reconnect immediately."
-                        ))
+                        Text(L("仅当手机与电脑在同一 Wi-Fi 且想跳过云端中继时才需要手动填写。", "Only needed if you want to pin a same-Wi-Fi LAN address directly."))
                     }
                 }
 
-                Section {
-                    Button(role: .destructive) {
-                        confirmUnpair = true
-                    } label: {
-                        Text(L("解除此设备直连", "Unpair Direct Connection"))
+                if !isCloudOrRelay {
+                    Section {
+                        Button(role: .destructive) {
+                            confirmUnpair = true
+                        } label: {
+                            Text(L("解除此设备直连", "Unpair Direct Connection"))
+                        }
+                        .disabled(isConnecting || isRetryingChannel)
                     }
-                    .disabled(isConnecting)
                 }
             }
             .listStyle(.insetGrouped)
             .scrollContentBackground(.hidden)
             .background(LeverTheme.canvas)
-            .navigationTitle(liveDevice.online ? L("连接地址", "Connection Address") : L("重新连接设备", "Reconnect Device"))
+            .navigationTitle(isCloudOrRelay
+                ? L("连接状态与重连", "Connection & Reconnect")
+                : (liveDevice.online ? L("连接地址", "Connection Address") : L("局域网重连", "LAN Reconnect")))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -1130,6 +1181,219 @@ struct DirectReconnectSheet: View {
             } message: {
                 Text(L("将解除与「\(liveDevice.name)」的局域网直连配对。", "Unpairs the direct LAN connection with \(liveDevice.name)."))
             }
+        }
+    }
+
+    private var threeSegmentChainView: some View {
+        HStack(spacing: 6) {
+            chainNode(icon: "iphone", label: L("本机", "Phone"), state: store.isNetworkSatisfied ? .ok : .failed)
+            chainConnector(state: phoneToRelayState)
+            chainNode(
+                icon: "icloud",
+                label: liveDevice.accessMode == "standalone_relay" ? L("盲中继", "Relay") : L("云端中继", "Cloud Relay"),
+                state: phoneToRelayState
+            )
+            chainConnector(state: relayToHostState)
+            chainNode(
+                icon: liveDevice.platform == "darwin" ? "laptopcomputer" : "desktopcomputer",
+                label: L("目标电脑", "Host"),
+                state: relayToHostState
+            )
+        }
+        .padding(.vertical, 10)
+        .padding(.horizontal, 10)
+        .background(LeverTheme.surfaceInset)
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    private func chainNode(icon: String, label: String, state: HopState) -> some View {
+        let color: Color = {
+            switch state {
+            case .ok: return LeverTheme.runningEmerald
+            case .failed: return LeverTheme.unreadRed
+            case .unknown: return LeverTheme.inkTertiary
+            }
+        }()
+        return VStack(spacing: 4) {
+            Image(systemName: icon)
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(color)
+                .frame(width: 28, height: 28)
+                .background(LeverTheme.surface)
+                .clipShape(Circle())
+            Text(label)
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(LeverTheme.inkSecondary)
+                .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private func chainConnector(state: HopState) -> some View {
+        let color: Color = {
+            switch state {
+            case .ok: return LeverTheme.runningEmerald
+            case .failed: return LeverTheme.unreadRed
+            case .unknown: return LeverTheme.inkTertiary.opacity(0.45)
+            }
+        }()
+        let symbol: String = {
+            switch state {
+            case .ok: return "checkmark.circle.fill"
+            case .failed: return "xmark.circle.fill"
+            case .unknown: return "questionmark.circle"
+            }
+        }()
+        return HStack(spacing: 2) {
+            Rectangle().fill(color.opacity(0.6)).frame(height: 1.5)
+            Image(systemName: symbol)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(color)
+            Rectangle().fill(color.opacity(0.6)).frame(height: 1.5)
+        }
+        .frame(width: 44)
+        .padding(.bottom, 14)
+    }
+
+    @ViewBuilder
+    private var lanManualSections: some View {
+        Section {
+            Button {
+                Haptics.light()
+                errorMessage = nil
+                showScanner = true
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "qrcode.viewfinder")
+                        .font(.system(size: 15, weight: .semibold))
+                    Text(L("扫描电脑端地址码", "Scan Desktop Address QR"))
+                        .font(.system(size: 14.5, weight: .semibold))
+                }
+                .frame(maxWidth: .infinity)
+                .frame(height: 40)
+                .background(LeverTheme.surfaceInset)
+                .foregroundStyle(LeverTheme.inkPrimary)
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .disabled(isConnecting)
+        } footer: {
+            Text(L("在电脑端「设置 → 远程与设备」点击本机旁的「地址码」即可扫码。", "On Desktop, open Settings → Remote & Devices and click Address QR next to this computer."))
+        }
+
+        Section {
+            lanQuickControls
+        } header: {
+            Text(L("手动输入局域网地址", "Manual LAN Address"))
+        }
+    }
+
+    @ViewBuilder
+    private var lanQuickControls: some View {
+        HStack(spacing: 8) {
+            TextField(L("输入电脑 IP（如 192.0.2.10）", "Enter computer IP (e.g. 192.0.2.10)"), text: $addressText)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .keyboardType(.URL)
+                .font(.system(size: 14, design: .monospaced))
+                .foregroundStyle(LeverTheme.inkPrimary)
+                .submitLabel(.go)
+                .onSubmit {
+                    let trimmed = addressText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty {
+                        Task { await connect(using: trimmed) }
+                    }
+                }
+
+            if addressText.isEmpty {
+                Button(L("粘贴", "Paste")) {
+                    if let pasted = UIPasteboard.general.string {
+                        addressText = pasted.trimmingCharacters(in: .whitespacesAndNewlines)
+                        Haptics.light()
+                    }
+                }
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(LeverTheme.inkSecondary)
+            } else {
+                Button {
+                    addressText = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(LeverTheme.inkTertiary)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+
+        Button {
+            let trimmed = addressText.trimmingCharacters(in: .whitespacesAndNewlines)
+            Task { await connect(using: trimmed) }
+        } label: {
+            HStack(spacing: 8) {
+                Spacer()
+                if isConnecting && activeSavedAddress == nil {
+                    ProgressView().controlSize(.small)
+                }
+                Text(isConnecting && activeSavedAddress == nil
+                    ? L("正在校验并连接…", "Verifying & connecting…")
+                    : L("连接并更新局域网地址", "Connect & Update LAN Address"))
+                    .font(.system(size: 14.5, weight: .semibold))
+                    .foregroundStyle(LeverTheme.inkPrimary)
+                Spacer()
+            }
+        }
+        .disabled(isConnecting || addressText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+        ForEach(Array(savedAddresses.enumerated()), id: \.element) { index, addr in
+            Button {
+                Task { await connect(using: addr, savedAddress: addr) }
+            } label: {
+                HStack(spacing: 10) {
+                    Text(addr)
+                        .font(.system(size: 13.5, design: .monospaced))
+                        .foregroundStyle(LeverTheme.inkPrimary)
+                        .lineLimit(1)
+                    if index == 0 {
+                        Text(L("最近使用", "Recent"))
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(LeverTheme.inkSecondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(LeverTheme.surfaceInset)
+                            .clipShape(Capsule())
+                    }
+                    Spacer()
+                    if isConnecting && activeSavedAddress == addr {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Text(L("尝试", "Try"))
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(LeverTheme.inkSecondary)
+                    }
+                }
+            }
+            .disabled(isConnecting)
+        }
+    }
+
+    @MainActor
+    private func retryPeerConnection() async {
+        isRetryingChannel = true
+        errorMessage = nil
+        statusBanner = nil
+        defer { isRetryingChannel = false }
+        do {
+            let updated = try await store.reconnectPeer(hostId: device.id)
+            if updated.online {
+                statusBanner = L("已重新连接「\(updated.name)」", "Reconnected to \(updated.name)")
+                store.showBanner(statusBanner ?? "")
+                try? await Task.sleep(for: .milliseconds(450))
+                dismiss()
+            } else {
+                errorMessage = store.conciseOfflineLabel(for: updated)
+            }
+        } catch {
+            errorMessage = error.localizedDescription
         }
     }
 

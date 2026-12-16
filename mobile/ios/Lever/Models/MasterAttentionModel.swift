@@ -1,0 +1,566 @@
+import Foundation
+import SwiftUI
+
+// MARK: - Master Agent Identity & Unified Attention Model (Scheme M1)
+
+enum MasterAttentionDomain: String, CaseIterable, Hashable, Identifiable, Sendable {
+    case blocker
+    case automation
+    case works
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .blocker: return L("阻塞", "Blockers")
+        case .automation: return L("自动化", "Automations")
+        case .works: return L("工作", "Works")
+        }
+    }
+}
+
+enum MasterAttentionFilter: String, CaseIterable, Hashable, Identifiable, Sendable {
+    case all
+    case blocker
+    case automation
+    case works
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .all: return L("全部", "All")
+        case .blocker: return L("阻塞", "Blockers")
+        case .automation: return L("自动化", "Automations")
+        case .works: return L("工作", "Works")
+        }
+    }
+}
+
+enum MasterAttentionBadgeTone: Equatable, Sendable {
+    case attention
+    case danger
+    case info
+    case neutral
+}
+
+enum MasterAttentionKind: Equatable {
+    case request(LeverStore.PendingAttentionRequestItem)
+    case script(LeverStore.PendingScriptDecisionItem)
+    case automationRun(
+        deviceId: String,
+        deviceName: String,
+        run: AutomationRun,
+        plan: Automation?,
+        online: Bool,
+        canControl: Bool
+    )
+    case workTask(
+        task: BoardTask,
+        reason: InboxReason,
+        deviceName: String,
+        online: Bool,
+        canControl: Bool
+    )
+}
+
+struct MasterAttentionItem: Identifiable, Equatable {
+    let id: String
+    let domain: MasterAttentionDomain
+    let kind: MasterAttentionKind
+    let deviceId: String
+    let deviceName: String
+    let agentId: String?
+    let agentName: String
+    let agentAvatar: String?
+    let agentAvatarSpec: AvatarSpec?
+    let title: String
+    let subtitle: String
+    let badge: String
+    let badgeTone: MasterAttentionBadgeTone
+    let timeText: String
+    let sortTimestamp: TimeInterval
+    let isOnline: Bool
+    let canControl: Bool
+
+    var isBlocker: Bool { domain == .blocker }
+
+    var quoteText: String {
+        let base = subtitle.isEmpty ? title : "\(title) — \(subtitle)"
+        return String(base.prefix(240))
+    }
+
+    var quoteAuthor: String {
+        agentName.isEmpty ? "Lever" : agentName
+    }
+}
+
+struct MasterResolvedReceipt: Identifiable, Equatable {
+    let id: String
+    let domain: MasterAttentionDomain
+    let agentName: String
+    let title: String
+    let summary: String
+    let resolvedAt: Date
+
+    var timeText: String {
+        MasterDateFormat.shortTime(resolvedAt)
+    }
+}
+
+struct MasterSnoozedItem: Identifiable, Equatable {
+    enum Source: Equatable {
+        case automationRun(deviceId: String, run: AutomationRun, plan: Automation?)
+        case workTask(task: BoardTask)
+    }
+
+    let id: String
+    let domain: MasterAttentionDomain
+    let agentName: String
+    let title: String
+    let badge: String
+    let source: Source
+}
+
+struct MasterAttentionSnapshot: Equatable {
+    let pending: [MasterAttentionItem]
+    let snoozed: [MasterSnoozedItem]
+    let blockerCount: Int
+    let automationCount: Int
+    let worksCount: Int
+
+    var totalCount: Int { pending.count }
+    var hasBlockers: Bool { blockerCount > 0 }
+
+    static let empty = MasterAttentionSnapshot(
+        pending: [],
+        snoozed: [],
+        blockerCount: 0,
+        automationCount: 0,
+        worksCount: 0
+    )
+
+    var breakdownSummary: String {
+        var parts: [String] = []
+        if blockerCount > 0 {
+            parts.append(L("\(blockerCount) 阻塞", "\(blockerCount) blocked"))
+        }
+        if automationCount > 0 {
+            parts.append(L("\(automationCount) 自动化", "\(automationCount) auto"))
+        }
+        if worksCount > 0 {
+            parts.append(L("\(worksCount) 工作", "\(worksCount) works"))
+        }
+        if let first = pending.first, !first.title.isEmpty {
+            parts.append(first.title)
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    func filtered(by filter: MasterAttentionFilter) -> [MasterAttentionItem] {
+        switch filter {
+        case .all:
+            return pending
+        case .blocker:
+            return pending.filter { $0.domain == .blocker }
+        case .automation:
+            return pending.filter { $0.domain == .automation }
+        case .works:
+            return pending.filter { $0.domain == .works }
+        }
+    }
+}
+
+enum MasterDateFormat {
+    private static let timeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm"
+        return f
+    }()
+
+    private static let dateTimeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "M/d HH:mm"
+        return f
+    }()
+
+    static func shortTime(_ date: Date) -> String {
+        timeFormatter.string(from: date)
+    }
+
+    static func shortDateTime(_ date: Date) -> String {
+        if Calendar.current.isDateInTomorrow(date) {
+            return L("明早 \(timeFormatter.string(from: date))", "Tomorrow \(timeFormatter.string(from: date))")
+        }
+        if Calendar.current.isDateInToday(date) {
+            return L("今天 \(timeFormatter.string(from: date))", "Today \(timeFormatter.string(from: date))")
+        }
+        return dateTimeFormatter.string(from: date)
+    }
+
+    static func tomorrowMorning(from now: Date = .now) -> Date {
+        let cal = Calendar.current
+        if let tomorrow = cal.date(byAdding: .day, value: 1, to: now),
+           let nineAM = cal.date(bySettingHour: 9, minute: 0, second: 0, of: tomorrow) {
+            return nineAM
+        }
+        return now.addingTimeInterval(12 * 3600)
+    }
+}
+
+// MARK: - Starter Lever / Master Agent Identification
+
+enum MasterAgentIdentity {
+    static let starterAvatarPreset = "lever"
+
+    static func isPresetLever(avatarSpec: AvatarSpec?) -> Bool {
+        avatarSpec?.kind == "preset" && avatarSpec?.value == starterAvatarPreset
+    }
+
+    static func isNameFallback(_ name: String) -> Bool {
+        let normalized = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return normalized == "lever" || normalized == "master"
+    }
+
+    static func findMasterRow(in rows: [AgentFeedRow]) -> AgentFeedRow? {
+        let onlineRows = rows.filter { $0.device.online && !$0.device.draining }
+        if let match = onlineRows.first(where: { isPresetLever(avatarSpec: $0.avatarSpec) }) {
+            return match
+        }
+        if let match = rows.first(where: { isPresetLever(avatarSpec: $0.avatarSpec) }) {
+            return match
+        }
+        if let match = onlineRows.first(where: { isNameFallback($0.name) }) {
+            return match
+        }
+        return rows.first(where: { isNameFallback($0.name) })
+    }
+
+    @MainActor
+    static func isMasterAgent(store: LeverStore, deviceId: String, agentId: String) -> Bool {
+        if let record = store.agentRecord(deviceId: deviceId, agentId: agentId) {
+            if record.archived == true { return false }
+            if isPresetLever(avatarSpec: record.avatarSpec) { return true }
+            if let masterRow = findMasterRow(in: store.cachedFeedRows) {
+                return masterRow.device.id == deviceId && masterRow.agentId == agentId
+            }
+            return isNameFallback(record.title ?? "")
+        }
+        if let masterRow = findMasterRow(in: store.cachedFeedRows) {
+            return masterRow.device.id == deviceId && masterRow.agentId == agentId
+        }
+        return false
+    }
+}
+
+// MARK: - Unified Attention Projector (Blockers + Automations + Works)
+
+enum MasterAttentionProjector {
+    @MainActor
+    static func project(
+        store: LeverStore,
+        works: WorksStore?,
+        includedDeviceIds: Set<String>? = nil,
+        dismissedIds: Set<String> = [],
+        snoozedAutomationUntil: [String: Date] = [:],
+        now: Date = .now
+    ) -> MasterAttentionSnapshot {
+        var items: [MasterAttentionItem] = []
+        var snoozed: [MasterSnoozedItem] = []
+        var coveredRunKeys: Set<String> = []
+        var coveredSessionKeys: Set<String> = []
+
+        let deviceLookup = Dictionary(uniqueKeysWithValues: store.devices.map { ($0.id, $0) })
+
+        // 1. Blockers: Pending approval / question requests
+        let requests = store.pendingAttentionRequests(includedDeviceIds: includedDeviceIds)
+        for reqItem in requests {
+            let itemId = "req:\(reqItem.id)"
+            if let runId = reqItem.request.runId, !runId.isEmpty {
+                coveredRunKeys.insert("\(reqItem.deviceId)|\(runId)")
+            }
+            if !reqItem.sessionId.isEmpty {
+                coveredSessionKeys.insert("\(reqItem.deviceId)|\(reqItem.sessionId)")
+            }
+            guard !dismissedIds.contains(itemId) else { continue }
+
+            let device = deviceLookup[reqItem.deviceId]
+            let online = device.map { $0.online && !$0.draining } ?? true
+            let canControl = online && !reqItem.readOnly && reqItem.canControl
+            let title = reqItem.request.title?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+                ?? (reqItem.isQuestion ? L("等待你回答问题", "Waiting for your answer") : L("等待审批确认", "Approval required"))
+            let subtitle = reqItem.request.description?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+                ?? reqItem.topicTitle?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+                ?? ""
+            let timeText = LeverDate.compact(reqItem.request.createdAt ?? reqItem.request.updatedAt)
+
+            items.append(MasterAttentionItem(
+                id: itemId,
+                domain: .blocker,
+                kind: .request(reqItem),
+                deviceId: reqItem.deviceId,
+                deviceName: reqItem.deviceName,
+                agentId: reqItem.agentId,
+                agentName: reqItem.agentName,
+                agentAvatar: reqItem.agentAvatar,
+                agentAvatarSpec: reqItem.agentAvatarSpec,
+                title: title,
+                subtitle: subtitle,
+                badge: reqItem.isQuestion ? L("等待选择", "Needs Input") : L("等待审批", "Approval"),
+                badgeTone: .attention,
+                timeText: timeText,
+                sortTimestamp: reqItem.createdTimestamp,
+                isOnline: online,
+                canControl: canControl
+            ))
+        }
+
+        // 2. Blockers: Pending script decisions
+        let scripts = store.pendingScriptDecisions.filter { scriptItem in
+            guard let filter = includedDeviceIds else { return true }
+            return filter.contains(scriptItem.deviceId)
+        }
+        for scriptItem in scripts {
+            let itemId = "script:\(scriptItem.id)"
+            guard !dismissedIds.contains(itemId) else { continue }
+            let device = deviceLookup[scriptItem.deviceId]
+            let online = device.map { $0.online && !$0.draining } ?? true
+            let canControl = online && !scriptItem.readOnly
+            let title = scriptItem.decision.title.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+                ?? L("脚本操作确认", "Script confirmation")
+            let subtitle = scriptItem.decision.body?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let ts = LeverDate.timestamp(scriptItem.decision.createdAt)
+
+            items.append(MasterAttentionItem(
+                id: itemId,
+                domain: .blocker,
+                kind: .script(scriptItem),
+                deviceId: scriptItem.deviceId,
+                deviceName: scriptItem.deviceName,
+                agentId: nil,
+                agentName: scriptItem.decision.source?.nilIfEmpty ?? L("脚本", "Script"),
+                agentAvatar: nil,
+                agentAvatarSpec: nil,
+                title: title,
+                subtitle: subtitle,
+                badge: L("脚本确认", "Script"),
+                badgeTone: .attention,
+                timeText: LeverDate.compact(scriptItem.decision.createdAt),
+                sortTimestamp: ts,
+                isOnline: online,
+                canControl: canControl
+            ))
+        }
+
+        // 3. Automations & Works from WorksStore (if available)
+        if let works {
+            let autoEntries = works.runs.filter { entry in
+                guard let filter = includedDeviceIds else { return true }
+                return filter.contains(entry.device)
+            }
+            for (deviceId, run) in autoEntries {
+                guard !works.isAutomationRunDone(deviceId, run) else { continue }
+                let runKey = "\(deviceId):\(run.id)"
+                let itemId = "auto:\(runKey)"
+                let plan = works.plan(deviceId, run.automationId)
+                let agentRec = works.resolveRunAgentRecord(deviceId, run: run, plan: plan)
+                let agentName = agentRec?.title?.nilIfEmpty ?? plan?.name ?? L("自动化", "Automation")
+
+                if let until = snoozedAutomationUntil[runKey], until > now {
+                    snoozed.append(MasterSnoozedItem(
+                        id: itemId,
+                        domain: .automation,
+                        agentName: agentName,
+                        title: run.name.nilIfEmpty ?? plan?.name ?? L("自动化执行", "Automation run"),
+                        badge: L("延后至 \(MasterDateFormat.shortDateTime(until))", "Snoozed until \(MasterDateFormat.shortDateTime(until))"),
+                        source: .automationRun(deviceId: deviceId, run: run, plan: plan)
+                    ))
+                    continue
+                }
+
+                guard works.runNeedsAttention(deviceId, run) else { continue }
+                if let execRunId = run.execution?.runId, !execRunId.isEmpty,
+                   coveredRunKeys.contains("\(deviceId)|\(execRunId)") {
+                    continue
+                }
+                if let execSessionId = run.execution?.sessionId, !execSessionId.isEmpty,
+                   coveredSessionKeys.contains("\(deviceId)|\(execSessionId)") {
+                    continue
+                }
+                guard !dismissedIds.contains(itemId) else { continue }
+
+                let device = deviceLookup[deviceId]
+                let online = device.map { $0.online && !$0.draining } ?? works.isOnline(deviceId)
+                let canControl = online && works.canEditWorks(deviceId)
+                let isFailed = run.status == "failed"
+                let isWaiting = run.status == "waiting_user"
+                let title = run.name.nilIfEmpty ?? plan?.name ?? L("自动化执行", "Automation run")
+                let subtitle = run.error?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+                    ?? run.summary?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+                    ?? (isFailed ? L("自动化执行失败，可立即重跑或忽略", "Automation run failed; retry or dismiss")
+                        : L("自动化产生待确认结果", "Automation produced items to review"))
+                let badge = isFailed ? L("巡检异常", "Failed")
+                    : isWaiting ? L("等待处理", "Waiting")
+                    : L("自动化提案", "Proposal")
+                let tone: MasterAttentionBadgeTone = isFailed ? .danger : (isWaiting ? .attention : .info)
+                let ts = LeverDate.timestamp(run.finishedAt ?? run.createdAt)
+
+                items.append(MasterAttentionItem(
+                    id: itemId,
+                    domain: .automation,
+                    kind: .automationRun(
+                        deviceId: deviceId,
+                        deviceName: device?.name ?? deviceId,
+                        run: run,
+                        plan: plan,
+                        online: online,
+                        canControl: canControl
+                    ),
+                    deviceId: deviceId,
+                    deviceName: device?.name ?? deviceId,
+                    agentId: agentRec?.id ?? run.agentId,
+                    agentName: agentName,
+                    agentAvatar: agentRec?.avatar,
+                    agentAvatarSpec: agentRec?.avatarSpec,
+                    title: title,
+                    subtitle: subtitle,
+                    badge: badge,
+                    badgeTone: tone,
+                    timeText: LeverDate.compact(run.finishedAt ?? run.createdAt),
+                    sortTimestamp: ts,
+                    isOnline: online,
+                    canControl: canControl
+                ))
+            }
+
+            // 4. Works: Triage, Review, Attention, Deadline-soon tasks
+            let scopedTasks = works.tasks.filter { task in
+                guard let filter = includedDeviceIds else { return true }
+                return filter.contains(task.deviceId)
+            }
+            for task in scopedTasks {
+                guard task.record != "automation" else { continue }
+                guard task.status != .done && task.status != .closed else { continue }
+
+                let itemId = "work:\(task.id)"
+                let resolvedAgentId = task.execution?.agentId ?? task.agentId ?? task.defaultAgentId
+                let agentRec = resolvedAgentId.flatMap { store.agentRecord(deviceId: task.deviceId, agentId: $0) }
+                let agentName = agentRec?.title?.nilIfEmpty ?? task.source.nilIfEmpty ?? L("工作", "Works")
+
+                if task.isTaskSnoozed(now: now), let untilMs = task.taskSnoozedUntil {
+                    let untilDate = Date(timeIntervalSince1970: TimeInterval(untilMs) / 1000.0)
+                    snoozed.append(MasterSnoozedItem(
+                        id: itemId,
+                        domain: .works,
+                        agentName: agentName,
+                        title: task.title,
+                        badge: L("延后至 \(MasterDateFormat.shortDateTime(untilDate))", "Snoozed until \(MasterDateFormat.shortDateTime(untilDate))"),
+                        source: .workTask(task: task)
+                    ))
+                    continue
+                }
+
+                guard let reason = works.inboxReason(for: task, now: now) else { continue }
+                if reason == .request { continue }
+                if let execRunId = task.execution?.runId, !execRunId.isEmpty,
+                   coveredRunKeys.contains("\(task.deviceId)|\(execRunId)") {
+                    continue
+                }
+                guard !dismissedIds.contains(itemId) else { continue }
+
+                let device = deviceLookup[task.deviceId]
+                let online = device.map { $0.online && !$0.draining } ?? works.isOnline(task.deviceId)
+                let canControl = online && works.canEditWorks(task.deviceId)
+                let badge: String
+                let tone: MasterAttentionBadgeTone
+                switch reason {
+                case .attention:
+                    badge = L("执行受阻", "Blocked")
+                    tone = .danger
+                case .deadline:
+                    badge = L("临期提醒", "Due Soon")
+                    tone = .attention
+                case .review:
+                    badge = L("待验收", "Review")
+                    tone = .info
+                case .unconfirmed:
+                    badge = L("待分诊", "Triage")
+                    tone = .neutral
+                case .snoozed:
+                    badge = L("延后到期", "Snooze Due")
+                    tone = .info
+                case .request:
+                    badge = L("等待审批", "Approval")
+                    tone = .attention
+                }
+
+                let subtitle = task.queue?.error?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+                    ?? task.localNote.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+                    ?? task.body.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+                    ?? (reason == .unconfirmed ? L("新捕获的工作项，待确认是否纳入待办", "Captured work item awaiting triage")
+                        : reason == .review ? L("Agent 已完成执行，待你验收确认", "Execution completed; ready for review")
+                        : L("需要你关注并推进处理", "Needs your attention"))
+                let ts = LeverDate.timestamp(task.execution?.activityAt)
+
+                items.append(MasterAttentionItem(
+                    id: itemId,
+                    domain: .works,
+                    kind: .workTask(
+                        task: task,
+                        reason: reason,
+                        deviceName: device?.name ?? task.deviceId,
+                        online: online,
+                        canControl: canControl
+                    ),
+                    deviceId: task.deviceId,
+                    deviceName: device?.name ?? task.deviceId,
+                    agentId: agentRec?.id ?? resolvedAgentId,
+                    agentName: agentName,
+                    agentAvatar: agentRec?.avatar,
+                    agentAvatarSpec: agentRec?.avatarSpec,
+                    title: task.title,
+                    subtitle: subtitle,
+                    badge: badge,
+                    badgeTone: tone,
+                    timeText: LeverDate.compact(task.execution?.activityAt),
+                    sortTimestamp: ts,
+                    isOnline: online,
+                    canControl: canControl
+                ))
+            }
+        }
+
+        func domainRank(_ d: MasterAttentionDomain) -> Int {
+            switch d {
+            case .blocker: return 0
+            case .automation: return 1
+            case .works: return 2
+            }
+        }
+        items.sort { a, b in
+            let ra = domainRank(a.domain)
+            let rb = domainRank(b.domain)
+            if ra != rb { return ra < rb }
+            if a.sortTimestamp != b.sortTimestamp { return a.sortTimestamp > b.sortTimestamp }
+            return a.id < b.id
+        }
+
+        let blockers = items.filter { $0.domain == .blocker }.count
+        let autos = items.filter { $0.domain == .automation }.count
+        let workCount = items.filter { $0.domain == .works }.count
+
+        return MasterAttentionSnapshot(
+            pending: items,
+            snoozed: snoozed,
+            blockerCount: blockers,
+            automationCount: autos,
+            worksCount: workCount
+        )
+    }
+}
+
+private extension String {
+    var nilIfEmpty: String? {
+        isEmpty ? nil : self
+    }
+}

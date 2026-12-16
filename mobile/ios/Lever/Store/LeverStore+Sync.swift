@@ -114,7 +114,6 @@ extension LeverStore {
                         invalidateAllProjections()
                     }
                     syncActiveChatWatch()
-                    scheduleDurableOutboxDrain()
                 case .failure(let err):
                     devicesError = err
                 }
@@ -249,7 +248,6 @@ extension LeverStore {
                 await flushPendingStateSync(spacePath: sPath)
                 guard revision == workspaceRevision else { return }
             }
-            scheduleDurableOutboxDrain()
 
             let targetHosts = hostDevices.filter { !$0.revoked }
             let snapAgentKey = activeAgentTopicsKey
@@ -394,7 +392,13 @@ extension LeverStore {
                 }
             }
             for await (hostId, result) in group {
-                if result.changed { changed = true }
+                if result.changed {
+                    changed = true
+                    // Publish each ready host while other devices are still probing.
+                    if hosts.count > 1, revision == workspaceRevision {
+                        invalidateDeviceProjections(deviceId: hostId)
+                    }
+                }
                 if result.succeeded {
                     anySucceeded = true
                 } else {
@@ -543,11 +547,22 @@ extension LeverStore {
             let receipt: CommandReceipt = try await bridge.request("POST", path: "\(base)/\(path)", body: PeerCommandBody(intent: intent))
             return InboxItem(intent: intent, receipt: receipt)
         } catch {
-            if let receipt: CommandReceipt = try? await bridge.request("GET", path: "\(base)/commands/\(intent.id)") {
+            if shouldReconcileReceipt(error),
+               let receipt: CommandReceipt = try? await bridge.request("GET", path: "\(base)/commands/\(intent.id)") {
                 return InboxItem(intent: intent, receipt: receipt)
             }
             throw error
         }
+    }
+
+    private func shouldReconcileReceipt(_ error: Error) -> Bool {
+        if isDefinitiveRejection(error) {
+            return false
+        }
+        if case LeverCoreError.http(let code, _) = error, code == 503 {
+            return false
+        }
+        return true
     }
 
     private func forgetHistory(device: String, chat: String) {
@@ -641,21 +656,32 @@ extension LeverStore {
 
     private func syncDeviceIndex(deviceId: String, spacePath: String) async -> IndexSyncResult {
         do {
+            let prevRows = indexByDevice[deviceId] ?? []
+            var overviewPath = "\(spacePath)/nodes/\(deviceId)/overview?progress=1"
+            if !prevRows.isEmpty,
+               let cur = syncCursorByDevice[deviceId],
+               !cur.epoch.isEmpty,
+               cur.sequence > 0 {
+                overviewPath += "&epoch=\(urlEncode(cur.epoch))&after=\(cur.sequence)"
+            }
             let response: (value: PeerIndex, fromCache: Bool) = try await bridge.requestWithSource(
                 "GET",
-                path: "\(spacePath)/nodes/\(deviceId)/overview?progress=1"
+                path: overviewPath
             )
             let index = response.value
             let fromCache = response.fromCache
-            var epochReset = false
+            var epochReset = index.reset == true
             if !fromCache, let cur = index.syncCursor {
                 if let prev = syncCursorByDevice[deviceId], !prev.epoch.isEmpty, prev.epoch != cur.epoch {
                     epochReset = true
-                    for old in indexByDevice[deviceId] ?? [] where old.kind == "chat" {
+                    for old in prevRows where old.kind == "chat" {
                         forgetHistory(device: deviceId, chat: old.id)
                     }
                 }
-                syncCursorByDevice[deviceId] = cur
+                if syncCursorByDevice[deviceId] != cur {
+                    syncCursorByDevice[deviceId] = cur
+                    db.saveKV(syncCursorByDevice, forKey: "sync_cursor_by_device")
+                }
             }
             let prevOverlaySig = liveRunOverlaySignature(liveRunsByDevice[deviceId])
             var delegationSettingsChanged = false
@@ -678,26 +704,75 @@ extension LeverStore {
                 overviewRunsByDevice[deviceId] = nextOverviewRuns
             }
             let nextOverviewRequests = (index.requests ?? []).map(\.record).filter { $0.status == "pending" }
-            let overviewRequestsChanged = !fromCache && overviewRequestsByDevice[deviceId] != nextOverviewRequests
-            if !fromCache && overviewRequestsChanged {
-                overviewRequestsByDevice[deviceId] = nextOverviewRequests
-            } else if fromCache && (overviewRequestsByDevice[deviceId]?.isEmpty ?? true) && !nextOverviewRequests.isEmpty {
+            // A known empty list also supersedes any cached snapshot.
+            let currentRequests = overviewRequestsByDevice[deviceId]
+            let overviewRequestsChanged = (!fromCache || currentRequests == nil) && currentRequests != nextOverviewRequests
+            if overviewRequestsChanged {
                 overviewRequestsByDevice[deviceId] = nextOverviewRequests
             }
             let overviewMetaById = Dictionary(
                 nextOverviewRuns.map { ($0.id, ($0.quiet, $0.localDelegation)) },
                 uniquingKeysWith: { first, _ in first }
             )
+            let incomingRows = sortRecords(index.records)
+            let rows: [ArchiveRecord]
+            if index.incremental == true && index.reset != true {
+                if index.noChanges == true {
+                    rows = prevRows
+                } else {
+                    var byKey: [String: ArchiveRecord] = Dictionary(
+                        uniqueKeysWithValues: prevRows.map { ("\($0.kind):\($0.id)", $0) }
+                    )
+                    if let allAgents = index.allAgentIds {
+                        let keep = Set(allAgents)
+                        byKey = byKey.filter { $0.value.kind != "agent" || keep.contains($0.value.id) }
+                    }
+                    if let allChats = index.allChatIds {
+                        let keep = Set(allChats)
+                        byKey = byKey.filter { $0.value.kind != "chat" || keep.contains($0.value.id) }
+                    }
+                    if let allConvs = index.allConversationIds {
+                        let keep = Set(allConvs)
+                        byKey = byKey.filter { $0.value.kind != "session" || keep.contains($0.value.id) }
+                    }
+                    for rec in incomingRows {
+                        byKey["\(rec.kind):\(rec.id)"] = rec
+                    }
+                    rows = sortRecords(Array(byKey.values))
+                }
+            } else if fromCache {
+                rows = mergeRecordsDiff(
+                    existing: prevRows,
+                    incoming: incomingRows,
+                    fromCache: true
+                ).merged
+            } else {
+                rows = incomingRows
+            }
             if !fromCache {
                 if var active = index.activeRuns {
                     let activeIDs = Set(active.map(\.id))
+                    let visibleChatIDs = Set(rows.lazy.filter { $0.kind == "chat" }.map(\.id))
                     let vanished = trackedActiveRunsByKey.values
-                        .filter { $0.deviceId == deviceId && !activeIDs.contains($0.runId) }
+                        .filter { $0.deviceId == deviceId && !activeIDs.contains($0.runId) && visibleChatIDs.contains($0.chatId) }
                         .prefix(3)
-                    for meta in vanished where index.chats?.contains(where: { $0.id == meta.chatId }) == true {
-                        if let detail: PeerHistory.Run = try? await bridge.request("GET", path: "\(spacePath)/nodes/\(deviceId)/runs/\(urlEncode(meta.runId))") {
-                            active.append(detail.record)
+                    if !vanished.isEmpty {
+                        let bridgeRef = self.bridge
+                        let fetched = await withTaskGroup(of: ArchiveRecord?.self) { group in
+                            for meta in vanished {
+                                let reqPath = "\(spacePath)/nodes/\(deviceId)/runs/\(urlEncode(meta.runId))"
+                                group.addTask {
+                                    let detail: PeerHistory.Run? = try? await bridgeRef.request("GET", path: reqPath)
+                                    return detail?.record
+                                }
+                            }
+                            var results: [ArchiveRecord] = []
+                            for await rec in group {
+                                if let rec { results.append(rec) }
+                            }
+                            return results
                         }
+                        active.append(contentsOf: fetched)
                     }
                     for idx in active.indices {
                         if let meta = overviewMetaById[active[idx].id] {
@@ -712,18 +787,6 @@ extension LeverStore {
             }
             let nextOverlaySig = liveRunOverlaySignature(liveRunsByDevice[deviceId])
             let overlayChanged = prevOverlaySig != nextOverlaySig
-            let prevRows = indexByDevice[deviceId] ?? []
-            let incomingRows = sortRecords(index.records)
-            let rows: [ArchiveRecord]
-            if fromCache {
-                rows = mergeRecordsDiff(
-                    existing: prevRows,
-                    incoming: incomingRows,
-                    fromCache: true
-                ).merged
-            } else {
-                rows = incomingRows
-            }
             let pinReconciled = !fromCache && reconcileTopicPinOverrides(deviceId: deviceId, records: rows)
             let clearReconciled = !fromCache && reconcileClearedState(deviceId: deviceId, records: rows, spacePath: spacePath)
             let hintsMarkedIndexSynced = !fromCache && markPushCompletionHintsIndexSynced(deviceId: deviceId)
@@ -934,7 +997,6 @@ extension LeverStore {
                     invalidateAllProjections()
                 }
                 syncActiveChatWatch(forceRestart: true)
-                scheduleDurableOutboxDrain()
                 await load()
             }
         } else if hostDevices.first(where: { $0.id == deviceId })?.online != true {
@@ -944,15 +1006,12 @@ extension LeverStore {
         }
     }
 
-    func prepareReconnectCoalesced(forceRestart: Bool) async {
+    func prepareForegroundReconnect(forceRestart: Bool = false) async {
         let now = Date()
-        if let last = lastReconnectPreparedAt,
-           now.timeIntervalSince(last) < 1.2,
-           (!forceRestart || lastReconnectWasForceRestart) {
+        if !forceRestart, let last = lastReconnectPreparedAt, now.timeIntervalSince(last) < 1.2 {
             return
         }
         lastReconnectPreparedAt = now
-        lastReconnectWasForceRestart = forceRestart
         await bridge.prepareReconnect(forceRestart: forceRestart)
     }
 
@@ -1258,7 +1317,18 @@ extension LeverStore {
         chatLoadErrorByKey.removeValue(forKey: key)
         cancelBackgroundTopicPrefetches(exceptChatKey: key)
 
-        if let existing = inFlightChatRefreshTasks[key] {
+        let pendingRefresh = inFlightChatRefreshTasks[key]
+        // Read the indexed tail before requesting the next Owner page, and pre-parse
+        // Markdown off-main-thread before publishing so the first rendered frame never flashes raw text.
+        if !hydratedMainChatKeys.contains(key) && !loadedTailKeys.contains(key) {
+            await hydrateChatTailFromDisk(chatKey: key, revision: revision, isBackground: false)
+            guard !Task.isCancelled, revision == workspaceRevision else { return }
+        } else if let existing = chatRecordsByKey[key] {
+            let mainSessId = existing.first(where: { $0.kind == "session" && $0.type == "main" })?.id
+            prewarmMarkdownBackground(from: existing, focusSessionId: mainSessId)
+        }
+
+        if let existing = pendingRefresh {
             let hasTail = hydratedMainChatKeys.contains(key) || loadedTailKeys.contains(key)
             let insertedLoading = !hasTail && loadingChatKeys.insert(key).inserted
             let succeeded = await existing.task.value
@@ -1272,16 +1342,6 @@ extension LeverStore {
                 }
                 return
             }
-        }
-
-        // Read the indexed tail before requesting the next Owner page, and pre-parse
-        // Markdown off-main-thread before publishing so the first rendered frame never flashes raw text.
-        if !hydratedMainChatKeys.contains(key) && !loadedTailKeys.contains(key) {
-            await hydrateChatTailFromDisk(chatKey: key, revision: revision, isBackground: false)
-            guard !Task.isCancelled, revision == workspaceRevision else { return }
-        } else if let existing = chatRecordsByKey[key] {
-            let mainSessId = existing.first(where: { $0.kind == "session" && $0.type == "main" })?.id
-            prewarmMarkdownBackground(from: existing, focusSessionId: mainSessId)
         }
 
         guard let sPath = spacePath else { return }
@@ -1345,6 +1405,9 @@ extension LeverStore {
 
     func loadAgentTopics(deviceId: String, agentId: String, showLoading: Bool = true) async {
         let aKey = agentTopicsKey(deviceId: deviceId, agentId: agentId)
+        if activeAgentTopicsKey == aKey, activeTopicId == nil, feedPreloadTask != nil {
+            cancelBackgroundTopicPrefetches()
+        }
         if let existing = inFlightAgentTopicsTasks[aKey] {
             await existing.value
             return
@@ -1798,7 +1861,7 @@ extension LeverStore {
         }
 
         var afterSeq: Int64 = 0
-        if loadedTailKeys.contains(key), let existing = chatRecordsByKey[key] {
+        if (loadedTailKeys.contains(key) || hydratedMainChatKeys.contains(key)), let existing = chatRecordsByKey[key] {
             let mainSessId = existing.first(where: { $0.kind == "session" && $0.type == "main" })?.id
             var chatPageRuns: [ArchiveRecord] = []
             var minTopicRun: [String: ArchiveRecord] = [:]
@@ -2310,20 +2373,7 @@ extension LeverStore {
         chatLoadErrorByKey.removeValue(forKey: tKey)
         cancelBackgroundTopicPrefetches(exceptTopicKey: tKey)
 
-        // Join an already-running prepare/prefetch task for this exact topic instead of firing a duplicate fetch.
-        if let existing = inFlightTopicRefreshTasks[tKey] {
-            let hasTail = hydratedTopicKeys.contains(tKey) || loadedTailKeys.contains(tKey)
-            let insertedLoading = !hasTail && loadingTopicKeys.insert(tKey).inserted
-            let succeeded = await existing.task.value
-            if insertedLoading {
-                loadingTopicKeys.remove(tKey)
-            }
-            guard !Task.isCancelled, revision == workspaceRevision else { return }
-            if succeeded {
-                return
-            }
-        }
-
+        let pendingRefresh = inFlightTopicRefreshTasks[tKey]
         // Hydrate focused topic tail from SQLite WAL (with Markdown pre-parsed before publishing)
         if !hydratedTopicKeys.contains(tKey) && !loadedTailKeys.contains(tKey) {
             await hydrateTopicTailFromDisk(
@@ -2337,6 +2387,20 @@ extension LeverStore {
         } else if let existing = chatRecordsByKey[key] {
             let topicRuns = existing.filter { $0.kind == "run" && $0.sessionId == topicId && $0.superseded != true }
             prewarmMarkdownBackground(from: topicRuns, focusSessionId: topicId)
+        }
+
+        // Join an already-running prepare/prefetch task for this exact topic instead of firing a duplicate fetch.
+        if let existing = pendingRefresh {
+            let hasTail = hydratedTopicKeys.contains(tKey) || loadedTailKeys.contains(tKey)
+            let insertedLoading = !hasTail && loadingTopicKeys.insert(tKey).inserted
+            let succeeded = await existing.task.value
+            if insertedLoading {
+                loadingTopicKeys.remove(tKey)
+            }
+            guard !Task.isCancelled, revision == workspaceRevision else { return }
+            if succeeded {
+                return
+            }
         }
 
         guard let sPath = spacePath else { return }
@@ -2433,7 +2497,7 @@ extension LeverStore {
         }
 
         var afterSeq: Int64 = 0
-        if loadedTailKeys.contains(tKey), let existing = chatRecordsByKey[key] {
+        if (loadedTailKeys.contains(tKey) || hydratedTopicKeys.contains(tKey)), let existing = chatRecordsByKey[key] {
             let topicRuns = existing.filter { $0.kind == "run" && $0.sessionId == topicId && $0.superseded != true }
             let topicSession = mergedIndex(for: deviceId).first {
                 $0.kind == "session" && $0.id == topicId
@@ -2634,9 +2698,29 @@ extension LeverStore {
         case chat(chatKey: String)
     }
 
+    // Limit speculative traffic only. Visible history, disk hydration and
+    // reconciliation always run regardless of the last probe latency.
+    private enum HistoryPrefetch {
+        case paused, limited, normal
+
+        init(_ device: DeviceInfo?) {
+            guard let device, device.online, !device.revoked, (device.rttMs ?? 0) < 1500 else {
+                self = .paused
+                return
+            }
+            self = device.route == "relay" || (device.rttMs ?? 0) >= 400 ? .limited : .normal
+        }
+    }
+
     private enum FeedPreloadTarget: Sendable {
         case topic(deviceId: String, chatId: String, isPrivate: Bool, topicId: String, cKey: String, tKey: String, sig: String)
-        case chat(cKey: String, sig: String)
+        case chat(deviceId: String, cKey: String, sig: String)
+
+        var deviceId: String {
+            switch self {
+            case let .topic(id, _, _, _, _, _, _), let .chat(id, _, _): id
+            }
+        }
     }
 
     private func topicPrefetchSignature(id: String, status: String, unreadSequence: Int64, replyCount: Int, pendingCount: Int) -> String {
@@ -2667,6 +2751,8 @@ extension LeverStore {
             prewarmMarkdownBackground(from: existing)
         }
 
+        let policy = HistoryPrefetch(devices.first { $0.id == parsed.deviceId })
+        guard policy != .paused else { return }
         let snap = timelineSnapshot(deviceId: parsed.deviceId, chatId: parsed.chatId, isPrivate: parsed.isPrivate)
         let prioritizedTopics = snap.topics
             .filter { $0.status != "sending" }
@@ -2686,7 +2772,7 @@ extension LeverStore {
             }
 
         var candidates: [(topicId: String, tKey: String, sig: String)] = []
-        for topic in prioritizedTopics.prefix(12) {
+        for topic in prioritizedTopics.prefix(policy == .limited ? 2 : 12) {
             let tKey = topicPageKey(chatKey: key, topicId: topic.id)
             let sig = topicPrefetchSignature(
                 id: topic.id,
@@ -2714,7 +2800,7 @@ extension LeverStore {
                 }
             }
             guard let self else { return }
-            let maxConcurrency = 2
+            let maxConcurrency = policy == .limited ? 1 : 2
             await withTaskGroup(of: Void.self) { group in
                 var nextIndex = 0
                 func enqueueNext() {
@@ -2904,7 +2990,7 @@ extension LeverStore {
     /// directly on the Messages page so opening any chat or sub-topic lands directly at the target
     /// scroll position with zero waiting and zero repositioning.
     func scheduleFeedPreload(spacePath: String) {
-        guard isPaired, activeChatKey == nil, !cachedFeedRows.isEmpty else { return }
+        guard isPaired, activeChatKey == nil, activeAgentTopicsKey == nil, !cachedFeedRows.isEmpty else { return }
         if feedPreloadTask != nil { return }
 
         var urgentTargets: [FeedPreloadTarget] = []
@@ -2951,7 +3037,7 @@ extension LeverStore {
                 if seenChats.insert(cKey).inserted {
                     chatCount += 1
                     if prefetchedChatSignatureByKey[cKey] != sig {
-                        urgentTargets.append(.chat(cKey: cKey, sig: sig))
+                        urgentTargets.append(.chat(deviceId: row.device.id, cKey: cKey, sig: sig))
                     }
                 }
             }
@@ -2965,7 +3051,7 @@ extension LeverStore {
                 if seenChats.insert(cKey).inserted {
                     chatCount += 1
                     if prefetchedChatSignatureByKey[cKey] != sig {
-                        normalTargets.append(.chat(cKey: cKey, sig: sig))
+                        normalTargets.append(.chat(deviceId: row.device.id, cKey: cKey, sig: sig))
                     }
                 }
             }
@@ -2995,8 +3081,20 @@ extension LeverStore {
             if topicCount >= maxTopics && chatCount >= maxChats { break }
         }
 
-        let targets = urgentTargets + normalTargets
+        let policies = Dictionary(uniqueKeysWithValues: hostDevices.map { ($0.id, HistoryPrefetch($0)) })
+        var limitedBudget = 2
+        let targets = (urgentTargets + normalTargets).filter { target in
+            switch policies[target.deviceId] ?? .paused {
+            case .paused: return false
+            case .normal: return true
+            case .limited:
+                guard limitedBudget > 0 else { return false }
+                limitedBudget -= 1
+                return true
+            }
+        }
         guard !targets.isEmpty else { return }
+        let maxConcurrency = targets.contains { policies[$0.deviceId] == .normal } ? 3 : 1
 
         let revision = workspaceRevision
         feedPreloadTask = Task(priority: .utility) { [weak self] in
@@ -3006,7 +3104,6 @@ extension LeverStore {
                 }
             }
             guard let self else { return }
-            let maxConcurrency = 3
             await withTaskGroup(of: Void.self) { group in
                 var nextIndex = 0
                 func enqueueNext() {
@@ -3073,7 +3170,7 @@ extension LeverStore {
                 prefetchedTopicSignatureByKey[tKey] = sig
             }
 
-        case let .chat(cKey, sig):
+        case let .chat(_, cKey, sig):
             if prefetchedChatSignatureByKey[cKey] == sig { return }
             if inFlightChatRefreshTasks[cKey] != nil { return }
             let task = registerInFlightChatTask(
@@ -3455,9 +3552,15 @@ extension LeverStore {
         composerDrafts = snap.composerDrafts
         account = snap.account
         devices = snap.devices
+        syncCursorByDevice = snap.syncCursorByDevice
+        if cloudStatus == nil {
+            cloudStatus = snap.cloudStatus
+        }
         indexByDevice = snap.indexByDevice
-        outboxPendingCount = snap.outboxPendingCount
         invalidateAllProjections()
+        Task { @MainActor [weak self] in
+            await self?.refreshCloudSummary(cachedFirst: true, includeSecurity: false)
+        }
     }
 
     // MARK: - APNs Prefetch Ingestion & Background Wakeup
@@ -4608,7 +4711,7 @@ extension LeverStore {
             let sameStatus = active.status == "running"
             let sameWaiting = !(active.waitingOn?.isEmpty == false) && (active.pendingCount ?? 0) == 0
             let sameCanPause = signal.runCanPause == nil || (active.canPause ?? false) == signal.runCanPause
-            if sameStatus && sameWaiting && sameCanPause {
+            if sameStatus && sameWaiting && sameCanPause && active.modelQueuePosition == signal.runModelQueuePosition {
                 return true
             }
         }
@@ -4618,7 +4721,7 @@ extension LeverStore {
                 let sameStatus = rec.status == "running"
                 let sameWaiting = !(rec.waitingOn?.isEmpty == false) && (rec.pendingCount ?? 0) == 0
                 let sameCanPause = signal.runCanPause == nil || (rec.canPause ?? false) == signal.runCanPause
-                if sameStatus && sameWaiting && sameCanPause {
+                if sameStatus && sameWaiting && sameCanPause && rec.modelQueuePosition == signal.runModelQueuePosition {
                     return true
                 }
             }
@@ -5146,6 +5249,8 @@ extension LeverStore {
                 }
                 try? await Task.sleep(nanoseconds: intervalNs)
                 if Task.isCancelled { break }
+                // Skip doomed network dials while local device has no network path.
+                if !self.isNetworkSatisfied { continue }
                 await self.refreshAll(silent: true)
             }
         }

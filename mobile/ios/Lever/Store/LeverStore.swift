@@ -151,8 +151,6 @@ final class LeverStore {
     @ObservationIgnored var indexByDevice: [String: [ArchiveRecord]] = [:]
     @ObservationIgnored var syncCursorByDevice: [String: SyncCursor] = [:]
     @ObservationIgnored var latestProgressRevByKey: [String: Int64] = [:]
-    var outboxPendingCount: Int = 0
-    @ObservationIgnored var outboxDrainTask: Task<Void, Never>?
 
     @ObservationIgnored var chatRecordsByKey: [String: [ArchiveRecord]] = [:]
     var chatRouteStreamByKey: [String: String] = [:]
@@ -224,6 +222,48 @@ final class LeverStore {
     // Pending CLI / script decisions across connected admin hosts
     var scriptDecisionsByDevice: [String: [ScriptDecision]] = [:]
     var busyScriptDecisionIds: Set<String> = []
+
+    // Unified Master Floating Decision Stack session state (Scheme M1)
+    var masterResolvedReceipts: [MasterResolvedReceipt] = []
+    var masterSnoozedAutomations: [String: Date] = [:]
+    var masterOptimisticDismissedIds: Set<String> = []
+
+    func recordMasterResolved(
+        id: String,
+        domain: MasterAttentionDomain,
+        agentName: String,
+        title: String,
+        summary: String
+    ) {
+        let receipt = MasterResolvedReceipt(
+            id: "\(id):\(Date().timeIntervalSince1970)",
+            domain: domain,
+            agentName: agentName,
+            title: title,
+            summary: summary,
+            resolvedAt: Date()
+        )
+        masterResolvedReceipts.insert(receipt, at: 0)
+        if masterResolvedReceipts.count > 40 {
+            masterResolvedReceipts.removeLast(masterResolvedReceipts.count - 40)
+        }
+    }
+
+    func snoozeMasterAutomation(deviceId: String, runId: String, until: Date) {
+        masterSnoozedAutomations["\(deviceId):\(runId)"] = until
+    }
+
+    func unsnoozeMasterAutomation(deviceId: String, runId: String) {
+        masterSnoozedAutomations.removeValue(forKey: "\(deviceId):\(runId)")
+    }
+
+    func markMasterOptimisticDismissed(_ itemId: String) {
+        masterOptimisticDismissedIds.insert(itemId)
+    }
+
+    func clearMasterOptimisticDismissed(_ itemId: String) {
+        masterOptimisticDismissedIds.remove(itemId)
+    }
 
     struct PendingScriptDecisionItem: Identifiable, Equatable {
         let deviceId: String
@@ -307,34 +347,21 @@ final class LeverStore {
                 }
             }
 
-            // Overlay latest request states from open chat caches so resolved/clarified records win immediately.
+            // The progress overview includes every visible pending request. Chat history
+            // can confirm resolution, but an old page must never restore a removed request.
             var resolvedIds = Set<String>()
-            var chatPendingById: [String: ArchiveRecord] = [:]
             let prefix = "\(dev.id)|"
-            for (cKey, records) in chatRecordsByKey where cKey.hasPrefix(prefix) {
-                for rec in records where rec.kind == "request" {
-                    if rec.status == "pending" {
-                        chatPendingById[rec.id] = rec
-                    } else {
-                        resolvedIds.insert(rec.id)
-                    }
+            for (key, records) in chatRecordsByKey where key.hasPrefix(prefix) {
+                for record in records where record.kind == "request" && record.status != "pending" {
+                    resolvedIds.insert(record.id)
                 }
-            }
-
-            var merged: [ArchiveRecord] = []
-            for req in overviewRequestsByDevice[dev.id] ?? [] where req.status == "pending" {
-                if resolvedIds.contains(req.id) { continue }
-                merged.append(chatPendingById.removeValue(forKey: req.id) ?? req)
-            }
-            for (_, req) in chatPendingById where !resolvedIds.contains(req.id) {
-                merged.append(req)
             }
 
             let readOnly = dev.node?.readOnlyFs == true
             let canControl = !dev.draining && !readOnly
             let canClarify = canControl && hasNativeOwner(dev.id)
 
-            for req in merged {
+            for req in overviewRequestsByDevice[dev.id] ?? [] where !resolvedIds.contains(req.id) {
                 let dedupeKey = "\(dev.id):\(req.id)"
                 guard seen.insert(dedupeKey).inserted else { continue }
 
@@ -625,6 +652,9 @@ final class LeverStore {
 
     var pushTargets: PushTargets = PushTargets()
     var directPeerEndpoints: [String: DirectPeerEndpoint] = [:]
+    var cloudStatus: MobileCloudStatus? = nil
+    var relayConfigStatus: MobileRelayConfigStatus? = nil
+    var isNetworkSatisfied: Bool = true
     var liveActivityDiagnostics: LiveActivityDiagnostics = LiveActivityCoordinator.shared.diagnostics
 
     var liveActivityMode: LiveActivityMode = .always {
@@ -836,7 +866,6 @@ final class LeverStore {
     @ObservationIgnored var topicSyncRevealTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored var postResumeSyncedConversationKeys = Set<String>()
     @ObservationIgnored var lastReconnectPreparedAt: Date?
-    @ObservationIgnored var lastReconnectWasForceRestart = false
     @ObservationIgnored var coalescedRefreshFirstAt: Date?
     @ObservationIgnored var chatRefreshGeneration: [String: Int] = [:]
     @ObservationIgnored var pendingLiveProgressByKey: [String: PeerLiveProgressEnvelope] = [:]
@@ -969,8 +998,67 @@ final class LeverStore {
         coreStatus.directPeerIds?.contains(deviceId) == true
     }
 
+    func isCloudOrRelayPeer(_ device: DeviceInfo) -> Bool {
+        if device.cloudManaged == true || device.accessMode == "cloud" || device.accessMode == "standalone_relay" {
+            return true
+        }
+        if coreStatus.cloudPeerIds?.contains(device.id) == true {
+            return true
+        }
+        if let ep = directPeerEndpoints[device.id],
+           ep.cloudManaged == true || ep.accessMode == "cloud" || ep.accessMode == "standalone_relay" {
+            return true
+        }
+        if cloudStatus?.signedIn == true && coreStatus.lanOnlyPeerIds?.contains(device.id) != true {
+            return true
+        }
+        if relayConfigStatus?.enabled == true && coreStatus.lanOnlyPeerIds?.contains(device.id) != true {
+            return true
+        }
+        return false
+    }
+
+    func isLANOnlyPeer(_ device: DeviceInfo) -> Bool {
+        isDirectPeer(device.id) && !isCloudOrRelayPeer(device)
+    }
+
+    func effectiveDisconnectStage(for device: DeviceInfo) -> String {
+        if device.online { return "" }
+        if !isNetworkSatisfied { return "local_offline" }
+        let isCloudOrRelay = isCloudOrRelayPeer(device)
+        if isCloudOrRelay && cloudStatus?.sessionExpired == true {
+            return "cloud_auth_expired"
+        }
+        if let stage = device.disconnectStage?.trimmingCharacters(in: .whitespacesAndNewlines), !stage.isEmpty {
+            return stage
+        }
+        if let epStage = directPeerEndpoints[device.id]?.disconnectStage?.trimmingCharacters(in: .whitespacesAndNewlines), !epStage.isEmpty {
+            return epStage
+        }
+        return isCloudOrRelay ? "relay_unreachable" : "lan_unreachable"
+    }
+
+    func conciseOfflineLabel(for device: DeviceInfo) -> String {
+        switch effectiveDisconnectStage(for: device) {
+        case "local_offline":
+            return L("本机无网络", "No Internet")
+        case "cloud_auth_expired":
+            return L("登录已过期", "Sign-In Expired")
+        case "cloud_unreachable":
+            return L("云端服务异常", "Cloud Unreachable")
+        case "relay_unreachable":
+            return L("中继已断开", "Relay Disconnected")
+        case "host_offline":
+            return L("目标电脑离线", "Computer Offline")
+        case "revoked", "denied":
+            return L("授权已撤销", "Access Revoked")
+        default:
+            return isCloudOrRelayPeer(device) ? L("连接中断", "Disconnected") : L("局域网未连接", "LAN Disconnected")
+        }
+    }
+
     var firstOfflineDirectDevice: DeviceInfo? {
-        hostDevices.first { !$0.online && isDirectPeer($0.id) }
+        hostDevices.first { !$0.online && (isDirectPeer($0.id) || isCloudOrRelayPeer($0)) }
     }
 
     var anyDesktopActive: Bool {
@@ -1132,6 +1220,7 @@ final class LeverStore {
                 lastBootstrapCompletedAt = Date()
             }
             await restoreCachedWorkspace()
+            scheduleFeedDiskHydration()
             _ = await ingestStagedPushPrefetches()
             _ = await ingestStagedPushReceipts()
             await consumePendingPushNoticeNow(triggerBackgroundRefresh: false)
@@ -1149,7 +1238,6 @@ final class LeverStore {
             if let earlyWatchTask { await earlyWatchTask.value }
             if let earlyDirectPeersTask { await earlyDirectPeersTask.value }
             endForegroundSync(generation: syncGen)
-            scheduleFeedDiskHydration()
             startPollingLoop()
             scheduleForegroundPushSync()
         } else {
@@ -1227,10 +1315,13 @@ final class LeverStore {
                 guard !Task.isCancelled else { return }
                 if effectiveNetworkChanged {
                     lastReconnectPreparedAt = Date()
-                    lastReconnectWasForceRestart = true
                     await bridge.networkChanged()
+                    refreshDebounceTask?.cancel()
+                    refreshDebounceTask = nil
+                    coalescedRefreshFirstAt = nil
                 } else {
-                    await prepareReconnectCoalesced(forceRestart: wasBackgroundedLong)
+                    let longSleep = bgDuration >= 30
+                    await prepareForegroundReconnect(forceRestart: longSleep)
                 }
                 guard !Task.isCancelled else { return }
                 await bridge.watch(true)
@@ -1251,7 +1342,6 @@ final class LeverStore {
             isSceneActive = false
             backgroundedAt = Date()
             lastReconnectPreparedAt = nil
-            lastReconnectWasForceRestart = false
             flushComposerDrafts()
             db.flushPendingWrites()
             pollTask?.cancel()
@@ -1400,7 +1490,14 @@ final class LeverStore {
         return nil
     }
 
+    func setInitialNetworkSatisfied(_ satisfied: Bool) {
+        if isNetworkSatisfied != satisfied {
+            isNetworkSatisfied = satisfied
+        }
+    }
+
     func handleNetworkChanged(isSatisfied: Bool = true) {
+        self.isNetworkSatisfied = isSatisfied
         guard isSceneActive else {
             pendingNetworkChangeOnForeground = true
             return
@@ -1408,6 +1505,11 @@ final class LeverStore {
         networkChangeTask?.cancel()
         networkChangeTask = Task {
             await bridge.networkChanged()
+            // bridge.networkChanged() also emits a Go "refresh" event; cancel any
+            // duplicate coalesced refresh before running the direct refreshAll.
+            refreshDebounceTask?.cancel()
+            refreshDebounceTask = nil
+            coalescedRefreshFirstAt = nil
             guard !Task.isCancelled, isPaired, isSatisfied, isSceneActive else { return }
             syncActiveChatWatch(forceRestart: true)
             await refreshAll(silent: true)
@@ -1574,11 +1676,9 @@ final class LeverStore {
             return "__chat:\(chatId)"
         }()
 
-        // When waking from background, drop stale idle sockets before kicking off the target fetch
-        // so the request never stalls on a pre-suspend TCP connection, coalesced with scene resume.
+        // Share the foreground recovery without discarding warm Relay connections.
         if !isSceneActive && !isBootstrapping {
-            let wasLong = backgroundedAt.map { Date().timeIntervalSince($0) >= 5 } ?? false
-            await prepareReconnectCoalesced(forceRestart: wasLong)
+            await prepareForegroundReconnect()
             guard isPaired, revision == workspaceRevision else { return }
         }
 
@@ -1687,12 +1787,12 @@ final class LeverStore {
             answer: RequestAnswer(allow: allow, optionId: optionId, answers: nil)
         )
         do {
-            _ = try await enqueueDurableCommand(intent, space: targetSpace)
+            _ = try await submit(intent, space: targetSpace)
             showBanner(allow ? L("已通过通知允许操作", "Allowed from notification") : L("已通过通知拒绝操作", "Denied from notification"))
             await refreshAll(silent: true)
             return true
         } catch {
-            // Outbox already holds transient failures for retry.
+            notifyApprovalDeliveryFailed(requestId: requestId, allow: allow, error: error)
             return false
         }
     }
@@ -1728,16 +1828,39 @@ final class LeverStore {
             answer: RequestAnswer(allow: allow, optionId: optionId, answers: nil)
         )
         do {
-            _ = try await enqueueDurableCommand(intent, space: targetSpace)
+            _ = try await submit(intent, space: targetSpace)
             if UIApplication.shared.applicationState == .active {
                 Haptics.success()
             }
             await refreshAll(silent: true)
             return true
         } catch {
-            // Outbox already holds transient failures for retry.
+            notifyApprovalDeliveryFailed(requestId: requestId, allow: allow, error: error)
             return false
         }
+    }
+
+    private func notifyApprovalDeliveryFailed(requestId: String, allow: Bool, error: Error) {
+        let actionLabel = allow ? L("允许", "Allow") : L("拒绝", "Deny")
+        let title = L("审批未送达", "Approval not delivered")
+        let body = L(
+            "未能将「\(actionLabel)」送达宿主机，请打开 Lever 重新确认。",
+            "Could not deliver \"\(actionLabel)\" to your host. Open Lever to confirm."
+        )
+        if UIApplication.shared.applicationState == .active {
+            showBanner("\(title)：\(error.localizedDescription)")
+            return
+        }
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        content.sound = .default
+        let req = UNNotificationRequest(
+            identifier: "lever.approval.failed.\(requestId)",
+            content: content,
+            trigger: nil
+        )
+        UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)
     }
 
     func isViewingConversation(deviceId: String, chatId: String?, sessionId: String?) -> Bool {
@@ -1810,6 +1933,53 @@ final class LeverStore {
         } catch {
             errorMessage = error.localizedDescription
         }
+    }
+
+    func refreshCloudSummary(cachedFirst: Bool = true, includeSecurity: Bool = false) async {
+        bridge.start()
+        if cachedFirst && cloudStatus == nil {
+            if let cached: MobileCloudStatus = try? await bridge.request("GET", path: "/native/cloud/status?cached=1&scope=summary") {
+                cloudStatus = cached
+            }
+        }
+        let scope = includeSecurity ? "security" : "summary"
+        async let liveCloud: MobileCloudStatus? = try? await bridge.request("GET", path: "/native/cloud/status?scope=\(scope)")
+        async let liveRelay: MobileRelayConfigStatus? = try? await bridge.request("GET", path: "/native/relay/config")
+        if let st = await liveCloud {
+            cloudStatus = st
+            db.saveKV(st, forKey: "cloud_status_snapshot")
+        }
+        if let rs = await liveRelay {
+            relayConfigStatus = rs
+        }
+    }
+
+    func updateCachedCloudStatus(_ status: MobileCloudStatus?) {
+        cloudStatus = status
+        if let status {
+            db.saveKV(status, forKey: "cloud_status_snapshot")
+        }
+    }
+
+    @discardableResult
+    func reconnectPeer(hostId: String) async throws -> DeviceInfo {
+        let updated: DeviceInfo = try await bridge.request(
+            "POST",
+            path: "/native/peers/\(hostId)/reconnect",
+            body: Optional<[String: String]>.none
+        )
+        if let idx = devices.firstIndex(where: { $0.id == updated.id }) {
+            devices[idx] = updated
+            invalidateAllProjections()
+        }
+        if updated.online {
+            Haptics.success()
+            await bridge.watch(true)
+            await refreshAll(silent: true)
+            startPollingLoop()
+        }
+        await refreshDirectPeerEndpoints()
+        return updated
     }
 
     func refreshDirectPeerEndpoints() async {
@@ -1970,9 +2140,6 @@ final class LeverStore {
         account = nil
         devices = []
         tasks = []
-        outboxDrainTask?.cancel()
-        outboxDrainTask = nil
-        outboxPendingCount = 0
         indexByDevice = [:]
         syncCursorByDevice = [:]
         latestProgressRevByKey = [:]
@@ -2014,7 +2181,6 @@ final class LeverStore {
         pushHintExpiryTask = nil
         pushCompletionHints = []
         lastReconnectPreparedAt = nil
-        lastReconnectWasForceRestart = false
         lastBootstrapCompletedAt = nil
         loadingOlderKeys = []
         loadingAgentTopicsKeys = []
