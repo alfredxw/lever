@@ -556,12 +556,76 @@ WHERE id=?`, "$."+fire.target.ID, run.ChatID, run.ChatID, fire.plan.ID); err != 
 const automationRunJoin = ` FROM automation_runs ar
 LEFT JOIN runs r ON r.id=ar.run_id LEFT JOIN sessions s ON s.id=r.session_id`
 
-const automationExecution = `json_object(
+// A quoted reply belongs to the notification only when the source also
+// records that exact receipt. Ordinary quotes keep their chronological owner.
+const notificationReply = `EXISTS (
+  SELECT 1 FROM runs src, json_each(src.data->'$.notifications') n
+  WHERE src.id=turn.data->>'$.quote.runId' AND src.session_id=turn.session_id
+    AND n.value->>'$.acted.runId'=turn.id)`
+
+// Start with ordinary turns between fires, then follow receipt links even
+// across later fires. UNION counts a batch once and also bounds traversal.
+// Keep the receipt lookup before the run lookup so SQLite can use the ID index.
+const automationCycle = `WITH RECURSIVE cycle(id) AS (
+  SELECT turn.id FROM runs turn
+  WHERE turn.session_id=r.session_id AND turn.position>=r.position
+    AND turn.position<COALESCE(next_fire.position,9223372036854775807)
+    AND turn.status NOT IN ('steering','steered','cancelled')
+    AND NOT ` + notificationReply + `
+  UNION
+  SELECT reply.id FROM cycle c JOIN runs src ON src.id=c.id
+    CROSS JOIN json_each(src.data->'$.notifications') n
+    CROSS JOIN runs reply ON reply.id=n.value->>'$.acted.runId'
+  WHERE reply.session_id=src.session_id AND reply.data->>'$.quote.runId'=src.id
+    AND reply.position IS NOT NULL
+    AND reply.status NOT IN ('steering','steered','cancelled')
+) `
+
+const automationReplyCount = `(` + automationCycle + `SELECT count(*) FROM cycle WHERE id<>r.id)`
+
+const automationCycleJoin = automationRunJoin + ` LEFT JOIN runs next_fire ON r.session_id IS NOT NULL AND next_fire.id=(
+  SELECT sr.id FROM runs sr JOIN automation_runs later ON later.run_id=sr.id
+  WHERE sr.session_id=r.session_id AND sr.position>r.position
+    AND sr.status NOT IN ('steering','steered','cancelled')
+    AND NOT COALESCE(json_extract(sr.data,'$.superseded'),0)
+  ORDER BY sr.position LIMIT 1)
+LEFT JOIN runs lr ON r.session_id IS NOT NULL AND lr.id=(
+  ` + automationCycle + `SELECT sr.id FROM cycle c JOIN runs sr ON sr.id=c.id
+  ORDER BY CASE WHEN sr.status IN ('starting','running','waiting_user','cancelling','unknown') THEN 0 ELSE 1 END,
+    sr.position DESC LIMIT 1)`
+
+// Informational notices need no decision. An unacknowledged error still does.
+const pendingNotice = `n.value->>'$.acted' IS NULL AND
+  (json_array_length(n.value,'$.actions')>0 OR n.value->>'$.severity'='error')`
+
+const pendingNotificationRun = `(` + automationCycle + `
+  SELECT sr.id FROM cycle c JOIN runs sr ON sr.id=c.id
+  WHERE EXISTS (SELECT 1 FROM json_each(sr.data->'$.notifications') n WHERE ` + pendingNotice + `)
+  ORDER BY sr.position DESC LIMIT 1)`
+
+// Derive attention on read, including historical receipts. Do not change
+// ar.done: that is an explicit decision about the whole run and its work item.
+func automationNotificationStateSQL(runAlias string) string {
+	return strings.ReplaceAll(`CASE
+    WHEN turn.id IS NULL OR turn.status<>'completed' THEN NULL
+    WHEN COALESCE(turn.data->>'$.error','')<>''
+      OR EXISTS(SELECT 1 FROM requests qr WHERE qr.run_id=turn.id AND qr.status='pending') THEN 'active'
+    WHEN EXISTS(SELECT 1 FROM json_each(turn.data->'$.notifications') n WHERE `+pendingNotice+`) THEN 'active'
+    WHEN EXISTS(SELECT 1 FROM json_each(turn.data->'$.notifications') n WHERE n.value->>'$.acted' IS NOT NULL)
+      THEN 'handled'
+    WHEN json_array_length(turn.data,'$.notifications')>0 THEN 'active'
+    WHEN `+notificationReply+` THEN 'handled'
+    WHEN turn.data->>'$.quiet'=1 AND COALESCE(turn.data->>'$.customNotified',0)=0 THEN 'quiet'
+    ELSE 'active' END`, "turn.", runAlias+".")
+}
+
+var automationExecution = `json_object(
   'automationId',ar.automation_id, 'title',ar.name, 'taskId',ar.id, 'record','automation',
   'topic',json(CASE WHEN s.kind='topic' THEN 'true' ELSE 'false' END),
   'chatId',r.chat_id, 'sessionId',r.session_id, 'agentId',r.agent_id, 'runId',r.id, 'status',r.status,
   'dispatchedAt',ar.created_at,
   'activityAt',COALESCE(NULLIF(json_extract(r.data,'$.finishedAt'),''),NULLIF(json_extract(r.data,'$.startedAt'),''),ar.created_at),
+  'notificationState',` + automationNotificationStateSQL("r") + `,
   'done',json(CASE ar.done WHEN 1 THEN 'true' ELSE 'false' END))`
 
 type automationRunRow struct {
@@ -572,7 +636,7 @@ type automationRunRow struct {
 	Changes      []model.RunChanges  `json:"changes"`
 }
 
-const automationRunSelect = `SELECT json_object(
+var automationRunSelect = `SELECT json_object(
   'run', json_object(
     'canPause',json(IIF(r.data->>'canPause'=1 AND json_type(r.data,'$.channel') IS NULL,'true','false')),
     'id',ar.id, 'automationId',ar.automation_id, 'targetId',NULLIF(ar.target_id,''),
@@ -588,16 +652,14 @@ const automationRunSelect = `SELECT json_object(
     'scopePath',COALESCE((SELECT root.value->>'path' FROM json_each(s.data,'$.roots') root
       WHERE root.value->>'id'=s.data->>'primaryRootId' LIMIT 1),json_extract(s.data,'$.roots[0].path')),
     'nextFireSequence',next_fire.position,
-    'replyCount',CASE WHEN r.session_id IS NOT NULL THEN (
-      SELECT COUNT(*) FROM runs sr WHERE sr.session_id=r.session_id AND sr.position>r.position
-      AND (next_fire.position IS NULL OR sr.position<next_fire.position)
-      AND sr.status NOT IN ('steering','steered','cancelled')
-      AND NOT COALESCE(json_extract(sr.data,'$.superseded'),0)
-    ) ELSE 0 END,
+    'replyCount',` + automationReplyCount + `,
+    'pendingNotificationRunId',` + pendingNotificationRun + `,
     'latestRunId',NULLIF(COALESCE(lr.id,''),''),
     'latestStatus',NULLIF(COALESCE(lr.status,''),''),
     'latestError',NULLIF(COALESCE(json_extract(lr.data,'$.error'),''),''),
     'latestFinishedAt',NULLIF(COALESCE(json_extract(lr.data,'$.finishedAt'),''),''),
+    'notificationState',` + automationNotificationStateSQL("r") + `,
+    'latestNotificationState',` + automationNotificationStateSQL("lr") + `,
     'latestActivityAt',NULLIF(COALESCE(
       NULLIF(json_extract(lr.data,'$.finishedAt'),''),
       NULLIF(json_extract(lr.data,'$.startedAt'),''),
@@ -616,23 +678,10 @@ const automationRunSelect = `SELECT json_object(
     WHERE item.value->>'kind'='text' AND trim(item.value->>'text')<>'' ORDER BY item.key DESC LIMIT 1
   ) ELSE '' END,
   'native',json_extract(r.data,'$.turnDiff'), 'changes',json_extract(r.data,'$.changes')
-)` + automationRunJoin + ` LEFT JOIN runs next_fire ON r.session_id IS NOT NULL AND next_fire.id=(
-  SELECT sr.id FROM runs sr JOIN automation_runs later ON later.run_id=sr.id
-  WHERE sr.session_id=r.session_id AND sr.position>r.position
-    AND sr.status NOT IN ('steering','steered','cancelled')
-    AND NOT COALESCE(json_extract(sr.data,'$.superseded'),0)
-  ORDER BY sr.position LIMIT 1)
-LEFT JOIN runs lr ON r.session_id IS NOT NULL AND lr.id=(
-  SELECT sr.id FROM runs sr
-  WHERE sr.session_id=r.session_id AND sr.position>=r.position
-    AND (next_fire.position IS NULL OR sr.position<next_fire.position)
-    AND sr.status NOT IN ('steering','steered','cancelled')
-    AND NOT COALESCE(json_extract(sr.data,'$.superseded'),0)
-  ORDER BY CASE WHEN sr.status IN ('starting','running','waiting_user','cancelling','unknown') THEN 0 ELSE 1 END,
-    sr.position DESC LIMIT 1)`
+)` + automationCycleJoin
 
 func (a *App) queryAutomationRuns(ctx context.Context, suffix string, args ...any) ([]model.AutomationRun, error) {
-	rows, err := store.List[automationRunRow](ctx, a.Store.DB, automationRunSelect+suffix, args...)
+	rows, err := store.List[automationRunRow](ctx, a.Store.ReadDB(), automationRunSelect+suffix, args...)
 	if err != nil {
 		return nil, err
 	}

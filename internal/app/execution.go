@@ -153,8 +153,17 @@ func (e *execution) providerInput(run model.Run) provider.Input {
 		References: run.References, Steers: e.steers, Recovery: e.recovery, ChannelPrompt: run.ChannelPrompt,
 		LeverDataDir: e.app.Store.Dir,
 	}
+	var directives []string
 	if run.Task != nil && !e.app.isReadOnlyRun(e.ctx, e.provider, e.session.Scope, run) {
-		input.TaskPrompt = "This turn is assigned a Lever task. Run `lever task complete` when you have delivered the original assigned task. Leave it open for progress updates, unrelated follow-ups, outstanding input or work, or a review requested by the user."
+		directives = append(directives, "This turn is assigned a Lever task. Run `lever task complete` when you have delivered the original assigned task. Leave it open for progress updates, unrelated follow-ups, outstanding input or work, or a review requested by the user.")
+	}
+	if run.AutomationID != "" && run.Quiet && run.MemoryReview == "" {
+		if plan, err := store.Get[model.AutomationInput](e.ctx, e.app.Store.ReadDB(), "SELECT data FROM automations WHERE id=?", run.AutomationID); err == nil && plan.EffectiveNotifyPolicy() == "actionable" {
+			directives = append(directives, "This automation runs in actionable-only mode and stays quiet in the background unless promoted. When you find actionable items or outputs that deserve the user's attention, run `lever run notify` (bare command to surface this session, or with `--title`/`--body` for an immediate alert; creating a work item also promotes it automatically). If nothing needs the user's attention, finish without calling `lever run notify` so the run stays quiet.")
+		}
+	}
+	if len(directives) > 0 {
+		input.TaskPrompt = strings.Join(directives, "\n")
 	}
 	for _, file := range run.Attachments {
 		input.Attachments = append(input.Attachments, provider.Attachment{Attachment: file, Path: e.app.AttachmentPath(file)})
@@ -303,15 +312,6 @@ func (e *execution) Item(item model.Item) error {
 	return nil
 }
 
-func (e *execution) SetIdleExempt(exempt bool) {
-	e.mu.Lock()
-	e.guardrail.setIdleExempt(exempt, time.Now())
-	e.mu.Unlock()
-}
-
-func (e *execution) SetFinishWaiting(fn func() error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
 // ACP reports position changes, not periodic heartbeats. Allow a stationary
 // queue 45 minutes, then resume the usual 15-minute silence check.
 const modelQueueGrace = 45 * time.Minute
@@ -333,6 +333,15 @@ func (e *execution) SetModelQueue(position *int) {
 	}
 }
 
+func (e *execution) SetIdleExempt(exempt bool) {
+	e.mu.Lock()
+	e.guardrail.setIdleExempt(exempt, time.Now())
+	e.mu.Unlock()
+}
+
+func (e *execution) SetFinishWaiting(fn func() error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	e.finishWaiting = fn
 	enabled := fn != nil
 	if e.run.CanFinishWaiting != enabled {
@@ -952,6 +961,7 @@ func (e *execution) isFinished() bool {
 func finalizeRunItems(run *model.Run) {
 	run.CanPause, run.PauseRequested = false, false
 	run.CanFinishWaiting = false
+	run.ModelQueuePosition = nil
 	run.PermissionMutable, run.CanSteer, run.SteerPending = false, false, false
 	for i := range run.Items {
 		if run.Items[i].Status == "running" {
@@ -961,7 +971,6 @@ func finalizeRunItems(run *model.Run) {
 				run.Items[i].Status = run.Status
 			}
 		}
-	run.ModelQueuePosition = nil
 	}
 }
 
@@ -1016,6 +1025,7 @@ func (e *execution) finalizeOutcome(err error) {
 	pauseRequested := e.run.PauseRequested
 	e.run.CanPause, e.run.PauseRequested = false, false
 	e.run.CanFinishWaiting = false
+	e.run.ModelQueuePosition = nil
 	e.run.ResumeAfterShutdown = false
 	switch {
 	case e.recovery != nil && !e.recovery.ResumeFailed && e.run.Status == "starting" && e.ctx.Err() != nil:
@@ -1025,7 +1035,6 @@ func (e *execution) finalizeOutcome(err error) {
 		e.run.Status, e.run.FinishedAt = "paused", ""
 		e.run.ResumeAfterShutdown = e.suspendForRestart
 		err = nil
-	e.run.ModelQueuePosition = nil
 	case e.suspendForRestart && (e.ctx.Err() != nil || errors.Is(err, context.Canceled) || (pauseRequested && errors.Is(err, provider.ErrUnconfirmed))):
 		e.run.Status = "interrupted"
 		e.run.ResumeAfterShutdown = true

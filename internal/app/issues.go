@@ -21,7 +21,7 @@ import (
 
 const maxIssueLocalNoteBytes = 16 << 10
 
-const issueProjectionCTE = `
+var issueProjectionCTE = `
 WITH task_sess AS (` + taskSessions + `),
 pending AS (
   SELECT id, issue_id, agent_id, error,
@@ -75,26 +75,11 @@ auto_exec AS (
     'status', COALESCE(lr.status, r.status),
     'dispatchedAt', ar.created_at,
     'activityAt', COALESCE(NULLIF(json_extract(COALESCE(lr.data, r.data),'$.finishedAt'),''),NULLIF(json_extract(COALESCE(lr.data, r.data),'$.startedAt'),''),ar.created_at),
-    'replyCount', CASE WHEN r.session_id IS NOT NULL THEN (
-      SELECT COUNT(*) FROM runs sr WHERE sr.session_id=r.session_id AND sr.position>r.position
-        AND (nf.position IS NULL OR sr.position<nf.position) AND NOT COALESCE(json_extract(sr.data,'$.superseded'),0)
-    ) ELSE 0 END,
+    'notificationState',` + automationNotificationStateSQL("lr") + `,
+    'replyCount',` + automationReplyCount + `,
     'done', json(CASE ar.done WHEN 1 THEN 'true' ELSE 'false' END)
   ) AS exec_json
-  ` + automationRunJoin + `
-  LEFT JOIN runs nf ON s.kind='main' AND nf.id=(
-    SELECT sr.id FROM runs sr JOIN automation_runs later ON later.run_id=sr.id
-    WHERE sr.session_id=r.session_id AND sr.position>r.position ORDER BY sr.position LIMIT 1
-  )
-  LEFT JOIN runs lr ON r.session_id IS NOT NULL AND lr.id=(
-    SELECT sr.id FROM runs sr
-    WHERE sr.session_id=r.session_id AND sr.position>=r.position
-      AND (nf.position IS NULL OR sr.position<nf.position)
-      AND sr.status NOT IN ('steering','steered','cancelled')
-      AND NOT COALESCE(json_extract(sr.data,'$.superseded'),0)
-    ORDER BY CASE WHEN sr.status IN ('starting','running','waiting_user','cancelling','unknown') THEN 0 ELSE 1 END,
-      sr.position DESC LIMIT 1
-  )
+  ` + automationCycleJoin + `
   WHERE r.id IS NOT NULL AND ar.work_item = 1
 )
 `

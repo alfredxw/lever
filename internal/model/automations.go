@@ -80,21 +80,21 @@ type AutomationTarget struct {
 func (t AutomationTarget) IsEnabled() bool { return t.Enabled == nil || *t.Enabled }
 
 type AutomationInput struct {
-	Name         string                `json:"name"`
-	Prompt       string                `json:"prompt"`
-	Trigger      AutomationTrigger     `json:"trigger"`
-	Destination  AutomationDestination `json:"destination"`
-	Selection    *Selection            `json:"selection,omitempty"`  // Optional task-level model/effort/fast/permission override.
-	Targets      []AutomationTarget    `json:"targets,omitempty"`    // Optional multi-Agent / multi-Scope execution targets.
+	Name             string                `json:"name"`
+	Prompt           string                `json:"prompt"`
+	Trigger          AutomationTrigger     `json:"trigger"`
+	Destination      AutomationDestination `json:"destination"`
+	Selection        *Selection            `json:"selection,omitempty"`  // Optional task-level model/effort/fast/permission override.
+	Targets          []AutomationTarget    `json:"targets,omitempty"`    // Optional multi-Agent / multi-Scope execution targets.
 	PreRunHook       *AutomationPreRunHook `json:"preRunHook,omitempty"` // Optional zero-token shell gate run before dispatching scheduled runs.
 	SessionBound     bool                  `json:"sessionBound,omitempty"`
 	DeliverToChannel bool                  `json:"deliverToChannel,omitempty"` // Opt-in: deliver non-quiet watch results back to the bound messaging channel (default false: Lever only).
 	NotifyPolicy     string                `json:"notifyPolicy,omitempty" tstype:"'' | 'always' | 'actionable' | 'silent'"`
-	DeliveryMode string                `json:"deliveryMode,omitempty" tstype:"'' | 'deliver' | 'audit' | 'propose' | 'curate'"`
-	MemoryReview  string                `json:"memoryReview,omitempty" tstype:"'' | 'review' | 'auto'"`
-	MemoryEnabled *bool                 `json:"memoryEnabled,omitempty"` // Cross-run MEMORY.md; omitted on legacy v0.4.0 automations defaults to false.
-	WorkItem      *bool                 `json:"workItem,omitempty"`      // Defaults to true for existing automations.
-	Quiet         bool                  `json:"quiet,omitempty"`         // Surface only activity that needs attention.
+	DeliveryMode     string                `json:"deliveryMode,omitempty" tstype:"'' | 'deliver' | 'audit' | 'propose' | 'curate'"`
+	MemoryReview     string                `json:"memoryReview,omitempty" tstype:"'' | 'review' | 'auto'"`
+	MemoryEnabled    *bool                 `json:"memoryEnabled,omitempty"` // Cross-run MEMORY.md; omitted on legacy v0.4.0 automations defaults to false.
+	WorkItem         *bool                 `json:"workItem,omitempty"`      // Defaults to true for existing automations.
+	Quiet            bool                  `json:"quiet,omitempty"`         // Surface only activity that needs attention.
 }
 
 func (a AutomationInput) CreatesWorkItem() bool { return a.WorkItem == nil || *a.WorkItem }
@@ -234,6 +234,11 @@ type AutomationRun struct {
 	LatestSummary    string                   `json:"latestSummary,omitempty"`
 	LatestFinishedAt string                   `json:"latestFinishedAt,omitempty"`
 	LatestActivityAt string                   `json:"latestActivityAt,omitempty"`
-	WorkItemIDs      []string                 `json:"workItemIds,omitempty"`
-	Execution        *TaskExecution           `json:"execution,omitempty"`
+	// NotificationState is the source run's attention result: quiet, active or handled.
+	// Empty for skipped/fire-only records and older remote hosts.
+	NotificationState        string         `json:"notificationState,omitempty" tstype:"'' | 'quiet' | 'active' | 'handled'"`
+	LatestNotificationState  string         `json:"latestNotificationState,omitempty" tstype:"'' | 'quiet' | 'active' | 'handled'"`
+	PendingNotificationRunID string         `json:"pendingNotificationRunId,omitempty"`
+	WorkItemIDs              []string       `json:"workItemIds,omitempty"`
+	Execution                *TaskExecution `json:"execution,omitempty"`
 }

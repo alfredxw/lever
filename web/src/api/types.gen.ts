@@ -190,6 +190,13 @@ export interface AutomationRun {
   latestSummary?: string;
   latestFinishedAt?: string;
   latestActivityAt?: string;
+  /**
+   * NotificationState is the source run's attention result: quiet, active or handled.
+   * Empty for skipped/fire-only records and older remote hosts.
+   */
+  notificationState?: '' | 'quiet' | 'active' | 'handled';
+  latestNotificationState?: '' | 'quiet' | 'active' | 'handled';
+  pendingNotificationRunId?: string;
   workItemIds?: string[];
   execution?: TaskExecution;
 }
@@ -1182,6 +1189,11 @@ export interface TaskExecution {
   dispatchedAt?: string;
   activityAt?: string; // Finish, start, or creation time of the selected run.
   replyCount?: number /* int */;
+  /**
+   * NotificationState reports whether this execution's completed turn stayed
+   * quiet or was handled. Empty for non-automation executions and old hosts.
+   */
+  notificationState?: '' | 'quiet' | 'active' | 'handled';
   done: boolean;
 }
 export interface TaskLocation {
@@ -2688,6 +2700,7 @@ export interface Run {
    */
   nativeTurnId?: string;
   canPause?: boolean;
+  modelQueuePosition?: number /* int */; // Zero means queued without a known position.
   canFinishWaiting?: boolean;
   canSteer?: boolean;
   steerPending?: boolean;
@@ -2700,7 +2713,6 @@ export interface Run {
   autoRetryReason?: '' | 'transient' | 'usage_limit';
   guardrail?: RunGuardrail;
   operation?: string;
-  modelQueuePosition?: number /* int */; // Zero means queued without a known position.
   delivery?: string;
   steerRunId?: string;
   afterRunIds?: string[];
@@ -3148,6 +3160,7 @@ export interface Event {
   runId?: string;
   runStatus?: string;
   runWaiting?: boolean;
+  runModelQueuePosition?: number /* int */;
   runCanPause?: boolean;
   requestId?: string;
   sequence: number /* int64 */;
@@ -3160,7 +3173,6 @@ export interface Event {
   run?: Run;
   request?: Request;
   conversation?: Conversation;
-  runModelQueuePosition?: number /* int */;
   taskReminder?: TaskReminderNotice;
   scriptDecision?: ScriptDecision;
   scriptNotification?: ScriptNotification;

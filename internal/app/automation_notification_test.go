@@ -1,0 +1,176 @@
+package app
+
+import (
+	"context"
+	"database/sql"
+	"testing"
+
+	"lever/internal/model"
+	"lever/internal/store"
+)
+
+func TestAutomationRunNotificationState(t *testing.T) {
+	db, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	ctx := t.Context()
+	seedTestAgent(t, db, "ag-notify", "Notify Agent", "codex", t.TempDir())
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		chat := model.Chat{ID: "chat-notify", AgentID: "ag-notify", Title: "Notifications", CreatedAt: now()}
+		if _, err := tx.ExecContext(ctx, "INSERT INTO chats(id,agent_id,data) VALUES(?,?,?)", chat.ID, chat.AgentID, store.JSON(chat)); err != nil {
+			return err
+		}
+		session := model.Session{ID: "sess-notify", ChatID: chat.ID, AgentID: chat.AgentID, Kind: "topic", CreatedAt: now()}
+		if _, err := tx.ExecContext(ctx, "INSERT INTO sessions(id,chat_id,kind,data) VALUES(?,?,?,?)", session.ID, chat.ID, session.Kind, store.JSON(session)); err != nil {
+			return err
+		}
+		plan := model.Automation{ID: "auto-notify", Name: "On-call", Enabled: true}
+		if _, err := tx.ExecContext(ctx, "INSERT INTO automations(id,data,state) VALUES(?,?,?)", plan.ID, store.JSON(plan), "active"); err != nil {
+			return err
+		}
+
+		runs := []model.Run{
+			{ID: "run-quiet", SessionID: session.ID, ChatID: chat.ID, AgentID: chat.AgentID, AutomationID: plan.ID, Status: "completed", Quiet: true, CreatedAt: now()},
+			{ID: "run-notified", SessionID: session.ID, ChatID: chat.ID, AgentID: chat.AgentID, AutomationID: plan.ID, Status: "completed", Quiet: true, CustomNotified: true, CreatedAt: now()},
+			{ID: "run-asked", SessionID: session.ID, ChatID: chat.ID, AgentID: chat.AgentID, AutomationID: plan.ID, Status: "completed", Quiet: true, CreatedAt: now()},
+			{ID: "run-always", SessionID: session.ID, ChatID: chat.ID, AgentID: chat.AgentID, AutomationID: plan.ID, Status: "completed", CreatedAt: now()},
+			{ID: "run-failed", SessionID: session.ID, ChatID: chat.ID, AgentID: chat.AgentID, AutomationID: plan.ID, Status: "failed", Quiet: true, Error: "check failed", CreatedAt: now()},
+		}
+		for _, run := range runs {
+			if err := store.InsertRun(tx, &run, "cmd-"+run.ID, "hash-"+run.ID); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO automation_runs(id,automation_id,name,trigger,created_at,run_id,status,work_item,done)
+VALUES(?,?,?,'schedule',?,?,?,1,0)`, "ar-"+run.ID, plan.ID, plan.Name, now(), run.ID, run.Status); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO issues(id,source_kind,automation_id,origin_run_id,title,status,assignee_agent_id,session_id,created_at,updated_at)
+VALUES('ar-`+run.ID+`','automation',?,?,'On-call','in_review',?,?,?,?)`, plan.ID, run.ID, chat.AgentID, session.ID, now(), now()); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO automation_runs(id,automation_id,name,trigger,created_at,status,work_item,done)
+VALUES('ar-skipped',?,'Skipped','schedule',?,'skipped',0,1)`, plan.ID, now()); err != nil {
+			return err
+		}
+		request := model.Request{
+			ID: "request-pending", RunID: "run-asked", ChatID: chat.ID, SessionID: session.ID,
+			Kind: "question", Title: "Which incident?", Status: "pending",
+		}
+		return store.SaveRequest(tx, request)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	a := &App{Store: db}
+	entries, err := a.AllAutomationRuns(ctx, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	states := make(map[string]string, len(entries))
+	executionStates := make(map[string]string, len(entries))
+	for _, entry := range entries {
+		states[entry.ID] = entry.NotificationState
+		if entry.Execution != nil {
+			executionStates[entry.ID] = entry.Execution.NotificationState
+		}
+	}
+	for id, want := range map[string]string{
+		"ar-run-quiet":    "quiet",
+		"ar-run-notified": "active",
+		"ar-run-asked":    "active",
+		"ar-run-always":   "active",
+		"ar-run-failed":   "",
+		"ar-skipped":      "",
+	} {
+		if got := states[id]; got != want {
+			t.Errorf("%s notificationState = %q, want %q", id, got, want)
+		}
+	}
+	if got := executionStates["ar-run-quiet"]; got != "quiet" {
+		t.Fatalf("quiet execution state = %q, want quiet", got)
+	}
+	if got := executionStates["ar-run-asked"]; got != "active" {
+		t.Fatalf("pending-request execution state = %q, want active", got)
+	}
+	issues, err := a.Issues(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	issueStates := make(map[string]string, len(issues))
+	for _, issue := range issues {
+		if issue.Execution != nil {
+			issueStates[issue.ID] = issue.Execution.NotificationState
+		}
+	}
+	if got := issueStates["ar-run-quiet"]; got != "quiet" {
+		t.Fatalf("issue execution state = %q, want quiet", got)
+	}
+	if got := issueStates["ar-run-notified"]; got != "active" {
+		t.Fatalf("notified issue execution state = %q, want active", got)
+	}
+}
+
+func TestAutomationNotificationStateDistinguishesLatestFollowUp(t *testing.T) {
+	db, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	ctx := t.Context()
+	seedTestAgent(t, db, "ag-follow", "Follow Agent", "codex", t.TempDir())
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		return seedNotificationFollowUp(ctx, tx)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	a := &App{Store: db}
+	entries, err := a.AllAutomationRuns(ctx, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("got %d automation runs, want 1", len(entries))
+	}
+	entry := entries[0]
+	if entry.NotificationState != "quiet" {
+		t.Fatalf("source state = %q, want quiet", entry.NotificationState)
+	}
+	if entry.LatestNotificationState != "active" {
+		t.Fatalf("latest follow-up state = %q, want active", entry.LatestNotificationState)
+	}
+}
+
+func seedNotificationFollowUp(ctx context.Context, tx *sql.Tx) error {
+	chat := model.Chat{ID: "chat-follow", AgentID: "ag-follow", Title: "Follow", CreatedAt: now()}
+	if _, err := tx.ExecContext(ctx, "INSERT INTO chats(id,agent_id,data) VALUES(?,?,?)", chat.ID, chat.AgentID, store.JSON(chat)); err != nil {
+		return err
+	}
+	session := model.Session{ID: "sess-follow", ChatID: chat.ID, AgentID: chat.AgentID, Kind: "topic", CreatedAt: now()}
+	if _, err := tx.ExecContext(ctx, "INSERT INTO sessions(id,chat_id,kind,data) VALUES(?,?,?,?)", session.ID, chat.ID, session.Kind, store.JSON(session)); err != nil {
+		return err
+	}
+	plan := model.Automation{ID: "auto-follow", Name: "Follow", Enabled: true}
+	if _, err := tx.ExecContext(ctx, "INSERT INTO automations(id,data,state) VALUES(?,?,?)", plan.ID, store.JSON(plan), "active"); err != nil {
+		return err
+	}
+	for _, id := range []string{"run-source", "run-follow-up"} {
+		run := model.Run{ID: id, SessionID: session.ID, ChatID: chat.ID, AgentID: chat.AgentID, Status: "completed", CreatedAt: now()}
+		if id == "run-source" {
+			run.AutomationID = plan.ID
+			run.Quiet = true
+		}
+		if err := store.InsertRun(tx, &run, "cmd-"+id, "hash-"+id); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO automation_runs(id,automation_id,name,trigger,created_at,run_id,status,work_item,done)
+VALUES('ar-follow',?,'Follow','schedule',?,'run-source','completed',1,0)`, plan.ID, now()); err != nil {
+		return err
+	}
+	return nil
+}

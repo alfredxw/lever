@@ -177,6 +177,7 @@ WHERE id=?`, session.Title, preview, run.SessionID)
 	}
 	message := lastMessage(run)
 	messageChanged := previous.Sequence == 0 || previous.Status == "queued" || message != lastMessage(previous)
+	promoted := previous.Quiet && !run.Quiet
 	finished := run.Status != previous.Status && (!model.Active(run.Status) || run.Status == "unknown")
 	if finished && run.Error != "" && (run.Quiet || (run.Status == "failed" && !strings.HasPrefix(message.key, "assistant:"))) {
 		messageChanged = true
@@ -184,7 +185,7 @@ WHERE id=?`, session.Title, preview, run.SessionID)
 	} else if run.Quiet && finished {
 		messageChanged = true
 	}
-	if !messageChanged && !finished {
+	if !messageChanged && !finished && !promoted {
 		return nil
 	}
 	activity, err := Get[model.Conversation](context.Background(), tx, "SELECT COALESCE(activity,'null') FROM sessions WHERE id=?", run.SessionID)

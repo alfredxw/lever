@@ -1106,3 +1106,79 @@ func TestChannelSessionBuiltinSkillBundling(t *testing.T) {
 		t.Fatalf("builtinSkillsFull = (%v, %v), want 4 skills", fullPaths, err)
 	}
 }
+
+func TestActionableAutomationInjectsNotifyPromotionDirective(t *testing.T) {
+	a, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	ctx := t.Context()
+
+	exec, sess := seedWatchExecution(t, a, "actionable-prompt", "tok-ap", "", true)
+	savePlan := func(name, notifyPolicy string) model.Automation {
+		t.Helper()
+		plan, err := a.SaveAutomation(ctx, "", model.AutomationInput{
+			Name:   name,
+			Prompt: "Check waiting threads.",
+			Trigger: model.AutomationTrigger{
+				Kind:     "schedule",
+				Schedule: &model.AutomationSchedule{Time: "17:30", Timezone: "UTC"},
+			},
+			Destination:  model.AutomationDestination{Mode: "topic", AgentID: sess.AgentID},
+			NotifyPolicy: notifyPolicy,
+			WorkItem:     new(false),
+		})
+		if err != nil {
+			t.Fatalf("SaveAutomation(%s): %v", notifyPolicy, err)
+		}
+		return plan
+	}
+
+	actionablePlan := savePlan("Feishu waiting check", "actionable")
+	silentPlan := savePlan("Silent check", "silent")
+	alwaysPlan := savePlan("Always check", "always")
+
+	// Actionable quiet automation gets the lever run notify promotion directive.
+	runActionable := exec.run
+	runActionable.AutomationID = actionablePlan.ID
+	runActionable.Quiet = true
+	gotActionable := exec.providerInput(runActionable)
+	if !strings.Contains(gotActionable.TaskPrompt, "lever run notify") {
+		t.Fatalf("expected actionable automation TaskPrompt to mention lever run notify, got %q", gotActionable.TaskPrompt)
+	}
+
+	// Already-promoted actionable run or memory-review run does not get duplicate directive.
+	runPromoted := runActionable
+	runPromoted.Quiet = false
+	if got := exec.providerInput(runPromoted).TaskPrompt; strings.Contains(got, "lever run notify") {
+		t.Fatalf("promoted run should not inject actionable directive, got %q", got)
+	}
+	runMemReview := runActionable
+	runMemReview.MemoryReview = "review"
+	if got := exec.providerInput(runMemReview).TaskPrompt; strings.Contains(got, "lever run notify") {
+		t.Fatalf("memory review run should not inject actionable directive, got %q", got)
+	}
+
+	// Silent and always automations must not receive the actionable directive.
+	runSilent := exec.run
+	runSilent.AutomationID = silentPlan.ID
+	runSilent.Quiet = true
+	if got := exec.providerInput(runSilent).TaskPrompt; got != "" {
+		t.Fatalf("silent automation should not inject TaskPrompt, got %q", got)
+	}
+	runAlways := exec.run
+	runAlways.AutomationID = alwaysPlan.ID
+	runAlways.Quiet = false
+	if got := exec.providerInput(runAlways).TaskPrompt; got != "" {
+		t.Fatalf("always automation should not inject TaskPrompt, got %q", got)
+	}
+
+	// Composes cleanly with an assigned Lever task.
+	runWithTask := runActionable
+	runWithTask.Task = &model.RunTask{ID: "task-1"}
+	gotWithTask := exec.providerInput(runWithTask)
+	if !strings.Contains(gotWithTask.TaskPrompt, "lever task complete") || !strings.Contains(gotWithTask.TaskPrompt, "lever run notify") {
+		t.Fatalf("expected both task and actionable directives, got %q", gotWithTask.TaskPrompt)
+	}
+}

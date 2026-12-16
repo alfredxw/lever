@@ -276,7 +276,10 @@ type TaskExecution struct {
 	DispatchedAt string     `json:"dispatchedAt,omitempty"`
 	ActivityAt   string     `json:"activityAt,omitempty"` // Finish, start, or creation time of the selected run.
 	ReplyCount   int        `json:"replyCount,omitempty"`
-	Done         bool       `json:"done"`
+	// NotificationState reports whether this execution's completed turn stayed
+	// quiet or was handled. Empty for non-automation executions and old hosts.
+	NotificationState string `json:"notificationState,omitempty" tstype:"'' | 'quiet' | 'active' | 'handled'"`
+	Done              bool   `json:"done"`
 }
 
 type TaskLocation struct {

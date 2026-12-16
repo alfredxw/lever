@@ -621,3 +621,41 @@ func TestUpdatingPendingRequestPreservesUnreadSequenceAndEventSessionID(t *testi
 		t.Fatalf("hydrated legacy request event = %+v (%v), want SessionID=topic", hydrated, err)
 	}
 }
+
+func TestPromotingQuietRunMidFlightUpdatesActivityImmediately(t *testing.T) {
+	s := activityStore(t)
+	ctx := t.Context()
+
+	run := model.Run{
+		ID:        "r-actionable",
+		AgentID:   "agent",
+		ChatID:    "chat",
+		SessionID: "topic",
+		Status:    "running",
+		Input:     "Check Feishu waiting-on threads",
+		Quiet:     true,
+		Items:     []model.Item{{ID: "i1", Kind: "text", Text: "Found 3 pending threads"}},
+	}
+	if err := s.Write(ctx, func(tx *sql.Tx) error {
+		return InsertRun(tx, &run, run.ID, run.ID)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	before := activity(t, s, "topic")
+	if !before.BackgroundOnly || before.MessageAt != "" {
+		t.Fatalf("initial quiet run activity = %+v, want backgroundOnly without messageAt", before)
+	}
+
+	// Promoting Quiet=true -> false mid-run (e.g. via lever run notify) with no
+	// message text change must immediately clear backgroundOnly and populate activity.
+	run.Quiet = false
+	if err := s.Write(ctx, func(tx *sql.Tx) error {
+		return SaveRun(tx, run)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	after := activity(t, s, "topic")
+	if after.BackgroundOnly || after.MessageAt == "" || after.Preview != "Found 3 pending threads" || after.Title == "" {
+		t.Fatalf("promoted mid-run activity = %+v, want foreground activity with preview/title/messageAt", after)
+	}
+}
