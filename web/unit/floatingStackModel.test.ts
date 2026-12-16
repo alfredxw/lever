@@ -1,0 +1,123 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import type { AttentionItem } from "../src/features/inbox/attentionModel.ts";
+import {
+  clampDeckIndex,
+  filterActiveStackItems,
+  isPlainAutomationReportItem,
+  isRunningBlockerItem,
+  peekNextStackItem,
+  stepDeckIndex,
+} from "../src/features/inbox/floatingStackModel.ts";
+
+function makeItem(
+  id: string,
+  overrides: Partial<AttentionItem> = {},
+): AttentionItem {
+  return {
+    id,
+    hostId: "local",
+    domain: "agent",
+    kind: "approval",
+    title: `Item ${id}`,
+    subtitle: "",
+    agentName: "lever",
+    topicTitle: "Topic",
+    isRemote: false,
+    online: true,
+    canControl: true,
+    createdAtMs: 1_000,
+    ...overrides,
+  };
+}
+
+describe("floatingStackModel", () => {
+  it("filters optimistically dismissed items immediately and applies domain filter", () => {
+    const items = [
+      makeItem("a1", { domain: "agent", kind: "approval" }),
+      makeItem("auto1", { domain: "automation", kind: "automation_run" }),
+      makeItem("w1", { domain: "works", kind: "work_item" }),
+    ];
+
+    const allActive = filterActiveStackItems(items, new Set(["a1"]), "all");
+    assert.deepEqual(
+      allActive.map((i) => i.id),
+      ["auto1", "w1"],
+    );
+
+    const onlyAuto = filterActiveStackItems(
+      items,
+      new Set(["a1"]),
+      "automation",
+    );
+    assert.deepEqual(
+      onlyAuto.map((i) => i.id),
+      ["auto1"],
+    );
+  });
+
+  it("clamps and wraps deck index safely", () => {
+    assert.equal(clampDeckIndex(3, 2), 1);
+    assert.equal(clampDeckIndex(-1, 2), 0);
+    assert.equal(clampDeckIndex(0, 0), 0);
+
+    assert.equal(stepDeckIndex(0, 1, 3), 1);
+    assert.equal(stepDeckIndex(2, 1, 3), 0);
+    assert.equal(stepDeckIndex(0, -1, 3), 2);
+    assert.equal(stepDeckIndex(0, 1, 1), 0);
+  });
+
+  it("peeks the next card cyclically and returns undefined for <= 1 item", () => {
+    const a = makeItem("a");
+    const b = makeItem("b");
+    const c = makeItem("c");
+
+    assert.equal(peekNextStackItem([], 0), undefined);
+    assert.equal(peekNextStackItem([a], 0), undefined);
+    assert.equal(peekNextStackItem([a, b, c], 0)?.id, "b");
+    assert.equal(peekNextStackItem([a, b, c], 2)?.id, "a");
+  });
+
+  it("classifies blockers and plain automation reports accurately", () => {
+    assert.equal(isRunningBlockerItem(makeItem("1", { kind: "approval" })), true);
+    assert.equal(isRunningBlockerItem(makeItem("2", { kind: "question" })), true);
+    assert.equal(isRunningBlockerItem(makeItem("3", { kind: "script" })), true);
+    assert.equal(
+      isRunningBlockerItem(
+        makeItem("4", { domain: "automation", kind: "automation_run" }),
+      ),
+      false,
+    );
+
+    assert.equal(
+      isPlainAutomationReportItem(
+        makeItem("r1", {
+          domain: "automation",
+          kind: "automation_run",
+          effectiveStatus: "completed",
+        }),
+      ),
+      true,
+    );
+    assert.equal(
+      isPlainAutomationReportItem(
+        makeItem("r2", {
+          domain: "automation",
+          kind: "automation_run",
+          effectiveStatus: "failed",
+        }),
+      ),
+      false,
+    );
+    assert.equal(
+      isPlainAutomationReportItem(
+        makeItem("r3", {
+          domain: "automation",
+          kind: "automation_run",
+          linkedIssues: [{ id: "iss-1" } as NonNullable<AttentionItem["issue"]>],
+        }),
+      ),
+      false,
+    );
+  });
+});

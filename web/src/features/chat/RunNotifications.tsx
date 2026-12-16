@@ -34,15 +34,12 @@ import {
   buildNotificationActItem,
   countPendingWithActions,
   formatReceiptTime,
+  isLongNotificationBody,
   isMultiCardBatchMode,
   isNotificationPayloadEditable,
   isNotificationPayloadModified,
   type StagedNotificationChoice,
 } from "./runNotificationsModel";
-
-function isLongNotificationBody(body: string): boolean {
-  return body.length > 240 || body.split("\n").length > 4;
-}
 
 function capsuleClass(params: {
   style?: NotificationAction["style"];
@@ -830,6 +827,9 @@ export function RunNotifications({
       }
 
       if (sessionId) {
+        void host.client.invalidateQueries({
+          queryKey: ["attention-decision-context", sessionId],
+        });
         void host.client.invalidateQueries({
           queryKey: ["session", sessionId],
         });

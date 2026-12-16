@@ -729,14 +729,14 @@ button:focus-visible,
     transition: none;
   }
 }
-/* Primary navigation split utility footer (Scheme B: Account + Settings) */
+/* Primary navigation unified Me footer */
 .navigation-footer-split {
   display: flex;
-  flex-direction: column-reverse;
   align-items: center;
-  gap: 3px;
+  justify-content: center;
   width: 100%;
   flex-shrink: 0;
+  padding-top: 2px;
 }
 .navigation-account-trigger {
   position: relative;
@@ -746,7 +746,7 @@ button:focus-visible,
   inline-size: var(--navigation-item-size);
   block-size: var(--navigation-item-size);
   border-radius: var(--radius);
-  color: var(--muted-foreground);
+  color: var(--foreground);
   min-width: 0;
   text-align: left;
   transition:
@@ -757,6 +757,7 @@ button:focus-visible,
   background: var(--control-hover);
   color: var(--foreground);
 }
+.navigation-account-trigger.active,
 .navigation-account-trigger[aria-expanded="true"],
 .navigation-account-trigger[data-state="open"] {
   background: var(--control-selected);
@@ -771,14 +772,14 @@ button:focus-visible,
 }
 .cloud-nav-avatar {
   position: relative;
-  width: 21px;
-  height: 21px;
+  width: 22px;
+  height: 22px;
   border-radius: 999px;
   flex-shrink: 0;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 650;
   letter-spacing: -0.02em;
   background: var(--primary);
@@ -790,9 +791,9 @@ button:focus-visible,
     color 140ms;
 }
 .cloud-nav-avatar.is-signed-out {
-  background: transparent;
+  background: var(--control-hover);
   color: var(--muted-foreground);
-  border: 1.25px dashed color-mix(in srgb, var(--foreground) 30%, transparent);
+  border: 1px solid var(--surface-border);
   box-shadow: none;
 }
 .cloud-nav-avatar-dot {
@@ -825,15 +826,9 @@ button:focus-visible,
   text-align: left;
   gap: 1px;
 }
-.navigation-account-name-row {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  min-width: 0;
-}
 .navigation-account-name {
   font-size: 12.5px;
-  font-weight: 500;
+  font-weight: 550;
   color: var(--foreground);
   white-space: nowrap;
   overflow: hidden;
@@ -845,20 +840,6 @@ button:focus-visible,
 }
 .navigation-account-trigger.is-signed-out:hover .navigation-account-name {
   color: var(--foreground);
-}
-.navigation-account-plan {
-  display: none;
-  align-items: center;
-  height: 15px;
-  padding: 0 4.5px;
-  border-radius: 4px;
-  font-size: 9.5px;
-  font-weight: 650;
-  letter-spacing: 0.03em;
-  background: var(--control-hover);
-  color: var(--muted-foreground);
-  border: 1px solid color-mix(in srgb, var(--foreground) 6%, transparent);
-  flex-shrink: 0;
 }
 .navigation-account-sub {
   display: none;
@@ -876,80 +857,68 @@ button:focus-visible,
 .navigation-account-sub[data-state="error"] {
   color: var(--destructive);
 }
-.navigation-settings-compact {
-  position: relative;
-  display: inline-flex;
+.navigation-account-trailing {
+  display: none;
   align-items: center;
-  justify-content: center;
-  inline-size: var(--navigation-item-size);
-  block-size: var(--navigation-item-size);
-  border-radius: var(--radius);
+  gap: 4px;
   color: var(--muted-foreground);
   flex-shrink: 0;
-  transition:
-    background-color 140ms,
-    color 140ms;
 }
-.navigation-settings-compact:hover {
-  background: var(--control-hover);
-  color: var(--foreground);
+.navigation-account-chevron {
+  display: none;
 }
-.navigation-settings-compact.active {
-  background: var(--control-selected);
-  color: var(--foreground);
-}
-.navigation-settings-compact:focus-visible {
-  background: var(--control-focus);
-  color: var(--foreground);
-}
-.navigation-settings-compact svg {
+.navigation-account-alert-dot {
+  width: 6.5px;
+  height: 6.5px;
+  border-radius: 999px;
+  background: var(--status-attention);
   flex-shrink: 0;
 }
+.navigation-account-rail-dot {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 6.5px;
+  height: 6.5px;
+  border-radius: 999px;
+  background: var(--status-attention);
+  border: 1.5px solid var(--canvas-background);
+  pointer-events: none;
+}
 @container primary-navigation (min-width: 5rem) {
-  .navigation-footer-split {
-    flex-direction: row;
-    align-items: center;
-    justify-content: space-between;
-    gap: 2px;
-    padding-top: 2px;
-  }
   .navigation-account-trigger {
     flex: 1;
     inline-size: auto;
     justify-content: flex-start;
     gap: 7px;
-    padding-inline: 6px 4px;
+    padding-inline: 7px;
   }
   .navigation-account-meta {
     display: flex;
   }
-  .navigation-settings-compact {
-    inline-size: 30px;
-    block-size: 32px;
+  .navigation-account-trailing {
+    display: flex;
   }
-  .navigation-settings-compact .navigation-item-dot {
-    top: 5px;
-    right: 5px;
+  .navigation-account-rail-dot {
+    display: none;
   }
 }
-@container primary-navigation (min-width: 9.5rem) {
-  .navigation-footer-split {
-    gap: 4px;
-  }
+@container primary-navigation (min-width: 9.75rem) {
   .navigation-account-trigger {
-    block-size: 40px;
-    padding-inline: 7px;
+    block-size: 42px;
+    padding-inline: 8px;
     gap: 8px;
   }
-  .navigation-account-plan {
-    display: inline-flex;
+  .navigation-account-trigger .cloud-nav-avatar {
+    width: 24px;
+    height: 24px;
+    font-size: 11.5px;
   }
   .navigation-account-sub {
     display: block;
   }
-  .navigation-settings-compact {
-    inline-size: 34px;
-    block-size: 34px;
+  .navigation-account-chevron {
+    display: inline-flex;
   }
 }
 /* Cloud Account Floating Popover */
@@ -1253,11 +1222,99 @@ button:focus-visible,
 .cloud-pop-menu-item.is-danger:hover {
   background: color-mix(in srgb, var(--destructive) 11%, transparent);
 }
+.cloud-pop-plan-tag {
+  height: 17px;
+  padding: 0 5.5px;
+  font-size: 9.5px;
+  letter-spacing: 0.03em;
+}
+.cloud-pop-conn-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--foreground);
+  font-weight: 500;
+}
+.cloud-pop-status-dot {
+  width: 6.5px;
+  height: 6.5px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: var(--status-positive);
+}
+.cloud-pop-status-dot[data-state="pending"] {
+  background: var(--status-attention);
+}
+.cloud-pop-status-dot[data-state="error"] {
+  background: var(--destructive);
+}
+.cloud-pop-status-dot[data-state="offline"] {
+  background: color-mix(in srgb, var(--muted-foreground) 55%, transparent);
+}
+.cloud-pop-device-chip[data-online="true"] {
+  color: var(--foreground);
+}
+.cloud-pop-menu-item.is-settings-anchor {
+  font-weight: 540;
+}
 .cloud-pop-menu-right {
   margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   font-size: 11px;
   color: var(--muted-foreground);
   font-variant-numeric: tabular-nums;
+}
+.cloud-pop-kbd {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 4px;
+  border: 1px solid var(--surface-border);
+  background: var(--panel-background);
+  font-family: var(--font-sans);
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--muted-foreground);
+  white-space: nowrap;
+}
+.account-method-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  border: 1px solid var(--surface-border);
+  background: var(--background);
+  color: var(--foreground);
+  flex-shrink: 0;
+}
+.account-quota-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  border-top: 1px solid var(--surface-border);
+}
+.account-quota-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 13px 18px 15px;
+}
+.account-quota-metric + .account-quota-metric {
+  border-left: 1px solid var(--surface-border);
+}
+@container settings (max-width: 600px) {
+  .account-quota-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .account-quota-metric + .account-quota-metric {
+    border-left: 0;
+    border-top: 1px solid var(--surface-border);
+  }
 }
 .cloud-pop-menu-sep {
   height: 1px;
@@ -1406,7 +1463,6 @@ button:focus-visible,
 @media (prefers-reduced-motion: reduce) {
   .navigation-account-trigger,
   .cloud-nav-avatar,
-  .navigation-settings-compact,
   .cloud-pop-progress-fill {
     transition: none;
   }
@@ -2607,6 +2663,157 @@ button:focus-visible,
   height: 10px;
   flex-shrink: 0;
 }
+/* Clickable pending-mark badge on Agent rows */
+button.pending-mark {
+  cursor: pointer;
+  border: 0;
+  transition: background-color 140ms ease;
+}
+button.pending-mark:hover {
+  background: color-mix(in srgb, var(--status-attention) 22%, transparent);
+}
+button.pending-mark:focus-visible {
+  background: var(--control-focus);
+}
+
+/* ── Native Sidebar Inbox & Pinned Lever Secretary Row (AgentSidebar) ── */
+.sidebar-attention-wrap {
+  padding: 0 var(--sidebar-gutter) 6px;
+}
+
+.sidebar-attention-row {
+  width: 100%;
+  min-height: 34px;
+  padding: 0 9px;
+  border-radius: var(--radius);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--text-control);
+  font-weight: 500;
+  color: var(--foreground);
+  transition:
+    background-color 140ms ease,
+    color 140ms ease;
+}
+.sidebar-attention-row:hover {
+  background: var(--control-hover);
+}
+.sidebar-attention-row:focus-visible {
+  background: var(--control-focus);
+}
+.sidebar-attention-row[aria-current="page"] {
+  background: var(--control-selected);
+  font-weight: 600;
+}
+
+.sidebar-secretary-row {
+  position: relative;
+  width: 100%;
+  min-height: 44px;
+  padding: 6px 9px;
+  border-radius: 10px;
+  border: 1px solid var(--surface-border);
+  background: var(--panel-background);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  text-align: start;
+  color: var(--foreground);
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease;
+}
+.sidebar-secretary-row:hover {
+  background: var(--control-hover);
+  border-color: color-mix(in srgb, var(--foreground) 16%, transparent);
+}
+.sidebar-secretary-chat {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+  text-align: start;
+}
+.sidebar-secretary-chat::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+}
+.sidebar-secretary-row .agent-profile-trigger {
+  position: relative;
+  z-index: 1;
+}
+.sidebar-secretary-row:has(.sidebar-secretary-chat:focus-visible) {
+  background: var(--control-focus);
+}
+.sidebar-secretary-row:has([aria-current="page"]) {
+  background: var(--control-selected);
+  border-color: color-mix(in srgb, var(--foreground) 18%, transparent);
+}
+
+.sidebar-secretary-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.sidebar-secretary-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.sidebar-secretary-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--foreground);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sidebar-secretary-tag {
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--muted-foreground);
+  flex: none;
+}
+
+.sidebar-secretary-sub {
+  font-size: 11px;
+  color: var(--muted-foreground);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.sidebar-attention-count {
+  margin-inline-start: auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 18px;
+  padding-inline: 5.5px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  background: color-mix(in srgb, var(--status-attention) 14%, transparent);
+  color: var(--status-attention);
+  flex: none;
+}
+.sidebar-attention-count[data-zero="true"] {
+  background: var(--muted);
+  color: var(--muted-foreground);
+  font-weight: 500;
+}
 .sidebar-empty {
   font-size: 12px;
   color: var(--muted-foreground);
@@ -3229,7 +3436,6 @@ button:focus-visible,
   transition: height 220ms cubic-bezier(0.23, 1, 0.32, 1);
 }
 .user-message-body[data-collapsed="true"] .user-message-body-viewport {
-  overflow: hidden;
   -webkit-mask-image: linear-gradient(
     to bottom,
     #000 0%,
@@ -3245,9 +3451,11 @@ button:focus-visible,
     transparent 100%
   );
 }
+.user-message-body-viewport[data-measuring],
 .user-message-body[data-collapsed="true"]
   .user-message-body-viewport:not([data-animating="true"]) {
   max-height: 9.75em;
+  overflow: hidden;
 }
 .user-message-toggle-wrap {
   display: flex;

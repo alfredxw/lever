@@ -1,12 +1,27 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import { useMutation } from "@tanstack/react-query";
+import { AnimatePresence, motion } from "motion/react";
 import {
   ArrowUpRight,
   Brain,
   Check,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  ChevronUp,
   Clock,
+  History,
   Inbox,
   Laptop,
+  Layers,
   LoaderCircle,
   Lock,
   MessageSquare,
@@ -58,11 +73,14 @@ import {
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { AgentAvatar } from "@/features/agents/AgentAvatar";
 import { automationPath } from "@/features/automations/automationsQuery";
+import { ComposerDockSlotProvider } from "@/features/chat/ComposerDockSlot";
 import { RequestCard } from "@/features/chat/RequestCard";
 import {
   computeSnoozePresetUntil,
   formatSnoozeUntilLabel,
 } from "@/features/tasks/taskTriageLogic";
+import { useCompactPanel } from "@/hooks/useCompactPanel";
+import { usePrefersReducedMotion } from "@/hooks/usePrefersReducedMotion";
 import { AgentMemoryModal } from "./AgentMemoryModal";
 import {
   AutomationDecisionContext,
@@ -71,6 +89,16 @@ import {
   WorkItemDecisionContext,
 } from "./CardDecisionContext";
 import type { LiveTurnPhase } from "./decisionContextModel";
+import {
+  clampDeckIndex,
+  filterActiveStackItems,
+  isPlainAutomationReportItem,
+  isRunningBlockerItem,
+  peekNextStackItem,
+  stepDeckIndex,
+  type DeckMode,
+  type DomainFilter,
+} from "./floatingStackModel";
 import { dispatchRejectTuningTurn } from "./rejectTuning";
 import {
   formatWaitDuration,
@@ -82,10 +110,7 @@ import {
 } from "./attentionModel";
 import "./attentionInbox.css";
 
-type DomainFilter = "all" | AttentionDomain;
-type StatusTab = "pending" | "snoozed" | "done";
-type GroupMode = "agent" | "domain" | "timeline";
-type LayoutMode = "split" | "chatOnly";
+type HistoryTab = "snoozed" | "done";
 
 export interface InboxOriginTarget {
   hostId: HostId;
@@ -101,10 +126,8 @@ export interface InboxOriginTarget {
   canControl: boolean;
 }
 
-const SPLIT_RATIO_STORAGE_KEY = "lever:inbox:splitRatio";
-const DEFAULT_LEFT_RATIO = 0.48;
-const MIN_LEFT_RATIO = 0.34;
-const MAX_LEFT_RATIO = 0.66;
+const SMOOTH_EASE: [number, number, number, number] = [0.22, 1, 0.36, 1];
+const OPTIMISTIC_DISMISS_TTL_MS = 6_000;
 
 function isEditableTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
@@ -124,6 +147,56 @@ function summarizeAnswer(
     return `${t("attentionInbox.receiptAnswered")} ${answers.join(" · ")}`;
   }
   return t("attentionInbox.receiptAllowed");
+}
+
+/**
+ * Smoothly interpolates height changes for the single-card floating stack so
+ * switching between cards of different heights glides without jumping.
+ */
+function SmoothStackHeight({
+  reducedMotion,
+  className,
+  children,
+}: {
+  reducedMotion: boolean;
+  className?: string;
+  children: ReactNode;
+}) {
+  const innerRef = useRef<HTMLDivElement | null>(null);
+  const [height, setHeight] = useState<number | undefined>(undefined);
+
+  useLayoutEffect(() => {
+    const el = innerRef.current;
+    if (!el || reducedMotion || typeof ResizeObserver === "undefined") {
+      setHeight(undefined);
+      return;
+    }
+    const update = () => {
+      const next = Math.ceil(el.getBoundingClientRect().height);
+      if (next > 0) {
+        setHeight((prev) => (prev === next ? prev : next));
+      }
+    };
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [reducedMotion]);
+
+  return (
+    <div
+      className={className}
+      style={
+        !reducedMotion && height !== undefined
+          ? { height: `${height}px` }
+          : undefined
+      }
+    >
+      <div ref={innerRef} className="master-stack-measure-inner">
+        {children}
+      </div>
+    </div>
+  );
 }
 
 function ScriptDecisionDetailCard({
@@ -334,13 +407,25 @@ function pillInfoForItem(
   pulsing?: boolean;
 } {
   if (item.kind === "approval") {
-    return { label: t("attentionInbox.kind.approval"), tone: "attention" };
+    return {
+      label: t("attentionInbox.kind.approval"),
+      tone: "attention",
+      pulsing: true,
+    };
   }
   if (item.kind === "question") {
-    return { label: t("attentionInbox.kind.question"), tone: "attention" };
+    return {
+      label: t("attentionInbox.kind.question"),
+      tone: "attention",
+      pulsing: true,
+    };
   }
   if (item.kind === "script") {
-    return { label: t("attentionInbox.kind.script"), tone: "attention" };
+    return {
+      label: t("attentionInbox.kind.script"),
+      tone: "attention",
+      pulsing: true,
+    };
   }
   if (livePhase === "executing" || livePhase === "executing_followup") {
     return {
@@ -421,7 +506,7 @@ function acceptLabelForItem(
 
 function DecisionStreamCard({
   item,
-  showAgentBadge,
+  surface = "floating",
   isSnoozed,
   isReferenced,
   pendingInlineText,
@@ -429,17 +514,20 @@ function DecisionStreamCard({
   zh,
   locale,
   secretaryAgentId,
+  secretaryName,
   onResolved,
+  onSnoozed,
   onInlineReplySent,
   onSnoozeLocal,
   onUnsnoozeLocal,
   onAskLever,
   onPeekOrigin,
+  onOpenMemory,
   onOpenWorks,
   onOpenAutomation,
 }: {
   item: AttentionItem;
-  showAgentBadge: boolean;
+  surface?: "floating" | "flat" | "drawer";
   isSnoozed: boolean;
   isReferenced: boolean;
   pendingInlineText?: string;
@@ -447,16 +535,19 @@ function DecisionStreamCard({
   zh: boolean;
   locale: string;
   secretaryAgentId?: string;
+  secretaryName?: string;
   onResolved: (
     item: AttentionItem,
     summary: string,
     tuning?: ResolvedAttentionEntry["tuning"],
   ) => void;
+  onSnoozed?: (item: AttentionItem) => void;
   onInlineReplySent?: (item: AttentionItem, sentText: string) => void;
   onSnoozeLocal?: (itemId: string, untilMs: number) => void;
   onUnsnoozeLocal?: (itemId: string) => void;
   onAskLever: (item: AttentionItem, liveText?: string) => void;
   onPeekOrigin: (item: AttentionItem) => void;
+  onOpenMemory?: (item: AttentionItem) => void;
   onOpenWorks?: (issueId: string, hostId?: HostId) => void;
   onOpenAutomation?: (automationId: string, hostId?: HostId) => void;
 }) {
@@ -687,6 +778,7 @@ function DecisionStreamCard({
       } else if (item.kind === "automation_run") {
         onSnoozeLocal?.(item.id, untilMs);
       }
+      onSnoozed?.(item);
       toast.success(t("attentionInbox.snoozedTomorrowToast"));
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
@@ -754,10 +846,7 @@ function DecisionStreamCard({
     t("attentionInbox.rejectCueOnlyCritical"),
   ];
 
-  const isRunningBlocker =
-    item.kind === "approval" ||
-    item.kind === "question" ||
-    item.kind === "script";
+  const isRunningBlocker = isRunningBlockerItem(item);
   const linkedWorkCount = item.linkedIssues?.length ?? 0;
   const isFailedAutomation =
     item.kind === "automation_run" &&
@@ -776,33 +865,43 @@ function DecisionStreamCard({
     (item.kind === "automation_run" ||
       (item.kind === "work_item" && Boolean(item.sessionId)));
 
+  const askLabel = secretaryName
+    ? t("attentionInbox.askAgentWithName", { name: secretaryName })
+    : t("attentionInbox.askLever");
+
   return (
     <article
       className="decision-card"
+      data-surface={surface}
+      data-blocker={isRunningBlocker || undefined}
       data-active-ref={isReferenced || undefined}
       data-domain={item.domain}
       data-live-phase={livePhase}
     >
       <div className="decision-card-head">
         <div className="decision-card-meta">
-          {showAgentBadge && (
-            <>
-              {item.agent && <AgentAvatar agent={item.agent} size="xs" />}
-              <strong className="text-xs font-semibold text-foreground">
-                {item.agentName}
-              </strong>
-            </>
-          )}
-          <span className="decision-pill" data-tone={pill.tone}>
+          {item.agent && <AgentAvatar agent={item.agent} size="xs" />}
+          <strong className="text-xs font-semibold text-foreground">
+            {item.agentName}
+          </strong>
+          <span className="decision-meta-sep" aria-hidden="true">
+            ·
+          </span>
+          <span className="decision-status-inline" data-tone={pill.tone}>
             {pill.pulsing && (
               <span className="decision-live-dot" aria-hidden="true" />
             )}
             <span>{pill.label}</span>
           </span>
-          {item.sourceLabel && (
-            <span className="decision-card-source" title={item.sourceLabel}>
-              {item.sourceLabel}
-            </span>
+          {item.sourceLabel && item.sourceLabel !== item.agentName && (
+            <>
+              <span className="decision-meta-sep" aria-hidden="true">
+                ·
+              </span>
+              <span className="decision-card-source" title={item.sourceLabel}>
+                {item.sourceLabel}
+              </span>
+            </>
           )}
           {item.isRemote && item.nodeName && (
             <span className="decision-pill">
@@ -832,91 +931,145 @@ function DecisionStreamCard({
         {waitText && <span className="decision-card-time">{waitText}</span>}
       </div>
 
-      {!canAct && (
-        <div className="flex items-center gap-1.5 rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs text-muted-foreground">
-          <Lock className="size-3.5 shrink-0" />
-          <span>
-            {!item.online
-              ? t("attentionInbox.offlineReadOnly")
-              : t("attentionInbox.readOnlyControl")}
-          </span>
-        </div>
-      )}
+      <div
+        className={
+          surface === "floating"
+            ? "master-card-body-scroll"
+            : "master-card-body-flat"
+        }
+      >
+        {!canAct && (
+          <div className="flex items-center gap-1.5 rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs text-muted-foreground">
+            <Lock className="size-3.5 shrink-0" />
+            <span>
+              {!item.online
+                ? t("attentionInbox.offlineReadOnly")
+                : t("attentionInbox.readOnlyControl")}
+            </span>
+          </div>
+        )}
 
-      {item.request ? (
-        <div className="decision-rich-stack">
-          <BlockerDecisionContext
+        {item.request ? (
+          <div className="decision-rich-stack">
+            <BlockerDecisionContext
+              item={item}
+              liveState={liveState}
+              locale={locale}
+            />
+            <RequestCard
+              request={item.request}
+              disabled={!canAct}
+              onAnswered={(value) => {
+                onResolved(item, summarizeAnswer(value, t));
+              }}
+            />
+          </div>
+        ) : item.scriptDecision ? (
+          <ScriptDecisionDetailCard
+            decision={item.scriptDecision}
+            disabled={!canAct}
+            onResolved={(summary) => {
+              onResolved(item, summary);
+            }}
+          />
+        ) : item.kind === "automation_run" ? (
+          <AutomationDecisionContext
             item={item}
             liveState={liveState}
             locale={locale}
+            onOpenWorks={onOpenWorks}
           />
-          <RequestCard
-            request={item.request}
-            disabled={!canAct}
-            onAnswered={(value) => {
-              onResolved(item, summarizeAnswer(value, t));
-            }}
+        ) : (
+          <WorkItemDecisionContext
+            item={item}
+            liveState={liveState}
+            nowMs={nowMs}
+            zh={zh}
+            locale={locale}
           />
-        </div>
-      ) : item.scriptDecision ? (
-        <ScriptDecisionDetailCard
-          decision={item.scriptDecision}
-          disabled={!canAct}
-          onResolved={(summary) => {
-            onResolved(item, summary);
-          }}
-        />
-      ) : item.kind === "automation_run" ? (
-        <AutomationDecisionContext
-          item={item}
-          liveState={liveState}
-          locale={locale}
-          onOpenWorks={onOpenWorks}
-        />
-      ) : (
-        <WorkItemDecisionContext
-          item={item}
-          liveState={liveState}
-          nowMs={nowMs}
-          zh={zh}
-          locale={locale}
-        />
-      )}
+        )}
 
-      {canInlineReply && (
-        <div className="decision-quick-reply">
-          <input
-            type="text"
-            value={inlineDraft}
-            onChange={(event) => setInlineDraft(event.target.value)}
-            placeholder={t("attentionInbox.inlineReplyPlaceholder")}
-            aria-label={t("attentionInbox.inlineReplyPlaceholder")}
-            disabled={busyAction !== null}
-            className="decision-quick-reply-input"
-            onKeyDown={(event) => {
-              if (event.key === "Enter" && !event.nativeEvent.isComposing) {
-                event.preventDefault();
-                void handleInlineReply();
-              }
-            }}
-          />
-          <Button
-            type="button"
-            size="xs"
-            variant="default"
-            className="shrink-0"
-            disabled={busyAction !== null || !inlineDraft.trim()}
-            onClick={() => void handleInlineReply()}
-          >
-            {busyAction === "reply" ? (
-              <LoaderCircle className="size-3 animate-spin motion-reduce:animate-none" />
-            ) : (
-              <SendHorizontal className="size-3" />
-            )}
-            <span>{t("attentionInbox.inlineReplySend")}</span>
-          </Button>
-        </div>
-      )}
+        {canInlineReply && (
+          <div className="decision-quick-reply">
+            <input
+              type="text"
+              value={inlineDraft}
+              onChange={(event) => setInlineDraft(event.target.value)}
+              placeholder={t("attentionInbox.inlineReplyPlaceholder")}
+              aria-label={t("attentionInbox.inlineReplyPlaceholder")}
+              disabled={busyAction !== null}
+              className="decision-quick-reply-input"
+              onKeyDown={(event) => {
+                if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+                  event.preventDefault();
+                  void handleInlineReply();
+                }
+              }}
+            />
+            <Button
+              type="button"
+              size="xs"
+              variant="default"
+              className="shrink-0"
+              disabled={busyAction !== null || !inlineDraft.trim()}
+              onClick={() => void handleInlineReply()}
+            >
+              {busyAction === "reply" ? (
+                <LoaderCircle className="size-3 animate-spin motion-reduce:animate-none" />
+              ) : (
+                <SendHorizontal className="size-3" />
+              )}
+              <span>{t("attentionInbox.inlineReplySend")}</span>
+            </Button>
+          </div>
+        )}
+
+        {rejectOpen && !isRunningBlocker && !isSnoozed && !isLiveExecuting && (
+          <div className="reject-tune-panel">
+            <div className="reject-tune-title">
+              {t("attentionInbox.rejectTunePrompt", { name: item.agentName })}
+            </div>
+            <div className="reject-tune-chips">
+              {rejectCues.map((cue) => (
+                <button
+                  key={cue}
+                  type="button"
+                  className="secretary-chip-btn"
+                  onClick={() => setRejectDraft(cue)}
+                >
+                  {cue}
+                </button>
+              ))}
+            </div>
+            <div className="flex items-center gap-2">
+              <Input
+                value={rejectDraft}
+                onChange={(event) => setRejectDraft(event.target.value)}
+                placeholder={t("attentionInbox.rejectTunePlaceholder")}
+                className="h-8 text-xs"
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+                    event.preventDefault();
+                    void handleConfirmReject();
+                  }
+                }}
+              />
+              <Button
+                type="button"
+                size="sm"
+                className="h-8 shrink-0"
+                disabled={!canAct || busyAction !== null}
+                onClick={() => void handleConfirmReject()}
+              >
+                {busyAction === "reject" && (
+                  <LoaderCircle className="size-3.5 animate-spin motion-reduce:animate-none" />
+                )}
+                <span>{t("attentionInbox.confirmReject")}</span>
+              </Button>
+            </div>
+          </div>
+        )}
+      </div>
 
       <div className="decision-card-footer">
         <div className="decision-card-actions">
@@ -926,6 +1079,7 @@ function DecisionStreamCard({
                 type="button"
                 size="xs"
                 variant="default"
+                className="rounded-full"
                 disabled={!canAct || busyAction !== null}
                 onClick={() => void handleUnsnooze()}
               >
@@ -936,6 +1090,7 @@ function DecisionStreamCard({
                 type="button"
                 size="xs"
                 variant="ghost"
+                className="rounded-full"
                 disabled={!canAct || busyAction !== null}
                 onClick={() => void handleCloseQuietly()}
               >
@@ -957,7 +1112,8 @@ function DecisionStreamCard({
                   <Button
                     type="button"
                     size="xs"
-                    variant={isLiveFollowUpDone ? "default" : "outline"}
+                    variant="default"
+                    className="rounded-full"
                     disabled={!canAct || busyAction !== null}
                     onClick={() => void handleAccept()}
                   >
@@ -977,7 +1133,8 @@ function DecisionStreamCard({
                       <Button
                         type="button"
                         size="xs"
-                        variant="outline"
+                        variant="ghost"
+                        className="rounded-full"
                         disabled={!canAct || busyAction !== null}
                         onClick={() => {
                           setRejectOpen((prev) => !prev);
@@ -991,6 +1148,7 @@ function DecisionStreamCard({
                         type="button"
                         size="xs"
                         variant="ghost"
+                        className="rounded-full"
                         disabled={!canAct || busyAction !== null}
                         onClick={() => void handleSnooze()}
                       >
@@ -1007,6 +1165,7 @@ function DecisionStreamCard({
                       type="button"
                       size="xs"
                       variant="default"
+                      className="rounded-full"
                       disabled={!canAct || busyAction !== null}
                       onClick={() => void handleRerunAutomation()}
                     >
@@ -1022,6 +1181,7 @@ function DecisionStreamCard({
                     type="button"
                     size="xs"
                     variant={item.automationPlan ? "outline" : "default"}
+                    className="rounded-full"
                     disabled={!canAct || busyAction !== null}
                     onClick={() => void handleAccept()}
                   >
@@ -1035,7 +1195,8 @@ function DecisionStreamCard({
                   <Button
                     type="button"
                     size="xs"
-                    variant="outline"
+                    variant="ghost"
+                    className="rounded-full"
                     disabled={!canAct || busyAction !== null}
                     onClick={() => {
                       setRejectOpen((prev) => !prev);
@@ -1049,6 +1210,7 @@ function DecisionStreamCard({
                     type="button"
                     size="xs"
                     variant="ghost"
+                    className="rounded-full"
                     disabled={!canAct || busyAction !== null}
                     onClick={() => void handleSnooze()}
                   >
@@ -1062,6 +1224,7 @@ function DecisionStreamCard({
                     type="button"
                     size="xs"
                     variant="default"
+                    className="rounded-full"
                     disabled={!canAct || busyAction !== null}
                     onClick={() => void handleAccept()}
                   >
@@ -1075,7 +1238,8 @@ function DecisionStreamCard({
                   <Button
                     type="button"
                     size="xs"
-                    variant="outline"
+                    variant="ghost"
+                    className="rounded-full"
                     disabled={!canAct || busyAction !== null}
                     onClick={() => {
                       setRejectOpen((prev) => !prev);
@@ -1088,7 +1252,8 @@ function DecisionStreamCard({
                   <Button
                     type="button"
                     size="xs"
-                    variant="secondary"
+                    variant="ghost"
+                    className="rounded-full"
                     disabled={!canAct || busyAction !== null}
                     onClick={() => void handleSnooze()}
                   >
@@ -1099,6 +1264,7 @@ function DecisionStreamCard({
                     type="button"
                     size="xs"
                     variant="ghost"
+                    className="rounded-full"
                     disabled={!canAct || busyAction !== null}
                     onClick={() => void handleCloseQuietly()}
                   >
@@ -1111,11 +1277,25 @@ function DecisionStreamCard({
         </div>
 
         <div className="decision-card-actions">
+          {item.agent && onOpenMemory && (
+            <Button
+              type="button"
+              size="xs"
+              variant="ghost"
+              className="rounded-full"
+              title={t("attentionInbox.sharedMemoryBtn")}
+              aria-label={t("attentionInbox.sharedMemoryBtn")}
+              onClick={() => onOpenMemory(item)}
+            >
+              <Brain className="size-3" />
+            </Button>
+          )}
           {item.kind === "work_item" && item.issue && onOpenWorks && (
             <Button
               type="button"
               size="xs"
               variant="ghost"
+              className="rounded-full"
               onClick={() => onOpenWorks(item.issue!.id, item.hostId)}
             >
               <SquareKanban className="size-3" />
@@ -1129,6 +1309,7 @@ function DecisionStreamCard({
                 type="button"
                 size="xs"
                 variant="ghost"
+                className="rounded-full"
                 onClick={() =>
                   onOpenAutomation(item.automationPlan!.id, item.hostId)
                 }
@@ -1140,17 +1321,20 @@ function DecisionStreamCard({
           <Button
             type="button"
             size="xs"
-            variant="secondary"
+            variant="ghost"
+            className="rounded-full"
+            disabled={!secretaryAgentId}
             onClick={() => onAskLever(item, liveState.live.latestReply)}
           >
             <Sparkles className="size-3" />
-            <span>{t("attentionInbox.askLever")}</span>
+            <span>{askLabel}</span>
           </Button>
           {hasOriginTarget && (
             <Button
               type="button"
               size="xs"
-              variant="outline"
+              variant="ghost"
+              className="rounded-full"
               onClick={() => onPeekOrigin(item)}
             >
               <MessageSquare className="size-3" />
@@ -1159,52 +1343,6 @@ function DecisionStreamCard({
           )}
         </div>
       </div>
-
-      {rejectOpen && !isRunningBlocker && !isSnoozed && !isLiveExecuting && (
-        <div className="reject-tune-panel">
-          <div className="reject-tune-title">
-            {t("attentionInbox.rejectTunePrompt", { name: item.agentName })}
-          </div>
-          <div className="reject-tune-chips">
-            {rejectCues.map((cue) => (
-              <button
-                key={cue}
-                type="button"
-                className="secretary-chip-btn"
-                onClick={() => setRejectDraft(cue)}
-              >
-                {cue}
-              </button>
-            ))}
-          </div>
-          <div className="flex items-center gap-2">
-            <Input
-              value={rejectDraft}
-              onChange={(event) => setRejectDraft(event.target.value)}
-              placeholder={t("attentionInbox.rejectTunePlaceholder")}
-              className="h-8 text-xs"
-              onKeyDown={(event) => {
-                if (event.key === "Enter" && !event.nativeEvent.isComposing) {
-                  event.preventDefault();
-                  void handleConfirmReject();
-                }
-              }}
-            />
-            <Button
-              type="button"
-              size="sm"
-              className="h-8 shrink-0"
-              disabled={!canAct || busyAction !== null}
-              onClick={() => void handleConfirmReject()}
-            >
-              {busyAction === "reject" && (
-                <LoaderCircle className="size-3.5 animate-spin motion-reduce:animate-none" />
-              )}
-              <span>{t("attentionInbox.confirmReject")}</span>
-            </Button>
-          </div>
-        </div>
-      )}
     </article>
   );
 }
@@ -1215,6 +1353,7 @@ export function AttentionInbox({
   activeSessionKeys,
   domainCounts,
   secretary,
+  keyboardActive,
   resolved,
   focusHostId,
   focusRequestId,
@@ -1226,7 +1365,8 @@ export function AttentionInbox({
   onUnsnoozeLocal,
   onMarkTopicRead,
   onAskSecretary,
-  renderRightSession,
+  children,
+  renderOrigin,
   onClose,
   onOpenConversation,
   onOpenWorks,
@@ -1237,6 +1377,7 @@ export function AttentionInbox({
   activeSessionKeys?: ReadonlySet<string>;
   domainCounts?: AttentionDomainCounts;
   secretary?: SecretaryAgentMatch;
+  keyboardActive: boolean;
   resolved: ResolvedAttentionEntry[];
   focusHostId?: HostId;
   focusRequestId?: string;
@@ -1252,11 +1393,8 @@ export function AttentionInbox({
     unreadSequence: number,
   ) => void;
   onAskSecretary?: (item: AttentionItem, liveText?: string) => void;
-  renderRightSession?: (ctx: {
-    mode: "lever" | "originTopic";
-    layoutMode: LayoutMode;
-    originTarget?: InboxOriginTarget;
-  }) => ReactNode;
+  children?: ReactNode;
+  renderOrigin: (target: InboxOriginTarget) => ReactNode;
   onClose: () => void;
   onOpenConversation: (item: {
     hostId?: HostId;
@@ -1270,17 +1408,22 @@ export function AttentionInbox({
 }) {
   const { t, i18n } = useTranslation();
   const registry = useHostRegistry();
+  const reducedMotion = usePrefersReducedMotion();
   const zh = i18n.language.toLowerCase().startsWith("zh");
 
+  const inboxRef = useRef<HTMLElement>(null);
+  const shortPane = useCompactPanel(inboxRef, 520, "height");
+  const [deckMode, setDeckMode] = useState<DeckMode>("focused");
   const [domainFilter, setDomainFilter] = useState<DomainFilter>("all");
-  const [statusTab, setStatusTab] = useState<StatusTab>("pending");
-  const [groupMode, setGroupMode] = useState<GroupMode>("agent");
-  const [layoutMode, setLayoutMode] = useState<LayoutMode>("split");
-  const [rightMode, setRightMode] = useState<"lever" | "originTopic">("lever");
+  const [dockIndex, setDockIndex] = useState(0);
+  const [slideDir, setSlideDir] = useState<1 | -1>(1);
   const [activeRefId, setActiveRefId] = useState<string | null>(null);
   const [originTarget, setOriginTarget] = useState<
     InboxOriginTarget | undefined
   >(undefined);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyTab, setHistoryTab] = useState<HistoryTab>("snoozed");
+  const [ackPlainBusy, setAckPlainBusy] = useState(false);
   const [memoryModal, setMemoryModal] = useState<{
     hostId: HostId;
     agent: Agent;
@@ -1297,96 +1440,42 @@ export function AttentionInbox({
       }
     >
   >({});
+  // Optimistically hides resolved/snoozed items on the exact frame mutation
+  // succeeds so cards animate smoothly out without waiting for query refetch.
+  const [optimisticallyDismissed, setOptimisticallyDismissed] = useState<
+    Record<string, number>
+  >({});
   const [nowMs, setNowMs] = useState(Date.now);
-
-  const splitContainerRef = useRef<HTMLDivElement | null>(null);
-  const [leftRatio, setLeftRatio] = useState<number>(() => {
-    try {
-      const saved = Number(localStorage.getItem(SPLIT_RATIO_STORAGE_KEY));
-      if (Number.isFinite(saved) && saved >= MIN_LEFT_RATIO && saved <= MAX_LEFT_RATIO) {
-        return saved;
-      }
-    } catch {
-      // ignore
-    }
-    return DEFAULT_LEFT_RATIO;
-  });
-  const [resizing, setResizing] = useState(false);
 
   useEffect(() => {
     const timer = window.setInterval(() => setNowMs(Date.now()), 30_000);
     return () => window.clearInterval(timer);
   }, []);
 
-  const counts = useMemo<AttentionDomainCounts>(() => {
-    if (domainCounts) return domainCounts;
-    const agent = items.filter((i) => i.domain === "agent").length;
-    const automation = items.filter((i) => i.domain === "automation").length;
-    const works = items.filter((i) => i.domain === "works").length;
-    return { agent, automation, works, total: items.length };
-  }, [domainCounts, items]);
+  const markOptimisticallyDismissed = useCallback((id: string) => {
+    const now = Date.now();
+    setOptimisticallyDismissed((prev) => ({ ...prev, [id]: now }));
+  }, []);
 
-  const resolveHost = (hostId?: HostId, nodeId?: string) =>
-    (hostId ? registry.getHost(hostId) : undefined) ??
-    (nodeId ? registry.getHost(nodeId) : undefined) ??
-    registry.defaultHost;
-
+  // Reconcile optimistic dismissals once items have left the source list or TTL elapses.
   useEffect(() => {
-    if (!focusNonce) return;
-    setLayoutMode("split");
-    setStatusTab("pending");
-    if (focusDomain) {
-      setDomainFilter(focusDomain);
-      return;
+    const entries = Object.entries(optimisticallyDismissed);
+    if (!entries.length) return;
+    const presentIds = new Set(items.map((it) => it.id));
+    const now = Date.now();
+    let changed = false;
+    const next: Record<string, number> = {};
+    for (const [id, at] of entries) {
+      if (!presentIds.has(id) || now - at > OPTIMISTIC_DISMISS_TTL_MS) {
+        changed = true;
+        continue;
+      }
+      next[id] = at;
     }
-    if (focusRequestId) {
-      const match = items.find(
-        (it) =>
-          (!focusHostId || it.hostId === focusHostId) &&
-          it.request?.id === focusRequestId,
-      );
-      if (match) {
-        setDomainFilter("all");
-        setActiveRefId(match.id);
-        return;
-      }
+    if (changed) {
+      setOptimisticallyDismissed(next);
     }
-    if (focusAgentId) {
-      const match = items.find(
-        (it) =>
-          (!focusHostId || it.hostId === focusHostId) &&
-          it.agentId === focusAgentId,
-      );
-      if (match) {
-        setDomainFilter("all");
-        setActiveRefId(match.id);
-      }
-    }
-  }, [focusNonce, focusHostId, focusRequestId, focusAgentId, focusDomain, items]);
-
-  // Escape returns to previous workbench conversation when not inside inputs/dialogs
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.isComposing) return;
-      if (event.metaKey || event.ctrlKey || event.altKey) return;
-      if (event.key !== "Escape") return;
-      if (
-        document.querySelector(
-          '[role="dialog"][data-state="open"], [role="alertdialog"][data-state="open"], [role="menu"][data-state="open"]',
-        )
-      ) {
-        return;
-      }
-      if (isEditableTarget(event.target)) {
-        (event.target as HTMLElement).blur();
-        return;
-      }
-      event.preventDefault();
-      onClose();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [onClose]);
+  }, [items, optimisticallyDismissed, nowMs]);
 
   useEffect(() => {
     setInlineTracked((prev) => {
@@ -1405,15 +1494,19 @@ export function AttentionInbox({
         const sessionKey = entry.item.sessionId
           ? `${entry.item.hostId}:${entry.item.sessionId}`
           : "";
-        const isActive = Boolean(sessionKey && activeSessionKeys?.has(sessionKey));
+        const isActive = Boolean(
+          sessionKey && activeSessionKeys?.has(sessionKey),
+        );
         const inItems = pendingIds.has(id);
         if (inItems && !isActive && entry.sawActive) {
-          // Run finished and returned to live items with fresh follow-up state.
           changed = true;
           continue;
         }
-        if (!inItems && !isActive && (entry.sawActive || now - entry.sentAtMs > 15_000)) {
-          // Run finished and auto-graduated (e.g. user read it in origin pane).
+        if (
+          !inItems &&
+          !isActive &&
+          (entry.sawActive || now - entry.sentAtMs > 15_000)
+        ) {
           changed = true;
           continue;
         }
@@ -1425,88 +1518,271 @@ export function AttentionInbox({
     });
   }, [items, snoozedItems, activeSessionKeys, nowMs]);
 
+  const dismissedSet = useMemo(
+    () => new Set(Object.keys(optimisticallyDismissed)),
+    [optimisticallyDismissed],
+  );
+
   const effectivePendingItems = useMemo(() => {
     const trackedEntries = Object.values(inlineTracked);
-    if (!trackedEntries.length) return items;
-    const presentIds = new Set(items.map((it) => it.id));
-    const pinnedActive = trackedEntries
-      .filter((entry) => !presentIds.has(entry.item.id))
-      .map((entry) => entry.item);
-    return pinnedActive.length ? [...pinnedActive, ...items] : items;
-  }, [items, inlineTracked]);
+    const merged = !trackedEntries.length
+      ? items
+      : (() => {
+          const presentIds = new Set(items.map((it) => it.id));
+          const pinnedActive = trackedEntries
+            .filter((entry) => !presentIds.has(entry.item.id))
+            .map((entry) => entry.item);
+          return pinnedActive.length ? [...pinnedActive, ...items] : items;
+        })();
+    return filterActiveStackItems(merged, dismissedSet, "all");
+  }, [items, inlineTracked, dismissedSet]);
 
-  const activeSourceList =
-    statusTab === "snoozed" ? snoozedItems : effectivePendingItems;
-  const visibleItems = useMemo(() => {
-    if (domainFilter === "all") return activeSourceList;
-    return activeSourceList.filter((it) => it.domain === domainFilter);
-  }, [activeSourceList, domainFilter]);
-
-  const handleInlineReplySent = (item: AttentionItem, sentText: string) => {
-    setInlineTracked((prev) => ({
-      ...prev,
-      [item.id]: {
-        item,
-        sentText,
-        sentAtMs: Date.now(),
-        sawActive: false,
-      },
-    }));
-  };
-
-  const handleResolvedItem = (
-    item: AttentionItem,
-    summary: string,
-    tuning?: ResolvedAttentionEntry["tuning"],
-  ) => {
-    setInlineTracked((prev) => {
-      if (!prev[item.id]) return prev;
-      const copy = { ...prev };
-      delete copy[item.id];
-      return copy;
-    });
-    if (activeRefId === item.id) {
-      setActiveRefId(null);
+  const counts = useMemo<AttentionDomainCounts>(() => {
+    if (dismissedSet.size === 0 && !Object.keys(inlineTracked).length && domainCounts) {
+      return domainCounts;
     }
-    // Bidirectional sync: handling a card in the unified inbox also marks its
-    // originating Topic read so the sidebar doesn't keep flashing an unread dot.
-    if (
-      onMarkTopicRead &&
-      item.sessionId &&
-      item.sessionUnreadSequence &&
-      item.sessionUnreadSequence > 0
-    ) {
-      onMarkTopicRead(item.hostId, item.sessionId, item.sessionUnreadSequence);
+    const agent = effectivePendingItems.filter((i) => i.domain === "agent").length;
+    const automation = effectivePendingItems.filter(
+      (i) => i.domain === "automation",
+    ).length;
+    const works = effectivePendingItems.filter((i) => i.domain === "works").length;
+    return {
+      agent,
+      automation,
+      works,
+      total: effectivePendingItems.length,
+    };
+  }, [domainCounts, effectivePendingItems, dismissedSet.size, inlineTracked]);
+
+  const visibleItems = useMemo(
+    () =>
+      filterActiveStackItems(effectivePendingItems, new Set(), domainFilter),
+    [effectivePendingItems, domainFilter],
+  );
+
+  // Auto-reset domain filter or fold expanded deck when filtered items clear out
+  useEffect(() => {
+    if (effectivePendingItems.length === 0) {
+      if (domainFilter !== "all") setDomainFilter("all");
+      if (deckMode !== "focused") setDeckMode("focused");
+      if (dockIndex !== 0) setDockIndex(0);
+      return;
     }
-    onRecordResolved({
-      id: `${item.id}:${Date.now()}`,
-      hostId: item.hostId,
-      domain: item.domain,
-      kind: item.kind,
-      title: item.title,
-      agent: item.agent,
-      agentId: item.agentId,
-      agentName: item.agentName,
-      topicTitle: item.topicTitle,
-      nodeId: item.nodeId,
-      nodeName: item.nodeName,
-      isRemote: item.isRemote,
-      summary,
-      tuning,
-      resolvedAtMs: Date.now(),
-      chatId: item.chatId,
-      topicId: item.topicId,
-    });
-  };
+    if (domainFilter !== "all" && visibleItems.length === 0) {
+      setDomainFilter("all");
+      setDockIndex(0);
+      return;
+    }
+    const clamped = clampDeckIndex(dockIndex, visibleItems.length);
+    if (clamped !== dockIndex) {
+      setDockIndex(clamped);
+    }
+  }, [
+    effectivePendingItems.length,
+    visibleItems.length,
+    domainFilter,
+    deckMode,
+    dockIndex,
+  ]);
 
-  const handleAskLever = (item: AttentionItem, liveText?: string) => {
-    setActiveRefId(item.id);
-    setRightMode("lever");
-    onAskSecretary?.(item, liveText);
-  };
+  const resolveHost = useCallback(
+    (hostId?: HostId, nodeId?: string) =>
+      (hostId ? registry.getHost(hostId) : undefined) ??
+      (nodeId ? registry.getHost(nodeId) : undefined) ??
+      registry.defaultHost,
+    [registry],
+  );
 
-  const handlePeekOrigin = (item: AttentionItem) => {
+  // Deep-link focus handling (from sidebar, notifications, Works, Automations)
+  useEffect(() => {
+    if (!focusNonce) return;
+    setOriginTarget(undefined);
+    setHistoryOpen(false);
+    if (focusDomain) {
+      const domainItems = effectivePendingItems.filter(
+        (it) => it.domain === focusDomain,
+      );
+      setDomainFilter(focusDomain);
+      setDockIndex(0);
+      setDeckMode(domainItems.length > 1 ? "expanded" : "focused");
+      return;
+    }
+    if (focusRequestId) {
+      const idx = effectivePendingItems.findIndex(
+        (it) =>
+          (!focusHostId || it.hostId === focusHostId) &&
+          it.request?.id === focusRequestId,
+      );
+      if (idx >= 0) {
+        setDomainFilter("all");
+        setDockIndex(idx);
+        setActiveRefId(effectivePendingItems[idx].id);
+        setDeckMode("focused");
+        return;
+      }
+    }
+    if (focusAgentId) {
+      const idx = effectivePendingItems.findIndex(
+        (it) =>
+          (!focusHostId || it.hostId === focusHostId) &&
+          it.agentId === focusAgentId,
+      );
+      if (idx >= 0) {
+        setDomainFilter("all");
+        setDockIndex(idx);
+        setActiveRefId(effectivePendingItems[idx].id);
+        setDeckMode("focused");
+      }
+    }
+  }, [
+    focusNonce,
+    focusHostId,
+    focusRequestId,
+    focusAgentId,
+    focusDomain,
+    effectivePendingItems,
+  ]);
+
+  // Keyboard navigation: J/K step through focused stack; Esc closes overlays step-by-step
+  useEffect(() => {
+    if (!keyboardActive) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing) return;
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+      if (
+        document.querySelector(
+          '[role="dialog"][data-state="open"], [role="alertdialog"][data-state="open"], [role="menu"][data-state="open"]',
+        )
+      ) {
+        return;
+      }
+      if (event.key === "Escape") {
+        if (isEditableTarget(event.target)) {
+          (event.target as HTMLElement).blur();
+          return;
+        }
+        if (originTarget) {
+          event.preventDefault();
+          setOriginTarget(undefined);
+          return;
+        }
+        if (historyOpen) {
+          event.preventDefault();
+          setHistoryOpen(false);
+          return;
+        }
+        if (deckMode === "expanded") {
+          event.preventDefault();
+          setDeckMode("focused");
+          return;
+        }
+        event.preventDefault();
+        onClose();
+        return;
+      }
+      if (isEditableTarget(event.target)) return;
+      if (deckMode !== "focused" || visibleItems.length <= 1) return;
+      if (event.key === "j" || event.key === "J") {
+        event.preventDefault();
+        setSlideDir(1);
+        setDockIndex((prev) => stepDeckIndex(prev, 1, visibleItems.length));
+      } else if (event.key === "k" || event.key === "K") {
+        event.preventDefault();
+        setSlideDir(-1);
+        setDockIndex((prev) => stepDeckIndex(prev, -1, visibleItems.length));
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [keyboardActive, onClose, originTarget, historyOpen, deckMode, visibleItems.length]);
+
+  const handleInlineReplySent = useCallback(
+    (item: AttentionItem, sentText: string) => {
+      setInlineTracked((prev) => ({
+        ...prev,
+        [item.id]: {
+          item,
+          sentText,
+          sentAtMs: Date.now(),
+          sawActive: false,
+        },
+      }));
+    },
+    [],
+  );
+
+  const handleResolvedItem = useCallback(
+    (
+      item: AttentionItem,
+      summary: string,
+      tuning?: ResolvedAttentionEntry["tuning"],
+    ) => {
+      markOptimisticallyDismissed(item.id);
+      setSlideDir(1);
+      setInlineTracked((prev) => {
+        if (!prev[item.id]) return prev;
+        const copy = { ...prev };
+        delete copy[item.id];
+        return copy;
+      });
+      if (activeRefId === item.id) {
+        setActiveRefId(null);
+      }
+      if (
+        onMarkTopicRead &&
+        item.sessionId &&
+        item.sessionUnreadSequence &&
+        item.sessionUnreadSequence > 0
+      ) {
+        onMarkTopicRead(item.hostId, item.sessionId, item.sessionUnreadSequence);
+      }
+      onRecordResolved({
+        id: `${item.id}:${Date.now()}`,
+        hostId: item.hostId,
+        domain: item.domain,
+        kind: item.kind,
+        title: item.title,
+        agent: item.agent,
+        agentId: item.agentId,
+        agentName: item.agentName,
+        topicTitle: item.topicTitle,
+        nodeId: item.nodeId,
+        nodeName: item.nodeName,
+        isRemote: item.isRemote,
+        summary,
+        tuning,
+        resolvedAtMs: Date.now(),
+        chatId: item.chatId,
+        topicId: item.topicId,
+      });
+    },
+    [activeRefId, markOptimisticallyDismissed, onMarkTopicRead, onRecordResolved],
+  );
+
+  const handleSnoozedItem = useCallback(
+    (item: AttentionItem) => {
+      markOptimisticallyDismissed(item.id);
+      setSlideDir(1);
+    },
+    [markOptimisticallyDismissed],
+  );
+
+  const handleAskLever = useCallback(
+    (item: AttentionItem, liveText?: string) => {
+      setActiveRefId(item.id);
+      setOriginTarget(undefined);
+      setHistoryOpen(false);
+      if (deckMode === "expanded") {
+        setDeckMode("focused");
+      }
+      onAskSecretary?.(item, liveText);
+    },
+    [deckMode, onAskSecretary],
+  );
+
+  const handlePeekOrigin = useCallback((item: AttentionItem) => {
     setActiveRefId(item.id);
+    setHistoryOpen(false);
     setOriginTarget({
       hostId: item.hostId,
       nodeId: item.nodeId,
@@ -1520,108 +1796,92 @@ export function AttentionInbox({
       online: item.online,
       canControl: item.canControl,
     });
-    setRightMode("originTopic");
-  };
+  }, []);
 
-  const startResize = (event: React.PointerEvent<HTMLDivElement>) => {
-    if (event.button !== 0 || !splitContainerRef.current) return;
-    event.preventDefault();
-    const container = splitContainerRef.current;
-    setResizing(true);
-    let latest = leftRatio;
-    const onMove = (moveEvent: PointerEvent) => {
-      const rect = container.getBoundingClientRect();
-      if (rect.width <= 0) return;
-      const next = (moveEvent.clientX - rect.left) / rect.width;
-      latest = Math.min(MAX_LEFT_RATIO, Math.max(MIN_LEFT_RATIO, next));
-      setLeftRatio(latest);
-    };
-    const onUp = () => {
-      setResizing(false);
-      window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", onUp);
-      try {
-        localStorage.setItem(SPLIT_RATIO_STORAGE_KEY, String(latest));
-      } catch {
-        // ignore
-      }
-    };
-    window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", onUp);
-  };
+  const handleOpenMemory = useCallback((item: AttentionItem) => {
+    if (!item.agent) return;
+    setMemoryModal({
+      hostId: item.hostId,
+      agent: item.agent,
+      readOnly: !item.online || !item.canControl,
+    });
+  }, []);
 
-  const agentGroups = useMemo(() => {
-    const map = new Map<
-      string,
-      {
-        key: string;
-        hostId: HostId;
-        agent?: Agent;
-        agentName: string;
-        online: boolean;
-        canControl: boolean;
-        items: AttentionItem[];
+  const plainAutomationItems = useMemo(
+    () =>
+      visibleItems.filter(
+        (it) =>
+          isPlainAutomationReportItem(it) &&
+          it.online &&
+          it.canControl &&
+          Boolean(it.automationRun),
+      ),
+    [visibleItems],
+  );
+
+  const handleAckPlainAutomations = async () => {
+    if (ackPlainBusy || plainAutomationItems.length === 0) return;
+    setAckPlainBusy(true);
+    try {
+      let cleared = 0;
+      await Promise.allSettled(
+        plainAutomationItems.map(async (item) => {
+          const itemHost = resolveHost(item.hostId, item.nodeId);
+          await itemHost.api(
+            `/tasks/automation-runs/${encodeURIComponent(item.automationRun!.id)}`,
+            { done: true },
+            "PATCH",
+          );
+          onUnsnoozeLocal?.(item.id);
+          void itemHost.client.invalidateQueries({
+            queryKey: ["automation-runs"],
+          });
+          handleResolvedItem(item, t("attentionInbox.receiptMarkedHandled"));
+          cleared += 1;
+        }),
+      );
+      if (cleared > 0) {
+        toast.success(
+          t("attentionInbox.stackAckPlainToast", { count: cleared }),
+        );
       }
-    >();
-    for (const item of visibleItems) {
-      const key = `${item.hostId}:${item.agentId || item.agentName}`;
-      const existing = map.get(key);
-      if (existing) {
-        existing.items.push(item);
-      } else {
-        map.set(key, {
-          key,
-          hostId: item.hostId,
-          agent: item.agent,
-          agentName: item.agentName,
-          online: item.online,
-          canControl: item.canControl,
-          items: [item],
-        });
-      }
+    } finally {
+      setAckPlainBusy(false);
     }
-    return Array.from(map.values());
-  }, [visibleItems]);
+  };
 
-  const domainGroups = useMemo(() => {
-    const defs: Array<{ key: AttentionDomain; label: string }> = [
-      { key: "agent", label: t("attentionInbox.groupDomainAgent") },
-      { key: "automation", label: t("attentionInbox.groupDomainAutomation") },
-      { key: "works", label: t("attentionInbox.groupDomainWorks") },
-    ];
-    return defs
-      .map((def) => ({
-        ...def,
-        items: visibleItems.filter((it) => it.domain === def.key),
-      }))
-      .filter((g) => g.items.length > 0);
-  }, [visibleItems, t]);
-
-  const renderCard = (item: AttentionItem, showAgentBadge: boolean) => {
+  const renderCard = (
+    item: AttentionItem,
+    surface: "floating" | "flat" | "drawer",
+    isSnoozed = false,
+  ) => {
     const itemHost = resolveHost(item.hostId, item.nodeId);
     const isRef =
       activeRefId === item.id ||
-      (rightMode === "originTopic" &&
+      (Boolean(originTarget) &&
         originTarget?.hostId === item.hostId &&
         Boolean(item.sessionId && originTarget.sessionId === item.sessionId));
     return (
       <HostProvider key={item.id} host={itemHost}>
         <DecisionStreamCard
           item={item}
-          showAgentBadge={showAgentBadge}
-          isSnoozed={statusTab === "snoozed"}
+          surface={surface}
+          isSnoozed={isSnoozed}
           isReferenced={isRef}
           pendingInlineText={inlineTracked[item.id]?.sentText}
           nowMs={nowMs}
           zh={zh}
           locale={i18n.language}
           secretaryAgentId={secretary?.agent.id}
+          secretaryName={secretary?.agent.name}
           onResolved={handleResolvedItem}
+          onSnoozed={handleSnoozedItem}
           onInlineReplySent={handleInlineReplySent}
           onSnoozeLocal={onSnoozeLocal}
           onUnsnoozeLocal={onUnsnoozeLocal}
           onAskLever={handleAskLever}
           onPeekOrigin={handlePeekOrigin}
+          onOpenMemory={handleOpenMemory}
           onOpenWorks={onOpenWorks}
           onOpenAutomation={onOpenAutomation}
         />
@@ -1629,15 +1889,427 @@ export function AttentionInbox({
     );
   };
 
-  const effectiveRightMode: "lever" | "originTopic" =
-    layoutMode === "chatOnly" || !originTarget ? "lever" : rightMode;
+  const safeIndex = clampDeckIndex(dockIndex, visibleItems.length);
+  const activeItem = visibleItems[safeIndex];
+  const nextPeekItem = peekNextStackItem(visibleItems, safeIndex);
+  const behindCount = Math.min(2, Math.max(0, visibleItems.length - 1));
+  const hasPending = effectivePendingItems.length > 0;
+  const isExpanded = hasPending && deckMode === "expanded";
+  // In a short split pane, open the list from the header so the composer stays usable.
+  const overlayDeck = !children || shortPane;
+  const motionTransition = reducedMotion
+    ? { duration: 0 }
+    : { duration: 0.2, ease: SMOOTH_EASE };
+  const quickTransition = reducedMotion
+    ? { duration: 0 }
+    : { duration: 0.16, ease: SMOOTH_EASE };
+
+  const headerStatusText = !hasPending
+    ? t("attentionInbox.headerStatusClear")
+    : counts.agent > 0
+      ? t("attentionInbox.headerStatusBlockers", {
+          blockers: counts.agent,
+          total: counts.total,
+        })
+      : t("attentionInbox.headerStatusPending", { count: counts.total });
+
+  const railSummaryLabel =
+    counts.agent > 0
+      ? counts.total > counts.agent
+        ? t("attentionInbox.stackBlockerTotal", {
+            blockers: counts.agent,
+            total: counts.total,
+          })
+        : t("attentionInbox.stackBlockerOnly", { count: counts.agent })
+      : counts.total === 1
+        ? t("attentionInbox.stackPendingSingle")
+        : t("attentionInbox.stackPendingTotal", { count: counts.total });
+
+  // Floating deck rendered inside Master's native floating composer dock slot
+  const dockSlotContent = (
+    <AnimatePresence initial={false} mode="wait">
+      {!hasPending ? null : deckMode === "minimized" && activeItem ? (
+        <motion.div
+          key="master-deck-minimized"
+          className="master-dock-min-wrap"
+          initial={reducedMotion ? false : { opacity: 0, y: 8, scale: 0.96 }}
+          animate={{ opacity: 1, y: 0, scale: 1 }}
+          exit={reducedMotion ? undefined : { opacity: 0, y: 6, scale: 0.96 }}
+          transition={quickTransition}
+        >
+          <button
+            type="button"
+            className="master-min-pill"
+            data-has-blocker={counts.agent > 0 || undefined}
+            title={t("attentionInbox.stackRestore")}
+            onClick={() => setDeckMode("focused")}
+          >
+            <span
+              className="master-min-pill-count"
+              data-tone={counts.agent > 0 ? "attention" : undefined}
+            >
+              {counts.agent > 0 && (
+                <span className="decision-live-dot" aria-hidden="true" />
+              )}
+              <span className="tabular-nums">{railSummaryLabel}</span>
+            </span>
+            <span className="decision-meta-sep" aria-hidden="true">
+              ·
+            </span>
+            <span className="master-min-pill-title truncate">
+              {activeItem.title}
+            </span>
+            <ChevronUp className="size-3.5 shrink-0 text-muted-foreground" />
+          </button>
+        </motion.div>
+      ) : deckMode === "expanded" ? (
+        <motion.div
+          key="master-deck-expanded"
+          className="master-dock-expanded-anchor"
+          initial={reducedMotion ? false : { opacity: 0 }}
+          animate={{ opacity: 1 }}
+          exit={reducedMotion ? undefined : { opacity: 0 }}
+          transition={quickTransition}
+        >
+          <motion.section
+            className="master-expanded-wrap"
+            role="region"
+            aria-label={t("attentionInbox.pendingList")}
+            initial={
+              reducedMotion ? false : { opacity: 0, y: 14, scale: 0.985 }
+            }
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={
+              reducedMotion ? undefined : { opacity: 0, y: 10, scale: 0.985 }
+            }
+            transition={motionTransition}
+          >
+            <div className="master-deck-head">
+              <ToggleGroup
+                type="single"
+                variant="segmented"
+                size="sm"
+                value={domainFilter}
+                aria-label={t("attentionInbox.domainFilterLabel")}
+                onValueChange={(value) => {
+                  if (
+                    value === "all" ||
+                    value === "agent" ||
+                    value === "automation" ||
+                    value === "works"
+                  ) {
+                    setDomainFilter(value);
+                    setDockIndex(0);
+                  }
+                }}
+              >
+                <ToggleGroupItem value="all">
+                  <span className="tabular-nums">
+                    {t("attentionInbox.domainAll", { count: counts.total })}
+                  </span>
+                </ToggleGroupItem>
+                {(counts.agent > 0 || domainFilter === "agent") && (
+                  <ToggleGroupItem value="agent" className="gap-1.5">
+                    {counts.agent > 0 && (
+                      <span
+                        className="decision-live-dot text-(--status-attention)"
+                        aria-hidden="true"
+                      />
+                    )}
+                    <span className="tabular-nums">
+                      {t("attentionInbox.domainAgent", { count: counts.agent })}
+                    </span>
+                  </ToggleGroupItem>
+                )}
+                {(counts.automation > 0 || domainFilter === "automation") && (
+                  <ToggleGroupItem value="automation">
+                    <span className="tabular-nums">
+                      {t("attentionInbox.domainAutomation", {
+                        count: counts.automation,
+                      })}
+                    </span>
+                  </ToggleGroupItem>
+                )}
+                {(counts.works > 0 || domainFilter === "works") && (
+                  <ToggleGroupItem value="works">
+                    <span className="tabular-nums">
+                      {t("attentionInbox.domainWorks", { count: counts.works })}
+                    </span>
+                  </ToggleGroupItem>
+                )}
+              </ToggleGroup>
+
+              <div className="master-deck-head-actions">
+                {plainAutomationItems.length > 0 && (
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    disabled={ackPlainBusy}
+                    onClick={() => void handleAckPlainAutomations()}
+                  >
+                    {ackPlainBusy && (
+                      <LoaderCircle className="size-3 animate-spin motion-reduce:animate-none" />
+                    )}
+                    <span className="tabular-nums">
+                      {t("attentionInbox.stackAckPlain", {
+                        count: plainAutomationItems.length,
+                      })}
+                    </span>
+                  </Button>
+                )}
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="secondary"
+                  onClick={() => setDeckMode("focused")}
+                >
+                  <ChevronDown className="size-3.5" />
+                  <span>{t("attentionInbox.stackCollapse")}</span>
+                </Button>
+              </div>
+            </div>
+
+            <div className="master-deck-list">
+              <AnimatePresence initial={false} mode="popLayout">
+                {visibleItems.map((item) => (
+                  <motion.div
+                    key={item.id}
+                    layout={reducedMotion ? false : "position"}
+                    initial={
+                      reducedMotion
+                        ? false
+                        : { opacity: 0, y: 8, scale: 0.985 }
+                    }
+                    animate={{ opacity: 1, y: 0, scale: 1 }}
+                    exit={
+                      reducedMotion
+                        ? undefined
+                        : { opacity: 0, y: -8, scale: 0.975 }
+                    }
+                    transition={motionTransition}
+                    className="master-deck-flat-slot"
+                  >
+                    {renderCard(item, "flat")}
+                  </motion.div>
+                ))}
+              </AnimatePresence>
+            </div>
+          </motion.section>
+        </motion.div>
+      ) : activeItem ? (
+        <motion.div
+          key="master-deck-focused"
+          className="master-dock-focused-wrap"
+          initial={reducedMotion ? false : { opacity: 0, y: 12, scale: 0.985 }}
+          animate={{ opacity: 1, y: 0, scale: 1 }}
+          exit={reducedMotion ? undefined : { opacity: 0, y: 10, scale: 0.98 }}
+          transition={motionTransition}
+        >
+          <div className="master-rail">
+            <div className="master-rail-left">
+              <button
+                type="button"
+                className="master-rail-pill"
+                data-tone={counts.agent > 0 ? "attention" : undefined}
+                title={
+                  counts.total > 1
+                    ? t("attentionInbox.stackExpandAllTitle", {
+                        count: counts.total,
+                      })
+                    : undefined
+                }
+                onClick={() => {
+                  if (counts.total > 1) setDeckMode("expanded");
+                }}
+              >
+                {counts.agent > 0 && (
+                  <span className="decision-live-dot" aria-hidden="true" />
+                )}
+                <span className="tabular-nums">{railSummaryLabel}</span>
+              </button>
+            </div>
+
+            <div className="master-rail-right">
+              {visibleItems.length > 1 && (
+                <div className="master-rail-pager tabular-nums">
+                  <button
+                    type="button"
+                    className="master-rail-pager-btn"
+                    aria-label={t("attentionInbox.stackPrev")}
+                    title={t("attentionInbox.stackPrev")}
+                    onClick={() => {
+                      setSlideDir(-1);
+                      setDockIndex((prev) =>
+                        stepDeckIndex(prev, -1, visibleItems.length),
+                      );
+                    }}
+                  >
+                    <ChevronLeft className="size-3.5" />
+                  </button>
+                  <span className="master-rail-pager-label">
+                    {safeIndex + 1}/{visibleItems.length}
+                  </span>
+                  <button
+                    type="button"
+                    className="master-rail-pager-btn"
+                    aria-label={t("attentionInbox.stackNext")}
+                    title={t("attentionInbox.stackNext")}
+                    onClick={() => {
+                      setSlideDir(1);
+                      setDockIndex((prev) =>
+                        stepDeckIndex(prev, 1, visibleItems.length),
+                      );
+                    }}
+                  >
+                    <ChevronRight className="size-3.5" />
+                  </button>
+                </div>
+              )}
+
+              {counts.total > 1 && (
+                <button
+                  type="button"
+                  className="master-rail-btn"
+                  title={t("attentionInbox.stackExpandAllTitle", {
+                    count: counts.total,
+                  })}
+                  onClick={() => setDeckMode("expanded")}
+                >
+                  <Layers className="size-3" />
+                  <span>{t("attentionInbox.stackExpand")}</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                className="master-rail-btn is-icon"
+                aria-label={t("attentionInbox.stackMinimize")}
+                title={t("attentionInbox.stackMinimize")}
+                onClick={() => setDeckMode("minimized")}
+              >
+                <ChevronDown className="size-3.5" />
+              </button>
+            </div>
+          </div>
+
+          <div
+            className="master-stack-scene"
+            data-behind={behindCount}
+          >
+            <AnimatePresence initial={false}>
+              {behindCount >= 2 && (
+                <motion.div
+                  key="peek-layer-2"
+                  className="master-peek-layer is-layer-2"
+                  aria-hidden="true"
+                  initial={reducedMotion ? false : { opacity: 0, y: 6 }}
+                  animate={{ opacity: 0.72, y: 0 }}
+                  exit={reducedMotion ? undefined : { opacity: 0, y: 6 }}
+                  transition={quickTransition}
+                  onClick={() => setDeckMode("expanded")}
+                />
+              )}
+              {behindCount >= 1 && nextPeekItem && (
+                <motion.button
+                  key="peek-layer-1"
+                  type="button"
+                  className="master-peek-layer is-layer-1"
+                  title={t("attentionInbox.stackExpandAllTitle", {
+                    count: counts.total,
+                  })}
+                  initial={reducedMotion ? false : { opacity: 0, y: 6 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={reducedMotion ? undefined : { opacity: 0, y: 6 }}
+                  transition={quickTransition}
+                  onClick={() => setDeckMode("expanded")}
+                >
+                  <span className="master-peek-left">
+                    {nextPeekItem.agent && (
+                      <AgentAvatar agent={nextPeekItem.agent} size="xs" />
+                    )}
+                    <span className="truncate">{nextPeekItem.title}</span>
+                  </span>
+                  <span className="master-peek-right tabular-nums">
+                    <span>
+                      {counts.total > 2
+                        ? t("attentionInbox.stackPeekMore", {
+                            count: counts.total - 1,
+                          })
+                        : t("attentionInbox.stackPeekNext")}
+                    </span>
+                    <ChevronUp className="size-3" />
+                  </span>
+                </motion.button>
+              )}
+            </AnimatePresence>
+
+            <SmoothStackHeight
+              reducedMotion={reducedMotion}
+              className="master-stack-height-frame"
+            >
+              <AnimatePresence
+                initial={false}
+                mode="popLayout"
+                custom={slideDir}
+              >
+                <motion.div
+                  key={activeItem.id}
+                  custom={slideDir}
+                  initial={
+                    reducedMotion
+                      ? false
+                      : { opacity: 0, y: slideDir > 0 ? 8 : -6, scale: 0.985 }
+                  }
+                  animate={{ opacity: 1, y: 0, scale: 1 }}
+                  exit={
+                    reducedMotion
+                      ? undefined
+                      : { opacity: 0, y: -10, scale: 0.975 }
+                  }
+                  transition={motionTransition}
+                  className="master-float-card-motion"
+                >
+                  {renderCard(activeItem, "floating")}
+                </motion.div>
+              </AnimatePresence>
+            </SmoothStackHeight>
+          </div>
+        </motion.div>
+      ) : null}
+    </AnimatePresence>
+  );
+
+  // Soft frosted veil inside Master's chat viewport when flattened stack is expanded
+  const dockBackdrop = (
+    <AnimatePresence initial={false}>
+      {isExpanded && (
+        <motion.div
+          key="master-expand-veil"
+          className="master-expand-veil"
+          role="button"
+          tabIndex={-1}
+          aria-label={t("attentionInbox.stackBackdropClose")}
+          initial={reducedMotion ? false : { opacity: 0 }}
+          animate={{ opacity: 1 }}
+          exit={reducedMotion ? undefined : { opacity: 0 }}
+          transition={quickTransition}
+          onClick={() => setDeckMode("focused")}
+        />
+      )}
+    </AnimatePresence>
+  );
+
   const memoryModalHost = memoryModal
     ? resolveHost(memoryModal.hostId)
     : undefined;
+  const totalHistoryCount = snoozedItems.length + resolved.length;
 
   return (
     <section
+      ref={inboxRef}
       className="attention-inbox-page"
+      data-deck-mode={hasPending ? deckMode : "clear"}
       aria-label={t("attentionInbox.title")}
     >
       <header className="attention-inbox-topbar">
@@ -1648,148 +2320,252 @@ export function AttentionInbox({
             ) : (
               <Inbox className="size-4" aria-hidden="true" />
             )}
-            <span>{secretary?.agent.name || t("attentionInbox.title")}</span>
-          </h2>
-
-          {layoutMode === "split" ? (
-            <>
-              <ToggleGroup
-                type="single"
-                variant="segmented"
-                size="sm"
-                value={statusTab === "pending" ? domainFilter : ""}
-                aria-label={t("attentionInbox.domainFilterLabel")}
-                onValueChange={(value) => {
-                  if (
-                    value === "all" ||
-                    value === "agent" ||
-                    value === "automation" ||
-                    value === "works"
-                  ) {
-                    setStatusTab("pending");
-                    setDomainFilter(value);
-                  }
-                }}
-              >
-                <ToggleGroupItem value="all">
-                  {t("attentionInbox.domainAll", { count: counts.total })}
-                </ToggleGroupItem>
-                <ToggleGroupItem value="agent">
-                  {t("attentionInbox.domainAgent", { count: counts.agent })}
-                </ToggleGroupItem>
-                <ToggleGroupItem value="automation">
-                  {t("attentionInbox.domainAutomation", {
-                    count: counts.automation,
-                  })}
-                </ToggleGroupItem>
-                <ToggleGroupItem value="works">
-                  {t("attentionInbox.domainWorks", { count: counts.works })}
-                </ToggleGroupItem>
-              </ToggleGroup>
-
-              <ToggleGroup
-                type="single"
-                variant="segmented"
-                size="sm"
-                value={statusTab === "pending" ? "" : statusTab}
-                aria-label={t("attentionInbox.statusFilterLabel")}
-                onValueChange={(value) => {
-                  if (value === "snoozed" || value === "done") {
-                    setStatusTab(value);
-                  } else {
-                    setStatusTab("pending");
-                  }
-                }}
-              >
-                <ToggleGroupItem value="snoozed">
-                  {snoozedItems.length > 0
-                    ? t("attentionInbox.tabSnoozedCount", {
-                        count: snoozedItems.length,
-                      })
-                    : t("attentionInbox.tabSnoozed")}
-                </ToggleGroupItem>
-                <ToggleGroupItem value="done">
-                  {resolved.length > 0
-                    ? t("attentionInbox.tabDoneCount", {
-                        count: resolved.length,
-                      })
-                    : t("attentionInbox.tabDone")}
-                </ToggleGroupItem>
-              </ToggleGroup>
-            </>
-          ) : (
-            <span className="decision-pill">
-              {t("attentionInbox.chatOnlyBadge")}
+            <span className="truncate" title={secretary?.agent.name}>
+              {secretary?.agent.name || t("attentionInbox.title")}
             </span>
-          )}
+          </h2>
+          <button
+            type="button"
+            className="master-header-status"
+            data-clickable={hasPending || undefined}
+            data-tone={counts.agent > 0 ? "attention" : undefined}
+            aria-expanded={isExpanded}
+            disabled={!hasPending}
+            onClick={() => {
+              if (!hasPending) return;
+              setDeckMode((prev) =>
+                prev === "expanded"
+                  ? "focused"
+                  : counts.total > 1 || overlayDeck
+                    ? "expanded"
+                    : "focused",
+              );
+            }}
+          >
+            {counts.agent > 0 && (
+              <span className="decision-live-dot" aria-hidden="true" />
+            )}
+            <span className="truncate tabular-nums">{headerStatusText}</span>
+          </button>
         </div>
 
         <div className="attention-inbox-topbar-right">
-          {layoutMode === "split" && statusTab !== "done" && (
-            <ToggleGroup
-              type="single"
-              variant="segmented"
-              size="sm"
-              value={groupMode}
-              aria-label={t("attentionInbox.groupModeLabel")}
-              onValueChange={(value) => {
-                if (
-                  value === "agent" ||
-                  value === "domain" ||
-                  value === "timeline"
-                ) {
-                  setGroupMode(value);
-                }
-              }}
-            >
-              <ToggleGroupItem value="agent">
-                {t("attentionInbox.groupByAgent")}
-              </ToggleGroupItem>
-              <ToggleGroupItem value="domain">
-                {t("attentionInbox.groupByDomain")}
-              </ToggleGroupItem>
-              <ToggleGroupItem value="timeline">
-                {t("attentionInbox.groupByTimeline")}
-              </ToggleGroupItem>
-            </ToggleGroup>
-          )}
-
-          <ToggleGroup
-            type="single"
-            variant="segmented"
-            size="sm"
-            value={layoutMode}
-            aria-label={t("attentionInbox.layoutModeLabel")}
-            onValueChange={(value) => {
-              if (value === "split" || value === "chatOnly") {
-                setLayoutMode(value);
-              }
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            className="rounded-full"
+            onClick={() => {
+              setOriginTarget(undefined);
+              setHistoryTab(
+                snoozedItems.length > 0 || resolved.length === 0
+                  ? "snoozed"
+                  : "done",
+              );
+              setHistoryOpen((prev) => !prev);
             }}
           >
-            <ToggleGroupItem value="split">
-              {t("attentionInbox.layoutSplit")}
-            </ToggleGroupItem>
-            <ToggleGroupItem value="chatOnly">
-              {t("attentionInbox.layoutChatOnly")}
-            </ToggleGroupItem>
-          </ToggleGroup>
+            <History className="size-3.5" />
+            <span className="master-history-label tabular-nums">
+              {totalHistoryCount > 0
+                ? t("attentionInbox.historyButton", {
+                    snoozed: snoozedItems.length,
+                    done: resolved.length,
+                  })
+                : t("attentionInbox.historyButtonShort")}
+            </span>
+          </Button>
         </div>
       </header>
 
-      <div
-        ref={splitContainerRef}
-        className="secretary-split"
-        data-resizing={resizing || undefined}
-      >
-        {layoutMode === "split" && (
-          <>
-            <div
-              className="secretary-stream-scroll"
-              style={{ flexBasis: `${Math.round(leftRatio * 1000) / 10}%` }}
+      <div className="master-main-stage">
+        <ComposerDockSlotProvider
+          content={overlayDeck ? null : dockSlotContent}
+          backdrop={overlayDeck ? null : dockBackdrop}
+        >
+          <div
+            className="secretary-native-host"
+            inert={overlayDeck && isExpanded}
+          >
+            {children}
+          </div>
+        </ComposerDockSlotProvider>
+        {(!children || (shortPane && isExpanded)) && (
+          <div className="master-standalone-inbox">{dockSlotContent}</div>
+        )}
+
+        <AnimatePresence initial={false}>
+          {originTarget && (
+            <motion.div
+              key="origin-drawer-backdrop"
+              className="master-drawer-backdrop"
+              initial={reducedMotion ? false : { opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={reducedMotion ? undefined : { opacity: 0 }}
+              transition={quickTransition}
+              onClick={() => setOriginTarget(undefined)}
             >
-              <div className="secretary-stream-inner">
-                {statusTab === "done" ? (
-                  resolved.length === 0 ? (
+              <motion.aside
+                className="master-side-drawer is-origin"
+                role="dialog"
+                aria-label={t("attentionInbox.originDrawerTitle", {
+                  name: originTarget.agentName,
+                })}
+                initial={reducedMotion ? false : { x: 28, opacity: 0 }}
+                animate={{ x: 0, opacity: 1 }}
+                exit={reducedMotion ? undefined : { x: 24, opacity: 0 }}
+                transition={motionTransition}
+                onClick={(event) => event.stopPropagation()}
+              >
+                <div className="master-drawer-head">
+                  <div className="master-drawer-title">
+                    {originTarget.agent && (
+                      <AgentAvatar agent={originTarget.agent} size="sm" />
+                    )}
+                    <div className="min-w-0">
+                      <div className="truncate text-sm font-semibold text-foreground">
+                        {t("attentionInbox.originDrawerTitle", {
+                          name: originTarget.agentName,
+                        })}
+                      </div>
+                      <div className="truncate text-xs text-muted-foreground">
+                        {originTarget.topicTitle}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {(originTarget.chatId || originTarget.agentId) && (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="xs"
+                        className="gap-1"
+                        onClick={() =>
+                          onOpenConversation({
+                            hostId: originTarget.hostId,
+                            nodeId: originTarget.nodeId,
+                            agentId: originTarget.agentId,
+                            chatId: originTarget.chatId,
+                            topicId: originTarget.topicId,
+                          })
+                        }
+                      >
+                        <span>{t("attentionInbox.openFullConversation")}</span>
+                        <ArrowUpRight className="size-3" />
+                      </Button>
+                    )}
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon-xs"
+                      aria-label={t("common.close")}
+                      onClick={() => setOriginTarget(undefined)}
+                    >
+                      <X className="size-4" />
+                    </Button>
+                  </div>
+                </div>
+                <div className="secretary-native-host">
+                  {renderOrigin(originTarget)}
+                </div>
+              </motion.aside>
+            </motion.div>
+          )}
+        </AnimatePresence>
+
+        <AnimatePresence initial={false}>
+          {historyOpen && (
+            <motion.div
+              key="history-drawer-backdrop"
+              className="master-drawer-backdrop"
+              initial={reducedMotion ? false : { opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={reducedMotion ? undefined : { opacity: 0 }}
+              transition={quickTransition}
+              onClick={() => setHistoryOpen(false)}
+            >
+              <motion.aside
+                className="master-side-drawer"
+                role="dialog"
+                aria-label={t("attentionInbox.historyDrawerTitle")}
+                initial={reducedMotion ? false : { x: 28, opacity: 0 }}
+                animate={{ x: 0, opacity: 1 }}
+                exit={reducedMotion ? undefined : { x: 24, opacity: 0 }}
+                transition={motionTransition}
+                onClick={(event) => event.stopPropagation()}
+              >
+                <div className="master-drawer-head">
+                  <div className="master-drawer-title">
+                    <History className="size-4 text-muted-foreground" />
+                    <span className="text-sm font-semibold text-foreground">
+                      {t("attentionInbox.historyDrawerTitle")}
+                    </span>
+                  </div>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-xs"
+                    aria-label={t("common.close")}
+                    onClick={() => setHistoryOpen(false)}
+                  >
+                    <X className="size-4" />
+                  </Button>
+                </div>
+
+                <div className="master-drawer-tabs">
+                  <ToggleGroup
+                    type="single"
+                    variant="segmented"
+                    size="sm"
+                    className="w-full"
+                    value={historyTab}
+                    onValueChange={(value) => {
+                      if (value === "snoozed" || value === "done") {
+                        setHistoryTab(value);
+                      }
+                    }}
+                  >
+                    <ToggleGroupItem value="snoozed" className="flex-1">
+                      <span className="tabular-nums">
+                        {snoozedItems.length > 0
+                          ? t("attentionInbox.tabSnoozedCount", {
+                              count: snoozedItems.length,
+                            })
+                          : t("attentionInbox.tabSnoozed")}
+                      </span>
+                    </ToggleGroupItem>
+                    <ToggleGroupItem value="done" className="flex-1">
+                      <span className="tabular-nums">
+                        {resolved.length > 0
+                          ? t("attentionInbox.tabDoneCount", {
+                              count: resolved.length,
+                            })
+                          : t("attentionInbox.tabDone")}
+                      </span>
+                    </ToggleGroupItem>
+                  </ToggleGroup>
+                </div>
+
+                <div className="master-drawer-body">
+                  {historyTab === "snoozed" ? (
+                    snoozedItems.length === 0 ? (
+                      <Empty className="py-12">
+                        <EmptyMedia variant="icon">
+                          <Clock />
+                        </EmptyMedia>
+                        <EmptyTitle>
+                          {t("attentionInbox.emptySnoozedTitle")}
+                        </EmptyTitle>
+                        <EmptyDescription>
+                          {t("attentionInbox.emptySnoozedDesc")}
+                        </EmptyDescription>
+                      </Empty>
+                    ) : (
+                      snoozedItems.map((item) =>
+                        renderCard(item, "drawer", true),
+                      )
+                    )
+                  ) : resolved.length === 0 ? (
                     <Empty className="py-12">
                       <EmptyMedia variant="icon">
                         <Check />
@@ -1803,7 +2579,11 @@ export function AttentionInbox({
                     </Empty>
                   ) : (
                     resolved.map((entry) => (
-                      <article key={entry.id} className="decision-card">
+                      <article
+                        key={entry.id}
+                        className="decision-card"
+                        data-surface="drawer"
+                      >
                         <div className="decision-card-head">
                           <div className="decision-card-meta">
                             {entry.agent && (
@@ -1851,15 +2631,16 @@ export function AttentionInbox({
                               type="button"
                               size="xs"
                               variant="outline"
-                              onClick={() =>
+                              onClick={() => {
+                                setHistoryOpen(false);
                                 onOpenConversation({
                                   hostId: entry.hostId,
                                   nodeId: entry.nodeId,
                                   agentId: entry.agentId,
                                   chatId: entry.chatId,
                                   topicId: entry.topicId,
-                                })
-                              }
+                                });
+                              }}
                             >
                               <MessageSquare className="size-3" />
                               <span>{t("attentionInbox.openOrigin")}</span>
@@ -1868,220 +2649,12 @@ export function AttentionInbox({
                         )}
                       </article>
                     ))
-                  )
-                ) : visibleItems.length === 0 ? (
-                  statusTab === "pending" && items.length === 0 ? (
-                    <div className="secretary-empty-card">
-                      {secretary ? (
-                        <AgentAvatar agent={secretary.agent} size="default" />
-                      ) : (
-                        <Inbox className="size-6 text-muted-foreground" />
-                      )}
-                      <div className="text-sm font-semibold text-foreground">
-                        {t("attentionInbox.emptyPendingTitle")}
-                      </div>
-                      <p className="m-0 max-w-md text-xs leading-relaxed text-muted-foreground">
-                        {t("attentionInbox.emptyPendingSecretaryDesc")}
-                      </p>
-                      <Button
-                        type="button"
-                        size="sm"
-                        onClick={() => setLayoutMode("chatOnly")}
-                      >
-                        <Sparkles className="size-3.5" />
-                        <span>{t("attentionInbox.expandSecretaryChat")}</span>
-                      </Button>
-                    </div>
-                  ) : (
-                    <Empty className="py-12">
-                      <EmptyMedia variant="icon">
-                        {statusTab === "snoozed" ? <Clock /> : <Inbox />}
-                      </EmptyMedia>
-                      <EmptyTitle>
-                        {statusTab === "snoozed"
-                          ? t("attentionInbox.emptySnoozedTitle")
-                          : t("attentionInbox.emptyFilteredTitle")}
-                      </EmptyTitle>
-                      <EmptyDescription>
-                        {statusTab === "snoozed"
-                          ? t("attentionInbox.emptySnoozedDesc")
-                          : t("attentionInbox.emptyFilteredDesc")}
-                      </EmptyDescription>
-                      {statusTab === "pending" && domainFilter !== "all" && (
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="outline"
-                          onClick={() => setDomainFilter("all")}
-                        >
-                          {t("attentionInbox.showAllPending")}
-                        </Button>
-                      )}
-                    </Empty>
-                  )
-                ) : groupMode === "agent" ? (
-                  agentGroups.map((group) => (
-                    <section
-                      key={group.key}
-                      className="secretary-group-section"
-                    >
-                      <div className="secretary-group-head">
-                        <div className="secretary-group-title">
-                          {group.agent && (
-                            <AgentAvatar agent={group.agent} size="xs" />
-                          )}
-                          <span className="truncate">{group.agentName}</span>
-                          <span className="decision-pill tabular-nums">
-                            {t("attentionInbox.groupCount", {
-                              count: group.items.length,
-                            })}
-                          </span>
-                        </div>
-                        {group.agent && (
-                          <Button
-                            type="button"
-                            size="xs"
-                            variant="ghost"
-                            onClick={() =>
-                              setMemoryModal({
-                                hostId: group.hostId,
-                                agent: group.agent!,
-                                readOnly: !group.online || !group.canControl,
-                              })
-                            }
-                          >
-                            <Brain className="size-3.5" />
-                            <span>{t("attentionInbox.sharedMemoryBtn")}</span>
-                          </Button>
-                        )}
-                      </div>
-                      {group.items.map((item) => renderCard(item, false))}
-                    </section>
-                  ))
-                ) : groupMode === "domain" ? (
-                  domainGroups.map((group) => (
-                    <section
-                      key={group.key}
-                      className="secretary-group-section"
-                    >
-                      <div className="secretary-group-head">
-                        <span className="text-xs font-semibold text-muted-foreground">
-                          {group.label}
-                        </span>
-                        <span className="decision-pill tabular-nums">
-                          {group.items.length}
-                        </span>
-                      </div>
-                      {group.items.map((item) => renderCard(item, true))}
-                    </section>
-                  ))
-                ) : (
-                  visibleItems.map((item) => renderCard(item, true))
-                )}
-              </div>
-            </div>
-
-            <div
-              role="separator"
-              aria-orientation="vertical"
-              aria-label={t("attentionInbox.resizeSplit")}
-              className="secretary-split-resizer"
-              onPointerDown={startResize}
-            />
-          </>
-        )}
-
-        <aside
-          className={
-            layoutMode === "chatOnly"
-              ? "secretary-session-pane is-full"
-              : "secretary-session-pane"
-          }
-          aria-label={t("attentionInbox.secretaryPaneLabel")}
-        >
-          {layoutMode === "split" && (
-            <div className="secretary-pane-header">
-              <ToggleGroup
-                type="single"
-                variant="segmented"
-                size="sm"
-                className="w-full"
-                value={effectiveRightMode}
-                onValueChange={(value) => {
-                  if (value === "lever" || value === "originTopic") {
-                    setRightMode(value);
-                  }
-                }}
-              >
-                <ToggleGroupItem value="lever" className="flex-1 gap-1.5">
-                  <Sparkles className="size-3.5 shrink-0" />
-                  <span className="truncate">
-                    {secretary?.agent.name
-                      ? t("attentionInbox.secretaryTab", {
-                          name: secretary.agent.name,
-                        })
-                      : t("attentionInbox.secretaryFallbackName")}
-                  </span>
-                </ToggleGroupItem>
-                <ToggleGroupItem
-                  value="originTopic"
-                  disabled={!originTarget}
-                  className="flex-1 gap-1.5"
-                >
-                  <MessageSquare className="size-3.5 shrink-0" />
-                  <span className="truncate">
-                    {originTarget
-                      ? t("attentionInbox.originTabWithAgent", {
-                          name: originTarget.agentName,
-                        })
-                      : t("attentionInbox.originTabEmpty")}
-                  </span>
-                </ToggleGroupItem>
-              </ToggleGroup>
-            </div>
+                  )}
+                </div>
+              </motion.aside>
+            </motion.div>
           )}
-
-          {effectiveRightMode === "originTopic" && originTarget && (
-            <div className="secretary-origin-bar">
-              <div className="flex min-w-0 items-center gap-2">
-                {originTarget.agent && (
-                  <AgentAvatar agent={originTarget.agent} size="xs" />
-                )}
-                <span className="truncate text-xs font-medium text-foreground">
-                  {originTarget.topicTitle}
-                </span>
-              </div>
-              {(originTarget.chatId || originTarget.agentId) && (
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="xs"
-                  className="shrink-0 gap-1"
-                  onClick={() =>
-                    onOpenConversation({
-                      hostId: originTarget.hostId,
-                      nodeId: originTarget.nodeId,
-                      agentId: originTarget.agentId,
-                      chatId: originTarget.chatId,
-                      topicId: originTarget.topicId,
-                    })
-                  }
-                >
-                  <span>{t("attentionInbox.openFullConversation")}</span>
-                  <ArrowUpRight className="size-3" />
-                </Button>
-              )}
-            </div>
-          )}
-
-          <div className="secretary-native-host">
-            {renderRightSession?.({
-              mode: effectiveRightMode,
-              layoutMode,
-              originTarget,
-            })}
-          </div>
-        </aside>
+        </AnimatePresence>
       </div>
 
       {memoryModal && memoryModalHost && (

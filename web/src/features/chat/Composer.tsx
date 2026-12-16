@@ -10,6 +10,8 @@ import {
   useState,
 } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
+import type { JSONContent } from "@tiptap/core";
+import { useEventCallback } from "@/hooks/useEventCallback";
 import {
   useIsMutating,
   useQueryClient,
@@ -964,13 +966,14 @@ export const Composer = memo(function Composer({
               : draft.sessionSelection,
             topicSelection: undefined,
           };
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["chat", result.chatId] }),
-        queryClient.invalidateQueries({ queryKey: ["agent-topics", agentId] }),
-        session &&
-          queryClient.invalidateQueries({ queryKey: ["session", session.id] }),
-        queryClient.invalidateQueries({ queryKey: ["overview"] }),
-      ]);
+      // Fire background invalidations instead of blocking input clearing &
+      // composer unlock behind a second round-trip over high-latency relays.
+      void queryClient.invalidateQueries({ queryKey: ["chat", result.chatId] });
+      void queryClient.invalidateQueries({ queryKey: ["agent-topics", agentId] });
+      if (session) {
+        void queryClient.invalidateQueries({ queryKey: ["session", session.id] });
+      }
+      void queryClient.invalidateQueries({ queryKey: ["overview"] });
       if (preserveDraft) {
         if (draftAgentId) saveComposerDraft(scope + result.chatId, draft);
         onSent(result, launchedFromTopicId);
@@ -1034,18 +1037,17 @@ export const Composer = memo(function Composer({
   const resume = useMutation({
     mutationFn: ({ run, commandId }: { run: Run; commandId?: string }) =>
       recoverRun(run, commandId, host.client),
-    onSuccess: async (_data, { run }) => {
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["overview"] }),
-        queryClient.invalidateQueries({ queryKey: ["chat", chatId] }),
-        session &&
-          queryClient.invalidateQueries({ queryKey: ["session", session.id] }),
-        run.comparisonId
-          ? queryClient.invalidateQueries({
-              queryKey: ["comparison", run.comparisonId],
-            })
-          : undefined,
-      ]);
+    onSuccess: (_data, { run }) => {
+      void queryClient.invalidateQueries({ queryKey: ["overview"] });
+      void queryClient.invalidateQueries({ queryKey: ["chat", chatId] });
+      if (session) {
+        void queryClient.invalidateQueries({ queryKey: ["session", session.id] });
+      }
+      if (run.comparisonId) {
+        void queryClient.invalidateQueries({
+          queryKey: ["comparison", run.comparisonId],
+        });
+      }
     },
     onError: (error) => toast.error(error.message),
   });
@@ -1165,7 +1167,7 @@ export const Composer = memo(function Composer({
         `/runs/${run.id}/${"permission" in change ? "permission" : "approvals"}`,
         change,
       ),
-    onSuccess: async (_, change) => {
+    onSuccess: (_, change) => {
       const { run } = change;
       if ("permission" in change) {
         setDraft((d) =>
@@ -1181,11 +1183,9 @@ export const Composer = memo(function Composer({
             : d,
         );
       }
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["overview"] }),
-        queryClient.invalidateQueries({ queryKey: ["chat", run.chatId] }),
-        queryClient.invalidateQueries({ queryKey: ["session", run.sessionId] }),
-      ]);
+      void queryClient.invalidateQueries({ queryKey: ["overview"] });
+      void queryClient.invalidateQueries({ queryKey: ["chat", run.chatId] });
+      void queryClient.invalidateQueries({ queryKey: ["session", run.sessionId] });
     },
     onError: (error) =>
       toast.error(t("permissions.changeFailed"), {
@@ -2005,6 +2005,76 @@ export const Composer = memo(function Composer({
     });
   }, [visible]);
 
+  const inputScopeKey = useMemo(
+    () =>
+      JSON.stringify([
+        currentScope.roots,
+        currentScope.primaryRootId,
+        profile.skills,
+        profile.disabledSkills,
+      ]),
+    [
+      currentScope.roots,
+      currentScope.primaryRootId,
+      profile.skills,
+      profile.disabledSkills,
+    ],
+  );
+  const inputNativeCommands = useMemo(
+    () => ({
+      session: sessionRuntime?.commands,
+      catalog: catalog.data?.commands,
+    }),
+    [sessionRuntime?.commands, catalog.data?.commands],
+  );
+  const handleAttachFileClick = useCallback(
+    () => fileInput.current?.click(),
+    [],
+  );
+  const handleToggleRunApprovals = useEventCallback(() => {
+    if (!approvalRun) return;
+    changeRunPermission.mutate({
+      run: approvalRun,
+      allow: !approvalRun.allowApprovals,
+    });
+  });
+  const inputActions = useMemo(
+    () => ({
+      id: actionsId,
+      browser: actionMenu,
+      navigate: setActionMenu,
+      attach: handleAttachFileClick,
+      runApprovals:
+        approvalRun && !changeRunPermission.isPending
+          ? {
+              allowed: Boolean(approvalRun.allowApprovals),
+              toggle: handleToggleRunApprovals,
+            }
+          : undefined,
+    }),
+    [
+      actionsId,
+      actionMenu,
+      approvalRun,
+      changeRunPermission.isPending,
+      handleAttachFileClick,
+      handleToggleRunApprovals,
+    ],
+  );
+  const handleInputChange = useEventCallback((content: JSONContent) => {
+    keepOpen?.();
+    setDraft((d) => ({ ...d, content, topic: launchTopic || d.topic }));
+    if (hasActiveDelegations && scopeSession?.id && !topicMode) {
+      const serialized = serializePrompt(content);
+      const nonEmpty =
+        Boolean(serialized.text.trim()) || serialized.references.length > 0;
+      notifyTyping(scopeSession.id, nonEmpty);
+    }
+  });
+  const handleInputFiles = useEventCallback((files: File[]) => {
+    void intake(files);
+  });
+
   return (
     <div
       ref={composerRoot}
@@ -2339,10 +2409,7 @@ export const Composer = memo(function Composer({
           sessionId={scopeSession?.id}
           workingCopyId={copyId}
           provider={inputProvider}
-          nativeCommands={{
-            session: sessionRuntime?.commands,
-            catalog: catalog.data?.commands,
-          }}
+          nativeCommands={inputNativeCommands}
           disabledSkills={profile.disabledSkills}
           commandText={
             !draft.quote &&
@@ -2355,29 +2422,8 @@ export const Composer = memo(function Composer({
           runtimeType={
             providers?.find((item) => item.id === inputProvider)?.type
           }
-          actions={{
-            id: actionsId,
-            browser: actionMenu,
-            navigate: setActionMenu,
-            attach: () => fileInput.current?.click(),
-            runApprovals:
-              approvalRun && !changeRunPermission.isPending
-                ? {
-                    allowed: Boolean(approvalRun.allowApprovals),
-                    toggle: () =>
-                      changeRunPermission.mutate({
-                        run: approvalRun,
-                        allow: !approvalRun.allowApprovals,
-                      }),
-                  }
-                : undefined,
-          }}
-          scopeKey={JSON.stringify([
-            currentScope.roots,
-            currentScope.primaryRootId,
-            profile.skills,
-            profile.disabledSkills,
-          ])}
+          actions={inputActions}
+          scopeKey={inputScopeKey}
           reply={reply}
           fixedDestination={editingSent || !!topicLauncher || !!fixedSession}
           useAgentProfiles={!!comparisonAgents}
@@ -2410,20 +2456,10 @@ export const Composer = memo(function Composer({
                     : t("chat.placeholder")
           }
           value={draft.content}
-          onChange={(content) => {
-            keepOpen?.();
-            setDraft((d) => ({ ...d, content, topic: launchTopic || d.topic }));
-            if (hasActiveDelegations && scopeSession?.id && !topicMode) {
-              const serialized = serializePrompt(content);
-              const nonEmpty =
-                Boolean(serialized.text.trim()) ||
-                serialized.references.length > 0;
-              notifyTyping(scopeSession.id, nonEmpty);
-            }
-          }}
+          onChange={handleInputChange}
           disabled={sending}
           visible={visible}
-          onFiles={(files) => void intake(files)}
+          onFiles={handleInputFiles}
           onPasteLargeText={foldPastedText}
           onSubmit={submit}
         />
@@ -2729,7 +2765,9 @@ export const Composer = memo(function Composer({
                     }
                     onClick={() => interrupt.mutate(activeRun)}
                   >
-                    {canPause ? (
+                    {interrupt.isPending || activeRun.status === "cancelling" ? (
+                      <LoaderCircle className="animate-spin" />
+                    ) : canPause ? (
                       <Pause fill="currentColor" />
                     ) : (
                       <Square fill="currentColor" />

@@ -230,6 +230,14 @@ function groupBy<T>(items: T[], key: (item: T) => string) {
   return groups;
 }
 
+const sidebarMouseSensorOptions = { activationConstraint: { distance: { y: 10 } } };
+const sidebarTouchSensorOptions = {
+  activationConstraint: { delay: 200, tolerance: 5 },
+};
+const sidebarKeyboardSensorOptions = {
+  coordinateGetter: sortableKeyboardCoordinates,
+};
+
 export function AgentSidebar({
   overviewsByHost,
   activitiesByHost,
@@ -318,6 +326,7 @@ export function AgentSidebar({
   const { t, i18n } = useTranslation();
   const registry = useHostRegistry();
   const { onShared, onOpen, onChat, onOpenChat, onNewChat } = navigation;
+  const secretaryHost = secretaryEntry && registry.getHost(secretaryEntry.hostId);
   const onConversation = useEventCallback(navigation.onConversation);
   const [menu, setMenu] = useState<{
     anchor: MenuAnchor;
@@ -573,6 +582,7 @@ export function AgentSidebar({
           return (
             readAndIdle &&
             pinIndex === undefined &&
+            hasSidebarActivity(conversation) &&
             isConversationCleared(conversation, effectiveCleared)
           );
         })
@@ -667,7 +677,9 @@ export function AgentSidebar({
             .filter(({ canClear }) => canClear)
             .map(({ conversation }) => conversation),
           unread: agentActivity.some(
-            (item) => item.unreadSequence > (readCursors[item.id] ?? 0),
+            (item) =>
+              item.unreadSequence >
+              Math.max(readCursors[item.id] ?? 0, item.readSequence ?? 0),
           ),
           waiting: agentRuns.filter(
             (run) =>
@@ -955,13 +967,9 @@ export function AgentSidebar({
 
   const sensors = useSensors(
     // Only deliberate vertical movement should reorder this list; ignore click jitter.
-    useSensor(MouseSensor, { activationConstraint: { distance: { y: 10 } } }),
-    useSensor(TouchSensor, {
-      activationConstraint: { delay: 200, tolerance: 5 },
-    }),
-    useSensor(KeyboardSensor, {
-      coordinateGetter: sortableKeyboardCoordinates,
-    }),
+    useSensor(MouseSensor, sidebarMouseSensorOptions),
+    useSensor(TouchSensor, sidebarTouchSensorOptions),
+    useSensor(KeyboardSensor, sidebarKeyboardSensorOptions),
   );
 
   return (
@@ -1016,40 +1024,55 @@ export function AgentSidebar({
       {connectionControl}
       {onOpenAttention && secretaryEntry ? (
         <div className="sidebar-attention-wrap">
-          <button
-            type="button"
-            className="sidebar-secretary-row"
-            aria-current={attentionOpen ? "page" : undefined}
-            title={t("attentionInbox.sidebarHint")}
-            onClick={() => onOpenAttention()}
-          >
-            <AgentAvatar agent={secretaryEntry.agent} size="sm" />
-            <span className="sidebar-secretary-body">
-              <span className="sidebar-secretary-title-row">
-                <span className="sidebar-secretary-name">
-                  {secretaryEntry.agent.name}
-                </span>
-                <span className="sidebar-secretary-tag">
-                  {t("attentionInbox.sidebarLabel")}
-                </span>
-              </span>
-              <span className="sidebar-secretary-sub">
-                {secretaryEntry.domainCounts.total > 0
-                  ? t("attentionInbox.sidebarBreakdown", {
-                      agent: secretaryEntry.domainCounts.agent,
-                      automation: secretaryEntry.domainCounts.automation,
-                      works: secretaryEntry.domainCounts.works,
-                    })
-                  : t("attentionInbox.sidebarClearSub")}
-              </span>
-            </span>
-            <span
-              className="sidebar-attention-count"
-              data-zero={attentionCount === 0 ? "true" : undefined}
+          <div className="sidebar-secretary-row">
+            {secretaryHost && (
+              <HostProvider host={secretaryHost}>
+                <AgentProfileAvatar
+                  name={secretaryEntry.agent.name}
+                  onProfile={
+                    secretaryHost.capabilities.profile
+                      ? () => onOpen(toolTab("profile"), secretaryEntry.key)
+                      : undefined
+                  }
+                >
+                  <AgentAvatar agent={secretaryEntry.agent} size="sm" />
+                </AgentProfileAvatar>
+              </HostProvider>
+            )}
+            <button
+              type="button"
+              className="sidebar-secretary-chat"
+              aria-current={selected === secretaryEntry.key ? "page" : undefined}
+              title={t("attentionInbox.sidebarHint")}
+              onClick={() => onOpenAttention()}
             >
-              {attentionCount}
-            </span>
-          </button>
+              <span className="sidebar-secretary-body">
+                <span className="sidebar-secretary-title-row">
+                  <span className="sidebar-secretary-name">
+                    {secretaryEntry.agent.name}
+                  </span>
+                  <span className="sidebar-secretary-tag">
+                    {t("attentionInbox.sidebarLabel")}
+                  </span>
+                </span>
+                <span className="sidebar-secretary-sub">
+                  {secretaryEntry.domainCounts.total > 0
+                    ? t("attentionInbox.sidebarBreakdown", {
+                        agent: secretaryEntry.domainCounts.agent,
+                        automation: secretaryEntry.domainCounts.automation,
+                        works: secretaryEntry.domainCounts.works,
+                      })
+                    : t("attentionInbox.sidebarClearSub")}
+                </span>
+              </span>
+              <span
+                className="sidebar-attention-count"
+                data-zero={attentionCount === 0 ? "true" : undefined}
+              >
+                {attentionCount}
+              </span>
+            </button>
+          </div>
         </div>
       ) : (
         onOpenAttention &&
@@ -1600,7 +1623,8 @@ export function AgentSidebar({
             {deviceSections.map(({ host, rows: hostRows }) => {
               const collapsed = Boolean(collapsedDevices[host.id]);
               const deviceName = hostDisplayName(host, t);
-              const offline = host.isRemote && !host.capabilities.online;
+              const reconnecting = host.isRemote && !host.capabilities.online && host.reconnecting;
+              const offline = host.isRemote && !host.capabilities.online && !host.reconnecting;
               return (
                 <Collapsible
                   key={host.id}
@@ -1626,6 +1650,11 @@ export function AgentSidebar({
                         <span className="text-[11px] tabular-nums opacity-70">
                           {hostRows.length}
                         </span>
+                        {reconnecting && (
+                          <span className="text-[11px] opacity-70">
+                            · {t("mcp.reconnecting")}
+                          </span>
+                        )}
                         {offline && (
                           <span className="text-[11px] opacity-70">
                             · {t("hub.device.status.offline")}
@@ -1904,7 +1933,7 @@ const AgentClearedRow = memo(function AgentClearedRow({
         {...(host.capabilities.online &&
           conversationIntent(
             conversation.chatId,
-            conversation.kind === "topic" ? conversation.id : undefined,
+            conversation.id,
             host.client,
           ))}
         {...rowMenuHandlers((anchor) =>
@@ -2128,7 +2157,7 @@ const AgentActivityRow = memo(function AgentActivityRow({
         {...(host.capabilities.online &&
           conversationIntent(
             conversation.chatId,
-            conversation.kind === "topic" ? conversation.id : undefined,
+            conversation.id,
             host.client,
           ))}
         title={[
@@ -2227,6 +2256,35 @@ const stopPropagation = {
   onKeyDown: (event: React.SyntheticEvent) => event.stopPropagation(),
   onClick: (event: React.SyntheticEvent) => event.stopPropagation(),
 };
+
+function AgentProfileAvatar({
+  name,
+  onProfile,
+  children,
+}: {
+  name: string;
+  onProfile?: () => void;
+  children: ReactNode;
+}) {
+  const { t } = useTranslation();
+  if (!onProfile) return children;
+  const label = t("agents.openProfile", { name });
+  return (
+    <Button
+      variant="ghost"
+      className="agent-profile-trigger size-auto rounded-full border-0 p-0"
+      aria-label={label}
+      title={label}
+      {...stopPropagation}
+      onClick={(event) => {
+        event.stopPropagation();
+        onProfile();
+      }}
+    >
+      {children}
+    </Button>
+  );
+}
 
 const AgentRow = memo(function AgentRow({
   row,
@@ -2494,23 +2552,9 @@ const AgentRow = memo(function AgentRow({
           }, 100);
         }}
       >
-        {onProfile ? (
-          <Button
-            variant="ghost"
-            className="agent-profile-trigger size-auto rounded-full border-0 p-0"
-            aria-label={t("agents.openProfile", { name })}
-            title={t("agents.openProfile", { name })}
-            {...stopPropagation}
-            onClick={(event) => {
-              event.stopPropagation();
-              onProfile();
-            }}
-          >
-            {avatar}
-          </Button>
-        ) : (
-          avatar
-        )}
+        <AgentProfileAvatar name={name} onProfile={onProfile}>
+          {avatar}
+        </AgentProfileAvatar>
         {layout === "single" ? (
           <div className="agent-contact-content">
             {selectButton}

@@ -8,6 +8,10 @@ export interface StagedNotificationChoice {
   label: string;
 }
 
+export function isLongNotificationBody(body: string): boolean {
+  return body.length > 240 || body.split("\n", 5).length > 4;
+}
+
 export function isNotificationPayloadEditable(
   notice: ScriptNotification,
 ): boolean {

@@ -1,10 +1,35 @@
 import type {
+  Automation,
   AutomationRun,
   Issue,
   Request,
   TaskExecution,
   TaskQueueEntry,
 } from "../../api/types.gen.ts";
+
+export function notifyPolicyOf(
+  plan: Pick<Automation, "notifyPolicy" | "quiet">,
+): "always" | "actionable" | "silent" {
+  if (
+    plan.notifyPolicy === "always" ||
+    plan.notifyPolicy === "actionable" ||
+    plan.notifyPolicy === "silent"
+  ) {
+    return plan.notifyPolicy;
+  }
+  return plan.quiet ? "silent" : "always";
+}
+
+export function isSilentOutcome(run: AutomationRun, plan?: Automation) {
+  if (run.status === "failed" || run.status === "waiting_user") return false;
+  if (run.workItemIds?.length) return false;
+  if (run.status === "skipped") return true;
+  if (run.status !== "completed") return false;
+  if (run.notificationState === "quiet") return true;
+  if (run.notificationState === "active") return false;
+  // Compatibility with hosts that do not project per-run state yet.
+  return Boolean(plan && notifyPolicyOf(plan) === "silent");
+}
 
 export type AutomationTaskWorkflow = {
   taskId?: string;

@@ -461,6 +461,18 @@ function isRunStatusActive(status?: string): boolean {
   );
 }
 
+function skipsRoutineReview(
+  state: AutomationRun["notificationState"],
+  plan: Automation | undefined,
+  status: string | undefined,
+): boolean {
+  if (status !== "completed") return false;
+  if (state === "quiet" || state === "handled") return true;
+  // Older hosts do not project per-run state. Keep the conservative plan-level
+  // fallback there instead of treating a missing field as explicitly active.
+  return !state && isPlanSilent(plan);
+}
+
 interface TopicProgressState {
   conv?: Conversation;
   isActive: boolean;
@@ -583,6 +595,7 @@ export function selectUnifiedAttentionItems(params: {
     );
     for (const run of sortedRuns) {
       if (run.done || run.execution?.done) continue;
+      const pendingRunId = run.pendingNotificationRunId;
       const hasFollowUp =
         (run.replyCount ?? 0) > 0 ||
         Boolean(
@@ -599,8 +612,10 @@ export function selectUnifiedAttentionItems(params: {
       const effectiveError = hasFollowUp
         ? (run.latestError ?? "")
         : (run.error ?? "");
+      const showingFollowUp =
+        hasFollowUp && (!pendingRunId || pendingRunId === run.latestRunId);
       const effectiveSummary =
-        hasFollowUp && run.latestSummary ? run.latestSummary : run.summary;
+        showingFollowUp && run.latestSummary ? run.latestSummary : run.summary;
       const effectiveFinishedAt =
         hasFollowUp && run.latestFinishedAt
           ? run.latestFinishedAt
@@ -616,9 +631,9 @@ export function selectUnifiedAttentionItems(params: {
       );
 
       if (
-        isRunStatusActive(effectiveStatus) ||
         effectiveStatus === "skipped" ||
-        topicState.isActive
+        ((isRunStatusActive(effectiveStatus) || topicState.isActive) &&
+          (!pendingRunId || isRunStatusActive(run.status)))
       ) {
         continue;
       }
@@ -642,7 +657,7 @@ export function selectUnifiedAttentionItems(params: {
 
       // Option 1 (Conservative Topic sync):
       // - Explicitly clearing the Topic in Agents graduates its non-triage pending card.
-      // - Replying in the Topic and reading the completed latest round also graduates it.
+      // - Reading a follow-up doesn't answer the other cards in a batch.
       if (
         topicState.isCleared &&
         !hasLinkedUnaccepted &&
@@ -657,6 +672,8 @@ export function selectUnifiedAttentionItems(params: {
         hasFollowUp &&
         effectiveStatus === "completed" &&
         topicState.isRead &&
+        !pendingRunId &&
+        !effectiveError &&
         !hasLinkedUnaccepted
       ) {
         for (const wid of run.workItemIds ?? []) {
@@ -665,30 +682,54 @@ export function selectUnifiedAttentionItems(params: {
         continue;
       }
 
+      const notificationState = hasFollowUp
+        ? run.latestNotificationState
+        : run.notificationState;
+      const skipReview = skipsRoutineReview(
+        notificationState,
+        // A follow-up is a new turn, not another silent scheduled outcome.
+        hasFollowUp ? undefined : plan,
+        effectiveStatus,
+      );
       const hasUnreadFollowUpResult =
-        hasFollowUp && effectiveStatus === "completed" && !topicState.isRead;
+        hasFollowUp &&
+        effectiveStatus === "completed" &&
+        !topicState.isRead &&
+        !skipReview;
       const hasRichDeliverable =
-        !isPlanSilent(plan) &&
+        !skipReview &&
         effectiveStatus === "completed" &&
         Boolean(
           run.reportItems?.length ||
             run.pullRequests?.length ||
             run.changeSummary?.files,
         );
+      const needsAttention =
+        Boolean(pendingRunId) ||
+        isFailed ||
+        Boolean(effectiveError) ||
+        effectiveStatus === "waiting_user" ||
+        hasLinkedUnaccepted ||
+        hasRichDeliverable ||
+        hasUnreadFollowUpResult;
 
-      if (
-        !isFailed &&
-        !hasLinkedUnaccepted &&
-        !hasRichDeliverable &&
-        !hasUnreadFollowUpResult
-      ) {
-        continue;
-      }
+      if (!needsAttention) continue;
 
-      // Avoid flooding the inbox with 10 stale runs of the same automation plan
+      // Coalesce reports, never distinct decisions from different fires.
       const planKey = `${host.hostId}:${run.automationId}:${run.targetId || ""}`;
-      if (!isFailed && seenAutoPlan.has(planKey)) continue;
+      if (!isFailed && !pendingRunId && seenAutoPlan.has(planKey)) continue;
       seenAutoPlan.add(planKey);
+
+      // A board-backed fire may also appear as its own review. Keep independent
+      // deadlines and manual proposals, but don't show the same decision twice.
+      const review = issuesById.get(run.id);
+      if (
+        pendingRunId &&
+        review?.sourceKind === "automation" &&
+        resolveIssuePendingReason(review, nowMs) === "review"
+      ) {
+        coveredIssueKeys.add(`${host.hostId}:${run.id}`);
+      }
 
       const linkedIssues: Issue[] = [];
       for (const wid of run.workItemIds ?? []) {
@@ -760,7 +801,7 @@ export function selectUnifiedAttentionItems(params: {
         durationMs,
         effectiveStatus,
         followUpCount: run.replyCount || (hasFollowUp ? 1 : undefined),
-        topicUpdated: hasFollowUp,
+        topicUpdated: showingFollowUp || (hasFollowUp && Boolean(effectiveError)),
         sessionUnreadSequence: topicState.unreadSequence || undefined,
         evidence: evidence.length ? evidence : undefined,
         pullRequests: run.pullRequests,
@@ -769,7 +810,7 @@ export function selectUnifiedAttentionItems(params: {
         chatId: run.execution?.chatId,
         sessionId: run.execution?.sessionId,
         topicId: run.execution?.topic ? run.execution.sessionId : undefined,
-        runId: effectiveRunId,
+        runId: pendingRunId || effectiveRunId,
       };
 
       if (localSnooze && localSnooze > nowMs) {
@@ -892,6 +933,20 @@ export function selectUnifiedAttentionItems(params: {
 
       const reason = resolveIssuePendingReason(issue, nowMs);
       if (!reason) continue;
+      if (
+        reason === "review" &&
+        issue.sourceKind === "automation" &&
+        skipsRoutineReview(
+          issue.execution?.notificationState,
+          plansById.get(issue.automationId || ""),
+          issue.execution?.status,
+        )
+      ) {
+        // The automation's own execution record is an audit surface, not a
+        // proposal awaiting review. Explicit manual work items are separate
+        // issues and deliberately do not take this branch.
+        continue;
+      }
 
       // Option 1 (Conservative Topic sync for execution-driven review/attention work items):
       // External triage and deadline items remain strictly visible until explicitly acted on.

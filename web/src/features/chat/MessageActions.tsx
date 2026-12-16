@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { memo, type ReactNode } from "react";
 import { Bookmark, Forward, NotebookPen, Pencil, Quote, Split } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
@@ -16,7 +16,7 @@ export type MessageActionHandlers = {
   onForward?: (message: MessageQuote) => void;
 };
 
-export function MessageActions({
+export const MessageActions = memo(function MessageActions({
   message,
   sessionId,
   timestamp,
@@ -163,4 +163,4 @@ export function MessageActions({
       </div>
     </MessageFooter>
   );
-}
+});

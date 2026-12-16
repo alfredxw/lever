@@ -14,10 +14,13 @@ import type {
   Issue,
 } from "@/api/types.gen";
 import { intervalParts, isWorkweek, weekdayOrder } from "./automationSchedule";
+import { notifyPolicyOf } from "./automationAttention";
 export {
   canReopenAutomationRun,
   isAutomationRunDismissible,
   isAutomationRunDone,
+  isSilentOutcome,
+  notifyPolicyOf,
   runNeedsAttention,
 } from "./automationAttention";
 
@@ -161,16 +164,6 @@ export function eventSourceKey(source?: AutomationEventSource) {
   return source ? source.pluginId + "/" + source.contributionId : "webhook";
 }
 
-export function notifyPolicyOf(plan: Pick<Automation, "notifyPolicy" | "quiet">): NotifyPolicy {
-  if (
-    plan.notifyPolicy === "always" ||
-    plan.notifyPolicy === "actionable" ||
-    plan.notifyPolicy === "silent"
-  )
-    return plan.notifyPolicy;
-  return plan.quiet ? "silent" : "always";
-}
-
 export function deliveryModeOf(plan: Pick<Automation, "deliveryMode" | "workItem">): DeliveryMode {
   if (
     plan.deliveryMode === "deliver" ||
@@ -194,15 +187,6 @@ export function planTargets(plan: Automation): AutomationTarget[] {
       enabled: true,
     },
   ];
-}
-
-export function isSilentOutcome(run: AutomationRun, plan?: Automation) {
-  if (run.status === "failed" || run.status === "waiting_user") return false;
-  if (run.workItemIds?.length) return false;
-  if (run.status === "skipped") return true;
-  if (plan && notifyPolicyOf(plan) === "silent" && run.status === "completed")
-    return true;
-  return false;
 }
 
 export function triggerLabel(plan: Pick<Automation, "trigger">, t: TFunction) {

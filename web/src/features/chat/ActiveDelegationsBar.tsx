@@ -45,7 +45,7 @@ export function isDelegatedRunActive(status: string) {
 export function selectSessionDelegations(
   delegations: ChatDelegations | undefined,
   sessionId: string | undefined,
-  sessionRuns: Run[] | undefined,
+  sessionRuns: readonly Pick<Run, "id">[] | undefined,
 ): DelegatedRun[] {
   if (!delegations?.outgoing || !sessionId) return [];
   const runIds = new Set((sessionRuns ?? []).map((r) => r.id));

@@ -88,31 +88,34 @@ function QueuedMessagesTray({
         steerRunId: action === "send" ? activeRun?.id : undefined,
       });
     },
-    onSuccess: async (result, { run, action }) => {
+    onSuccess: (result, { run, action }) => {
       if (action === "send") {
-        await Promise.all([
-          host.client.invalidateQueries({ queryKey: ["chat", run.chatId] }),
-          host.client.invalidateQueries({
-            queryKey: ["session", run.sessionId],
-          }),
-          host.client.invalidateQueries({ queryKey: ["overview"] }),
-        ]);
+        void host.client.invalidateQueries({ queryKey: ["chat", run.chatId] });
+        void host.client.invalidateQueries({
+          queryKey: ["session", run.sessionId],
+        });
+        void host.client.invalidateQueries({ queryKey: ["overview"] });
         onSteer?.(run);
       } else if (action === "topic_with_reference") {
         const created = result as Run;
-        await Promise.all([
-          host.client.invalidateQueries({ queryKey: ["chat", created.chatId] }),
-          host.client.invalidateQueries({
-            queryKey: ["session", run.sessionId],
-          }),
-          host.client.invalidateQueries({
-            queryKey: ["session", created.sessionId],
-          }),
-          host.client.invalidateQueries({ queryKey: ["overview"] }),
-        ]);
+        void host.client.invalidateQueries({ queryKey: ["chat", created.chatId] });
+        void host.client.invalidateQueries({
+          queryKey: ["session", run.sessionId],
+        });
+        void host.client.invalidateQueries({
+          queryKey: ["session", created.sessionId],
+        });
+        void host.client.invalidateQueries({ queryKey: ["overview"] });
         onTopicCreated?.(created);
       } else {
-        void host.client.invalidateQueries();
+        void host.client.invalidateQueries({ queryKey: ["chat", run.chatId] });
+        void host.client.invalidateQueries({
+          queryKey: ["agent-topics", run.agentId],
+        });
+        void host.client.invalidateQueries({
+          queryKey: ["session", run.sessionId],
+        });
+        void host.client.invalidateQueries({ queryKey: ["overview"] });
       }
     },
     onError: (error) => toast.error(error.message),

@@ -272,9 +272,8 @@ export function extractLiveTurnContext(params: {
   }
 
   const latestReply = extractRunMarkdown(targetRun);
-  const notifications = targetRun?.notifications?.length
-    ? [...targetRun.notifications]
-    : [];
+  // Receipts remain visible in chat history, not among pending choices.
+  const notifications = targetRun?.notifications?.filter((n) => !n.acted) ?? [];
 
   let taskPrompt = targetRun?.input?.trim() || "";
   if (!taskPrompt && !baseRun) {

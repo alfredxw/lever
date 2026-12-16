@@ -1,19 +1,22 @@
 import { type RefObject, useLayoutEffect, useState } from "react";
 
-/** Files and Notes switch their directory and document into the same space below this width. */
-export function useCompactPanel(panel: RefObject<HTMLElement | null>, maxWidth = 520) {
+export function useCompactPanel(
+  panel: RefObject<HTMLElement | null>,
+  maxSize = 520,
+  dimension: "width" | "height" = "width",
+) {
   const [compact, setCompact] = useState(false);
   useLayoutEffect(() => {
     const element = panel.current;
     if (!element) return;
     const measure = () => {
-      const { width } = element.getBoundingClientRect();
-      if (width > 0) setCompact(width <= maxWidth);
+      const size = element.getBoundingClientRect()[dimension];
+      if (size > 0) setCompact(size <= maxSize);
     };
     measure();
     const observer = new ResizeObserver(measure);
     observer.observe(element);
     return () => observer.disconnect();
-  }, [panel, maxWidth]);
+  }, [panel, maxSize, dimension]);
   return compact;
 }

@@ -781,9 +781,7 @@ const RecentConversationRow = memo(function RecentConversationRow({
           target.kind === "conversation" &&
           conversationIntent(
             target.conversation.chatId,
-            target.conversation.kind === "topic"
-              ? target.conversation.id
-              : undefined,
+            target.conversation.id,
             host.client,
           ))}
         onClick={() => onOpen(target)}

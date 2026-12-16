@@ -66,6 +66,10 @@ import { useProviders } from "@/features/runtime/queries";
 import { useFeishuChannel } from "@/features/plugins/channelQuery";
 import { usePreferences } from "@/features/settings/Preferences";
 import { Composer, type TopicLauncherToggle } from "./Composer";
+import {
+  ComposerDockBackdrop,
+  ComposerDockSlot,
+} from "./ComposerDockSlot";
 import { isSettledHistoryStatus } from "./composerActions";
 import type { OpenChatFile } from "./ChatResponse";
 import { ComparisonMessage } from "./ComparisonMessage";
@@ -129,8 +133,9 @@ import {
   prefetchTopic,
   sessionQuery,
   useAgentChatsOverview,
-  useAgentLiveRuns,
+  useAgentLiveRunsMeta,
   useChatActivity,
+  type LiveRunMeta,
 } from "./queries";
 import type { OpenRun } from "./DelegatedTasks";
 import {
@@ -207,6 +212,7 @@ type ChatProps = {
   onPinTopic: (id: string, pinned: boolean) => void;
   readCursors?: Record<string, number>;
   clearedCursors?: Record<string, number>;
+  watchedSessionIds?: ReadonlySet<string>;
   openChatTabIds?: ReadonlySet<string>;
   onOpenChat?: (chatId: string, agentId: string, title: string) => void;
   onClearTopic?: (sessionId: string, unreadSequence: number, title: string) => void;
@@ -223,7 +229,9 @@ type ChatProps = {
 };
 
 const timelineKey = (entry: TimelineEntry) => entry.comparisonId || entry.runId;
+const emptyAgents: Agent[] = [];
 const emptyRuns: Run[] = [];
+const emptyLiveRunMeta: LiveRunMeta[] = [];
 const emptyRequests: Request[] = [];
 const emptyRequestIds: ReadonlySet<string> = new Set();
 const emptyTabIds: ReadonlySet<string> = new Set();
@@ -244,11 +252,11 @@ function isLiveChatEntry(entry: ActiveChatSummary["entry"]) {
 export const Chat = memo(function Chat(props: ChatProps) {
   const historyId = props.standalone
     ? props.chatId
-    : props.chatMode === "all"
-      ? `all:${props.agent.id}`
-      : props.chatMode === "draft"
-        ? `draft:${props.agent.id}`
-        : props.chatId || `all:${props.agent.id}`;
+    : props.chatMode === "draft"
+      ? `draft:${props.agent.id}`
+      : props.chatMode === "chat"
+        ? props.chatId || `all:${props.agent.id}`
+        : `all:${props.agent.id}`;
   return (
     <MessageScrollerProvider
       key={historyId}
@@ -303,6 +311,7 @@ function ChatContent(props: ChatProps) {
     onPinTopic,
     readCursors = emptyCursors,
     clearedCursors,
+    watchedSessionIds,
     openChatTabIds = emptyTabIds,
     onOpenChat,
     onClearTopic,
@@ -402,18 +411,66 @@ function ChatContent(props: ChatProps) {
       ? saved?.anchor
       : undefined;
   });
+  const { data: agentOverview } = useAgentChatsOverview(agent.id, enabled);
+  const aggregateUnsupported = unsupportedAgentId === agent.id;
+  const hasAnyAgentSessions = useMemo(
+    () =>
+      (agentOverview?.conversations ?? []).some(
+        (conv) =>
+          !conv.backgroundOnly &&
+          (conv.kind === "topic" || conv.kind === "main"),
+      ),
+    [agentOverview?.conversations],
+  );
+  const canAggregate =
+    !standalone && hasAnyAgentSessions && !aggregateUnsupported;
+  const wantAggregate =
+    !draftActive &&
+    canAggregate &&
+    (effectiveMode ? effectiveMode === "all" : true);
+  const agentTopicsView = useInfiniteQuery({
+    ...agentTopicsQuery(agent.id, anchor),
+    enabled: enabled && wantAggregate,
+    subscribed: enabled && wantAggregate,
+    retry: (failureCount, error) =>
+      !(error instanceof APIError && error.status === 404) &&
+      failureCount < 3,
+  });
+  const isAggregate404 =
+    agentTopicsView.error instanceof APIError &&
+    agentTopicsView.error.status === 404;
+  useEffect(() => {
+    if (isAggregate404) setUnsupportedAgentId(agent.id);
+  }, [isAggregate404, agent.id]);
+  const aggregateAll = wantAggregate && !isAggregate404;
+  const needSingleChatData = hasChat && !aggregateAll && !inlineTopic;
   const view = useInfiniteQuery({
     ...chatQuery(chatId, anchor),
-    enabled: enabled && hasChat,
-    subscribed: enabled && hasChat,
+    enabled: enabled && needSingleChatData,
+    subscribed: enabled && needSingleChatData,
   });
   const { data: delegations } = useQuery({
     ...chatDelegationsQuery(chatId),
-    enabled: enabled && hasChat,
-    subscribed: enabled && hasChat,
+    enabled: enabled && needSingleChatData,
+    subscribed: enabled && needSingleChatData,
   });
-  const { data: overview } = useChatActivity(chatId, enabled);
-  const { data: agentOverview } = useAgentChatsOverview(agent.id, enabled);
+  const { data: overview } = useChatActivity(
+    chatId,
+    enabled && !aggregateAll && !inlineTopic,
+  );
+  const { data: agentLiveRunsMeta } = useAgentLiveRunsMeta(
+    agent.id,
+    enabled && aggregateAll,
+  );
+  const agents =
+    (aggregateAll || inlineTopic ? agentOverview?.agents : overview?.agents) ??
+    agentOverview?.agents ??
+    overview?.agents ??
+    emptyAgents;
+  const hasOverview =
+    aggregateAll || Boolean(inlineTopic)
+      ? Boolean(agentOverview)
+      : Boolean(overview);
   const draftActivity = useComposerDraftActivity(enabled);
   const scroller = useMessageScroller();
   const chatViewData = useMemo(() => {
@@ -538,41 +595,6 @@ function ChatContent(props: ChatProps) {
       t,
     ],
   );
-  const aggregateUnsupported = unsupportedAgentId === agent.id;
-  const hasAnyAgentSessions = useMemo(
-    () =>
-      (agentOverview?.conversations ?? []).some(
-        (conv) =>
-          !conv.backgroundOnly &&
-          (conv.kind === "topic" || conv.kind === "main"),
-      ),
-    [agentOverview?.conversations],
-  );
-  const canAggregate =
-    !standalone && hasAnyAgentSessions && !aggregateUnsupported;
-  const wantAggregate =
-    !draftActive &&
-    canAggregate &&
-    (effectiveMode ? effectiveMode === "all" : true);
-  const agentTopicsView = useInfiniteQuery({
-    ...agentTopicsQuery(agent.id, anchor),
-    enabled: enabled && wantAggregate,
-    subscribed: enabled && wantAggregate,
-    retry: (failureCount, error) =>
-      !(error instanceof APIError && error.status === 404) &&
-      failureCount < 3,
-  });
-  const isAggregate404 =
-    agentTopicsView.error instanceof APIError &&
-    agentTopicsView.error.status === 404;
-  useEffect(() => {
-    if (isAggregate404) setUnsupportedAgentId(agent.id);
-  }, [isAggregate404, agent.id]);
-  const aggregateAll = wantAggregate && !isAggregate404;
-  const { data: agentLiveRuns } = useAgentLiveRuns(
-    agent.id,
-    enabled && aggregateAll,
-  );
   const temporaryChatId = useMemo(() => {
     if (
       standalone ||
@@ -604,18 +626,6 @@ function ChatContent(props: ChatProps) {
         : chatId,
     [agent.id, agentOverview?.chats, aggregateAll, chatId, inlineTopic],
   );
-  const usingAlternateSendChat =
-    !draftActive && Boolean(sendChatId) && sendChatId !== chatId;
-  const targetChatView = useInfiniteQuery({
-    ...chatQuery(sendChatId),
-    enabled: enabled && usingAlternateSendChat,
-    subscribed: enabled && usingAlternateSendChat,
-  });
-  const { data: targetDelegations } = useQuery({
-    ...chatDelegationsQuery(sendChatId),
-    enabled: enabled && usingAlternateSendChat,
-    subscribed: enabled && usingAlternateSendChat,
-  });
   const agentTopicsData = useMemo(() => {
     if (!aggregateAll) return undefined;
     const pages = [...(agentTopicsView.data?.pages ?? [])].reverse();
@@ -637,11 +647,25 @@ function ChatContent(props: ChatProps) {
       }
     }
     const mergedDelegations: ChatDelegations = { outgoing, sources };
+    const sessions = new Map<string, Session>();
+    for (const page of pages) {
+      for (const s of page.sessions) {
+        const cardChat = s.kind === "main" ? chatsById.get(s.chatId) : undefined;
+        sessions.set(
+          s.id,
+          cardChat
+            ? {
+                ...s,
+                title: s.title || displayChatTitle(cardChat, t),
+                taskId: s.taskId || cardChat.taskId,
+              }
+            : s,
+        );
+      }
+    }
     return {
       entries: pages.flatMap((page) => page.entries),
-      sessions: new Map(
-        pages.flatMap((page) => page.sessions.map((s) => [s.id, s])),
-      ),
+      sessions,
       runs: new Map(
         pages.flatMap((page) => page.runs.map((run) => [run.id, run])),
       ),
@@ -656,7 +680,7 @@ function ChatContent(props: ChatProps) {
       delegations: mergedDelegations,
       chatsById,
     };
-  }, [aggregateAll, agentTopicsView.data?.pages, agentOverview?.chats]);
+  }, [aggregateAll, agentTopicsView.data?.pages, agentOverview?.chats, t]);
   const activeView = aggregateAll ? agentTopicsView : view;
   const activeLatestPage = aggregateAll
     ? agentTopicsView.data?.pages[0]
@@ -678,27 +702,33 @@ function ChatContent(props: ChatProps) {
     () => new Map(overview?.runs.map((run) => [run.id, run])),
     [overview?.runs],
   );
-  const activeLiveRunsList = aggregateAll
-    ? (agentLiveRuns ?? overview?.runs ?? emptyRuns)
+  const activeLiveRunsMetaList = aggregateAll
+    ? (agentLiveRunsMeta ?? emptyLiveRunMeta)
     : (overview?.runs ?? emptyRuns);
   const activeRunsBySession = useMemo(() => {
     const map = new Map<string, Run[]>();
-    for (const run of activeLiveRunsList) {
-      const list = map.get(run.sessionId);
-      if (list) list.push(run);
-      else map.set(run.sessionId, [run]);
+    if (!aggregateAll) {
+      for (const run of overview?.runs ?? emptyRuns) {
+        const list = map.get(run.sessionId);
+        if (list) list.push(run);
+        else map.set(run.sessionId, [run]);
+      }
     }
     return map;
-  }, [activeLiveRunsList]);
+  }, [aggregateAll, overview?.runs]);
+  const liveSessionIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const run of activeLiveRunsMetaList) {
+      set.add(run.sessionId);
+    }
+    return set;
+  }, [activeLiveRunsMetaList]);
   const activeRequestsList = aggregateAll
     ? (agentOverview?.requests ?? overview?.requests ?? emptyRequests)
     : (overview?.requests ?? emptyRequests);
   const liveRuns = useMemo(
-    () =>
-      aggregateAll
-        ? new Map(activeLiveRunsList.map((run) => [run.id, run]))
-        : chatLiveRuns,
-    [aggregateAll, activeLiveRunsList, chatLiveRuns],
+    () => (aggregateAll ? undefined : chatLiveRuns),
+    [aggregateAll, chatLiveRuns],
   );
   const selectAggregate = useCallback(() => {
     setMode("all");
@@ -797,7 +827,7 @@ function ChatContent(props: ChatProps) {
     forkFromRun.mutate({ sessionId, runId });
   });
   const main = latestPage?.sessions.find((session) => session.kind === "main");
-  const linkedNotes = useLinkedNotes(main?.id, enabled);
+  const linkedNotes = useLinkedNotes(main?.id, enabled && !aggregateAll);
   const mainWatches = useSessionWatches(
     main?.id ?? "",
     enabled && !aggregateAll && !inlineTopic,
@@ -840,8 +870,10 @@ function ChatContent(props: ChatProps) {
     const convById = new Map(
       (agentOverview?.conversations ?? []).map((conv) => [conv.id, conv]),
     );
-    const liveRunsBySession = new Map<string, Run[]>();
-    for (const run of activeLiveRunsList) {
+    const liveRunsBySession = new Map<string, LiveRunMeta[]>();
+    const liveMetaById = new Map<string, LiveRunMeta>();
+    for (const run of activeLiveRunsMetaList) {
+      liveMetaById.set(run.id, run);
       const list = liveRunsBySession.get(run.sessionId);
       if (list) list.push(run);
       else liveRunsBySession.set(run.sessionId, [run]);
@@ -856,10 +888,10 @@ function ChatContent(props: ChatProps) {
 
     type Prepared = {
       session: Session;
-      root: Run;
-      latest: Run;
+      root: LiveRunMeta;
+      latest: LiveRunMeta;
       title: string;
-      sessionRuns: Run[];
+      sessionRuns: LiveRunMeta[];
       pinned: boolean;
       sourceGroup: ChatSourceGroup;
       sourceChat?: ChatRecord;
@@ -880,12 +912,12 @@ function ChatContent(props: ChatProps) {
       ) {
         continue;
       }
-      const root = liveRuns.get(entry.runId) ?? runs.get(entry.runId);
+      const root = liveMetaById.get(entry.runId) ?? runs.get(entry.runId);
       const session = sessions.get(entry.sessionId);
       if (!root || !session) continue;
-      const sessionLive = liveRunsBySession.get(session.id) ?? emptyRuns;
+      const sessionLive = liveRunsBySession.get(session.id) ?? emptyLiveRunMeta;
       const previewList = topicPreviews.get(session.id) ?? emptyRuns;
-      const bySeq = new Map<number, Run>();
+      const bySeq = new Map<number, LiveRunMeta>();
       if (!root.superseded) bySeq.set(root.sequence, root);
       for (const r of previewList) bySeq.set(r.sequence, r);
       for (const r of sessionLive) bySeq.set(r.sequence, r);
@@ -908,6 +940,8 @@ function ChatContent(props: ChatProps) {
           chatId: session.chatId,
           kind: session.kind,
         }),
+        hasActiveWatch: Boolean(watchedSessionIds?.has(session.id)),
+        delegationSettings: agentOverview?.delegationSettings,
         readCursors,
         clearedCursors,
       });
@@ -1066,9 +1100,10 @@ function ChatContent(props: ChatProps) {
     };
   }, [
     activeDelegations,
-    activeLiveRunsList,
+    activeLiveRunsMetaList,
     activeRequestsList,
     agentOverview?.conversations,
+    agentOverview?.delegationSettings,
     aggregateAll,
     chatId,
     chatMeta,
@@ -1076,7 +1111,6 @@ function ChatContent(props: ChatProps) {
     clearedCursors,
     draftActivity,
     entries,
-    liveRuns,
     notesBySession,
     pinnedTopicIds,
     readCursors,
@@ -1085,8 +1119,10 @@ function ChatContent(props: ChatProps) {
     t,
     topicFacets,
     topicPreviews,
+    watchedSessionIds,
   ]);
   const facetsActive = hasActiveTopicFacets(topicFacets);
+  const foldClearedCards = topicFilter === "all" && foldCleared;
   const visibleEntries = useMemo(() => {
     if (topicFilter === "all" && !facetsActive) return entries;
     return entries.filter((entry) => {
@@ -1234,49 +1270,12 @@ function ChatContent(props: ChatProps) {
     effectiveReadCursor,
     onRead,
   ]);
-  const targetLatestPage = usingAlternateSendChat
-    ? targetChatView.data?.pages[0]
-    : undefined;
-  const composerMain = usingAlternateSendChat
-    ? targetLatestPage?.sessions.find((session) => session.kind === "main")
-    : main;
-  const composerDelegations = usingAlternateSendChat
-    ? targetDelegations
-    : delegations;
-  const composerLiveRunsList = useMemo(
-    () =>
-      usingAlternateSendChat
-        ? (agentLiveRuns?.filter((run) => run.chatId === sendChatId) ??
-          emptyRuns)
-        : (overview?.runs ?? emptyRuns),
-    [usingAlternateSendChat, agentLiveRuns, sendChatId, overview?.runs],
-  );
-  const composerMainRuns = useMemo(() => {
-    if (!usingAlternateSendChat) return mainRuns;
-    const pages = [...(targetChatView.data?.pages ?? [])].reverse();
-    const runMap = new Map(
-      pages.flatMap((page) => page.runs.map((run) => [run.id, run])),
-    );
-    const liveMap = new Map(composerLiveRunsList.map((run) => [run.id, run]));
-    return pages
-      .flatMap((page) => page.entries)
-      .filter((entry) => entry.kind === "main")
-      .map((entry) => liveMap.get(entry.runId) ?? runMap.get(entry.runId))
-      .filter((run): run is Run => !!run);
-  }, [
-    usingAlternateSendChat,
-    mainRuns,
-    targetChatView.data?.pages,
-    composerLiveRunsList,
-  ]);
   const composerHasActiveMainDelegations = useMemo(
     () =>
-      selectSessionDelegations(
-        composerDelegations,
-        composerMain?.id,
-        composerMainRuns,
-      ).some((d) => isDelegatedRunActive(d.status)),
-    [composerDelegations, composerMain?.id, composerMainRuns],
+      selectSessionDelegations(delegations, main?.id, mainRuns).some((d) =>
+        isDelegatedRunActive(d.status),
+      ),
+    [delegations, main?.id, mainRuns],
   );
   const requestsByRun = useMemo(() => {
     const map = new Map<string, Request[]>();
@@ -1315,23 +1314,6 @@ function ChatContent(props: ChatProps) {
     () => selectSessionQuestions(overview?.requests, main?.id, mainRuns),
     [overview?.requests, main?.id, mainRuns],
   );
-  const composerMainQuestions = useMemo(
-    () =>
-      usingAlternateSendChat
-        ? selectSessionQuestions(
-            overview?.requests,
-            composerMain?.id,
-            composerMainRuns,
-          )
-        : mainQuestions,
-    [
-      usingAlternateSendChat,
-      overview?.requests,
-      composerMain?.id,
-      composerMainRuns,
-      mainQuestions,
-    ],
-  );
   const dockedMainQuestionIds = useMemo(
     () =>
       inlineTopic
@@ -1357,7 +1339,7 @@ function ChatContent(props: ChatProps) {
           if (count > 0) out.push({ entryId: comparison.id, count });
           continue;
         }
-        const run = liveRuns.get(entry.runId) ?? runs.get(entry.runId);
+        const run = liveRuns?.get(entry.runId) ?? runs.get(entry.runId);
         if (!run) continue;
         if (entry.kind === "topic" || (aggregateAll && entry.kind === "main")) {
           const count = countLocalTopicCardMatches(
@@ -1414,18 +1396,6 @@ function ChatContent(props: ChatProps) {
     );
     return items?.length ? items : emptyRuns;
   }, [overview?.runs, main?.id]);
-  const composerQueuedRuns = useMemo(() => {
-    if (!usingAlternateSendChat) return queuedRuns;
-    const items = composerLiveRunsList.filter(
-      (r) => r.sessionId === composerMain?.id && r.status === "queued",
-    );
-    return items.length ? items : emptyRuns;
-  }, [
-    usingAlternateSendChat,
-    queuedRuns,
-    composerLiveRunsList,
-    composerMain?.id,
-  ]);
   useEffect(() => {
     if (find.open || externalReveal || returnToTopic) {
       if (topicFilter !== "all") setTopicFilter("all");
@@ -1595,6 +1565,11 @@ function ChatContent(props: ChatProps) {
     runs: mainRuns,
     view,
   });
+  const revealTopicInScope =
+    !revealTopic ||
+    aggregateAll ||
+    agentOverview?.conversations.find((c) => c.id === revealTopic)?.chatId ===
+      chatId;
   useRevealEntry(
     panel,
     revealComparison ||
@@ -1605,7 +1580,10 @@ function ChatContent(props: ChatProps) {
             entry.sessionId === topicToReveal ||
             entry.sourceTopicId === topicToReveal,
         )?.runId),
-    enabled && !draftActive && !!overview && (externalReveal || !!returnToTopic),
+    enabled &&
+      !draftActive &&
+      hasOverview &&
+      ((externalReveal && revealTopicInScope) || !!returnToTopic),
     activeView,
     externalReveal ? onRevealed : onReturned,
     externalReveal ? (visible ? focusRevealedEntry : false) : "expand",
@@ -1627,9 +1605,9 @@ function ChatContent(props: ChatProps) {
     () => findLatestChangeRunId(mainRuns),
     [mainRuns],
   );
-  if (!overview) {
-    return view.error ? (
-      <ErrorNotice error={view.error} retry={() => void view.refetch()} />
+  if (!hasOverview) {
+    return activeView.error ? (
+      <ErrorNotice error={activeView.error} retry={() => void activeView.refetch()} />
     ) : (
       <Loading />
     );
@@ -1663,59 +1641,56 @@ function ChatContent(props: ChatProps) {
           <NewChat
             visible={visible}
             agent={agent}
-            agents={overview.agents}
+            agents={agents}
             onSent={(createdChatId) => onDraftSent?.(createdChatId)}
           />
         </div>
       </div>
     );
   }
-  if (!chatMeta)
-    return view.error ? (
-      <ErrorNotice error={view.error} retry={() => void view.refetch()} />
+  const effectiveChatMeta =
+    chatMeta ??
+    (aggregateAll || inlineTopic
+      ? (chatsById.get(chatId) ?? agentOverview?.chats[0])
+      : undefined);
+  if (!effectiveChatMeta)
+    return activeView.error ? (
+      <ErrorNotice error={activeView.error} retry={() => void activeView.refetch()} />
     ) : (
       <Loading />
     );
-  const { taskId } = chatMeta;
+  const { taskId } = effectiveChatMeta;
   const source = delegations?.source;
-  const sender = overview.agents.find((item) => item.id === source?.agentId);
-  const activeRun = overview.runs.find(
+  const sender = agents.find((item) => item.id === source?.agentId);
+  const activeRun = (overview?.runs ?? emptyRuns).find(
     (r) => r.sessionId === main?.id && active(r.status),
   );
   const latestMainRun = mainRuns.at(-1);
-  const composerActiveRun = usingAlternateSendChat
-    ? composerLiveRunsList.find(
-        (r) => r.sessionId === composerMain?.id && active(r.status),
-      )
-    : activeRun;
-  const latestComposerMainRun = composerMainRuns.at(-1);
-  const pausedComposerMainRun = composerLiveRunsList.find(
-    (run) => run.sessionId === composerMain?.id && run.status === "paused",
+  const pausedMainRun = (overview?.runs ?? emptyRuns).find(
+    (run) => run.sessionId === main?.id && run.status === "paused",
   );
-  const resumableComposerMainRun =
-    pausedComposerMainRun ??
-    (!composerActiveRun &&
-    latestComposerMainRun &&
-    canContinueRun(latestComposerMainRun, composerMain)
-      ? latestComposerMainRun
+  const resumableMainRun =
+    pausedMainRun ??
+    (!activeRun && latestMainRun && canContinueRun(latestMainRun, main)
+      ? latestMainRun
       : undefined);
   const currentChatSummary = activeChats.find(
     (item) => item.entry.chat.id === chatId,
   );
-  const currentChatTitle = displayChatTitle(chatMeta, t);
-  const currentChatBadge = classifyChatSource(chatMeta).badge;
+  const currentChatTitle = displayChatTitle(effectiveChatMeta, t);
+  const currentChatBadge = classifyChatSource(effectiveChatMeta).badge;
   const mainConv = main
     ? agentOverview?.conversations.find((c) => c.id === main.id)
     : undefined;
   const mainSessionPinned = Boolean(
     main && (pinnedTopicIds.has(main.id) || (mainConv?.pinnedAt ?? 0) > 0),
   );
-  const sendChatMeta = usingAlternateSendChat
-    ? (targetLatestPage?.chat ??
-      agentOverview?.chats.find((c) => c.id === sendChatId) ??
-      chatsById.get(sendChatId) ??
-      chatMeta)
-    : chatMeta;
+  const sendChatMeta =
+    sendChatId && sendChatId !== chatId
+      ? (agentOverview?.chats.find((c) => c.id === sendChatId) ??
+        chatsById.get(sendChatId) ??
+        effectiveChatMeta)
+      : effectiveChatMeta;
   const composerReadOnlyBot = !aggregateAll && sendChatMeta.channel === "feishu";
   const aggregateDraftAgentId =
     aggregateAll && (!sendChatId || sendChatMeta.channel === "feishu")
@@ -1725,23 +1700,21 @@ function ChatContent(props: ChatProps) {
     inlineTopic && writingNewTopic && !composerReadOnlyBot,
   );
   const composerHasHistory =
-    Boolean(composerMain) &&
-    (composerMainRuns.some((run) => isSettledHistoryStatus(run.status)) ||
-      Boolean(
-        usingAlternateSendChat ? targetChatView.hasNextPage : view.hasNextPage,
-      ));
+    Boolean(main) &&
+    (mainRuns.some((run) => isSettledHistoryStatus(run.status)) ||
+      Boolean(view.hasNextPage));
   const launcherComposerProps = launchingNewTopic
     ? {
         agentId: agent.id,
-        agents: overview.agents,
+        agents,
         chatId: sendChatId,
         topicLauncher,
         newTopicToggle: activeNewTopicToggle,
-        session: composerMain,
+        session: main,
         profile: agent.profile,
-        activeRun: composerActiveRun,
-        resumableRun: resumableComposerMainRun,
-        queuedRuns: composerQueuedRuns,
+        activeRun,
+        resumableRun: resumableMainRun,
+        queuedRuns,
         hasActiveDelegations: composerHasActiveMainDelegations,
         hasHistory: composerHasHistory,
         archived: agent.archived,
@@ -1793,7 +1766,7 @@ function ChatContent(props: ChatProps) {
         handleToggleNewTopic();
       }}
     >
-      {!aggregateAll && chatMeta.localOnly && (
+      {!aggregateAll && effectiveChatMeta.localOnly && (
         <span className="self-start px-3 text-xs text-muted-foreground">
           仅本机可见
         </span>
@@ -1834,7 +1807,7 @@ function ChatContent(props: ChatProps) {
                 currentChatId={chatId}
                 currentChatTitle={currentChatTitle}
                 currentChatBadge={currentChatBadge}
-                currentChatLocalOnly={Boolean(chatMeta.localOnly)}
+                currentChatLocalOnly={Boolean(effectiveChatMeta.localOnly)}
                 currentChatRunning={Boolean(currentChatSummary?.runningCount)}
                 currentChatWaiting={Boolean(
                   (currentChatSummary?.waitingCount ?? 0) > 0 ||
@@ -1987,7 +1960,7 @@ function ChatContent(props: ChatProps) {
                       const tailEntry = visibleEntries.at(-1);
                       if (!tailEntry) return "";
                       const tailRun =
-                        liveRuns.get(tailEntry.runId) ??
+                        liveRuns?.get(tailEntry.runId) ??
                         runs.get(tailEntry.runId);
                       return tailRun
                         ? `${tailRun.id}:${tailRun.status}:${tailRun.finishedAt ?? ""}:${tailRun.items.length}:${tailRun.items.at(-1)?.status ?? ""}:${tailRun.items.at(-1)?.text.length ?? 0}`
@@ -2002,10 +1975,11 @@ function ChatContent(props: ChatProps) {
                       if (isCard) {
                         return estimateTopicCardHeight(
                           topicPreviews.get(entry.sessionId)?.length ?? 0,
+                          foldClearedCards && !!topicSummaries.get(entry.sessionId)?.cleared,
                         );
                       }
                       return estimateRunHeight(
-                        liveRuns.get(entry.runId) ?? runs.get(entry.runId),
+                        liveRuns?.get(entry.runId) ?? runs.get(entry.runId),
                       );
                     }}
                     className="chat-history"
@@ -2130,8 +2104,8 @@ function ChatContent(props: ChatProps) {
                       key={comparison.id}
                       comparison={comparison}
                       enabled={enabled}
-                      agents={overview.agents}
-                      requests={overview.requests}
+                      agents={agents}
+                      requests={activeRequestsList}
                       archived={agent.archived}
                       onOpenTopic={onOpenComparisonTopic}
                       onOpenFile={onOpenFile}
@@ -2140,43 +2114,36 @@ function ChatContent(props: ChatProps) {
                     />
                   );
                 }
-                const run = liveRuns.get(entry.runId) ?? runs.get(entry.runId);
+                const run = liveRuns?.get(entry.runId) ?? runs.get(entry.runId);
                 const session = sessions.get(entry.sessionId);
                 if (!run || !session) return null;
                 const isCard =
                   entry.kind === "topic" ||
                   (aggregateAll && entry.kind === "main");
-                const isMainCard = aggregateAll && entry.kind === "main";
-                const cardChat = isMainCard
-                  ? chatsById.get(session.chatId)
-                  : undefined;
-                const cardSession =
-                  isMainCard && cardChat
-                    ? {
-                        ...session,
-                        title: session.title || displayChatTitle(cardChat, t),
-                        taskId: session.taskId || cardChat.taskId,
-                      }
-                    : session;
                 const topicDelegationSource = isCard
                   ? activeDelegations?.sources?.[session.id]
                   : undefined;
                 const topicDelegationSenderName =
                   topicDelegationSource && !topicDelegationSource.deviceId
-                    ? (overview.agents.find(
+                    ? (agents.find(
                         (item) => item.id === topicDelegationSource.agentId,
                       )?.name ?? topicDelegationSource.agentName)
                     : topicDelegationSource?.agentName;
                 return isCard ? (
                   <Topic
                     key={entry.runId}
-                    session={cardSession}
+                    session={session}
                     root={run}
                     agent={agent}
-                    agents={overview.agents}
+                    agents={agents}
                     defaultModel={agent.profile.model}
                     activeRuns={
-                      activeRunsBySession.get(session.id) ?? emptyRuns
+                      aggregateAll
+                        ? emptyRuns
+                        : (activeRunsBySession.get(session.id) ?? emptyRuns)
+                    }
+                    hasLiveRun={
+                      aggregateAll ? liveSessionIds.has(session.id) : false
                     }
                     replyCount={entry.replyCount}
                     previewRuns={topicPreviews.get(session.id)}
@@ -2185,7 +2152,7 @@ function ChatContent(props: ChatProps) {
                     selected={openTopics.includes(session.id)}
                     pinned={pinnedTopicIds.has(session.id)}
                     revealed={pulsedTopicId === session.id}
-                    foldedCleared={topicFilter === "all" && foldCleared}
+                    foldedCleared={foldClearedCards}
                     summary={topicSummaries.get(session.id)}
                     delegationSource={topicDelegationSource}
                     delegationSenderName={topicDelegationSenderName}
@@ -2212,7 +2179,7 @@ function ChatContent(props: ChatProps) {
                     agent={agent}
                     session={session}
                     onOpenFile={onOpenFile}
-                    agents={overview.agents}
+                    agents={agents}
                     delegatedRuns={delegations?.outgoing[run.id]}
                     onOpenRun={onOpenRun}
                     onOpenAgent={onOpenAgent}
@@ -2258,18 +2225,20 @@ function ChatContent(props: ChatProps) {
           </>
         )}
       </div>
+      {!inlineTopic && <ComposerDockBackdrop />}
       {composerReadOnlyBot ? (
         <div
           ref={composerDockRef}
           className="chat-composer-wrap composer-dock-floating"
         >
+          <ComposerDockSlot />
           <ActiveDelegationsBar
             chatId={chatId}
             sessionId={main?.id}
             delegations={delegations}
             sessionRuns={mainRuns}
-            agents={overview.agents}
-            requests={overview.requests}
+            agents={agents}
+            requests={activeRequestsList}
             onOpenRun={onOpenRun}
           />
           {!inlineTopic && (
@@ -2319,32 +2288,37 @@ function ChatContent(props: ChatProps) {
           ref={composerDockRef}
           className="chat-composer-wrap composer-dock-floating"
         >
-          <ActiveDelegationsBar
-            chatId={sendChatId}
-            sessionId={composerMain?.id}
-            delegations={composerDelegations}
-            sessionRuns={composerMainRuns}
-            agents={overview.agents}
-            requests={overview.requests}
-            onOpenRun={onOpenRun}
-          />
-          <PendingQuestionPanel
-            requests={composerMainQuestions}
-            runs={composerMainRuns}
-            visible={enabled}
-          />
+          <ComposerDockSlot />
+          {!aggregateAll && (
+            <>
+              <ActiveDelegationsBar
+                chatId={sendChatId}
+                sessionId={main?.id}
+                delegations={delegations}
+                sessionRuns={mainRuns}
+                agents={agents}
+                requests={activeRequestsList}
+                onOpenRun={onOpenRun}
+              />
+              <PendingQuestionPanel
+                requests={mainQuestions}
+                runs={mainRuns}
+                visible={enabled}
+              />
+            </>
+          )}
           <Composer
             agentId={agent.id}
-            agents={overview.agents}
+            agents={agents}
             chatId={aggregateDraftAgentId ? "" : sendChatId}
             draftAgentId={aggregateDraftAgentId}
             draftKeyOverride={aggregateAll ? draftChatId(agent.id) : undefined}
             newSessionOnly={aggregateAll}
-            session={aggregateAll ? undefined : composerMain}
+            session={aggregateAll ? undefined : main}
             profile={agent.profile}
-            activeRun={aggregateAll ? undefined : composerActiveRun}
-            resumableRun={aggregateAll ? undefined : resumableComposerMainRun}
-            queuedRuns={aggregateAll ? emptyRuns : composerQueuedRuns}
+            activeRun={aggregateAll ? undefined : activeRun}
+            resumableRun={aggregateAll ? undefined : resumableMainRun}
+            queuedRuns={aggregateAll ? emptyRuns : queuedRuns}
             hasActiveDelegations={
               aggregateAll ? false : composerHasActiveMainDelegations
             }

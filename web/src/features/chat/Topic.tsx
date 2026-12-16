@@ -86,6 +86,10 @@ import {
 import { usePrefersReducedMotion } from "@/hooks/usePrefersReducedMotion";
 import { cn } from "@/lib/utils";
 import { Composer, type TopicLauncherToggle } from "./Composer";
+import {
+  ComposerDockBackdrop,
+  ComposerDockSlot,
+} from "./ComposerDockSlot";
 import { isSettledHistoryStatus } from "./composerActions";
 import type { OpenChatFile } from "./ChatResponse";
 import { ComposerContext } from "./ComposerContext";
@@ -141,6 +145,7 @@ import {
   topicPreviewQuery,
   topicHistoryQuery,
   useChatActivity,
+  useSessionLiveRuns,
 } from "./queries";
 import {
   ConversationFindBar,
@@ -157,6 +162,7 @@ type TopicProps = {
   root: Run;
   agent: Agent;
   activeRuns: Run[];
+  hasLiveRun?: boolean;
   replyCount: number;
   previewRuns?: Run[];
   previewUpdatedAt?: number;
@@ -197,7 +203,10 @@ function TopicUserAvatar() {
   );
 }
 
-export function topicTitle(session: Session, root?: Run) {
+export function topicTitle(
+  session: Session,
+  root?: Pick<Run, "input" | "quote" | "attachments" | "references">,
+) {
   return (
     session.title ||
     root?.input ||
@@ -261,8 +270,24 @@ export const Topic = memo(function Topic({
   const { t } = useTranslation();
   const host = useHost();
   const composer = useContext(ComposerContext);
-  const { session, root, agent, activeRuns, previewRuns, previewUpdatedAt } =
-    props;
+  const {
+    session,
+    root: propRoot,
+    agent,
+    activeRuns: propActiveRuns,
+    hasLiveRun,
+    previewRuns,
+    previewUpdatedAt,
+  } = props;
+  const liveSessionRuns = useSessionLiveRuns(
+    session.id,
+    props.enabled && Boolean(hasLiveRun),
+  );
+  const activeRuns = hasLiveRun ? liveSessionRuns : propActiveRuns;
+  const root = useMemo(
+    () => activeRuns.find((run) => run.id === propRoot.id) ?? propRoot,
+    [activeRuns, propRoot],
+  );
   const handleOpen = useCallback(
     () => onOpen({ session, root }),
     [onOpen, session, root],
@@ -274,6 +299,10 @@ export const Topic = memo(function Topic({
   const handleEdit = useCallback(
     (message: Run) => onEdit(session, message),
     [onEdit, session],
+  );
+  const handleEditRoot = useCallback(
+    () => onEdit(session, root),
+    [onEdit, session, root],
   );
   const handleExpand = useCallback(
     () => onExpand?.(session.id),
@@ -344,6 +373,23 @@ export const Topic = memo(function Topic({
   const lifecycle = summary?.lifecycle;
   const isWaiting = lifecycle === "waiting_user";
   const isFailed = lifecycle === "failed";
+  const pinFooterAction = useMemo(
+    () =>
+      !agent.archived ? (
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon-xs"
+          aria-pressed={pinned}
+          aria-label={t("chat.pinTopic")}
+          title={t(pinned ? "agents.unpinConversation" : "chat.pinTopic")}
+          onClick={() => onPinnedChange(session.id, !pinned)}
+        >
+          <Pin className={cn(pinned && "fill-current")} />
+        </Button>
+      ) : undefined,
+    [agent.archived, onPinnedChange, pinned, session.id, t],
+  );
 
   if (foldedCleared && cleared) {
     return (
@@ -494,6 +540,10 @@ export const Topic = memo(function Topic({
         return (
           <span className="topic-meta-tag">{t("chat.topicStatus.draft")}</span>
         );
+      case "quiet":
+        return (
+          <span className="topic-meta-tag">{t("chat.topicStatus.quiet")}</span>
+        );
       case "active":
         return (
           <span className="topic-meta-tag">{t("chat.topicStatus.active")}</span>
@@ -527,6 +577,7 @@ export const Topic = memo(function Topic({
       data-session-id={session.id}
       data-status={latest.status}
       data-cleared={cleared || undefined}
+      data-quiet={summary?.quiet || undefined}
     >
       {(channelSource || root.channel || delegationOriginLabel) && (
         <p className="text-right text-xs text-muted-foreground">
@@ -546,24 +597,10 @@ export const Topic = memo(function Topic({
           !activeRuns.some(
             (run) => run.sessionId === session.id && active(run.status),
           )
-            ? () => handleEdit(root)
+            ? handleEditRoot
             : undefined
         }
-        footerActions={
-          !agent.archived && (
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon-xs"
-              aria-pressed={pinned}
-              aria-label={t("chat.pinTopic")}
-              title={t(pinned ? "agents.unpinConversation" : "chat.pinTopic")}
-              onClick={() => onPinnedChange(session.id, !pinned)}
-            >
-              <Pin className={cn(pinned && "fill-current")} />
-            </Button>
-          )
-        }
+        footerActions={pinFooterAction}
       >
         {summary && (
           <div className="topic-meta-line">
@@ -1203,13 +1240,15 @@ export const TopicConversation = memo(function TopicConversation(
       setAnchorState({ sessionId: props.sessionId, anchor: next }),
     [props.sessionId],
   );
-  const view = useQuery({
-    ...sessionQuery(props.sessionId),
+  // Kick off topicHistoryQuery before sessionQuery so peerTransport coalesces
+  // the session metadata request with the in-flight /runs fetch (1 RTT instead of 2).
+  const history = useInfiniteQuery({
+    ...topicHistoryQuery(props.sessionId, anchor),
     enabled: props.enabled,
     subscribed: props.enabled,
   });
-  const history = useInfiniteQuery({
-    ...topicHistoryQuery(props.sessionId, anchor),
+  const view = useQuery({
+    ...sessionQuery(props.sessionId),
     enabled: props.enabled,
     subscribed: props.enabled,
   });
@@ -1356,12 +1395,8 @@ function TopicConversationContent({
     onError: (error) => toast.error(error.message),
   });
   const linkedNotes = useLinkedNotes(session.id, enabled);
-  const { data: handoffSourceTitle } = useQuery({
-    queryKey: ["overview"],
-    queryFn: fetchLocalOverview,
-    staleTime: Infinity,
-    enabled: enabled && Boolean(handoffFrom),
-    select: (data) => {
+  const selectHandoffSourceTitle = useCallback(
+    (data: Overview) => {
       if (!handoffFrom) return "";
       if (handoffFrom.kind === "topic") {
         return (
@@ -1369,9 +1404,18 @@ function TopicConversationContent({
             ?.title ?? ""
         );
       }
-      const parentChat = data.chats.find((item) => item.id === session.chatId);
-      return parentChat ? displayChatTitle(parentChat, t) : "";
+      const parent = data.chats.find((item) => item.id === session.chatId);
+      return parent ? displayChatTitle(parent, t) : "";
     },
+    [handoffFrom, session.chatId, t],
+  );
+  const { data: handoffSourceTitle } = useQuery({
+    queryKey: ["overview"],
+    queryFn: fetchLocalOverview,
+    staleTime: Infinity,
+    enabled: enabled && Boolean(handoffFrom),
+    subscribed: enabled && Boolean(handoffFrom),
+    select: selectHandoffSourceTitle,
   });
   const { data: delegations } = useQuery({
     ...chatDelegationsQuery(session.chatId),
@@ -2064,10 +2108,12 @@ function TopicConversationContent({
           </MessageTimeline>
         )}
       </div>
+      <ComposerDockBackdrop />
       <footer
         ref={topicDockRef}
         className="topic-composer-wrap composer-dock-floating"
       >
+        <ComposerDockSlot />
         <ActiveDelegationsBar
           chatId={session.chatId}
           sessionId={session.id}

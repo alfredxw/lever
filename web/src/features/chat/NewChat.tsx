@@ -1,5 +1,9 @@
 import { useTranslation } from "react-i18next";
 import type { Agent } from "@/api/types.gen";
+import {
+  ComposerDockBackdrop,
+  ComposerDockSlot,
+} from "./ComposerDockSlot";
 import { Composer } from "./Composer";
 import { draftChatId } from "./composerDraft";
 import { ImagePreview, ImagePreviewProvider } from "./ImagePreview";
@@ -48,9 +52,17 @@ export function NewChat(props: NewChatProps) {
   return (
     <ImagePreviewProvider>
       <div className="chat-panel new-chat-panel">
+        <ComposerDockBackdrop />
         <div className="new-chat-input">
-          <h2>{t("chat.welcome", { name: props.agent.name })}</h2>
-          <NewChatComposer {...props} autoFocus />
+          <h2 className="new-chat-welcome-title">
+            {t("chat.welcome", { name: props.agent.name })}
+          </h2>
+          <div className="new-chat-dock-wrap">
+            <div className="new-chat-dock-slot">
+              <ComposerDockSlot />
+            </div>
+            <NewChatComposer {...props} autoFocus />
+          </div>
         </div>
         <ImagePreview />
       </div>

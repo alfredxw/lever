@@ -48,9 +48,8 @@ const emptyRuns: Run[] = [];
 
 /**
  * Live-projected session context for any Pending card backed by a session.
- * Merges `/sessions/:id/runs?limit=8&toolOutput=lazy` (invalidated in real time
- * on SSE `run`, `script-notification`, and `automation-runs` events) with live
- * streaming runs from the host's `["overview"]` cache.
+ * Automation cards have an authoritative target, possibly many cycles back.
+ * Other cards and in-flight inline replies follow the live session window.
  */
 export function useLiveSessionTurnContext(
   item: AttentionItem,
@@ -60,11 +59,15 @@ export function useLiveSessionTurnContext(
   const sessionId = item.sessionId;
   const baseRunId =
     item.kind === "automation_run"
-      ? item.automationRun?.execution?.runId
+      ? item.automationRun?.pendingNotificationRunId ?? item.automationRun?.execution?.runId
       : item.kind === "work_item"
         ? item.issue?.execution?.runId
         : item.request?.runId || item.runId;
   const preferredRunId = item.runId;
+  const exactRunId =
+    item.kind === "automation_run" && !pendingInlineText
+      ? preferredRunId
+      : undefined;
   const nextFireSequence = item.automationRun?.nextFireSequence;
   const enabled = Boolean(sessionId && item.online);
 
@@ -73,14 +76,26 @@ export function useLiveSessionTurnContext(
       "attention-decision-context",
       sessionId ?? "",
       preferredRunId ?? baseRunId ?? "",
+      exactRunId ? "run" : "session",
     ],
-    queryFn: ({ signal }) =>
-      host.api<SessionRuns>(
+    queryFn: async ({ signal }) => {
+      if (exactRunId) {
+        const run = await host.api<Run>(
+          `/runs/${encodeURIComponent(exactRunId)}?toolOutput=lazy`,
+          undefined,
+          "GET",
+          signal,
+        );
+        return [run];
+      }
+      const page = await host.api<SessionRuns>(
         `/sessions/${encodeURIComponent(sessionId!)}/runs?limit=8&toolOutput=lazy`,
         undefined,
         undefined,
         signal,
-      ),
+      );
+      return page.runs;
+    },
     enabled,
     staleTime: 10_000,
     retry: false,
@@ -90,7 +105,8 @@ export function useLiveSessionTurnContext(
     queryKey: ["overview"],
     queryFn: fetchLocalOverview,
     staleTime: Infinity,
-    enabled,
+    enabled: enabled && !exactRunId,
+    subscribed: !exactRunId,
     select: useCallback(
       (overview: Overview) =>
         sessionId
@@ -102,8 +118,8 @@ export function useLiveSessionTurnContext(
 
   const live = useMemo<LiveTurnContext>(() => {
     const extracted = extractLiveTurnContext({
-      sessionRuns: runsQuery.data?.runs,
-      liveOverviewRuns: liveOverviewRuns.data,
+      sessionRuns: runsQuery.data,
+      liveOverviewRuns: exactRunId ? undefined : liveOverviewRuns.data,
       sessionId,
       baseRunId,
       preferredRunId,
@@ -127,7 +143,8 @@ export function useLiveSessionTurnContext(
     }
     return extracted;
   }, [
-    runsQuery.data?.runs,
+    runsQuery.data,
+    exactRunId,
     liveOverviewRuns.data,
     sessionId,
     baseRunId,

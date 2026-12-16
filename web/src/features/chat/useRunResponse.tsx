@@ -214,7 +214,9 @@ export function useRunResponse({
     lastItem.status === "running" &&
     Boolean(lastItem.text.trim());
   const trailingThinking =
-    runActive && !Array.isArray(lastPart) && !streamingFinalText;
+    runActive &&
+    !Array.isArray(lastPart) &&
+    (!streamingFinalText || run.modelQueuePosition != null);
   const collapseWork =
     run.status === "completed" &&
     !hasInteractiveItem &&
@@ -234,6 +236,7 @@ export function useRunResponse({
         detailPath={runPath}
         runStatus={activityStatus}
         live={part === lastPart && runActive}
+        modelQueuePosition={run.modelQueuePosition}
         autoExpandThinking={autoExpandThinking}
         runningSubagents={runningSubagents}
         previewEndpoint={previewEndpoint}
@@ -331,6 +334,7 @@ export function useRunResponse({
           items={[]}
           runStatus={activityStatus}
           live
+          modelQueuePosition={run.modelQueuePosition}
           runningSubagents={runningSubagents}
           runningBackgroundCommands={repliedWithBackgroundCommands.length}
           backgroundCommand={repliedWithBackgroundCommands.at(-1)}

@@ -1,4 +1,11 @@
-import { createContext, useContext, useCallback, useMemo, useSyncExternalStore } from "react";
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useMemo,
+  useSyncExternalStore,
+  type Context,
+} from "react";
 import type { JSONContent } from "@tiptap/core";
 import type {
   Attachment,
@@ -58,7 +65,13 @@ type SavedDraft = Omit<Partial<Draft>, "editing"> & {
 
 export const defaultComposerTopic = true;
 
-export const DraftScope = createContext("");
+const draftScopeHotData = import.meta.hot?.data as
+  | { DraftScope?: Context<string> }
+  | undefined;
+export const DraftScope = draftScopeHotData?.DraftScope ?? createContext("");
+if (draftScopeHotData) {
+  draftScopeHotData.DraftScope = DraftScope;
+}
 export const deviceDraftPrefix = (id: string) => `node/${encodeURIComponent(id)}/`;
 export const useDraftScope = () => useContext(DraftScope);
 
@@ -231,11 +244,29 @@ function hasInput(draft: Draft) {
 }
 
 function sameDraftInput(a: Draft, b: Draft) {
+  if (a === b) return true;
+  if (
+    a.files !== b.files &&
+    (a.files.length !== b.files.length ||
+      JSON.stringify(a.files) !== JSON.stringify(b.files))
+  ) {
+    return false;
+  }
+  if (
+    a.quote !== b.quote &&
+    JSON.stringify(a.quote) !== JSON.stringify(b.quote)
+  ) {
+    return false;
+  }
+  if (
+    (a.editing ?? null) !== (b.editing ?? null) &&
+    JSON.stringify(a.editing ?? null) !== JSON.stringify(b.editing ?? null)
+  ) {
+    return false;
+  }
   return (
-    JSON.stringify(a.content) === JSON.stringify(b.content) &&
-    JSON.stringify(a.files) === JSON.stringify(b.files) &&
-    JSON.stringify(a.quote) === JSON.stringify(b.quote) &&
-    JSON.stringify(a.editing ?? null) === JSON.stringify(b.editing ?? null)
+    a.content === b.content ||
+    JSON.stringify(a.content) === JSON.stringify(b.content)
   );
 }
 

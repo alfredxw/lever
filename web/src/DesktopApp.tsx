@@ -73,6 +73,13 @@ export function DesktopApp() {
           route: entry.route,
           rttMs: entry.rttMs,
           spaceId: "",
+          diagnostics: {
+            accessMode: entry.accessMode,
+            cloudManaged: entry.cloudManaged,
+            lastRoute: entry.lastRoute,
+            disconnectStage: entry.disconnectStage,
+            disconnectReason: entry.disconnectReason,
+          },
         });
         peerHostsRef.current.set(nodeId, host);
         if (entry.agents?.length) {
@@ -97,7 +104,27 @@ export function DesktopApp() {
     for (const entry of directoryEntries) {
       const host = peerHostsRef.current.get(entry.node.nodeId);
       if (!host) continue;
-      host.updateDescriptor(entry.node, entry.route, entry.rttMs, "");
+      const isTransientReconnect =
+        !entry.node.online &&
+        Boolean(entry.lastRoute || host.capabilities.online) &&
+        entry.disconnectStage !== "revoked" &&
+        entry.disconnectStage !== "denied" &&
+        entry.disconnectStage !== "host_offline" &&
+        entry.disconnectStage !== "cloud_auth_expired";
+      host.updateDescriptor(
+        entry.node,
+        entry.route,
+        entry.rttMs,
+        "",
+        isTransientReconnect,
+        {
+          accessMode: entry.accessMode,
+          cloudManaged: entry.cloudManaged,
+          lastRoute: entry.lastRoute,
+          disconnectStage: entry.disconnectStage,
+          disconnectReason: entry.disconnectReason,
+        },
+      );
       if (entry.agents?.length) {
         const cache = host.client;
         const previous = cache.getQueryData<Overview>(["overview"]);
@@ -142,17 +169,21 @@ export function DesktopApp() {
     [localHost, remoteHosts],
   );
 
-  const handleReconnectSSH = useCallback(
+  const handleReconnectPeer = useCallback(
     async (nodeId: string) => {
       try {
-        await localApi("/remote", { action: "ssh_reconnect", id: nodeId });
         const peerHost = peerHostsRef.current.get(nodeId);
+        const isSsh =
+          peerHost?.route === "ssh" ||
+          peerHost?.diagnostics?.accessMode === "ssh";
+        await localApi("/remote", { action: "peer_reconnect", id: nodeId });
         await Promise.all([
           localClient.invalidateQueries({ queryKey: ["remote", "nodes"] }),
           localClient.invalidateQueries({ queryKey: ["remote", "ssh"] }),
+          localClient.invalidateQueries({ queryKey: ["remote", "cloud-status"] }),
           peerHost?.client.invalidateQueries({ queryKey: ["overview"] }),
         ]);
-        toast.success("已重新发起 SSH 连接");
+        toast.success(isSsh ? "已重新发起 SSH 连接" : "已重新发起远程连接");
       } catch (e) {
         toast.error(e instanceof Error ? e.message : String(e));
       }
@@ -166,7 +197,8 @@ export function DesktopApp() {
       localHost={localHost}
       nodeDirectory={directoryEntries}
       nodeDirectoryLoaded={nodeDirectory.isSuccess}
-      reconnectSSH={handleReconnectSSH}
+      reconnectSSH={handleReconnectPeer}
+      reconnectPeer={handleReconnectPeer}
     >
       <DesktopDraftMigrator />
       <HostProvider host={localHost}>

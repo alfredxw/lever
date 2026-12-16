@@ -27,17 +27,17 @@ export function RunRecoveryButton({
   const continuing = canContinueRun(run, session);
   const action = useMutation({
     mutationFn: (commandId?: string) => recoverRun(run, commandId, host.client),
-    onSuccess: async () => {
-      await Promise.all([
-        host.client.invalidateQueries({ queryKey: ["overview"] }),
-        host.client.invalidateQueries({ queryKey: ["chat", run.chatId] }),
-        host.client.invalidateQueries({ queryKey: ["session", run.sessionId] }),
-        run.comparisonId
-          ? host.client.invalidateQueries({
-              queryKey: ["comparison", run.comparisonId],
-            })
-          : undefined,
-      ]);
+    onSuccess: () => {
+      void host.client.invalidateQueries({ queryKey: ["overview"] });
+      void host.client.invalidateQueries({ queryKey: ["chat", run.chatId] });
+      void host.client.invalidateQueries({
+        queryKey: ["session", run.sessionId],
+      });
+      if (run.comparisonId) {
+        void host.client.invalidateQueries({
+          queryKey: ["comparison", run.comparisonId],
+        });
+      }
       if (!paused) onRetried?.();
     },
     onError: (error) => toast.error(error.message),

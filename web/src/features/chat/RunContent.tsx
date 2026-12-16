@@ -157,7 +157,14 @@ export function RunMessages({
     mutationFn: () =>
       host.api(`/runs/${run.id}/resolve`, { confirmedStopped: true }),
     onSuccess: () => {
-      void host.client.invalidateQueries();
+      void host.client.invalidateQueries({ queryKey: ["chat", run.chatId] });
+      void host.client.invalidateQueries({
+        queryKey: ["agent-topics", run.agentId],
+      });
+      void host.client.invalidateQueries({
+        queryKey: ["session", run.sessionId],
+      });
+      void host.client.invalidateQueries({ queryKey: ["overview"] });
     },
   });
   const [confirmStopped, setConfirmStopped] = useState(false);
