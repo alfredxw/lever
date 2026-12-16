@@ -137,3 +137,42 @@ PRAGMA user_version=9;`); err != nil {
 		t.Fatalf("direct pairing lost after v9 upgrade: trusted=%v err=%v", trusted, err)
 	}
 }
+
+func TestAutomationEventDeliveryMigration(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DB.Exec(`
+DROP TABLE automation_event_deliveries;
+DELETE FROM schema_migrations WHERE version>=11;
+PRAGMA user_version=10;
+INSERT INTO automations(id,data,state) VALUES
+ ('partial','{"trigger":{"kind":"event","batchSize":1},"targets":[{"id":"a"},{"id":"b"}]}','active'),
+ ('new','{"trigger":{"kind":"event","batchSize":1},"targets":[{"id":"a"},{"id":"b"}]}','active'),
+ ('single','{"trigger":{"kind":"event","batchSize":1}}','active');
+INSERT INTO automation_events(automation_id,payload)
+ SELECT id, CASE WHEN id='new' THEN '{"id":2}' ELSE '{"id":1}' END FROM automations;
+INSERT INTO automation_runs(id,automation_id,name,trigger,created_at,target_id,event_payload)
+ SELECT id,id,'review','event','2026-12-15','a','[{"id":1}]' FROM automations;
+`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err = Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	var ok bool
+	if err := s.DB.QueryRow(`SELECT
+ (SELECT count(*) FROM automations WHERE state='active')=2 AND
+ EXISTS(SELECT 1 FROM automations WHERE id='partial' AND state='paused' AND error<>'') AND
+ (SELECT count(*) FROM automation_events WHERE payload IS NOT NULL)=3 AND
+ NOT EXISTS(SELECT 1 FROM automation_event_deliveries)`).Scan(&ok); err != nil || !ok {
+		t.Fatalf("upgrade must preserve inboxes and pause only ambiguous legacy deliveries: ok=%v err=%v", ok, err)
+	}
+}

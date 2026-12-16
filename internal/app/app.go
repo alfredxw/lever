@@ -648,6 +648,11 @@ func (a *App) saveAgentLocked(ctx context.Context, agent model.Agent, afterSave 
 				if count > 0 {
 					return conflict("Stop or resolve active executions before archiving")
 				}
+			} else if old.Archived {
+				// Let the scheduler revalidate only this restored agent's outstanding deliveries.
+				if _, err := tx.ExecContext(ctx, "UPDATE automation_event_deliveries SET error='' WHERE agent_id=? AND error<>''", agent.ID); err != nil {
+					return err
+				}
 			}
 		}
 		if checkAvatarImage && !a.hasAvatarImage(agent.Avatar.Value) {

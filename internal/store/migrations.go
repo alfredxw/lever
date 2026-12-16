@@ -14,7 +14,8 @@ import (
 // user Git repositories; version 9 ensures remote_push_devices.notify_alerts
 // exists on databases upgraded before that column was added to v7.
 // Version 10 adds cloud account and expiry metadata to trusted controllers.
-const CurrentSchemaVersion = 10
+// Version 11 persists outstanding recipients of multi-target event batches.
+const CurrentSchemaVersion = 11
 
 // OpenOptions customizes Store.OpenWithOptions behavior.
 type OpenOptions struct {
@@ -26,7 +27,7 @@ func storeMigrateOptions(dbPath string, onProgress func(sqlitedb.MigrationProgre
 		Label:        "Lever",
 		DBPath:       dbPath,
 		FreshVersion: CurrentSchemaVersion,
-		FreshName:    "init_v10",
+		FreshName:    "init_v11",
 		InitFresh:    initFreshStore,
 		Migrations: []sqlitedb.Migration{
 			{
@@ -55,6 +56,11 @@ func storeMigrateOptions(dbPath string, onProgress func(sqlitedb.MigrationProgre
 				Name:    "v0_6_trusted_controller_metadata",
 				Up:      migrateTrustedControllerMetadata,
 			},
+			{
+				Version: 11,
+				Name:    "automation_event_deliveries",
+				Up:      migrateAutomationEventDeliveries,
+			},
 		},
 		OnProgress: onProgress,
 	}
@@ -74,8 +80,37 @@ CREATE INDEX IF NOT EXISTS run_change_diffs_created ON run_change_diffs(created_
 const perfIndexesDDL = `CREATE INDEX IF NOT EXISTS chats_agent ON chats(agent_id);
 CREATE INDEX IF NOT EXISTS sessions_activity ON sessions(chat_id) WHERE activity IS NOT NULL;`
 
+// Only one batch per automation can be in flight. Keep its inbox rows until
+// all recipients have accepted. Changing the source clears both together.
+const automationEventDeliveriesDDL = `CREATE TABLE IF NOT EXISTS automation_event_deliveries(
+  automation_id TEXT NOT NULL REFERENCES automations(id),
+  target_id TEXT NOT NULL, agent_id TEXT NOT NULL,
+  through_id INTEGER NOT NULL REFERENCES automation_events(id) ON DELETE CASCADE,
+  target_count INTEGER NOT NULL, error TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY(automation_id, target_id)
+);
+CREATE INDEX IF NOT EXISTS automation_delivery_event ON automation_event_deliveries(through_id);`
+
+func migrateAutomationEventDeliveries(ctx context.Context, tx *sql.Tx) error {
+	if _, err := tx.ExecContext(ctx, automationEventDeliveriesDDL); err != nil {
+		return err
+	}
+	// Legacy runs have no link to inbox IDs. If the last accepted batch
+	// starts with the still-pending inbox head, pause for review. Matching
+	// text is a warning only, never evidence to consume an event.
+	_, err := tx.ExecContext(ctx, `UPDATE automations AS a SET state='paused',
+error='Some targets may already have received pending events before the upgrade. Review history before resuming. Resuming will send the batch to all enabled targets.'
+WHERE a.state='active' AND json_extract(a.data,'$.trigger.kind')='event'
+  AND json_array_length(a.data,'$.targets')>1
+  AND (SELECT r.event_payload->0 FROM automation_runs r WHERE r.automation_id=a.id AND r.trigger='event'
+      AND r.event_payload<>'' ORDER BY r.rowid DESC LIMIT 1)
+    = (SELECT json(e.payload) FROM automation_events e WHERE e.automation_id=a.id AND e.payload IS NOT NULL ORDER BY e.id LIMIT 1)
+  AND NOT EXISTS (SELECT 1 FROM automation_event_deliveries d WHERE d.automation_id=a.id)`)
+	return err
+}
+
 func initFreshStore(ctx context.Context, tx *sql.Tx) error {
-	if _, err := tx.ExecContext(ctx, freshStoreDDL+lateCoreTablesDDL); err != nil {
+	if _, err := tx.ExecContext(ctx, freshStoreDDL+lateCoreTablesDDL+automationEventDeliveriesDDL); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, runChangeDiffsDDL); err != nil {

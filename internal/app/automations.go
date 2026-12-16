@@ -31,7 +31,13 @@ const automationPluginEnabled = `COALESCE(json_extract(p.data,'$.enabled') AND j
 
 const automationProjection = `SELECT json_patch(a.data, json_object(
   'id',a.id, 'enabled',json(CASE a.state WHEN 'active' THEN 'true' ELSE 'false' END),
-  'nextAt',a.next_at, 'eventToken',NULLIF(a.event_token,''), 'error',NULLIF(a.error,''),
+  'nextAt',a.next_at, 'eventToken',NULLIF(a.event_token,''),
+  'error',COALESCE(NULLIF(a.error,''), (
+    SELECT printf('%d/%d targets accepted. %s',d.target_count-count(*),d.target_count,
+      group_concat(COALESCE(ag.data->>'name',d.agent_id)||': '||d.error,'; ') FILTER (WHERE d.error<>''))
+    FROM automation_event_deliveries d LEFT JOIN agents ag ON ag.id=d.agent_id
+    WHERE d.automation_id=a.id GROUP BY d.target_count HAVING max(d.error)<>''
+  )),
   'boundChatId',a.bound_chat_id,
   'boundChats',json(COALESCE(NULLIF(a.bound_chats,''),'{}')),
   'sourceReady',json(CASE WHEN src.cursor<>'' THEN 'true' ELSE 'false' END),
@@ -303,6 +309,10 @@ func (a *App) SaveAutomation(ctx context.Context, id string, input model.Automat
 			if _, err := tx.ExecContext(ctx, "DELETE FROM automation_events WHERE automation_id=?", id); err != nil {
 				return err
 			}
+		} else if old.Trigger.Kind == "event" {
+			if err := reconcileEventDeliveries(ctx, tx, old, &input); err != nil {
+				return err
+			}
 		}
 		bound := old.BoundChatID
 		if !usesDedicatedChat(input.Destination) || input.Destination.AgentID != old.Destination.AgentID ||
@@ -488,6 +498,11 @@ func (a *App) SetAutomationEnabled(ctx context.Context, id string, enabled bool)
 		}
 	}
 	err = a.Store.Write(ctx, func(tx *sql.Tx) error {
+		if enabled && plan.Trigger.Kind == "event" {
+			if _, err := tx.ExecContext(ctx, "UPDATE automation_event_deliveries SET error='' WHERE automation_id=?", id); err != nil {
+				return err
+			}
+		}
 		if _, err := tx.ExecContext(ctx, "UPDATE automations SET state=?,next_at=NULLIF(?,0),error='' WHERE id=?", state, nextAt, id); err != nil {
 			return err
 		}
