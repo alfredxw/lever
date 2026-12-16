@@ -1,5 +1,6 @@
 import { APIError } from "@/api/client";
 import type { Device } from "@/api/hub.gen";
+import { nudgeRealtimeReconnect } from "@/api/realtime";
 import {
   b64urlDecode,
   b64urlEncode,
@@ -48,7 +49,12 @@ export type WebE2EEAuthConfig =
       mode: "cloud_ephemeral";
       accountId: string;
       deviceName: string;
-      getConnectTarget: () => Promise<{ relayEndpoint: string; ticket: string }>;
+      getConnectTarget: () => Promise<{
+        relayEndpoint: string;
+        ticket: string;
+        expiresAt?: string;
+        reusable?: boolean;
+      }>;
     }
   | {
       mode: "standalone";
@@ -67,6 +73,7 @@ export interface WebE2EESessionOptions {
   auth: WebE2EEAuthConfig;
   onStatus?: (status: WebE2EEStatus, detail?: string) => void;
   onHostDescriptor?: (device: Device) => void;
+  onRtt?: (rttMs: number) => void;
 }
 
 export interface WebE2EEResponse {
@@ -88,12 +95,50 @@ interface PendingHTTPStream {
 }
 
 const textDecoder = new TextDecoder();
-const HTTP_IDLE_TIMEOUT_MS = 30_000;
-const PING_INTERVAL_MS = 25_000;
-const PONG_TIMEOUT_MS = 15_000;
+const HTTP_IDLE_TIMEOUT_MS = 35_000;
+const PING_INTERVAL_MS = 15_000;
+const PONG_TIMEOUT_MS = 8_000;
+const WAKE_PONG_TIMEOUT_MS = 6_000;
+const WS_OPEN_TIMEOUT_MS = 10_000;
 const MAX_CONCURRENT_HTTP_STREAMS = 12;
 const BULK_BACKPRESSURE_BYTES = 512 * 1024;
 const SUPPORTS_GZIP_DECODE = typeof DecompressionStream === "function";
+
+function isTransientLeaseError(err: unknown): boolean {
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return (
+    msg.includes("401") ||
+    msg.includes("403") ||
+    msg.includes("unauthorized") ||
+    msg.includes("forbidden") ||
+    msg.includes("ticket") ||
+    msg.includes("expired") ||
+    msg.includes("revoked") ||
+    msg.includes("jwt")
+  );
+}
+
+function isRetryableTunnelError(err: unknown): boolean {
+  if (!err || err instanceof TerminalE2EEError || err instanceof APIError) return false;
+  if (err instanceof DOMException && err.name === "AbortError") return false;
+  const msg = err instanceof Error ? err.message : String(err);
+  return (
+    msg.includes("连接已断开") ||
+    msg.includes("E2EE tunnel not connected") ||
+    msg.includes("请求超时") ||
+    msg.includes("中继连接已关闭")
+  );
+}
+
+function hasIdempotentCommandId(body: unknown): boolean {
+  return (
+    typeof body === "object" &&
+    body !== null &&
+    !Array.isArray(body) &&
+    typeof (body as Record<string, unknown>).commandId === "string" &&
+    ((body as Record<string, unknown>).commandId as string).length > 0
+  );
+}
 
 async function gunzipChunks(chunks: Uint8Array<ArrayBuffer>[]): Promise<Uint8Array<ArrayBuffer>> {
   const ds = new DecompressionStream("gzip");
@@ -114,7 +159,7 @@ interface HttpSlotWaiter {
   cleanup?: () => void;
 }
 
-class TerminalE2EEError extends Error {
+export class TerminalE2EEError extends Error {
   readonly status: number;
   constructor(message: string, status: number) {
     super(message);
@@ -217,6 +262,14 @@ export class E2EEWebSocket extends EventTarget {
   private readonly peerPath: string;
   private readonly protocols: string[];
   private streamId = 0;
+  private openTimer: ReturnType<typeof setTimeout> | null = null;
+
+  private clearOpenTimer(): void {
+    if (this.openTimer) {
+      clearTimeout(this.openTimer);
+      this.openTimer = null;
+    }
+  }
 
   constructor(session: WebE2EEHostSession, url: string, protocols?: string | string[]) {
     super();
@@ -239,6 +292,14 @@ export class E2EEWebSocket extends EventTarget {
       await this.session.connect();
       if (this.readyState !== E2EEWebSocket.CONNECTING) return;
       this.streamId = this.session._registerVirtualWS(this);
+      this.clearOpenTimer();
+      this.openTimer = setTimeout(() => {
+        this.openTimer = null;
+        if (this.readyState === E2EEWebSocket.CONNECTING) {
+          this._handleError();
+          this._handleRemoteClose(1006, "virtual websocket open timeout");
+        }
+      }, WS_OPEN_TIMEOUT_MS);
       await this.session._sendMuxFrame(
         WEB_E2EE_FRAME_WS_OPEN,
         0,
@@ -246,6 +307,7 @@ export class E2EEWebSocket extends EventTarget {
         utf8Bytes(JSON.stringify({ path: this.peerPath, protocols: this.protocols })),
       );
     } catch (err) {
+      this.clearOpenTimer();
       const code = err instanceof TerminalE2EEError ? 3503 : 1006;
       const reason = err instanceof Error ? err.message : String(err);
       this._handleError();
@@ -302,6 +364,7 @@ export class E2EEWebSocket extends EventTarget {
     if (this.readyState === E2EEWebSocket.CLOSED || this.readyState === E2EEWebSocket.CLOSING) {
       return;
     }
+    this.clearOpenTimer();
     const sid = this.streamId;
     this.readyState = E2EEWebSocket.CLOSING;
     if (sid !== 0) {
@@ -320,6 +383,7 @@ export class E2EEWebSocket extends EventTarget {
   /** @internal */
   _handleOpenOK(protocol: string): void {
     if (this.readyState !== E2EEWebSocket.CONNECTING) return;
+    this.clearOpenTimer();
     this.protocol = protocol;
     this.readyState = E2EEWebSocket.OPEN;
     const ev = new Event("open");
@@ -354,6 +418,7 @@ export class E2EEWebSocket extends EventTarget {
   /** @internal */
   _handleRemoteClose(code: number, reason: string): void {
     if (this.readyState === E2EEWebSocket.CLOSED) return;
+    this.clearOpenTimer();
     if (this.streamId !== 0) {
       this.session._unregisterVirtualWS(this.streamId);
       this.streamId = 0;
@@ -380,6 +445,8 @@ export class WebE2EEHostSession {
   private readonly auth: WebE2EEAuthConfig;
   private readonly onStatus?: (status: WebE2EEStatus, detail?: string) => void;
   private readonly onHostDescriptor?: (device: Device) => void;
+  private readonly onRtt?: (rttMs: number) => void;
+  private smoothedRttMs?: number;
 
   private ws: WebSocket | null = null;
   private connectingWs: WebSocket | null = null;
@@ -401,6 +468,12 @@ export class WebE2EEHostSession {
   private readyPromise: Promise<Device> | null = null;
   private hostDevice: Device | null = null;
   private cachedGrant: string | undefined;
+  private cachedConnectLease: {
+    relayEndpoint: string;
+    ticket: string;
+    expiresAtMs: number;
+  } | null = null;
+  private lastDisconnectDetail: string | undefined;
   private disposed = false;
   private terminalError: string | null = null;
   private everConnected = false;
@@ -418,19 +491,31 @@ export class WebE2EEHostSession {
     this.auth = opts.auth;
     this.onStatus = opts.onStatus;
     this.onHostDescriptor = opts.onHostDescriptor;
+    this.onRtt = opts.onRtt;
     if (opts.auth.mode === "standalone" && opts.auth.grant) {
       this.cachedGrant = opts.auth.grant;
     }
 
     if (typeof window !== "undefined" && typeof document !== "undefined") {
-      const wake = () => {
+      const wake = (networkRecovered: boolean) => {
         if (this.disposed || this.terminalError) return;
         if (document.visibilityState === "hidden") return;
         if (this.ws?.readyState === WebSocket.OPEN && this.c2sKey) {
-          if (Date.now() - this.lastInboundAt > PING_INTERVAL_MS / 2) {
-            this.sendKeepalivePing(true);
+          if (networkRecovered || Date.now() - this.lastInboundAt > PING_INTERVAL_MS * 0.6) {
+            this.sendKeepalivePing(true, WAKE_PONG_TIMEOUT_MS);
           }
           return;
+        }
+        if (networkRecovered && this.connectingWs) {
+          // Abort a dial stranded on the previous network interface so a fresh
+          // dial immediately runs on the new interface.
+          const stuck = this.connectingWs;
+          this.connectingWs = null;
+          try {
+            stuck.close();
+          } catch {
+            /* ignore */
+          }
         }
         if (this.reconnectTimer) {
           clearTimeout(this.reconnectTimer);
@@ -442,6 +527,7 @@ export class WebE2EEHostSession {
         this.wakeTimer = setTimeout(() => {
           this.wakeTimer = null;
           if (this.disposed || this.terminalError) return;
+          this.reconnectAttempt = 0;
           void this.connect().catch((err) => {
             if (!(err instanceof TerminalE2EEError)) {
               this.scheduleReconnect();
@@ -449,11 +535,24 @@ export class WebE2EEHostSession {
           });
         }, jitterMs);
       };
-      window.addEventListener("online", wake);
-      document.addEventListener("visibilitychange", wake);
+      const onOnline = () => wake(true);
+      const onVisible = () => wake(false);
+      const onOffline = () => {
+        if (this.disposed || this.terminalError) return;
+        if (this.reconnectTimer) {
+          clearTimeout(this.reconnectTimer);
+          this.reconnectTimer = null;
+        }
+        this.lastDisconnectDetail = "当前网络已离线，恢复后将自动重连";
+        this.onStatus?.("reconnecting", this.lastDisconnectDetail);
+      };
+      window.addEventListener("online", onOnline);
+      window.addEventListener("offline", onOffline);
+      document.addEventListener("visibilitychange", onVisible);
       this.cleanupBrowserEvents = () => {
-        window.removeEventListener("online", wake);
-        document.removeEventListener("visibilitychange", wake);
+        window.removeEventListener("online", onOnline);
+        window.removeEventListener("offline", onOffline);
+        document.removeEventListener("visibilitychange", onVisible);
       };
     }
   }
@@ -527,9 +626,22 @@ export class WebE2EEHostSession {
     }
   }
 
-  private sendKeepalivePing(force = false): void {
+  invalidateConnectLease(): void {
+    this.cachedConnectLease = null;
+  }
+
+  private sendKeepalivePing(force = false, timeoutMs = PONG_TIMEOUT_MS): void {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.c2sKey) return;
-    if (!force && Date.now() - this.lastInboundAt < PING_INTERVAL_MS / 2) {
+    // Browsers aggressively throttle timers in hidden tabs; avoid false 4000
+    // ping timeouts while hidden and probe immediately on visibilitychange.
+    if (
+      !force &&
+      typeof document !== "undefined" &&
+      document.visibilityState === "hidden"
+    ) {
+      return;
+    }
+    if (!force && Date.now() - this.lastInboundAt < PING_INTERVAL_MS * 0.6) {
       return;
     }
     const activeWs = this.ws;
@@ -545,7 +657,7 @@ export class WebE2EEHostSession {
             /* ignore */
           }
         }
-      }, PONG_TIMEOUT_MS);
+      }, timeoutMs);
     }
     void this._sendMuxFrame(WEB_E2EE_FRAME_PING, 0, 0, ts).catch(() => {});
   }
@@ -656,11 +768,16 @@ export class WebE2EEHostSession {
 
   private scheduleReconnect(): void {
     if (this.disposed || this.terminalError || this.reconnectTimer) return;
+    if (typeof navigator !== "undefined" && navigator.onLine === false) {
+      this.lastDisconnectDetail = "当前网络已离线，恢复后将自动重连";
+      this.onStatus?.("reconnecting", this.lastDisconnectDetail);
+      return;
+    }
     this.reconnectAttempt++;
     const baseMs = Math.min(12_000, 700 * Math.pow(1.6, Math.min(this.reconnectAttempt - 1, 6)));
     // ±25% random jitter prevents synchronized reconnect storms across N hosts.
     const delayMs = Math.round(baseMs * (0.75 + Math.random() * 0.5));
-    this.onStatus?.("reconnecting");
+    this.onStatus?.("reconnecting", this.lastDisconnectDetail);
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       if (this.disposed || this.terminalError) return;
@@ -674,24 +791,103 @@ export class WebE2EEHostSession {
   private async openTransport(): Promise<Device> {
     if (this.disposed) throw new Error("session closed");
     if (this.terminalError) throw new TerminalE2EEError(this.terminalError, 403);
-    this.onStatus?.(this.everConnected ? "reconnecting" : "connecting");
+    this.onStatus?.(
+      this.everConnected ? "reconnecting" : "connecting",
+      this.everConnected ? this.lastDisconnectDetail : undefined,
+    );
 
-    let relayEndpoint: string;
-    let ticket: string;
-    let eph: Awaited<ReturnType<typeof generateEphemeralP256>>;
-    if (this.auth.mode === "cloud_ephemeral") {
-      const [target, generated] = await Promise.all([
-        this.auth.getConnectTarget(),
-        generateEphemeralP256(),
-      ]);
-      relayEndpoint = target.relayEndpoint;
-      ticket = target.ticket;
-      eph = generated;
-    } else {
-      relayEndpoint = this.auth.relayEndpoint;
-      ticket = this.auth.relaySecret;
-      eph = await generateEphemeralP256();
+    const resolveTarget = async (
+      allowCachedLease: boolean,
+    ): Promise<{
+      relayEndpoint: string;
+      ticket: string;
+      usedCachedLease: boolean;
+      eph: Awaited<ReturnType<typeof generateEphemeralP256>>;
+    }> => {
+      if (this.auth.mode === "cloud_ephemeral") {
+        const lease = allowCachedLease ? this.cachedConnectLease : null;
+        if (lease && lease.expiresAtMs - Date.now() > 90_000) {
+          const generated = await generateEphemeralP256();
+          return {
+            relayEndpoint: lease.relayEndpoint,
+            ticket: lease.ticket,
+            usedCachedLease: true,
+            eph: generated,
+          };
+        }
+        try {
+          const [target, generated] = await Promise.all([
+            this.auth.getConnectTarget(),
+            generateEphemeralP256(),
+          ]);
+          const expMs = target.expiresAt ? Date.parse(target.expiresAt) : NaN;
+          if (target.reusable && Number.isFinite(expMs)) {
+            this.cachedConnectLease = {
+              relayEndpoint: target.relayEndpoint,
+              ticket: target.ticket,
+              expiresAtMs: expMs,
+            };
+          } else {
+            this.cachedConnectLease = null;
+          }
+          return {
+            relayEndpoint: target.relayEndpoint,
+            ticket: target.ticket,
+            usedCachedLease: false,
+            eph: generated,
+          };
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          this.lastDisconnectDetail = `云端控制面暂时不可达（${msg}）`;
+          throw err;
+        }
+      }
+      return {
+        relayEndpoint: this.auth.relayEndpoint,
+        ticket: this.auth.relaySecret,
+        usedCachedLease: false,
+        eph: await generateEphemeralP256(),
+      };
+    };
+
+    let usedCachedLease = false;
+    try {
+      const firstTarget = await resolveTarget(true);
+      usedCachedLease = firstTarget.usedCachedLease;
+      return await this.openTransportWithTarget(firstTarget);
+    } catch (err) {
+      if (
+        !(err instanceof TerminalE2EEError) &&
+        !this.disposed &&
+        this.auth.mode === "cloud_ephemeral" &&
+        usedCachedLease &&
+        isTransientLeaseError(err)
+      ) {
+        // Cached connect lease may have been rotated/revoked; evict and retry once immediately.
+        this.cachedConnectLease = null;
+        try {
+          return await this.openTransportWithTarget(await resolveTarget(false));
+        } catch (retryErr) {
+          if (!(retryErr instanceof TerminalE2EEError) && !this.disposed) {
+            this.scheduleReconnect();
+          }
+          throw retryErr;
+        }
+      }
+      if (!(err instanceof TerminalE2EEError) && !this.disposed) {
+        this.scheduleReconnect();
+      }
+      throw err;
     }
+  }
+
+  private async openTransportWithTarget(resolved: {
+    relayEndpoint: string;
+    ticket: string;
+    usedCachedLease: boolean;
+    eph: Awaited<ReturnType<typeof generateEphemeralP256>>;
+  }): Promise<Device> {
+    const { relayEndpoint, ticket, eph } = resolved;
 
     if (this.disposed) {
       throw new Error("session closed");
@@ -833,13 +1029,17 @@ export class WebE2EEHostSession {
       };
 
       ws.onerror = () => {
-        fail(new Error("无法连接到盲中继或目标主机当前离线"));
+        const msg = "本机无法连接到云端中继或目标电脑离线";
+        this.lastDisconnectDetail = msg;
+        fail(new Error(msg));
       };
 
       ws.onclose = (ev) => {
         if (this.connectingWs === ws) this.connectingWs = null;
         if (!settled) {
-          fail(new Error(ev.reason || "中继连接已关闭"));
+          const reason = ev.reason || "中继连接已关闭";
+          this.lastDisconnectDetail = reason;
+          fail(new Error(reason));
           return;
         }
         if (this.ws === ws) {
@@ -847,6 +1047,7 @@ export class WebE2EEHostSession {
           this.c2sKey = null;
           this.s2cKey = null;
           this.stopKeepalive();
+          this.lastDisconnectDetail = ev.reason || "本机与云端中继连接已断开";
           const closeErr = this.terminalError
             ? new TerminalE2EEError(this.terminalError, 403)
             : new Error("连接已断开，正在重连");
@@ -990,8 +1191,11 @@ export class WebE2EEHostSession {
     // refreshing GET /host concurrently (saves 1 full RTT on every reconnect).
     if (this.everConnected && this.hostDevice && this.cachedGrant) {
       this.reconnectAttempt = 0;
+      this.lastDisconnectDetail = undefined;
       this.onStatus?.("connected");
+      nudgeRealtimeReconnect(this.hostId);
       startKeepalive();
+      this.sendKeepalivePing(true, PONG_TIMEOUT_MS);
       void refreshHostDescriptor().catch(() => {
         /* terminal 401/403 already handled in refreshHostDescriptor */
       });
@@ -1005,10 +1209,13 @@ export class WebE2EEHostSession {
       throw new Error("session closed");
     }
     this.reconnectAttempt = 0;
+    this.lastDisconnectDetail = undefined;
     this.everConnected = true;
     this.onHostDescriptor?.(dev);
     this.onStatus?.("connected");
+    nudgeRealtimeReconnect(this.hostId);
     startKeepalive();
+    this.sendKeepalivePing(true, PONG_TIMEOUT_MS);
     return dev;
   }
 
@@ -1026,8 +1233,26 @@ export class WebE2EEHostSession {
         void this._sendMuxFrame(WEB_E2EE_FRAME_PONG, 0, 0, mux.payload).catch(() => {});
         return;
 
-      case WEB_E2EE_FRAME_PONG:
+      case WEB_E2EE_FRAME_PONG: {
+        if (mux.payload.byteLength >= 8) {
+          const sentMs = Number(
+            new DataView(
+              mux.payload.buffer,
+              mux.payload.byteOffset,
+              8,
+            ).getBigUint64(0, false),
+          );
+          const sample = Date.now() - sentMs;
+          if (Number.isFinite(sample) && sample >= 1 && sample < 60_000) {
+            this.smoothedRttMs =
+              this.smoothedRttMs === undefined
+                ? Math.round(sample)
+                : Math.round(this.smoothedRttMs * 0.7 + sample * 0.3);
+            this.onRtt?.(this.smoothedRttMs);
+          }
+        }
         return;
+      }
 
       case WEB_E2EE_FRAME_GOAWAY: {
         let code = 1001;
@@ -1377,9 +1602,33 @@ export class WebE2EEHostSession {
     body?: unknown,
     signal?: AbortSignal,
   ): Promise<T> {
-    await this.connect();
+    const upperMethod = method.toUpperCase();
     const peerPath = normalizePeerPath(fullPath, this.hostId);
-    const res = await this.sendEncryptedRequest(method, peerPath, body, signal);
+    const canRetryOnDrop =
+      upperMethod === "GET" ||
+      upperMethod === "HEAD" ||
+      hasIdempotentCommandId(body);
+
+    const runOnce = async (): Promise<WebE2EEResponse> => {
+      await this.connect();
+      return await this.sendEncryptedRequest(method, peerPath, body, signal);
+    };
+
+    let res: WebE2EEResponse;
+    try {
+      res = await runOnce();
+    } catch (err) {
+      if (
+        !canRetryOnDrop ||
+        signal?.aborted ||
+        this.disposed ||
+        !isRetryableTunnelError(err)
+      ) {
+        throw err;
+      }
+      // Tunnel dropped mid-request: retry once after reconnection completes.
+      res = await runOnce();
+    }
     const text = textDecoder.decode(res.body);
     if (res.status < 200 || res.status >= 300) {
       let message = text;
@@ -1405,15 +1654,28 @@ export class WebE2EEHostSession {
     fullPath: string,
     signal?: AbortSignal,
   ): Promise<{ blob: Blob; contentType: string }> {
-    await this.connect();
-    let peerPath = normalizePeerPath(fullPath, this.hostId);
-    let res = await this.sendEncryptedRequest("GET", peerPath, undefined, signal);
-    for (let hops = 0; hops < 3 && res.status >= 300 && res.status < 400; hops += 1) {
-      const loc = firstHeader(res.headers, "location");
-      if (!loc) break;
-      const resolved = new URL(loc, `http://peer.invalid${peerPath}`);
-      peerPath = `${resolved.pathname}${resolved.search}`;
-      res = await this.sendEncryptedRequest("GET", peerPath, undefined, signal);
+    const fetchOnce = async (): Promise<WebE2EEResponse> => {
+      await this.connect();
+      let peerPath = normalizePeerPath(fullPath, this.hostId);
+      let res = await this.sendEncryptedRequest("GET", peerPath, undefined, signal);
+      for (let hops = 0; hops < 3 && res.status >= 300 && res.status < 400; hops += 1) {
+        const loc = firstHeader(res.headers, "location");
+        if (!loc) break;
+        const resolved = new URL(loc, `http://peer.invalid${peerPath}`);
+        peerPath = `${resolved.pathname}${resolved.search}`;
+        res = await this.sendEncryptedRequest("GET", peerPath, undefined, signal);
+      }
+      return res;
+    };
+
+    let res: WebE2EEResponse;
+    try {
+      res = await fetchOnce();
+    } catch (err) {
+      if (signal?.aborted || this.disposed || !isRetryableTunnelError(err)) {
+        throw err;
+      }
+      res = await fetchOnce();
     }
     if (res.status < 200 || res.status >= 300) {
       const text = textDecoder.decode(res.body);

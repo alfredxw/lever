@@ -1,19 +1,18 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { RefreshCw, Server, WifiOff } from "lucide-react";
 import { localApi } from "@/api/client";
 import type { NodeDescriptor } from "@/api/hub.gen";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import type { NodeOverview } from "./nodes";
+import {
+  formatDisconnectSummary,
+  resolveRouteDisplayLabel,
+  type NodeDiagnostics,
+  type NodeOverview,
+} from "./nodes";
 
 const directoryKey = ["remote", "nodes"] as const;
-
-const ROUTE_LONG_LABEL: Record<string, string> = {
-  ssh: "SSH 直连",
-  lan: "局域网直连",
-  relay: "经中继连接",
-};
 
 const ACCESS_LABEL: Record<string, string> = {
   admin: "管理权限",
@@ -43,17 +42,47 @@ export interface RemoteOpenTarget {
 export function RemoteWorkbenchBanner({
   node,
   route,
+  diagnostics,
+  reconnecting: hostReconnecting = false,
   onReconnect,
 }: {
   node: NodeDescriptor;
   route?: string;
+  diagnostics?: NodeDiagnostics;
+  reconnecting?: boolean;
   onReconnect?: () => Promise<void>;
 }) {
   const [reconnecting, setReconnecting] = useState(false);
+  // Grace period suppresses layout-shifting offline banners during brief 1-2s
+  // reconnect blips while surfacing confirmed offline/draining states immediately.
+  const transientReconnect = !node.online && !node.draining && hostReconnecting;
+  const [graceElapsed, setGraceElapsed] = useState(!transientReconnect);
+  useEffect(() => {
+    if (!transientReconnect) {
+      setGraceElapsed(true);
+      return;
+    }
+    setGraceElapsed(false);
+    const timer = setTimeout(() => setGraceElapsed(true), 2500);
+    return () => clearTimeout(timer);
+  }, [transientReconnect]);
   if (node.online && !node.draining) return null;
-  const routeLabel = route ? (ROUTE_LONG_LABEL[route] ?? route) : "远程连接";
+  if (transientReconnect && !graceElapsed) return null;
+  const routeLabel = resolveRouteDisplayLabel({
+    route,
+    accessMode: diagnostics?.accessMode,
+    lastRoute: diagnostics?.lastRoute,
+  });
   const accessLabel = ACCESS_LABEL[node.accessLevel] ?? node.accessLevel;
   const offline = !node.online;
+  const diagnosis = formatDisconnectSummary({
+    accessMode: diagnostics?.accessMode,
+    route,
+    lastRoute: diagnostics?.lastRoute,
+    disconnectStage: diagnostics?.disconnectStage,
+    disconnectReason: diagnostics?.disconnectReason,
+    reconnecting: hostReconnecting || reconnecting,
+  });
 
   return (
     <div className="flex shrink-0 items-center justify-between gap-2 border-b border-amber-500/30 bg-amber-500/10 px-3 py-1 text-xs text-foreground">
@@ -73,8 +102,11 @@ export function RemoteWorkbenchBanner({
           <span className="hidden text-[11px] sm:inline">· {accessLabel}</span>
         )}
         {offline && (
-          <span className="truncate text-[11px] text-amber-700 dark:text-amber-300">
-            · 节点离线，当前为只读缓存
+          <span
+            className="truncate text-[11px] text-amber-700 dark:text-amber-300"
+            title={diagnosis.detail || diagnosis.headline}
+          >
+            · {diagnosis.headline}
           </span>
         )}
         {!offline && node.draining && (
@@ -85,7 +117,7 @@ export function RemoteWorkbenchBanner({
       </div>
 
       <div className="flex shrink-0 items-center gap-1.5">
-        {offline && route === "ssh" && onReconnect && (
+        {offline && onReconnect && (
           <Button
             type="button"
             size="xs"
@@ -101,10 +133,10 @@ export function RemoteWorkbenchBanner({
             }}
           >
             <RefreshCw
-              className={`size-3 ${reconnecting ? "animate-spin" : ""}`}
+              className={`size-3 ${reconnecting || hostReconnecting ? "animate-spin" : ""}`}
               data-icon="inline-start"
             />
-            重新连接
+            {reconnecting ? "重连中…" : "重新连接"}
           </Button>
         )}
       </div>

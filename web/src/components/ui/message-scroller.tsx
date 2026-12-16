@@ -60,7 +60,7 @@ const observeVisibleElementRect = (
   if (!element || !targetWindow) return;
   const notify = (width: number, height: number) => {
     if (width <= 0 || height <= 0) return;
-    const rounded = { width: Math.round(width), height: Math.round(height) };
+    const rounded = { width: Math.round(width), height: Math.ceil(height) };
     lastMeasuredViewportRect = rounded;
     cb(rounded);
   };
@@ -110,12 +110,12 @@ type History = {
   historyId?: string;
   positions?: MessagePositions;
 };
-const HistoryContext = React.createContext<
-  | (History & {
-      controls: React.RefObject<ScrollControls | null>;
-    })
-  | null
->(null);
+type HistoryStore = {
+  controls: React.RefObject<ScrollControls | null>;
+  getSnapshot: () => History;
+  subscribe: (listener: () => void) => () => void;
+};
+const HistoryContext = React.createContext<HistoryStore | null>(null);
 
 export function MessageScrollerProvider({
   active = true,
@@ -124,12 +124,37 @@ export function MessageScrollerProvider({
   children,
 }: React.PropsWithChildren<History>) {
   const controls = React.useRef<ScrollControls>(null);
-  const value = React.useMemo(
-    () => ({ active, historyId, positions, controls }),
-    [active, historyId, positions],
+  const snapshotRef = React.useRef<History>({ active, historyId, positions });
+  const listenersRef = React.useRef<Set<() => void>>(new Set());
+  React.useLayoutEffect(() => {
+    const prev = snapshotRef.current;
+    if (
+      prev.active === active &&
+      prev.historyId === historyId &&
+      prev.positions === positions
+    ) {
+      return;
+    }
+    snapshotRef.current = { active, historyId, positions };
+    for (const listener of listenersRef.current) listener();
+  }, [active, historyId, positions]);
+  // Keep provider value referentially constant so toggling `active` on tab
+  // switches does not trigger React context propagation across memoized rows.
+  const store = React.useMemo<HistoryStore>(
+    () => ({
+      controls,
+      getSnapshot: () => snapshotRef.current,
+      subscribe: (listener) => {
+        listenersRef.current.add(listener);
+        return () => {
+          listenersRef.current.delete(listener);
+        };
+      },
+    }),
+    [],
   );
   return (
-    <HistoryContext.Provider value={value}>{children}</HistoryContext.Provider>
+    <HistoryContext.Provider value={store}>{children}</HistoryContext.Provider>
   );
 }
 
@@ -265,8 +290,13 @@ export function MessageTimeline<Item>({
   className?: string;
 }) {
   const { t } = useTranslation();
-  const { active, historyId, positions, controls } =
-    React.useContext(HistoryContext)!;
+  const historyStore = React.useContext(HistoryContext)!;
+  const { controls } = historyStore;
+  const { active, historyId, positions } = React.useSyncExternalStore(
+    historyStore.subscribe,
+    historyStore.getSnapshot,
+    historyStore.getSnapshot,
+  );
   const viewport = React.useRef<HTMLDivElement>(null);
   const tailKey =
     items.length > 0 ? itemKey(items[items.length - 1]) : undefined;
@@ -523,9 +553,12 @@ export function MessageTimeline<Item>({
     scrollPaddingEnd: rowGap + bottomInset,
     gap: rowGap,
     overscan,
-    useFlushSync: false,
-    anchorTo: "end",
-    followOnAppend: true,
+    // Commit incoming rows before this frame's ResizeObserver pass. A tall
+    // stack mounted a frame late can overlap the rows already on screen.
+    // directDomUpdates keeps ordinary scrolling out of React.
+    useFlushSync: Boolean(active),
+    anchorTo: active ? "end" : "start",
+    followOnAppend: Boolean(active),
     scrollEndThreshold: 2,
     directDomUpdates: true,
     directDomUpdatesMode: "position",
@@ -567,6 +600,15 @@ export function MessageTimeline<Item>({
       }
     },
   });
+  // Keep the default first-measure correction. A remounted row (e.g. a
+  // collapsed notice) can also change height while scrolling up. Compensate
+  // only if it was entirely above the viewport, never for a visible reply.
+  list.shouldAdjustScrollPositionOnItemSizeChange = (item, _delta, instance) => {
+    const top = instance.scrollOffset ?? 0;
+    return instance.itemSizeCache.has(item.key)
+      ? item.end <= top
+      : item.start < top;
+  };
   listRef.current = list;
   React.useImperativeHandle(controls, () => ({
     scrollToEnd: () => {
@@ -708,25 +750,23 @@ export function MessageTimeline<Item>({
       programmaticPositionRef.current = false;
       lastWrittenScrollTop.current = null;
     }
-    const viewportResizedWhileHidden =
-      initializedRef.current &&
-      reactivating &&
-      lastViewportRectRef.current !== null &&
-      lastMeasuredViewportRect !== undefined &&
-      (lastViewportRectRef.current.width !== lastMeasuredViewportRect.width ||
-        lastViewportRectRef.current.height !== lastMeasuredViewportRect.height);
     const initialMountAtEnd =
       !initializedRef.current &&
       !saved &&
       itemsRef.current.length > 0 &&
       !windowRef.current.hasNewer;
+    // Do not compare this panel's rect against the shared module-level
+    // `lastMeasuredViewportRect`: in split-pane layouts, sibling panes (e.g.
+    // All Sessions with ChatActiveStrip vs a single-session pane) have
+    // different heights and would falsely trigger synchronous scroll-to-end
+    // reflows on every revisit. Actual resizes while hidden are handled by
+    // this panel's own ResizeObserver and the passive post-layout rAF check.
     const needsRestore =
       (!initializedRef.current && !initialMountAtEnd) ||
       historyChanged ||
       changedWhileHidden ||
       staleSavedCleared ||
-      leftOnProgrammaticJump ||
-      viewportResizedWhileHidden;
+      leftOnProgrammaticJump;
     initializedRef.current = true;
     wasActiveRef.current = true;
     lastHistoryIdRef.current = historyId;

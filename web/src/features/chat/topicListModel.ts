@@ -2,6 +2,7 @@ import type {
   Chat,
   Conversation,
   DelegatedRun,
+  DelegationSettings,
   DiffFile,
   Reference,
   Request,
@@ -17,6 +18,11 @@ import {
   type ChatSourceFilter,
   type ChatSourceGroup,
 } from "../../components/workbench/chatHistoryModel.ts";
+import { visibleActivityRun } from "../../components/workbench/workbenchOverview.ts";
+import {
+  hasSidebarActivity,
+  isConversationCleared,
+} from "../agents/autoClear.ts";
 
 export type TopicStatusFilter = "all" | "active" | "running" | "cleared";
 
@@ -97,6 +103,7 @@ export type TopicLifecycleState =
   | "unread"
   | "draft"
   | "active"
+  | "quiet"
   | "cleared";
 
 export type TopicDiffSummary = {
@@ -136,6 +143,7 @@ export type TopicListItemSummary = {
   hasDraft: boolean;
   pendingCount: number;
   runningLike: boolean;
+  quiet: boolean;
   cleared: boolean;
   canClear: boolean;
   unreadSequence: number;
@@ -189,19 +197,31 @@ export function classifyTopicState({
   pendingCount,
   pinned,
   hasDraft,
+  hasActiveWatch = false,
+  delegationSettings,
   readCursors,
   clearedCursors,
 }: {
   sessionId: string;
   conversation?: Pick<
     Conversation,
-    "id" | "unreadSequence" | "clearedSequence"
+    | "id"
+    | "unreadSequence"
+    | "readSequence"
+    | "clearedSequence"
+    | "messageAt"
+    | "backgroundOnly"
   >;
   latestStatus: string;
-  liveRuns: readonly Pick<Run, "status" | "waitingOn">[];
+  liveRuns: readonly Pick<
+    Run,
+    "status" | "waitingOn" | "quiet" | "localDelegation"
+  >[];
   pendingCount: number;
   pinned: boolean;
   hasDraft: boolean;
+  hasActiveWatch?: boolean;
+  delegationSettings?: DelegationSettings;
   readCursors?: Record<string, number>;
   clearedCursors?: Record<string, number>;
 }): Pick<
@@ -211,13 +231,23 @@ export function classifyTopicState({
   | "hasDraft"
   | "pendingCount"
   | "runningLike"
+  | "quiet"
   | "cleared"
   | "canClear"
   | "unreadSequence"
 > {
   const unreadSequence = conversation?.unreadSequence ?? 0;
+  const effectiveRead = Math.max(
+    readCursors?.[sessionId] ?? 0,
+    conversation?.readSequence ?? 0,
+  );
   const unread = Boolean(
-    conversation && unreadSequence > (readCursors?.[sessionId] ?? 0),
+    conversation &&
+      !conversation.backgroundOnly &&
+      unreadSequence > effectiveRead,
+  );
+  const visibleLiveRuns = liveRuns.filter((run) =>
+    visibleActivityRun(run, delegationSettings),
   );
   const hasWorkingRun =
     liveRuns.some((run) => isWorkingStatus(run.status)) ||
@@ -231,26 +261,44 @@ export function classifyTopicState({
     latestStatus === "queued";
   const runningLike = hasWorkingRun || hasWaitingUser || hasQueuedRun;
 
-  // Match AgentSidebar.tsx active-run semantics: any non-queued/non-paused live
-  // run or waiting dependency keeps the conversation active and non-clearable.
-  const sidebarLiveRun = liveRuns.some(
+  // Match AgentSidebar.tsx + selectAgentActivity foreground semantics so the
+  // "Active" filter, status pills, and Clear action stay 1:1 aligned with the sidebar.
+  const sidebarLiveRun = visibleLiveRuns.some(
     (run) =>
       (run.status !== "queued" && run.status !== "paused") ||
       Boolean(run.waitingOn?.length),
   );
+  const promotedToForeground =
+    pinned ||
+    unread ||
+    sidebarLiveRun ||
+    pendingCount > 0 ||
+    hasDraft ||
+    hasActiveWatch;
+  const quiet =
+    !promotedToForeground &&
+    (conversation !== undefined
+      ? !hasSidebarActivity(conversation)
+      : liveRuns.length > 0 && visibleLiveRuns.length === 0);
   const readAndIdle =
-    !unread && !sidebarLiveRun && !runningLike && pendingCount === 0 && !hasDraft;
+    !unread &&
+    !sidebarLiveRun &&
+    !runningLike &&
+    pendingCount === 0 &&
+    !hasDraft &&
+    !hasActiveWatch;
 
   const hasExplicitCleared =
     clearedCursors !== undefined && Object.hasOwn(clearedCursors, sessionId);
-  const clearedSeq = hasExplicitCleared
+  const effectiveCleared = hasExplicitCleared
     ? clearedCursors[sessionId]!
-    : conversation?.clearedSequence && conversation.clearedSequence > 0
-      ? conversation.clearedSequence
-      : -1;
+    : (conversation?.clearedSequence ?? 0);
   const cleared =
-    readAndIdle && !pinned && clearedSeq >= 0 && unreadSequence <= clearedSeq;
-  const canClear = readAndIdle && !pinned && !cleared;
+    !quiet &&
+    readAndIdle &&
+    !pinned &&
+    isConversationCleared({ unreadSequence }, effectiveCleared);
+  const canClear = !quiet && readAndIdle && !pinned && !cleared;
 
   let lifecycle: TopicLifecycleState;
   if (cleared) lifecycle = "cleared";
@@ -262,6 +310,7 @@ export function classifyTopicState({
   else if (latestStatus === "interrupted") lifecycle = "interrupted";
   else if (unread) lifecycle = "unread";
   else if (hasDraft) lifecycle = "draft";
+  else if (quiet) lifecycle = "quiet";
   else lifecycle = "active";
 
   return {
@@ -270,6 +319,7 @@ export function classifyTopicState({
     hasDraft,
     pendingCount,
     runningLike,
+    quiet,
     cleared,
     canClear,
     unreadSequence,
@@ -277,12 +327,14 @@ export function classifyTopicState({
 }
 
 export function matchesTopicFilter(
-  state: Pick<TopicListItemSummary, "cleared" | "runningLike">,
+  state: Pick<TopicListItemSummary, "cleared" | "runningLike"> & {
+    quiet?: boolean;
+  },
   filter: TopicStatusFilter,
 ): boolean {
   switch (filter) {
     case "active":
-      return !state.cleared;
+      return !state.cleared && !state.quiet;
     case "running":
       return state.runningLike;
     case "cleared":
@@ -293,7 +345,9 @@ export function matchesTopicFilter(
 }
 
 export function countTopicFilters(
-  states: Iterable<Pick<TopicListItemSummary, "cleared" | "runningLike">>,
+  states: Iterable<
+    Pick<TopicListItemSummary, "cleared" | "runningLike"> & { quiet?: boolean }
+  >,
 ): TopicFilterCounts {
   let all = 0;
   let active = 0;
@@ -302,7 +356,7 @@ export function countTopicFilters(
   for (const state of states) {
     all += 1;
     if (state.cleared) cleared += 1;
-    else active += 1;
+    else if (!state.quiet) active += 1;
     if (state.runningLike) running += 1;
   }
   return { all, active, running, cleared };
@@ -496,7 +550,10 @@ export function buildActiveChatSummaries({
   const unreadByChat = new Map<string, number>();
   for (const conv of overview.conversations) {
     if (conv.agentId !== agentId || conv.backgroundOnly) continue;
-    if (conv.unreadSequence > (readCursors[conv.id] ?? 0)) {
+    if (
+      conv.unreadSequence >
+      Math.max(readCursors[conv.id] ?? 0, conv.readSequence ?? 0)
+    ) {
       unreadByChat.set(conv.chatId, (unreadByChat.get(conv.chatId) ?? 0) + 1);
     }
   }
@@ -649,7 +706,9 @@ export function buildUnifiedSessionSwitchGroups({
     const isPinned = pinnedIds.has(conv.id) || (conv.pinnedAt ?? 0) > 0;
     const running = runningSessions.has(conv.id);
     const waiting = waitingSessions.has(conv.id);
-    const unread = conv.unreadSequence > (readCursors[conv.id] ?? 0);
+    const unread =
+      conv.unreadSequence >
+      Math.max(readCursors[conv.id] ?? 0, conv.readSequence ?? 0);
     const hasDraft = Boolean(
       draftActivity?.has(conv.id) ||
         (kind === "main" && draftActivity?.has(conv.chatId)),

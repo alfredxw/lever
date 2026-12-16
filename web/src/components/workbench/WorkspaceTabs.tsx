@@ -162,6 +162,13 @@ const resolveTabCollision: CollisionDetection = (args) => {
     : [pane];
 };
 
+const workspacePointerSensorOptions = { activationConstraint: { distance: 6 } };
+const workspaceDragAutoScroll = {
+  activator: AutoScrollActivator.DraggableRect,
+};
+const workspaceDragAccessibility =
+  typeof document !== "undefined" ? { container: document.body } : undefined;
+
 export function WorkspaceDrag({
   scope,
   children,
@@ -178,25 +185,36 @@ export function WorkspaceDrag({
     setDragScope(scope);
   }
   const sensors = useSensors(
-    useSensor(PointerSensor, { activationConstraint: { distance: 6 } }),
+    useSensor(PointerSensor, workspacePointerSensorOptions),
+  );
+  const modifiers = useMemo(
+    () => [
+      ({
+        transform,
+        activeNodeRect,
+      }: {
+        transform: { x: number; y: number; scaleX: number; scaleY: number };
+        activeNodeRect: ClientRect | null;
+      }) => ({
+        ...transform,
+        x:
+          drag && activeNodeRect
+            ? Math.max(
+                drag.row.left - activeNodeRect.left,
+                Math.min(drag.row.right - activeNodeRect.right, transform.x),
+              )
+            : transform.x,
+        y: 0,
+      }),
+    ],
+    [drag],
   );
   return (
     <DndContext
       sensors={sensors}
-      autoScroll={{ activator: AutoScrollActivator.DraggableRect }}
-      modifiers={[
-        ({ transform, activeNodeRect }) => ({
-          ...transform,
-          x:
-            drag && activeNodeRect
-              ? Math.max(
-                  drag.row.left - activeNodeRect.left,
-                  Math.min(drag.row.right - activeNodeRect.right, transform.x),
-                )
-              : transform.x,
-          y: 0,
-        }),
-      ]}
+      accessibility={workspaceDragAccessibility}
+      autoScroll={workspaceDragAutoScroll}
+      modifiers={modifiers}
       collisionDetection={resolveTabCollision}
       onDragStart={({ active, activatorEvent }) => {
         const target = activatorEvent.target;

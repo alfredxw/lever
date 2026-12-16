@@ -6,9 +6,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
 
 function context() {
   return JSON.parse(
@@ -39,12 +37,11 @@ async function createAgent(page: Page, name: string, scope: string) {
 }
 
 async function send(page: Page, text: string) {
-  const mode = page.getByRole("button", { name: "话题", exact: true });
-  if ((await mode.getAttribute("aria-pressed")) === "true") await mode.click();
   const input = page.getByRole("textbox", { name: "发送消息", exact: true });
   await input.click();
   await input.fill(text);
   await page.getByRole("button", { name: "发送", exact: true }).click();
+  await page.getByRole("button", { name: "在当前对话展开话题" }).click();
   await expect(page.locator(".run-content").last()).toHaveAttribute(
     "data-status",
     "completed",
@@ -76,13 +73,17 @@ const PORTFOLIO_ROW = [
   "**【信号 2/4/5】**现价距52周高点跌46%，FCFE DCF基准 449 HKD（未计5054亿上市投资组合！），保守DCF 297 HKD。Q3广告+19%（AI AdBrain驱动），Q3 FCF转负系算力预付款一次性冲击，剔除后为正；10x PE已定价零增长，赔率极佳。",
 ];
 
-const PORTFOLIO_MARKDOWN = [
+const WIDE_TABLE = [
   "### A. 推荐持仓组合（8只，按仓位从高到低排序，合计 100%）",
   "",
   `| ${PORTFOLIO_HEADERS.join(" | ")} |`,
   `| ${PORTFOLIO_HEADERS.map(() => "---").join(" | ")} |`,
   `| ${PORTFOLIO_ROW.join(" | ")} |`,
   "",
+].join("\n");
+
+const PORTFOLIO_MARKDOWN = [
+  WIDE_TABLE,
   "### B. 三列对比（窄栏不应多余横滚）",
   "",
   "| 方案 | 优点 | 缺点 |",
@@ -102,17 +103,13 @@ test("wide Markdown tables keep readable column widths, break out cleanly, and p
 }, testInfo) => {
   await page.setViewportSize({ width: 1520, height: 920 });
   const { scope } = context();
-  const hostDir = realpathSync(mkdtempSync(join(tmpdir(), "lever-table-")));
+  const hostDir = realpathSync(mkdtempSync(join(scope, "lever-table-")));
   const docPath = join(hostDir, "portfolio.md");
   writeFileSync(docPath, PORTFOLIO_MARKDOWN);
 
   try {
     await createAgent(page, "表格排版 Agent", scope);
-    const chatPayload = [
-      PORTFOLIO_MARKDOWN,
-      "",
-      `完整报告：[portfolio.md](${pathToFileURL(docPath).href})`,
-    ].join("\n");
+    const chatPayload = `${PORTFOLIO_MARKDOWN}\n\n完整报告：[portfolio.md](${docPath})`;
 
     await page.route(
       "**/api/messages",
@@ -161,6 +158,9 @@ test("wide Markdown tables keep readable column widths, break out cleanly, and p
       };
     });
 
+    expect(chatWideMetrics.scrollerScrollWidth).toBeGreaterThan(
+      chatWideMetrics.scrollerClientWidth,
+    );
     expect(chatWideMetrics.blockWidth).toBeGreaterThan(
       chatWideMetrics.headingWidth + 100,
     );
@@ -181,7 +181,7 @@ test("wide Markdown tables keep readable column widths, break out cleanly, and p
 
     // 3. Hovering reveals the expand button strictly ABOVE the table header (no overlap).
     await wideBlock.hover();
-    const expandButton = wideBlock.getByRole("button", { name: "展开表格" });
+    const expandButton = wideBlock.getByRole("button", { name: "放大表格" });
     await expect(expandButton).toBeVisible();
     const overlapMetrics = await Promise.all([
       expandButton.boundingBox(),
@@ -247,7 +247,7 @@ test("wide Markdown tables keep readable column widths, break out cleanly, and p
 
     // Expand dialog renders the full table cleanly.
     await previewWideBlock.hover();
-    await previewWideBlock.getByRole("button", { name: "展开表格" }).click();
+    await previewWideBlock.getByRole("button", { name: "放大表格" }).click();
     const dialog = page.getByRole("dialog");
     await expect(dialog).toBeVisible();
     await expect(dialog.locator(".response-table-preview table")).toBeVisible();
@@ -275,46 +275,8 @@ test("Notes TipTap editor gives multi-column Markdown tables readable widths and
   await page.goto(context().url);
 
   const title = "Wide Note Table Fixture";
-  const headerCell = (text: string) => ({
-    type: "tableHeader",
-    content: [{ type: "paragraph", content: [{ type: "text", text }] }],
-  });
-  const bodyCell = (text: string) => ({
-    type: "tableCell",
-    content: [{ type: "paragraph", content: [{ type: "text", text }] }],
-  });
-
   const created = await page.request.post("/api/tasks/notes", {
-    data: {
-      id: crypto.randomUUID(),
-      title,
-      content: {
-        type: "doc",
-        content: [
-          {
-            type: "heading",
-            attrs: { level: 2 },
-            content: [{ type: "text", text: "推荐持仓组合" }],
-          },
-          {
-            type: "table",
-            content: [
-              {
-                type: "tableRow",
-                content: PORTFOLIO_HEADERS.map(headerCell),
-              },
-              {
-                type: "tableRow",
-                content: PORTFOLIO_ROW.map((cell) =>
-                  bodyCell(cell.replaceAll("`", "").replaceAll("**", "")),
-                ),
-              },
-            ],
-          },
-          { type: "paragraph" },
-        ],
-      },
-    },
+    data: { id: crypto.randomUUID(), title, markdown: WIDE_TABLE },
   });
   expect(created.ok()).toBeTruthy();
 

@@ -307,7 +307,11 @@ export function buildChatHistory({
       const conversationDraftIso = draftUpdatedAtIso(conversationDraftMs);
       const conversationUnread =
         !conversation.backgroundOnly &&
-        conversation.unreadSequence > (readCursors[conversation.id] ?? 0);
+        conversation.unreadSequence >
+          Math.max(
+            readCursors[conversation.id] ?? 0,
+            conversation.readSequence ?? 0,
+          );
       if (conversationUnread) {
         unread = true;
       }

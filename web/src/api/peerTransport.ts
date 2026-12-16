@@ -141,11 +141,42 @@ function ensureCommandId(body: unknown): unknown {
 }
 
 function normalizeRun(run: Run, fallbackItems?: Run["items"]): Run {
-  const items = Array.isArray(run.items)
-    ? run.items
-    : Array.isArray(fallbackItems)
-      ? fallbackItems
-      : [];
+  let items: Run["items"];
+  if (Array.isArray(run.items)) {
+    if (
+      (run.status === "running" || run.status === "starting") &&
+      Array.isArray(fallbackItems) &&
+      fallbackItems.length > 0
+    ) {
+      if (run.items.length === 0) {
+        items = fallbackItems;
+      } else {
+        const fbById = new Map(fallbackItems.map((it) => [it.id, it]));
+        let patched = false;
+        const merged = run.items.map((it) => {
+          const fb = fbById.get(it.id);
+          if (
+            fb &&
+            typeof fb.text === "string" &&
+            typeof it.text === "string" &&
+            fb.text.length > it.text.length &&
+            fb.text.startsWith(it.text)
+          ) {
+            patched = true;
+            return { ...it, text: fb.text };
+          }
+          return it;
+        });
+        items = patched ? merged : run.items;
+      }
+    } else {
+      items = run.items;
+    }
+  } else if (Array.isArray(fallbackItems)) {
+    items = fallbackItems;
+  } else {
+    items = [];
+  }
   const attachments = Array.isArray(run.attachments) ? run.attachments : [];
   if (items === run.items && attachments === run.attachments) return run;
   return { ...run, items, attachments };
@@ -395,7 +426,16 @@ async function fetchComposerMeta(
     })
     .catch((err) => {
       if (refresh) throw err;
-      return null;
+      // Preserve existing React Query cache & retries on transient network/5xx
+      // errors instead of caching an empty provider catalog for 60s-5m.
+      const status =
+        typeof (err as { status?: unknown })?.status === "number"
+          ? ((err as { status: number }).status)
+          : 0;
+      if (status === 404 || status === 403 || status === 426) {
+        return null;
+      }
+      throw err;
     })
     .finally(() => {
       composerMetaInflight.delete(inflightKey);
@@ -917,6 +957,25 @@ export async function peerApi<T>(
         targetChatId = matchedRun?.chatId;
         targetSessionId = matchedRun?.sessionId;
         targetAgentId = matchedRun?.agentId;
+        // Optimistically clear pending approval requests for this run so the
+        // approval card dismisses immediately instead of waiting a second RTT.
+        const allowFlag =
+          body &&
+          typeof body === "object" &&
+          !Array.isArray(body) &&
+          (body as Record<string, unknown>).allow === true;
+        if (allowFlag) {
+          queryClient.setQueryData<Overview>(["overview"], (old) =>
+            old
+              ? {
+                  ...old,
+                  requests: old.requests.filter(
+                    (r) => !(r.runId === runId && r.kind === "approval"),
+                  ),
+                }
+              : old,
+          );
+        }
       }
       void queryClient.invalidateQueries({
         queryKey: targetChatId ? ["chat", targetChatId] : ["chat"],
@@ -966,9 +1025,7 @@ export async function peerApi<T>(
           available: boolean;
           capabilities?: ProviderCapabilities;
         }>
-      >(nodeSubPath(peer.nodeId, "/providers"), undefined, "GET", signal).catch(
-        () => [],
-      );
+      >(nodeSubPath(peer.nodeId, "/providers"), undefined, "GET", signal);
       return items.map(
         (item): ProviderInfo => ({
           id: item.id,
@@ -1032,10 +1089,7 @@ export async function peerApi<T>(
         undefined,
         "GET",
         signal,
-      ).catch((err) => {
-        if (refresh) throw err;
-        return [] as ModelInfo[];
-      });
+      );
       const fallback: Catalog = {
         provider: providerId,
         models: Array.isArray(models) ? models : [],
@@ -1284,8 +1338,13 @@ export async function peerApi<T>(
           return [];
       }
     };
-    if (!canWorkspace || !peer.node.online) {
+    if (!canWorkspace) {
       return emptyForWorks() as T;
+    }
+    if (!peer.node.online) {
+      throw Object.assign(new Error("Target computer is offline"), {
+        status: 503,
+      });
     }
     return rawRequest<T>(nodeSubPath(peer.nodeId, path), undefined, "GET", signal);
   }

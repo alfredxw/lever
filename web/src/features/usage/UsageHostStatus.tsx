@@ -121,7 +121,7 @@ export function UsageHostIssueCard({
     badgeText = t("usage.hostOnlineBadge");
   }
 
-  const canReconnect = kind === "offline" && isSsh && Boolean(onReconnect);
+  const canReconnect = kind === "offline" && host.isRemote && Boolean(onReconnect);
   const canRetry =
     (kind === "error" || kind === "read_failed") &&
     host.online &&

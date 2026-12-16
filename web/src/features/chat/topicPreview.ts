@@ -3,6 +3,27 @@ import { stripCitationMarkers } from "./chatCitations.ts";
 
 export const TOPIC_PREVIEW_MAX_ITEMS = 5;
 export const TOPIC_PREVIEW_RUN_LIMIT = 5;
+const TOPIC_PREVIEW_TEXT_CAP = 480;
+const TOPIC_PREVIEW_RAW_CAP = 1200;
+
+function sliceRawForPreview(raw: string, maxRaw: number): string {
+  if (raw.length <= maxRaw) return raw;
+  let end = maxRaw;
+  // Avoid cutting inside an opaque citation/visualize marker (\uE200...\uE201).
+  const openMarker = raw.lastIndexOf("\uE200", end);
+  if (openMarker >= 0) {
+    const closeMarker = raw.indexOf("\uE201", openMarker);
+    if (closeMarker === -1 || closeMarker >= end) {
+      end = openMarker;
+    }
+  }
+  // Avoid splitting a UTF-16 surrogate pair.
+  if (end > 0) {
+    const code = raw.charCodeAt(end - 1);
+    if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+  }
+  return raw.slice(0, end);
+}
 
 export type TopicPreviewItem = {
   id: string;
@@ -27,9 +48,17 @@ function extractVisualizeTitle(rawJSON: string): string {
   }
 }
 
-export function formatTopicPreviewText(raw: string, streaming = false): string {
+export function formatTopicPreviewText(
+  raw: string,
+  streaming = false,
+  maxLength?: number,
+): string {
   if (!raw) return "";
-  let text = stripCitationMarkers(raw, streaming);
+  const bounded =
+    maxLength && maxLength > 0
+      ? sliceRawForPreview(raw, Math.max(TOPIC_PREVIEW_RAW_CAP, maxLength * 2))
+      : raw;
+  let text = stripCitationMarkers(bounded, streaming);
   text = text.replace(VISUALIZE_MARKER_RE, (_, payload: string) => {
     const title = extractVisualizeTitle(payload);
     return title ? ` ${title} ` : " ";
@@ -62,6 +91,9 @@ export function formatTopicPreviewText(raw: string, streaming = false): string {
     .replace(/\s+/g, " ")
     .trim();
 
+  if (maxLength && text.length > maxLength) {
+    return text.slice(0, maxLength);
+  }
   return text;
 }
 
@@ -72,7 +104,7 @@ function userMessagePreviewText(message: Pick<Message, "input" | "quote" | "atta
     message.attachments.map((file) => file.name).join(", ") ||
     message.references?.map((ref) => ref.name).join(", ") ||
     "";
-  return formatTopicPreviewText(raw);
+  return formatTopicPreviewText(raw, false, TOPIC_PREVIEW_TEXT_CAP);
 }
 
 function isCountedReplyRun(run: Run, rootId: string): boolean {
@@ -125,9 +157,20 @@ export function buildTopicPreview({
           });
         }
       } else if (item.kind === "text" && item.text.trim()) {
-        const formatted = formatTopicPreviewText(item.text, streaming);
-        if (!formatted) continue;
         const previous = output.at(-1);
+        if (previous && !previous.user && previous.text.length >= TOPIC_PREVIEW_TEXT_CAP) {
+          continue;
+        }
+        const remaining =
+          previous && !previous.user
+            ? Math.max(1, TOPIC_PREVIEW_TEXT_CAP - previous.text.length)
+            : TOPIC_PREVIEW_TEXT_CAP;
+        const formatted = formatTopicPreviewText(
+          item.text,
+          streaming,
+          remaining,
+        );
+        if (!formatted) continue;
         if (previous && !previous.user) previous.text += " " + formatted;
         else
           output.push({

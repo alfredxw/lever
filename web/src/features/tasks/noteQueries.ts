@@ -41,7 +41,7 @@ export const taskNotesQuery = queryOptions({
   staleTime: 60_000,
   queryFn: ({ client, signal }) =>
     clientApi<TaskNoteSummary[]>(client, "/tasks/notes", undefined, "GET", signal),
-  refetchOnWindowFocus: "always",
+  refetchOnWindowFocus: true,
 });
 
 export const taskNoteQuery = (id: string) =>

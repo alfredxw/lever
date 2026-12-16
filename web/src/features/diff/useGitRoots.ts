@@ -27,7 +27,8 @@ export function useGitRoots(
           signal,
         ),
       enabled: !!agentId && (!!sessionId || !!roots?.length),
-      refetchOnWindowFocus: "always",
+      staleTime: 60_000,
+      refetchOnWindowFocus: true,
     },
     queryClient,
   );

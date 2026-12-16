@@ -208,6 +208,36 @@ async function seedCollapseChat(
   await expect(page.locator('[data-run-id="run-long"]')).toBeVisible();
 }
 
+test("virtual topic rows never measure the full prompt before folding", async ({
+  page,
+}) => {
+  // Sample at mount, before ResizeObserver can change the virtual scroll
+  // range and evict the card. Checking only the settled height misses the loop.
+  await page.addInitScript(() => {
+    const observer = new MutationObserver(() => {
+      const viewport = document.querySelector<HTMLElement>(
+        '[data-session-id="session-collapse-topic"] .user-message-body-viewport',
+      );
+      if (!viewport?.clientHeight) return;
+      viewport.dataset.mountHeight = String(viewport.clientHeight);
+      observer.disconnect();
+    });
+    observer.observe(document, { childList: true, subtree: true });
+  });
+  await seedCollapseChat(page);
+  const viewport = page.locator(
+    '[data-session-id="session-collapse-topic"] [data-collapsed="true"] .user-message-body-viewport',
+  );
+  await expect(viewport).toBeVisible();
+  const metrics = await viewport.evaluate((el) => ({
+    initial: Number(el.dataset.mountHeight),
+    folded: el.clientHeight,
+    full: el.scrollHeight,
+  }));
+  expect(metrics.full).toBeGreaterThan(metrics.folded);
+  expect(metrics.initial).toBe(metrics.folded);
+});
+
 test("long user messages collapse with bottom fade, expand cleanly, and preserve topic chrome", async ({
   page,
 }) => {

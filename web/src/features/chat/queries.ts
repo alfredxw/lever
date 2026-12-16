@@ -1,11 +1,13 @@
-import { useCallback, type PointerEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type PointerEvent } from "react";
 import {
   infiniteQueryOptions,
   queryOptions,
   useQuery,
+  useQueryClient,
+  type InfiniteData,
   type QueryClient,
 } from "@tanstack/react-query";
-import { clientApi, fetchLocalOverview, localQueryClient } from "@/api/client";
+import { active, clientApi, fetchLocalOverview, localQueryClient } from "@/api/client";
 import { MaxHistoryPageSize } from "@/api/hub.gen";
 import type {
   AgentTopicsView,
@@ -13,6 +15,8 @@ import type {
   ChatView,
   ComparisonResult,
   Overview,
+  Run,
+  Session,
   SessionRuns,
   SessionView,
 } from "@/api/types.gen";
@@ -48,26 +52,21 @@ const newerCursor = (page: {
   page.nextAfter ? { after: page.nextAfter } : undefined;
 
 export function useChatActivity(chatId: string, enabled: boolean) {
-  return useQuery({
-    queryKey: ["overview"],
-    queryFn: fetchLocalOverview,
-    staleTime: Infinity,
-    enabled,
-    subscribed: enabled,
-    select: useCallback(
-      (overview: Overview) => ({
-        agents: overview.agents,
-        chat: overview.chats.find((item) => item.id === chatId),
-        runs: overview.runs.filter((run) => run.chatId === chatId),
-        // Comparison Topics can belong to other Chats. Each reply selects its own run's requests.
-        requests: overview.requests,
-      }),
-      [chatId],
-    ),
-  });
-}
-
-export function useAgentChatsOverview(agentId: string, enabled: boolean) {
+  const prevRef = useRef<
+    | {
+        chatId: string;
+        agents: Overview["agents"];
+        chats: Overview["chats"];
+        requests: Overview["requests"];
+        result: {
+          agents: Overview["agents"];
+          chat: Overview["chats"][number] | undefined;
+          runs: Overview["runs"];
+          requests: Overview["requests"];
+        };
+      }
+    | undefined
+  >(undefined);
   return useQuery({
     queryKey: ["overview"],
     queryFn: fetchLocalOverview,
@@ -76,9 +75,120 @@ export function useAgentChatsOverview(agentId: string, enabled: boolean) {
     subscribed: enabled,
     select: useCallback(
       (overview: Overview) => {
+        const prev = prevRef.current;
+        const runs = overview.runs.filter((run) => run.chatId === chatId);
+        if (
+          prev &&
+          prev.chatId === chatId &&
+          prev.agents === overview.agents &&
+          prev.chats === overview.chats &&
+          prev.requests === overview.requests &&
+          sameRunRefs(prev.result.runs, runs)
+        ) {
+          return prev.result;
+        }
+        const result = {
+          agents: overview.agents,
+          chat:
+            prev && prev.chatId === chatId && prev.chats === overview.chats
+              ? prev.result.chat
+              : overview.chats.find((item) => item.id === chatId),
+          runs,
+          // Comparison Topics can belong to other Chats. Each reply selects its own run's requests.
+          requests: overview.requests,
+        };
+        prevRef.current = {
+          chatId,
+          agents: overview.agents,
+          chats: overview.chats,
+          requests: overview.requests,
+          result,
+        };
+        return result;
+      },
+      [chatId],
+    ),
+  });
+}
+
+type AgentChatsOverviewResult = {
+  agents: Overview["agents"];
+  chats: Overview["chats"];
+  conversations: Overview["conversations"];
+  runs: {
+    chatId: string;
+    sessionId: string;
+    status: Run["status"];
+    waiting: boolean;
+    waitingBlocked: boolean;
+    quiet: boolean | undefined;
+    localDelegation: boolean | undefined;
+  }[];
+  requests: Overview["requests"];
+  delegationSettings: Overview["delegationSettings"];
+};
+
+export function useAgentChatsOverview(agentId: string, enabled: boolean) {
+  const prevRef = useRef<
+    | {
+        agentId: string;
+        agents: Overview["agents"];
+        chats: Overview["chats"];
+        conversations: Overview["conversations"];
+        requests: Overview["requests"];
+        delegationSettings: Overview["delegationSettings"];
+        result: AgentChatsOverviewResult;
+      }
+    | undefined
+  >(undefined);
+  return useQuery({
+    queryKey: ["overview"],
+    queryFn: fetchLocalOverview,
+    staleTime: Infinity,
+    enabled,
+    subscribed: enabled,
+    select: useCallback(
+      (overview: Overview): AgentChatsOverviewResult => {
+        const prev = prevRef.current;
+        if (
+          prev &&
+          prev.agentId === agentId &&
+          prev.agents === overview.agents &&
+          prev.chats === overview.chats &&
+          prev.conversations === overview.conversations &&
+          prev.requests === overview.requests &&
+          prev.delegationSettings === overview.delegationSettings
+        ) {
+          let matchIndex = 0;
+          let sameRuns = true;
+          const prevRuns = prev.result.runs;
+          for (const run of overview.runs) {
+            if (run.agentId !== agentId) continue;
+            const prevRun = prevRuns[matchIndex++];
+            if (
+              !prevRun ||
+              prevRun.chatId !== run.chatId ||
+              prevRun.sessionId !== run.sessionId ||
+              prevRun.status !== run.status ||
+              prevRun.waiting !==
+                (run.status === "queued" && Boolean(run.waitingOn?.length)) ||
+              prevRun.waitingBlocked !==
+                Boolean(run.waitingOn?.some((d) => d.blocked)) ||
+              prevRun.quiet !== run.quiet ||
+              prevRun.localDelegation !== run.localDelegation
+            ) {
+              sameRuns = false;
+              break;
+            }
+          }
+          if (sameRuns && matchIndex === prevRuns.length) {
+            return prev.result;
+          }
+        }
         const chats = overview.chats.filter((chat) => chat.agentId === agentId);
         const chatIds = new Set(chats.map((chat) => chat.id));
-        return {
+        const result: AgentChatsOverviewResult = {
+          agents: overview.agents,
           chats,
           conversations: overview.conversations.filter(
             (conversation) => conversation.agentId === agentId,
@@ -100,13 +210,37 @@ export function useAgentChatsOverview(agentId: string, enabled: boolean) {
           requests: overview.requests.filter((req) => chatIds.has(req.chatId)),
           delegationSettings: overview.delegationSettings,
         };
+        prevRef.current = {
+          agentId,
+          agents: overview.agents,
+          chats: overview.chats,
+          conversations: overview.conversations,
+          requests: overview.requests,
+          delegationSettings: overview.delegationSettings,
+          result,
+        };
+        return result;
       },
       [agentId],
     ),
   });
 }
 
-export function useAgentLiveRuns(agentId: string, enabled: boolean) {
+export type LiveRunMeta = Omit<Run, "items">;
+
+function sameRunMeta(prev: LiveRunMeta, run: Run): boolean {
+  const prevKeys = Object.keys(prev) as (keyof LiveRunMeta)[];
+  for (const key of prevKeys) {
+    if (prev[key] !== run[key]) return false;
+  }
+  const runKeyCount = Object.keys(run).length - (Object.hasOwn(run, "items") ? 1 : 0);
+  return runKeyCount === prevKeys.length;
+}
+
+export function useAgentLiveRunsMeta(agentId: string, enabled: boolean) {
+  const prevRef = useRef<{ agentId: string; result: LiveRunMeta[] } | undefined>(
+    undefined,
+  );
   return useQuery({
     queryKey: ["overview"],
     queryFn: fetchLocalOverview,
@@ -114,11 +248,164 @@ export function useAgentLiveRuns(agentId: string, enabled: boolean) {
     enabled,
     subscribed: enabled,
     select: useCallback(
-      (overview: Overview) =>
-        overview.runs.filter((run) => run.agentId === agentId),
+      (overview: Overview): LiveRunMeta[] => {
+        const prev = prevRef.current;
+        if (prev && prev.agentId === agentId) {
+          let matchIndex = 0;
+          let same = true;
+          for (const run of overview.runs) {
+            if (run.agentId !== agentId) continue;
+            const prevMeta = prev.result[matchIndex++];
+            if (!prevMeta || !sameRunMeta(prevMeta, run)) {
+              same = false;
+              break;
+            }
+          }
+          if (same && matchIndex === prev.result.length) {
+            return prev.result;
+          }
+        }
+        const result = overview.runs
+          .filter((run) => run.agentId === agentId)
+          .map(({ items: _items, ...meta }) => meta);
+        prevRef.current = { agentId, result };
+        return result;
+      },
       [agentId],
     ),
   });
+}
+
+const emptySessionLiveRuns: Run[] = [];
+
+function sessionRunsFor(
+  overview: Overview | undefined,
+  sessionId: string,
+): Run[] {
+  if (!overview?.runs.length) return emptySessionLiveRuns;
+  let result: Run[] | undefined;
+  for (const run of overview.runs) {
+    if (run.sessionId !== sessionId) continue;
+    if (!result) result = [run];
+    else result.push(run);
+  }
+  return result ?? emptySessionLiveRuns;
+}
+
+function sameRunRefs(a: readonly Run[], b: readonly Run[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function sameRunStructure(a: readonly Run[], b: readonly Run[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const prev = a[i];
+    const next = b[i];
+    if (
+      prev.id !== next.id ||
+      prev.status !== next.status ||
+      prev.modelQueuePosition !== next.modelQueuePosition ||
+      prev.pauseRequested !== next.pauseRequested ||
+      prev.error !== next.error
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Subscribes to live streaming Run updates for a single session, throttling
+ * text-only streaming deltas while delivering lifecycle/status changes
+ * immediately so background Topic cards never trigger 60fps list re-renders.
+ */
+export function useSessionLiveRuns(
+  sessionId: string,
+  enabled: boolean,
+  throttleMs = 250,
+): Run[] {
+  const queryClient = useQueryClient();
+  const [runs, setRuns] = useState<Run[]>(() =>
+    enabled
+      ? sessionRunsFor(queryClient.getQueryData<Overview>(["overview"]), sessionId)
+      : emptySessionLiveRuns,
+  );
+  const committedRef = useRef<Run[]>(runs);
+  committedRef.current = runs;
+
+  useEffect(() => {
+    if (!enabled) {
+      if (committedRef.current.length > 0) {
+        committedRef.current = emptySessionLiveRuns;
+        setRuns(emptySessionLiveRuns);
+      }
+      return;
+    }
+    let lastCommitAt = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let pending: Run[] | undefined;
+
+    const commit = (next: Run[]) => {
+      pending = undefined;
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      if (sameRunRefs(committedRef.current, next)) return;
+      lastCommitAt = performance.now();
+      committedRef.current = next;
+      setRuns(next);
+    };
+
+    const sync = () => {
+      const next = sessionRunsFor(
+        queryClient.getQueryData<Overview>(["overview"]),
+        sessionId,
+      );
+      if (sameRunRefs(committedRef.current, next)) {
+        pending = undefined;
+        return;
+      }
+      const structuralChange = !sameRunStructure(committedRef.current, next);
+      const elapsed = performance.now() - lastCommitAt;
+      if (structuralChange || elapsed >= throttleMs) {
+        commit(next);
+        return;
+      }
+      pending = next;
+      if (timer === undefined) {
+        timer = setTimeout(() => {
+          timer = undefined;
+          if (pending) commit(pending);
+        }, Math.max(16, throttleMs - elapsed));
+      }
+    };
+
+    sync();
+    const unsubscribe = queryClient.getQueryCache().subscribe((event) => {
+      if (event.type !== "updated") return;
+      if (event.query.queryKey[0] !== "overview") return;
+      sync();
+    });
+    return () => {
+      unsubscribe();
+      if (timer !== undefined) clearTimeout(timer);
+    };
+  }, [enabled, queryClient, sessionId, throttleMs]);
+
+  return enabled ? runs : emptySessionLiveRuns;
+}
+
+export function hasActiveTopicRun(runs: readonly Pick<Run, "status">[]): boolean {
+  return runs.some(
+    (run) =>
+      active(run.status) || run.status === "paused" || run.status === "queued",
+  );
 }
 
 export function chatDelegationsQuery(chatId: string) {
@@ -176,6 +463,7 @@ export function agentTopicsQuery(agentId: string, anchor?: string) {
     queryKey: anchor
       ? ["agent-topics", agentId, "around", anchor]
       : ["agent-topics", agentId],
+    staleTime: 60_000,
     initialPageParam: firstCursor(anchor),
     queryFn: ({ client, pageParam, signal }) =>
       clientApi<AgentTopicsView>(
@@ -238,6 +526,7 @@ export const topicHistoryQuery = (id: string, anchor?: string) =>
 export function topicPreviewQuery(sessionId: string) {
   return queryOptions({
     queryKey: ["session", sessionId, "preview"],
+    staleTime: 60_000,
     queryFn: ({ client, signal }) =>
       clientApi<SessionRuns>(
         client,
@@ -254,7 +543,9 @@ export function prefetchConversation(
   client: QueryClient = localQueryClient,
 ) {
   if (tab.kind === "chats") {
-    if (tab.chatMode === "all") {
+    if (tab.chatMode === "chat") {
+      if (tab.chatId) prefetchChat(tab.chatId, client);
+    } else if (tab.chatMode !== "draft") {
       const raw = tab.id.startsWith("chats:")
         ? tab.id.slice("chats:".length)
         : "";
@@ -268,7 +559,6 @@ export function prefetchConversation(
       }
       if (agentId) prefetchAgentTopics(agentId, client);
     }
-    if (tab.chatId) prefetchChat(tab.chatId, client);
     if (tab.expandedTopicId)
       prefetchTopic(tab.expandedTopicId, tab.chatId, client);
   } else if (tab.kind === "chat") {
@@ -311,16 +601,66 @@ export function prefetchChat(
     void client.prefetchQuery(delegations);
 }
 
+export function seedSessionInfoFromCache(
+  client: QueryClient,
+  agentId: string,
+  chatId: string,
+  sessionId: string,
+) {
+  const infoKey = sessionQuery(sessionId).queryKey;
+  if (client.getQueryData<SessionView>(infoKey)) return;
+  const seedFromPages = (
+    pages: readonly {
+      sessions: readonly Session[];
+      runs: readonly Run[];
+      entries: readonly { sessionId?: string; runId?: string }[];
+    }[],
+    updatedAt: number,
+  ): boolean => {
+    for (const page of pages) {
+      const session = page.sessions.find((s) => s.id === sessionId);
+      if (!session || session.sourceRunId) continue;
+      const rootEntry = page.entries.find((e) => e.sessionId === sessionId);
+      const root = rootEntry?.runId
+        ? page.runs.find((r) => r.id === rootEntry.runId)
+        : page.runs.find((r) => r.sessionId === sessionId);
+      if (!root) continue;
+      client.setQueryData<SessionView>(
+        infoKey,
+        { session, root },
+        updatedAt > 0 ? { updatedAt } : undefined,
+      );
+      return true;
+    }
+    return false;
+  };
+  const agentTopics = client.getQueryState<InfiniteData<AgentTopicsView>>([
+    "agent-topics",
+    agentId,
+  ]);
+  if (
+    agentTopics?.data?.pages &&
+    seedFromPages(agentTopics.data.pages, agentTopics.dataUpdatedAt)
+  ) {
+    return;
+  }
+  const chat = client.getQueryState<InfiniteData<ChatView>>(["chat", chatId]);
+  if (chat?.data?.pages) {
+    seedFromPages(chat.data.pages, chat.dataUpdatedAt);
+  }
+}
+
 export function prefetchTopic(
   sessionId: string,
   chatId?: string,
   client: QueryClient = localQueryClient,
 ) {
-  const info = sessionQuery(sessionId);
-  if (shouldPrefetch(info.queryKey, client)) void client.prefetchQuery(info);
+  // Prefetch history BEFORE sessionInfo so peerTransport coalesces into 1 /runs RTT.
   const query = topicHistoryQuery(sessionId);
   if (shouldPrefetch(query.queryKey, client))
     void client.prefetchInfiniteQuery(query);
+  const info = sessionQuery(sessionId);
+  if (shouldPrefetch(info.queryKey, client)) void client.prefetchQuery(info);
   if (chatId) {
     const delegations = chatDelegationsQuery(chatId);
     if (shouldPrefetch(delegations.queryKey, client))

@@ -122,6 +122,189 @@ test("classifyTopicState aligns active, running, and cleared semantics with Agen
   assert.deepEqual(counts, { all: 4, active: 3, running: 2, cleared: 1 });
 });
 
+test("classifyTopicState treats backgroundOnly sessions as quiet and matches AgentSidebar promotions", () => {
+  // Completed quiet/backgroundOnly session (e.g. unpromoted actionable or silent automation)
+  // is not in AgentSidebar and must not show as "active" or clearable.
+  const quietDone = classifyTopicState({
+    sessionId: "bg-1",
+    conversation: {
+      id: "bg-1",
+      unreadSequence: 0,
+      messageAt: "",
+      backgroundOnly: true,
+    },
+    latestStatus: "completed",
+    liveRuns: [],
+    pendingCount: 0,
+    pinned: false,
+    hasDraft: false,
+    readCursors: {},
+    clearedCursors: {},
+  });
+  assert.equal(quietDone.lifecycle, "quiet");
+  assert.equal(quietDone.quiet, true);
+  assert.equal(quietDone.cleared, false);
+  assert.equal(quietDone.canClear, false);
+  assert.equal(matchesTopicFilter(quietDone, "all"), true);
+  assert.equal(matchesTopicFilter(quietDone, "active"), false);
+  assert.equal(matchesTopicFilter(quietDone, "running"), false);
+  assert.equal(matchesTopicFilter(quietDone, "cleared"), false);
+
+  // Even if a stale clearedSequence exists on a backgroundOnly session, it stays quiet.
+  const quietWithStaleClear = classifyTopicState({
+    sessionId: "bg-1",
+    conversation: {
+      id: "bg-1",
+      unreadSequence: 0,
+      clearedSequence: 1,
+      messageAt: "",
+      backgroundOnly: true,
+    },
+    latestStatus: "completed",
+    liveRuns: [],
+    pendingCount: 0,
+    pinned: false,
+    hasDraft: false,
+    readCursors: {},
+    clearedCursors: { "bg-1": 1 },
+  });
+  assert.equal(quietWithStaleClear.lifecycle, "quiet");
+  assert.equal(quietWithStaleClear.quiet, true);
+  assert.equal(quietWithStaleClear.cleared, false);
+  assert.equal(quietWithStaleClear.canClear, false);
+
+  // Pinning, drafting, or watching promotes a backgroundOnly session into sidebar-active scope.
+  const quietPinned = classifyTopicState({
+    sessionId: "bg-1",
+    conversation: {
+      id: "bg-1",
+      unreadSequence: 0,
+      messageAt: "",
+      backgroundOnly: true,
+    },
+    latestStatus: "completed",
+    liveRuns: [],
+    pendingCount: 0,
+    pinned: true,
+    hasDraft: false,
+  });
+  assert.equal(quietPinned.lifecycle, "active");
+  assert.equal(quietPinned.quiet, false);
+  assert.equal(quietPinned.canClear, false);
+  assert.equal(matchesTopicFilter(quietPinned, "active"), true);
+
+  const quietWatched = classifyTopicState({
+    sessionId: "bg-2",
+    conversation: {
+      id: "bg-2",
+      unreadSequence: 0,
+      messageAt: "",
+      backgroundOnly: true,
+    },
+    latestStatus: "completed",
+    liveRuns: [],
+    pendingCount: 0,
+    pinned: false,
+    hasDraft: false,
+    hasActiveWatch: true,
+    clearedCursors: { "bg-2": 1 },
+  });
+  assert.equal(quietWatched.lifecycle, "active");
+  assert.equal(quietWatched.quiet, false);
+  assert.equal(quietWatched.cleared, false);
+  assert.equal(quietWatched.canClear, false);
+  assert.equal(matchesTopicFilter(quietWatched, "active"), true);
+
+  // Quiet run currently executing shows as running in Running/All, not Active in sidebar.
+  const quietRunning = classifyTopicState({
+    sessionId: "bg-3",
+    conversation: {
+      id: "bg-3",
+      unreadSequence: 0,
+      messageAt: "",
+      backgroundOnly: true,
+    },
+    latestStatus: "running",
+    liveRuns: [{ status: "running", quiet: true, localDelegation: true }],
+    pendingCount: 0,
+    pinned: false,
+    hasDraft: false,
+    delegationSettings: { defaultPolicy: "none", visibility: "silent" },
+  });
+  assert.equal(quietRunning.lifecycle, "running");
+  assert.equal(quietRunning.runningLike, true);
+  assert.equal(quietRunning.quiet, true);
+  assert.equal(matchesTopicFilter(quietRunning, "running"), true);
+  assert.equal(matchesTopicFilter(quietRunning, "active"), false);
+
+  // Same local delegation in "running" visibility mode promotes to sidebar-active while running.
+  const visibleRunning = classifyTopicState({
+    sessionId: "bg-3",
+    conversation: {
+      id: "bg-3",
+      unreadSequence: 0,
+      messageAt: "",
+      backgroundOnly: true,
+    },
+    latestStatus: "running",
+    liveRuns: [{ status: "running", quiet: true, localDelegation: true }],
+    pendingCount: 0,
+    pinned: false,
+    hasDraft: false,
+    delegationSettings: { defaultPolicy: "none", visibility: "running" },
+  });
+  assert.equal(visibleRunning.lifecycle, "running");
+  assert.equal(visibleRunning.quiet, false);
+  assert.equal(matchesTopicFilter(visibleRunning, "active"), true);
+
+  // Server readSequence and explicit 0 cleared cursor align with AgentSidebar & autoClear.
+  const readOnOtherDevice = classifyTopicState({
+    sessionId: "fg-read",
+    conversation: {
+      id: "fg-read",
+      unreadSequence: 10,
+      readSequence: 10,
+      messageAt: "2026-12-15T10:00:00Z",
+    },
+    latestStatus: "completed",
+    liveRuns: [],
+    pendingCount: 0,
+    pinned: false,
+    hasDraft: false,
+    readCursors: {},
+    clearedCursors: {},
+  });
+  assert.equal(readOnOtherDevice.unread, false);
+  assert.equal(readOnOtherDevice.lifecycle, "active");
+  assert.equal(readOnOtherDevice.canClear, true);
+
+  const restoredZeroSeq = classifyTopicState({
+    sessionId: "fg-opening",
+    conversation: {
+      id: "fg-opening",
+      unreadSequence: 0,
+      messageAt: "2026-12-15T10:00:00Z",
+    },
+    latestStatus: "completed",
+    liveRuns: [],
+    pendingCount: 0,
+    pinned: false,
+    hasDraft: false,
+    readCursors: {},
+    clearedCursors: { "fg-opening": 0 },
+  });
+  assert.equal(restoredZeroSeq.cleared, false);
+  assert.equal(restoredZeroSeq.lifecycle, "active");
+
+  const counts = countTopicFilters([
+    quietDone,
+    quietRunning,
+    quietPinned,
+    readOnOtherDevice,
+  ]);
+  assert.deepEqual(counts, { all: 4, active: 2, running: 1, cleared: 0 });
+});
+
 test("summarizeTopicDiff prefers reported turnDiff and deduplicates paths across runs", () => {
   const root = { id: "r1", path: "/repo", name: "repo" };
   const runs = [

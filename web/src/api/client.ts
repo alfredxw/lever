@@ -451,11 +451,6 @@ export function connectEvents(
           ["chat", event.chatId],
           (old) => progressHistory(old, event),
         );
-        patchHistoryQueries<InfiniteData<AgentTopicsView>>(
-          queryClient,
-          event.agentId ? ["agent-topics", event.agentId] : ["agent-topics"],
-          (old) => progressHistory(old, event),
-        );
         patchHistoryQueries<InfiniteData<SessionRuns>>(
           queryClient,
           ["session", event.sessionId, "runs"],
@@ -698,7 +693,11 @@ export function connectEvents(
       }
       if (event.chatId)
         void queryClient.invalidateQueries({ queryKey: ["chat", event.chatId] });
-      void queryClient.invalidateQueries({ queryKey: ["agent-topics"] });
+      void queryClient.invalidateQueries({
+        queryKey: event.agentId
+          ? ["agent-topics", event.agentId]
+          : ["agent-topics"],
+      });
       if (event.sessionId)
         void queryClient.invalidateQueries({
           queryKey: ["session", event.sessionId],
@@ -710,7 +709,11 @@ export function connectEvents(
         void queryClient.invalidateQueries({
           queryKey: ["chat", event.chatId],
         });
-      void queryClient.invalidateQueries({ queryKey: ["agent-topics"] });
+      void queryClient.invalidateQueries({
+        queryKey: event.agentId
+          ? ["agent-topics", event.agentId]
+          : ["agent-topics"],
+      });
       invalidateOverview();
       return;
     }
@@ -782,7 +785,11 @@ export function connectEvents(
     }
     if (event.type === "channel-delivery") {
       void queryClient.invalidateQueries({ queryKey: ["chat", event.chatId] });
-      void queryClient.invalidateQueries({ queryKey: ["agent-topics"] });
+      void queryClient.invalidateQueries({
+        queryKey: event.agentId
+          ? ["agent-topics", event.agentId]
+          : ["agent-topics"],
+      });
       if (event.sessionId)
         void queryClient.invalidateQueries({
           queryKey: ["session", event.sessionId],
@@ -793,7 +800,11 @@ export function connectEvents(
       const queryKey = ["delegations", event.chatId];
       void queryClient.cancelQueries({ queryKey });
       void queryClient.invalidateQueries({ queryKey });
-      void queryClient.invalidateQueries({ queryKey: ["agent-topics"] });
+      void queryClient.invalidateQueries({
+        queryKey: event.agentId
+          ? ["agent-topics", event.agentId]
+          : ["agent-topics"],
+      });
       return;
     }
     if (event.type === "delegation-settings") {
@@ -1131,18 +1142,24 @@ export function connectEvents(
           ? event.request.questions
           : [],
       };
+      const overviewState = queryClient.getQueryState<Overview>(["overview"]);
       void queryClient.cancelQueries({ queryKey: ["overview"] });
-      queryClient.setQueryData<Overview>(
-        ["overview"],
-        (old) =>
-          old && {
-            ...old,
-            requests: [
-              ...old.requests.filter((r) => r.id !== request.id),
-              ...(request.status === "pending" ? [request] : []),
-            ],
-          },
-      );
+      if (overviewState?.data) {
+        queryClient.setQueryData<Overview>(
+          ["overview"],
+          (old) =>
+            old && {
+              ...old,
+              requests: [
+                ...old.requests.filter((r) => r.id !== request.id),
+                ...(request.status === "pending" ? [request] : []),
+              ],
+            },
+        );
+      }
+      if (!overviewState?.data || overviewState.isInvalidated) {
+        invalidateOverview(true);
+      }
       patchHistoryQueries<InfiniteData<ChatView>>(
         queryClient,
         ["chat", request.chatId],
@@ -1238,6 +1255,7 @@ export function connectEvents(
           event.runStatus === "running" &&
           !event.runWaiting &&
           !(existingRun!.waitingOn && existingRun!.waitingOn.length > 0) &&
+          event.runModelQueuePosition === existingRun!.modelQueuePosition &&
           Boolean(event.runCanPause) === Boolean(existingRun!.canPause) &&
           !existingRun!.automationId &&
           !existingRun!.comparisonId;

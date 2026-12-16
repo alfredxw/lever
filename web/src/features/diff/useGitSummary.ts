@@ -31,6 +31,7 @@ export function useGitSummary(
         signal,
       ),
     enabled: enabled && !!agentId && (!!sessionId || !!roots?.length),
-    refetchOnWindowFocus: "always",
+    staleTime: 30_000,
+    refetchOnWindowFocus: true,
   });
 }

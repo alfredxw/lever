@@ -36,27 +36,47 @@ export function HostBadge({
   className,
   showOffline = true,
 }: {
-  host: Pick<HostRuntime, "id" | "isRemote" | "node" | "capabilities">;
+  host: Pick<HostRuntime, "id" | "isRemote" | "node" | "capabilities"> &
+    Partial<Pick<HostRuntime, "reconnecting" | "rttMs">>;
   className?: string;
   showOffline?: boolean;
 }) {
   const { t } = useTranslation();
   const label = hostDisplayName(host, t);
-  const offline = host.isRemote && !host.capabilities.online;
+  const reconnecting =
+    host.isRemote && !host.capabilities.online && Boolean(host.reconnecting);
+  const offline = host.isRemote && !host.capabilities.online && !reconnecting;
+  const rttMs =
+    host.isRemote && host.capabilities.online && typeof host.rttMs === "number" && host.rttMs > 0
+      ? Math.round(host.rttMs)
+      : undefined;
+  const title = reconnecting
+    ? `${label} · ${t("mcp.reconnecting")}`
+    : offline
+      ? `${label} · ${t("hub.device.status.offline")}`
+      : rttMs !== undefined
+        ? `${label} · ${rttMs}ms`
+        : label;
   return (
     <span
       className={cn(
-        "inline-flex max-w-36 shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[11px] leading-none font-normal text-muted-foreground bg-muted/65",
+        "inline-flex max-w-44 shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[11px] leading-none font-normal text-muted-foreground bg-muted/65",
         className,
       )}
-      title={offline ? `${label} · ${t("hub.device.status.offline")}` : label}
+      title={title}
     >
       <HostIcon host={host} className="size-3 shrink-0" />
       <span className="truncate">{label}</span>
+      {showOffline && reconnecting && (
+        <span className="shrink-0 opacity-75">· {t("mcp.reconnecting")}</span>
+      )}
       {showOffline && offline && (
         <span className="shrink-0 opacity-75">
           · {t("hub.device.status.offline")}
         </span>
+      )}
+      {rttMs !== undefined && rttMs >= 500 && (
+        <span className="shrink-0 tabular-nums opacity-75">· {rttMs}ms</span>
       )}
     </span>
   );

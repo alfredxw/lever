@@ -372,17 +372,17 @@ test("cold switch and core interaction benchmark", async ({ page, browserName })
     await delay();
     return route.fulfill({ json: { outgoing: {}, sources: {} } });
   });
-  await page.route(/\/api\/sessions\/a0-topic-\d+\/runs/, async (route) => {
+  await page.route(/\/api\/sessions\/[^/]+\/runs/, async (route) => {
     const u = new URL(route.request().url());
     const parts = u.pathname.split("/");
     const sid = parts[parts.length - 2];
-    const meta = topicSessions.get(sid);
-    if (!meta) return route.fallback();
+    const conv = conversations.find((c) => c.id === sid);
+    if (!conv) return route.fallback();
     await delay();
     const limit = Number(u.searchParams.get("limit") ?? 12);
     const before = Number(u.searchParams.get("before")) || turnsPerChat + 1;
     const first = Math.max(1, before - limit);
-    const runs = buildRuns(meta.chatId, sid, meta.agentId, first, before);
+    const runs = buildRuns(conv.chatId, sid, conv.agentId, first, before);
     const payload: SessionRuns = {
       runs,
       requests: [],
@@ -391,26 +391,26 @@ test("cold switch and core interaction benchmark", async ({ page, browserName })
     };
     return route.fulfill({ json: payload });
   });
-  await page.route(/\/api\/sessions\/a0-topic-\d+(\?|$)/, async (route) => {
+  await page.route(/\/api\/sessions\/[^/]+(\?|$)/, async (route) => {
     const u = new URL(route.request().url());
     const sid = u.pathname.split("/").pop()!;
-    const meta = topicSessions.get(sid);
-    if (!meta) return route.fallback();
+    const conv = conversations.find((c) => c.id === sid);
+    if (!conv) return route.fallback();
     await delay();
-    const agent = agents[0];
+    const agent = agents.find((a) => a.id === conv.agentId) ?? agents[0];
     const session: Session = {
       id: sid,
       agentId: agent.id,
-      chatId: meta.chatId,
-      kind: "topic",
-      title: meta.title,
+      chatId: conv.chatId,
+      kind: conv.kind,
+      title: conv.title,
       nativeId: "",
       roots: agent.profile.roots,
       primaryRootId: agent.profile.primaryRootId,
       selection,
       createdAt: timestamp,
     };
-    const root = buildRuns(meta.chatId, sid, agent.id, 1, 2)[0];
+    const root = buildRuns(conv.chatId, sid, agent.id, 1, 2)[0];
     const payload: SessionView = { session, root };
     return route.fulfill({ json: payload });
   });

@@ -61,24 +61,123 @@ export type WaitRunOverview = Pick<
   runs: WaitRunSource[];
 };
 
+function sameStringList(
+  a: readonly string[] | undefined,
+  b: readonly string[] | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a?.length && !b?.length) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function sameIdOrNameList<T extends { id?: string; name?: string }>(
+  a: readonly T[] | undefined,
+  b: readonly T[] | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a?.length && !b?.length) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i]?.id !== b[i]?.id || a[i]?.name !== b[i]?.name) return false;
+  }
+  return true;
+}
+
+function sameWaitingOn(
+  a: readonly RunDependency[] | undefined,
+  b: readonly RunDependency[] | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a?.length && !b?.length) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (
+      a[i].runId !== b[i].runId ||
+      a[i].status !== b[i].status ||
+      a[i].blocked !== b[i].blocked
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function sameWaitRunSource(
+  prev: WaitRunSource,
+  run: Overview["runs"][number],
+): boolean {
+  return (
+    prev.id === run.id &&
+    prev.sessionId === run.sessionId &&
+    prev.chatId === run.chatId &&
+    prev.agentId === run.agentId &&
+    prev.sequence === run.sequence &&
+    prev.status === run.status &&
+    prev.quiet === run.quiet &&
+    prev.superseded === run.superseded &&
+    prev.steerRunId === run.steerRunId &&
+    prev.input === run.input &&
+    (prev.quote === run.quote ||
+      (prev.quote?.runId === run.quote?.runId &&
+        prev.quote?.text === run.quote?.text)) &&
+    sameStringList(prev.afterRunIds, run.afterRunIds) &&
+    sameWaitingOn(prev.waitingOn, run.waitingOn) &&
+    sameStringList(prev.scopePaths, run.scopePaths) &&
+    sameIdOrNameList(prev.attachments, run.attachments) &&
+    sameIdOrNameList(prev.references, run.references)
+  );
+}
+
+const waitRunOverviewCache = new Map<
+  string,
+  {
+    agents: Overview["agents"];
+    chats: Overview["chats"];
+    conversations: Overview["conversations"];
+    delegationSettings: Overview["delegationSettings"];
+    result: WaitRunOverview;
+  }
+>();
+
 // Waiting only needs a run's identity and status. Dropping streamed items and
 // sidebar previews keeps the selection stable while replies stream.
 export function selectWaitRunOverview({
+  deviceId,
   agents,
   chats,
   conversations,
   delegationSettings,
   runs,
 }: Overview): WaitRunOverview {
-  return {
+  const cacheKey = deviceId ?? "";
+  const cached = waitRunOverviewCache.get(cacheKey);
+  if (
+    cached &&
+    cached.agents === agents &&
+    cached.chats === chats &&
+    cached.conversations === conversations &&
+    cached.delegationSettings === delegationSettings &&
+    cached.result.runs.length === runs.length &&
+    runs.every((run, index) => sameWaitRunSource(cached.result.runs[index], run))
+  ) {
+    return cached.result;
+  }
+  const result: WaitRunOverview = {
     agents,
     chats,
     delegationSettings,
-    conversations: conversations.map(({ id, kind, title }) => ({
-      id,
-      kind,
-      title,
-    })),
+    conversations:
+      cached && cached.conversations === conversations
+        ? cached.result.conversations
+        : conversations.map(({ id, kind, title }) => ({
+            id,
+            kind,
+            title,
+          })),
     runs: runs.map((run) => ({
       id: run.id,
       sessionId: run.sessionId,
@@ -98,6 +197,15 @@ export function selectWaitRunOverview({
       references: run.references,
     })),
   };
+  if (waitRunOverviewCache.size > 16) waitRunOverviewCache.clear();
+  waitRunOverviewCache.set(cacheKey, {
+    agents,
+    chats,
+    conversations,
+    delegationSettings,
+    result,
+  });
+  return result;
 }
 
 export type WaitableRun = {

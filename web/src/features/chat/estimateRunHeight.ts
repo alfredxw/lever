@@ -1,4 +1,8 @@
-import type { Run } from "@/api/types.gen";
+import type { Run, ScriptNotification } from "@/api/types.gen";
+import {
+  isLongNotificationBody,
+  isMultiCardBatchMode,
+} from "./runNotificationsModel.ts";
 
 const MIN_TURN_HEIGHT = 120;
 const MAX_TURN_HEIGHT = 3200;
@@ -72,6 +76,31 @@ function estimateMarkdownHeight(text: string): number {
   return height;
 }
 
+function estimateNoticeLines(text: string): number {
+  let lines = 0;
+  for (const line of text.split("\n")) {
+    lines += Math.max(1, Math.ceil(line.length / 48));
+  }
+  return lines;
+}
+
+function estimateNoticeHeight(notice: ScriptNotification): number {
+  // Card padding, title and the gap between cards.
+  let height = 36 + Math.max(1, Math.ceil(notice.title.length / 40)) * 20;
+  if (notice.badge || notice.meta?.length) height += 32;
+  const body = notice.body?.trim();
+  if (body) {
+    const lines = isLongNotificationBody(body) ? 3 : estimateNoticeLines(body);
+    height += 6 + lines * 21;
+  }
+  if (notice.payload) {
+    const text = notice.acted?.editedText?.trim() || notice.payload.text;
+    height += 60 + estimateNoticeLines(text) * 21;
+  }
+  if (notice.acted || notice.actions?.length) height += 40;
+  return Math.min(MAX_TURN_HEIGHT, height);
+}
+
 export function estimateRunHeight(run: Run | undefined): number {
   if (!run) return 260;
   // User prompt bubble + metadata + vertical spacing.
@@ -89,9 +118,24 @@ export function estimateRunHeight(run: Run | undefined): number {
       height += 42;
     }
   }
-  return Math.max(MIN_TURN_HEIGHT, Math.min(MAX_TURN_HEIGHT, Math.round(height)));
+  height = Math.max(MIN_TURN_HEIGHT, Math.min(MAX_TURN_HEIGHT, height));
+  // A stack can span many screens even when the reply itself is one line.
+  // Bound each card separately so later cards still reserve their space.
+  if (run.notifications?.length) {
+    height += 6; // 16px message gap instead of the 10px inter-card gap.
+    for (const notice of run.notifications) {
+      height += estimateNoticeHeight(notice);
+    }
+    if (isMultiCardBatchMode(run.notifications)) height += 40;
+  }
+  return height;
 }
 
-export function estimateTopicCardHeight(previewRunCount: number): number {
+export function estimateTopicCardHeight(
+  previewRunCount: number,
+  folded = false,
+): number {
+  // .topic-cleared-compact has a single 24px row, 8px padding and two borders.
+  if (folded) return 34;
   return previewRunCount > 0 ? 184 + Math.min(previewRunCount, 3) * 44 : 156;
 }

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { QueryObserver } from "@tanstack/react-query";
 import {
   api,
   bindMobileNodeRequests,
@@ -980,6 +981,81 @@ test("duplicate signal-only works events across overview and works channels run 
     stream.send(ev);
     assert.equal(seen.length, 1);
   } finally {
+    stream.close();
+  }
+});
+
+test("request event arriving before initial overview resolves refetches instead of stalling", async () => {
+  const stream = mockRunStream();
+  const resolvers: Array<(value: Overview) => void> = [];
+  const aborted: boolean[] = [];
+  const observer = new QueryObserver<Overview>(queryClient, {
+    queryKey: ["overview"],
+    staleTime: Infinity,
+    queryFn: ({ signal }) =>
+      new Promise<Overview>((resolve) => {
+        const idx = resolvers.length;
+        aborted.push(false);
+        signal.addEventListener("abort", () => {
+          aborted[idx] = true;
+        });
+        resolvers.push(resolve);
+      }),
+  });
+  const unsub = observer.subscribe(() => {});
+  const snapshot: Overview = {
+    cursor: 5,
+    agents: [],
+    chats: [],
+    conversations: [],
+    runs: [],
+    requests: [
+      {
+        id: "req-1",
+        runId: run.id,
+        chatId: run.chatId,
+        sessionId: run.sessionId,
+        status: "pending",
+        kind: "input",
+        title: "Need approval",
+        detail: "",
+        questions: [],
+      },
+    ],
+    dataDir: "",
+    deviceId: "local",
+    deviceName: "",
+    platform: "",
+  };
+  try {
+    assert.equal(resolvers.length, 1);
+    assert.equal(queryClient.getQueryData(["overview"]), undefined);
+
+    stream.send({
+      type: "request",
+      sequence: 5,
+      chatId: run.chatId,
+      request: snapshot.requests[0],
+    });
+
+    // Wait a microtask tick for invalidateOverview(true) -> refetchQueries to kick off.
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    assert.equal(aborted[0], true);
+    assert.equal(resolvers.length, 2);
+
+    // Resolving the stale first promise must not populate cache; resolving the second must.
+    resolvers[0]({ ...snapshot, cursor: 1, requests: [] });
+    resolvers[1](snapshot);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    const current = queryClient.getQueryData<Overview>(["overview"]);
+    assert.equal(current?.cursor, 5);
+    assert.equal(current?.requests.length, 1);
+    assert.equal(current?.requests[0]?.id, "req-1");
+  } finally {
+    unsub();
+    observer.destroy();
     stream.close();
   }
 });

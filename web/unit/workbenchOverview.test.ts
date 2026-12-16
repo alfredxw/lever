@@ -152,3 +152,30 @@ test("selectWorkbenchOverview strips monotonic cursors so sequence bumps do not 
   assert.equal("cursor" in projected, false);
   assert.equal("syncCursor" in projected, false);
 });
+
+test("selectAgentActivity preserves backgroundOnly sessions that are watched or server-pinned", () => {
+  const watchedOverview = selectWorkbenchOverview(
+    makeOverview({ visibility: "silent", includeRun: false }),
+  );
+  const watchedActivity = selectAgentActivity(
+    watchedOverview,
+    new Set(),
+    undefined,
+    new Set(["topic-del"]),
+  );
+  assert.deepEqual(
+    watchedActivity.conversations.map((c) => c.id),
+    ["topic-del"],
+  );
+
+  const pinnedRaw = makeOverview({ visibility: "silent", includeRun: false });
+  pinnedRaw.conversations[0].pinnedAt = 1797328000000;
+  const pinnedActivity = selectAgentActivity(
+    selectWorkbenchOverview(pinnedRaw),
+    new Set(),
+  );
+  assert.deepEqual(
+    pinnedActivity.conversations.map((c) => c.id),
+    ["topic-del"],
+  );
+});

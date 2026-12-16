@@ -16,44 +16,117 @@ function isActiveRunStatus(status: string) {
   );
 }
 
-// The shell needs activity indicators and titles. A streamed change to the
-// body of a reply should only notify the conversation displaying that reply.
-export function selectWorkbenchOverview({
-  runs,
-  cursor: _cursor,
-  syncCursor: _syncCursor,
-  ...overview
-}: Overview) {
+function projectWorkbenchRun(run: Overview["runs"][number]) {
   return {
-    ...overview,
-    runs: runs.map((run) => ({
-      id: run.id,
-      agentId: run.agentId,
-      chatId: run.chatId,
-      sessionId: run.sessionId,
-      status: run.status,
-      waiting: isRunWaiting(run),
-      waitingBlocked: isRunWaitingBlocked(run),
-      canPause: run.canPause && !run.channel,
-      nativeTurnId: run.status === "paused" ? run.nativeTurnId : undefined,
-      quiet: run.quiet,
-      quietFailure: run.quietFailure,
-      localDelegation: run.localDelegation,
-      operation: run.operation,
-      createdAt: run.createdAt,
-      title:
-        run.operation === "topic" && run.status === "queued"
-          ? run.input.trim() ||
-            run.quote?.text ||
-            run.attachments?.[0]?.name ||
-            run.references?.[0]?.name ||
-            ""
-          : "",
-    })),
+    id: run.id,
+    agentId: run.agentId,
+    chatId: run.chatId,
+    sessionId: run.sessionId,
+    status: run.status,
+    waiting: isRunWaiting(run),
+    waitingBlocked: isRunWaitingBlocked(run),
+    canPause: run.canPause && !run.channel,
+    nativeTurnId: run.status === "paused" ? run.nativeTurnId : undefined,
+    quiet: run.quiet,
+    quietFailure: run.quietFailure,
+    localDelegation: run.localDelegation,
+    operation: run.operation,
+    createdAt: run.createdAt,
+    title:
+      run.operation === "topic" && run.status === "queued"
+        ? run.input.trim() ||
+          run.quote?.text ||
+          run.attachments?.[0]?.name ||
+          run.references?.[0]?.name ||
+          ""
+        : "",
   };
 }
 
-export type WorkbenchOverview = ReturnType<typeof selectWorkbenchOverview>;
+type WorkbenchRunSummary = ReturnType<typeof projectWorkbenchRun>;
+
+function sameWorkbenchRun(
+  prev: WorkbenchRunSummary,
+  run: Overview["runs"][number],
+): boolean {
+  const nextTitle =
+    run.operation === "topic" && run.status === "queued"
+      ? run.input.trim() ||
+        run.quote?.text ||
+        run.attachments?.[0]?.name ||
+        run.references?.[0]?.name ||
+        ""
+      : "";
+  return (
+    prev.id === run.id &&
+    prev.agentId === run.agentId &&
+    prev.chatId === run.chatId &&
+    prev.sessionId === run.sessionId &&
+    prev.status === run.status &&
+    prev.waiting === isRunWaiting(run) &&
+    prev.waitingBlocked === isRunWaitingBlocked(run) &&
+    prev.canPause === (run.canPause && !run.channel) &&
+    prev.nativeTurnId ===
+      (run.status === "paused" ? run.nativeTurnId : undefined) &&
+    prev.quiet === run.quiet &&
+    prev.quietFailure === run.quietFailure &&
+    prev.localDelegation === run.localDelegation &&
+    prev.operation === run.operation &&
+    prev.createdAt === run.createdAt &&
+    prev.title === nextTitle
+  );
+}
+
+function sameOverviewShellFields(a: Overview, b: Overview): boolean {
+  const aKeys = Object.keys(a) as (keyof Overview)[];
+  const bKeys = Object.keys(b) as (keyof Overview)[];
+  if (aKeys.length !== bKeys.length) return false;
+  for (const key of aKeys) {
+    if (key === "runs" || key === "cursor" || key === "syncCursor") continue;
+    if (a[key] !== b[key]) return false;
+  }
+  return true;
+}
+
+const workbenchOverviewCache = new Map<
+  string,
+  { input: Overview; result: WorkbenchOverview }
+>();
+
+// The shell needs activity indicators and titles. A streamed change to the
+// body of a reply should only notify the conversation displaying that reply.
+export function selectWorkbenchOverview(input: Overview): WorkbenchOverview {
+  const cacheKey = input.deviceId ?? "";
+  const cached = workbenchOverviewCache.get(cacheKey);
+  if (cached) {
+    if (cached.input === input) return cached.result;
+    if (
+      sameOverviewShellFields(cached.input, input) &&
+      cached.result.runs.length === input.runs.length &&
+      input.runs.every((run, index) =>
+        sameWorkbenchRun(cached.result.runs[index], run),
+      )
+    ) {
+      cached.input = input;
+      return cached.result;
+    }
+  }
+  const { runs, cursor: _cursor, syncCursor: _syncCursor, ...overview } = input;
+  const result = {
+    ...overview,
+    runs: runs.map(projectWorkbenchRun),
+  };
+  if (workbenchOverviewCache.size > 16) workbenchOverviewCache.clear();
+  workbenchOverviewCache.set(cacheKey, { input, result });
+  return result;
+}
+
+export type WorkbenchOverview = Omit<
+  Overview,
+  "runs" | "cursor" | "syncCursor"
+> & {
+  runs: WorkbenchRunSummary[];
+};
 
 export function visibleActivityRun(
   run: Pick<Overview["runs"][number], "quiet" | "status" | "localDelegation">,
@@ -73,6 +146,7 @@ export function selectAgentActivity(
   overview: WorkbenchOverview,
   pinned: ReadonlySet<string>,
   draftKeys?: ReadonlySet<string>,
+  watchedSessionIds?: ReadonlySet<string>,
 ): WorkbenchOverview {
   if (
     !overview.conversations.some((item) => item.backgroundOnly) &&
@@ -90,9 +164,11 @@ export function selectAgentActivity(
     (item) =>
       !item.backgroundOnly ||
       pinned.has(item.id) ||
+      (item.pinnedAt ?? 0) > 0 ||
       hasConversationDraft(draftKeys, item) ||
       pendingSessions.has(item.id) ||
-      activeRunSessions.has(item.id),
+      activeRunSessions.has(item.id) ||
+      Boolean(watchedSessionIds?.has(item.id)),
   );
   const backgroundChats = new Set(
     overview.conversations

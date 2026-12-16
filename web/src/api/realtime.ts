@@ -128,8 +128,8 @@ function acquirePool(wsPath: string): PoolEntry {
     }
   });
 
-  const wake = () => {
-    if (terminalDisconnect) {
+  const wake = (resetBackoff: boolean) => {
+    if (terminalDisconnect || entry.disposed) {
       return;
     }
     if (typeof document !== "undefined" && document.visibilityState === "hidden") {
@@ -137,21 +137,42 @@ function acquirePool(wsPath: string): PoolEntry {
     }
     if (client.state === State.Disconnected) {
       client.connect();
+    } else if (resetBackoff && client.state === State.Connecting) {
+      // Cancel pending Centrifuge reconnect backoff timer immediately when the
+      // underlying network or E2EE tunnel comes back online.
+      client.disconnect();
+      client.connect();
     }
   };
 
+  const onOnline = () => wake(true);
+  const onVisible = () => wake(false);
+
   if (typeof window !== "undefined") {
-    window.addEventListener("online", wake);
-    document.addEventListener("visibilitychange", wake);
+    window.addEventListener("online", onOnline);
+    document.addEventListener("visibilitychange", onVisible);
     entry.cleanupWindow = () => {
-      window.removeEventListener("online", wake);
-      document.removeEventListener("visibilitychange", wake);
+      window.removeEventListener("online", onOnline);
+      document.removeEventListener("visibilitychange", onVisible);
     };
   }
 
   pool.set(wsUrl, entry);
   client.connect();
   return entry;
+}
+
+export function nudgeRealtimeReconnect(hostId?: string) {
+  const needle = hostId ? `/nodes/${encodeURIComponent(hostId)}/` : "";
+  for (const [wsUrl, entry] of pool.entries()) {
+    if (entry.disposed) continue;
+    if (needle && !wsUrl.includes(needle)) continue;
+    if (entry.client.state === State.Connected) continue;
+    if (entry.client.state === State.Connecting) {
+      entry.client.disconnect();
+    }
+    entry.client.connect();
+  }
 }
 
 function releasePool(wsPath: string, entry: PoolEntry) {

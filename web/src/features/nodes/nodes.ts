@@ -5,9 +5,118 @@ import type {
   NodeOverview as PeerNodeOverview,
 } from "@/api/hub.gen";
 
-export interface NodeOverview extends PeerNodeOverview {
+export interface NodeDiagnostics {
+  accessMode?: string;
+  cloudManaged?: boolean;
+  lastRoute?: string;
+  disconnectStage?: string;
+  disconnectReason?: string;
+}
+
+export interface NodeOverview extends PeerNodeOverview, NodeDiagnostics {
   route?: string;
   rttMs?: number;
+}
+
+const ROUTE_DISPLAY_LABEL: Record<string, string> = {
+  ssh: "SSH 直连",
+  lan: "局域网直连",
+  relay: "云端中继",
+  cloud: "云端中继",
+  cloud_lan: "云端 / 局域网",
+};
+
+export function resolveRouteDisplayLabel(opts: {
+  route?: string;
+  accessMode?: string;
+  lastRoute?: string;
+}): string {
+  const mode = (opts.accessMode ?? "").trim().toLowerCase();
+  const route = (opts.route ?? "").trim().toLowerCase();
+  const last = (opts.lastRoute ?? "").trim().toLowerCase();
+  if (route === "ssh" || mode === "ssh") return "SSH 直连";
+  if (route === "lan") {
+    return mode === "cloud_lan" ? "局域网直连" : "局域网直连";
+  }
+  if (route === "relay") {
+    return mode === "relay" ? "独立中继" : "云端中继";
+  }
+  if (mode === "cloud" || mode === "cloud_lan") return "云端中继";
+  if (mode === "relay") return "独立中继";
+  if (mode === "lan") return "局域网直连";
+  if (last && ROUTE_DISPLAY_LABEL[last]) return ROUTE_DISPLAY_LABEL[last];
+  return "远程连接";
+}
+
+export function formatDisconnectSummary(opts: {
+  accessMode?: string;
+  route?: string;
+  lastRoute?: string;
+  disconnectStage?: string;
+  disconnectReason?: string;
+  reconnecting?: boolean;
+}): { headline: string; detail?: string } {
+  if (opts.reconnecting) {
+    return { headline: "正在自动重连，当前显示只读缓存" };
+  }
+  const stage = (opts.disconnectStage ?? "").trim().toLowerCase();
+  const reason = (opts.disconnectReason ?? "").trim();
+  const mode = (opts.accessMode ?? "").trim().toLowerCase();
+  switch (stage) {
+    case "cloud_auth_expired":
+      return {
+        headline: "云端登录已过期，请重新登录 Lever Cloud",
+        detail: reason || undefined,
+      };
+    case "cloud_unreachable":
+      return {
+        headline: "本机暂时无法连接云端控制面，正在重试",
+        detail: reason || undefined,
+      };
+    case "relay_unreachable":
+      return {
+        headline: "本机与云端中继连接断开",
+        detail: reason || undefined,
+      };
+    case "host_offline":
+      return {
+        headline: "已连上云端中继，目标电脑离线或未上线",
+        detail: reason || undefined,
+      };
+    case "lan_unreachable":
+      return {
+        headline: "局域网无法连接目标电脑",
+        detail: reason || undefined,
+      };
+    case "ssh_unreachable":
+      return {
+        headline: "SSH 隧道连接已断开",
+        detail: reason || undefined,
+      };
+    default:
+      if (mode === "cloud" || mode === "cloud_lan") {
+        return {
+          headline: "云端连接已断开，当前显示只读缓存",
+          detail: reason || undefined,
+        };
+      }
+      if (mode === "relay") {
+        return {
+          headline: "中继连接已断开，当前显示只读缓存",
+          detail: reason || undefined,
+        };
+      }
+      if (mode === "ssh" || opts.route === "ssh") {
+        return {
+          headline: "SSH 连接已断开，当前显示只读缓存",
+          detail: reason || undefined,
+        };
+      }
+      return {
+        headline: "节点离线，当前为只读缓存",
+        detail: reason || undefined,
+      };
+  }
 }
 export const nodeAgentKey = (nodeId: string, agentId: string) =>
   `node/${nodeId}/${agentId}`;

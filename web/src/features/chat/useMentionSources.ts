@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useCallback, useMemo, useRef } from "react";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { clientApi, fetchLocalOverview } from "@/api/client";
@@ -14,11 +14,10 @@ import type { ComposerOption } from "./composerActions";
 import { displayChatTitle } from "./conversationTitle";
 import { searchComposerOptions } from "./composerSearch";
 
-const summaries = ({ agents, chats, conversations }: Overview) => ({
-  agents,
-  chats,
-  conversations,
-});
+type MentionOverviewSummary = Pick<
+  Overview,
+  "agents" | "chats" | "conversations"
+>;
 
 export function useMentionSources(
   enabled: boolean,
@@ -29,10 +28,29 @@ export function useMentionSources(
   remoteCollaborators?: RemoteAgentTarget[],
 ) {
   const { t } = useTranslation();
+  const lastSummariesRef = useRef<MentionOverviewSummary | undefined>(undefined);
+  const selectSummaries = useCallback(
+    ({ agents, chats, conversations }: Overview): MentionOverviewSummary => {
+      const prev = lastSummariesRef.current;
+      if (
+        prev &&
+        prev.agents === agents &&
+        prev.chats === chats &&
+        prev.conversations === conversations
+      ) {
+        return prev;
+      }
+      const next: MentionOverviewSummary = { agents, chats, conversations };
+      lastSummariesRef.current = next;
+      return next;
+    },
+    [],
+  );
   const overview = useQuery({
     queryKey: ["overview"],
     queryFn: fetchLocalOverview,
-    select: summaries,
+    staleTime: Infinity,
+    select: selectSummaries,
     enabled,
     subscribed: enabled,
   });

@@ -1,8 +1,8 @@
 import {
+  memo,
   useCallback,
   useEffect,
   useId,
-  useLayoutEffect,
   useRef,
   useState,
   type ReactNode,
@@ -26,12 +26,47 @@ export const USER_MESSAGE_REVEAL_EVENT = "lever:expand-user-message";
 const USER_MESSAGE_COLLAPSED_EM = 9.75;
 const USER_MESSAGE_OVERFLOW_TOLERANCE_EM = 2.5;
 const TOGGLE_ANIMATION_FALLBACK_MS = 280;
+// 12.25em is always >122px even at 10px font-size, so heights below this
+// cannot be collapsible and never need getComputedStyle / querySelector.
+const MIN_POSSIBLE_COLLAPSE_PX = 120;
+
+type BodyResizeCallback = (height: number, width: number) => void;
+let sharedBodyObserver: ResizeObserver | null = null;
+const sharedBodyCallbacks = new WeakMap<Element, BodyResizeCallback>();
+
+function observeCollapsibleBody(
+  element: Element,
+  callback: BodyResizeCallback,
+): () => void {
+  if (typeof ResizeObserver === "undefined") return () => {};
+  if (!sharedBodyObserver) {
+    sharedBodyObserver = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        const cb = sharedBodyCallbacks.get(entry.target);
+        if (!cb) continue;
+        const height =
+          entry.borderBoxSize?.[0]?.blockSize ?? entry.contentRect.height;
+        const width =
+          entry.borderBoxSize?.[0]?.inlineSize ?? entry.contentRect.width;
+        cb(height, width);
+      }
+    });
+  }
+  sharedBodyCallbacks.set(element, callback);
+  sharedBodyObserver.observe(element);
+  return () => {
+    sharedBodyCallbacks.delete(element);
+    sharedBodyObserver?.unobserve(element);
+  };
+}
 
 export function CollapsibleUserMessageBody({
   messageKey,
+  mayOverflow = true,
   children,
 }: {
   messageKey?: string;
+  mayOverflow?: boolean;
   children: ReactNode;
 }) {
   const { t } = useTranslation();
@@ -41,10 +76,14 @@ export function CollapsibleUserMessageBody({
   const innerRef = useRef<HTMLDivElement>(null);
   const cleanupAnimRef = useRef<(() => void) | null>(null);
   const prevKeyRef = useRef(messageKey);
+  const cachedFontSizeRef = useRef<number | null>(null);
   const prefersReducedMotion = usePrefersReducedMotion();
 
   const [expanded, setExpanded] = useState(false);
-  const [collapsible, setCollapsible] = useState(false);
+  // A virtual row can remount just above the viewport. Reserve the folded
+  // height until the inner body is measured, or its full height can push
+  // the row out of the render window before the collapse takes effect.
+  const [collapsible, setCollapsible] = useState<boolean>();
   const [hasInlinePreview, setHasInlinePreview] = useState(false);
 
   const clearAnimation = useCallback(() => {
@@ -61,36 +100,47 @@ export function CollapsibleUserMessageBody({
 
   useEffect(() => clearAnimation, [clearAnimation]);
 
-  useLayoutEffect(() => {
+  useEffect(() => {
+    if (!mayOverflow) {
+      setCollapsible(undefined);
+      setHasInlinePreview(false);
+      return;
+    }
     const inner = innerRef.current;
     if (!inner) return;
 
-    const measure = () => {
-      const rect = inner.getBoundingClientRect();
+    const applyMetrics = (height: number, width: number) => {
       // Ignore hidden panels (e.g. content-visibility: hidden inactive tabs).
-      if (rect.height <= 0 || rect.width <= 0) return;
+      if (height <= 0 || width <= 0) return;
+      if (height <= MIN_POSSIBLE_COLLAPSE_PX) {
+        setCollapsible(false);
+        setHasInlinePreview((prev) => (prev ? false : prev));
+        return;
+      }
       const inlinePreviewOpen = Boolean(
         inner.querySelector(".chat-inline-html-preview"),
       );
       setHasInlinePreview((prev) =>
         prev === inlinePreviewOpen ? prev : inlinePreviewOpen,
       );
-      const fontSize = parseFloat(getComputedStyle(inner).fontSize) || 14;
+      const fontSize =
+        cachedFontSizeRef.current ??
+        (cachedFontSizeRef.current =
+          parseFloat(getComputedStyle(inner).fontSize) || 14);
       const threshold =
         fontSize *
         (USER_MESSAGE_COLLAPSED_EM + USER_MESSAGE_OVERFLOW_TOLERANCE_EM);
-      const nextCollapsible = !inlinePreviewOpen && rect.height > threshold;
-      setCollapsible((prev) =>
-        prev === nextCollapsible ? prev : nextCollapsible,
-      );
+      const nextCollapsible = !inlinePreviewOpen && height > threshold;
+      setCollapsible(nextCollapsible);
     };
 
-    measure();
-    if (typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(measure);
-    observer.observe(inner);
-    return () => observer.disconnect();
-  }, [messageKey]);
+    if (typeof ResizeObserver === "undefined") {
+      const rect = inner.getBoundingClientRect();
+      applyMetrics(rect.height, rect.width);
+      return;
+    }
+    return observeCollapsibleBody(inner, applyMetrics);
+  }, [messageKey, mayOverflow]);
 
   // Allow conversation find / clip reveal to auto-expand collapsed messages.
   useEffect(() => {
@@ -174,6 +224,9 @@ export function CollapsibleUserMessageBody({
         ref={viewportRef}
         id={contentId}
         className="user-message-body-viewport"
+        data-measuring={
+          mayOverflow && collapsible === undefined && !expanded ? "" : undefined
+        }
       >
         <div ref={innerRef} className="user-message-body-inner flex flex-col gap-2">
           {children}
@@ -201,7 +254,7 @@ export function CollapsibleUserMessageBody({
   );
 }
 
-export function UserMessage({
+export const UserMessage = memo(function UserMessage({
   sessionId,
   message: run,
   apiBase,
@@ -255,7 +308,14 @@ export function UserMessage({
             <BubbleContent className="flex flex-col gap-2">
               {run.quote && <QuotedMessage quote={run.quote} />}
               {hasPromptContent && (
-                <CollapsibleUserMessageBody messageKey={run.id}>
+                <CollapsibleUserMessageBody
+                  messageKey={run.id}
+                  mayOverflow={
+                    Boolean(run.references?.length) ||
+                    run.input.length > 80 ||
+                    run.input.includes("\n")
+                  }
+                >
                   <MessageInput
                     text={run.input}
                     previewEndpoint={
@@ -297,4 +357,4 @@ export function UserMessage({
       </MessageContent>
     </Message>
   );
-}
+});

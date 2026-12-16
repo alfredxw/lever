@@ -7,6 +7,7 @@ import {
   useMemo,
   useRef,
   useSyncExternalStore,
+  type Context,
   type ReactNode,
 } from "react";
 import {
@@ -34,7 +35,7 @@ import {
   type PeerNodeConfig,
   type PeerRealtimeConfig,
 } from "./client";
-import type { NodeOverview } from "@/features/nodes/nodes";
+import type { NodeDiagnostics, NodeOverview } from "@/features/nodes/nodes";
 import {
   DraftScope,
   deviceDraftPrefix,
@@ -166,6 +167,7 @@ export interface HostRuntime {
   readonly route: string | undefined;
   readonly rttMs: number | undefined;
   readonly reconnecting: boolean;
+  readonly diagnostics: NodeDiagnostics | undefined;
   readonly capabilities: HostCapabilities;
   readonly api: <T>(
     path: string,
@@ -186,6 +188,7 @@ export interface HostRuntime {
     rttMs?: number,
     spaceId?: string,
     reconnecting?: boolean,
+    diagnostics?: NodeDiagnostics,
   ) => HostDescriptorDelta;
 }
 
@@ -201,6 +204,16 @@ function sameNodeScope(a?: NodeDescriptor, b?: NodeDescriptor): boolean {
   );
 }
 
+function sameDiagnostics(a?: NodeDiagnostics, b?: NodeDiagnostics): boolean {
+  return (
+    (a?.accessMode ?? "") === (b?.accessMode ?? "") &&
+    Boolean(a?.cloudManaged) === Boolean(b?.cloudManaged) &&
+    (a?.lastRoute ?? "") === (b?.lastRoute ?? "") &&
+    (a?.disconnectStage ?? "") === (b?.disconnectStage ?? "") &&
+    (a?.disconnectReason ?? "") === (b?.disconnectReason ?? "")
+  );
+}
+
 function sameNodeDisplay(
   aNode?: NodeDescriptor,
   bNode?: NodeDescriptor,
@@ -208,8 +221,16 @@ function sameNodeDisplay(
   bRoute?: string,
   aReconnecting = false,
   bReconnecting = false,
+  aDiag?: NodeDiagnostics,
+  bDiag?: NodeDiagnostics,
 ): boolean {
-  if (aRoute !== bRoute || aReconnecting !== bReconnecting) return false;
+  if (
+    aRoute !== bRoute ||
+    aReconnecting !== bReconnecting ||
+    !sameDiagnostics(aDiag, bDiag)
+  ) {
+    return false;
+  }
   if (!aNode || !bNode) return aNode === bNode;
   return (
     sameNodeScope(aNode, bNode) &&
@@ -235,6 +256,7 @@ export function createHostRuntime(options: {
   route?: string;
   rttMs?: number;
   reconnecting?: boolean;
+  diagnostics?: NodeDiagnostics;
 }): HostRuntime {
   const isRemote = options.id !== LOCAL_HOST_ID;
   const client = options.client ?? createQueryClient();
@@ -243,6 +265,7 @@ export function createHostRuntime(options: {
   let currentRoute = options.route;
   let currentRttMs = options.rttMs;
   let currentReconnecting = Boolean(options.reconnecting);
+  let currentDiagnostics = options.diagnostics;
   let currentPeer: PeerNodeConfig | null =
     isRemote && currentNode
       ? { nodeId: currentNode.nodeId, node: currentNode, spaceId }
@@ -277,6 +300,9 @@ export function createHostRuntime(options: {
     },
     get reconnecting() {
       return currentReconnecting;
+    },
+    get diagnostics() {
+      return currentDiagnostics;
     },
     get capabilities() {
       return currentCaps;
@@ -324,10 +350,13 @@ export function createHostRuntime(options: {
       nextRttMs,
       nextSpaceId,
       nextReconnecting,
+      nextDiagnostics,
     ) {
       const resolvedSpace = nextSpaceId ?? spaceId;
       const resolvedReconnecting =
         nextReconnecting !== undefined ? nextReconnecting : currentReconnecting;
+      const resolvedDiagnostics =
+        nextDiagnostics !== undefined ? nextDiagnostics : currentDiagnostics;
       // Update latency telemetry silently: UI components read rttMs from
       // NodeDirectory directly, so 1ms jitter must not re-render every useHost().
       currentRttMs = nextRttMs;
@@ -348,6 +377,8 @@ export function createHostRuntime(options: {
           nextRoute,
           currentReconnecting,
           resolvedReconnecting,
+          currentDiagnostics,
+          resolvedDiagnostics,
         );
       if (!changed) {
         return {
@@ -360,6 +391,7 @@ export function createHostRuntime(options: {
       currentNode = nextNode;
       currentRoute = nextRoute;
       currentReconnecting = resolvedReconnecting;
+      currentDiagnostics = resolvedDiagnostics;
       currentPeer =
         isRemote && nextNode
           ? { nodeId: nextNode.nodeId, node: nextNode, spaceId }
@@ -388,7 +420,23 @@ export const defaultLocalHost = createHostRuntime({
   client: localQueryClient,
 });
 
-const HostContext = createContext<HostRuntime>(defaultLocalHost);
+// Preserve React Context identities across Vite HMR re-executions so rapid
+// overlapping updates cannot split Providers and Consumers across module
+// instances or remount the subtree under HostRegistryProvider / HostProvider.
+type HostContextHotData = {
+  HostContext?: Context<HostRuntime>;
+  HostRegistryContext?: Context<HostRegistry>;
+};
+const hostContextHotData = import.meta.hot?.data as
+  | HostContextHotData
+  | undefined;
+
+const HostContext =
+  hostContextHotData?.HostContext ??
+  createContext<HostRuntime>(defaultLocalHost);
+if (hostContextHotData) {
+  hostContextHotData.HostContext = HostContext;
+}
 
 export function HostProvider({
   host,
@@ -441,6 +489,7 @@ export interface HostRegistry {
   readonly getHost: (hostId: HostId) => HostRuntime | undefined;
   readonly overviews: ReadonlyMap<HostId, HostOverviewEntry>;
   readonly reconnectSSH?: (nodeId: string) => Promise<void>;
+  readonly reconnectPeer?: (nodeId: string) => Promise<void>;
 }
 
 const defaultOverviewMap: ReadonlyMap<HostId, HostOverviewEntry> = new Map();
@@ -456,7 +505,12 @@ const defaultHostRegistry: HostRegistry = {
   overviews: defaultOverviewMap,
 };
 
-const HostRegistryContext = createContext<HostRegistry>(defaultHostRegistry);
+const HostRegistryContext =
+  hostContextHotData?.HostRegistryContext ??
+  createContext<HostRegistry>(defaultHostRegistry);
+if (hostContextHotData) {
+  hostContextHotData.HostRegistryContext = HostRegistryContext;
+}
 
 export function useOptionalHostRegistry(): HostRegistry | null {
   return useContext(HostRegistryContext);
@@ -618,6 +672,7 @@ export function HostRegistryProvider({
   nodeDirectory,
   nodeDirectoryLoaded,
   reconnectSSH,
+  reconnectPeer,
   children,
 }: {
   hosts: readonly HostRuntime[];
@@ -625,6 +680,7 @@ export function HostRegistryProvider({
   nodeDirectory: readonly NodeOverview[];
   nodeDirectoryLoaded: boolean;
   reconnectSSH?: (nodeId: string) => Promise<void>;
+  reconnectPeer?: (nodeId: string) => Promise<void>;
   children: ReactNode;
 }) {
   const storeRef = useRef<HostOverviewStore | null>(null);
@@ -671,6 +727,7 @@ export function HostRegistryProvider({
       getHost: (id) => byId.get(id),
       overviews: resolvedOverviews,
       reconnectSSH,
+      reconnectPeer: reconnectPeer ?? reconnectSSH,
     };
   }, [
     hosts,
@@ -679,6 +736,7 @@ export function HostRegistryProvider({
     nodeDirectoryLoaded,
     overviews,
     reconnectSSH,
+    reconnectPeer,
   ]);
 
   return (

@@ -18,6 +18,10 @@ import type {
 // source: peer.go
 
 /**
+ * HeaderRevalidate opts a native reader into conditional peer snapshot responses.
+ */
+export const HeaderRevalidate = "X-Lever-Revalidate";
+/**
  * MaxPeerBody includes multipart overhead or escaped JSON for a workspace file.
  */
 export const MaxPeerBody = 21 << 20;
@@ -41,6 +45,12 @@ export interface NodeOverview {
   conversations: Conversation[];
   cursor: number /* int64 */;
   syncCursor?: SyncCursor;
+  incremental?: boolean;
+  noChanges?: boolean;
+  reset?: boolean;
+  allAgentIds?: string[];
+  allChatIds?: string[];
+  allConversationIds?: string[];
 }
 export interface PeerComparison {
   results: ComparisonResult[];
@@ -137,6 +147,20 @@ export interface Device extends Identity {
   version: number /* int64 */;
   route?: string;
   rttMs?: number /* int64 */;
+  accessMode?: string; // "cloud" | "standalone_relay" | "lan_only" | "ssh"
+  cloudManaged?: boolean;
+  lastRoute?: string;
+  disconnectStage?: string; // "local_offline" | "cloud_auth_expired" | "cloud_unreachable" | "relay_unreachable" | "host_offline" | "lan_unreachable" | "ssh_unreachable" | "revoked" | "denied"
+  disconnectReason?: string;
+}
+/**
+ * TransportError attaches a structured three-segment disconnect stage so UIs
+ * can distinguish control-plane auth/network issues, relay outages, and offline target hosts.
+ */
+export interface TransportError {
+  Stage: string;
+  Message: string;
+  Err: unknown;
 }
 export interface AvatarSource {
   kind: string;

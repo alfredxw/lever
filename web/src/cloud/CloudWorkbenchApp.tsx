@@ -17,6 +17,7 @@ import {
   ExternalLink,
   Flame,
   Laptop,
+  Loader2,
   Lock,
   LogOut,
   Mail,
@@ -47,13 +48,20 @@ import {
   type HostRuntime,
 } from "@/api/hostContext";
 import type { Device, NodeDescriptor } from "@/api/hub.gen";
-import type { NodeOverview } from "@/features/nodes/nodes";
+import type { NodeDiagnostics, NodeOverview } from "@/features/nodes/nodes";
 import {
   disconnectRealtimePath,
   setRealtimeWebSocketFactory,
 } from "@/api/realtime";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import {
   Empty,
   EmptyDescription,
@@ -187,6 +195,7 @@ import {
   type SerializedBrowserIdentity,
 } from "./crypto";
 import {
+  TerminalE2EEError,
   WebE2EEHostSession,
   type WebE2EEStatus,
 } from "./webE2EESession";
@@ -1111,6 +1120,7 @@ interface CloudTunnelEntry {
   status: WebE2EEStatus | "offline";
   error?: string;
   device?: Device;
+  rttMs?: number;
 }
 
 interface CloudTargetSpec {
@@ -1302,8 +1312,10 @@ function AuthenticatedCloudWorkbench({
   const [changeEmailOpen, setChangeEmailOpen] = useState(false);
   const [deleteAccountOpen, setDeleteAccountOpen] = useState(false);
   const [reauthOpen, setReauthOpen] = useState(false);
+  const [securityDialogOpen, setSecurityDialogOpen] = useState(false);
   const pendingReauthRetryRef = useRef<(() => Promise<void>) | null>(null);
   const syncedPushHostsRef = useRef<Map<string, string>>(new Map());
+  const offlineMissCountRef = useRef<Map<string, number>>(new Map());
 
   const routerRef = useRef<WebE2EERouter | null>(null);
   if (!routerRef.current) routerRef.current = new WebE2EERouter();
@@ -1335,50 +1347,129 @@ function AuthenticatedCloudWorkbench({
     void onBurnLogout({ reason: "expired" });
   }, [onBurnLogout]);
 
-  // Token auto-refresh helper for Cloud mode with singleflight deduplication so
-  // N concurrent host handshakes never race on single-use refresh tokens.
-  const getValidAccessToken = useCallback(async (): Promise<string> => {
-    const cur = persistedRef.current;
-    if (cur.mode !== "cloud") return "";
-    const expMs = Date.parse(cur.session.accessExpiresAt);
-    if (Number.isFinite(expMs) && expMs - Date.now() > 60_000) {
-      return cur.session.accessToken;
-    }
-    if (inflightRefreshRef.current) {
-      return inflightRefreshRef.current;
-    }
-    const refreshPromise = (async () => {
-      const latest = persistedRef.current;
-      if (latest.mode !== "cloud") return "";
-      const latestExpMs = Date.parse(latest.session.accessExpiresAt);
-      if (Number.isFinite(latestExpMs) && latestExpMs - Date.now() > 60_000) {
-        return latest.session.accessToken;
-      }
+  // Keep sibling browser tabs synchronized when another tab rotates tokens.
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onStorage = (ev: StorageEvent) => {
+      if (ev.key !== STORAGE_KEY || !ev.newValue) return;
+      const cur = persistedRef.current;
+      if (cur.mode !== "cloud" || cur.ephemeral) return;
       try {
-        const refreshed = await refreshCloudSession(
-          latest.controlPlaneUrl,
-          latest.session.refreshToken,
-        );
-        const updated: PersistedCloudSession = {
-          ...latest,
-          account: refreshed.account,
-          session: refreshed.session,
-        };
-        persistedRef.current = updated;
-        onUpdatePersisted(updated);
-        return refreshed.session.accessToken;
+        const next = JSON.parse(ev.newValue) as PersistedWebSession;
+        if (
+          next.mode === "cloud" &&
+          next.account.id === cur.account.id &&
+          next.session.accessToken !== cur.session.accessToken
+        ) {
+          persistedRef.current = next;
+          onUpdatePersisted(next);
+        }
+      } catch {
+        /* ignore malformed storage event */
+      }
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, [onUpdatePersisted]);
+
+  // Token auto-refresh helper for Cloud mode with singleflight + cross-tab
+  // Web Locks deduplication so concurrent tabs/tunnels never race on rotating tokens.
+  const getValidAccessToken = useCallback(
+    async (forceRefresh = false): Promise<string> => {
+      const cur = persistedRef.current;
+      if (cur.mode !== "cloud") return "";
+      const expMs = Date.parse(cur.session.accessExpiresAt);
+      if (!forceRefresh && Number.isFinite(expMs) && expMs - Date.now() > 60_000) {
+        return cur.session.accessToken;
+      }
+      if (inflightRefreshRef.current) {
+        return inflightRefreshRef.current;
+      }
+      const failedAccessToken = cur.session.accessToken;
+      const runRefresh = async (): Promise<string> => {
+        // Re-read shared localStorage inside the cross-tab lock in case a
+        // sibling tab already rotated and persisted a fresh token pair.
+        let latest = persistedRef.current;
+        if (latest.mode !== "cloud") return "";
+        if (!latest.ephemeral) {
+          const disk = loadPersistedSession();
+          if (
+            disk &&
+            disk.mode === "cloud" &&
+            disk.account.id === latest.account.id &&
+            disk.session.accessToken !== failedAccessToken
+          ) {
+            const diskExpMs = Date.parse(disk.session.accessExpiresAt);
+            if (Number.isFinite(diskExpMs) && diskExpMs - Date.now() > 60_000) {
+              persistedRef.current = disk;
+              onUpdatePersisted(disk);
+              return disk.session.accessToken;
+            }
+            latest = disk;
+          }
+        }
+        const latestExpMs = Date.parse(latest.session.accessExpiresAt);
+        if (
+          !forceRefresh &&
+          Number.isFinite(latestExpMs) &&
+          latestExpMs - Date.now() > 60_000
+        ) {
+          return latest.session.accessToken;
+        }
+        try {
+          const refreshed = await refreshCloudSession(
+            latest.controlPlaneUrl,
+            latest.session.refreshToken,
+          );
+          const updated: PersistedCloudSession = {
+            ...latest,
+            account: refreshed.account,
+            session: refreshed.session,
+          };
+          persistedRef.current = updated;
+          onUpdatePersisted(updated);
+          return refreshed.session.accessToken;
+        } catch (err) {
+          if (err instanceof CloudAPIError && err.status === 401) {
+            handleSessionExpired();
+          }
+          throw err;
+        }
+      };
+
+      const refreshPromise = (async () => {
+        const locks =
+          typeof navigator !== "undefined" ? navigator.locks : undefined;
+        if (locks && typeof locks.request === "function") {
+          return await locks.request("lever-cloud-refresh-v1", runRefresh);
+        }
+        return await runRefresh();
+      })().finally(() => {
+        inflightRefreshRef.current = null;
+      });
+      inflightRefreshRef.current = refreshPromise;
+      return refreshPromise;
+    },
+    [onUpdatePersisted, handleSessionExpired],
+  );
+
+  // Execute a Cloud API call with one forced-refresh retry on 401 so stale
+  // access tokens never falsely log out the browser.
+  const withCloudAuthRetry = useCallback(
+    async <T,>(fn: (token: string) => Promise<T>): Promise<T> => {
+      const token = await getValidAccessToken(false);
+      try {
+        return await fn(token);
       } catch (err) {
         if (err instanceof CloudAPIError && err.status === 401) {
-          handleSessionExpired();
+          const fresh = await getValidAccessToken(true);
+          return await fn(fresh);
         }
         throw err;
       }
-    })().finally(() => {
-      inflightRefreshRef.current = null;
-    });
-    inflightRefreshRef.current = refreshPromise;
-    return refreshPromise;
-  }, [onUpdatePersisted, handleSessionExpired]);
+    },
+    [getValidAccessToken],
+  );
 
   // Refresh profile, subscription & relay quota and persist cross-device profile updates.
   const cloudMeQuery = useQuery({
@@ -1391,8 +1482,9 @@ function AuthenticatedCloudWorkbench({
     queryFn: async () => {
       const cur = persistedRef.current;
       if (cur.mode !== "cloud") return null;
-      const token = await getValidAccessToken();
-      const me = await getCloudMe(cur.controlPlaneUrl, token);
+      const me = await withCloudAuthRetry((token) =>
+        getCloudMe(cur.controlPlaneUrl, token),
+      );
       const latest = persistedRef.current;
       if (latest.mode === "cloud") {
         const accountChanged =
@@ -1435,10 +1527,8 @@ function AuthenticatedCloudWorkbench({
     queryFn: async () => {
       const cur = persistedRef.current;
       if (cur.mode !== "cloud") return null;
-      const token = await getValidAccessToken();
-      const { devices, policyVersion } = await listCloudDevices(
-        cur.controlPlaneUrl,
-        token,
+      const { devices, policyVersion } = await withCloudAuthRetry((token) =>
+        listCloudDevices(cur.controlPlaneUrl, token),
       );
 
       // Skip Ed25519 re-verification when endorsement fields & policyVersion are unchanged.
@@ -1585,13 +1675,14 @@ function AuthenticatedCloudWorkbench({
       "cloud-web:sessions",
       persisted.mode === "cloud" ? persisted.account.id : "none",
     ],
-    enabled: persisted.mode === "cloud" && section === "settings",
+    enabled: persisted.mode === "cloud" && securityDialogOpen,
     staleTime: 30_000,
     queryFn: async () => {
       const cur = persistedRef.current;
       if (cur.mode !== "cloud") return [];
-      const token = await getValidAccessToken();
-      return listCloudSessions(cur.controlPlaneUrl, token);
+      return withCloudAuthRetry((token) =>
+        listCloudSessions(cur.controlPlaneUrl, token),
+      );
     },
     retry: false,
   });
@@ -1601,13 +1692,16 @@ function AuthenticatedCloudWorkbench({
       "cloud-web:identities",
       persisted.mode === "cloud" ? persisted.account.id : "none",
     ],
-    enabled: persisted.mode === "cloud" && section === "settings",
+    enabled:
+      persisted.mode === "cloud" &&
+      (securityDialogOpen || reauthOpen || changeEmailOpen),
     staleTime: 60_000,
     queryFn: async () => {
       const cur = persistedRef.current;
       if (cur.mode !== "cloud") return [];
-      const token = await getValidAccessToken();
-      return listAuthIdentities(cur.controlPlaneUrl, token);
+      return withCloudAuthRetry((token) =>
+        listAuthIdentities(cur.controlPlaneUrl, token),
+      );
     },
     retry: false,
   });
@@ -1780,15 +1874,21 @@ function AuthenticatedCloudWorkbench({
           getConnectTarget: async () => {
             const latest = persistedRef.current;
             if (latest.mode !== "cloud") throw new Error("not in cloud mode");
-            const token = await getValidAccessToken();
-            const ct = await mintWebE2EEConnectTicket(
-              latest.controlPlaneUrl,
-              token,
-              identity,
-              hostId,
+            const ct = await withCloudAuthRetry((token) =>
+              mintWebE2EEConnectTicket(
+                latest.controlPlaneUrl,
+                token,
+                identity,
+                hostId,
+              ),
             );
             const relayEndpoint = ct.customRelayUrl || ct.relay.endpoint;
-            return { relayEndpoint, ticket: ct.ticket };
+            return {
+              relayEndpoint,
+              ticket: ct.ticket,
+              expiresAt: ct.expiresAt,
+              reusable: ct.reusable,
+            };
           },
         };
       } else {
@@ -1844,9 +1944,36 @@ function AuthenticatedCloudWorkbench({
             [hostId]: {
               status: prev[hostId]?.status ?? "connecting",
               error: prev[hostId]?.error,
+              rttMs: prev[hostId]?.rttMs,
               device: dev,
             },
           }));
+        },
+        onRtt: (rttMs) => {
+          if (!isCurrent(sess)) return;
+          const rt = hostRuntimesRef.current.get(hostId);
+          if (rt?.node) {
+            rt.updateDescriptor(rt.node, "relay", rttMs, hostId);
+          }
+          setTunnels((prev) => {
+            const existing = prev[hostId];
+            if (!existing || existing.rttMs === rttMs) return prev;
+            // Only trigger React state update when crossing coarse thresholds or >15% delta.
+            if (
+              existing.rttMs !== undefined &&
+              Math.abs(existing.rttMs - rttMs) < 80 &&
+              (existing.rttMs >= 500) === (rttMs >= 500)
+            ) {
+              return prev;
+            }
+            return {
+              ...prev,
+              [hostId]: {
+                ...existing,
+                rttMs,
+              },
+            };
+          });
         },
       });
 
@@ -1867,11 +1994,12 @@ function AuthenticatedCloudWorkbench({
       void sess.connect().catch((err) => {
         if (!isCurrent(sess)) return;
         const message = err instanceof Error ? err.message : String(err);
+        const isTerminal = err instanceof TerminalE2EEError;
         setTunnels((prev) => ({
           ...prev,
           [hostId]: {
             ...prev[hostId],
-            status: "error",
+            status: isTerminal ? "error" : "reconnecting",
             error: message,
           },
         }));
@@ -1948,9 +2076,22 @@ function AuthenticatedCloudWorkbench({
       }
       if (!targetById.has(hostId)) {
         const curStatus = tunnelsRef.current[hostId]?.status;
-        if (curStatus !== "connected") {
+        if (curStatus === "connected") {
+          offlineMissCountRef.current.delete(hostId);
+        } else if (curStatus === "reconnecting" || curStatus === "connecting") {
+          // Tolerate transient presence blips during active reconnects (~30s).
+          const misses = (offlineMissCountRef.current.get(hostId) ?? 0) + 1;
+          offlineMissCountRef.current.set(hostId, misses);
+          if (misses >= 2) {
+            offlineMissCountRef.current.delete(hostId);
+            disposeHostSession(hostId, { removeRuntime: false });
+          }
+        } else {
+          offlineMissCountRef.current.delete(hostId);
           disposeHostSession(hostId, { removeRuntime: false });
         }
+      } else {
+        offlineMissCountRef.current.delete(hostId);
       }
     }
 
@@ -1986,6 +2127,7 @@ function AuthenticatedCloudWorkbench({
     browserDeviceName,
     verifiedHosts,
     targetHosts,
+    cloudDevicesQuery.dataUpdatedAt,
     disposeHostSession,
     openHostSession,
   ]);
@@ -2074,6 +2216,10 @@ function AuthenticatedCloudWorkbench({
       const connectedHosts = verifiedHosts.filter(
         (h) => tunnels[h.id]?.status === "connected",
       );
+      const hasReconnectingHost = Object.values(tunnels).some(
+        (entry) =>
+          entry.status === "reconnecting" || entry.status === "connecting",
+      );
       const hasErroredHost = Object.values(tunnels).some(
         (entry) => entry.status === "error",
       );
@@ -2086,9 +2232,11 @@ function AuthenticatedCloudWorkbench({
             ? "pending"
             : connectedHosts.length > 0
               ? "online"
-              : hasErroredHost
-                ? "error"
-                : "offline"
+              : hasReconnectingHost
+                ? "pending"
+                : hasErroredHost
+                  ? "error"
+                  : "offline"
           : standaloneTunnel?.status === "connected"
             ? "online"
             : standaloneTunnel?.status === "error"
@@ -2131,15 +2279,6 @@ function AuthenticatedCloudWorkbench({
               ? t("cloudNav.statusError")
               : t("cloudNav.statusPending");
 
-      const statusTone =
-        footerVisualState === "online"
-          ? "positive"
-          : footerVisualState === "pending"
-            ? "attention"
-            : footerVisualState === "error"
-              ? "danger"
-              : "neutral";
-
       const statusPillText =
         footerVisualState === "online"
           ? t("cloudNav.statusConnected")
@@ -2176,10 +2315,15 @@ function AuthenticatedCloudWorkbench({
                   <>
                     <div className="account-pop-name-row">
                       <span className="account-pop-name">{accountLabel}</span>
+                      {cloudEntitlements?.plan && (
+                        <span className="cloud-pop-pill cloud-pop-plan-tag">
+                          {cloudEntitlements.plan.toUpperCase()}
+                        </span>
+                      )}
                       {!isTemporaryCloudSession && (
                         <button
                           type="button"
-                          className="account-pop-edit-btn"
+                          className="account-pop-edit-btn ms-auto"
                           title={t("cloudAccount.editProfileAction")}
                           aria-label={t("cloudAccount.editProfileAction")}
                           onClick={() => {
@@ -2218,27 +2362,43 @@ function AuthenticatedCloudWorkbench({
                     {accountLabel}
                   </div>
                 )}
-                <div className="cloud-pop-badges">
-                  <span className="cloud-pop-pill" data-tone={statusTone}>
-                    {statusPillText}
-                  </span>
-                  {cloudEntitlements?.plan && (
-                    <span className="cloud-pop-pill">
-                      {cloudEntitlements.plan.toUpperCase()}
-                    </span>
-                  )}
-                  <span className="cloud-pop-pill">
-                    <ShieldCheck className="size-[11px]" />
-                    {t("cloudNav.e2eeBadge")}
-                  </span>
-                </div>
               </div>
             </div>
           </div>
 
-          {persisted.mode === "cloud" && (
-            <div className="cloud-pop-section cloud-pop-telemetry">
-              {cloudEntitlements && cloudEntitlements.monthlyRelayBytes > 0 && (
+          <div className="cloud-pop-section cloud-pop-telemetry">
+            <div className="cloud-pop-stat-row">
+              <span className="cloud-pop-conn-status">
+                <span
+                  className="cloud-pop-status-dot"
+                  data-state={footerVisualState}
+                  aria-hidden="true"
+                />
+                <span className="truncate">
+                  {statusPillText} · {t("cloudNav.e2eeBadge")}
+                </span>
+              </span>
+              {persisted.mode === "cloud" && (
+                <button
+                  type="button"
+                  className="account-pop-edit-btn"
+                  title={t("cloudNav.webRefreshDevices")}
+                  aria-label={t("cloudNav.webRefreshDevices")}
+                  onClick={() => {
+                    void qc.invalidateQueries({
+                      queryKey: ["cloud-web:devices"],
+                    });
+                    void qc.invalidateQueries({ queryKey: ["cloud-web:me"] });
+                    toast.success(t("cloudNav.syncedToast"));
+                  }}
+                >
+                  <RefreshCw className="size-3" />
+                </button>
+              )}
+            </div>
+            {persisted.mode === "cloud" &&
+              cloudEntitlements &&
+              cloudEntitlements.monthlyRelayBytes > 0 && (
                 <>
                   <div className="cloud-pop-stat-row">
                     <span>{t("cloudNav.monthlyTraffic")}</span>
@@ -2255,85 +2415,57 @@ function AuthenticatedCloudWorkbench({
                   </div>
                 </>
               )}
-              {verifiedHosts.length > 0 && (
-                <div className="cloud-pop-devices">
-                  {verifiedHosts.slice(0, 4).map((host) => {
-                    const online = tunnels[host.id]?.status === "connected";
-                    return (
+            {persisted.mode === "cloud" && verifiedHosts.length > 0 && (
+              <div className="cloud-pop-devices">
+                {verifiedHosts.slice(0, 4).map((host) => {
+                  const online = tunnels[host.id]?.status === "connected";
+                  return (
+                    <span
+                      key={host.id}
+                      className="cloud-pop-device-chip"
+                      data-online={online ? "true" : "false"}
+                      title={host.name}
+                    >
                       <span
-                        key={host.id}
-                        className="cloud-pop-device-chip"
-                        title={host.name}
-                      >
-                        <span
-                          className="cloud-pop-device-dot"
-                          data-online={online ? "true" : "false"}
-                        />
-                        <span className="truncate">{host.name}</span>
-                      </span>
-                    );
-                  })}
-                  {verifiedHosts.length > 4 && (
-                    <span className="cloud-pop-device-chip tabular-nums">
-                      {t("cloudNav.moreDevices", {
-                        count: verifiedHosts.length - 4,
-                      })}
+                        className="cloud-pop-device-dot"
+                        data-online={online ? "true" : "false"}
+                      />
+                      <span className="truncate">{host.name}</span>
                     </span>
-                  )}
-                </div>
-              )}
-            </div>
-          )}
+                  );
+                })}
+                {verifiedHosts.length > 4 && (
+                  <span className="cloud-pop-device-chip tabular-nums">
+                    {t("cloudNav.moreDevices", {
+                      count: verifiedHosts.length - 4,
+                    })}
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
 
           <div className="cloud-pop-menu">
             {persisted.mode === "cloud" && (
-              <>
-                <button
-                  type="button"
-                  className="cloud-pop-menu-item"
-                  onClick={() => {
-                    void qc.invalidateQueries({
-                      queryKey: ["cloud-web:devices"],
-                    });
-                    void qc.invalidateQueries({ queryKey: ["cloud-web:me"] });
-                    toast.success(t("cloudNav.syncedToast"));
-                  }}
-                >
-                  <RefreshCw className="size-3.5" />
-                  <span>{t("cloudNav.webRefreshDevices")}</span>
-                </button>
-                <button
-                  type="button"
-                  className="cloud-pop-menu-item"
-                  onClick={() => {
-                    setAccountMenuOpen(false);
-                    setSection("devices");
-                  }}
-                >
-                  <Laptop className="size-3.5" />
-                  <span>{t("cloudNav.webManageDevices")}</span>
-                  {verifiedHosts.length > 0 && (
-                    <span className="cloud-pop-menu-right">
-                      {t("cloudNav.deviceCount", {
-                        count: verifiedHosts.length,
-                      })}
-                    </span>
-                  )}
-                </button>
-              </>
+              <button
+                type="button"
+                className="cloud-pop-menu-item"
+                onClick={() => {
+                  setAccountMenuOpen(false);
+                  setSection("devices");
+                }}
+              >
+                <Laptop className="size-3.5" />
+                <span>{t("cloudNav.webManageDevices")}</span>
+                {verifiedHosts.length > 0 && (
+                  <span className="cloud-pop-menu-right">
+                    {t("cloudNav.deviceCount", {
+                      count: verifiedHosts.length,
+                    })}
+                  </span>
+                )}
+              </button>
             )}
-            <button
-              type="button"
-              className="cloud-pop-menu-item"
-              onClick={() => {
-                setAccountMenuOpen(false);
-                setSection("settings");
-              }}
-            >
-              <ShieldCheck className="size-3.5" />
-              <span>{t("cloudNav.webOpenSettings")}</span>
-            </button>
-            <div className="cloud-pop-menu-sep" role="separator" />
             <button
               type="button"
               className="cloud-pop-menu-item is-danger"
@@ -2344,6 +2476,18 @@ function AuthenticatedCloudWorkbench({
             >
               <LogOut className="size-3.5" />
               <span>{t("cloudNav.webSessionBurn")}</span>
+            </button>
+            <div className="cloud-pop-menu-sep" role="separator" />
+            <button
+              type="button"
+              className="cloud-pop-menu-item is-settings-anchor"
+              onClick={() => {
+                setAccountMenuOpen(false);
+                setSection("settings");
+              }}
+            >
+              <CloudNavIcon name="settings" size={15} />
+              <span>{t("cloudNav.webOpenSettings")}</span>
             </button>
           </div>
         </>
@@ -2429,20 +2573,13 @@ function AuthenticatedCloudWorkbench({
                 />
               ) : undefined
             }
-            plan={cloudEntitlements?.plan}
             sublabel={accountSublabel}
+            active={section === "settings"}
             accountTitle={`${accountEmailOrHost} · ${accountSublabel}`}
             accountAriaLabel={`${accountEmailOrHost} · ${accountSublabel}`}
             popoverOpen={accountMenuOpen}
             onPopoverOpenChange={setAccountMenuOpen}
             popoverContent={popoverContent}
-            settings={{
-              active: section === "settings",
-              label: t("nav.settings"),
-              title: t("nav.settings"),
-              icon: <CloudNavIcon name="settings" size={18} />,
-              onClick: () => setSection("settings"),
-            }}
           />
 
           <div
@@ -3292,199 +3429,22 @@ function AuthenticatedCloudWorkbench({
                     </SettingsGroup>
                   )}
 
-                  {persisted.mode === "cloud" && cloudIdentities.length > 0 && (
-                    <SettingsGroup title={t("cloudAccount.linkedMethodsRow")}>
-                      <SettingsRow
-                        title={t("cloudWeb.linkedMethodsTitle")}
-                        description={t("cloudWeb.linkedMethodsDesc")}
-                      >
-                        <div className="flex flex-wrap items-center justify-end gap-1.5">
-                          {cloudIdentities.map((id) => (
-                            <span
-                              key={`${id.provider}-${id.email ?? ""}`}
-                              className="inline-flex items-center gap-1.5 rounded-md border border-border bg-background px-2 py-1 text-xs"
-                            >
-                              <OAuthProviderIcon
-                                provider={id.provider}
-                                className="size-3.5 shrink-0"
-                              />
-                              <span>{oauthProviderLabel(id.provider)}</span>
-                              {cloudIdentities.length > 1 &&
-                                !isTemporaryCloudSession && (
-                                  <button
-                                    type="button"
-                                    className="ml-0.5 text-muted-foreground transition-colors hover:text-destructive"
-                                    aria-label={t(
-                                      "cloudAccount.unlinkMethodTitle",
-                                      {
-                                        provider: oauthProviderLabel(
-                                          id.provider,
-                                        ),
-                                      },
-                                    )}
-                                    onClick={async () => {
-                                      try {
-                                        const tok = await getValidAccessToken();
-                                        await unlinkAuthIdentity(
-                                          persisted.controlPlaneUrl,
-                                          tok,
-                                          id.provider,
-                                        );
-                                        toast.success(
-                                          t(
-                                            "cloudAccount.unlinkedProviderToast",
-                                            {
-                                              provider: oauthProviderLabel(
-                                                id.provider,
-                                              ),
-                                            },
-                                          ),
-                                        );
-                                        void cloudIdentitiesQuery.refetch();
-                                      } catch (err) {
-                                        toast.error(
-                                          err instanceof Error
-                                            ? err.message
-                                            : String(err),
-                                        );
-                                      }
-                                    }}
-                                  >
-                                    ×
-                                  </button>
-                                )}
-                            </span>
-                          ))}
-                        </div>
-                      </SettingsRow>
-                    </SettingsGroup>
-                  )}
-
                   {persisted.mode === "cloud" && (
-                    <SettingsGroup title={t("cloudAccount.sessionsGroup")}>
-                      {cloudSessions.length === 0 ? (
-                        <div className="px-4 py-5 text-center text-xs text-muted-foreground">
-                          {t("cloudWeb.noOtherSessions")}
-                        </div>
-                      ) : (
-                        cloudSessions.map((s) => (
-                          <SettingsRow
-                            key={s.id}
-                            title={
-                              <span className="flex flex-wrap items-center gap-2">
-                                <span className="truncate">
-                                  {formatSessionLabel(
-                                    s,
-                                    s.current
-                                      ? t("cloudWeb.currentBrowserSession")
-                                      : t("cloudAccount.unknownClient"),
-                                  )}
-                                </span>
-                                {s.current && (
-                                  <Badge variant="secondary">
-                                    {t("cloudAccount.currentSessionBadge")}
-                                  </Badge>
-                                )}
-                                {s.ephemeral && (
-                                  <Badge variant="outline">
-                                    {t("cloudAccount.ephemeralSessionBadge")}
-                                  </Badge>
-                                )}
-                              </span>
-                            }
-                            description={t("cloudWeb.sessionExpiresAt", {
-                              date: new Date(
-                                s.refreshExpiresAt,
-                              ).toLocaleDateString(i18n.resolvedLanguage),
-                            })}
-                          >
-                            {!s.current && !isTemporaryCloudSession && (
-                              <Button
-                                type="button"
-                                size="sm"
-                                variant="outline"
-                                onClick={async () => {
-                                  const runRevoke = async () => {
-                                    const tok = await getValidAccessToken();
-                                    await revokeCloudSession(
-                                      persisted.controlPlaneUrl,
-                                      tok,
-                                      s.id,
-                                      identity,
-                                    );
-                                    toast.success(
-                                      t("cloudAccount.sessionRevokedToast"),
-                                    );
-                                    void cloudSessionsQuery.refetch();
-                                  };
-                                  try {
-                                    await runRevoke();
-                                  } catch (err) {
-                                    if (isReauthRequiredError(err)) {
-                                      triggerWebReauth(runRevoke);
-                                      return;
-                                    }
-                                    toast.error(
-                                      err instanceof Error
-                                        ? err.message
-                                        : String(err),
-                                    );
-                                  }
-                                }}
-                              >
-                                {t("cloudAccount.signOutSessionBtn")}
-                              </Button>
-                            )}
-                          </SettingsRow>
-                        ))
-                      )}
-                      {!isTemporaryCloudSession &&
-                        cloudSessions.some((s) => !s.current) && (
-                          <SettingsRow
-                            title={t("cloudAccount.revokeOthersTitle")}
-                            description={t("cloudAccount.devicesDistinctionDesc")}
-                          >
-                            <Button
-                              type="button"
-                              size="sm"
-                              variant="outline"
-                              onClick={async () => {
-                                const runRevokeAll = async () => {
-                                  const tok = await getValidAccessToken();
-                                  const res = await revokeOtherCloudSessions(
-                                    persisted.controlPlaneUrl,
-                                    tok,
-                                    identity,
-                                  );
-                                  toast.success(
-                                    t("cloudAccount.otherSessionsRevokedToast", {
-                                      count: res.revoked ?? 0,
-                                    }),
-                                  );
-                                  void cloudSessionsQuery.refetch();
-                                };
-                                try {
-                                  await runRevokeAll();
-                                } catch (err) {
-                                  if (isReauthRequiredError(err)) {
-                                    triggerWebReauth(runRevokeAll);
-                                    return;
-                                  }
-                                  toast.error(
-                                    err instanceof Error
-                                      ? err.message
-                                      : String(err),
-                                  );
-                                }
-                              }}
-                            >
-                              {t("cloudAccount.revokeOthersBtn", {
-                                count: cloudSessions.filter((s) => !s.current)
-                                  .length,
-                              })}
-                            </Button>
-                          </SettingsRow>
-                        )}
+                    <SettingsGroup title={t("cloudAccount.securityGroup")}>
+                      <SettingsRow
+                        title={t("cloudAccount.securityGroup")}
+                        description={t("cloudAccount.securityEntryDesc")}
+                      >
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          onClick={() => setSecurityDialogOpen(true)}
+                        >
+                          <ShieldCheck data-icon="inline-start" />
+                          {t("cloudAccount.manageSecurityBtn")}
+                        </Button>
+                      </SettingsRow>
                     </SettingsGroup>
                   )}
 
@@ -3694,7 +3654,9 @@ function AuthenticatedCloudWorkbench({
     const entries: Array<{
       hostId: string;
       node: NodeDescriptor;
+      rttMs?: number;
       reconnecting: boolean;
+      diagnostics: NodeDiagnostics;
     }> = [];
     const list: HostRuntime[] = [];
 
@@ -3703,12 +3665,36 @@ function AuthenticatedCloudWorkbench({
       const dev = tunnel?.device;
       if (!dev?.node) continue;
       const cloudHost = cloudById.get(hostId);
-      const reconnecting = tunnel.status === "reconnecting";
+      const reconnecting =
+        tunnel.status === "reconnecting" || tunnel.status === "connecting";
+      const online = tunnel.status === "connected";
+      let disconnectStage: string | undefined;
+      if (!online) {
+        const lowerErr = (tunnel.error ?? "").toLowerCase();
+        if (lowerErr.includes("控制面") || lowerErr.includes("cloud")) {
+          disconnectStage = "cloud_unreachable";
+        } else if (
+          sessionMode === "cloud" &&
+          cloudHost &&
+          !cloudHost.online
+        ) {
+          disconnectStage = "host_offline";
+        } else {
+          disconnectStage = "relay_unreachable";
+        }
+      }
+      const diagnostics: NodeDiagnostics = {
+        accessMode: sessionMode === "cloud" ? "cloud" : "relay",
+        cloudManaged: sessionMode === "cloud",
+        lastRoute: "relay",
+        disconnectStage,
+        disconnectReason: online ? undefined : tunnel.error,
+      };
       const node: NodeDescriptor = {
         ...dev.node,
         nodeId: hostId,
         name: cloudHost?.name || dev.name || dev.node.name,
-        online: tunnel.status === "connected",
+        online,
         draining: Boolean(cloudHost?.draining || dev.node.draining),
       };
       let runtime = hostRuntimesRef.current.get(hostId);
@@ -3716,12 +3702,15 @@ function AuthenticatedCloudWorkbench({
         runtime = createHostRuntime({
           id: hostId,
           node,
+          route: "relay",
+          rttMs: tunnel.rttMs,
           spaceId: hostId,
           reconnecting,
+          diagnostics,
         });
         hostRuntimesRef.current.set(hostId, runtime);
       }
-      entries.push({ hostId, node, reconnecting });
+      entries.push({ hostId, node, rttMs: tunnel.rttMs, reconnecting, diagnostics });
       list.push(runtime);
     }
     const hosts = sameHostList(prevCloudHostsRef.current, list)
@@ -3735,10 +3724,23 @@ function AuthenticatedCloudWorkbench({
   // Apply descriptor/reconnecting changes outside render so useSyncExternalStore
   // listeners are never notified synchronously during render.
   useLayoutEffect(() => {
-    for (const { hostId, node, reconnecting } of cloudHostEntries.entries) {
+    for (const {
+      hostId,
+      node,
+      rttMs,
+      reconnecting,
+      diagnostics,
+    } of cloudHostEntries.entries) {
       hostRuntimesRef.current
         .get(hostId)
-        ?.updateDescriptor(node, undefined, undefined, hostId, reconnecting);
+        ?.updateDescriptor(
+          node,
+          "relay",
+          rttMs,
+          hostId,
+          reconnecting,
+          diagnostics,
+        );
     }
   }, [cloudHostEntries]);
 
@@ -3749,15 +3751,17 @@ function AuthenticatedCloudWorkbench({
 
   const cloudDirectorySignature = cloudHostEntries.entries
     .map(
-      ({ hostId, node }) =>
-        `${hostId}:${node.name}:${node.online ? 1 : 0}:${node.draining ? 1 : 0}:${node.accessLevel}`,
+      ({ hostId, node, diagnostics }) =>
+        `${hostId}:${node.name}:${node.online ? 1 : 0}:${node.draining ? 1 : 0}:${node.accessLevel}:${diagnostics.disconnectStage ?? ""}:${diagnostics.disconnectReason ?? ""}`,
     )
     .join("|");
 
   const cloudDirectory = useMemo<readonly NodeOverview[]>(
     () =>
-      cloudHostEntries.entries.map(({ node }) => ({
+      cloudHostEntries.entries.map(({ node, diagnostics }) => ({
         node,
+        route: "relay",
+        ...diagnostics,
         agents: [],
         chats: [],
         conversations: [],
@@ -3766,6 +3770,331 @@ function AuthenticatedCloudWorkbench({
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [cloudDirectorySignature],
   );
+
+  const handleReconnectPeer = useCallback(
+    async (hostId: string) => {
+      reconnectHost(hostId);
+    },
+    [reconnectHost],
+  );
+
+  const cloudDialogs =
+    persisted.mode === "cloud" ? (
+      <>
+        <Dialog open={securityDialogOpen} onOpenChange={setSecurityDialogOpen}>
+          <DialogContent className="max-h-[82vh] max-w-xl overflow-y-auto">
+            <DialogHeader>
+              <DialogTitle>{t("cloudAccount.securityGroup")}</DialogTitle>
+              <DialogDescription>
+                {t("cloudAccount.securityEntryDesc")}
+              </DialogDescription>
+            </DialogHeader>
+
+            {(cloudIdentitiesQuery.isPending && !cloudIdentitiesQuery.data) ||
+            (cloudSessionsQuery.isPending && !cloudSessionsQuery.data) ? (
+              <div className="flex items-center justify-center gap-2 py-8 text-xs text-muted-foreground">
+                <Loader2 className="size-4 animate-spin" />
+                <span>{t("cloudAccount.securityLoading")}</span>
+              </div>
+            ) : (
+              <div className="flex flex-col gap-5 pt-1">
+                {(cloudIdentitiesQuery.data ?? []).length > 0 && (
+                  <SettingsGroup title={t("cloudAccount.linkedMethodsRow")}>
+                    <SettingsRow
+                      title={t("cloudWeb.linkedMethodsTitle")}
+                      description={t("cloudWeb.linkedMethodsDesc")}
+                    >
+                      <div className="flex flex-wrap items-center justify-end gap-1.5">
+                        {(cloudIdentitiesQuery.data ?? []).map((id) => (
+                          <span
+                            key={`${id.provider}-${id.email ?? ""}`}
+                            className="inline-flex items-center gap-1.5 rounded-md border border-border bg-background px-2 py-1 text-xs"
+                          >
+                            <OAuthProviderIcon
+                              provider={id.provider}
+                              className="size-3.5 shrink-0"
+                            />
+                            <span>{oauthProviderLabel(id.provider)}</span>
+                            {(cloudIdentitiesQuery.data ?? []).length > 1 &&
+                              !isTemporaryCloudSession && (
+                                <button
+                                  type="button"
+                                  className="ml-0.5 text-muted-foreground transition-colors hover:text-destructive"
+                                  aria-label={t(
+                                    "cloudAccount.unlinkMethodTitle",
+                                    {
+                                      provider: oauthProviderLabel(id.provider),
+                                    },
+                                  )}
+                                  onClick={async () => {
+                                    try {
+                                      const tok = await getValidAccessToken();
+                                      await unlinkAuthIdentity(
+                                        persisted.controlPlaneUrl,
+                                        tok,
+                                        id.provider,
+                                      );
+                                      toast.success(
+                                        t(
+                                          "cloudAccount.unlinkedProviderToast",
+                                          {
+                                            provider: oauthProviderLabel(
+                                              id.provider,
+                                            ),
+                                          },
+                                        ),
+                                      );
+                                      void cloudIdentitiesQuery.refetch();
+                                    } catch (err) {
+                                      toast.error(
+                                        err instanceof Error
+                                          ? err.message
+                                          : String(err),
+                                      );
+                                    }
+                                  }}
+                                >
+                                  ×
+                                </button>
+                              )}
+                          </span>
+                        ))}
+                      </div>
+                    </SettingsRow>
+                  </SettingsGroup>
+                )}
+
+                <SettingsGroup title={t("cloudAccount.sessionsGroup")}>
+                  {(cloudSessionsQuery.data ?? []).length === 0 ? (
+                    <div className="px-4 py-5 text-center text-xs text-muted-foreground">
+                      {t("cloudWeb.noOtherSessions")}
+                    </div>
+                  ) : (
+                    (cloudSessionsQuery.data ?? []).map((s) => (
+                      <SettingsRow
+                        key={s.id}
+                        title={
+                          <span className="flex flex-wrap items-center gap-2">
+                            <span className="truncate">
+                              {formatSessionLabel(
+                                s,
+                                s.current
+                                  ? t("cloudWeb.currentBrowserSession")
+                                  : t("cloudAccount.unknownClient"),
+                              )}
+                            </span>
+                            {s.current && (
+                              <Badge variant="secondary">
+                                {t("cloudAccount.currentSessionBadge")}
+                              </Badge>
+                            )}
+                            {s.ephemeral && (
+                              <Badge variant="outline">
+                                {t("cloudAccount.ephemeralSessionBadge")}
+                              </Badge>
+                            )}
+                          </span>
+                        }
+                        description={t("cloudWeb.sessionExpiresAt", {
+                          date: new Date(
+                            s.refreshExpiresAt,
+                          ).toLocaleDateString(i18n.resolvedLanguage),
+                        })}
+                      >
+                        {!s.current && !isTemporaryCloudSession && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            onClick={async () => {
+                              const runRevoke = async () => {
+                                const tok = await getValidAccessToken();
+                                await revokeCloudSession(
+                                  persisted.controlPlaneUrl,
+                                  tok,
+                                  s.id,
+                                  identity,
+                                );
+                                toast.success(
+                                  t("cloudAccount.sessionRevokedToast"),
+                                );
+                                void cloudSessionsQuery.refetch();
+                              };
+                              try {
+                                await runRevoke();
+                              } catch (err) {
+                                if (isReauthRequiredError(err)) {
+                                  triggerWebReauth(runRevoke);
+                                  return;
+                                }
+                                toast.error(
+                                  err instanceof Error
+                                    ? err.message
+                                    : String(err),
+                                );
+                              }
+                            }}
+                          >
+                            {t("cloudAccount.signOutSessionBtn")}
+                          </Button>
+                        )}
+                      </SettingsRow>
+                    ))
+                  )}
+                  {!isTemporaryCloudSession &&
+                    (cloudSessionsQuery.data ?? []).some((s) => !s.current) && (
+                      <SettingsRow
+                        title={t("cloudAccount.revokeOthersTitle")}
+                        description={t("cloudAccount.devicesDistinctionDesc")}
+                      >
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          onClick={async () => {
+                            const runRevokeAll = async () => {
+                              const tok = await getValidAccessToken();
+                              const res = await revokeOtherCloudSessions(
+                                persisted.controlPlaneUrl,
+                                tok,
+                                identity,
+                              );
+                              toast.success(
+                                t("cloudAccount.otherSessionsRevokedToast", {
+                                  count: res.revoked ?? 0,
+                                }),
+                              );
+                              void cloudSessionsQuery.refetch();
+                            };
+                            try {
+                              await runRevokeAll();
+                            } catch (err) {
+                              if (isReauthRequiredError(err)) {
+                                triggerWebReauth(runRevokeAll);
+                                return;
+                              }
+                              toast.error(
+                                err instanceof Error
+                                  ? err.message
+                                  : String(err),
+                              );
+                            }
+                          }}
+                        >
+                          {t("cloudAccount.revokeOthersBtn", {
+                            count: (cloudSessionsQuery.data ?? []).filter(
+                              (s) => !s.current,
+                            ).length,
+                          })}
+                        </Button>
+                      </SettingsRow>
+                    )}
+                </SettingsGroup>
+              </div>
+            )}
+          </DialogContent>
+        </Dialog>
+
+        <EditProfileDialog
+          open={editProfileOpen}
+          onOpenChange={setEditProfileOpen}
+          displayName={persisted.account.displayName}
+          email={persisted.account.email}
+          avatar={persisted.account.avatar}
+          onSave={async (patch: {
+            displayName: string;
+            avatar: CloudAccountAvatar | null;
+          }) => {
+            const cur = persistedRef.current;
+            if (cur.mode !== "cloud") return;
+            const tok = await getValidAccessToken();
+            const { account } = await updateCloudProfile(
+              cur.controlPlaneUrl,
+              tok,
+              patch,
+            );
+            const latest = persistedRef.current;
+            if (latest.mode === "cloud") {
+              onUpdatePersisted({ ...latest, account });
+            }
+            void cloudMeQuery.refetch();
+          }}
+        />
+        <ChangeEmailDialog
+          open={changeEmailOpen}
+          onOpenChange={setChangeEmailOpen}
+          currentEmail={persisted.account.email}
+          hasEmailIdentity={(cloudIdentitiesQuery.data ?? []).some(
+            (id) => id.provider === "email",
+          )}
+          onStartChange={async (newEmail) => {
+            const cur = persistedRef.current;
+            if (cur.mode !== "cloud") return;
+            const tok = await getValidAccessToken();
+            await startCloudEmailChange(cur.controlPlaneUrl, tok, newEmail);
+          }}
+          onConfirmChange={async (newEmail, code) => {
+            const cur = persistedRef.current;
+            if (cur.mode !== "cloud") return;
+            const tok = await getValidAccessToken();
+            const { account } = await confirmCloudEmailChange(
+              cur.controlPlaneUrl,
+              tok,
+              newEmail,
+              code,
+            );
+            const latest = persistedRef.current;
+            if (latest.mode === "cloud") {
+              onUpdatePersisted({ ...latest, account });
+            }
+            void cloudMeQuery.refetch();
+            void cloudIdentitiesQuery.refetch();
+          }}
+          onReauthRequired={(retry) => triggerWebReauth(retry)}
+        />
+        <DeleteAccountDialog
+          open={deleteAccountOpen}
+          onOpenChange={setDeleteAccountOpen}
+          email={persisted.account.email}
+          plan={
+            cloudMeQuery.data?.entitlements?.plan ??
+            persisted.entitlements?.plan
+          }
+          onDelete={async () => {
+            const cur = persistedRef.current;
+            if (cur.mode !== "cloud") return;
+            const tok = await getValidAccessToken();
+            await deleteCloudAccount(cur.controlPlaneUrl, tok, identity);
+            await onBurnLogout();
+          }}
+          onReauthRequired={(retry) => triggerWebReauth(retry)}
+        />
+        <StepUpReauthDialog
+          open={reauthOpen}
+          onOpenChange={(open) => {
+            setReauthOpen(open);
+            if (!open) pendingReauthRetryRef.current = null;
+          }}
+          email={persisted.account.email}
+          identities={cloudIdentitiesQuery.data}
+          onStartEmailReauth={async () => {
+            const cur = persistedRef.current;
+            if (cur.mode !== "cloud") {
+              throw new Error("not signed in");
+            }
+            const tok = await getValidAccessToken();
+            return startCloudReauthEmail(cur.controlPlaneUrl, tok);
+          }}
+          onVerifyEmailReauth={async (code) => {
+            const cur = persistedRef.current;
+            if (cur.mode !== "cloud") return;
+            const tok = await getValidAccessToken();
+            await verifyCloudReauthEmail(cur.controlPlaneUrl, tok, code);
+          }}
+          onVerified={runWebReauthRetry}
+        />
+      </>
+    ) : null;
 
   const hubHost = useMemo<HubWorkbenchHost | undefined>(() => {
     if (!defaultCloudHost || cloudHosts.length === 0) return undefined;
@@ -3796,23 +4125,27 @@ function AuthenticatedCloudWorkbench({
   // additional hosts seamlessly appear in HostRegistryProvider without remounting.
   if (hubHost && defaultCloudHost && cloudHosts.length > 0) {
     return (
-      <HostRegistryProvider
-        hosts={cloudHosts}
-        localHost={null}
-        nodeDirectory={cloudDirectory}
-        nodeDirectoryLoaded={true}
-      >
-        <HostProvider host={defaultCloudHost}>
-          <App
-            key={
-              persisted.mode === "cloud"
-                ? persisted.account.id
-                : persisted.hostId
-            }
-            hub={hubHost}
-          />
-        </HostProvider>
-      </HostRegistryProvider>
+      <>
+        <HostRegistryProvider
+          hosts={cloudHosts}
+          localHost={null}
+          nodeDirectory={cloudDirectory}
+          nodeDirectoryLoaded={true}
+          reconnectPeer={handleReconnectPeer}
+        >
+          <HostProvider host={defaultCloudHost}>
+            <App
+              key={
+                persisted.mode === "cloud"
+                  ? persisted.account.id
+                  : persisted.hostId
+              }
+              hub={hubHost}
+            />
+          </HostProvider>
+        </HostRegistryProvider>
+        {cloudDialogs}
+      </>
     );
   }
 
@@ -3941,108 +4274,7 @@ function AuthenticatedCloudWorkbench({
           </main>
         </div>
       )}
-      {persisted.mode === "cloud" && (
-        <>
-          <EditProfileDialog
-            open={editProfileOpen}
-            onOpenChange={setEditProfileOpen}
-            displayName={persisted.account.displayName}
-            email={persisted.account.email}
-            avatar={persisted.account.avatar}
-            onSave={async (patch: {
-              displayName: string;
-              avatar: CloudAccountAvatar | null;
-            }) => {
-              const cur = persistedRef.current;
-              if (cur.mode !== "cloud") return;
-              const tok = await getValidAccessToken();
-              const { account } = await updateCloudProfile(
-                cur.controlPlaneUrl,
-                tok,
-                patch,
-              );
-              const latest = persistedRef.current;
-              if (latest.mode === "cloud") {
-                onUpdatePersisted({ ...latest, account });
-              }
-              void cloudMeQuery.refetch();
-            }}
-          />
-          <ChangeEmailDialog
-            open={changeEmailOpen}
-            onOpenChange={setChangeEmailOpen}
-            currentEmail={persisted.account.email}
-            hasEmailIdentity={(cloudIdentitiesQuery.data ?? []).some(
-              (id) => id.provider === "email",
-            )}
-            onStartChange={async (newEmail) => {
-              const cur = persistedRef.current;
-              if (cur.mode !== "cloud") return;
-              const tok = await getValidAccessToken();
-              await startCloudEmailChange(cur.controlPlaneUrl, tok, newEmail);
-            }}
-            onConfirmChange={async (newEmail, code) => {
-              const cur = persistedRef.current;
-              if (cur.mode !== "cloud") return;
-              const tok = await getValidAccessToken();
-              const { account } = await confirmCloudEmailChange(
-                cur.controlPlaneUrl,
-                tok,
-                newEmail,
-                code,
-              );
-              const latest = persistedRef.current;
-              if (latest.mode === "cloud") {
-                onUpdatePersisted({ ...latest, account });
-              }
-              void cloudMeQuery.refetch();
-              void cloudIdentitiesQuery.refetch();
-            }}
-            onReauthRequired={(retry) => triggerWebReauth(retry)}
-          />
-          <DeleteAccountDialog
-            open={deleteAccountOpen}
-            onOpenChange={setDeleteAccountOpen}
-            email={persisted.account.email}
-            plan={
-              cloudMeQuery.data?.entitlements?.plan ??
-              persisted.entitlements?.plan
-            }
-            onDelete={async () => {
-              const cur = persistedRef.current;
-              if (cur.mode !== "cloud") return;
-              const tok = await getValidAccessToken();
-              await deleteCloudAccount(cur.controlPlaneUrl, tok, identity);
-              await onBurnLogout();
-            }}
-            onReauthRequired={(retry) => triggerWebReauth(retry)}
-          />
-          <StepUpReauthDialog
-            open={reauthOpen}
-            onOpenChange={(open) => {
-              setReauthOpen(open);
-              if (!open) pendingReauthRetryRef.current = null;
-            }}
-            email={persisted.account.email}
-            identities={cloudIdentitiesQuery.data}
-            onStartEmailReauth={async () => {
-              const cur = persistedRef.current;
-              if (cur.mode !== "cloud") {
-                throw new Error("not signed in");
-              }
-              const tok = await getValidAccessToken();
-              return startCloudReauthEmail(cur.controlPlaneUrl, tok);
-            }}
-            onVerifyEmailReauth={async (code) => {
-              const cur = persistedRef.current;
-              if (cur.mode !== "cloud") return;
-              const tok = await getValidAccessToken();
-              await verifyCloudReauthEmail(cur.controlPlaneUrl, tok, code);
-            }}
-            onVerified={runWebReauthRetry}
-          />
-        </>
-      )}
+      {cloudDialogs}
     </WorkbenchShell>
   );
 }
