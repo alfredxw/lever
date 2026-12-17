@@ -928,6 +928,20 @@ func TestFeishuMultiBotConfigAndGroupOverrides(t *testing.T) {
 		t.Fatalf("expected requester mention in group card reply, got %q", post.text)
 	}
 
+	var preview struct {
+		Config struct {
+			Summary struct {
+				Content string
+			}
+		}
+	}
+	if err := json.Unmarshal([]byte(post.rawContent), &preview); err != nil {
+		t.Fatal(err)
+	}
+	if summary := preview.Config.Summary.Content; !strings.HasPrefix(summary, "@") || strings.Contains(summary, "ou_alice") || strings.Contains(summary, "<at") {
+		t.Fatalf("expected plain-text requester mention in thread preview, got %q", summary)
+	}
+
 	// Verify run persisted model override + composed identity prompt.
 	var storedModel, storedPrompt string
 	if err := f.a.Store.DB.QueryRow(`SELECT json_extract(r.data,'$.selection.model'), COALESCE(json_extract(r.data,'$.channelPrompt'),'')

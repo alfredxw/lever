@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -355,7 +356,7 @@ func (a *App) tickFeishuRunStream(runtime *channelRuntime, s *feishuRunStream, r
 	now := time.Now()
 	initialDelay, minUpdate, patchUpdate, idleUpdate, _ := currentFeishuStreamTimings()
 	elapsed := feishuRunElapsed(run, now)
-	spec := feishuBuildLiveCardSpec(run, meta, now)
+	spec := a.feishuBuildLiveCardSpec(runtime.botID, run, meta, now)
 
 	// Gate initial card creation to avoid empty flicker on quick turns.
 	if s.messageID == "" {
@@ -807,18 +808,34 @@ func feishuThinkingTitle(status, liveAnswer string, toolCount int, elapsed time.
 	return prefix
 }
 
-func feishuCardSummary(text string) string {
-	line := strings.Join(strings.Fields(strings.TrimSpace(text)), " ")
-	if line == "" {
-		return ""
-	}
-	return clipRunes(line, feishuStreamSummaryRunes)
+// Card summaries are plain text. Resolve mentions before clipping so a long
+// Open ID cannot consume the preview or leave a partial tag in it.
+var feishuSummaryMention = regexp.MustCompile(`<at\s+(?:user_)?id\s*=\s*["']?([^"'\s>]+)["']?\s*>([^<]*)</at>`)
+
+func (a *App) feishuCardSummary(botID, text string) string {
+	text = feishuSummaryMention.ReplaceAllStringFunc(text, func(tag string) string {
+		match := feishuSummaryMention.FindStringSubmatch(tag)
+		if match[1] == "all" {
+			return "@所有人"
+		}
+		a.mu.Lock()
+		name := a.cachedFeishuUserNameLocked(botID, match[1])
+		a.mu.Unlock()
+		if name == "" {
+			name = strings.TrimSpace(match[2])
+		}
+		if name == "" || name == match[1] {
+			return "@群成员"
+		}
+		return "@" + strings.TrimPrefix(name, "@")
+	})
+	return clipRunes(strings.Join(strings.Fields(text), " "), feishuStreamSummaryRunes)
 }
 
-func feishuBuildLiveCardSpec(run model.Run, meta feishuDeliveryMeta, now time.Time) larkbot.ReplyCardSpec {
+func (a *App) feishuBuildLiveCardSpec(botID string, run model.Run, meta feishuDeliveryMeta, now time.Time) larkbot.ReplyCardSpec {
 	answer := feishuRunLiveAnswer(run, meta)
 	if !meta.ShowThinking {
-		summary := feishuCardSummary(answer)
+		summary := a.feishuCardSummary(botID, answer)
 		if summary == "" {
 			summary = "正在回复…"
 		}
@@ -843,8 +860,8 @@ func feishuBuildLiveCardSpec(run model.Run, meta feishuDeliveryMeta, now time.Ti
 	}
 }
 
-func feishuBuildFinalCardSpec(run model.Run, meta feishuDeliveryMeta, finalReplyText string, now time.Time) larkbot.ReplyCardSpec {
-	summary := feishuCardSummary(finalReplyText)
+func (a *App) feishuBuildFinalCardSpec(botID string, run model.Run, meta feishuDeliveryMeta, finalReplyText string, now time.Time) larkbot.ReplyCardSpec {
+	summary := a.feishuCardSummary(botID, finalReplyText)
 	if !meta.ShowThinking {
 		return larkbot.ReplyCardSpec{
 			Streaming: false,

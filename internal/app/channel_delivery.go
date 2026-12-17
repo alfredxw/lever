@@ -418,7 +418,7 @@ func (a *App) settleFeishuDelivery(
 	}
 
 	now := time.Now()
-	finalSpec := feishuBuildFinalCardSpec(d.run, meta, replyText, now)
+	finalSpec := a.feishuBuildFinalCardSpec(runtime.botID, d.run, meta, replyText, now)
 	finalCardJSON := larkbot.BuildReplyCard(finalSpec)
 
 	// Case 1: A streaming card was already posted during execution — close streaming
@@ -476,7 +476,7 @@ func (a *App) settleFeishuDelivery(
 	// Case 2: No streaming card was opened (e.g. fast completion < 1s).
 	ctx, cancel := context.WithTimeout(runtime.ctx, 12*time.Second)
 	defer cancel()
-	if finalSpec.ThinkingTitle != "" {
+	if finalSpec.ThinkingTitle != "" || feishuSummaryMention.MatchString(replyText) {
 		return runtime.bot.DeliverRawCard(ctx, opts, finalCardJSON)
 	}
 	return runtime.bot.DeliverWithReceipt(ctx, opts)
