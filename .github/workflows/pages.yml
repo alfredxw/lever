@@ -12,6 +12,9 @@ on:
       - ".github/workflows/pages.yml"
   release:
     types: [published]
+  workflow_run:
+    workflows: ["Release"]
+    types: [completed]
   workflow_dispatch:
 
 permissions:
@@ -25,6 +28,9 @@ concurrency:
 
 jobs:
   build:
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -48,7 +54,7 @@ jobs:
         run: |
           tag=""
           prerelease="false"
-          if json=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1 --json tagName,isPrerelease 2>/dev/null); then
+          if json=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --limit 1 --json tagName,isPrerelease 2>/dev/null); then
             tag=$(node -e 'const d = JSON.parse(process.argv[1]); console.log(d[0]?.tagName || "")' "$json")
             prerelease=$(node -e 'const d = JSON.parse(process.argv[1]); console.log(String(Boolean(d[0]?.isPrerelease)))' "$json")
           fi
