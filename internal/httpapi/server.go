@@ -45,6 +45,7 @@ type Server struct {
 	HTTP             *http.Server
 	URL, Token       string
 	listener         net.Listener
+	unregisterPort   func()
 	renderer         atomic.Pointer[devRenderer]
 	localCLI         *http.Server
 	cliOperatorToken string
@@ -98,7 +99,9 @@ func New(a *app.App, address, devOrigin string, assets fs.FS) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	s.unregisterPort = device.RegisterInternalAddr(l.Addr())
 	if err := s.initPluginViews(host); err != nil {
+		s.unregisterPort()
 		_ = l.Close()
 		return nil, err
 	}
@@ -249,6 +252,9 @@ func (s *Server) Close(ctx context.Context) error {
 	// The listener may already be bound before Serve registers it with HTTP.
 	if closeErr := s.listener.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
 		err = errors.Join(err, closeErr)
+	}
+	if s.unregisterPort != nil {
+		s.unregisterPort()
 	}
 	if pvErr := s.closePluginViews(ctx); pvErr != nil {
 		err = errors.Join(err, pvErr)

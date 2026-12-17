@@ -32,34 +32,15 @@ var previewSem = make(chan struct{}, 4)
 // [::1] (or about:blank) and does not target blocked internal ports, preventing
 // SSRF against internal networks or Lever/DevTools control ports.
 func IsLoopbackPreviewURL(raw string, blockedPorts ...int) bool {
-	raw = strings.TrimSpace(raw)
-	if raw == "" || raw == "about:blank" {
+	port, _, isBlank, ok := parseLoopbackPreviewURL(raw)
+	if !ok {
+		return false
+	}
+	if isBlank {
 		return true
 	}
-	u, err := url.Parse(raw)
-	if err != nil {
+	if device.IsInternalPort(port) {
 		return false
-	}
-	scheme := strings.ToLower(u.Scheme)
-	if scheme != "http" && scheme != "https" {
-		return false
-	}
-	host := strings.ToLower(u.Hostname())
-	isLocal := host == "localhost" || strings.HasSuffix(host, ".localhost")
-	if !isLocal {
-		ip := net.ParseIP(host)
-		isLocal = ip != nil && ip.IsLoopback()
-	}
-	if !isLocal {
-		return false
-	}
-	port, _ := strconv.Atoi(u.Port())
-	if port == 0 {
-		if scheme == "https" {
-			port = 443
-		} else {
-			port = 80
-		}
 	}
 	for _, bp := range blockedPorts {
 		if bp > 0 && port == bp {
@@ -67,6 +48,68 @@ func IsLoopbackPreviewURL(raw string, blockedPorts ...int) bool {
 		}
 	}
 	return true
+}
+
+func parseLoopbackPreviewURL(raw string) (port int, host string, isBlank bool, ok bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == "about:blank" {
+		return 0, "", true, true
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return 0, "", false, false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return 0, "", false, false
+	}
+	host = strings.ToLower(u.Hostname())
+	isLocal := host == "localhost" || strings.HasSuffix(host, ".localhost")
+	if !isLocal {
+		ip := net.ParseIP(host)
+		isLocal = ip != nil && ip.IsLoopback()
+	}
+	if !isLocal {
+		return 0, "", false, false
+	}
+	port, _ = strconv.Atoi(u.Port())
+	if port == 0 {
+		if scheme == "https" {
+			port = 443
+		} else {
+			port = 80
+		}
+	}
+	return port, host, false, true
+}
+
+// rewritePreviewLoopbackTarget rewrites "localhost" to "[::1]" only when the
+// target port is confirmed to be listening strictly on IPv6 loopback, so
+// IPv6-only dev servers work under Chromium's hermetic host-resolver rules
+// without weakening DNS confinement.
+func rewritePreviewLoopbackTarget(rawURL, connectHost string) string {
+	if connectHost != device.LoopbackHostIPv6 {
+		return rawURL
+	}
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return rawURL
+	}
+	if !strings.EqualFold(u.Hostname(), "localhost") {
+		return rawURL
+	}
+	if p := u.Port(); p != "" {
+		u.Host = net.JoinHostPort(device.LoopbackHostIPv6, p)
+	} else {
+		u.Host = "[" + device.LoopbackHostIPv6 + "]"
+	}
+	return u.String()
+}
+
+// PreviewOptions customizes host port authorization for ServeRemotePreviewWithOptions.
+type PreviewOptions struct {
+	BlockedPorts  []int
+	AuthorizePort func(ctx context.Context, port int) (connectHost string, allowed bool, reason string)
 }
 
 // FindHeadlessBrowser locates a local Chromium/Chrome/Edge/Brave binary for
@@ -162,16 +205,57 @@ type PreviewElement struct {
 // loopback (with non-loopback egress blocked at Chromium's socket/proxy layer)
 // and streams interactive CDP screencast frames over clientWS.
 func ServeRemotePreview(ctx context.Context, clientWS *websocket.Conn, initialURL string, width, height int, blockedPorts []int) error {
+	return ServeRemotePreviewWithOptions(ctx, clientWS, initialURL, width, height, PreviewOptions{
+		BlockedPorts: blockedPorts,
+	})
+}
+
+// ServeRemotePreviewWithOptions is like ServeRemotePreview with an optional
+// unified host port authorization gate applied to initial and subsequent
+// navigations.
+func ServeRemotePreviewWithOptions(ctx context.Context, clientWS *websocket.Conn, initialURL string, width, height int, opts PreviewOptions) error {
 	if initialURL == "" {
 		initialURL = "about:blank"
 	}
-	if !IsLoopbackPreviewURL(initialURL, blockedPorts...) {
+	authorizeURL := func(checkCtx context.Context, raw string, extraBlocked ...int) (string, error) {
+		blocked := opts.BlockedPorts
+		if len(extraBlocked) > 0 {
+			blocked = append(append([]int(nil), opts.BlockedPorts...), extraBlocked...)
+		}
+		if !IsLoopbackPreviewURL(raw, blocked...) {
+			return "", errors.New("Remote preview only allows localhost / 127.0.0.1 / [::1] dev server URLs")
+		}
+		port, _, isBlank, ok := parseLoopbackPreviewURL(raw)
+		if !ok {
+			return "", errors.New("Remote preview only allows localhost / 127.0.0.1 / [::1] dev server URLs")
+		}
+		if isBlank {
+			return "about:blank", nil
+		}
+		var connectHost string
+		if opts.AuthorizePort != nil {
+			host, allowed, reason := opts.AuthorizePort(checkCtx, port)
+			if !allowed {
+				if reason == "" {
+					reason = "Navigation to this loopback port is forbidden"
+				}
+				return "", errors.New(reason)
+			}
+			connectHost = host
+		} else if host, ok := device.ResolveListeningLoopbackHost(checkCtx, port, ""); ok {
+			connectHost = host
+		}
+		return rewritePreviewLoopbackTarget(raw, connectHost), nil
+	}
+	resolvedInitialURL, err := authorizeURL(ctx, initialURL)
+	if err != nil {
 		_ = writePreviewJSON(ctx, clientWS, previewServerMsg{
 			Type:  "error",
-			Error: "Remote preview only allows localhost / 127.0.0.1 dev server URLs",
+			Error: err.Error(),
 		})
-		return errors.New("disallowed preview url rejected")
+		return err
 	}
+	initialURL = resolvedInitialURL
 	bin := FindHeadlessBrowser()
 	if bin == "" {
 		_ = writePreviewJSON(ctx, clientWS, previewServerMsg{
@@ -260,13 +344,20 @@ func ServeRemotePreview(ctx context.Context, clientWS *websocket.Conn, initialUR
 		})
 		return err
 	}
-	allBlockedPorts := append(append([]int{}, blockedPorts...), devtoolsPort)
-	if !IsLoopbackPreviewURL(initialURL, allBlockedPorts...) {
+	// Register this Chromium instance's DevTools port globally so no peer port
+	// discovery, port tunnel, or concurrent preview session can reach it.
+	unregisterDevTools := device.RegisterInternalPort(devtoolsPort)
+	defer unregisterDevTools()
+
+	allBlockedPorts := append(append([]int{}, opts.BlockedPorts...), devtoolsPort)
+	if resolved, authErr := authorizeURL(procCtx, initialURL, devtoolsPort); authErr != nil {
 		_ = writePreviewJSON(ctx, clientWS, previewServerMsg{
 			Type:  "error",
-			Error: "Navigation to internal control port is forbidden",
+			Error: authErr.Error(),
 		})
-		return errors.New("devtools port navigation rejected")
+		return authErr
+	} else {
+		initialURL = resolved
 	}
 
 	pageWSURL, err := findFirstPageWSURL(procCtx, wsBaseURL)
@@ -294,6 +385,9 @@ func ServeRemotePreview(ctx context.Context, clientWS *websocket.Conn, initialUR
 		height:       height,
 		curURL:       initialURL,
 		blockedPorts: allBlockedPorts,
+		authorizeURL: func(checkCtx context.Context, raw string) (string, error) {
+			return authorizeURL(checkCtx, raw, devtoolsPort)
+		},
 	}
 
 	readErr := make(chan error, 1)
@@ -429,6 +523,7 @@ type cdpPreviewSession struct {
 	curTitle     string
 	picking      bool
 	blockedPorts []int
+	authorizeURL func(ctx context.Context, raw string) (string, error)
 	moveBusy     atomic.Bool
 }
 
@@ -587,14 +682,20 @@ func (s *cdpPreviewSession) readCDPLoop(ctx context.Context) error {
 				} `json:"frame"`
 			}
 			if json.Unmarshal(env.Params, &nav) == nil && nav.Frame.URL != "" {
-				if !IsLoopbackPreviewURL(nav.Frame.URL, s.blockedPorts...) {
-					go func(isTop bool) {
+				var navErr error
+				if s.authorizeURL != nil {
+					_, navErr = s.authorizeURL(ctx, nav.Frame.URL)
+				} else if !IsLoopbackPreviewURL(nav.Frame.URL, s.blockedPorts...) {
+					navErr = errors.New("Blocked navigation outside localhost")
+				}
+				if navErr != nil {
+					go func(isTop bool, msg string) {
 						_, _ = s.call(ctx, "Page.stopLoading", nil)
 						if isTop {
 							_, _ = s.call(ctx, "Page.navigate", map[string]any{"url": "about:blank"})
 						}
-						s.sendJSON(ctx, previewServerMsg{Type: "error", Error: "Blocked navigation outside localhost"})
-					}(nav.Frame.ParentID == "")
+						s.sendJSON(ctx, previewServerMsg{Type: "error", Error: msg})
+					}(nav.Frame.ParentID == "", navErr.Error())
 					continue
 				}
 				if nav.Frame.ParentID == "" {
@@ -668,8 +769,15 @@ func (s *cdpPreviewSession) handleClientMsg(ctx context.Context, msg previewClie
 	switch msg.Type {
 	case "navigate":
 		target := strings.TrimSpace(msg.URL)
-		if !IsLoopbackPreviewURL(target, s.blockedPorts...) {
-			s.sendJSON(ctx, previewServerMsg{Type: "error", Error: "Only localhost / 127.0.0.1 dev server URLs are allowed in remote preview"})
+		if s.authorizeURL != nil {
+			resolved, err := s.authorizeURL(ctx, target)
+			if err != nil {
+				s.sendJSON(ctx, previewServerMsg{Type: "error", Error: err.Error()})
+				return
+			}
+			target = resolved
+		} else if !IsLoopbackPreviewURL(target, s.blockedPorts...) {
+			s.sendJSON(ctx, previewServerMsg{Type: "error", Error: "Only localhost / 127.0.0.1 / [::1] dev server URLs are allowed in remote preview"})
 			return
 		}
 		go func() {

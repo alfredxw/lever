@@ -268,10 +268,11 @@ func claudeIdleFrameBenign(raw []byte) bool {
 // claudeMCPRelay gives a long-lived resident process a single stable loopback
 // MCP endpoint while swapping the per-turn upstream URL and bearer token.
 type claudeMCPRelay struct {
-	addr       string
-	secret     string
-	configPath string
-	server     *http.Server
+	addr           string
+	secret         string
+	configPath     string
+	server         *http.Server
+	unregisterPort func()
 
 	mu     sync.RWMutex
 	target *url.URL
@@ -288,10 +289,11 @@ func newHTTPMCPRelay(upstreamURL, upstreamToken string) (*claudeMCPRelay, error)
 		return nil, err
 	}
 	relay := &claudeMCPRelay{
-		addr:   l.Addr().String(),
-		secret: uuid.NewString() + uuid.NewString(),
-		target: parsed,
-		token:  upstreamToken,
+		addr:           l.Addr().String(),
+		secret:         uuid.NewString() + uuid.NewString(),
+		unregisterPort: device.RegisterInternalAddr(l.Addr()),
+		target:         parsed,
+		token:          upstreamToken,
 	}
 	proxy := &httputil.ReverseProxy{
 		Transport: &http.Transport{DisableKeepAlives: true},
@@ -420,6 +422,9 @@ func (r *claudeMCPRelay) close() {
 	r.clear()
 	if r.server != nil {
 		_ = r.server.Close()
+	}
+	if r.unregisterPort != nil {
+		r.unregisterPort()
 	}
 	if r.configPath != "" {
 		_ = os.Remove(r.configPath)

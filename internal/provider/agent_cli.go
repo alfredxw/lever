@@ -19,6 +19,7 @@ import (
 	"github.com/google/uuid"
 
 	"lever/internal/cliops"
+	"lever/internal/device"
 )
 
 type agentCLIEnvSpec struct {
@@ -182,9 +183,10 @@ func allowedAgentCLIRoute(method, path string) bool {
 // agentCLIRelay gives a resident provider subprocess a stable loopback endpoint
 // and secret whose upstream per-turn execution token rotates across turns.
 type agentCLIRelay struct {
-	addr   string
-	secret string
-	server *http.Server
+	addr           string
+	secret         string
+	server         *http.Server
+	unregisterPort func()
 
 	mu     sync.RWMutex
 	target *url.URL
@@ -201,10 +203,11 @@ func newAgentCLIRelay(mcpURL, contextToken string) (*agentCLIRelay, error) {
 		return nil, err
 	}
 	relay := &agentCLIRelay{
-		addr:   l.Addr().String(),
-		secret: uuid.NewString() + uuid.NewString(),
-		target: base,
-		token:  contextToken,
+		addr:           l.Addr().String(),
+		secret:         uuid.NewString() + uuid.NewString(),
+		unregisterPort: device.RegisterInternalAddr(l.Addr()),
+		target:         base,
+		token:          contextToken,
 	}
 	proxy := &httputil.ReverseProxy{
 		Transport:     &http.Transport{DisableKeepAlives: true},
@@ -296,6 +299,9 @@ func (r *agentCLIRelay) close() {
 	r.clear()
 	if r.server != nil {
 		_ = r.server.Close()
+	}
+	if r.unregisterPort != nil {
+		r.unregisterPort()
 	}
 }
 

@@ -18,10 +18,11 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"lever/internal/device"
 	"lever/internal/model"
 )
 
-func dialRemoteWS(ctx context.Context, dir, path string) (*websocket.Conn, error) {
+func dialRemoteWS(ctx context.Context, dir, path string, subprotocols ...string) (*websocket.Conn, error) {
 	token := strings.TrimSpace(os.Getenv(executionTokenEnv))
 	if agentBase := strings.TrimSpace(os.Getenv(agentURLEnv)); agentBase != "" {
 		if token == "" {
@@ -33,11 +34,17 @@ func dialRemoteWS(ctx context.Context, dir, path string) (*websocket.Conn, error
 		}
 		wsURL := "ws" + strings.TrimPrefix(resolved, "http")
 		header := http.Header{"Authorization": []string{"Bearer " + token}}
-		ws, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{HTTPHeader: header})
+		ws, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+			HTTPHeader:   header,
+			Subprotocols: subprotocols,
+		})
 		return ws, err
 	}
 	client := ipcClient(dir, 0)
-	opts := &websocket.DialOptions{HTTPClient: &client}
+	opts := &websocket.DialOptions{
+		HTTPClient:   &client,
+		Subprotocols: subprotocols,
+	}
 	if token != "" {
 		opts.HTTPHeader = http.Header{"Authorization": []string{"Bearer " + token}}
 	}
@@ -173,8 +180,12 @@ func runRemoteForward(args []string, dir string, out, errOut io.Writer) error {
 		_ = ln.Close()
 	}()
 
-	fmt.Fprintf(out, "Forwarding %s -> %s:127.0.0.1:%d (Ctrl+C to stop)\n", ln.Addr().String(), nodeID, remotePort)
+	fmt.Fprintf(out, "Forwarding %s -> %s:loopback:%d (Ctrl+C to stop)\n", ln.Addr().String(), nodeID, remotePort)
 	wsPath := fmt.Sprintf("/nodes/%s/ports/%d/connect", url.PathEscape(nodeID), remotePort)
+	mux := device.NewPortMuxClient(ctx, func(dialCtx context.Context, subprotocols []string) (*websocket.Conn, error) {
+		return dialRemoteWS(dialCtx, dir, wsPath, subprotocols...)
+	})
+	defer mux.Close()
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
@@ -185,13 +196,13 @@ func runRemoteForward(args []string, dir string, out, errOut io.Writer) error {
 		}
 		go func(c net.Conn) {
 			defer c.Close()
-			ws, err := dialRemoteWS(ctx, dir, wsPath)
+			stream, err := mux.OpenStream(ctx)
 			if err != nil {
 				fmt.Fprintf(errOut, "tunnel dial failed: %v\n", err)
 				return
 			}
-			defer ws.CloseNow()
-			relayRWToWS(ctx, c, c, ws)
+			defer stream.Close()
+			device.RelayBidirectionalConn(ctx, c, stream)
 		}(conn)
 	}
 }
@@ -225,7 +236,7 @@ func runRemoteSSHProxy(args []string, dir string, in io.Reader, out, errOut io.W
 		return err
 	}
 	wsPath := fmt.Sprintf("/nodes/%s/ports/%d/connect", url.PathEscape(nodeID), remotePort)
-	ws, err := dialRemoteWS(ctx, dir, wsPath)
+	ws, err := dialRemoteWS(ctx, dir, wsPath, device.PortTunnelSubprotocolBinary)
 	if err != nil {
 		return fmt.Errorf("connect to %s:%d: %w", nodeID, remotePort, err)
 	}

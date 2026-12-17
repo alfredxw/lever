@@ -1,6 +1,7 @@
 package remote
 
 import (
+	"context"
 	"net/http"
 	"os"
 	"strconv"
@@ -9,6 +10,7 @@ import (
 	"github.com/coder/websocket"
 	"lever/internal/app"
 	"lever/internal/device"
+	p "lever/internal/remoteproto"
 	"lever/internal/workspace"
 )
 
@@ -18,8 +20,12 @@ func clearPeerSocketDeadlines(w http.ResponseWriter) {
 	_ = rc.SetWriteDeadline(time.Time{})
 }
 
+func (q *peerRequest) isPortAdmin() bool {
+	return q.policy.level == p.AccessAdmin
+}
+
 func (q *peerRequest) listPorts(_ http.ResponseWriter, r *http.Request) (any, error) {
-	return q.host.App.DiscoverPorts(r.Context())
+	return q.host.App.DiscoverPortsForAccess(r.Context(), q.isPortAdmin())
 }
 
 func (q *peerRequest) probePort(_ http.ResponseWriter, r *http.Request) (any, error) {
@@ -27,12 +33,11 @@ func (q *peerRequest) probePort(_ http.ResponseWriter, r *http.Request) (any, er
 	if err != nil || port < 1 || port > 65535 {
 		return nil, &app.Error{Status: 400, Message: "Invalid port number"}
 	}
-	for _, ex := range q.host.App.InternalPorts() {
-		if ex == port {
-			return nil, &app.Error{Status: 403, Message: "Cannot probe Lever internal port"}
-		}
+	decision := q.host.App.AuthorizePortAccess(r.Context(), q.isPortAdmin(), port, app.PortAccessProbe)
+	if !decision.Allowed {
+		return nil, &app.Error{Status: 403, Message: decision.Reason}
 	}
-	return device.ProbeHTTPPort(r.Context(), port), nil
+	return device.ProbeHTTPPortHint(r.Context(), port, decision.ConnectHost), nil
 }
 
 func (q *peerRequest) connectPort(w http.ResponseWriter, r *http.Request) (any, error) {
@@ -43,21 +48,34 @@ func (q *peerRequest) connectPort(w http.ResponseWriter, r *http.Request) (any, 
 	if err != nil || port < 1 || port > 65535 {
 		return nil, &app.Error{Status: 400, Message: "Invalid port number"}
 	}
-	// Security boundary: allow tunneling only to explicitly exposed ports or
-	// responsive non-sensitive local HTTP dev servers.
-	if !q.host.App.CanPeerConnectPort(r.Context(), port) {
-		return nil, &app.Error{Status: 403, Message: "Port is not an active HTTP dev server and is not in exposed ports"}
+	admin := q.isPortAdmin()
+	// Unified security gate: internal ports are always blocked; sensitive
+	// daemons require explicit exposure; AccessWorkspace peers are scoped to
+	// workspace/launch/exposed ports; AccessAdmin retains full dev server access.
+	decision := q.host.App.AuthorizePortAccess(r.Context(), admin, port, app.PortAccessTunnel)
+	if !decision.Allowed {
+		return nil, &app.Error{Status: 403, Message: decision.Reason}
 	}
 	clearPeerSocketDeadlines(w)
 	ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		InsecureSkipVerify: true,
-		Subprotocols:       []string{"binary"},
+		Subprotocols:       []string{device.PortTunnelSubprotocolSMUX, device.PortTunnelSubprotocolBinary},
 	})
 	if err != nil {
 		return nil, nil
 	}
 	defer ws.CloseNow()
-	if err := device.BridgeWebSocketToLoopback(r.Context(), ws, port); err == nil {
+	if ws.Subprotocol() == device.PortTunnelSubprotocolSMUX {
+		recheck := func(ctx context.Context) (string, bool) {
+			d := q.host.App.AuthorizePortAccess(ctx, admin, port, app.PortAccessTunnel)
+			return d.ConnectHost, d.Allowed
+		}
+		if err := device.ServeSMUXPortTunnel(r.Context(), ws, port, decision.ConnectHost, recheck); err == nil {
+			_ = ws.Close(websocket.StatusNormalClosure, "")
+		}
+		return nil, nil
+	}
+	if err := device.BridgeWebSocketToLoopbackHost(r.Context(), ws, port, decision.ConnectHost); err == nil {
 		_ = ws.Close(websocket.StatusNormalClosure, "")
 	}
 	return nil, nil
@@ -75,12 +93,19 @@ func (q *peerRequest) connectPreview(w http.ResponseWriter, r *http.Request) (an
 	initialURL := qParams.Get("url")
 	width, _ := strconv.Atoi(qParams.Get("width"))
 	height, _ := strconv.Atoi(qParams.Get("height"))
+	admin := q.isPortAdmin()
 	clearPeerSocketDeadlines(w)
 	ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
 	if err != nil {
 		return nil, nil
 	}
 	defer ws.CloseNow()
-	_ = workspace.ServeRemotePreview(r.Context(), ws, initialURL, width, height, q.host.App.InternalPorts())
+	_ = workspace.ServeRemotePreviewWithOptions(r.Context(), ws, initialURL, width, height, workspace.PreviewOptions{
+		BlockedPorts: q.host.App.InternalPorts(),
+		AuthorizePort: func(ctx context.Context, port int) (string, bool, string) {
+			d := q.host.App.AuthorizePortAccess(ctx, admin, port, app.PortAccessPreview)
+			return d.ConnectHost, d.Allowed, d.Reason
+		},
+	})
 	return nil, nil
 }

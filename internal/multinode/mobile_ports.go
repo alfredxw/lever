@@ -4,13 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"strconv"
 	"sync"
 
 	"github.com/coder/websocket"
+	"lever/internal/device"
 	p "lever/internal/remoteproto"
 )
 
@@ -26,11 +26,13 @@ type activePortForward struct {
 	info     PortForwardInfo
 	listener net.Listener
 	cancel   context.CancelFunc
+	mux      *device.PortMuxClient
 }
 
 // MobilePortForwarder exposes remote node localhost ports on mobile loopback
-// (127.0.0.1:<ephemeral>) by tunneling each accepted TCP stream over the
-// authenticated peer/Hub WebSocket endpoint /ports/{port}/connect.
+// (127.0.0.1:<ephemeral>) by multiplexing accepted TCP streams over an
+// authenticated peer/Hub WebSocket endpoint /ports/{port}/connect (SMUX with
+// automatic fallback to single-stream binary mode for legacy hosts).
 type MobilePortForwarder struct {
 	mu      sync.Mutex
 	entries map[string]*activePortForward
@@ -80,13 +82,31 @@ func (m *MobilePortForwarder) Start(dir *MobileDirectory, nodeID string, remoteP
 		URL:        fmt.Sprintf("http://127.0.0.1:%d", localPort),
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	entry := &activePortForward{info: info, listener: ln, cancel: cancel}
+	routePath := "/ports/" + strconv.Itoa(remotePort) + "/connect"
+	mux := device.NewPortMuxClient(ctx, func(dialCtx context.Context, subprotocols []string) (*websocket.Conn, error) {
+		node := dir.node(nodeID)
+		if node == nil {
+			return nil, errors.New("设备未配对")
+		}
+		ws, _, err := websocket.Dial(dialCtx, "ws://peer"+routePath, &websocket.DialOptions{
+			Subprotocols: subprotocols,
+			HTTPClient: &http.Client{
+				Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+					return node.Open(r.Context(), r.Method, routePath, nil, r.Header)
+				}),
+			},
+		})
+		return ws, err
+	})
+	entry := &activePortForward{info: info, listener: ln, cancel: cancel, mux: mux}
 
 	m.mu.Lock()
 	for _, e := range m.entries {
 		if e.info.NodeID == nodeID && e.info.RemotePort == remotePort {
 			info := e.info
 			m.mu.Unlock()
+			cancel()
+			mux.Close()
 			_ = ln.Close()
 			return info, nil
 		}
@@ -94,7 +114,7 @@ func (m *MobilePortForwarder) Start(dir *MobileDirectory, nodeID string, remoteP
 	m.entries[id] = entry
 	m.mu.Unlock()
 
-	go m.acceptLoop(ctx, dir, nodeID, remotePort, ln)
+	go m.acceptLoop(ctx, entry)
 	return info, nil
 }
 
@@ -105,7 +125,30 @@ func (m *MobilePortForwarder) Stop(id string) {
 	m.mu.Unlock()
 	if entry != nil {
 		entry.cancel()
+		entry.mux.Close()
 		_ = entry.listener.Close()
+	}
+}
+
+// StopNode closes all active port forwards targeting nodeID (for example when
+// a paired device is detached or revoked).
+func (m *MobilePortForwarder) StopNode(nodeID string) {
+	if nodeID == "" {
+		return
+	}
+	m.mu.Lock()
+	var stopped []*activePortForward
+	for id, e := range m.entries {
+		if e.info.NodeID == nodeID {
+			stopped = append(stopped, e)
+			delete(m.entries, id)
+		}
+	}
+	m.mu.Unlock()
+	for _, e := range stopped {
+		e.cancel()
+		e.mux.Close()
+		_ = e.listener.Close()
 	}
 }
 
@@ -126,36 +169,27 @@ func (m *MobilePortForwarder) CloseAll() {
 	m.mu.Unlock()
 	for _, e := range all {
 		e.cancel()
+		e.mux.Close()
 		_ = e.listener.Close()
 	}
 }
 
-func (m *MobilePortForwarder) acceptLoop(ctx context.Context, dir *MobileDirectory, nodeID string, remotePort int, ln net.Listener) {
-	defer ln.Close()
+func (m *MobilePortForwarder) acceptLoop(ctx context.Context, entry *activePortForward) {
+	defer entry.listener.Close()
+	defer entry.mux.Close()
 	for {
-		conn, err := ln.Accept()
+		conn, err := entry.listener.Accept()
 		if err != nil {
 			return
 		}
 		go func(c net.Conn) {
 			defer c.Close()
-			n := dir.node(nodeID)
-			if n == nil {
-				return
-			}
-			routePath := "/ports/" + strconv.Itoa(remotePort) + "/connect"
-			ws, _, err := websocket.Dial(ctx, "ws://peer"+routePath, &websocket.DialOptions{
-				HTTPClient: &http.Client{
-					Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
-						return n.Open(r.Context(), r.Method, routePath, nil, r.Header)
-					}),
-				},
-			})
+			stream, err := entry.mux.OpenStream(ctx)
 			if err != nil {
 				return
 			}
-			defer ws.CloseNow()
-			bridgeTCPToWebSocket(ctx, c, ws)
+			defer stream.Close()
+			device.RelayBidirectionalConn(ctx, c, stream)
 		}(conn)
 	}
 }
@@ -163,52 +197,3 @@ func (m *MobilePortForwarder) acceptLoop(ctx context.Context, dir *MobileDirecto
 type roundTripperFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
-
-func bridgeTCPToWebSocket(ctx context.Context, conn net.Conn, ws *websocket.Conn) {
-	ws.SetReadLimit(16 << 20)
-	cCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	done := make(chan struct{}, 2)
-
-	// TCP -> WS
-	go func() {
-		defer func() { done <- struct{}{} }()
-		buf := make([]byte, 32*1024)
-		for {
-			n, err := conn.Read(buf)
-			if n > 0 {
-				if wErr := ws.Write(cCtx, websocket.MessageBinary, buf[:n]); wErr != nil {
-					return
-				}
-			}
-			if err != nil {
-				return
-			}
-		}
-	}()
-
-	// WS -> TCP
-	go func() {
-		defer func() { done <- struct{}{} }()
-		for {
-			_, data, err := ws.Read(cCtx)
-			if err != nil {
-				return
-			}
-			if len(data) > 0 {
-				if _, wErr := conn.Write(data); wErr != nil {
-					return
-				}
-			}
-		}
-	}()
-
-	select {
-	case <-cCtx.Done():
-	case <-done:
-	}
-	_ = ws.Close(websocket.StatusNormalClosure, "")
-	if err := conn.Close(); err != nil && !errors.Is(err, io.EOF) {
-		_ = err
-	}
-}

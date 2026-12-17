@@ -520,6 +520,7 @@ type Conversation struct {
 	UnreadSequence  int64             `json:"unreadSequence"`
 	ReadSequence    int64             `json:"readSequence,omitempty"`
 	ClearedSequence int64             `json:"clearedSequence,omitempty"`
+	ClearedAt       int64             `json:"clearedAt,omitempty"`
 	PinnedAt        int64             `json:"pinnedAt,omitempty"`
 	Evidences       []SessionEvidence `json:"evidences,omitempty"`
 }
@@ -1708,6 +1709,7 @@ type Event struct {
 	Progress        *TextProgress `json:"progress,omitempty"`
 	ReadSequence    int64         `json:"readSequence,omitempty"`
 	ClearedSequence int64         `json:"clearedSequence,omitempty"`
+	ClearedAt       int64         `json:"clearedAt,omitempty"`
 	NodeID          string        `json:"nodeId,omitempty"` // Assigned by the multi-device HTTP gateway.
 	Epoch           string        `json:"epoch,omitempty"`  // Durable SQLite db_epoch for monotonic reset detection.
 
@@ -1878,15 +1880,19 @@ type ChatDelegations struct {
 }
 
 type DiscoveredPort struct {
-	Port    int    `json:"port"`
-	PID     int    `json:"pid,omitempty"`
-	Process string `json:"process,omitempty"`
-	Address string `json:"address,omitempty"`
-	URL     string `json:"url"`
-	Title   string `json:"title,omitempty"`
-	HTTP    bool   `json:"http"`
-	Exposed bool   `json:"exposed,omitempty"`
-	Source  string `json:"source"`
+	Port        int    `json:"port"`
+	PID         int    `json:"pid,omitempty"`
+	Process     string `json:"process,omitempty"`
+	Address     string `json:"address,omitempty"`
+	BindHost    string `json:"bindHost,omitempty"`
+	ConnectHost string `json:"connectHost,omitempty"`
+	SocketID    string `json:"socketId,omitempty"`
+	Ownership   string `json:"ownership,omitempty"`
+	URL         string `json:"url"`
+	Title       string `json:"title,omitempty"`
+	HTTP        bool   `json:"http"`
+	Exposed     bool   `json:"exposed,omitempty"`
+	Source      string `json:"source"`
 }
 
 type LaunchConfig struct {

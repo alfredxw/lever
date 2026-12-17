@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"net/http"
 	"strconv"
 	"time"
@@ -29,7 +30,12 @@ func (s *Server) probePort(w http.ResponseWriter, r *http.Request) {
 		respond(w, nil, &app.Error{Status: 400, Message: "Invalid port number"})
 		return
 	}
-	respond(w, device.ProbeHTTPPort(r.Context(), port), nil)
+	decision := s.App.AuthorizePortAccess(r.Context(), true, port, app.PortAccessProbe)
+	if !decision.Allowed {
+		respond(w, nil, &app.Error{Status: 403, Message: decision.Reason})
+		return
+	}
+	respond(w, device.ProbeHTTPPortHint(r.Context(), port, decision.ConnectHost), nil)
 }
 
 func (s *Server) exposedPorts(w http.ResponseWriter, r *http.Request) {
@@ -53,15 +59,35 @@ func (s *Server) connectPort(w http.ResponseWriter, r *http.Request) {
 		respond(w, nil, &app.Error{Status: 400, Message: "Invalid port number"})
 		return
 	}
+	for _, internal := range s.App.InternalPorts() {
+		if internal == port {
+			respond(w, nil, &app.Error{Status: 403, Message: "Access to Lever internal port is forbidden"})
+			return
+		}
+	}
 	clearSocketDeadlines(w)
 	ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		InsecureSkipVerify: true,
-		Subprotocols:       []string{"binary"},
+		Subprotocols:       []string{device.PortTunnelSubprotocolSMUX, device.PortTunnelSubprotocolBinary},
 	})
 	if err != nil {
 		return
 	}
 	defer ws.CloseNow()
+	if ws.Subprotocol() == device.PortTunnelSubprotocolSMUX {
+		recheck := func(_ context.Context) (string, bool) {
+			for _, internal := range s.App.InternalPorts() {
+				if internal == port {
+					return "", false
+				}
+			}
+			return "", true
+		}
+		if err := device.ServeSMUXPortTunnel(r.Context(), ws, port, "", recheck); err == nil {
+			_ = ws.Close(websocket.StatusNormalClosure, "")
+		}
+		return
+	}
 	if err := device.BridgeWebSocketToLoopback(r.Context(), ws, port); err == nil {
 		_ = ws.Close(websocket.StatusNormalClosure, "")
 	}
@@ -95,5 +121,11 @@ func (s *Server) connectPreview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer ws.CloseNow()
-	_ = workspace.ServeRemotePreview(r.Context(), ws, initialURL, width, height, s.App.InternalPorts())
+	_ = workspace.ServeRemotePreviewWithOptions(r.Context(), ws, initialURL, width, height, workspace.PreviewOptions{
+		BlockedPorts: s.App.InternalPorts(),
+		AuthorizePort: func(ctx context.Context, port int) (string, bool, string) {
+			d := s.App.AuthorizePortAccess(ctx, true, port, app.PortAccessPreview)
+			return d.ConnectHost, d.Allowed, d.Reason
+		},
+	})
 }

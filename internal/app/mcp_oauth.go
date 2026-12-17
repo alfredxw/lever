@@ -25,6 +25,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/oauthex"
 	"golang.org/x/oauth2"
 
+	"lever/internal/device"
 	"lever/internal/model"
 	"lever/internal/store"
 )
@@ -454,6 +455,7 @@ func (a *App) StartMCPOAuth(ctx context.Context, id string, openBrowser bool) (m
 	if err != nil {
 		return model.MCPOAuthStartResult{}, fmt.Errorf("bind OAuth callback port: %w", err)
 	}
+	unregisterPort := device.RegisterInternalAddr(listener.Addr())
 	redirectURI := "http://" + listener.Addr().String() + "/callback"
 
 	clientID := ""
@@ -473,12 +475,14 @@ func (a *App) StartMCPOAuth(ctx context.Context, id string, openBrowser bool) (m
 			ApplicationType:         "native",
 		}, httpClient)
 		if regErr != nil {
+			unregisterPort()
 			_ = listener.Close()
 			return model.MCPOAuthStartResult{}, fmt.Errorf("OAuth dynamic client registration failed: %w", regErr)
 		}
 		clientID = reg.ClientID
 		clientSecret = reg.ClientSecret
 	} else {
+		unregisterPort()
 		_ = listener.Close()
 		return model.MCPOAuthStartResult{}, invalid("This OAuth server does not support Dynamic Client Registration; configure an OAuth Client ID first")
 	}
@@ -538,6 +542,7 @@ func (a *App) StartMCPOAuth(ctx context.Context, id string, openBrowser bool) (m
 	}
 
 	a.wg.Go(func() {
+		defer unregisterPort()
 		defer listener.Close()
 		go func() {
 			<-flowCtx.Done()

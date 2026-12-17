@@ -1,6 +1,7 @@
 package device
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"net/http"
@@ -313,5 +314,299 @@ func TestListListeningPortsProcFrom(t *testing.T) {
 	}
 	if isIgnoredPortProcess(got[1].Process) {
 		t.Fatalf("expected node not to be ignored")
+	}
+}
+
+func TestRegisterInternalPortRefCount(t *testing.T) {
+	const testPort = 61991
+	unreg1 := RegisterInternalPort(testPort)
+	unreg2 := RegisterInternalPort(testPort)
+	if !IsInternalPort(testPort) {
+		t.Fatalf("expected port %d to be registered", testPort)
+	}
+	// Duplicate call to unreg1 must be idempotent and keep unreg2 active.
+	unreg1()
+	unreg1()
+	if !IsInternalPort(testPort) {
+		t.Fatalf("expected port %d to remain registered while second holder active", testPort)
+	}
+	unreg2()
+	if IsInternalPort(testPort) {
+		t.Fatalf("expected port %d to be unregistered after all holders release", testPort)
+	}
+}
+
+func TestParseListeningPortsLsofDualStackAndSocketID(t *testing.T) {
+	raw := "" +
+		"p201\n" +
+		"cnode\n" +
+		"f10\n" +
+		"d0xabc1\n" +
+		"n[::1]:5173\n" +
+		"f11\n" +
+		"n192.0.2.25:8080\n" +
+		"p202\n" +
+		"cpython3\n" +
+		"f12\n" +
+		"d0xdef2\n" +
+		"n[::1]:3000\n" +
+		"f13\n" +
+		"d0xdef3\n" +
+		"n127.0.0.1:3000\n"
+	got := parseListeningPortsLsof([]byte(raw), 100)
+	if len(got) != 2 {
+		t.Fatalf("got %d entries (%+v), want 2 (non-loopback 192.0.2.25 excluded)", len(got), got)
+	}
+	if got[0].Port != 5173 || got[0].BindHost != "::1" || got[0].ConnectHost != "::1" || got[0].SocketID != "0xabc1" {
+		t.Fatalf("unexpected IPv6-only entry: %+v", got[0])
+	}
+	if got[1].Port != 3000 || got[1].ConnectHost != "127.0.0.1" {
+		t.Fatalf("expected dual-stack merge to prefer 127.0.0.1, got %+v", got[1])
+	}
+}
+
+func TestListListeningPortsProcFromLoopbackIPv6AndMetadata(t *testing.T) {
+	procRoot := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(procRoot, "net"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// 127.0.0.1:5173 (1435), non-loopback 192.0.0.10:8080 (1F90) must be excluded.
+	tcp4 := "" +
+		"  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n" +
+		"   0: 0100007F:1435 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 20001 1 0\n" +
+		"   1: 0A0000C0:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 20002 1 0\n"
+	// [::1]:4173 (104D)
+	tcp6 := "" +
+		"  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n" +
+		"   0: 00000000000000000000000001000000:104D 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 20003 1 0\n"
+	if err := os.WriteFile(filepath.Join(procRoot, "net", "tcp"), []byte(tcp4), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(procRoot, "net", "tcp6"), []byte(tcp6), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	workDir := t.TempDir()
+	addProc := func(pid, comm, inode, cwd, cmdline string) {
+		pdir := filepath.Join(procRoot, pid)
+		if err := os.MkdirAll(filepath.Join(pdir, "fd"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pdir, "comm"), []byte(comm+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pdir, "cmdline"), []byte(cmdline), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(cwd, filepath.Join(pdir, "cwd")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("socket:["+inode+"]", filepath.Join(pdir, "fd", "3")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	addProc("501", "node", "20001", workDir, "node\x00vite\x00--port\x005173")
+	addProc("502", "nginx", "20002", workDir, "nginx")
+	addProc("503", "python3", "20003", workDir, "python3\x00-m\x00http.server")
+
+	got := listListeningPortsProcFrom(procRoot, 100)
+	if len(got) != 2 {
+		t.Fatalf("got %d entries (%+v), want 2 (non-loopback 192.0.0.10 must be excluded)", len(got), got)
+	}
+	if got[0].Port != 5173 || got[0].ConnectHost != "127.0.0.1" || got[0].SocketID != "20001" || got[0].cwd != workDir {
+		t.Fatalf("unexpected IPv4 proc entry: %+v", got[0])
+	}
+	if got[1].Port != 4173 || got[1].BindHost != "::1" || got[1].ConnectHost != "::1" || got[1].SocketID != "20003" {
+		t.Fatalf("unexpected IPv6 proc entry: %+v", got[1])
+	}
+	if !matchesWorkspaceOwnership(got[0].cwd, got[0].commandLine, canonicalWorkspaceRoots([]string{workDir})) {
+		t.Fatalf("expected workspace ownership match for cwd=%q", got[0].cwd)
+	}
+}
+
+func TestParseListeningPortsNetstatWindows(t *testing.T) {
+	raw := "" +
+		"Active Connections\r\n" +
+		"  Proto  Local Address          Foreign Address        State           PID\r\n" +
+		"  TCP    127.0.0.1:5173         0.0.0.0:0              LISTENING       2100\r\n" +
+		"  TCP    [::1]:4321             [::]:0                 LISTENING       2200\r\n" +
+		"  TCP    198.51.100.5:8080      0.0.0.0:0              LISTENING       2300\r\n" +
+		"  TCP    127.0.0.1:9999         0.0.0.0:0              LISTENING       100\r\n" +
+		"  TCP    127.0.0.1:5173         127.0.0.1:51999        ESTABLISHED     2100\r\n"
+	got := parseListeningPortsNetstat([]byte(raw), 100)
+	if len(got) != 2 {
+		t.Fatalf("got %d entries (%+v), want 2", len(got), got)
+	}
+	if got[0].Port != 5173 || got[0].PID != 2100 || got[0].ConnectHost != "127.0.0.1" {
+		t.Fatalf("unexpected first netstat entry: %+v", got[0])
+	}
+	if got[1].Port != 4321 || got[1].PID != 2200 || got[1].BindHost != "::1" || got[1].ConnectHost != "::1" {
+		t.Fatalf("unexpected second netstat entry: %+v", got[1])
+	}
+}
+
+func TestMatchesWorkspaceOwnershipBoundary(t *testing.T) {
+	root := t.TempDir()
+	other := root + "-other"
+	roots := canonicalWorkspaceRoots([]string{root})
+	if !matchesWorkspaceOwnership(filepath.Join(root, "sub"), "", roots) {
+		t.Fatalf("expected descendant cwd to match workspace")
+	}
+	if matchesWorkspaceOwnership(other, "", roots) {
+		t.Fatalf("sibling prefix path must not match workspace")
+	}
+	if !matchesWorkspaceOwnership("", "node "+filepath.Join(root, "server.js"), roots) {
+		t.Fatalf("expected command line containing workspace path to match")
+	}
+	if matchesWorkspaceOwnership("", "node "+filepath.Join(other, "server.js"), roots) {
+		t.Fatalf("sibling prefix in command line must not match workspace")
+	}
+}
+
+func TestProbeHTTPPortDualStackAndErrorStatuses(t *testing.T) {
+	// Verify 401/404/500 dev servers still report HTTP=true (no UX regression).
+	for _, code := range []int{http.StatusUnauthorized, http.StatusNotFound, http.StatusInternalServerError} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(code)
+			_, _ = fmt.Fprintf(w, "<html><title>Status %d</title></html>", code)
+		}))
+		u, _ := url.Parse(srv.URL)
+		port, _ := strconv.Atoi(u.Port())
+		got := ProbeHTTPPort(t.Context(), port)
+		srv.Close()
+		if !got.HTTP {
+			t.Fatalf("status %d: expected HTTP=true, got %+v", code, got)
+		}
+		if got.Title != fmt.Sprintf("Status %d", code) {
+			t.Fatalf("status %d: title = %q", code, got.Title)
+		}
+	}
+
+	// Verify IPv6-only [::1] dev server is discovered and probed cleanly.
+	ln6, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("IPv6 loopback unavailable: %v", err)
+	}
+	srv6 := &httptest.Server{
+		Listener: ln6,
+		Config: &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = fmt.Fprint(w, "<html><title>IPv6 Vite</title></html>")
+		})},
+	}
+	srv6.Start()
+	defer srv6.Close()
+
+	port6 := ln6.Addr().(*net.TCPAddr).Port
+	got6 := ProbeHTTPPort(t.Context(), port6)
+	if !got6.HTTP || got6.ConnectHost != "::1" || got6.Title != "IPv6 Vite" {
+		t.Fatalf("IPv6 ProbeHTTPPort = %+v, want HTTP=true ConnectHost=::1 Title=IPv6 Vite", got6)
+	}
+}
+
+func TestSMUXPortTunnelMultiplexAndLegacyFallback(t *testing.T) {
+	// Start an echo TCP target on loopback.
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	targetPort := ln.Addr().(*net.TCPAddr).Port
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				buf := make([]byte, 128)
+				n, err := conn.Read(buf)
+				if err == nil && n > 0 {
+					_, _ = conn.Write(append([]byte("ok:"), buf[:n]...))
+				}
+			}(c)
+		}
+	}()
+
+	// 1. SMUX-capable server: multiple concurrent streams must reuse a single WS dial.
+	var smuxDials int
+	smuxSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		smuxDials++
+		ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+			InsecureSkipVerify: true,
+			Subprotocols:       []string{PortTunnelSubprotocolSMUX, PortTunnelSubprotocolBinary},
+		})
+		if err != nil {
+			return
+		}
+		defer ws.CloseNow()
+		_ = ServeSMUXPortTunnel(r.Context(), ws, targetPort, LoopbackHostIPv4, nil)
+	}))
+	defer smuxSrv.Close()
+
+	smuxWSURL := "ws" + smuxSrv.URL[len("http"):]
+	mux := NewPortMuxClient(t.Context(), func(ctx context.Context, subprotocols []string) (*websocket.Conn, error) {
+		ws, _, err := websocket.Dial(ctx, smuxWSURL, &websocket.DialOptions{Subprotocols: subprotocols})
+		return ws, err
+	})
+	defer mux.Close()
+
+	for i := range 8 {
+		st, err := mux.OpenStream(t.Context())
+		if err != nil {
+			t.Fatalf("OpenStream %d: %v", i, err)
+		}
+		payload := fmt.Sprintf("req-%d", i)
+		if _, err := st.Write([]byte(payload)); err != nil {
+			t.Fatalf("write %d: %v", i, err)
+		}
+		buf := make([]byte, 64)
+		n, err := st.Read(buf)
+		_ = st.Close()
+		if err != nil {
+			t.Fatalf("read %d: %v", i, err)
+		}
+		if string(buf[:n]) != "ok:"+payload {
+			t.Fatalf("stream %d = %q, want %q", i, string(buf[:n]), "ok:"+payload)
+		}
+	}
+	if smuxDials != 1 {
+		t.Fatalf("expected 1 WebSocket dial for 8 SMUX streams, got %d", smuxDials)
+	}
+
+	// 2. Legacy binary-only server: PortMuxClient must transparently fall back.
+	legacySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+			InsecureSkipVerify: true,
+			Subprotocols:       []string{PortTunnelSubprotocolBinary},
+		})
+		if err != nil {
+			return
+		}
+		defer ws.CloseNow()
+		_ = BridgeWebSocketToLoopback(r.Context(), ws, targetPort)
+	}))
+	defer legacySrv.Close()
+
+	legacyWSURL := "ws" + legacySrv.URL[len("http"):]
+	legacyMux := NewPortMuxClient(t.Context(), func(ctx context.Context, subprotocols []string) (*websocket.Conn, error) {
+		ws, _, err := websocket.Dial(ctx, legacyWSURL, &websocket.DialOptions{Subprotocols: subprotocols})
+		return ws, err
+	})
+	defer legacyMux.Close()
+
+	st, err := legacyMux.OpenStream(t.Context())
+	if err != nil {
+		t.Fatalf("legacy OpenStream: %v", err)
+	}
+	defer st.Close()
+	if _, err := st.Write([]byte("legacy")); err != nil {
+		t.Fatalf("legacy write: %v", err)
+	}
+	buf := make([]byte, 64)
+	n, err := st.Read(buf)
+	if err != nil || string(buf[:n]) != "ok:legacy" {
+		t.Fatalf("legacy read = (%q, %v), want ok:legacy", string(buf[:n]), err)
 	}
 }

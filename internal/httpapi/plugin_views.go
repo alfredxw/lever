@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"lever/internal/app"
+	"lever/internal/device"
 	"lever/internal/model"
 	"lever/internal/plugin"
 	"lever/internal/workspace"
@@ -50,8 +51,9 @@ type pluginViewSessionEntry struct {
 }
 
 type pluginViewServer struct {
-	listener net.Listener
-	http     *http.Server
+	listener       net.Listener
+	unregisterPort func()
+	http           *http.Server
 	origin   string
 	host     string
 	mu       sync.Mutex
@@ -78,8 +80,9 @@ func (s *Server) initPluginViews(loopbackHost string) error {
 		return err
 	}
 	pv := &pluginViewServer{
-		listener: l,
-		origin:   "http://" + l.Addr().String(),
+		listener:       l,
+		unregisterPort: device.RegisterInternalAddr(l.Addr()),
+		origin:         "http://" + l.Addr().String(),
 		host:     l.Addr().String(),
 		sessions: make(map[string]pluginViewSessionEntry),
 		previews: make(map[string]*htmlPreviewSession),
@@ -123,6 +126,9 @@ func (s *Server) closePluginViews(ctx context.Context) error {
 		if err == nil {
 			err = closeErr
 		}
+	}
+	if s.pluginViews.unregisterPort != nil {
+		s.pluginViews.unregisterPort()
 	}
 	return err
 }
