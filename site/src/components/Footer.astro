@@ -14,7 +14,9 @@ const base = import.meta.env.BASE_URL;
 
 const linkHref = {
   matrix: `${release.docsBaseUrl}/docs/provider-capabilities.md`,
+  cli: `${release.docsBaseUrl}/docs/cli.md`,
   plugins: `${release.docsBaseUrl}/docs/plugins.md`,
+  security: `${release.docsBaseUrl}/SECURITY.md`,
   releases: release.releasesUrl,
   changelog: release.changelogUrl,
   github: release.repoUrl,
@@ -43,7 +45,7 @@ const linkHref = {
       </div>
     </div>
 
-    <div class="flex flex-wrap items-center gap-x-5 gap-y-2 text-[13px]">
+    <div class="flex flex-wrap items-center gap-x-4 gap-y-2 text-[13px]">
       {
         copy.footer.links.map((link) => (
           <a
