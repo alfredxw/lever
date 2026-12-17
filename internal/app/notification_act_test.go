@@ -26,10 +26,11 @@ func TestRunNotifyWithActionsAndBatchAct(t *testing.T) {
 
 	// Emit 3 notifications in one run: two custom action cards + one legacy plain notice.
 	if _, err := a.RunNotifyCLI(ctx, auth, RunNotifyInput{
-		Title: "询问环境变量（测 KMS）",
-		Body:  "本地代码线索：3 个 Task Agent 读 TOS_AK",
-		Badge: "飞书巡检",
-		Meta:  []string{"私聊 · 李昊", "10:43"},
+		Inline: true,
+		Title:  "询问环境变量（测 KMS）",
+		Body:   "本地代码线索：3 个 Task Agent 读 TOS_AK",
+		Badge:  "飞书巡检",
+		Meta:   []string{"私聊 · 李昊", "10:43"},
 		Payload: &model.NotificationPayload{
 			Label:    "建议回复",
 			Text:     "原始草稿文案",
@@ -76,8 +77,15 @@ func TestRunNotifyWithActionsAndBatchAct(t *testing.T) {
 		t.Fatalf("expected 3 notifications, got %d", len(persisted.Notifications))
 	}
 	n1, n2, n3 := persisted.Notifications[0], persisted.Notifications[1], persisted.Notifications[2]
+	if !n1.Inline || n2.Inline || n3.Inline {
+		t.Fatal("inline presentation must be persisted per notification")
+	}
 	if n1.Badge != "飞书巡检" || len(n1.Meta) != 2 || n1.Payload == nil || len(n1.Actions) != 2 {
 		t.Fatalf("unexpected rich notification #1: %+v", n1)
+	}
+	if text := RunOutputText(persisted); !strings.Contains(text, n1.Body) || strings.Count(text, n1.Payload.Text) != 1 ||
+		strings.Contains(text, n1.Actions[0].Reply) || strings.Contains(text, n2.Body) {
+		t.Fatalf("unexpected inline report: %q", text)
 	}
 
 	// Editing a read-only payload must fail with 400.
@@ -90,6 +98,14 @@ func TestRunNotifyWithActionsAndBatchAct(t *testing.T) {
 	var appErr *Error
 	if err == nil || !errorsAs(err, &appErr) || appErr.Status != http.StatusBadRequest {
 		t.Fatalf("expected 400 for read-only payload edit, got %v", err)
+	}
+
+	_, err = a.ActOnRunNotifications(ctx, exec.run.ID, model.NotificationActInput{
+		CommandID: "cmd-empty-draft",
+		Items:     []model.NotificationActItem{{NoticeID: n1.ID, ActionID: "send", EditedText: "  "}},
+	})
+	if err == nil || !errorsAs(err, &appErr) || appErr.Status != http.StatusBadRequest {
+		t.Fatalf("expected cleared draft to be rejected, got %v", err)
 	}
 
 	// Populate session selection provider (seedWatchExecution leaves it blank) and keep

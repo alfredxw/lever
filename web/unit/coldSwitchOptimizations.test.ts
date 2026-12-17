@@ -127,6 +127,8 @@ test("estimateRunHeight reserves space for each collapsed notice and its visible
 
   const single = estimate(notice);
   assert.ok(single > estimate() + 200);
+  assert.ok(estimate({ ...notice, inline: true }) > single);
+  assert.equal(estimate({ ...notice, inline: true, severity: "error" }), single);
   // The collapsed body only shows three lines, but drafts are shown in full.
   assert.equal(estimate({ ...notice, body: "长正文".repeat(200) }), single);
   assert.ok(estimate({ ...notice, payload: { text: "短草稿" } }) < single);

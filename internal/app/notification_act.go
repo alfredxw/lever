@@ -198,6 +198,11 @@ func (a *App) ActOnRunNotifications(ctx context.Context, sourceRunID string, inp
 			if chosen == nil {
 				return model.NotificationActResult{}, invalid("Unknown notification action")
 			}
+			// Inline clients send the current draft with the first action. Never
+			// turn a cleared draft into an instruction to send unspecified text.
+			if notice.Inline && notice.Acted == nil && notice.Payload != nil && chosen.ID == notice.Actions[0].ID && editedText == "" {
+				return model.NotificationActResult{}, invalid("Draft text is required for this action")
+			}
 		} else {
 			if actionID != "" && actionID != "reply" {
 				return model.NotificationActResult{}, invalid("Unknown notification action")

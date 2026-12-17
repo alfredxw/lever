@@ -89,7 +89,9 @@ function estimateNoticeHeight(notice: ScriptNotification): number {
   let height = 36 + Math.max(1, Math.ceil(notice.title.length / 40)) * 20;
   if (notice.badge || notice.meta?.length) height += 32;
   const body = notice.body?.trim();
-  if (body) {
+  if (body && notice.inline && notice.severity !== "error") {
+    height += estimateMarkdownHeight(body);
+  } else if (body) {
     const lines = isLongNotificationBody(body) ? 3 : estimateNoticeLines(body);
     height += 6 + lines * 21;
   }

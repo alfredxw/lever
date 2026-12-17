@@ -3421,6 +3421,7 @@ export interface ScriptNotification {
   body?: string;
   severity: 'info' | 'error';
   createdAt: string;
+  inline?: boolean;
   badge?: string;
   meta?: string[];
   payload?: NotificationPayload;

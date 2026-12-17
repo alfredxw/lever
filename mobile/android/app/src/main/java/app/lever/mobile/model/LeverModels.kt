@@ -2393,6 +2393,7 @@ data class PeerScriptNotification(
     val payload: PeerNotificationPayload? = null,
     val actions: List<PeerNotificationAction>? = null,
     val acted: PeerNotificationActionReceipt? = null,
+    val inline: Boolean = false,
 )
 
 @Serializable

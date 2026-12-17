@@ -26,6 +26,7 @@ import type {
   NotificationAction,
   ScriptNotification,
 } from "@/api/types.gen";
+import { ChatMarkdown } from "./ChatResponse";
 import { Button } from "@/components/ui/button";
 import { copyTextToClipboard } from "@/lib/clipboard";
 import { cn } from "@/lib/utils";
@@ -130,7 +131,8 @@ function RunNotificationCard({
 }) {
   const { t } = useTranslation();
   const body = notice.body?.trim() ?? "";
-  const isLong = body !== "" && isLongNotificationBody(body);
+  const inline = notice.inline && notice.severity !== "error";
+  const isLong = !inline && body !== "" && isLongNotificationBody(body);
   const [expanded, setExpanded] = useState(false);
   const [copied, setCopied] = useState(false);
   const payloadTextareaRef = useRef<HTMLTextAreaElement>(null);
@@ -168,7 +170,10 @@ function RunNotificationCard({
 
   const handleCopy = () => {
     const content =
-      (payload ? payloadValue.trim() : "") || body || notice.title;
+      acted?.editedText?.trim() ||
+      (payload ? payloadValue.trim() : "") ||
+      body ||
+      notice.title;
     if (!content) return;
     void copyTextToClipboard(content)
       .then(() => {
@@ -192,12 +197,16 @@ function RunNotificationCard({
       data-notice-staged={staged && !acted ? "true" : undefined}
       data-notice-acted={acted ? "true" : undefined}
       className={cn(
-        "rounded-xl border px-3.5 py-3 text-sm transition-[border-color,background-color] duration-150",
-        staged && !acted
-          ? "border-foreground bg-background"
-          : isError
-            ? "border-destructive/35 bg-(--panel-background)"
-            : "border-border/80 bg-(--panel-background) hover:border-foreground/20",
+        inline && !inInbox
+          ? "border-t py-4 first:border-t-0 first:pt-0"
+          : cn(
+              "rounded-xl border px-3.5 py-3 text-sm transition-[border-color,background-color] duration-150",
+              staged && !acted
+                ? "border-foreground bg-background"
+                : isError
+                  ? "border-destructive/35 bg-(--panel-background)"
+                  : "border-border/80 bg-(--panel-background) hover:border-foreground/20",
+            ),
       )}
     >
       {hasKickerRow ? (
@@ -396,28 +405,39 @@ function RunNotificationCard({
             )}
           </div>
 
-          {body !== "" && (
-            <div
-              className={cn(
-                "mt-1.5 whitespace-pre-wrap break-words text-[13px] leading-relaxed text-muted-foreground select-text",
-                isLong && !expanded && "line-clamp-3 cursor-pointer",
-              )}
-              onClick={
-                isLong && !expanded ? () => setExpanded(true) : undefined
-              }
-            >
-              {body}
-            </div>
-          )}
+          {body !== "" &&
+            (inline ? (
+              <div className="mt-2">
+                <ChatMarkdown text={body} />
+              </div>
+            ) : (
+              <div
+                className={cn(
+                  "mt-1.5 whitespace-pre-wrap break-words text-[13px] leading-relaxed text-muted-foreground select-text",
+                  isLong && !expanded && "line-clamp-3 cursor-pointer",
+                )}
+                onClick={
+                  isLong && !expanded ? () => setExpanded(true) : undefined
+                }
+              >
+                {body}
+              </div>
+            ))}
 
           {payload && (
             <div
               className={cn(
-                "mt-2.5 overflow-hidden rounded-[9px] border bg-background transition-colors duration-150",
+                "mt-2.5 overflow-hidden rounded-[9px] border transition-colors duration-150",
+                inline ? "bg-muted/60" : "bg-background",
                 editingPayload ? "border-foreground" : "border-border/80",
               )}
             >
-              <div className="flex items-center justify-between gap-2 border-b border-border/60 bg-muted/60 px-2.5 py-1.5 text-[11.5px] text-muted-foreground">
+              <div
+                className={cn(
+                  "flex items-center justify-between gap-2 px-3 pt-2 text-xs text-muted-foreground",
+                  !inline && "border-b border-border/60 bg-muted/60 pb-1.5",
+                )}
+              >
                 <div className="flex min-w-0 items-center gap-1.5 font-medium">
                   <span className="truncate">
                     {payload.label?.trim() ||
@@ -490,7 +510,16 @@ function RunNotificationCard({
                         onFinishPayloadEdit();
                       }
                     }}
-                    className="block min-h-[76px] w-full resize-y bg-background px-3 py-2 text-[13px] leading-relaxed text-foreground outline-none"
+                    aria-label={
+                      payload.label ||
+                      t("chat.notification.payloadDefaultLabel")
+                    }
+                    className={cn(
+                      "block min-h-[76px] w-full resize-y bg-background px-3 py-2 text-foreground outline-none",
+                      inline
+                        ? "field-sizing-content text-sm leading-[1.8]"
+                        : "text-[13px] leading-relaxed",
+                    )}
                   />
                   <div className="border-t border-border/60 bg-(--panel-background) px-2.5 py-1 text-[11px] text-muted-foreground">
                     {t("chat.notification.editHint")}
@@ -499,7 +528,10 @@ function RunNotificationCard({
               ) : (
                 <div
                   className={cn(
-                    "whitespace-pre-wrap break-words px-3 py-2 text-[13px] leading-relaxed text-foreground/90 select-text",
+                    "whitespace-pre-wrap break-words px-3 py-2 text-foreground/90 select-text",
+                    inline
+                      ? "text-sm leading-[1.8]"
+                      : "text-[13px] leading-relaxed",
                     !acted &&
                       payloadEditable &&
                       canInteract &&

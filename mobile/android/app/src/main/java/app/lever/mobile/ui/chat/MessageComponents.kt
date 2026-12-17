@@ -1686,7 +1686,8 @@ private fun RunNotificationCardView(
         if (notice.severity == "error") L("告警通知", "Alert") else L("任务通知", "Notification")
     }
     val isError = notice.severity == "error"
-    val isLong = body.isNotEmpty() && (body.length > 240 || body.count { it == '\n' } >= 4)
+    val isInline = notice.inline && !isError
+    val isLong = !isInline && body.isNotEmpty() && (body.length > 240 || body.count { it == '\n' } >= 4)
     var expanded by remember(notice.id) { mutableStateOf(!isLong || highlighted) }
     LaunchedEffect(highlighted) {
         if (highlighted) expanded = true
@@ -1696,7 +1697,8 @@ private fun RunNotificationCardView(
     val badge = notice.badge.orEmpty().trim()
     val meta = notice.meta.orEmpty()
     val payload = notice.payload
-    val payloadText = editedPayload ?: payload?.text.orEmpty()
+    val payloadText = notice.acted?.editedText?.takeIf { it.isNotBlank() }
+        ?: editedPayload ?: payload?.text.orEmpty()
     val payloadModified = payload != null && editedPayload != null && editedPayload.trim() != payload.text.trim()
     val acted = notice.acted
     val isStaged = staged != null && acted == null
@@ -1715,7 +1717,7 @@ private fun RunNotificationCardView(
     val copyPayload = if (payload != null) payloadText else body.ifEmpty { title }
 
     Column(
-        modifier = Modifier
+        modifier = if (isInline) Modifier.fillMaxWidth().padding(vertical = 10.dp) else Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
             .background(cardBg)
@@ -1888,7 +1890,9 @@ private fun RunNotificationCardView(
         }
 
         if (body.isNotEmpty()) {
-            if (expanded || !isLong) {
+            if (isInline) {
+                MarkdownContentView(text = body, modifier = Modifier.fillMaxWidth())
+            } else if (expanded || !isLong) {
                 SelectionContainer {
                     Text(
                         text = body,
@@ -2038,9 +2042,8 @@ private fun RunNotificationCardView(
                             .padding(horizontal = 10.dp, vertical = 8.dp),
                     )
                 } else {
-                    val shown = acted?.editedText?.trim()?.takeIf { it.isNotEmpty() } ?: payloadText
                     Text(
-                        text = shown,
+                        text = payloadText,
                         fontSize = 13.sp,
                         lineHeight = 19.sp,
                         color = colors.inkPrimary,

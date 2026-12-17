@@ -248,7 +248,7 @@ func runRun(args []string, dataDir string, in io.Reader, out, errOut io.Writer) 
 		fmt.Fprintln(out, "       lever run pause --id <run-id> [flags]")
 		fmt.Fprintln(out, "       lever run resume --id <run-id> [--native-turn <id>] [flags]")
 		fmt.Fprintln(out, "       lever run answer --request <req-id> [--allow=true|false] [--option <id>] [--answers <json>] [flags]")
-		fmt.Fprintln(out, "       lever run notify [--title <title>] [--body <body>] [--badge <tag>] [--meta <item>]... [--payload <text>] [--payload-label <label>] [--payload-readonly] [--action <[style:]label[=reply]>]... [--actions-json <json>] [--key <dedupe-key>] [--error] [flags]")
+		fmt.Fprintln(out, "       lever run notify [--title <title>] [--body <body>] [--inline] [--badge <tag>] [--meta <item>]... [--payload <text>] [--payload-label <label>] [--payload-readonly] [--action <[style:]label[=reply]>]... [--actions-json <json>] [--key <dedupe-key>] [--error] [flags]")
 		fmt.Fprintln(out, "       lever run silence [flags]")
 		return nil
 	}
@@ -357,6 +357,7 @@ func runRun(args []string, dataDir string, in io.Reader, out, errOut io.Writer) 
 		var payloadLabel string
 		var payloadReadOnly bool
 		flags.StringVar(&input.Title, "title", "", "Optional immediate notification title (for mid-run alerts)")
+		flags.BoolVar(&input.Inline, "inline", false, "Show the Markdown body, payload and actions together as part of the chat reply")
 		flags.StringVar(&input.Body, "body", "", "Optional immediate notification body")
 		flags.StringVar(&input.Badge, "badge", "", "Optional short category badge (e.g. 'CI', 'Release', 'Feishu')")
 		flags.Var(&metaFlags, "meta", "Optional compact metadata chip (repeatable, max 6)")

@@ -896,12 +896,13 @@ struct RunTurnView: View, Equatable {
                                 } else {
                                     let itemText = item.displayText
                                     let isItemStreaming = isActive && item.id == lastTextItemId
-                                    let fullTurnProvider: (() -> String?)? = textItemCount > 1 ? { [weak store, deviceId, chatId = run.chatId, runId = run.id] in
-                                        if let liveFull = store?.resolveFullTurnAssistantText(deviceId: deviceId, chatId: chatId, runId: runId) {
-                                            return liveFull
-                                        }
-                                        let fallback = breakdown.allVisibleAssistantText
-                                        return fallback.isEmpty ? nil : fallback
+                                    let hasReports = run.notifications?.contains { $0.inline == true } == true
+                                    let fullTurnProvider: (() -> String?)? = textItemCount > 1 || hasReports ? { [weak store, deviceId, chatId = run.chatId, runId = run.id, notices = run.notifications] in
+                                        let text = store?.resolveFullTurnAssistantText(deviceId: deviceId, chatId: chatId, runId: runId)
+                                            ?? breakdown.allVisibleAssistantText
+                                        let reports = notices?.compactMap(\.inlineReportText) ?? []
+                                        let full = ([text] + reports).filter { !$0.isEmpty }.joined(separator: "\n\n")
+                                        return full.isEmpty ? nil : full
                                     } : nil
                                     let liveBox: LiveItemTextBox? = (isItemStreaming && item.status == "running")
                                         ? store?.liveItemTextBox(runId: run.id, itemId: item.id, initialText: itemText)
@@ -1727,7 +1728,10 @@ private struct RunNotificationCardView: View {
         notice.body?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     }
 
+    private var isInline: Bool { notice.inline == true && !isError }
+
     private var isLong: Bool {
+        guard !isInline else { return false }
         guard !bodyText.isEmpty else { return false }
         if bodyText.count > 240 { return true }
         return bodyText.split(separator: "\n", omittingEmptySubsequences: false).count > 4
@@ -1750,7 +1754,10 @@ private struct RunNotificationCardView: View {
     }
 
     private var payloadText: String {
-        editedPayload ?? notice.payload?.text ?? ""
+        if let submitted = notice.acted?.editedText, !submitted.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return submitted
+        }
+        return editedPayload ?? notice.payload?.text ?? ""
     }
 
     private var isPayloadModified: Bool {
@@ -1897,7 +1904,9 @@ private struct RunNotificationCardView: View {
             }
 
             if !bodyText.isEmpty {
-                if isLong && !expanded {
+                if isInline {
+                    MarkdownContentView(text: bodyText, foreground: LeverTheme.inkPrimary)
+                } else if isLong && !expanded {
                     Text(bodyText)
                         .font(.system(size: 13))
                         .foregroundStyle(LeverTheme.inkSecondary)
@@ -1998,10 +2007,7 @@ private struct RunNotificationCardView: View {
                             .padding(.vertical, 4)
                             .disabled(busy)
                     } else {
-                        let shownText = notice.acted?.editedText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-                            ? (notice.acted?.editedText ?? payloadText)
-                            : payloadText
-                        Text(shownText)
+                        Text(payloadText)
                             .font(.system(size: 13))
                             .foregroundStyle(LeverTheme.inkPrimary)
                             .lineSpacing(3)
@@ -2181,10 +2187,10 @@ private struct RunNotificationCardView: View {
                 }
             }
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, isInline ? 0 : 12)
         .padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(staged != nil && notice.acted == nil ? LeverTheme.canvas : LeverTheme.surface)
+        .background(isInline ? Color.clear : (staged != nil && notice.acted == nil ? LeverTheme.canvas : LeverTheme.surface))
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -2192,7 +2198,7 @@ private struct RunNotificationCardView: View {
                     staged != nil && notice.acted == nil
                         ? LeverTheme.inkPrimary
                         : (isError ? LeverTheme.unreadRed.opacity(0.35) : LeverTheme.hairlineStrong),
-                    lineWidth: staged != nil && notice.acted == nil ? 1 : 0.5
+                    lineWidth: isInline ? 0 : (staged != nil && notice.acted == nil ? 1 : 0.5)
                 )
         )
         .onChange(of: isHighlighted) { _, highlighted in

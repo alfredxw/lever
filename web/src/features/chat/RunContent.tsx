@@ -55,6 +55,7 @@ import {
 } from "./DelegatedTasks";
 import { WaitingDependencies } from "./WaitingDependencies";
 import { TurnChanges } from "@/features/diff/TurnChanges";
+import { inlineNotificationText } from "./runNotificationsModel";
 import { RunNotifications } from "./RunNotifications";
 import { UserMessage } from "./UserMessage";
 import type { OpenChatFile } from "./ChatResponse";
@@ -559,7 +560,9 @@ export function RunMessages({
               runId: run.id,
               role: "assistant",
               author: agent.name,
-              text: output,
+              text: [output, inlineNotificationText(run.notifications)]
+                .filter(Boolean)
+                .join("\n\n"),
             }}
             timestamp={run.finishedAt}
             disabled={agent.archived}

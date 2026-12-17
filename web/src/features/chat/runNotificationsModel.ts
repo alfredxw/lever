@@ -8,6 +8,25 @@ export interface StagedNotificationChoice {
   label: string;
 }
 
+// Keep the assistant copy/forward text complete without exposing action instructions.
+export function inlineNotificationText(notices?: ScriptNotification[]): string {
+  return (notices ?? [])
+    .filter((notice) => notice.inline)
+    .map(({ badge, meta, title, body, payload, acted }) =>
+      [
+        [badge, ...(meta ?? [])].filter(Boolean).join(" · "),
+        title,
+        body,
+        payload?.label,
+        acted?.editedText?.trim() || payload?.text,
+        acted?.label,
+      ]
+        .filter(Boolean)
+        .join("\n\n"),
+    )
+    .join("\n\n");
+}
+
 export function isLongNotificationBody(body: string): boolean {
   return body.length > 240 || body.split("\n", 5).length > 4;
 }

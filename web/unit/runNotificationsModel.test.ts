@@ -5,6 +5,7 @@ import {
   buildDefaultStagedMap,
   buildNotificationActItem,
   countPendingWithActions,
+  inlineNotificationText,
   isMultiCardBatchMode,
   isNotificationPayloadEditable,
   isNotificationPayloadModified,
@@ -124,5 +125,36 @@ test("buildNotificationActItem includes payload on first action or when locally 
       editedText: "修改后草稿",
       note: "抄送测试",
     },
+  );
+});
+
+test("assistant text includes only inline reports and the submitted draft", () => {
+  const notice = makeNotice({
+    id: "draft",
+    inline: true,
+    title: "问题",
+    body: "**结论**",
+    payload: { label: "草稿", text: "原稿" },
+    actions: [{ id: "send", label: "确认", reply: "内部指令" }],
+  });
+  assert.equal(
+    inlineNotificationText([notice]),
+    "问题\n\n**结论**\n\n草稿\n\n原稿",
+  );
+  assert.equal(
+    inlineNotificationText([
+      makeNotice({ id: "legacy" }),
+      {
+        ...notice,
+        acted: {
+          actionId: "send",
+          label: "确认",
+          editedText: "修改稿",
+          runId: "r",
+          actedAt: notice.createdAt,
+        },
+      },
+    ]),
+    "问题\n\n**结论**\n\n草稿\n\n修改稿\n\n确认",
   );
 });

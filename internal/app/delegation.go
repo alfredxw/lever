@@ -313,6 +313,28 @@ func RunOutputText(run model.Run) string {
 			parts = append(parts, strings.TrimSpace(item.Text))
 		}
 	}
+	// Inline reports are part of the visible reply. Keep action instructions private.
+	for _, notice := range run.Notifications {
+		if !notice.Inline {
+			continue
+		}
+		fields := []string{formatNotificationHeading(notice), strings.Join(notice.Meta, " · "), notice.Body}
+		if notice.Payload != nil {
+			text := notice.Payload.Text
+			if notice.Acted != nil && strings.TrimSpace(notice.Acted.EditedText) != "" {
+				text = notice.Acted.EditedText
+			}
+			fields = append(fields, notice.Payload.Label, text)
+		}
+		if notice.Acted != nil {
+			fields = append(fields, notice.Acted.Label)
+		}
+		for _, field := range fields {
+			if field = strings.TrimSpace(field); field != "" {
+				parts = append(parts, field)
+			}
+		}
+	}
 	return strings.TrimSpace(strings.Join(parts, "\n\n"))
 }
 

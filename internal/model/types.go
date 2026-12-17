@@ -1994,6 +1994,7 @@ type ScriptNotification struct {
 	Body      string                     `json:"body,omitempty"`
 	Severity  string                     `json:"severity" tstype:"'info' | 'error'"`
 	CreatedAt string                     `json:"createdAt"`
+	Inline    bool                       `json:"inline,omitempty"`
 	Badge     string                     `json:"badge,omitempty"`
 	Meta      []string                   `json:"meta,omitempty"`
 	Payload   *NotificationPayload       `json:"payload,omitempty"`

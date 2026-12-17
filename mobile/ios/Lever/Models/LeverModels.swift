@@ -4048,11 +4048,21 @@ struct PeerScriptNotification: Codable, Sendable, Equatable, Identifiable {
     let body: String?
     let severity: String?
     let createdAt: String?
+    var inline: Bool? = nil
     var badge: String? = nil
     var meta: [String]? = nil
     var payload: PeerNotificationPayload? = nil
     var actions: [PeerNotificationAction]? = nil
     var acted: PeerNotificationActionReceipt? = nil
+
+    var inlineReportText: String? {
+        guard inline == true else { return nil }
+        let context = ([badge ?? ""] + (meta ?? [])).filter { !$0.isEmpty }.joined(separator: " · ")
+        let submitted = acted?.editedText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let draft = submitted.isEmpty ? payload?.text : submitted
+        return [context, title, body, payload?.label, draft, acted?.label]
+            .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n\n")
+    }
 }
 
 struct NotificationActItemBody: Encodable, Sendable {

@@ -514,6 +514,7 @@ type RunNotifyInput struct {
 	Body    string                     `json:"body,omitempty"`
 	Key     string                     `json:"key,omitempty"`
 	Error   bool                       `json:"error,omitempty"`
+	Inline  bool                       `json:"inline,omitempty"`
 	Badge   string                     `json:"badge,omitempty"`
 	Meta    []string                   `json:"meta,omitempty"`
 	Payload *model.NotificationPayload `json:"payload,omitempty"`
@@ -751,6 +752,7 @@ func (a *App) RunNotifyCLI(ctx context.Context, authHeader string, input RunNoti
 		ID:        ID(),
 		Title:     title,
 		Body:      body,
+		Inline:    input.Inline,
 		Severity:  severity,
 		CreatedAt: now(),
 		Badge:     badge,
