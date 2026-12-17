@@ -2570,7 +2570,6 @@ export const zhCN: Record<keyof typeof enUS, string> = {
   "usage.hostErrorUnavailable": "暂不可用（查询失败）",
   "usage.hostUnsupportedDesc": "远端 Lever 版本较旧，暂不支持额度查询",
   "usage.hostProviderReadFailed": "{{name}} 额度暂不可用（读取失败）",
-  "usage.hostNoQuotaCli": "未检测到支持额度的 CLI",
   "usage.hostLoading": "正在读取额度…",
   "usage.hostReconnect": "重连",
   "usage.hostReconnecting": "重连中…",

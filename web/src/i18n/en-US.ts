@@ -2687,7 +2687,6 @@ export const enUS = {
   "usage.hostErrorUnavailable": "Unavailable (query failed)",
   "usage.hostUnsupportedDesc": "Update Lever on this host to view subscription usage",
   "usage.hostProviderReadFailed": "{{name}} quota unavailable (read failed)",
-  "usage.hostNoQuotaCli": "No quota-reporting CLI detected",
   "usage.hostLoading": "Reading quota…",
   "usage.hostReconnect": "Reconnect",
   "usage.hostReconnecting": "Reconnecting…",

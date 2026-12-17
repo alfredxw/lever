@@ -415,8 +415,7 @@ export type HostIssueKind =
   | "unsupported"
   | "error"
   | "loading"
-  | "read_failed"
-  | "empty";
+  | "read_failed";
 
 export interface HostUsageIssue {
   key: string;
@@ -586,7 +585,6 @@ export function deduplicateHostSubscriptions(
   activeHostId: string,
   now = Date.now(),
 ): AggregatedMultiHostUsage {
-  const multiHost = snapshots.length > 1;
   const ordered = [...snapshots].sort((a, b) => {
     const rank = (s: HostUsageSnapshot) => {
       if (s.host.id === activeHostId) return 0;
@@ -743,25 +741,14 @@ export function deduplicateHostSubscriptions(
       }
     }
 
-    if (liveCount === 0 && issueCount === 0) {
-      if (loadingCount > 0) {
-        pushIssue({
-          key: `${host.id}:loading`,
-          host,
-          kind: "loading",
-          cachedSubscriptions: [],
-          cachedExpired: false,
-        });
-      } else if (multiHost && host.isRemote) {
-        pushIssue({
-          key: `${host.id}:empty`,
-          host,
-          kind: "empty",
-          cachedSubscriptions: [],
-          cachedExpired: false,
-          lastUpdatedAt: snap.fetchedAt,
-        });
-      }
+    if (liveCount === 0 && issueCount === 0 && loadingCount > 0) {
+      pushIssue({
+        key: `${host.id}:loading`,
+        host,
+        kind: "loading",
+        cachedSubscriptions: [],
+        cachedExpired: false,
+      });
     }
   }
 

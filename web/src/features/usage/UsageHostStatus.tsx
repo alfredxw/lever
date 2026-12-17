@@ -116,7 +116,7 @@ export function UsageHostIssueCard({
   } else if (kind === "error" || kind === "read_failed") {
     dotClass = "usage-host-dot--error";
     badgeText = t("usage.hostErrorBadge");
-  } else if (kind === "loading" || kind === "empty") {
+  } else if (kind === "loading") {
     dotClass = "usage-host-dot--online";
     badgeText = t("usage.hostOnlineBadge");
   }
@@ -144,8 +144,6 @@ export function UsageHostIssueCard({
     statusLine = t("usage.hostUnsupportedDesc");
   } else if (kind === "loading") {
     statusLine = t("usage.hostLoading");
-  } else if (kind === "empty") {
-    statusLine = t("usage.hostNoQuotaCli");
   } else if (kind === "read_failed") {
     statusLine = failedSubscription?.notice
       ? t("usage.hostProviderReadFailed", {

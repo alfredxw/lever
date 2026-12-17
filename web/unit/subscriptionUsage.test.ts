@@ -612,6 +612,44 @@ test("deduplicateHostSubscriptions strictly isolates offline, expired, unsupport
   assert.equal(legacyIssue.kind, "unsupported");
 });
 
+test("deduplicateHostSubscriptions omits online remote hosts without quota-reporting CLIs", () => {
+  const now = Date.parse("2026-12-14T10:00:00Z");
+  const localHost = { id: "local", name: "Local", isRemote: false, online: true, supportsUsage: true };
+  const devbox = { id: "ssh-devbox", name: "Devbox", isRemote: true, route: "ssh", online: true, supportsUsage: true };
+
+  const snapshots: HostUsageSnapshot[] = [
+    {
+      host: localHost,
+      status: "ready",
+      subscriptions: [
+        {
+          provider: providerInfo({ id: "antigravity", type: "antigravity", name: "Antigravity" }),
+          accountKey: "agy:acct:1",
+          sampledAt: "2026-12-14T09:59:00Z",
+          windows: [{ id: "gemini", group: "Gemini Models", minutes: 300, usedPercent: 10, resetsAt: "2026-12-14T14:49:00Z" }],
+        },
+      ],
+    },
+    {
+      host: devbox,
+      status: "ready",
+      fetchedAt: "2026-12-14T09:59:00Z",
+      subscriptions: [],
+    },
+  ];
+
+  const aggLocalActive = deduplicateHostSubscriptions(snapshots, "local", now);
+  assert.equal(aggLocalActive.subscriptions.length, 1);
+  assert.deepEqual(aggLocalActive.activeHostIssues, []);
+  assert.deepEqual(aggLocalActive.otherHostIssues, []);
+
+  const aggRemoteActive = deduplicateHostSubscriptions(snapshots, "ssh-devbox", now);
+  assert.equal(aggRemoteActive.subscriptions.length, 1);
+  assert.deepEqual(aggRemoteActive.activeHostIssues, []);
+  assert.deepEqual(aggRemoteActive.otherHostIssues, []);
+  assert.deepEqual(aggRemoteActive.activeHostSubscriptions, []);
+});
+
 test("peerUsageCache isolates by nodeId + publicKey and prunes removed or expired entries", () => {
   const backing = new Map<string, string>();
   const storage = {
