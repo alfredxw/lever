@@ -1840,19 +1840,21 @@ struct MasterAttentionHistorySheet: View {
                 .lineLimit(2)
 
             LiquidGlassProminentButton(
-                title: L("恢复到叠卡", "Restore to Deck"),
+                title: L("恢复到待处理", "Restore to Pending"),
                 systemImage: "arrow.uturn.backward",
                 size: .xs
             ) {
                 Haptics.light()
                 switch item.source {
                 case .automationRun(let deviceId, let run, _):
-                    works?.setAutomationRunSnoozedUntil(deviceId, run, untilMs: 0)
-                    store.unsnoozeMasterAutomation(deviceId: deviceId, runId: run.id)
+                    let runs = item.allAutomationRuns(primary: run)
+                    let entries = runs.map { (device: deviceId, run: $0) }
+                    store.unsnoozeMasterAutomations(deviceId: deviceId, runIds: runs.map(\.id))
+                    works?.batchSetAutomationRunsSnoozedUntil(entries, untilMs: 0)
                 case .workTask(let task):
                     works?.workflow(task, "unsnooze")
                 }
-                store.showBanner(L("已恢复到悬浮叠卡", "Restored to deck"))
+                store.showBanner(L("已恢复到待处理", "Restored to Pending"))
                 dismiss()
             }
         }

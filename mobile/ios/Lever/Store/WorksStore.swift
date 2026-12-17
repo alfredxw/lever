@@ -1137,6 +1137,11 @@ final class WorksStore {
 
     private func commitAutomations(_ raw: AutomationSnapshot, for device: String, persist: Bool = true) {
         serverAutomations[device] = raw
+        // Prune local fallback snoozes for runs the host has already marked done.
+        let doneIds = raw.runs.filter { $0.done == true || $0.execution?.done == true }.map(\.id)
+        if !doneIds.isEmpty {
+            store.unsnoozeMasterAutomations(deviceId: device, runIds: doneIds)
+        }
         let projected = applyAutomationsOptimisticOverlay(raw, for: device)
         if automations[device] != projected {
             automations[device] = projected
@@ -1818,6 +1823,9 @@ final class WorksStore {
                         markConflict(change.deviceId, noteId)
                         remove(change)
                     }
+                } else if handleLegacyAutomationRunError(change, error: error) {
+                    // Transparently downgraded for older Desktop hosts lacking `/batch`,
+                    // `dismissLinkedIssues`, or server-side `snoozedUntil`.
                 } else {
                     let message = error.localizedDescription
                     notice = message
@@ -1831,6 +1839,84 @@ final class WorksStore {
                 triggerDeferredRemoteCheckIfNeeded(for: change)
             }
         }
+    }
+
+    private func handleLegacyAutomationRunError(_ change: WorkChange, error: Error) -> Bool {
+        guard change.path.hasPrefix("/tasks/automation-runs/") else { return false }
+        guard case LeverCoreError.http(let status, let rawMessage) = error else { return false }
+        let isCompatError = status == 405
+            || status == 404
+            || status == 501
+            || (status == 400 && (
+                rawMessage.localizedCaseInsensitiveContains("unknown field")
+                || rawMessage.localizedCaseInsensitiveContains("Provide done")
+            ))
+        guard isCompatError else { return false }
+
+        if change.method == "POST", change.path == "/tasks/automation-runs/batch",
+           let ids = change.body?["ids"]?.array?.compactMap(\.string).filter({ !$0.isEmpty }),
+           !ids.isEmpty {
+            remove(change)
+            if let snoozed = change.body?["snoozedUntil"]?.int64 {
+                if snoozed > 0 {
+                    store.snoozeMasterAutomations(
+                        deviceId: change.deviceId,
+                        runIds: ids,
+                        until: Date(timeIntervalSince1970: TimeInterval(snoozed) / 1000.0)
+                    )
+                } else {
+                    store.unsnoozeMasterAutomations(deviceId: change.deviceId, runIds: ids)
+                }
+                reprojectAutomations(for: change.deviceId)
+                reprojectWorks(for: change.deviceId)
+                return true
+            }
+            if let done = change.body?["done"]?.bool {
+                let acceptLinked = change.body?["acceptLinkedIssues"]?.bool == true
+                let dismissLinked = change.body?["dismissLinkedIssues"]?.bool == true
+                for runId in ids {
+                    queue(change.deviceId, "PATCH", "/tasks/automation-runs/\(runId)", body: .object(["done": .bool(done)]))
+                }
+                if done && (acceptLinked || dismissLinked) {
+                    let linkedIds: [String] = {
+                        let runs = (serverAutomations[change.deviceId] ?? automations[change.deviceId])?.runs ?? []
+                        let idSet = Set(ids)
+                        return runs.filter { idSet.contains($0.id) }.flatMap { $0.workItemIds ?? [] }
+                    }()
+                    let linkedTasks = tasks.filter {
+                        $0.deviceId == change.deviceId && $0.status == .unconfirmed && linkedIds.contains($0.taskId)
+                    }
+                    if !linkedTasks.isEmpty {
+                        _ = batchWorkflow(linkedTasks, action: acceptLinked ? "accept" : "close")
+                    }
+                }
+                reprojectAutomations(for: change.deviceId)
+                reprojectWorks(for: change.deviceId)
+                return true
+            }
+            return false
+        }
+
+        if change.method == "PATCH",
+           let snoozed = change.body?["snoozedUntil"]?.int64 {
+            let runId = String(change.path.dropFirst("/tasks/automation-runs/".count))
+            guard !runId.isEmpty, !runId.contains("/") else { return false }
+            remove(change)
+            if snoozed > 0 {
+                store.snoozeMasterAutomation(
+                    deviceId: change.deviceId,
+                    runId: runId,
+                    until: Date(timeIntervalSince1970: TimeInterval(snoozed) / 1000.0)
+                )
+            } else {
+                store.unsnoozeMasterAutomation(deviceId: change.deviceId, runId: runId)
+            }
+            reprojectAutomations(for: change.deviceId)
+            reprojectWorks(for: change.deviceId)
+            return true
+        }
+
+        return false
     }
 
     private func remove(_ change: WorkChange) {
@@ -2971,12 +3057,17 @@ final class WorksStore {
         let clamped = max(0, untilMs)
         let byDevice = Dictionary(grouping: entries, by: \.device)
         for (device, list) in byDevice {
-            let ids = list.map(\.run.id)
-            queue(device, "POST", "/tasks/automation-runs/batch", body: .object([
-                "ids": .array(ids.map { .string($0) }),
-                "done": .bool(false),
-                "snoozedUntil": .int(clamped),
-            ]))
+            let ids = Array(Set(list.map(\.run.id)))
+            if ids.count == 1, let onlyId = ids.first {
+                queue(device, "PATCH", "/tasks/automation-runs/\(onlyId)", body: .object([
+                    "snoozedUntil": .int(clamped),
+                ]))
+            } else {
+                queue(device, "POST", "/tasks/automation-runs/batch", body: .object([
+                    "ids": .array(ids.map { .string($0) }),
+                    "snoozedUntil": .int(clamped),
+                ]))
+            }
             reprojectAutomations(for: device)
             reprojectWorks(for: device)
         }
@@ -2991,32 +3082,37 @@ final class WorksStore {
         guard !entries.isEmpty else { return }
         let byDevice = Dictionary(grouping: entries, by: \.device)
         for (device, list) in byDevice {
-            let ids = list.map(\.run.id)
-            if acceptLinkedIssues || dismissLinkedIssues || ids.count > 1 {
+            var seenIds: Set<String> = []
+            let deduped = list.filter { seenIds.insert($0.run.id).inserted }
+            let ids = deduped.map(\.run.id)
+            let hasPendingLinked = done && deduped.contains { hasPendingRunWorkItems(device, $0.run) }
+            let effectiveAccept = acceptLinkedIssues && hasPendingLinked
+            let effectiveDismiss = dismissLinkedIssues && hasPendingLinked
+            if effectiveAccept || effectiveDismiss || ids.count > 1 {
                 var payload: [String: JSONValue] = [
                     "ids": .array(ids.map { .string($0) }),
                     "done": .bool(done),
                 ]
-                if acceptLinkedIssues { payload["acceptLinkedIssues"] = .bool(true) }
-                if dismissLinkedIssues { payload["dismissLinkedIssues"] = .bool(true) }
+                if effectiveAccept { payload["acceptLinkedIssues"] = .bool(true) }
+                if effectiveDismiss { payload["dismissLinkedIssues"] = .bool(true) }
                 queue(device, "POST", "/tasks/automation-runs/batch", body: .object(payload))
-            } else if let first = list.first {
+            } else if let first = deduped.first {
                 queue(device, "PATCH", "/tasks/automation-runs/\(first.run.id)", body: .object(["done": .bool(done)]))
             }
-            for entry in list {
+            for entry in deduped {
                 applyAutomationRunDoneToPlanHistory(device: entry.device, runId: entry.run.id, automationId: entry.run.automationId, done: done)
             }
-            if done && (acceptLinkedIssues || dismissLinkedIssues) {
-                let linkedIds = list.flatMap { $0.run.workItemIds ?? [] }
+            if done && (effectiveAccept || effectiveDismiss) {
+                let linkedIds = deduped.flatMap { $0.run.workItemIds ?? [] }
                 if !linkedIds.isEmpty, var rawWorks = serverWorks[device] ?? works[device] {
                     var changed = false
                     for linkedId in linkedIds {
                         if let idx = rawWorks.issues.firstIndex(where: { $0.id == linkedId && $0.status == "triage" && $0.archived != true && !$0.done }) {
-                            if acceptLinkedIssues {
+                            if effectiveAccept {
                                 rawWorks.issues[idx].status = "todo"
                                 rawWorks.issues[idx].boardStatus = "todo"
                                 rawWorks.issues[idx].snoozedUntil = 0
-                            } else if dismissLinkedIssues {
+                            } else if effectiveDismiss {
                                 rawWorks.issues[idx].archived = true
                                 rawWorks.issues[idx].snoozedUntil = 0
                             }

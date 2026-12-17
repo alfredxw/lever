@@ -228,6 +228,39 @@ final class LeverStore {
     var masterSnoozedAutomations: [String: Date] = [:]
     var masterOptimisticDismissedIds: Set<String> = []
 
+    private static let masterSnoozedDefaultsKey = "lever.masterSnoozedAutomations"
+
+    private func loadPersistedMasterSnoozedAutomations() {
+        guard let raw = UserDefaults.standard.dictionary(forKey: Self.masterSnoozedDefaultsKey) as? [String: TimeInterval] else {
+            return
+        }
+        let now = Date()
+        var loaded: [String: Date] = [:]
+        for (key, ts) in raw {
+            let date = Date(timeIntervalSince1970: ts)
+            if date > now {
+                loaded[key] = date
+            }
+        }
+        masterSnoozedAutomations = loaded
+        if loaded.count != raw.count {
+            persistMasterSnoozedAutomations()
+        }
+    }
+
+    private func persistMasterSnoozedAutomations() {
+        let now = Date()
+        var encoded: [String: TimeInterval] = [:]
+        for (key, date) in masterSnoozedAutomations where date > now {
+            encoded[key] = date.timeIntervalSince1970
+        }
+        if encoded.isEmpty {
+            UserDefaults.standard.removeObject(forKey: Self.masterSnoozedDefaultsKey)
+        } else {
+            UserDefaults.standard.set(encoded, forKey: Self.masterSnoozedDefaultsKey)
+        }
+    }
+
     func recordMasterResolved(
         id: String,
         domain: MasterAttentionDomain,
@@ -250,11 +283,35 @@ final class LeverStore {
     }
 
     func snoozeMasterAutomation(deviceId: String, runId: String, until: Date) {
-        masterSnoozedAutomations["\(deviceId):\(runId)"] = until
+        snoozeMasterAutomations(deviceId: deviceId, runIds: [runId], until: until)
+    }
+
+    func snoozeMasterAutomations(deviceId: String, runIds: [String], until: Date) {
+        guard !runIds.isEmpty else { return }
+        var next = masterSnoozedAutomations
+        for runId in runIds where !runId.isEmpty {
+            next["\(deviceId):\(runId)"] = until
+        }
+        masterSnoozedAutomations = next
+        persistMasterSnoozedAutomations()
     }
 
     func unsnoozeMasterAutomation(deviceId: String, runId: String) {
-        masterSnoozedAutomations.removeValue(forKey: "\(deviceId):\(runId)")
+        unsnoozeMasterAutomations(deviceId: deviceId, runIds: [runId])
+    }
+
+    func unsnoozeMasterAutomations(deviceId: String, runIds: [String]) {
+        guard !runIds.isEmpty else { return }
+        var next = masterSnoozedAutomations
+        var changed = false
+        for runId in runIds where !runId.isEmpty {
+            if next.removeValue(forKey: "\(deviceId):\(runId)") != nil {
+                changed = true
+            }
+        }
+        guard changed else { return }
+        masterSnoozedAutomations = next
+        persistMasterSnoozedAutomations()
     }
 
     func markMasterOptimisticDismissed(_ itemId: String) {
@@ -940,6 +997,7 @@ final class LeverStore {
         worksDeviceFilter = UserDefaults.standard.string(forKey: "lever.worksDeviceFilter")
         automationsDeviceFilter = UserDefaults.standard.string(forKey: "lever.automationsDeviceFilter")
         manualAgentOrder = UserDefaults.standard.stringArray(forKey: "lever.manualAgentOrder") ?? []
+        loadPersistedMasterSnoozedAutomations()
 
         if let rawMode = UserDefaults.standard.string(forKey: "lever.liveActivityMode"),
            let parsedMode = LiveActivityMode(rawValue: rawMode) {

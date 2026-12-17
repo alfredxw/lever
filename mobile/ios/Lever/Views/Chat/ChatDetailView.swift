@@ -13,6 +13,7 @@ struct ChatDetailView: View {
     let onOpenTopic: (TopicRoute) -> Void
     var works: WorksStore? = nil
     var onOpenAutomationPlan: ((PlanRoute) -> Void)? = nil
+    var onOpenAutomationRun: ((RunRoute) -> Void)? = nil
     var onOpenChat: ((ChatRoute) -> Void)? = nil
     var onLiveChatRouteChange: ((ChatRoute) -> Void)? = nil
     var onBottomBarHeightChange: ((CGFloat) -> Void)? = nil
@@ -31,6 +32,7 @@ struct ChatDetailView: View {
         onOpenTopic: @escaping (TopicRoute) -> Void,
         works: WorksStore? = nil,
         onOpenAutomationPlan: ((PlanRoute) -> Void)? = nil,
+        onOpenAutomationRun: ((RunRoute) -> Void)? = nil,
         onOpenChat: ((ChatRoute) -> Void)? = nil,
         onLiveChatRouteChange: ((ChatRoute) -> Void)? = nil,
         onBottomBarHeightChange: ((CGFloat) -> Void)? = nil
@@ -40,6 +42,7 @@ struct ChatDetailView: View {
         self.onOpenTopic = onOpenTopic
         self.works = works
         self.onOpenAutomationPlan = onOpenAutomationPlan
+        self.onOpenAutomationRun = onOpenAutomationRun
         self.onOpenChat = onOpenChat
         self.onLiveChatRouteChange = onLiveChatRouteChange
         self.onBottomBarHeightChange = onBottomBarHeightChange
@@ -225,9 +228,9 @@ struct ChatDetailView: View {
     @State private var wasCoveredOrHidden = false
     @State private var inputFocused = false
     @State private var composerController = MarkdownEditorController()
-    @State private var masterDeckMode: MasterFloatingDeckMode = .focused
+    @State private var showMasterPendingSheet = false
+    @State private var masterPendingInitialFilter: MasterAttentionFilter = .all
     @State private var showMasterHistorySheet = false
-    @State private var isKeyboardVisible = false
 
     private var isMasterChat: Bool {
         MasterAgentIdentity.isMasterAgent(store: store, deviceId: route.deviceId, agentId: route.agentId)
@@ -242,17 +245,6 @@ struct ChatDetailView: View {
             dismissedIds: store.masterOptimisticDismissedIds,
             snoozedAutomationUntil: store.masterSnoozedAutomations
         )
-    }
-
-    private var isMasterKeyboardActive: Bool {
-        inputFocused || isKeyboardVisible
-    }
-
-    private var showMasterExpandedScrim: Bool {
-        isMasterChat
-            && masterDeckMode == .expanded
-            && !masterAttentionSnapshot.pending.isEmpty
-            && !isMasterKeyboardActive
     }
 
     private var isAllTopicsMode: Bool {
@@ -959,13 +951,6 @@ struct ChatDetailView: View {
                     stamped.activitySequence = isAllTopicsMode ? 0 : (snapshot.mainSession?.unreadSequence ?? 0)
                     stamped.tailViewID = items.last?.id
                     store.saveScrollState(stamped, forKey: key)
-                },
-                showDimScrim: showMasterExpandedScrim,
-                onTapDimScrim: {
-                    Haptics.light()
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                        masterDeckMode = .focused
-                    }
                 }
             ) { _, item in
                 chatTimelineRow(for: item)
@@ -1108,32 +1093,19 @@ struct ChatDetailView: View {
                     if isMasterChat {
                         let snap = masterAttentionSnapshot
                         if !snap.pending.isEmpty {
-                            MasterFloatingDeckView(
+                            UnifiedPendingAccessoryBar(
                                 store: store,
                                 works: works,
                                 snapshot: snap,
-                                isKeyboardActive: isMasterKeyboardActive,
-                                showDeviceBadge: store.hostDevices.count > 1,
-                                deckMode: $masterDeckMode,
-                                onAskMaster: { quote in
-                                    quotedMessage = quote
-                                    inputFocused = true
-                                },
-                                onOpenOriginChat: { originChat in
-                                    if let onOpenChat {
-                                        onOpenChat(originChat)
-                                    } else {
-                                        store.pendingNavigationRoute = originChat
-                                    }
-                                },
-                                onOpenOriginTopic: { originTopic in
-                                    onOpenTopic(originTopic)
-                                },
-                                onOpenAutomationPlan: onOpenAutomationPlan,
-                                onDismissKeyboard: {
+                                isNativeAccessory: false,
+                                horizontalPadding: 12,
+                                onOpenSheet: { filter in
                                     dismissComposerKeyboard()
+                                    masterPendingInitialFilter = filter
+                                    showMasterPendingSheet = true
                                 }
                             )
+                            .padding(.bottom, 4)
                             .transition(.move(edge: .bottom).combined(with: .opacity))
                         }
                     }
@@ -1397,11 +1369,38 @@ struct ChatDetailView: View {
             }
             markMainSessionRead()
         }
-        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
-            if isMasterChat { isKeyboardVisible = true }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
-            if isKeyboardVisible { isKeyboardVisible = false }
+        .sheet(isPresented: $showMasterPendingSheet) {
+            UnifiedPendingSheetView(
+                store: store,
+                works: works,
+                initialFilter: masterPendingInitialFilter,
+                onOpenChat: { originChat in
+                    if let onOpenChat {
+                        onOpenChat(originChat)
+                    } else {
+                        store.pendingNavigationRoute = originChat
+                    }
+                },
+                onOpenTopic: { originTopic in
+                    onOpenTopic(originTopic)
+                },
+                onOpenAutomationPlan: { planRoute in
+                    onOpenAutomationPlan?(planRoute)
+                },
+                onOpenAutomationRun: { runRoute in
+                    onOpenAutomationRun?(runRoute)
+                },
+                onOpenWorkTask: { deviceId, taskId in
+                    store.pendingWorksTaskRoute = PendingWorksTaskRoute(deviceId: deviceId, taskId: taskId)
+                    store.pendingTabSelection = "works"
+                },
+                onAskMaster: { quote in
+                    quotedMessage = quote
+                    inputFocused = true
+                }
+            )
+            .presentationDetents([.large])
+            .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: $showMasterHistorySheet) {
             MasterAttentionHistorySheet(

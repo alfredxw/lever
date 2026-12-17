@@ -82,9 +82,14 @@ struct MasterAttentionItem: Identifiable, Equatable {
     let sortTimestamp: TimeInterval
     let isOnline: Bool
     let canControl: Bool
+    var coalescedRuns: [AutomationRun] = []
 
     var isBlocker: Bool { domain == .blocker }
     var isBatchCleanable: Bool { !isBlocker && isOnline && canControl }
+
+    func allAutomationRuns(primary: AutomationRun) -> [AutomationRun] {
+        coalescedRuns.isEmpty ? [primary] : coalescedRuns
+    }
     var isReportOrFailedAutomation: Bool {
         guard case .automationRun(_, _, let run, _, _, _) = kind else { return false }
         let hasPendingNotice = !(run.pendingNotificationRunId ?? "").isEmpty
@@ -126,6 +131,11 @@ struct MasterSnoozedItem: Identifiable, Equatable {
     let title: String
     let badge: String
     let source: Source
+    var coalescedRuns: [AutomationRun] = []
+
+    func allAutomationRuns(primary: AutomationRun) -> [AutomationRun] {
+        coalescedRuns.isEmpty ? [primary] : coalescedRuns
+    }
 }
 
 struct MasterAttentionSnapshot: Equatable {
@@ -372,7 +382,9 @@ enum MasterAttentionProjector {
                     let tb = LeverDate.timestamp(b.run.latestActivityAt ?? b.run.createdAt)
                     return ta > tb
                 }
-            var seenAutoPlan: Set<String> = []
+            var pendingPlanIndex: [String: Int] = [:]
+            var snoozedPlanIndex: [String: Int] = [:]
+            var dismissedPlanKeys: Set<String> = []
             var coveredWorkTaskKeys: Set<String> = []
             let nowMs = Int64(now.timeIntervalSince1970 * 1000)
             for (deviceId, run) in autoEntries {
@@ -382,6 +394,16 @@ enum MasterAttentionProjector {
                 let plan = works.plan(deviceId, run.automationId)
                 let agentRec = works.resolveRunAgentRecord(deviceId, run: run, plan: plan)
                 let agentName = agentRec?.title?.nilIfEmpty ?? plan?.name ?? L("自动化", "Automation")
+
+                let hasFollowUp = (run.replyCount ?? 0) > 0
+                    || (run.latestRunId != nil && !(run.latestRunId ?? "").isEmpty && run.latestRunId != run.execution?.runId)
+                let effectiveStatus = (hasFollowUp ? run.latestStatus : nil) ?? run.status
+                let effectiveError = (hasFollowUp ? run.latestError : run.error)?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+                let pendingRunId = run.pendingNotificationRunId?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+                let isFailed = effectiveStatus == "failed" || effectiveError != nil
+                let isWaiting = effectiveStatus == "waiting_user"
+                let planKey = "\(deviceId):\(run.automationId):\(run.targetId ?? "")"
+                let canCoalesce = !isFailed && pendingRunId == nil
 
                 let serverSnoozeDate: Date? = (run.snoozedUntil ?? 0) > nowMs
                     ? Date(timeIntervalSince1970: TimeInterval(run.snoozedUntil!) / 1000.0)
@@ -396,13 +418,25 @@ enum MasterAttentionProjector {
                     for wid in run.workItemIds ?? [] {
                         coveredWorkTaskKeys.insert("\(deviceId)|\(wid)")
                     }
+                    if canCoalesce {
+                        if let existingSnoozedIdx = snoozedPlanIndex[planKey] {
+                            snoozed[existingSnoozedIdx].coalescedRuns.append(run)
+                            continue
+                        }
+                        if let existingPendingIdx = pendingPlanIndex[planKey] {
+                            items[existingPendingIdx].coalescedRuns.append(run)
+                            continue
+                        }
+                        snoozedPlanIndex[planKey] = snoozed.count
+                    }
                     snoozed.append(MasterSnoozedItem(
                         id: itemId,
                         domain: .automation,
                         agentName: agentName,
                         title: run.name.nilIfEmpty ?? plan?.name ?? L("自动化执行", "Automation run"),
                         badge: L("延后至 \(MasterDateFormat.shortDateTime(until))", "Snoozed until \(MasterDateFormat.shortDateTime(until))"),
-                        source: .automationRun(deviceId: deviceId, run: run, plan: plan)
+                        source: .automationRun(deviceId: deviceId, run: run, plan: plan),
+                        coalescedRuns: [run]
                     ))
                     continue
                 }
@@ -418,17 +452,28 @@ enum MasterAttentionProjector {
                     }
                     continue
                 }
-                let hasFollowUp = (run.replyCount ?? 0) > 0
-                    || (run.latestRunId != nil && !(run.latestRunId ?? "").isEmpty && run.latestRunId != run.execution?.runId)
-                let effectiveStatus = (hasFollowUp ? run.latestStatus : nil) ?? run.status
-                let effectiveError = (hasFollowUp ? run.latestError : run.error)?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
-                let pendingRunId = run.pendingNotificationRunId?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
-                let isFailed = effectiveStatus == "failed" || effectiveError != nil
-                let isWaiting = effectiveStatus == "waiting_user"
 
-                let planKey = "\(deviceId):\(run.automationId):\(run.targetId ?? "")"
-                if !isFailed && pendingRunId == nil && !seenAutoPlan.insert(planKey).inserted {
-                    continue
+                if canCoalesce {
+                    if dismissedPlanKeys.contains(planKey) {
+                        for wid in run.workItemIds ?? [] {
+                            coveredWorkTaskKeys.insert("\(deviceId)|\(wid)")
+                        }
+                        continue
+                    }
+                    if let existingSnoozedIdx = snoozedPlanIndex[planKey] {
+                        snoozed[existingSnoozedIdx].coalescedRuns.append(run)
+                        for wid in run.workItemIds ?? [] {
+                            coveredWorkTaskKeys.insert("\(deviceId)|\(wid)")
+                        }
+                        continue
+                    }
+                    if let existingPendingIdx = pendingPlanIndex[planKey] {
+                        items[existingPendingIdx].coalescedRuns.append(run)
+                        for wid in run.workItemIds ?? [] {
+                            coveredWorkTaskKeys.insert("\(deviceId)|\(wid)")
+                        }
+                        continue
+                    }
                 }
                 for wid in run.workItemIds ?? [] {
                     coveredWorkTaskKeys.insert("\(deviceId)|\(wid)")
@@ -442,7 +487,12 @@ enum MasterAttentionProjector {
                    coveredSessionKeys.contains("\(deviceId)|\(execSessionId)") {
                     continue
                 }
-                guard !dismissedIds.contains(itemId) else { continue }
+                if dismissedIds.contains(itemId) {
+                    if canCoalesce {
+                        dismissedPlanKeys.insert(planKey)
+                    }
+                    continue
+                }
 
                 let device = deviceLookup[deviceId]
                 let online = device.map { $0.online && !$0.draining } ?? works.isOnline(deviceId)
@@ -461,6 +511,9 @@ enum MasterAttentionProjector {
                 let tone: MasterAttentionBadgeTone = isFailed ? .danger : (isWaiting ? .attention : .info)
                 let ts = LeverDate.timestamp(run.latestActivityAt ?? run.latestFinishedAt ?? run.finishedAt ?? run.createdAt)
 
+                if canCoalesce {
+                    pendingPlanIndex[planKey] = items.count
+                }
                 items.append(MasterAttentionItem(
                     id: itemId,
                     domain: .automation,
@@ -485,7 +538,8 @@ enum MasterAttentionProjector {
                     timeText: LeverDate.compact(run.latestActivityAt ?? run.finishedAt ?? run.createdAt),
                     sortTimestamp: ts,
                     isOnline: online,
-                    canControl: canControl
+                    canControl: canControl,
+                    coalescedRuns: [run]
                 ))
             }
 

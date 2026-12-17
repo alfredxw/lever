@@ -1,15 +1,19 @@
+import Observation
+import QuartzCore
 import SwiftUI
+import UIKit
 
-// MARK: - P3 Global Bottom Floating Pending Accessory Bar
+// MARK: - Global & Master Chat Floating Pending Accessory Bar
 
-/// Compact Liquid Glass floating pending bar docked directly above the bottom TabBar
-/// (via native iOS 26.1+ `tabViewBottomAccessory`, with floating Liquid Glass / elevated
-/// capsule fallback on iOS < 26.1). Disappears cleanly when `snapshot.totalCount == 0`.
+/// Compact Liquid Glass floating pending bar docked above the bottom TabBar (via native
+/// iOS 26.1+ `tabViewBottomAccessory` or floating capsule fallback) and reused directly
+/// above Master Agent's chat composer. Disappears cleanly when `snapshot.totalCount == 0`.
 struct UnifiedPendingAccessoryBar: View {
     @Bindable var store: LeverStore
     var works: WorksStore?
     let snapshot: MasterAttentionSnapshot
     let isNativeAccessory: Bool
+    var horizontalPadding: CGFloat = 16
     let onOpenSheet: (MasterAttentionFilter) -> Void
 
     @State private var quickBusyId: String? = nil
@@ -120,7 +124,7 @@ struct UnifiedPendingAccessoryBar: View {
                         )
                 )
                 .shadow(color: Color.black.opacity(0.10), radius: 14, x: 0, y: 6)
-                .padding(.horizontal, 16)
+                .padding(.horizontal, horizontalPadding)
         } else {
             content
                 .background(LeverTheme.surfaceElevated.opacity(0.96), in: Capsule())
@@ -132,7 +136,7 @@ struct UnifiedPendingAccessoryBar: View {
                         )
                 )
                 .shadow(color: Color.black.opacity(0.14), radius: 14, x: 0, y: 6)
-                .padding(.horizontal, 16)
+                .padding(.horizontal, horizontalPadding)
         }
     }
 
@@ -305,7 +309,868 @@ struct UnifiedPendingAccessoryBar: View {
     }
 }
 
-// MARK: - P3 Unified Pending Triage Sheet (Swipe + List/Batch Dual Mode)
+// MARK: - 120Hz Zero-Invalidation Swipe Card Engine
+
+private enum PendingSwipeDirection: Equatable {
+    case left
+    case right
+}
+
+private struct PendingAnalyticalSpring {
+    var position: CGFloat = 0
+    var velocity: CGFloat = 0
+    var target: CGFloat = 0
+    var response: CGFloat = 0.30
+    var dampingFraction: CGFloat = 0.82
+
+    mutating func advance(dt: CGFloat) {
+        guard dt > 0 else { return }
+        let x0 = position - target
+        let v0 = velocity
+        let omega0 = (2.0 * .pi) / max(response, 0.05)
+        let zeta = max(dampingFraction, 0.05)
+
+        let nextX: CGFloat
+        let nextV: CGFloat
+        if zeta < 0.999 {
+            let wd = omega0 * sqrt(1.0 - zeta * zeta)
+            let decay = exp(-zeta * omega0 * dt)
+            let c = cos(wd * dt)
+            let s = sin(wd * dt)
+            let b = (v0 + zeta * omega0 * x0) / wd
+            nextX = decay * (x0 * c + b * s)
+            nextV = decay * ((b * wd - zeta * omega0 * x0) * c - (x0 * wd + zeta * omega0 * b) * s)
+        } else if zeta > 1.001 {
+            let root = sqrt(zeta * zeta - 1.0)
+            let r1 = -omega0 * (zeta - root)
+            let r2 = -omega0 * (zeta + root)
+            let c2 = (v0 - r1 * x0) / (r2 - r1)
+            let c1 = x0 - c2
+            let e1 = exp(r1 * dt)
+            let e2 = exp(r2 * dt)
+            nextX = c1 * e1 + c2 * e2
+            nextV = c1 * r1 * e1 + c2 * r2 * e2
+        } else {
+            let decay = exp(-omega0 * dt)
+            let c2 = v0 + omega0 * x0
+            nextX = decay * (x0 + c2 * dt)
+            nextV = decay * (c2 - omega0 * (x0 + c2 * dt))
+        }
+        position = target + nextX
+        velocity = nextV
+    }
+
+    func isSettled(positionTolerance: CGFloat = 0.25, velocityTolerance: CGFloat = 2.0) -> Bool {
+        abs(position - target) <= positionTolerance && abs(velocity) <= velocityTolerance
+    }
+
+    mutating func snapToTarget() {
+        position = target
+        velocity = 0
+    }
+}
+
+private final class PendingDisplayLinkProxy: NSObject {
+    weak var owner: PendingSwipeCardAnimator?
+    @objc func tick(_ link: CADisplayLink) {
+        MainActor.assumeIsolated {
+            owner?.stepDisplayLink(link)
+        }
+    }
+}
+
+/// Owns high-frequency 120Hz card swipe kinematics in isolation so `UnifiedPendingSheetView`,
+/// `MasterAttentionProjector`, and the card's SwiftUI body perform 0 re-evaluations during drags.
+@Observable
+@MainActor
+private final class PendingSwipeCardAnimator {
+    var offsetX: CGFloat = 0
+    var offsetY: CGFloat = 0
+    var isDragging: Bool = false
+    var isCommitting: Bool = false
+    var armedDirection: PendingSwipeDirection? = nil
+    var draggedItemId: String = ""
+
+    @ObservationIgnored private var currentItemId: String = ""
+    @ObservationIgnored var canSwipeRight: Bool = false
+    @ObservationIgnored var canSwipeLeft: Bool = false
+    @ObservationIgnored var rightThreshold: CGFloat = 90
+    @ObservationIgnored var leftThreshold: CGFloat = 90
+    @ObservationIgnored var onCommitRight: (() -> Void)? = nil
+    @ObservationIgnored var onCommitLeft: (() -> Void)? = nil
+
+    @ObservationIgnored private var cardWidth: CGFloat = 340
+    @ObservationIgnored private var dragStartOffsetX: CGFloat = 0
+    @ObservationIgnored private var springX = PendingAnalyticalSpring()
+    @ObservationIgnored private var springY = PendingAnalyticalSpring()
+    @ObservationIgnored private var isAnimatingSpring = false
+    @ObservationIgnored private var displayLink: CADisplayLink?
+    @ObservationIgnored private var lastTimestamp: CFTimeInterval = 0
+    @ObservationIgnored private var commitFired = false
+    @ObservationIgnored private var commitDirection: PendingSwipeDirection? = nil
+    @ObservationIgnored private var commitTriggerDistance: CGFloat = 320
+    @ObservationIgnored private var recoveryWork: DispatchWorkItem?
+
+    func syncConfiguration(
+        itemId: String,
+        canSwipeRight: Bool,
+        canSwipeLeft: Bool,
+        rightThreshold: CGFloat,
+        leftThreshold: CGFloat,
+        onCommitRight: @escaping () -> Void,
+        onCommitLeft: @escaping () -> Void
+    ) {
+        self.currentItemId = itemId
+        self.canSwipeRight = canSwipeRight
+        self.canSwipeLeft = canSwipeLeft
+        self.rightThreshold = rightThreshold
+        self.leftThreshold = leftThreshold
+        self.onCommitRight = onCommitRight
+        self.onCommitLeft = onCommitLeft
+    }
+
+    func resetImmediate() {
+        recoveryWork?.cancel()
+        recoveryWork = nil
+        displayLink?.isPaused = true
+        lastTimestamp = 0
+        isAnimatingSpring = false
+        isDragging = false
+        isCommitting = false
+        commitFired = false
+        commitDirection = nil
+        armedDirection = nil
+        draggedItemId = ""
+        springX = PendingAnalyticalSpring()
+        springY = PendingAnalyticalSpring()
+        if offsetX != 0 { offsetX = 0 }
+        if offsetY != 0 { offsetY = 0 }
+    }
+
+    func teardown() {
+        recoveryWork?.cancel()
+        recoveryWork = nil
+        displayLink?.invalidate()
+        displayLink = nil
+        isAnimatingSpring = false
+        isDragging = false
+    }
+
+    func beginDrag(cardWidth: CGFloat) {
+        guard !isCommitting else { return }
+        if cardWidth > 40 { self.cardWidth = cardWidth }
+        recoveryWork?.cancel()
+        recoveryWork = nil
+        displayLink?.isPaused = true
+        isAnimatingSpring = false
+        isDragging = true
+        dragStartOffsetX = (draggedItemId == currentItemId) ? offsetX : 0
+        draggedItemId = currentItemId
+        armedDirection = nil
+        Haptics.prepareSwipe()
+    }
+
+    func updateDrag(translation: CGPoint) {
+        guard isDragging, !isCommitting else { return }
+        let rawX = dragStartOffsetX + translation.x
+        let rawY = translation.y
+
+        let nextX: CGFloat
+        if rawX > 0 && !canSwipeRight {
+            nextX = rubberBand(rawX, cap: 54)
+        } else if rawX < 0 && !canSwipeLeft {
+            nextX = rubberBand(rawX, cap: 54)
+        } else {
+            nextX = rawX
+        }
+        let nextY = max(-22, min(22, rawY * 0.08))
+
+        offsetX = nextX
+        offsetY = nextY
+
+        let nextArmed: PendingSwipeDirection?
+        if canSwipeRight && nextX >= rightThreshold {
+            nextArmed = .right
+        } else if canSwipeLeft && nextX <= -leftThreshold {
+            nextArmed = .left
+        } else {
+            nextArmed = nil
+        }
+
+        if nextArmed != armedDirection {
+            Haptics.light()
+            armedDirection = nextArmed
+        }
+    }
+
+    func endDrag(translation: CGPoint, velocity: CGPoint, cancelled: Bool) {
+        guard isDragging, !isCommitting else { return }
+        isDragging = false
+
+        if cancelled {
+            springBack(velocityX: 0)
+            return
+        }
+
+        let dx = offsetX
+        let vx = velocity.x
+        let predictedX = dx + vx * 0.14
+
+        let shouldCommitRight = canSwipeRight && (
+            dx >= rightThreshold || (dx > 28 && predictedX >= rightThreshold * 1.12 && vx > 340)
+        )
+        let shouldCommitLeft = canSwipeLeft && (
+            dx <= -leftThreshold || (dx < -28 && predictedX <= -leftThreshold * 1.12 && vx < -340)
+        )
+
+        if shouldCommitRight {
+            commitFlyOut(direction: .right, velocityX: vx)
+        } else if shouldCommitLeft {
+            commitFlyOut(direction: .left, velocityX: vx)
+        } else {
+            springBack(velocityX: vx * 0.35)
+        }
+    }
+
+    private func rubberBand(_ raw: CGFloat, cap: CGFloat) -> CGFloat {
+        let sign: CGFloat = raw >= 0 ? 1 : -1
+        return sign * cap * (1 - exp(-abs(raw) / 130))
+    }
+
+    private func springBack(velocityX: CGFloat) {
+        armedDirection = nil
+        commitDirection = nil
+        commitFired = false
+        springX = PendingAnalyticalSpring(
+            position: offsetX,
+            velocity: max(-900, min(900, velocityX)),
+            target: 0,
+            response: 0.30,
+            dampingFraction: 0.80
+        )
+        springY = PendingAnalyticalSpring(
+            position: offsetY,
+            velocity: 0,
+            target: 0,
+            response: 0.30,
+            dampingFraction: 0.84
+        )
+        isAnimatingSpring = true
+        ensureDisplayLinkRunning()
+    }
+
+    private func commitFlyOut(direction: PendingSwipeDirection, velocityX: CGFloat) {
+        isCommitting = true
+        commitFired = false
+        commitDirection = direction
+        armedDirection = direction
+        let sign: CGFloat = direction == .right ? 1 : -1
+        let exitX = sign * max(cardWidth + 110, 470)
+        commitTriggerDistance = max(cardWidth * 0.86, 320)
+        let launchVelocity: CGFloat = direction == .right
+            ? max(780, min(2400, velocityX))
+            : min(-780, max(-2400, velocityX))
+
+        springX = PendingAnalyticalSpring(
+            position: offsetX,
+            velocity: launchVelocity,
+            target: exitX,
+            response: 0.24,
+            dampingFraction: 0.96
+        )
+        springY = PendingAnalyticalSpring(
+            position: offsetY,
+            velocity: 0,
+            target: offsetY * 0.35,
+            response: 0.24,
+            dampingFraction: 0.96
+        )
+        isAnimatingSpring = true
+        ensureDisplayLinkRunning()
+
+        // Safety recovery in case the underlying item cannot be dismissed (e.g. validation error).
+        let itemSnapshot = currentItemId
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.isCommitting, self.currentItemId == itemSnapshot else { return }
+            self.isCommitting = false
+            self.commitFired = false
+            self.commitDirection = nil
+            self.springBack(velocityX: 0)
+        }
+        recoveryWork?.cancel()
+        recoveryWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.50, execute: work)
+    }
+
+    private func ensureDisplayLinkRunning() {
+        if let link = displayLink {
+            if link.isPaused {
+                lastTimestamp = 0
+                link.isPaused = false
+            }
+            return
+        }
+        let proxy = PendingDisplayLinkProxy()
+        proxy.owner = self
+        let link = CADisplayLink(target: proxy, selector: #selector(PendingDisplayLinkProxy.tick(_:)))
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 80, maximum: 120, preferred: 120)
+        link.add(to: .main, forMode: .common)
+        displayLink = link
+        lastTimestamp = 0
+    }
+
+    fileprivate func stepDisplayLink(_ link: CADisplayLink) {
+        let dt: CGFloat
+        if lastTimestamp == 0 {
+            let nominal = link.targetTimestamp - link.timestamp
+            dt = CGFloat(min(max(nominal > 0 ? nominal : (1.0 / 120.0), 1.0 / 240.0), 1.0 / 60.0))
+        } else {
+            dt = CGFloat(min(max(link.timestamp - lastTimestamp, 1.0 / 240.0), 1.0 / 30.0))
+        }
+        lastTimestamp = link.timestamp
+
+        guard isAnimatingSpring else {
+            displayLink?.isPaused = true
+            return
+        }
+
+        springX.advance(dt: dt)
+        springY.advance(dt: dt)
+        offsetX = springX.position
+        offsetY = springY.position
+
+        if isCommitting, !commitFired, abs(offsetX) >= commitTriggerDistance {
+            commitFired = true
+            let dir = commitDirection
+            if dir == .right {
+                onCommitRight?()
+            } else if dir == .left {
+                onCommitLeft?()
+            }
+        }
+
+        if springX.isSettled() && springY.isSettled() {
+            springX.snapToTarget()
+            springY.snapToTarget()
+            offsetX = springX.position
+            offsetY = springY.position
+            isAnimatingSpring = false
+            displayLink?.isPaused = true
+
+            if isCommitting && !commitFired {
+                commitFired = true
+                let dir = commitDirection
+                if dir == .right {
+                    onCommitRight?()
+                } else if dir == .left {
+                    onCommitLeft?()
+                }
+            }
+        }
+    }
+}
+
+/// Attaches a horizontal-priority `UIPanGestureRecognizer` on the enclosing `UIScrollView`
+/// hit-tested strictly to this stationary card container so vertical scrolling, text fields,
+/// nested code-block horizontal scrolling, and button taps work with 0 contention.
+private struct PendingSwipePanHost: UIViewRepresentable {
+    let animator: PendingSwipeCardAnimator
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(animator: animator)
+    }
+
+    func makeUIView(context: Context) -> AnchorView {
+        let view = AnchorView()
+        view.isUserInteractionEnabled = false
+        view.backgroundColor = .clear
+        view.onAttach = { [weak coord = context.coordinator] anchor in
+            coord?.attach(to: anchor)
+        }
+        view.onDetach = { [weak coord = context.coordinator] in
+            coord?.detach()
+        }
+        return view
+    }
+
+    func updateUIView(_ uiView: AnchorView, context: Context) {
+        context.coordinator.animator = animator
+        context.coordinator.attach(to: uiView)
+    }
+
+    static func dismantleUIView(_ uiView: AnchorView, coordinator: Coordinator) {
+        coordinator.detach()
+    }
+
+    final class AnchorView: UIView {
+        var onAttach: ((UIView) -> Void)?
+        var onDetach: (() -> Void)?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if window != nil {
+                onAttach?(self)
+            } else {
+                onDetach?()
+            }
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var animator: PendingSwipeCardAnimator
+        private weak var anchorView: UIView?
+        private weak var attachedHost: UIView?
+        private weak var attachedScrollView: UIScrollView?
+        private var trackingTouch = false
+        private var didBegin = false
+
+        lazy var pan: UIPanGestureRecognizer = {
+            let g = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
+            g.name = "lever.pendingCardSwipePan"
+            g.delegate = self
+            g.maximumNumberOfTouches = 1
+            g.cancelsTouchesInView = true
+            g.delaysTouchesBegan = false
+            g.delaysTouchesEnded = false
+            return g
+        }()
+
+        init(animator: PendingSwipeCardAnimator) {
+            self.animator = animator
+            super.init()
+        }
+
+        func attach(to anchor: UIView) {
+            anchorView = anchor
+            guard anchor.window != nil else { return }
+            let scrollView = findEnclosingScrollView(from: anchor)
+            let targetHost: UIView? = scrollView ?? anchor.superview
+            guard let targetHost else { return }
+            if attachedHost === targetHost { return }
+            detach()
+            targetHost.addGestureRecognizer(pan)
+            attachedHost = targetHost
+            attachedScrollView = scrollView
+        }
+
+        func detach() {
+            attachedHost?.removeGestureRecognizer(pan)
+            attachedHost = nil
+            attachedScrollView = nil
+            didBegin = false
+        }
+
+        private func findEnclosingScrollView(from view: UIView) -> UIScrollView? {
+            var cur = view.superview
+            while let v = cur {
+                if let sv = v as? UIScrollView { return sv }
+                cur = v.superview
+            }
+            return nil
+        }
+
+        private func isInsideEditableControl(_ view: UIView?) -> Bool {
+            var cur = view
+            while let v = cur {
+                if v is UITextField || v is UITextView { return true }
+                cur = v.superview
+            }
+            return false
+        }
+
+        private func isInsideNestedHorizontalScrollView(_ view: UIView?, outer: UIScrollView?) -> Bool {
+            var cur = view
+            while let v = cur, v !== outer {
+                if let sv = v as? UIScrollView,
+                   sv.isScrollEnabled,
+                   sv.contentSize.width > sv.bounds.width + 2 {
+                    return true
+                }
+                cur = v.superview
+            }
+            return false
+        }
+
+        @objc private func handlePan(_ recognizer: UIPanGestureRecognizer) {
+            guard let anchor = anchorView, let host = attachedHost else { return }
+            switch recognizer.state {
+            case .began:
+                didBegin = true
+                recognizer.setTranslation(.zero, in: host)
+                animator.beginDrag(cardWidth: anchor.bounds.width)
+            case .changed:
+                guard didBegin else { return }
+                animator.updateDrag(translation: recognizer.translation(in: host))
+            case .ended, .cancelled, .failed:
+                trackingTouch = false
+                guard didBegin else { return }
+                didBegin = false
+                let cancelled = recognizer.state == .cancelled || recognizer.state == .failed
+                let trans = recognizer.translation(in: host)
+                let vel = recognizer.velocity(in: host)
+                if !cancelled {
+                    animator.updateDrag(translation: trans)
+                }
+                animator.endDrag(translation: trans, velocity: vel, cancelled: cancelled)
+            default:
+                break
+            }
+        }
+
+        nonisolated func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            MainActor.assumeIsolated {
+                guard gestureRecognizer === pan,
+                      let anchor = anchorView,
+                      anchor.window != nil,
+                      !animator.isCommitting else {
+                    trackingTouch = false
+                    return false
+                }
+                if let sv = attachedScrollView, sv.isDecelerating {
+                    trackingTouch = false
+                    return false
+                }
+                if isInsideEditableControl(touch.view) || isInsideNestedHorizontalScrollView(touch.view, outer: attachedScrollView) {
+                    trackingTouch = false
+                    return false
+                }
+                let local = touch.location(in: anchor)
+                let inside = anchor.bounds.contains(local)
+                trackingTouch = inside
+                return inside
+            }
+        }
+
+        nonisolated func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            MainActor.assumeIsolated {
+                guard gestureRecognizer === pan,
+                      trackingTouch,
+                      let host = attachedHost,
+                      !animator.isCommitting else {
+                    trackingTouch = false
+                    return false
+                }
+                if let sv = attachedScrollView, sv.isDecelerating {
+                    trackingTouch = false
+                    return false
+                }
+                let vel = pan.velocity(in: host)
+                let trans = pan.translation(in: host)
+                let dx = abs(vel.x) > 1 ? vel.x : trans.x
+                let dy = abs(vel.y) > 1 ? vel.y : trans.y
+                let horizontal = abs(dx) > abs(dy) * 1.15 && abs(dx) > 1
+                if !horizontal { trackingTouch = false }
+                return horizontal
+            }
+        }
+
+        nonisolated func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            MainActor.assumeIsolated {
+                guard gestureRecognizer === pan,
+                      trackingTouch,
+                      let sv = attachedScrollView,
+                      otherGestureRecognizer === sv.panGestureRecognizer else {
+                    return false
+                }
+                return !sv.isDecelerating && !animator.isCommitting
+            }
+        }
+    }
+}
+
+/// Applies GPU-composited translation + subtle natural tilt without invalidating card contents.
+private struct PendingSwipeTransformModifier: ViewModifier {
+    let animator: PendingSwipeCardAnimator
+    let itemId: String
+    let reduceMotion: Bool
+
+    func body(content: Content) -> some View {
+        let active = animator.draggedItemId == itemId
+        let x = active ? animator.offsetX : 0
+        let y = active ? animator.offsetY : 0
+        let tilt = reduceMotion ? 0 : Double(max(-11, min(11, x * 0.022)))
+        content
+            .offset(x: x, y: y)
+            .rotationEffect(.degrees(tilt), anchor: .bottom)
+    }
+}
+
+/// Smoothly scales and lifts the underlying stacked card in lockstep with the front card's drag.
+private struct PendingBackCardTransformModifier: ViewModifier {
+    let animator: PendingSwipeCardAnimator
+    let frontItemId: String
+    let baseScale: CGFloat
+    let targetScale: CGFloat
+    let baseOffsetY: CGFloat
+    let targetOffsetY: CGFloat
+    let baseOpacity: Double
+    let targetOpacity: Double
+
+    func body(content: Content) -> some View {
+        let activeX = animator.draggedItemId == frontItemId ? animator.offsetX : 0
+        let raw = min(1, max(0, abs(activeX) / 180))
+        let eased = raw * raw * (3 - 2 * raw)
+        let scale = baseScale + (targetScale - baseScale) * eased
+        let y = baseOffsetY + (targetOffsetY - baseOffsetY) * eased
+        let alpha = baseOpacity + (targetOpacity - baseOpacity) * Double(eased)
+        content
+            .scaleEffect(scale, anchor: .bottom)
+            .offset(y: y)
+            .opacity(alpha)
+    }
+}
+
+/// Opaque-frosted directional action veil overlaid inside the sliding front card.
+/// Veils the underlying text cleanly so mid-swipe labels NEVER collide with the card header.
+private struct PendingSwipeActionVeil: View {
+    let animator: PendingSwipeCardAnimator
+    let itemId: String
+    let canSwipeRight: Bool
+    let canSwipeLeft: Bool
+    let rightLabel: String
+    let rightIcon: String
+    let leftDisabledLabel: String
+    let rightDisabledLabel: String
+
+    var body: some View {
+        let x = animator.draggedItemId == itemId ? animator.offsetX : 0
+        let isRight = x > 0
+        let rawProgress = min(1, max(0, (abs(x) - 14) / 76))
+        let eased = rawProgress * rawProgress * (3 - 2 * rawProgress)
+
+        if eased > 0.01 {
+            let enabled = isRight ? canSwipeRight : canSwipeLeft
+            let armed = (isRight && animator.armedDirection == .right)
+                || (!isRight && animator.armedDirection == .left)
+            let accent: Color = {
+                if !enabled { return LeverTheme.inkSecondary }
+                return isRight ? LeverTheme.runningEmerald : LeverTheme.approvalAmber
+            }()
+            let softBg: Color = {
+                if !enabled { return LeverTheme.surfaceInset }
+                return isRight ? LeverTheme.runningEmeraldSoft : LeverTheme.approvalAmberSoft
+            }()
+            let iconName: String = {
+                if !enabled { return isRight ? "hand.tap" : "lock.fill" }
+                return isRight ? rightIcon : "alarm.fill"
+            }()
+            let titleText: String = {
+                if !enabled { return isRight ? rightDisabledLabel : leftDisabledLabel }
+                return isRight ? rightLabel : L("延后至明早", "Snooze")
+            }()
+            let hintText: String = {
+                if !enabled { return L("请直接点击卡片内按钮操作", "Use the card actions directly") }
+                if armed {
+                    return isRight
+                        ? L("松手立即执行", "Release to confirm")
+                        : L("松手延后至明早 09:00", "Release to snooze until 09:00")
+                }
+                return isRight
+                    ? L("继续向右滑动确认", "Keep swiping right")
+                    : L("继续向左滑动延后", "Keep swiping left")
+            }()
+
+            ZStack {
+                // High-opacity card surface veil completely separates badge text from underlying card text.
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .fill(LeverTheme.surface.opacity(Double(eased) * 0.92))
+
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .fill(accent.opacity(Double(eased) * (armed ? 0.10 : 0.05)))
+
+                VStack(spacing: 10) {
+                    ZStack {
+                        Circle()
+                            .fill(armed ? accent : softBg)
+                            .frame(width: 50, height: 50)
+                        Image(systemName: iconName)
+                            .font(.system(size: 20, weight: .bold))
+                            .foregroundStyle(armed ? LeverTheme.surface : accent)
+                    }
+                    .scaleEffect(armed ? 1.08 : (0.86 + 0.14 * eased))
+
+                    Text(titleText)
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundStyle(enabled ? accent : LeverTheme.inkPrimary)
+
+                    Text(hintText)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(armed ? accent : LeverTheme.inkSecondary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 4)
+                        .background(
+                            (armed ? softBg : LeverTheme.surfaceInset),
+                            in: Capsule()
+                        )
+                }
+                .padding(.horizontal, 20)
+                .scaleEffect(0.90 + 0.10 * eased)
+                .opacity(Double(eased))
+            }
+            .overlay(
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .strokeBorder(accent.opacity(Double(eased) * (armed ? 0.80 : 0.45)), lineWidth: armed ? 1.6 : 1.0)
+            )
+            .allowsHitTesting(false)
+            .animation(.spring(response: 0.20, dampingFraction: 0.78), value: armed)
+        }
+    }
+}
+
+// MARK: - Cached Run Decision Context Loader
+
+/// Lazily loads and caches full run output (`items` + `notifications`) for online pending cards
+/// so Automation & Work cards display the real Agent report and interactive notification drafts
+/// instead of a truncated one-line summary.
+@Observable
+@MainActor
+private final class PendingRunContextLoader {
+    private(set) var recordsByKey: [String: ArchiveRecord] = [:]
+    private(set) var loadingKeys: Set<String> = []
+    private(set) var failedKeys: Set<String> = []
+
+    func cacheKey(deviceId: String, runId: String) -> String {
+        "\(deviceId):\(runId)"
+    }
+
+    func record(deviceId: String, runId: String) -> ArchiveRecord? {
+        recordsByKey[cacheKey(deviceId: deviceId, runId: runId)]
+    }
+
+    func isLoading(deviceId: String, runId: String) -> Bool {
+        loadingKeys.contains(cacheKey(deviceId: deviceId, runId: runId))
+    }
+
+    func loadIfNeeded(store: LeverStore, deviceId: String, runId: String, force: Bool = false) async {
+        guard !deviceId.isEmpty, !runId.isEmpty else { return }
+        let key = cacheKey(deviceId: deviceId, runId: runId)
+        if !force {
+            if recordsByKey[key] != nil || loadingKeys.contains(key) || failedKeys.contains(key) {
+                return
+            }
+            // Instant 0ms hit if the run is already hydrated in an open chat cache.
+            if let cached = findInMemoryRecord(store: store, deviceId: deviceId, runId: runId) {
+                recordsByKey[key] = cached
+                return
+            }
+        }
+        guard let sPath = store.spacePath, store.hasNativeOwner(deviceId) else { return }
+        loadingKeys.insert(key)
+        failedKeys.remove(key)
+        defer { loadingKeys.remove(key) }
+
+        do {
+            let runDTO: PeerHistory.Run = try await store.bridge.request(
+                "GET",
+                path: "\(sPath)/nodes/\(deviceId)/runs/\(store.urlEncode(runId))?toolOutput=lazy"
+            )
+            recordsByKey[key] = runDTO.record
+        } catch {
+            if recordsByKey[key] == nil {
+                failedKeys.insert(key)
+            }
+        }
+    }
+
+    private func findInMemoryRecord(store: LeverStore, deviceId: String, runId: String) -> ArchiveRecord? {
+        let prefix = "\(deviceId):"
+        for (chatKey, records) in store.chatRecordsByKey where chatKey.hasPrefix(prefix) {
+            if let match = records.first(where: { $0.kind == "run" && $0.id == runId }),
+               (!(match.items ?? []).isEmpty || !(match.notifications ?? []).isEmpty) {
+                return match
+            }
+        }
+        return nil
+    }
+
+    static func extractAssistantReply(from record: ArchiveRecord) -> (text: String, citations: [Citation]?)? {
+        let items = record.items ?? []
+        let textItems = items.filter { $0.kind == "text" && $0.displayText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false }
+        guard !textItems.isEmpty else { return nil }
+        let finals = textItems.filter(\.isFinalPhase)
+        let chosen = finals.isEmpty ? [textItems.last!] : finals
+        let joined = chosen
+            .map { $0.displayText.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n\n")
+        guard !joined.isEmpty else { return nil }
+        let citations = chosen.flatMap { $0.citations ?? [] }
+        return (joined, citations.isEmpty ? nil : citations)
+    }
+}
+
+/// Bounded-height Markdown preview with soft bottom fade and inline expand/collapse toggle.
+private struct ExpandableDecisionMarkdownView: View {
+    let text: String
+    var citations: [Citation]? = nil
+    var collapsedHeight: CGFloat = 210
+    @State private var expanded = false
+    @State private var contentHeight: CGFloat = 0
+
+    private var likelyLong: Bool {
+        text.count > 280 || text.components(separatedBy: "\n").count > 7
+    }
+
+    private var needsClamp: Bool {
+        contentHeight > collapsedHeight + 12 || (contentHeight == 0 && likelyLong)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ZStack(alignment: .bottom) {
+                MarkdownContentView(
+                    text: text,
+                    foreground: LeverTheme.inkPrimary,
+                    citations: citations,
+                    enableTextMenu: true
+                )
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { measured in
+                    if measured > 0, abs(contentHeight - measured) > 1 {
+                        contentHeight = measured
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(maxHeight: (!expanded && needsClamp) ? collapsedHeight : nil, alignment: .top)
+                .clipped()
+
+                if !expanded && needsClamp {
+                    LinearGradient(
+                        colors: [LeverTheme.surfaceInset.opacity(0), LeverTheme.surfaceInset],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .frame(height: 36)
+                    .allowsHitTesting(false)
+                }
+            }
+
+            if needsClamp {
+                Button {
+                    Haptics.light()
+                    withAnimation(.spring(response: 0.26, dampingFraction: 0.88)) {
+                        expanded.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(expanded ? L("收起内容", "Show Less") : L("展开全文", "Show Full Content"))
+                            .font(.system(size: 12, weight: .semibold))
+                        Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 10, weight: .semibold))
+                    }
+                    .foregroundStyle(LeverTheme.inkSecondary)
+                    .padding(.top, 2)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+}
+
+// MARK: - Unified Pending Triage Sheet (Swipe + List/Batch Dual Mode)
 
 enum UnifiedPendingViewMode: String, CaseIterable, Identifiable {
     case swipe
@@ -351,14 +1216,15 @@ struct UnifiedPendingSheetView: View {
     @State private var viewMode: UnifiedPendingViewMode = .swipe
     @State private var activeFilter: UnifiedPendingTabFilter = .domain(.all)
     @State private var swipeIndex: Int = 0
-    @State private var dragOffset: CGSize = .zero
+    @State private var swipeAnimator = PendingSwipeCardAnimator()
+    @State private var runContextLoader = PendingRunContextLoader()
     @State private var isRefreshing: Bool = false
     @State private var submittingIds: Set<String> = []
     @State private var errorById: [String: String] = [:]
     @State private var armedDangerKey: String? = nil
     @State private var selectedIds: Set<String> = []
     @State private var expandedListRowId: String? = nil
-    @State private var expandedVerdictIds: Set<String> = []
+    @State private var expandedPayloadIds: Set<String> = []
     @State private var snoozeRequest: UnifiedSnoozeRequest? = nil
     @State private var dispatchWorkTask: BoardTask? = nil
     @State private var didInitFilter = false
@@ -367,7 +1233,7 @@ struct UnifiedPendingSheetView: View {
         store.hostDevices.count > 1
     }
 
-    private var snapshot: MasterAttentionSnapshot {
+    private func computeSnapshot() -> MasterAttentionSnapshot {
         MasterAttentionProjector.project(
             store: store,
             works: works,
@@ -384,101 +1250,98 @@ struct UnifiedPendingSheetView: View {
         }
     }
 
-    private var visiblePendingItems: [MasterAttentionItem] {
-        let list = snapshot.filtered(by: domainFilter)
+    private func visibleItems(in snap: MasterAttentionSnapshot) -> [MasterAttentionItem] {
+        let list = snap.filtered(by: domainFilter)
         if list.isEmpty && domainFilter != .all {
-            return snapshot.pending
+            return snap.pending
         }
         return list
-    }
-
-    private var visibleBlockers: [MasterAttentionItem] {
-        visiblePendingItems.filter(\.isBlocker)
-    }
-
-    private var visibleAsyncItems: [MasterAttentionItem] {
-        visiblePendingItems.filter { !$0.isBlocker }
-    }
-
-    private var visibleCleanableAsync: [MasterAttentionItem] {
-        visibleAsyncItems.filter(\.isBatchCleanable)
-    }
-
-    private var selectedCleanableItems: [MasterAttentionItem] {
-        visibleCleanableAsync.filter { selectedIds.contains($0.id) }
-    }
-
-    private var selectedHasTriageWork: Bool {
-        selectedCleanableItems.contains { item in
-            switch item.kind {
-            case .workTask(_, let reason, _, _, _):
-                return reason == .unconfirmed
-            case .automationRun(let deviceId, _, let run, _, _, _):
-                return works?.hasPendingRunWorkItems(deviceId, run) == true
-            default:
-                return false
-            }
-        }
-    }
-
-    private var safeSwipeIndex: Int {
-        guard !visiblePendingItems.isEmpty else { return 0 }
-        return min(max(swipeIndex, 0), visiblePendingItems.count - 1)
-    }
-
-    private var currentSwipeItem: MasterAttentionItem? {
-        guard !visiblePendingItems.isEmpty else { return nil }
-        return visiblePendingItems[safeSwipeIndex]
-    }
-
-    private var nextSwipeItem: MasterAttentionItem? {
-        guard visiblePendingItems.count > 1 else { return nil }
-        return visiblePendingItems[(safeSwipeIndex + 1) % visiblePendingItems.count]
     }
 
     private var motionAnimation: Animation {
         reduceMotion
             ? .easeOut(duration: 0.16)
-            : .spring(response: 0.30, dampingFraction: 0.86)
+            : .spring(response: 0.28, dampingFraction: 0.86)
     }
 
     var body: some View {
+        let snap = computeSnapshot()
+        let visible = visibleItems(in: snap)
+        let blockers = visible.filter(\.isBlocker)
+        let asyncItems = visible.filter { !$0.isBlocker }
+        let cleanableAsync = asyncItems.filter(\.isBatchCleanable)
+        let selectedCleanable = cleanableAsync.filter { selectedIds.contains($0.id) }
+        let safeIdx = visible.isEmpty ? 0 : min(max(swipeIndex, 0), visible.count - 1)
+        let activeItem = visible.isEmpty ? nil : visible[safeIdx]
+        let nextItem = visible.count > 1 ? visible[(safeIdx + 1) % visible.count] : nil
+
         NavigationStack {
             VStack(spacing: 0) {
-                sheetHeader
-                filterRail
+                sheetHeader(snapshot: snap, hasVisibleItems: !visible.isEmpty)
+                filterRail(snapshot: snap)
 
                 if activeFilter == .snoozed {
-                    snoozedListBody
-                } else if visiblePendingItems.isEmpty {
+                    snoozedListBody(snapshot: snap)
+                } else if visible.isEmpty {
                     inboxZeroBody
                 } else if viewMode == .swipe {
-                    swipeDeckBody
+                    swipeDeckBody(
+                        visibleItems: visible,
+                        cleanableAsync: cleanableAsync,
+                        safeIndex: safeIdx,
+                        activeItem: activeItem,
+                        nextItem: nextItem
+                    )
                 } else {
-                    batchListBody
+                    batchListBody(
+                        blockers: blockers,
+                        asyncItems: asyncItems,
+                        cleanableAsync: cleanableAsync,
+                        selectedCleanable: selectedCleanable
+                    )
                 }
             }
             .background(LeverTheme.canvas.ignoresSafeArea())
             .toolbar(.hidden, for: .navigationBar)
             .overlay(alignment: .bottom) {
-                if activeFilter != .snoozed && viewMode == .list && !selectedCleanableItems.isEmpty {
-                    batchSelectionDock
+                if activeFilter != .snoozed && viewMode == .list && !selectedCleanable.isEmpty {
+                    batchSelectionDock(selectedCleanable: selectedCleanable)
                 }
             }
         }
         .onAppear {
             if !didInitFilter {
                 didInitFilter = true
-                if initialFilter != .all && !snapshot.filtered(by: initialFilter).isEmpty {
+                if initialFilter != .all && !snap.filtered(by: initialFilter).isEmpty {
                     activeFilter = .domain(initialFilter)
                 }
-                if snapshot.totalCount >= 8 {
+                if snap.totalCount >= 8 {
                     viewMode = .list
                 }
             }
             triggerSilentRefresh()
         }
-        .onChange(of: snapshot.pending.map(\.id)) { _, newIds in
+        .onDisappear {
+            swipeAnimator.teardown()
+        }
+        .task(id: "\(activeItem?.id ?? "")|\(nextItem?.id ?? "")|\(viewMode.rawValue)") {
+            guard viewMode == .swipe else { return }
+            if let activeItem {
+                await prefetchDecisionContext(for: activeItem)
+            }
+            if let nextItem {
+                await prefetchDecisionContext(for: nextItem)
+            }
+        }
+        .task(id: expandedListRowId) {
+            guard let expandedId = expandedListRowId,
+                  let target = visible.first(where: { $0.id == expandedId }) else { return }
+            await prefetchDecisionContext(for: target)
+        }
+        .onChange(of: activeItem?.id) { _, _ in
+            swipeAnimator.resetImmediate()
+        }
+        .onChange(of: snap.pending.map(\.id)) { _, newIds in
             let valid = Set(newIds)
             selectedIds = selectedIds.intersection(valid)
             if let exp = expandedListRowId, !valid.contains(exp) {
@@ -486,13 +1349,14 @@ struct UnifiedPendingSheetView: View {
             }
             if newIds.isEmpty {
                 swipeIndex = 0
-                dragOffset = .zero
+                swipeAnimator.resetImmediate()
             } else {
-                if case .domain(let f) = activeFilter, f != .all, snapshot.filtered(by: f).isEmpty {
+                if case .domain(let f) = activeFilter, f != .all, snap.filtered(by: f).isEmpty {
                     activeFilter = .domain(.all)
                 }
-                if swipeIndex >= visiblePendingItems.count {
-                    swipeIndex = max(0, visiblePendingItems.count - 1)
+                let nextVisibleCount = visibleItems(in: snap).count
+                if swipeIndex >= nextVisibleCount {
+                    swipeIndex = max(0, nextVisibleCount - 1)
                 }
             }
         }
@@ -525,7 +1389,7 @@ struct UnifiedPendingSheetView: View {
 
     // MARK: - Header & Mode Switcher
 
-    private var sheetHeader: some View {
+    private func sheetHeader(snapshot: MasterAttentionSnapshot, hasVisibleItems: Bool) -> some View {
         HStack(spacing: 10) {
             HStack(spacing: 7) {
                 Text(L("待处理", "Pending"))
@@ -553,27 +1417,41 @@ struct UnifiedPendingSheetView: View {
 
             Spacer(minLength: 4)
 
-            if activeFilter != .snoozed && !visiblePendingItems.isEmpty {
-                HStack(spacing: 2) {
-                    modeToggleButton(.swipe, icon: "rectangle.stack", title: L("滑卡", "Swipe"))
-                    modeToggleButton(.list, icon: "checklist", title: L("列表", "List"))
-                }
-                .padding(2.5)
-                .background(LeverTheme.surfaceInset, in: Capsule())
-            }
+            LiquidGlassGroup(spacing: 8) {
+                HStack(spacing: 8) {
+                    if activeFilter != .snoozed && hasVisibleItems {
+                        modeSwitcherPill
+                    }
 
-            LiquidGlassIconButton(
-                systemImage: "xmark",
-                accessibilityLabel: L("关闭待处理", "Close Pending"),
-                size: 32,
-                iconSize: 13
-            ) {
-                dismiss()
+                    LiquidGlassIconButton(
+                        systemImage: "xmark",
+                        accessibilityLabel: L("关闭待处理", "Close Pending"),
+                        size: 32,
+                        iconSize: 13
+                    ) {
+                        dismiss()
+                    }
+                }
             }
         }
         .padding(.horizontal, 16)
         .padding(.top, 16)
         .padding(.bottom, 10)
+    }
+
+    @ViewBuilder
+    private var modeSwitcherPill: some View {
+        let pills = HStack(spacing: 2) {
+            modeToggleButton(.swipe, icon: "rectangle.stack", title: L("滑卡", "Swipe"))
+            modeToggleButton(.list, icon: "checklist", title: L("列表", "List"))
+        }
+        .padding(2.5)
+
+        if #available(iOS 26.0, *) {
+            pills.glassEffect(.regular, in: Capsule())
+        } else {
+            pills.background(LeverTheme.surfaceInset, in: Capsule())
+        }
     }
 
     private func modeToggleButton(_ mode: UnifiedPendingViewMode, icon: String, title: String) -> some View {
@@ -582,7 +1460,7 @@ struct UnifiedPendingSheetView: View {
             Haptics.light()
             withAnimation(motionAnimation) {
                 viewMode = mode
-                dragOffset = .zero
+                swipeAnimator.resetImmediate()
                 if mode == .swipe {
                     selectedIds.removeAll()
                 }
@@ -597,15 +1475,15 @@ struct UnifiedPendingSheetView: View {
             .foregroundStyle(active ? LeverTheme.inkPrimary : LeverTheme.inkSecondary)
             .padding(.horizontal, 10)
             .frame(height: 27)
-            .background(active ? LeverTheme.surface : Color.clear, in: Capsule())
-            .shadow(color: active ? Color.black.opacity(0.06) : .clear, radius: 3, x: 0, y: 1)
+            .background(active ? LeverTheme.segmentedThumb : Color.clear, in: Capsule())
+            .shadow(color: active ? Color.black.opacity(0.08) : .clear, radius: 3, x: 0, y: 1)
         }
         .buttonStyle(.plain)
     }
 
     // MARK: - Domain Filter Rail
 
-    private var filterRail: some View {
+    private func filterRail(snapshot: MasterAttentionSnapshot) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 7) {
                 filterPill(
@@ -659,7 +1537,7 @@ struct UnifiedPendingSheetView: View {
             withAnimation(motionAnimation) {
                 activeFilter = target
                 swipeIndex = 0
-                dragOffset = .zero
+                swipeAnimator.resetImmediate()
                 selectedIds.removeAll()
             }
         } label: {
@@ -701,94 +1579,123 @@ struct UnifiedPendingSheetView: View {
         .buttonStyle(.plain)
     }
 
-    // MARK: - Mode 1: Swipe Card Deck
+    // MARK: - Mode 1: 120Hz Swipe Card Deck
 
-    private var swipeDeckBody: some View {
+    private func swipeDeckBody(
+        visibleItems: [MasterAttentionItem],
+        cleanableAsync: [MasterAttentionItem],
+        safeIndex: Int,
+        activeItem: MasterAttentionItem?,
+        nextItem: MasterAttentionItem?
+    ) -> some View {
         VStack(spacing: 0) {
-            if visibleCleanableAsync.count >= 2 {
-                HStack(spacing: 8) {
-                    Text(L("右滑允许/已阅 · 左滑延后至明早", "Swipe right to approve/clear · left to snooze"))
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(LeverTheme.inkTertiary)
-                        .lineLimit(1)
-
-                    Spacer(minLength: 4)
-
-                    Button {
-                        batchClear(visibleCleanableAsync, acceptTriage: false)
-                    } label: {
-                        Text(L("一键清非阻塞 \(visibleCleanableAsync.count)", "Clear \(visibleCleanableAsync.count)"))
-                            .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
-                            .foregroundStyle(LeverTheme.inkPrimary)
-                            .padding(.horizontal, 10)
-                            .frame(height: 26)
-                            .background(LeverTheme.surface, in: Capsule())
-                            .overlay(Capsule().strokeBorder(LeverTheme.hairlineStrong, lineWidth: 0.6))
-                    }
-                    .buttonStyle(.plain)
-                }
-                .padding(.horizontal, 16)
-                .padding(.bottom, 8)
-            } else {
-                Text(L("右滑允许或标为已阅 · 左滑延后至明早 · 点下方按钮也可操作", "Swipe right to approve/clear · left to snooze · or use buttons below"))
+            HStack(spacing: 8) {
+                Text(L("右滑通过/已阅 · 左滑延后至明早", "Swipe right to confirm/read · left to snooze"))
                     .font(.system(size: 11.5))
                     .foregroundStyle(LeverTheme.inkTertiary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 8)
+                    .lineLimit(1)
+
+                Spacer(minLength: 4)
+
+                if cleanableAsync.count >= 2 {
+                    LiquidGlassCapsuleButton(
+                        title: L("一键清非阻塞 \(cleanableAsync.count)", "Clear \(cleanableAsync.count)"),
+                        size: .xs
+                    ) {
+                        batchClear(cleanableAsync, acceptTriage: false)
+                    }
+                }
             }
+            .padding(.horizontal, 16)
+            .padding(.bottom, 10)
 
             ScrollView {
                 VStack(spacing: 14) {
-                    ZStack(alignment: .top) {
-                        if visiblePendingItems.count >= 3 {
-                            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                                .fill(LeverTheme.surfaceElevated)
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 20, style: .continuous)
-                                        .strokeBorder(LeverTheme.hairline, lineWidth: 0.75)
-                                )
-                                .frame(height: 54)
-                                .padding(.horizontal, 26)
-                                .offset(y: 0)
-                        }
-
-                        if let next = nextSwipeItem {
-                            HStack(spacing: 6) {
-                                itemAvatar(next, size: 18)
-                                Text(next.title)
-                                    .font(.system(size: 12, weight: .medium))
-                                    .foregroundStyle(LeverTheme.inkSecondary)
-                                    .lineLimit(1)
-                                Spacer(minLength: 4)
-                                Text(L("下一项", "Next"))
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(LeverTheme.inkTertiary)
+                    if let active = activeItem {
+                        let canSwipeRight = canTriggerSwipeRight(for: active)
+                        let canSwipeLeft = !active.isBlocker && active.canControl
+                        let rightLabel = swipeRightLabel(for: active)
+                        let rightIcon = swipeRightIcon(for: active)
+                        let rightThreshold: CGFloat = active.isBlocker ? 112 : 88
+                        let _ = swipeAnimator.syncConfiguration(
+                            itemId: active.id,
+                            canSwipeRight: canSwipeRight,
+                            canSwipeLeft: canSwipeLeft,
+                            rightThreshold: rightThreshold,
+                            leftThreshold: 88,
+                            onCommitRight: {
+                                triggerSwipeRightAction(active)
+                            },
+                            onCommitLeft: {
+                                let until = MasterDateFormat.tomorrowMorning()
+                                applySnooze([active], untilMs: Int64(until.timeIntervalSince1970 * 1000))
                             }
-                            .padding(.horizontal, 14)
-                            .padding(.top, 9)
-                            .padding(.bottom, 22)
-                            .frame(maxWidth: .infinity)
-                            .background(LeverTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 20, style: .continuous)
-                                    .strokeBorder(LeverTheme.hairlineStrong, lineWidth: 0.75)
-                            )
-                            .padding(.horizontal, 14)
-                            .offset(y: visiblePendingItems.count >= 3 ? 8 : 0)
-                        }
+                        )
 
-                        if let active = currentSwipeItem {
-                            swipeableCard(active)
-                                .id(active.id)
-                                .padding(.top, visiblePendingItems.count >= 3 ? 40 : (visiblePendingItems.count == 2 ? 32 : 0))
-                        }
+                        // Stationary deck stage: back cards sit cleanly aligned to the card slot's frame,
+                        // peeking smoothly at the bottom edge and rising to scale 1.0 as the front card glides away.
+                        pendingCardContent(active)
+                            .overlay {
+                                PendingSwipeActionVeil(
+                                    animator: swipeAnimator,
+                                    itemId: active.id,
+                                    canSwipeRight: canSwipeRight,
+                                    canSwipeLeft: canSwipeLeft,
+                                    rightLabel: rightLabel,
+                                    rightIcon: rightIcon,
+                                    leftDisabledLabel: active.isBlocker
+                                        ? L("审批不可延后", "Cannot snooze")
+                                        : L("当前离线只读", "Offline read-only"),
+                                    rightDisabledLabel: active.canControl
+                                        ? L("需在卡片内选择", "Choose on card")
+                                        : L("当前离线只读", "Offline read-only")
+                                )
+                            }
+                            .modifier(PendingSwipeTransformModifier(animator: swipeAnimator, itemId: active.id, reduceMotion: reduceMotion))
+                            .background {
+                                if visibleItems.count >= 3 {
+                                    RoundedRectangle(cornerRadius: 20, style: .continuous)
+                                        .fill(LeverTheme.surfaceElevated)
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                                                .strokeBorder(LeverTheme.hairline, lineWidth: 0.75)
+                                        )
+                                        .modifier(PendingBackCardTransformModifier(
+                                            animator: swipeAnimator,
+                                            frontItemId: active.id,
+                                            baseScale: 0.90,
+                                            targetScale: 0.95,
+                                            baseOffsetY: 16,
+                                            targetOffsetY: 9,
+                                            baseOpacity: 0.48,
+                                            targetOpacity: 0.78
+                                        ))
+                                        .allowsHitTesting(false)
+                                }
+
+                                if let next = nextItem {
+                                    backCardPreview(next)
+                                        .modifier(PendingBackCardTransformModifier(
+                                            animator: swipeAnimator,
+                                            frontItemId: active.id,
+                                            baseScale: 0.95,
+                                            targetScale: 1.0,
+                                            baseOffsetY: 9,
+                                            targetOffsetY: 0,
+                                            baseOpacity: 0.72,
+                                            targetOpacity: 1.0
+                                        ))
+                                        .allowsHitTesting(false)
+                                }
+                            }
+                            .background(PendingSwipePanHost(animator: swipeAnimator))
+                            .padding(.bottom, visibleItems.count >= 3 ? 18 : (visibleItems.count == 2 ? 10 : 0))
+                            .padding(.horizontal, 16)
+                            .padding(.top, 2)
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.top, 4)
 
-                    if visiblePendingItems.count > 1 {
-                        swipeDeckStepper
+                    if visibleItems.count > 1 {
+                        swipeDeckStepper(count: visibleItems.count, safeIndex: safeIndex)
                             .padding(.horizontal, 16)
                     }
                 }
@@ -798,218 +1705,178 @@ struct UnifiedPendingSheetView: View {
         }
     }
 
-    private func swipeableCard(_ item: MasterAttentionItem) -> some View {
-        let rightProgress = min(1, max(0, (dragOffset.width - 24) / 76))
-        let leftProgress = min(1, max(0, (-dragOffset.width - 24) / 76))
-        let rightLabel = swipeRightLabel(for: item)
-        let canSwipeRight = canTriggerSwipeRight(for: item)
-        let canSwipeLeft = !item.isBlocker && item.canControl
+    /// Clean, opaque full-height preview of the next card sitting behind the front card.
+    /// Completely hidden behind the front card at rest except its rounded bottom edge;
+    /// cleanly revealed without overlapping text as the front card glides aside.
+    private func backCardPreview(_ item: MasterAttentionItem) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 9) {
+                itemAvatar(item, size: 28)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(item.agentName)
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(LeverTheme.inkPrimary)
+                            .lineLimit(1)
+                        badgeCapsule(item.badge, tone: item.badgeTone)
+                    }
+                    if !item.timeText.isEmpty {
+                        Text(item.timeText)
+                            .font(.system(size: 11).monospacedDigit())
+                            .foregroundStyle(LeverTheme.inkTertiary)
+                    }
+                }
+                Spacer(minLength: 4)
+            }
 
-        return pendingCardContent(item)
-            .overlay(alignment: .topLeading) {
-                if rightProgress > 0.05 && canSwipeRight {
-                    Text(rightLabel)
-                        .font(.system(size: 13, weight: .bold))
-                        .foregroundStyle(LeverTheme.runningEmerald)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 5)
-                        .background(LeverTheme.runningEmeraldSoft, in: Capsule())
-                        .overlay(Capsule().strokeBorder(LeverTheme.runningEmerald.opacity(0.6), lineWidth: 1))
-                        .padding(14)
-                        .opacity(rightProgress)
-                        .allowsHitTesting(false)
-                }
+            Text(item.title)
+                .font(.system(size: 15.5, weight: .semibold))
+                .foregroundStyle(LeverTheme.inkPrimary)
+                .lineLimit(2)
+
+            if !item.subtitle.isEmpty {
+                Text(item.subtitle)
+                    .font(.system(size: 13))
+                    .foregroundStyle(LeverTheme.inkSecondary)
+                    .lineLimit(3)
             }
-            .overlay(alignment: .topTrailing) {
-                if leftProgress > 0.05 {
-                    Text(canSwipeLeft ? L("延后至明早", "Snooze") : L("审批不可延后", "Cannot snooze"))
-                        .font(.system(size: 13, weight: .bold))
-                        .foregroundStyle(LeverTheme.approvalAmber)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 5)
-                        .background(LeverTheme.approvalAmberSoft, in: Capsule())
-                        .overlay(Capsule().strokeBorder(LeverTheme.approvalAmber.opacity(0.6), lineWidth: 1))
-                        .padding(14)
-                        .opacity(leftProgress)
-                        .allowsHitTesting(false)
-                }
+
+            Spacer(minLength: 0)
+        }
+        .padding(.leading, item.isBlocker ? 16 : 14)
+        .padding(.trailing, 14)
+        .padding(.vertical, 14)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(LeverTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(alignment: .leading) {
+            if item.isBlocker {
+                RoundedRectangle(cornerRadius: 2, style: .continuous)
+                    .fill(LeverTheme.approvalAmber.opacity(0.75))
+                    .frame(width: 3.5)
+                    .padding(.vertical, 14)
             }
-            .offset(x: dragOffset.width, y: dragOffset.height * 0.12)
-            .rotationEffect(.degrees(Double(dragOffset.width) * 0.03))
-            .gesture(
-                DragGesture(minimumDistance: 16)
-                    .onChanged { value in
-                        guard abs(value.translation.width) > abs(value.translation.height) * 0.85 else { return }
-                        if value.translation.width < 0 && !canSwipeLeft {
-                            dragOffset = CGSize(width: value.translation.width * 0.35, height: 0)
-                        } else if value.translation.width > 0 && !canSwipeRight {
-                            dragOffset = CGSize(width: value.translation.width * 0.35, height: 0)
-                        } else {
-                            dragOffset = value.translation
-                        }
-                    }
-                    .onEnded { value in
-                        let rightThreshold: CGFloat = item.isBlocker ? 128 : 96
-                        if value.translation.width > rightThreshold && canSwipeRight {
-                            withAnimation(.easeOut(duration: 0.18)) {
-                                dragOffset = CGSize(width: 420, height: 0)
-                            }
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
-                                dragOffset = .zero
-                                triggerSwipeRightAction(item)
-                            }
-                        } else if value.translation.width < -96 && canSwipeLeft {
-                            withAnimation(.easeOut(duration: 0.18)) {
-                                dragOffset = CGSize(width: -420, height: 0)
-                            }
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
-                                dragOffset = .zero
-                                let until = MasterDateFormat.tomorrowMorning()
-                                applySnooze([item], untilMs: Int64(until.timeIntervalSince1970 * 1000))
-                            }
-                        } else {
-                            withAnimation(.spring(response: 0.28, dampingFraction: 0.78)) {
-                                dragOffset = .zero
-                            }
-                        }
-                    }
-            )
+        }
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(item.isBlocker ? LeverTheme.approvalAmber.opacity(0.28) : LeverTheme.hairlineStrong, lineWidth: 0.75)
+        )
     }
 
-    private var swipeDeckStepper: some View {
+    private func swipeDeckStepper(count: Int, safeIndex: Int) -> some View {
         HStack(spacing: 10) {
-            LiquidGlassIconButton(
-                systemImage: "chevron.left",
-                accessibilityLabel: L("上一项", "Previous"),
-                size: 34,
-                iconSize: 13
-            ) {
-                withAnimation(motionAnimation) {
-                    dragOffset = .zero
-                    swipeIndex = (safeSwipeIndex - 1 + visiblePendingItems.count) % visiblePendingItems.count
-                }
-            }
+            LiquidGlassGroup(spacing: 8) {
+                HStack(spacing: 8) {
+                    LiquidGlassIconButton(
+                        systemImage: "chevron.left",
+                        accessibilityLabel: L("上一项", "Previous"),
+                        size: 34,
+                        iconSize: 13
+                    ) {
+                        swipeAnimator.resetImmediate()
+                        withAnimation(motionAnimation) {
+                            swipeIndex = (safeIndex - 1 + count) % count
+                        }
+                    }
 
-            Text("\(safeSwipeIndex + 1) / \(visiblePendingItems.count)")
-                .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
-                .foregroundStyle(LeverTheme.inkSecondary)
-                .padding(.horizontal, 12)
-                .frame(height: 32)
-                .background(LeverTheme.surface, in: Capsule())
-                .overlay(Capsule().strokeBorder(LeverTheme.hairline, lineWidth: 0.6))
+                    Text("\(safeIndex + 1) / \(count)")
+                        .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(LeverTheme.inkSecondary)
+                        .padding(.horizontal, 12)
+                        .frame(height: 32)
+                        .background(LeverTheme.surface, in: Capsule())
+                        .overlay(Capsule().strokeBorder(LeverTheme.hairline, lineWidth: 0.6))
 
-            LiquidGlassIconButton(
-                systemImage: "chevron.right",
-                accessibilityLabel: L("下一项", "Next"),
-                size: 34,
-                iconSize: 13
-            ) {
-                withAnimation(motionAnimation) {
-                    dragOffset = .zero
-                    swipeIndex = (safeSwipeIndex + 1) % visiblePendingItems.count
+                    LiquidGlassIconButton(
+                        systemImage: "chevron.right",
+                        accessibilityLabel: L("下一项", "Next"),
+                        size: 34,
+                        iconSize: 13
+                    ) {
+                        swipeAnimator.resetImmediate()
+                        withAnimation(motionAnimation) {
+                            swipeIndex = (safeIndex + 1) % count
+                        }
+                    }
                 }
             }
 
             Spacer(minLength: 4)
 
-            Button {
-                Haptics.light()
+            LiquidGlassCapsuleButton(title: L("跳过看下一张", "Skip"), size: .sm) {
+                swipeAnimator.resetImmediate()
                 withAnimation(motionAnimation) {
-                    dragOffset = .zero
-                    swipeIndex = (safeSwipeIndex + 1) % visiblePendingItems.count
+                    swipeIndex = (safeIndex + 1) % count
                 }
-            } label: {
-                Text(L("跳过看下一张", "Skip"))
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(LeverTheme.inkSecondary)
-                    .padding(.horizontal, 12)
-                    .frame(height: 32)
-                    .background(LeverTheme.surface, in: Capsule())
-                    .overlay(Capsule().strokeBorder(LeverTheme.hairline, lineWidth: 0.6))
             }
-            .buttonStyle(.plain)
         }
     }
 
     // MARK: - Mode 2: List & Batch Triage
 
-    private var batchListBody: some View {
-        let allSelected = !visibleCleanableAsync.isEmpty && selectedCleanableItems.count == visibleCleanableAsync.count
+    private func batchListBody(
+        blockers: [MasterAttentionItem],
+        asyncItems: [MasterAttentionItem],
+        cleanableAsync: [MasterAttentionItem],
+        selectedCleanable: [MasterAttentionItem]
+    ) -> some View {
+        let allSelected = !cleanableAsync.isEmpty && selectedCleanable.count == cleanableAsync.count
         return ScrollView {
             LazyVStack(alignment: .leading, spacing: 12) {
-                if !visibleCleanableAsync.isEmpty {
+                if !cleanableAsync.isEmpty {
                     HStack(spacing: 8) {
-                        Button {
-                            Haptics.light()
+                        LiquidGlassCapsuleButton(
+                            title: allSelected ? L("取消全选", "Deselect") : L("全选可清项", "Select All"),
+                            systemImage: allSelected ? "checkmark.circle.fill" : "circle",
+                            size: .xs
+                        ) {
                             withAnimation(motionAnimation) {
                                 if allSelected {
                                     selectedIds.removeAll()
                                 } else {
-                                    selectedIds = Set(visibleCleanableAsync.map(\.id))
+                                    selectedIds = Set(cleanableAsync.map(\.id))
                                 }
                             }
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: allSelected ? "checkmark.circle.fill" : "circle")
-                                    .font(.system(size: 14, weight: .medium))
-                                Text(allSelected ? L("取消全选", "Deselect") : L("全选可清项", "Select All"))
-                                    .font(.system(size: 12.5, weight: .medium))
-                            }
-                            .foregroundStyle(LeverTheme.inkPrimary)
-                            .padding(.horizontal, 11)
-                            .frame(height: 30)
-                            .background(LeverTheme.surface, in: Capsule())
-                            .overlay(Capsule().strokeBorder(LeverTheme.hairlineStrong, lineWidth: 0.6))
                         }
-                        .buttonStyle(.plain)
 
                         Spacer(minLength: 4)
 
-                        Button {
-                            batchClear(visibleCleanableAsync, acceptTriage: false)
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "sparkles")
-                                    .font(.system(size: 11, weight: .semibold))
-                                Text(L("一键清非阻塞 (\(visibleCleanableAsync.count))", "Clear Async (\(visibleCleanableAsync.count))"))
-                                    .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
-                            }
-                            .foregroundStyle(LeverTheme.surface)
-                            .padding(.horizontal, 12)
-                            .frame(height: 30)
-                            .background(LeverTheme.inkPrimary, in: Capsule())
+                        LiquidGlassProminentButton(
+                            title: L("一键清非阻塞 (\(cleanableAsync.count))", "Clear Async (\(cleanableAsync.count))"),
+                            systemImage: "sparkles",
+                            size: .xs
+                        ) {
+                            batchClear(cleanableAsync, acceptTriage: false)
                         }
-                        .buttonStyle(.plain)
                     }
                     .padding(.horizontal, 16)
                 }
 
-                if !visibleBlockers.isEmpty {
+                if !blockers.isEmpty {
                     sectionHeader(
                         title: L("阻塞审批（逐条确认）", "Blockers (Confirm Individually)"),
-                        count: visibleBlockers.count,
+                        count: blockers.count,
                         amber: true
                     )
-                    ForEach(visibleBlockers) { item in
+                    ForEach(blockers) { item in
                         pendingCardContent(item)
                             .padding(.horizontal, 16)
                     }
                 }
 
-                if !visibleAsyncItems.isEmpty {
+                if !asyncItems.isEmpty {
                     sectionHeader(
                         title: L("自动化与工作（支持多选批量处理）", "Automations & Works (Batch Cleanable)"),
-                        count: visibleAsyncItems.count,
+                        count: asyncItems.count,
                         amber: false
                     )
-                    ForEach(visibleAsyncItems) { item in
+                    ForEach(asyncItems) { item in
                         compactBatchRow(item)
                             .padding(.horizontal, 16)
                     }
                 }
             }
             .padding(.top, 4)
-            .padding(.bottom, selectedCleanableItems.isEmpty ? 28 : 96)
+            .padding(.bottom, selectedCleanable.isEmpty ? 28 : 96)
         }
         .refreshable {
             await performRefresh()
@@ -1090,6 +1957,12 @@ struct UnifiedPendingSheetView: View {
                                         .lineLimit(1)
                                 }
                             }
+                            if !isExpanded, let preview = compactRowPreviewText(item), !preview.isEmpty {
+                                Text(preview)
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(LeverTheme.inkSecondary)
+                                    .lineLimit(1)
+                            }
                         }
                     }
                     .contentShape(Rectangle())
@@ -1114,13 +1987,7 @@ struct UnifiedPendingSheetView: View {
 
             if isExpanded {
                 Divider().overlay(LeverTheme.hairline)
-                VStack(alignment: .leading, spacing: 10) {
-                    if !item.subtitle.isEmpty {
-                        Text(item.subtitle)
-                            .font(.system(size: 13))
-                            .foregroundStyle(LeverTheme.inkSecondary)
-                            .lineLimit(4)
-                    }
+                VStack(alignment: .leading, spacing: 11) {
                     itemActionBody(item)
                     cardUtilityFooter(item)
                 }
@@ -1134,40 +2001,76 @@ struct UnifiedPendingSheetView: View {
         )
     }
 
-    private var batchSelectionDock: some View {
-        HStack(spacing: 8) {
-            Text(L("已选 \(selectedCleanableItems.count)", "\(selectedCleanableItems.count) selected"))
+    private func compactRowPreviewText(_ item: MasterAttentionItem) -> String? {
+        switch item.kind {
+        case .automationRun(_, _, let run, _, _, _):
+            if let firstFinding = run.reportItems?.first, !firstFinding.isEmpty {
+                return firstFinding
+            }
+            return item.subtitle
+        default:
+            return item.subtitle
+        }
+    }
+
+    private func batchSelectionDock(selectedCleanable: [MasterAttentionItem]) -> some View {
+        let hasTriageWork = selectedCleanable.contains { item in
+            switch item.kind {
+            case .workTask(_, let reason, _, _, _):
+                return reason == .unconfirmed
+            case .automationRun(let deviceId, _, let run, _, _, _):
+                return item.allAutomationRuns(primary: run).contains { works?.hasPendingRunWorkItems(deviceId, $0) == true }
+            default:
+                return false
+            }
+        }
+
+        let bar = HStack(spacing: 8) {
+            Text(L("已选 \(selectedCleanable.count)", "\(selectedCleanable.count) selected"))
                 .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
                 .foregroundStyle(LeverTheme.inkPrimary)
 
             Spacer(minLength: 4)
 
-            if selectedHasTriageWork {
-                LiquidGlassProminentButton(title: L("采纳", "Accept"), systemImage: "checkmark", size: .xs) {
-                    batchClear(selectedCleanableItems, acceptTriage: true)
+            LiquidGlassGroup(spacing: 6) {
+                HStack(spacing: 6) {
+                    if hasTriageWork {
+                        LiquidGlassProminentButton(title: L("采纳", "Accept"), systemImage: "checkmark", size: .xs) {
+                            batchClear(selectedCleanable, acceptTriage: true)
+                        }
+                    }
+
+                    LiquidGlassCapsuleButton(title: L("延后", "Snooze"), systemImage: "alarm", size: .xs) {
+                        snoozeRequest = UnifiedSnoozeRequest(
+                            title: L("批量延后 \(selectedCleanable.count) 项", "Snooze \(selectedCleanable.count) Items"),
+                            currentSnoozedUntil: nil,
+                            items: selectedCleanable,
+                            snoozedEntry: nil,
+                            onApplied: { selectedIds.removeAll() }
+                        )
+                    }
+
+                    LiquidGlassCapsuleButton(title: L("标为已处理", "Clear"), systemImage: "tray.and.arrow.down", size: .xs) {
+                        batchClear(selectedCleanable, acceptTriage: false)
+                    }
                 }
-            }
-
-            LiquidGlassCapsuleButton(title: L("延后", "Snooze"), systemImage: "alarm", size: .xs) {
-                let targets = selectedCleanableItems
-                snoozeRequest = UnifiedSnoozeRequest(
-                    title: L("批量延后 \(targets.count) 项", "Snooze \(targets.count) Items"),
-                    currentSnoozedUntil: nil,
-                    items: targets,
-                    snoozedEntry: nil,
-                    onApplied: { selectedIds.removeAll() }
-                )
-            }
-
-            LiquidGlassCapsuleButton(title: L("标为已处理", "Clear"), systemImage: "tray.and.arrow.down", size: .xs) {
-                batchClear(selectedCleanableItems, acceptTriage: false)
             }
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(LeverTheme.surfaceElevated.opacity(0.97), in: Capsule())
-        .overlay(Capsule().strokeBorder(LeverTheme.hairlineStrong, lineWidth: 0.75))
-        .shadow(color: Color.black.opacity(0.18), radius: 14, x: 0, y: 6)
+        .padding(.vertical, 9)
+
+        return Group {
+            if #available(iOS 26.0, *) {
+                bar
+                    .glassEffect(.regular.interactive(), in: Capsule())
+                    .shadow(color: Color.black.opacity(0.14), radius: 14, x: 0, y: 6)
+            } else {
+                bar
+                    .background(LeverTheme.surfaceElevated.opacity(0.97), in: Capsule())
+                    .overlay(Capsule().strokeBorder(LeverTheme.hairlineStrong, lineWidth: 0.75))
+                    .shadow(color: Color.black.opacity(0.18), radius: 14, x: 0, y: 6)
+            }
+        }
         .padding(.horizontal, 16)
         .padding(.bottom, 14)
         .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -1175,7 +2078,7 @@ struct UnifiedPendingSheetView: View {
 
     // MARK: - Snoozed View
 
-    private var snoozedListBody: some View {
+    private func snoozedListBody(snapshot: MasterAttentionSnapshot) -> some View {
         ScrollView {
             LazyVStack(spacing: 10) {
                 if snapshot.snoozed.isEmpty {
@@ -1210,24 +2113,32 @@ struct UnifiedPendingSheetView: View {
                                     .lineLimit(2)
                             }
                             Spacer(minLength: 6)
-                            HStack(spacing: 6) {
-                                LiquidGlassCapsuleButton(title: L("调时", "Time"), size: .xs) {
-                                    let currentTs: Int64? = {
-                                        switch entry.source {
-                                        case .automationRun(_, let run, _): return run.snoozedUntil
-                                        case .workTask(let task): return task.taskSnoozedUntil
-                                        }
-                                    }()
-                                    snoozeRequest = UnifiedSnoozeRequest(
-                                        title: L("调整延后时间", "Adjust Snooze"),
-                                        currentSnoozedUntil: currentTs,
-                                        items: [],
-                                        snoozedEntry: entry,
-                                        onApplied: nil
-                                    )
-                                }
-                                LiquidGlassProminentButton(title: L("唤回", "Wake"), systemImage: "bell", size: .xs) {
-                                    unsnoozeEntry(entry)
+                            LiquidGlassGroup(spacing: 6) {
+                                HStack(spacing: 6) {
+                                    LiquidGlassCapsuleButton(title: L("调时", "Time"), size: .xs) {
+                                        let currentTs: Int64? = {
+                                            switch entry.source {
+                                            case .automationRun(let deviceId, let run, _):
+                                                if let serverTs = run.snoozedUntil, serverTs > 0 { return serverTs }
+                                                if let local = store.masterSnoozedAutomations["\(deviceId):\(run.id)"] {
+                                                    return Int64(local.timeIntervalSince1970 * 1000)
+                                                }
+                                                return nil
+                                            case .workTask(let task):
+                                                return task.taskSnoozedUntil
+                                            }
+                                        }()
+                                        snoozeRequest = UnifiedSnoozeRequest(
+                                            title: L("调整延后时间", "Adjust Snooze"),
+                                            currentSnoozedUntil: currentTs,
+                                            items: [],
+                                            snoozedEntry: entry,
+                                            onApplied: nil
+                                        )
+                                    }
+                                    LiquidGlassProminentButton(title: L("唤回", "Wake"), systemImage: "bell", size: .xs) {
+                                        unsnoozeEntry(entry)
+                                    }
                                 }
                             }
                         }
@@ -1265,20 +2176,22 @@ struct UnifiedPendingSheetView: View {
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 28)
 
-            HStack(spacing: 10) {
-                LiquidGlassProminentButton(title: L("完成", "Done"), size: .sm) {
-                    dismiss()
-                }
-                if let master = MasterAgentIdentity.findMasterRow(in: store.cachedFeedRows) {
-                    LiquidGlassCapsuleButton(title: L("和 Lever 对话", "Chat with Lever"), systemImage: "message", size: .sm) {
+            LiquidGlassGroup(spacing: 10) {
+                HStack(spacing: 10) {
+                    LiquidGlassProminentButton(title: L("完成", "Done"), size: .sm) {
                         dismiss()
-                        onOpenChat(ChatRoute(
-                            deviceId: master.device.id,
-                            agentId: master.agentId,
-                            chatId: master.latestChat?.id,
-                            isPrivate: master.isPrivate,
-                            initialTopicId: nil
-                        ))
+                    }
+                    if let master = MasterAgentIdentity.findMasterRow(in: store.cachedFeedRows) {
+                        LiquidGlassCapsuleButton(title: L("和 Lever 对话", "Chat with Lever"), systemImage: "message", size: .sm) {
+                            dismiss()
+                            onOpenChat(ChatRoute(
+                                deviceId: master.device.id,
+                                agentId: master.agentId,
+                                chatId: master.latestChat?.id,
+                                isPrivate: master.isPrivate,
+                                initialTopicId: nil
+                            ))
+                        }
                     }
                 }
             }
@@ -1288,7 +2201,7 @@ struct UnifiedPendingSheetView: View {
         .frame(maxWidth: .infinity)
     }
 
-    // MARK: - Unified Card Presentation
+    // MARK: - Unified Decision Card
 
     private func pendingCardContent(_ item: MasterAttentionItem) -> some View {
         VStack(alignment: .leading, spacing: 11) {
@@ -1344,10 +2257,6 @@ struct UnifiedPendingSheetView: View {
 
             itemActionBody(item)
 
-            if expandedVerdictIds.contains(item.id) {
-                quickVerdictBox(item)
-            }
-
             cardUtilityFooter(item)
         }
         .padding(.leading, item.isBlocker ? 16 : 14)
@@ -1375,78 +2284,121 @@ struct UnifiedPendingSheetView: View {
         let disabled = !item.canControl || submittingIds.contains(item.id)
         switch item.kind {
         case .request(let reqItem):
-            RequestActionCard(
-                request: reqItem.request,
-                disabled: disabled,
-                sourceLabel: reqItem.isQuestion ? L("待回答", "Question") : L("待审批", "Approval"),
-                onSubmit: { answer, allowRun in
-                    submitRequestDecision(item: item, reqItem: reqItem, answer: answer, allowRun: allowRun)
-                },
-                onCancelTimeout: {
-                    Task {
-                        try? await store.cancelRequestTimeout(
+            VStack(alignment: .leading, spacing: 8) {
+                if let topicTitle = reqItem.topicTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !topicTitle.isEmpty {
+                    metaChip(icon: "bubble.left.and.text.bubble.right", text: topicTitle)
+                }
+                RequestActionCard(
+                    request: reqItem.request,
+                    disabled: disabled,
+                    sourceLabel: reqItem.isQuestion ? L("待回答", "Question") : L("待审批", "Approval"),
+                    onSubmit: { answer, allowRun in
+                        submitRequestDecision(item: item, reqItem: reqItem, answer: answer, allowRun: allowRun)
+                    },
+                    onCancelTimeout: {
+                        Task {
+                            try? await store.cancelRequestTimeout(
+                                deviceId: reqItem.deviceId,
+                                chatId: reqItem.chatId,
+                                isPrivate: reqItem.isPrivate,
+                                requestId: reqItem.request.id
+                            )
+                        }
+                    },
+                    onClarify: reqItem.canClarify ? { question in
+                        _ = try await store.clarifyRequest(
                             deviceId: reqItem.deviceId,
                             chatId: reqItem.chatId,
                             isPrivate: reqItem.isPrivate,
-                            requestId: reqItem.request.id
+                            requestId: reqItem.request.id,
+                            question: question
                         )
-                    }
-                },
-                onClarify: reqItem.canClarify ? { question in
-                    _ = try await store.clarifyRequest(
-                        deviceId: reqItem.deviceId,
-                        chatId: reqItem.chatId,
-                        isPrivate: reqItem.isPrivate,
-                        requestId: reqItem.request.id,
-                        question: question
-                    )
-                } : nil
-            )
+                    } : nil
+                )
+            }
 
         case .script(let scriptItem):
-            VStack(alignment: .leading, spacing: 9) {
-                Text(item.title)
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(LeverTheme.inkPrimary)
-                if !item.subtitle.isEmpty {
-                    Text(item.subtitle)
-                        .font(.system(size: 13))
-                        .foregroundStyle(LeverTheme.inkSecondary)
-                        .lineLimit(4)
+            scriptCardBody(item: item, scriptItem: scriptItem, disabled: disabled)
+
+        case .automationRun(let deviceId, _, let run, let plan, _, _):
+            automationCardBody(item: item, deviceId: deviceId, run: run, plan: plan, disabled: disabled)
+
+        case .workTask(let task, let reason, _, _, _):
+            workTaskCardBody(item: item, task: task, reason: reason, disabled: disabled)
+        }
+    }
+
+    // MARK: - Rich Script Card Body
+
+    private func scriptCardBody(
+        item: MasterAttentionItem,
+        scriptItem: LeverStore.PendingScriptDecisionItem,
+        disabled: Bool
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if let ref = scriptItem.decision.ref, !ref.isEmpty {
+                metaChip(icon: "terminal", text: ref)
+            }
+
+            Text(item.title)
+                .font(.system(size: 15.5, weight: .semibold))
+                .foregroundStyle(LeverTheme.inkPrimary)
+
+            if !item.subtitle.isEmpty {
+                VStack(alignment: .leading, spacing: 0) {
+                    ExpandableDecisionMarkdownView(text: item.subtitle, collapsedHeight: 180)
                 }
-                if let options = scriptItem.decision.options, !options.isEmpty {
-                    VStack(spacing: 6) {
-                        ForEach(options) { opt in
-                            let isDanger = opt.style == "danger"
-                            let key = "\(item.id):\(opt.id)"
-                            let isArmed = armedDangerKey == key
-                            Button {
-                                if isDanger && !isArmed {
-                                    Haptics.light()
-                                    armedDangerKey = key
-                                    return
-                                }
-                                armedDangerKey = nil
-                                submitScriptDecision(
-                                    item: item,
-                                    scriptItem: scriptItem,
-                                    allow: true,
-                                    selected: opt.id,
-                                    label: L("已选择：\(opt.label)", "Selected: \(opt.label)")
-                                )
-                            } label: {
+                .padding(11)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(LeverTheme.surfaceInset, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+
+            if let options = scriptItem.decision.options, !options.isEmpty {
+                VStack(spacing: 6) {
+                    ForEach(options) { opt in
+                        let isDanger = opt.style == "danger"
+                        let key = "\(item.id):\(opt.id)"
+                        let isArmed = armedDangerKey == key
+                        Button {
+                            if isDanger && !isArmed {
+                                Haptics.light()
+                                armedDangerKey = key
+                                return
+                            }
+                            armedDangerKey = nil
+                            submitScriptDecision(
+                                item: item,
+                                scriptItem: scriptItem,
+                                allow: true,
+                                selected: opt.id,
+                                label: L("已选择：\(opt.label)", "Selected: \(opt.label)")
+                            )
+                        } label: {
+                            VStack(alignment: .leading, spacing: 2) {
                                 Text(isArmed ? L("再次点击确认：\(opt.label)", "Tap again to confirm: \(opt.label)") : opt.label)
                                     .font(.system(size: 13.5, weight: .semibold))
                                     .foregroundStyle(isDanger ? LeverTheme.unreadRed : LeverTheme.inkPrimary)
-                                    .frame(maxWidth: .infinity)
-                                    .frame(height: 36)
-                                    .background(isDanger ? LeverTheme.unreadRed.opacity(0.10) : LeverTheme.surfaceInset, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                                if let desc = opt.description, !desc.isEmpty {
+                                    Text(desc)
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(LeverTheme.inkSecondary)
+                                        .lineLimit(2)
+                                }
                             }
-                            .buttonStyle(.plain)
-                            .disabled(disabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 9)
+                            .background(
+                                isDanger ? LeverTheme.unreadRed.opacity(0.10) : LeverTheme.surfaceInset,
+                                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            )
                         }
+                        .buttonStyle(.plain)
+                        .disabled(disabled)
                     }
-                } else {
+                }
+            } else {
+                LiquidGlassGroup(spacing: 8) {
                     HStack(spacing: 8) {
                         LiquidGlassProminentButton(title: L("允许", "Allow"), systemImage: "checkmark", size: .sm, fullWidth: true) {
                             submitScriptDecision(item: item, scriptItem: scriptItem, allow: true, selected: nil, label: L("已允许", "Allowed"))
@@ -1459,47 +2411,347 @@ struct UnifiedPendingSheetView: View {
                     }
                 }
             }
+        }
+    }
 
-        case .automationRun(let deviceId, _, let run, let plan, _, _):
-            let isFailed = (run.latestStatus ?? run.status) == "failed" || !(run.latestError ?? run.error ?? "").isEmpty
-            let hasProposals = works?.hasPendingRunWorkItems(deviceId, run) == true
-            VStack(alignment: .leading, spacing: 9) {
-                Text(item.title)
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(LeverTheme.inkPrimary)
-                if !item.subtitle.isEmpty {
-                    Text(item.subtitle)
-                        .font(.system(size: 13))
-                        .foregroundStyle(isFailed ? LeverTheme.approvalAmber : LeverTheme.inkSecondary)
-                        .lineLimit(4)
-                }
+    // MARK: - Rich Automation Card Body
 
-                // Deliverable metrics strip
-                if (run.changeSummary?.files ?? 0) > 0 || !(run.pullRequests ?? []).isEmpty || !(run.reportItems ?? []).isEmpty || hasProposals {
-                    HStack(spacing: 8) {
-                        if let changes = run.changeSummary, changes.files > 0 {
-                            Text("+\(changes.additions) -\(changes.deletions)")
-                                .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
-                                .foregroundStyle(LeverTheme.inkSecondary)
-                        }
-                        if let pr = run.pullRequests?.first {
-                            Text("PR #\(pr.number)")
-                                .font(.system(size: 11.5, weight: .semibold))
-                                .foregroundStyle(LeverTheme.inkSecondary)
-                        }
-                        if let count = run.reportItems?.count, count > 0 {
-                            Text(L("\(count) 条发现", "\(count) findings"))
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(LeverTheme.inkTertiary)
-                        }
-                        if hasProposals {
-                            Text(L("含待采纳提案", "Has proposals"))
-                                .font(.system(size: 11.5, weight: .semibold))
-                                .foregroundStyle(LeverTheme.approvalAmber)
-                        }
+    private func automationCardBody(
+        item: MasterAttentionItem,
+        deviceId: String,
+        run: AutomationRun,
+        plan: Automation?,
+        disabled: Bool
+    ) -> some View {
+        let allRuns = item.allAutomationRuns(primary: run)
+        let hasFollowUp = (run.replyCount ?? 0) > 0
+            || (run.latestRunId != nil && !(run.latestRunId ?? "").isEmpty && run.latestRunId != run.execution?.runId)
+        let effectiveStatus = (hasFollowUp ? run.latestStatus : nil) ?? run.status
+        let effectiveError = (hasFollowUp ? run.latestError : run.error)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let isFailed = effectiveStatus == "failed" || !effectiveError.isEmpty
+        let linkedIssues = resolveLinkedTriageIssues(deviceId: deviceId, runs: allRuns)
+        let hasProposals = !linkedIssues.isEmpty
+
+        let targetRunId = targetDecisionRunId(for: item)
+        let liveRecord = targetRunId.flatMap { runContextLoader.record(deviceId: deviceId, runId: $0) }
+        let isFetchingLive = targetRunId.map { runContextLoader.isLoading(deviceId: deviceId, runId: $0) } ?? false
+        let liveReply = liveRecord.flatMap { PendingRunContextLoader.extractAssistantReply(from: $0) }
+        let liveNotifications = liveRecord?.notifications ?? []
+        let hasLiveContent = (liveReply != nil) || !liveNotifications.isEmpty
+
+        let triggerLabel: String = {
+            switch run.trigger {
+            case "event": return L("事件触发", "Event")
+            case "manual": return L("手动触发", "Manual")
+            default: return L("定时巡检", "Scheduled")
+            }
+        }()
+
+        return VStack(alignment: .leading, spacing: 10) {
+            Text(item.title)
+                .font(.system(size: 15.5, weight: .semibold))
+                .foregroundStyle(LeverTheme.inkPrimary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            // Context Metadata Chips
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    metaChip(icon: run.trigger == "event" ? "bolt" : "clock", text: triggerLabel)
+                    if allRuns.count > 1 {
+                        metaChip(icon: "square.stack", text: L("合并 \(allRuns.count) 次运行", "\(allRuns.count) runs"))
+                    }
+                    if let replies = run.replyCount, replies > 0 {
+                        metaChip(icon: "arrow.turn.down.right", text: L("已跟进 \(replies) 轮", "\(replies) follow-up"))
+                    }
+                    if let scopePath = run.scopePath, !scopePath.isEmpty {
+                        let folder = URL(fileURLWithPath: scopePath).lastPathComponent
+                        metaChip(icon: "folder", text: folder.isEmpty ? scopePath : folder)
+                    }
+                    if let eventCount = run.eventCount, eventCount > 1 {
+                        metaChip(icon: "tray.full", text: L("\(eventCount) 条事件", "\(eventCount) events"))
                     }
                 }
+            }
 
+            // Error callout if failed
+            if !effectiveError.isEmpty {
+                HStack(alignment: .top, spacing: 7) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(LeverTheme.unreadRed)
+                        .padding(.top, 1.5)
+                    Text(effectiveError)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(LeverTheme.unreadRed)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(LeverTheme.unreadRed.opacity(0.10), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            }
+
+            // Rich Decision Context Surface: Live full report + interactive notifications,
+            // or immediate local summary + full findings list while loading / offline.
+            if hasLiveContent {
+                VStack(alignment: .leading, spacing: 9) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "doc.text")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(LeverTheme.inkTertiary)
+                        Text(hasFollowUp ? L("最新一轮回复", "Latest Round") : L("本次执行内容", "Run Output"))
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(LeverTheme.inkSecondary)
+                        Spacer()
+                        if let ts = liveRecord?.finishedAt ?? liveRecord?.createdAt {
+                            let compact = LeverDate.compact(ts)
+                            if !compact.isEmpty {
+                                Text(compact)
+                                    .font(.system(size: 11).monospacedDigit())
+                                    .foregroundStyle(LeverTheme.inkTertiary)
+                            }
+                        }
+                    }
+
+                    if let reply = liveReply {
+                        ExpandableDecisionMarkdownView(
+                            text: reply.text,
+                            citations: reply.citations,
+                            collapsedHeight: 220
+                        )
+                    }
+
+                    if !liveNotifications.isEmpty, let rec = liveRecord, let runId = targetRunId {
+                        RunNotificationsListView(
+                            items: liveNotifications,
+                            highlightedNoticeId: store.highlightedNoticeId,
+                            canInteract: item.canControl,
+                            readOnlyHint: item.canControl ? nil : L("当前只读，暂不可操作", "Read-only"),
+                            onCopy: { text in
+                                UIPasteboard.general.string = text
+                                Haptics.light()
+                                store.showBanner(L("已复制通知内容", "Copied"))
+                            },
+                            onAct: { actItems, globalNote in
+                                try await store.actOnRunNotifications(
+                                    deviceId: deviceId,
+                                    chatId: rec.chatId ?? run.execution?.chatId ?? "",
+                                    isPrivate: rec.isPrivate,
+                                    runId: runId,
+                                    items: actItems,
+                                    note: globalNote
+                                )
+                                await runContextLoader.loadIfNeeded(store: store, deviceId: deviceId, runId: runId, force: true)
+                                if let works {
+                                    await works.refreshAutomations(deviceId)
+                                }
+                            },
+                            onFeedback: { msg in
+                                store.showBanner(msg)
+                            }
+                        )
+                    }
+                }
+                .padding(11)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(LeverTheme.surfaceInset, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+            } else {
+                // Immediate offline / pre-hydration decision details
+                if !item.subtitle.isEmpty
+                    && item.subtitle != item.title
+                    && item.subtitle != effectiveError
+                    && item.subtitle != run.reportItems?.first {
+                    Text(item.subtitle)
+                        .font(.system(size: 13.5))
+                        .foregroundStyle(LeverTheme.inkSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if let findings = run.reportItems, !findings.isEmpty {
+                    VStack(alignment: .leading, spacing: 7) {
+                        HStack(spacing: 5) {
+                            Image(systemName: "list.bullet.rectangle")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(LeverTheme.inkSecondary)
+                            Text(L("关键发现（\(findings.count)）", "Key Findings (\(findings.count))"))
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(LeverTheme.inkSecondary)
+                            Spacer()
+                            if isFetchingLive {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .tint(LeverTheme.inkTertiary)
+                            }
+                        }
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(Array(findings.enumerated()), id: \.offset) { _, finding in
+                                HStack(alignment: .top, spacing: 7) {
+                                    Circle()
+                                        .fill(LeverTheme.inkTertiary)
+                                        .frame(width: 4.5, height: 4.5)
+                                        .padding(.top, 6)
+                                    Text(finding)
+                                        .font(.system(size: 13))
+                                        .foregroundStyle(LeverTheme.inkPrimary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                        }
+                    }
+                    .padding(11)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(LeverTheme.surfaceInset, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                } else if isFetchingLive {
+                    HStack(spacing: 7) {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .tint(LeverTheme.inkTertiary)
+                        Text(L("正在加载执行内容…", "Loading run output…"))
+                            .font(.system(size: 12))
+                            .foregroundStyle(LeverTheme.inkTertiary)
+                    }
+                    .padding(.vertical, 4)
+                }
+            }
+
+            // Linked Triage Proposals (exact list so user knows what Accept will promote)
+            if !linkedIssues.isEmpty {
+                VStack(alignment: .leading, spacing: 7) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "checklist")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(LeverTheme.approvalAmber)
+                        Text(L("待采纳提案（\(linkedIssues.count)）", "Proposed Tasks (\(linkedIssues.count))"))
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(LeverTheme.approvalAmber)
+                        Spacer()
+                    }
+                    ForEach(linkedIssues.prefix(4)) { issue in
+                        HStack(alignment: .top, spacing: 7) {
+                            Image(systemName: "sparkles")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(LeverTheme.approvalAmber)
+                                .padding(.top, 2.5)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(issue.title)
+                                    .font(.system(size: 13, weight: .medium))
+                                    .foregroundStyle(LeverTheme.inkPrimary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                if let summary = (issue.summary ?? issue.body)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                                   !summary.isEmpty, summary != issue.title {
+                                    Text(summary)
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(LeverTheme.inkSecondary)
+                                        .lineLimit(2)
+                                }
+                            }
+                        }
+                    }
+                    if linkedIssues.count > 4 {
+                        Text(L("另有 \(linkedIssues.count - 4) 条提案", "+\(linkedIssues.count - 4) more proposals"))
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(LeverTheme.inkTertiary)
+                    }
+                }
+                .padding(11)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(LeverTheme.approvalAmberSoft.opacity(0.65), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 13, style: .continuous)
+                        .strokeBorder(LeverTheme.approvalAmber.opacity(0.24), lineWidth: 0.6)
+                )
+            }
+
+            // Deliverable Artifacts: PRs & Diff Stats
+            if (run.changeSummary?.files ?? 0) > 0 || !(run.pullRequests ?? []).isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    if let prs = run.pullRequests, !prs.isEmpty {
+                        ForEach(prs, id: \.number) { pr in
+                            let url = URL(string: "https://github.com/\(pr.repository)/pull/\(pr.number)")
+                            HStack(spacing: 6) {
+                                Image(systemName: "arrow.triangle.pull")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundStyle(LeverTheme.runningEmerald)
+                                Text("PR #\(pr.number) · \(pr.label?.isEmpty == false ? pr.label! : pr.repository)")
+                                    .font(.system(size: 12.5, weight: .medium))
+                                    .foregroundStyle(LeverTheme.inkPrimary)
+                                    .lineLimit(1)
+                                Spacer(minLength: 4)
+                                if let url {
+                                    Link(destination: url) {
+                                        Image(systemName: "arrow.up.right")
+                                            .font(.system(size: 11, weight: .semibold))
+                                            .foregroundStyle(LeverTheme.inkSecondary)
+                                    }
+                                }
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background(LeverTheme.surfaceInset, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+                    }
+
+                    if let changes = run.changeSummary, changes.files > 0 {
+                        HStack(spacing: 6) {
+                            Image(systemName: "doc.text.magnifyingglass")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(LeverTheme.inkSecondary)
+                            Text(L("\(changes.files) 个文件改动", "\(changes.files) files changed"))
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(LeverTheme.inkPrimary)
+                            Spacer(minLength: 4)
+                            HStack(spacing: 5) {
+                                Text("+\(changes.additions)")
+                                    .foregroundStyle(LeverTheme.runningEmerald)
+                                Text("-\(changes.deletions)")
+                                    .foregroundStyle(LeverTheme.unreadRed)
+                            }
+                            .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(LeverTheme.surfaceInset, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                }
+            }
+
+            // Optional Event Payload Preview
+            if let payload = run.eventPayload, !payload.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let isOpen = expandedPayloadIds.contains(item.id)
+                VStack(alignment: .leading, spacing: 6) {
+                    Button {
+                        Haptics.light()
+                        withAnimation(motionAnimation) {
+                            if isOpen {
+                                expandedPayloadIds.remove(item.id)
+                            } else {
+                                expandedPayloadIds.insert(item.id)
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: isOpen ? "chevron.down" : "chevron.right")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text(L("查看触发事件数据", "Event Payload"))
+                                .font(.system(size: 12, weight: .medium))
+                        }
+                        .foregroundStyle(LeverTheme.inkSecondary)
+                    }
+                    .buttonStyle(.plain)
+
+                    if isOpen {
+                        Text(formatJSONPreview(payload))
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundStyle(LeverTheme.inkSecondary)
+                            .padding(9)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(LeverTheme.surfaceInset, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                }
+            }
+
+            // Action Bar
+            LiquidGlassGroup(spacing: 7) {
                 HStack(spacing: 7) {
                     if isFailed {
                         LiquidGlassProminentButton(title: L("重跑", "Retry"), systemImage: "arrow.clockwise", size: .sm, fullWidth: true) {
@@ -1507,21 +2759,49 @@ struct UnifiedPendingSheetView: View {
                         }
                         .disabled(disabled)
                         LiquidGlassCapsuleButton(title: L("忽略", "Dismiss"), size: .sm) {
-                            markAutomationDone(item: item, deviceId: deviceId, run: run, acceptLinked: false, dismissLinked: true, label: L("已忽略", "Dismissed"))
+                            markAutomationDone(
+                                item: item,
+                                deviceId: deviceId,
+                                runs: allRuns,
+                                acceptLinked: false,
+                                dismissLinked: hasProposals,
+                                label: L("已忽略", "Dismissed")
+                            )
                         }
                         .disabled(disabled)
                     } else if hasProposals {
                         LiquidGlassProminentButton(title: L("采纳提案", "Accept"), systemImage: "checkmark", size: .sm, fullWidth: true) {
-                            markAutomationDone(item: item, deviceId: deviceId, run: run, acceptLinked: true, dismissLinked: false, label: L("已采纳提案", "Accepted"))
+                            markAutomationDone(
+                                item: item,
+                                deviceId: deviceId,
+                                runs: allRuns,
+                                acceptLinked: true,
+                                dismissLinked: false,
+                                label: L("已采纳提案", "Accepted")
+                            )
                         }
                         .disabled(disabled)
                         LiquidGlassCapsuleButton(title: L("忽略", "Dismiss"), size: .sm) {
-                            markAutomationDone(item: item, deviceId: deviceId, run: run, acceptLinked: false, dismissLinked: true, label: L("已忽略", "Dismissed"))
+                            markAutomationDone(
+                                item: item,
+                                deviceId: deviceId,
+                                runs: allRuns,
+                                acceptLinked: false,
+                                dismissLinked: true,
+                                label: L("已忽略", "Dismissed")
+                            )
                         }
                         .disabled(disabled)
                     } else {
                         LiquidGlassProminentButton(title: L("标为已阅", "Mark Read"), systemImage: "checkmark", size: .sm, fullWidth: true) {
-                            markAutomationDone(item: item, deviceId: deviceId, run: run, acceptLinked: false, dismissLinked: true, label: L("已标为已阅", "Marked read"))
+                            markAutomationDone(
+                                item: item,
+                                deviceId: deviceId,
+                                runs: allRuns,
+                                acceptLinked: false,
+                                dismissLinked: false,
+                                label: L("已标为已阅", "Marked read")
+                            )
                         }
                         .disabled(disabled)
                     }
@@ -1538,19 +2818,126 @@ struct UnifiedPendingSheetView: View {
                     .disabled(disabled)
                 }
             }
+        }
+    }
 
-        case .workTask(let task, let reason, _, _, _):
-            VStack(alignment: .leading, spacing: 9) {
-                Text(item.title)
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(LeverTheme.inkPrimary)
-                if !item.subtitle.isEmpty {
-                    Text(item.subtitle)
-                        .font(.system(size: 13))
-                        .foregroundStyle(LeverTheme.inkSecondary)
-                        .lineLimit(4)
+    // MARK: - Rich Work Task Card Body
+
+    private func workTaskCardBody(
+        item: MasterAttentionItem,
+        task: BoardTask,
+        reason: InboxReason,
+        disabled: Bool
+    ) -> some View {
+        let priorityInfo = formatPriorityPill(task.priority)
+        let deadlineInfo = formatDeadlinePill(task)
+        let trimmedBody = task.body.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedNote = task.localNote.trimmingCharacters(in: .whitespacesAndNewlines)
+        let queueErr = task.queue?.error?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let targetRunId = targetDecisionRunId(for: item)
+        let liveRecord = targetRunId.flatMap { runContextLoader.record(deviceId: task.deviceId, runId: $0) }
+        let liveReply = liveRecord.flatMap { PendingRunContextLoader.extractAssistantReply(from: $0) }
+        let isFetchingLive = targetRunId.map { runContextLoader.isLoading(deviceId: task.deviceId, runId: $0) } ?? false
+
+        return VStack(alignment: .leading, spacing: 10) {
+            if priorityInfo != nil || deadlineInfo != nil || !task.project.isEmpty || !task.reference.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        if let p = priorityInfo {
+                            badgeCapsule(p.label, tone: p.tone)
+                        }
+                        if let d = deadlineInfo {
+                            badgeCapsule(d.label, tone: d.overdue ? .danger : .attention)
+                        }
+                        if !task.project.isEmpty {
+                            metaChip(icon: "folder", text: task.project)
+                        }
+                        if !task.reference.isEmpty {
+                            metaChip(icon: "link", text: task.reference)
+                        }
+                    }
                 }
+            }
 
+            Text(item.title)
+                .font(.system(size: 15.5, weight: .semibold))
+                .foregroundStyle(LeverTheme.inkPrimary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if !queueErr.isEmpty {
+                HStack(alignment: .top, spacing: 7) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(LeverTheme.unreadRed)
+                        .padding(.top, 1.5)
+                    Text(queueErr)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(LeverTheme.unreadRed)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(LeverTheme.unreadRed.opacity(0.10), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            }
+
+            if !trimmedBody.isEmpty {
+                VStack(alignment: .leading, spacing: 0) {
+                    ExpandableDecisionMarkdownView(text: trimmedBody, collapsedHeight: 170)
+                }
+                .padding(11)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(LeverTheme.surfaceInset, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+            }
+
+            if !trimmedNote.isEmpty && trimmedNote != trimmedBody {
+                HStack(alignment: .top, spacing: 7) {
+                    Image(systemName: "note.text")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(LeverTheme.inkSecondary)
+                        .padding(.top, 2)
+                    Text(trimmedNote)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(LeverTheme.inkSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(LeverTheme.surfaceInset.opacity(0.75), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            }
+
+            if let reply = liveReply {
+                VStack(alignment: .leading, spacing: 7) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "checkmark.bubble")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(LeverTheme.inkSecondary)
+                        Text(reason == .review ? L("Agent 执行交付", "Agent Deliverable") : L("最近执行进展", "Latest Execution"))
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(LeverTheme.inkSecondary)
+                        Spacer()
+                    }
+                    ExpandableDecisionMarkdownView(text: reply.text, citations: reply.citations, collapsedHeight: 190)
+                }
+                .padding(11)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(LeverTheme.surfaceInset, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+            } else if isFetchingLive {
+                HStack(spacing: 7) {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .tint(LeverTheme.inkTertiary)
+                    Text(L("正在加载执行结果…", "Loading execution output…"))
+                        .font(.system(size: 12))
+                        .foregroundStyle(LeverTheme.inkTertiary)
+                }
+            } else if trimmedBody.isEmpty && trimmedNote.isEmpty && !item.subtitle.isEmpty {
+                Text(item.subtitle)
+                    .font(.system(size: 13))
+                    .foregroundStyle(LeverTheme.inkSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            LiquidGlassGroup(spacing: 7) {
                 HStack(spacing: 7) {
                     if reason == .unconfirmed {
                         LiquidGlassProminentButton(title: L("收下待办", "Accept"), systemImage: "checkmark", size: .sm, fullWidth: true) {
@@ -1588,102 +2975,25 @@ struct UnifiedPendingSheetView: View {
         }
     }
 
-    // MARK: - Inline Quick Verdict & Utility Footer
+    // MARK: - Utility Footer & Decision Helpers
 
-    private func quickVerdictBox(_ item: MasterAttentionItem) -> some View {
-        VStack(alignment: .leading, spacing: 7) {
-            HStack(spacing: 5) {
-                Image(systemName: "sparkles")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(LeverTheme.inkPrimary)
-                Text(L("快速摘要", "Quick Context"))
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(LeverTheme.inkPrimary)
-                Spacer()
-            }
-            Text(quickContextSummary(for: item))
-                .font(.system(size: 12.5))
-                .foregroundStyle(LeverTheme.inkSecondary)
-                .fixedSize(horizontal: false, vertical: true)
-
+    private func cardUtilityFooter(_ item: MasterAttentionItem) -> some View {
+        HStack(spacing: 8) {
             Button {
                 Haptics.light()
                 let quote = MessageQuote(
                     runId: item.id,
                     role: "assistant",
                     author: item.quoteAuthor,
-                    text: item.quoteText
+                    text: richQuoteText(for: item)
                 )
                 dismiss()
                 onAskMaster(quote)
             } label: {
                 HStack(spacing: 4) {
-                    Text(L("交给 Lever 深度分析", "Ask Lever to Analyze"))
-                        .font(.system(size: 12, weight: .semibold))
-                    Image(systemName: "arrow.up.right")
-                        .font(.system(size: 10, weight: .semibold))
-                }
-                .foregroundStyle(LeverTheme.inkPrimary)
-            }
-            .buttonStyle(.plain)
-        }
-        .padding(11)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(LeverTheme.surfaceInset, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-    }
-
-    private func quickContextSummary(for item: MasterAttentionItem) -> String {
-        switch item.kind {
-        case .request(let reqItem):
-            let kindText = reqItem.isQuestion
-                ? L("Agent 正在等待你的选择才能继续执行。", "The Agent is paused waiting for your choice.")
-                : L("该操作需要你的权限确认后才会执行；如不确定影响，可点下方直接向 Lever 提问或查看原会话。", "This action requires your approval before running; ask Lever or open the origin chat to inspect details.")
-            return "\(item.deviceName) · \(kindText)"
-        case .script(let scriptItem):
-            let src = scriptItem.decision.source?.isEmpty == false ? scriptItem.decision.source! : L("外部脚本", "Script")
-            return L("来源：\(src)（\(item.deviceName)）。脚本正挂起等待放行或拒绝。", "Source: \(src) (\(item.deviceName)). Script is waiting for your decision.")
-        case .automationRun(_, _, let run, let plan, _, _):
-            let planTitle = plan?.name ?? run.name
-            let changesText = (run.changeSummary?.files ?? 0) > 0
-                ? L("，涉及 \(run.changeSummary!.files) 个文件改动", ", touching \(run.changeSummary!.files) files")
-                : ""
-            let proposalText = !(run.workItemIds ?? []).isEmpty
-                ? L("，生成 \((run.workItemIds ?? []).count) 条关联提案", ", with \((run.workItemIds ?? []).count) linked proposals")
-                : ""
-            return L("计划「\(planTitle)」运行结果（\(item.deviceName)）\(changesText)\(proposalText)。", "Result from plan \"\(planTitle)\" on \(item.deviceName)\(changesText)\(proposalText).")
-        case .workTask(let task, let reason, _, _, _):
-            let proj = task.project.isEmpty ? L("未分组", "No project") : task.project
-            let reasonDesc: String = {
-                switch reason {
-                case .unconfirmed: return L("新捕获任务，待确认是否纳入看板", "Newly captured item awaiting triage")
-                case .deadline: return L("即将到期或已逾期，建议尽快处理或重新延后", "Overdue or due within 24h")
-                case .review: return L("Agent 已完成执行，等待你验收或归档", "Agent finished execution; ready for review")
-                case .attention: return L("执行过程中遇到阻塞或报错", "Blocked or errored during execution")
-                case .snoozed: return L("此前暂缓的任务已到唤回时间", "Previously snoozed task is now due")
-                case .request: return L("等待审批确认", "Waiting for approval")
-                }
-            }()
-            return L("项目：\(proj) · \(reasonDesc)。", "Project: \(proj) · \(reasonDesc).")
-        }
-    }
-
-    private func cardUtilityFooter(_ item: MasterAttentionItem) -> some View {
-        let isVerdictOpen = expandedVerdictIds.contains(item.id)
-        return HStack(spacing: 8) {
-            Button {
-                Haptics.light()
-                withAnimation(motionAnimation) {
-                    if isVerdictOpen {
-                        expandedVerdictIds.remove(item.id)
-                    } else {
-                        expandedVerdictIds.insert(item.id)
-                    }
-                }
-            } label: {
-                HStack(spacing: 4) {
                     Image(systemName: "sparkles")
                         .font(.system(size: 11, weight: .semibold))
-                    Text(isVerdictOpen ? L("收起速判", "Hide Context") : L("AI 速判", "Quick Context"))
+                    Text(L("问 Lever", "Ask Lever"))
                         .font(.system(size: 12, weight: .medium))
                 }
                 .foregroundStyle(LeverTheme.inkPrimary)
@@ -1713,6 +3023,117 @@ struct UnifiedPendingSheetView: View {
                 .buttonStyle(.plain)
             }
         }
+    }
+
+    private func richQuoteText(for item: MasterAttentionItem) -> String {
+        switch item.kind {
+        case .automationRun(_, _, let run, _, _, _):
+            if let findings = run.reportItems, !findings.isEmpty {
+                let joined = findings.joined(separator: "；")
+                return String("\(item.title) — \(joined)".prefix(280))
+            }
+            return item.quoteText
+        default:
+            return item.quoteText
+        }
+    }
+
+    private func targetDecisionRunId(for item: MasterAttentionItem) -> String? {
+        guard item.isOnline else { return nil }
+        switch item.kind {
+        case .automationRun(_, _, let run, _, _, _):
+            if let pending = run.pendingNotificationRunId, !pending.isEmpty { return pending }
+            let hasFollowUp = (run.replyCount ?? 0) > 0
+                || (run.latestRunId != nil && !(run.latestRunId ?? "").isEmpty && run.latestRunId != run.execution?.runId)
+            if hasFollowUp, let latest = run.latestRunId, !latest.isEmpty { return latest }
+            if let execId = run.execution?.runId, !execId.isEmpty { return execId }
+            return nil
+        case .workTask(let task, _, _, _, _):
+            if let execId = task.execution?.runId, !execId.isEmpty { return execId }
+            return nil
+        case .request, .script:
+            return nil
+        }
+    }
+
+    private func prefetchDecisionContext(for item: MasterAttentionItem) async {
+        guard let runId = targetDecisionRunId(for: item) else { return }
+        await runContextLoader.loadIfNeeded(store: store, deviceId: item.deviceId, runId: runId)
+    }
+
+    private func resolveLinkedTriageIssues(deviceId: String, runs: [AutomationRun]) -> [Issue] {
+        guard let works else { return [] }
+        var seen: Set<String> = []
+        var out: [Issue] = []
+        for run in runs {
+            for wid in run.workItemIds ?? [] where seen.insert(wid).inserted {
+                guard let issue = works.workItem(deviceId, wid),
+                      !issue.done,
+                      issue.archived != true else { continue }
+                let wf = works.workflow(deviceId, wid)
+                let ex = works.execution(deviceId, wid)
+                if wf?.accepted != true && wf?.closed != true && wf?.queue == nil && ex == nil {
+                    out.append(issue)
+                }
+            }
+        }
+        return out
+    }
+
+    private func metaChip(icon: String, text: String) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: icon)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(LeverTheme.inkTertiary)
+            Text(text)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(LeverTheme.inkSecondary)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3.5)
+        .background(LeverTheme.surfaceInset, in: Capsule())
+    }
+
+    private func formatPriorityPill(_ raw: String) -> (label: String, tone: MasterAttentionBadgeTone)? {
+        switch raw.lowercased() {
+        case "urgent": return (L("紧急", "Urgent"), .danger)
+        case "high": return (L("高优先级", "High"), .attention)
+        case "medium": return (L("中优先级", "Medium"), .neutral)
+        case "low": return (L("低优先级", "Low"), .neutral)
+        default: return nil
+        }
+    }
+
+    private func formatDeadlinePill(_ task: BoardTask) -> (label: String, overdue: Bool)? {
+        if let dueAt = task.dueAt, dueAt > 0 {
+            let dueDate = Date(timeIntervalSince1970: TimeInterval(dueAt) / 1000.0)
+            let diffSec = dueDate.timeIntervalSinceNow
+            let short = MasterDateFormat.shortDateTime(dueDate)
+            if diffSec < 0 {
+                let hours = max(1, Int(round(abs(diffSec) / 3600)))
+                return (L("已逾期 \(hours)h · \(short)", "Overdue \(hours)h"), true)
+            }
+            let hours = max(1, Int(round(diffSec / 3600)))
+            if hours <= 24 {
+                return (L("剩 \(hours)h · \(short)", "Due in \(hours)h"), hours <= 4)
+            }
+            return (L("截止 \(short)", "Due \(short)"), false)
+        }
+        if let dueStr = task.dueDate, !dueStr.isEmpty {
+            return (L("截止 \(dueStr)", "Due \(dueStr)"), false)
+        }
+        return nil
+    }
+
+    private func formatJSONPreview(_ raw: String) -> String {
+        guard let data = raw.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data),
+              let pretty = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]),
+              let str = String(data: pretty, encoding: .utf8) else {
+            return raw
+        }
+        return str
     }
 
     // MARK: - Helpers & Badge Styling
@@ -1780,10 +3201,23 @@ struct UnifiedPendingSheetView: View {
         case .automationRun(let deviceId, _, let run, _, _, _):
             let isFailed = (run.latestStatus ?? run.status) == "failed" || !(run.latestError ?? run.error ?? "").isEmpty
             if isFailed { return L("标为已处理", "Handled") }
-            if works?.hasPendingRunWorkItems(deviceId, run) == true { return L("采纳提案", "Accept") }
+            if !resolveLinkedTriageIssues(deviceId: deviceId, runs: item.allAutomationRuns(primary: run)).isEmpty {
+                return L("采纳提案", "Accept")
+            }
             return L("标为已阅", "Mark Read")
         case .workTask(_, let reason, _, _, _):
             return reason == .unconfirmed ? L("收下待办", "Accept") : L("标为完成", "Complete")
+        }
+    }
+
+    private func swipeRightIcon(for item: MasterAttentionItem) -> String {
+        switch item.kind {
+        case .request, .script:
+            return "checkmark"
+        case .automationRun:
+            return "checkmark"
+        case .workTask(_, let reason, _, _, _):
+            return reason == .unconfirmed ? "tray.and.arrow.down.fill" : "checkmark"
         }
     }
 
@@ -1800,13 +3234,14 @@ struct UnifiedPendingSheetView: View {
         case .script(let scriptItem):
             submitScriptDecision(item: item, scriptItem: scriptItem, allow: true, selected: nil, label: L("已允许", "Allowed"))
         case .automationRun(let deviceId, _, let run, _, _, _):
-            let hasProposals = works?.hasPendingRunWorkItems(deviceId, run) == true
+            let allRuns = item.allAutomationRuns(primary: run)
+            let hasProposals = !resolveLinkedTriageIssues(deviceId: deviceId, runs: allRuns).isEmpty
             markAutomationDone(
                 item: item,
                 deviceId: deviceId,
-                run: run,
+                runs: allRuns,
                 acceptLinked: hasProposals,
-                dismissLinked: !hasProposals,
+                dismissLinked: false,
                 label: hasProposals ? L("已采纳提案", "Accepted") : L("已标为已阅", "Marked read")
             )
         case .workTask(let task, let reason, _, _, _):
@@ -1848,9 +3283,7 @@ struct UnifiedPendingSheetView: View {
             ? L("已批准本次运行", "Approved for this run")
             : (answer?.allow == false ? L("已拒绝", "Denied") : L("已确认", "Confirmed"))
 
-        withAnimation(motionAnimation) {
-            store.markMasterOptimisticDismissed(item.id)
-        }
+        store.markMasterOptimisticDismissed(item.id)
 
         Task {
             defer { submittingIds.remove(item.id) }
@@ -1893,9 +3326,7 @@ struct UnifiedPendingSheetView: View {
         guard submittingIds.insert(item.id).inserted else { return }
         errorById[item.id] = nil
         Haptics.light()
-        withAnimation(motionAnimation) {
-            store.markMasterOptimisticDismissed(item.id)
-        }
+        store.markMasterOptimisticDismissed(item.id)
         Task {
             defer { submittingIds.remove(item.id) }
             do {
@@ -1929,9 +3360,7 @@ struct UnifiedPendingSheetView: View {
         guard submittingIds.insert(item.id).inserted else { return }
         errorById[item.id] = nil
         Haptics.light()
-        withAnimation(motionAnimation) {
-            store.markMasterOptimisticDismissed(item.id)
-        }
+        store.markMasterOptimisticDismissed(item.id)
         Task {
             defer { submittingIds.remove(item.id) }
             do {
@@ -1959,22 +3388,21 @@ struct UnifiedPendingSheetView: View {
     private func markAutomationDone(
         item: MasterAttentionItem,
         deviceId: String,
-        run: AutomationRun,
+        runs: [AutomationRun],
         acceptLinked: Bool,
         dismissLinked: Bool,
         label: String
     ) {
-        guard let works else { return }
+        guard let works, !runs.isEmpty else { return }
         Haptics.light()
-        withAnimation(motionAnimation) {
-            works.setAutomationRunsDone(
-                [(device: deviceId, run: run)],
-                done: true,
-                acceptLinkedIssues: acceptLinked,
-                dismissLinkedIssues: dismissLinked
-            )
-            store.unsnoozeMasterAutomation(deviceId: deviceId, runId: run.id)
-        }
+        let entries = runs.map { (device: deviceId, run: $0) }
+        works.setAutomationRunsDone(
+            entries,
+            done: true,
+            acceptLinkedIssues: acceptLinked,
+            dismissLinkedIssues: dismissLinked
+        )
+        store.unsnoozeMasterAutomations(deviceId: deviceId, runIds: runs.map(\.id))
         store.recordMasterResolved(
             id: item.id,
             domain: .automation,
@@ -1984,7 +3412,7 @@ struct UnifiedPendingSheetView: View {
         )
         store.showBanner(label, actionLabel: L("撤销", "Undo"), duration: 7) {
             withAnimation(motionAnimation) {
-                works.setAutomationRunDone(deviceId, run, done: false)
+                works.setAutomationRunsDone(entries, done: false)
             }
             store.showBanner(L("已撤销", "Undone"))
         }
@@ -1993,9 +3421,7 @@ struct UnifiedPendingSheetView: View {
     private func mutateWorkTask(item: MasterAttentionItem, task: BoardTask, action: String, label: String) {
         guard let works else { return }
         Haptics.light()
-        withAnimation(motionAnimation) {
-            works.applyWorkflowWithUndo(task, action: action)
-        }
+        works.applyWorkflowWithUndo(task, action: action)
         store.recordMasterResolved(
             id: item.id,
             domain: .works,
@@ -2009,9 +3435,7 @@ struct UnifiedPendingSheetView: View {
         guard let works else { return }
         Haptics.light()
         let label = L("已完成", "Completed")
-        withAnimation(motionAnimation) {
-            works.setDone(task, true)
-        }
+        works.setDone(task, true)
         store.recordMasterResolved(
             id: item.id,
             domain: .works,
@@ -2038,34 +3462,38 @@ struct UnifiedPendingSheetView: View {
         for item in actionable {
             switch item.kind {
             case .automationRun(let deviceId, _, let run, _, _, _):
-                autoEntries.append((device: deviceId, run: run))
+                for r in item.allAutomationRuns(primary: run) {
+                    autoEntries.append((device: deviceId, run: r))
+                }
             case .workTask(let task, _, _, _, _) where task.canSnooze:
                 workTasks.append(task)
             default:
                 break
             }
         }
-        let count = autoEntries.count + workTasks.count
-        guard count > 0 else { return }
+        let itemCount = actionable.count
+        guard !autoEntries.isEmpty || !workTasks.isEmpty else { return }
 
-        withAnimation(motionAnimation) {
-            selectedIds.subtract(actionable.map(\.id))
-            if !autoEntries.isEmpty {
-                works.batchSetAutomationRunsSnoozedUntil(autoEntries, untilMs: untilMs)
-            }
-            if !workTasks.isEmpty {
-                works.batchWorkflow(workTasks, action: "snooze", snoozedUntil: untilMs)
-            }
+        selectedIds.subtract(actionable.map(\.id))
+        if !autoEntries.isEmpty {
+            works.batchSetAutomationRunsSnoozedUntil(autoEntries, untilMs: untilMs)
+        }
+        if !workTasks.isEmpty {
+            works.batchWorkflow(workTasks, action: "snooze", snoozedUntil: untilMs)
         }
 
         let untilDate = Date(timeIntervalSince1970: TimeInterval(untilMs) / 1000.0)
         let whenText = MasterDateFormat.shortDateTime(untilDate)
-        let msg = count == 1
+        let msg = itemCount == 1
             ? L("已延后至 \(whenText)", "Snoozed until \(whenText)")
-            : L("已将 \(count) 项延后至 \(whenText)", "Snoozed \(count) items until \(whenText)")
+            : L("已将 \(itemCount) 项延后至 \(whenText)", "Snoozed \(itemCount) items until \(whenText)")
         store.showBanner(msg, actionLabel: L("撤销", "Undo"), duration: 7) {
             withAnimation(motionAnimation) {
                 if !autoEntries.isEmpty {
+                    let byDev = Dictionary(grouping: autoEntries, by: \.device)
+                    for (dev, list) in byDev {
+                        store.unsnoozeMasterAutomations(deviceId: dev, runIds: list.map(\.run.id))
+                    }
                     works.batchSetAutomationRunsSnoozedUntil(autoEntries, untilMs: 0)
                 }
                 if !workTasks.isEmpty {
@@ -2081,8 +3509,10 @@ struct UnifiedPendingSheetView: View {
         Haptics.light()
         switch entry.source {
         case .automationRun(let deviceId, let run, _):
-            works.setAutomationRunSnoozedUntil(deviceId, run, untilMs: untilMs)
-            store.unsnoozeMasterAutomation(deviceId: deviceId, runId: run.id)
+            let runs = entry.allAutomationRuns(primary: run)
+            let entries = runs.map { (device: deviceId, run: $0) }
+            store.unsnoozeMasterAutomations(deviceId: deviceId, runIds: runs.map(\.id))
+            works.batchSetAutomationRunsSnoozedUntil(entries, untilMs: untilMs)
         case .workTask(let task):
             works.workflow(task, "snooze", snoozedUntil: untilMs)
         }
@@ -2096,8 +3526,10 @@ struct UnifiedPendingSheetView: View {
         withAnimation(motionAnimation) {
             switch entry.source {
             case .automationRun(let deviceId, let run, _):
-                works.setAutomationRunSnoozedUntil(deviceId, run, untilMs: 0)
-                store.unsnoozeMasterAutomation(deviceId: deviceId, runId: run.id)
+                let runs = entry.allAutomationRuns(primary: run)
+                let entries = runs.map { (device: deviceId, run: $0) }
+                store.unsnoozeMasterAutomations(deviceId: deviceId, runIds: runs.map(\.id))
+                works.batchSetAutomationRunsSnoozedUntil(entries, untilMs: 0)
             case .workTask(let task):
                 works.workflow(task, "unsnooze")
             }
@@ -2119,7 +3551,9 @@ struct UnifiedPendingSheetView: View {
         for item in actionable {
             switch item.kind {
             case .automationRun(let deviceId, _, let run, _, _, _):
-                autoEntries.append((device: deviceId, run: run))
+                for r in item.allAutomationRuns(primary: run) {
+                    autoEntries.append((device: deviceId, run: r))
+                }
             case .workTask(let task, let reason, _, _, _):
                 if reason == .unconfirmed {
                     triageTasks.append(task)
@@ -2143,6 +3577,10 @@ struct UnifiedPendingSheetView: View {
                     acceptLinkedIssues: acceptTriage,
                     dismissLinkedIssues: !acceptTriage
                 )
+                let byDev = Dictionary(grouping: autoEntries, by: \.device)
+                for (dev, list) in byDev {
+                    store.unsnoozeMasterAutomations(deviceId: dev, runIds: list.map(\.run.id))
+                }
             }
             if !triageTasks.isEmpty {
                 works.batchWorkflow(triageTasks, action: acceptTriage ? "accept" : "close")

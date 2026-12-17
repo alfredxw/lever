@@ -629,6 +629,9 @@ private struct RootContainerView: View {
                 onOpenAutomationPlan: { planRoute in
                     navPath.append(.automationPlan(planRoute))
                 },
+                onOpenAutomationRun: { runRoute in
+                    navPath.append(.automationRun(runRoute))
+                },
                 onOpenChat: { nextChat in
                     if let cid = nextChat.chatId, !cid.isEmpty {
                         store.prepareChatForOpen(
