@@ -3605,6 +3605,27 @@ func (c *core) demoWorksRequest(d *demoState, method, sub string, q url.Values, 
 		}
 		return nil, "", &p.HTTPError{Status: 404, Message: "automation not found"}
 
+	case method == http.MethodPost && sub == "/tasks/automation-runs/batch":
+		var in model.AutomationRunBatchUpdate
+		_ = json.Unmarshal([]byte(body), &in)
+		idSet := make(map[string]bool, len(in.IDs))
+		for _, id := range in.IDs {
+			idSet[id] = true
+		}
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		updated := 0
+		for i := range d.autoRuns {
+			if idSet[d.autoRuns[i].ID] {
+				d.autoRuns[i].Done = in.Done
+				if d.autoRuns[i].Execution != nil {
+					d.autoRuns[i].Execution.Done = in.Done
+				}
+				updated++
+			}
+		}
+		return marshal(model.AutomationRunBatchResult{Updated: updated, Skipped: len(in.IDs) - updated})
+
 	case method == http.MethodPatch && (strings.HasPrefix(sub, "/tasks/automation-runs/") || strings.HasPrefix(sub, "/tasks/automations/runs/")):
 		runID := strings.TrimPrefix(sub, "/tasks/automation-runs/")
 		runID = strings.TrimPrefix(runID, "/tasks/automations/runs/")

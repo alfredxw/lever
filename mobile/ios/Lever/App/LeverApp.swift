@@ -358,8 +358,8 @@ struct LeverApp: App {
                     store.handleIncomingURL(url)
                 }
                 .onChange(of: scenePhase) { _, phase in
-                    let ipChanged = (phase == .active) ? networkTracker.consumeForegroundIPv4Change() : false
-                    store.handleScenePhase(phase, networkChanged: ipChanged)
+                    let netChanged = (phase == .active) ? networkTracker.consumeForegroundNetworkChange() : false
+                    store.handleScenePhase(phase, networkChanged: netChanged)
                 }
         }
     }
@@ -377,15 +377,21 @@ struct LeverApp: App {
         // Seed initial LAN availability synchronously from physical en* IPv4
         // interfaces before the first Hub request runs, avoiding a cold-start
         // cellular race where NWPathMonitor's async callback arrives late.
-        let initialLANIPv4 = NetworkFingerprintTracker.physicalIPv4Fingerprint(allowedNames: nil)
+        let initialLANIPv4 = NetworkFingerprintTracker.activeIPv4Fingerprint(
+            physicalNames: nil,
+            vpnPathNames: [],
+            includeCellularFallback: false,
+            includeVPNTunnels: false
+        )
         LeverBridge.shared.setLANAvailable(!initialLANIPv4.isEmpty)
 
         let monitor = NWPathMonitor()
         let tracker = networkTracker
         monitor.pathUpdateHandler = { path in
-            // Ignore transient virtual interfaces (awdl0, llw0, utun*, anpi*) and IPv6 RA
-            // gateway churn so routine peer-to-peer radio activity does not wipe verified LAN routes,
-            // while still detecting Wi-Fi A -> Wi-Fi B subnet switches via physical IPv4 addresses.
+            // Ignore transient Apple P2P/system interfaces (awdl0, llw0, anpi*, link-local
+            // system utun*) and IPv6 RA gateway churn so routine radio activity does not wipe
+            // verified LAN routes, while detecting physical Wi-Fi/Cellular switches AND active
+            // VPN/proxy tunnel switches (Shadowrocket, Surge, Tailscale, WireGuard, IKEv2).
             let physicalInterfaces = path.availableInterfaces.filter {
                 switch $0.type {
                 case .wifi, .wiredEthernet, .cellular, .loopback:
@@ -394,25 +400,43 @@ struct LeverApp: App {
                     return false
                 }
             }
+            let vpnPathNames = Set(
+                path.availableInterfaces
+                    .filter { $0.type == .other && NetworkFingerprintTracker.isVPNTunnelInterfaceName($0.name) }
+                    .map(\.name)
+            )
             let ifaces = physicalInterfaces
                 .map { "\($0.name):\($0.type)" }
                 .sorted()
                 .joined(separator: ",")
+            let vpnIfaces = vpnPathNames.sorted().joined(separator: ",")
             let lanNames = Set(
                 physicalInterfaces
                     .filter { $0.type == .wifi || $0.type == .wiredEthernet }
                     .map(\.name)
             )
-            let trackedIPv4Names = Set(
+            let trackedPhysicalNames = Set(
                 physicalInterfaces
                     .filter { $0.type == .wifi || $0.type == .wiredEthernet || $0.type == .cellular }
                     .map(\.name)
             )
-            LeverBridge.shared.setLANAvailable(!lanNames.isEmpty)
-            let ipv4s = NetworkFingerprintTracker.physicalIPv4Fingerprint(allowedNames: trackedIPv4Names)
-            let signature = "\(path.status)|\(ifaces)|\(ipv4s)|\(path.isExpensive)|\(path.isConstrained)"
+            let hasLAN = !lanNames.isEmpty || path.usesInterfaceType(.wifi) || path.usesInterfaceType(.wiredEthernet)
+            LeverBridge.shared.setLANAvailable(hasLAN)
+            let effectivePhysicalNames: Set<String>? = trackedPhysicalNames.isEmpty ? nil : trackedPhysicalNames
+            let ipv4s = NetworkFingerprintTracker.activeIPv4Fingerprint(
+                physicalNames: effectivePhysicalNames,
+                vpnPathNames: vpnPathNames
+            )
+            let physicalCore = "\(path.status)|\(ifaces)|\(path.isExpensive)|\(path.isConstrained)"
+            let signature = "\(physicalCore)|\(vpnIfaces)|\(ipv4s)"
             let isSatisfied = path.status == .satisfied
-            let changed = tracker.recordPathUpdate(signature: signature, ipv4s: ipv4s, trackedNames: trackedIPv4Names)
+            let changed = tracker.recordPathUpdate(
+                signature: signature,
+                physicalCore: physicalCore,
+                ipv4s: ipv4s,
+                trackedPhysicalNames: effectivePhysicalNames,
+                vpnPathNames: vpnPathNames
+            )
             if !changed {
                 // Propagate initial path status on cold launch (e.g. starting in
                 // Airplane Mode) without triggering a redundant cold-start reconnect.
@@ -431,24 +455,56 @@ struct LeverApp: App {
 }
 
 private final class NetworkFingerprintTracker: @unchecked Sendable {
+    private static let foregroundDedupeWindow: TimeInterval = 3.0
+
     private let lock = NSLock()
     private var lastSignature: String?
+    private var lastPhysicalCore: String?
     private var lastIPv4s: String?
-    private var lastTrackedNames: Set<String>?
+    private var lastTrackedPhysicalNames: Set<String>?
+    private var lastVPNPathNames: Set<String> = []
+    private var foregroundReconciledIPv4s: String?
+    private var foregroundReconciledAt: Date?
 
-    func recordPathUpdate(signature: String, ipv4s: String, trackedNames: Set<String>) -> Bool {
+    func recordPathUpdate(
+        signature: String,
+        physicalCore: String,
+        ipv4s: String,
+        trackedPhysicalNames: Set<String>?,
+        vpnPathNames: Set<String>,
+        now: Date = Date()
+    ) -> Bool {
         lock.lock()
         defer { lock.unlock() }
         let previous = lastSignature
+        let previousPhysicalCore = lastPhysicalCore
         lastSignature = signature
+        lastPhysicalCore = physicalCore
         lastIPv4s = ipv4s
-        lastTrackedNames = trackedNames
+        lastTrackedPhysicalNames = trackedPhysicalNames
+        lastVPNPathNames = vpnPathNames
+
+        if let reconciledIPv4s = foregroundReconciledIPv4s,
+           let reconciledAt = foregroundReconciledAt {
+            foregroundReconciledIPv4s = nil
+            foregroundReconciledAt = nil
+            if now.timeIntervalSince(reconciledAt) < Self.foregroundDedupeWindow,
+               reconciledIPv4s == ipv4s,
+               previousPhysicalCore == physicalCore {
+                return false
+            }
+        }
         return previous != nil && previous != signature
     }
 
-    func consumeForegroundIPv4Change() -> Bool {
-        let allowed = lock.withLock { lastTrackedNames }
-        let current = Self.physicalIPv4Fingerprint(allowedNames: allowed)
+    func consumeForegroundNetworkChange(now: Date = Date()) -> Bool {
+        let (allowedPhysical, knownVPNPathNames) = lock.withLock {
+            (lastTrackedPhysicalNames, lastVPNPathNames)
+        }
+        let current = Self.activeIPv4Fingerprint(
+            physicalNames: allowedPhysical,
+            vpnPathNames: knownVPNPathNames
+        )
         lock.lock()
         defer { lock.unlock() }
         guard let previous = lastIPv4s else {
@@ -457,12 +513,27 @@ private final class NetworkFingerprintTracker: @unchecked Sendable {
         }
         if previous != current {
             lastIPv4s = current
+            foregroundReconciledIPv4s = current
+            foregroundReconciledAt = now
             return true
         }
         return false
     }
 
-    static func physicalIPv4Fingerprint(allowedNames: Set<String>?) -> String {
+    static func isVPNTunnelInterfaceName(_ name: String) -> Bool {
+        name.hasPrefix("utun") || name.hasPrefix("ipsec") || name.hasPrefix("ppp") || name.hasPrefix("tun")
+    }
+
+    /// Scans active non-link-local IPv4 addresses on physical interfaces plus active
+    /// VPN/proxy tunnels. System internal Apple `utun*` interfaces (IDS/Continuity) only
+    /// carry IPv6 link-local addresses and are naturally ignored; `ipsec*` is only included
+    /// when routed on the active `NWPath` so carrier Wi-Fi Calling `ipsec0` never causes churn.
+    static func activeIPv4Fingerprint(
+        physicalNames: Set<String>?,
+        vpnPathNames: Set<String>,
+        includeCellularFallback: Bool = true,
+        includeVPNTunnels: Bool = true
+    ) -> String {
         var ifaddr: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return "" }
         defer { freeifaddrs(ifaddr) }
@@ -481,16 +552,24 @@ private final class NetworkFingerprintTracker: @unchecked Sendable {
                 continue
             }
             let name = String(cString: namePtr)
-            if let allowedNames {
-                guard allowedNames.contains(name) else { continue }
+            let isPhysical: Bool
+            if let physicalNames {
+                isPhysical = physicalNames.contains(name)
             } else {
-                guard name.hasPrefix("en") || name.hasPrefix("pdp_ip") else { continue }
+                isPhysical = name.hasPrefix("en") || (includeCellularFallback && name.hasPrefix("pdp_ip"))
             }
+            let isVPN = includeVPNTunnels && (
+                name.hasPrefix("utun") ||
+                name.hasPrefix("tun") ||
+                name.hasPrefix("ppp") ||
+                vpnPathNames.contains(name)
+            )
+            guard isPhysical || isVPN else { continue }
             var sin = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
             var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
             if inet_ntop(AF_INET, &sin.sin_addr, &buf, socklen_t(INET_ADDRSTRLEN)) != nil {
                 let ip = String(cString: buf)
-                if !ip.hasPrefix("169.254.") {
+                if !ip.hasPrefix("169.254.") && !ip.hasPrefix("127.") {
                     entries.append("\(name)=\(ip)")
                 }
             }

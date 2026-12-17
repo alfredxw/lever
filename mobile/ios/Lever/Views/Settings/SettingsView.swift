@@ -927,6 +927,8 @@ struct DirectReconnectSheet: View {
     private var phoneToRelayState: HopState {
         if liveDevice.online { return .ok }
         switch disconnectStage {
+        case "relay_timeout":
+            return .unknown
         case "host_offline":
             return .ok
         case "local_offline", "cloud_auth_expired", "cloud_unreachable", "relay_unreachable":
@@ -976,6 +978,8 @@ struct DirectReconnectSheet: View {
             return L("Lever Cloud 登录态已失效，无法获取中继凭证。请重新登录后恢复远程连接。", "Your Lever Cloud sign-in has expired and cannot mint relay credentials. Sign in again to restore remote access.")
         case "cloud_unreachable":
             return L("手机暂时无法连接到 Lever Cloud 控制面，可能是当前网络受限或服务短暂波动，可直接点击重试。", "Unable to reach Lever Cloud control plane right now. Check your network or retry shortly.")
+        case "relay_timeout":
+            return L("等待电脑响应超时。请检查手机和电脑的网络，确认电脑已唤醒并运行 Lever 后重试。", "Timed out waiting for the computer. Check both devices’ connections and make sure the computer is awake and running Lever, then retry.")
         case "relay_unreachable":
             return L("手机无法连接到云端中继节点（本机 ↔ Relay 中断），请检查当前网络、VPN 或代理设置后重试。", "Cannot reach the Cloud Relay server (Phone ↔ Relay disconnected). Check your network, VPN, or proxy and retry.")
         case "host_offline":

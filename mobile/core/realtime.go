@@ -224,7 +224,9 @@ func (dr *directPeerRealtime) supervise(ctx context.Context) {
 		if err != nil {
 			var he *p.HTTPError
 			if errors.As(err, &he) && he.Revoked {
-				dr.core.handleDirectRevoked(dr.st)
+				if dr.st.Via == nil {
+					dr.core.handleDirectRevoked(dr.st)
+				}
 				return
 			}
 			needsFullRefresh.Store(true)
@@ -268,6 +270,7 @@ func (dr *directPeerRealtime) supervise(ctx context.Context) {
 		client := cgo.NewJsonClient(target.URL, cgo.Config{
 			TLSConfig:         target.TLSConfig,
 			NetDialContext:    target.DialContext,
+			Proxy:             target.Proxy,
 			HandshakeTimeout:  15 * time.Second,
 			ReadTimeout:       20 * time.Second,
 			WriteTimeout:      12 * time.Second,

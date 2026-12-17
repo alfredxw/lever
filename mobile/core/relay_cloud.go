@@ -167,20 +167,19 @@ func (c *core) saveMobileCloudConfigLocked(cfg mobileCloudConfig) error {
 	if cfg.ControlPlaneURL == "" {
 		cfg.ControlPlaneURL = defaultMobileCloudOrigin
 	}
+	prev := c.loadMobileCloudConfigLocked()
 	raw, _ := json.Marshal(cfg)
 	if err := c.secretSet(mobileCloudConfigKey, raw); err != nil {
 		return err
 	}
+	c.cloudStateMu.Lock()
+	c.cloudSessionExpired = false
+	c.cloudStateMu.Unlock()
+	if cfg.AccessToken == "" || !cfg.Enabled || !cfg.Registered || prev.AccountID != cfg.AccountID || prev.ControlPlaneURL != cfg.ControlPlaneURL {
+		c.clearMobileLeasesLocked()
+	}
 	if cfg.AccessToken == "" {
-		c.cloudStateMu.Lock()
-		c.cloudSessionExpired = false
-		clear(c.cloudConnectLeases)
-		c.cloudStateMu.Unlock()
 		_ = c.secretDelete(mobileCloudStatusCacheKey)
-	} else {
-		c.cloudStateMu.Lock()
-		c.cloudSessionExpired = false
-		c.cloudStateMu.Unlock()
 	}
 	c.syncMobileCloudClientTokens(cfg)
 	return nil
@@ -236,28 +235,17 @@ func (c *core) saveMobileCloudStatusCache(cache mobileCloudStatusCache) {
 	}
 }
 
-func (c *core) invalidateMobileConnectLease(hostID string) {
-	c.cloudStateMu.Lock()
-	if c.cloudConnectLeases != nil {
-		if hostID == "" {
-			clear(c.cloudConnectLeases)
-		} else {
-			delete(c.cloudConnectLeases, hostID)
-		}
-	}
-	c.cloudStateMu.Unlock()
-}
-
 func (c *core) syncMobileCloudClientTokens(cfg mobileCloudConfig) {
 	c.cloudCliMu.Lock()
 	defer c.cloudCliMu.Unlock()
 	if c.cloudCli == nil {
 		return
 	}
-	if c.cloudCliBase != cfg.ControlPlaneURL || cfg.AccessToken == "" {
+	if c.cloudCliBase != cfg.ControlPlaneURL || c.cloudCliAccountID != cfg.AccountID || cfg.AccessToken == "" {
 		c.cloudCli = nil
 		c.cloudCliBase = ""
 		c.cloudCliDevID = ""
+		c.cloudCliAccountID = ""
 		return
 	}
 	c.cloudCli.SetTokensWithExpiry(cfg.AccessToken, cfg.RefreshToken, cfg.AccessExpiresAt)
@@ -274,14 +262,15 @@ func (c *core) mobileCloudClient(cfg mobileCloudConfig) (*cloudclient.Client, er
 	}
 	c.cloudCliMu.Lock()
 	defer c.cloudCliMu.Unlock()
-	if c.cloudCli != nil && c.cloudCliBase == base && c.cloudCliDevID == id.ID {
+	if c.cloudCli != nil && c.cloudCliBase == base && c.cloudCliDevID == id.ID && c.cloudCliAccountID == cfg.AccountID {
 		return c.cloudCli, nil
 	}
 	plat := c.clientPlatform()
 	if plat == "" {
 		plat = "mobile"
 	}
-	cli := &cloudclient.Client{
+	var cli *cloudclient.Client
+	cli = &cloudclient.Client{
 		BaseURL:         base,
 		DeviceID:        id.ID,
 		DevicePriv:      ed25519.PrivateKey(id.PrivateKey),
@@ -290,11 +279,15 @@ func (c *core) mobileCloudClient(cfg mobileCloudConfig) (*cloudclient.Client, er
 		AccessExpiresAt: cfg.AccessExpiresAt,
 		UserAgent:       "Lever-Mobile/1 (" + plat + ")",
 		OnTokensRefreshed: func(acc cloudclient.Account, toks cloudclient.SessionTokens) {
+			c.cloudCfgMu.Lock()
+			defer c.cloudCfgMu.Unlock()
+			cur := c.loadMobileCloudConfigLocked()
+			if cur.AccessToken == "" || !c.currentCloudClient(cli, cur.AccountID) {
+				return
+			}
 			c.cloudStateMu.Lock()
 			c.cloudSessionExpired = false
 			c.cloudStateMu.Unlock()
-			c.cloudCfgMu.Lock()
-			cur := c.loadMobileCloudConfigLocked()
 			cur.AccessToken = toks.AccessToken
 			cur.RefreshToken = toks.RefreshToken
 			cur.AccessExpiresAt = toks.AccessExpiresAt
@@ -314,9 +307,14 @@ func (c *core) mobileCloudClient(cfg mobileCloudConfig) (*cloudclient.Client, er
 			}
 			raw, _ := json.Marshal(cur)
 			_ = c.secretSet(mobileCloudConfigKey, raw)
-			c.cloudCfgMu.Unlock()
 		},
 		OnAuthExpired: func(_ error) {
+			c.cloudCfgMu.Lock()
+			defer c.cloudCfgMu.Unlock()
+			if !c.currentCloudClient(cli, c.loadMobileCloudConfigLocked().AccountID) {
+				return
+			}
+			c.clearMobileLeasesLocked()
 			c.cloudStateMu.Lock()
 			c.cloudSessionExpired = true
 			c.cloudStateMu.Unlock()
@@ -325,6 +323,7 @@ func (c *core) mobileCloudClient(cfg mobileCloudConfig) (*cloudclient.Client, er
 	c.cloudCli = cli
 	c.cloudCliBase = base
 	c.cloudCliDevID = id.ID
+	c.cloudCliAccountID = cfg.AccountID
 	return cli, nil
 }
 
@@ -340,6 +339,18 @@ func (c *core) canDialRelayPeer(hostID string) bool {
 	}
 	ccfg := c.loadMobileCloudConfig()
 	return ccfg.Enabled && ccfg.AccessToken != "" && ccfg.Registered
+}
+
+type mobileRelayRoute struct {
+	endpoint string
+	quicPort int
+}
+
+func mobileTicketRoute(t cloudclient.ConnectTicket) mobileRelayRoute {
+	if t.CustomRelayURL != "" {
+		return mobileRelayRoute{strings.TrimRight(t.CustomRelayURL, "/"), mobileRelayQUICPort(t.CustomRelayURL, 0)}
+	}
+	return mobileRelayRoute{strings.TrimRight(t.Relay.Endpoint, "/"), t.Relay.QUICPort}
 }
 
 func mobileRelayQUICPort(customRelayURL string, fallbackPort int) int {
@@ -384,55 +395,6 @@ func extractNodeRouteFromPath(spacePath, path string) (string, string) {
 	return strings.TrimSpace(nodeID), "/" + route
 }
 
-func (c *core) getOrMintMobileConnectTicket(ctx context.Context, cli *cloudclient.Client, target string, forceFresh bool) (cloudclient.ConnectTicket, error) {
-	if !forceFresh {
-		c.cloudStateMu.RLock()
-		cached, ok := c.cloudConnectLeases[target]
-		c.cloudStateMu.RUnlock()
-		if ok && cached.Reusable && cached.Ticket != "" && time.Until(cached.ExpiresAt) > 2*time.Minute {
-			return cached, nil
-		}
-	}
-	doMint := func() (cloudclient.ConnectTicket, error) {
-		mintCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
-		defer cancel()
-		ct, err := cli.MintConnectTicket(mintCtx, target, relay.ProtocolMTLS)
-		if err != nil {
-			c.cloudStateMu.RLock()
-			cached, ok := c.cloudConnectLeases[target]
-			c.cloudStateMu.RUnlock()
-			if !forceFresh && ok && cached.Reusable && cached.Ticket != "" && time.Until(cached.ExpiresAt) > 15*time.Second {
-				return cached, nil
-			}
-			return cloudclient.ConnectTicket{}, err
-		}
-		if ct.Reusable {
-			c.cloudStateMu.Lock()
-			if c.cloudConnectLeases == nil {
-				c.cloudConnectLeases = map[string]cloudclient.ConnectTicket{}
-			}
-			c.cloudConnectLeases[target] = ct
-			c.cloudStateMu.Unlock()
-		}
-		return ct, nil
-	}
-	if forceFresh {
-		return doMint()
-	}
-	resCh := c.cloudTicketGroup.DoChan(target, func() (any, error) {
-		return doMint()
-	})
-	select {
-	case res := <-resCh:
-		if res.Err != nil {
-			return cloudclient.ConnectTicket{}, res.Err
-		}
-		return res.Val.(cloudclient.ConnectTicket), nil
-	case <-ctx.Done():
-		return cloudclient.ConnectTicket{}, ctx.Err()
-	}
-}
-
 func wrapMobileCloudTicketError(err error) error {
 	if err == nil {
 		return nil
@@ -443,25 +405,36 @@ func wrapMobileCloudTicketError(err error) error {
 	return &p.TransportError{Stage: multinode.DisconnectCloudUnreachable, Message: err.Error(), Err: err}
 }
 
-func wrapMobileRelayDialError(err error, cloudMode bool) error {
+func wrapMobileRelayDialError(err error, cloudMode bool, endpoint string) error {
 	if err == nil {
 		return nil
 	}
+	stage, message := multinode.DisconnectRelayUnreachable, err.Error()
 	var rce relay.ConnectError
-	if errors.As(err, &rce) {
-		if rce.Status == http.StatusServiceUnavailable || strings.Contains(strings.ToLower(rce.Message), "offline") {
-			return &p.TransportError{Stage: multinode.DisconnectHostOffline, Message: rce.Message, Err: err}
-		}
-		return &p.TransportError{Stage: multinode.DisconnectRelayUnreachable, Message: rce.Message, Err: err}
-	}
 	var rae relay.AuthError
-	if errors.As(err, &rae) {
-		if cloudMode {
-			return &p.TransportError{Stage: multinode.DisconnectCloudAuthExpired, Message: rae.Message, Err: err}
+	var timeout net.Error
+	var requestErr *url.Error
+	switch {
+	case errors.As(err, &rce):
+		message = rce.Message
+		if rce.Status == http.StatusServiceUnavailable || strings.Contains(strings.ToLower(message), "offline") {
+			stage = multinode.DisconnectHostOffline
 		}
-		return &p.TransportError{Stage: multinode.DisconnectRelayUnreachable, Message: rae.Message, Err: err}
+	case errors.As(err, &rae):
+		message = rae.Message
+		if cloudMode {
+			stage = multinode.DisconnectCloudAuthExpired
+		}
+	case errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &timeout) && timeout.Timeout()):
+		message = "Relay connection timed out"
+	case errors.As(err, &requestErr):
+		message = requestErr.Err.Error()
 	}
-	return &p.TransportError{Stage: multinode.DisconnectRelayUnreachable, Message: err.Error(), Err: err}
+	// Never display credentials, ticket parameters or the endpoint path.
+	if u, parseErr := url.Parse(endpoint); parseErr == nil && u.Hostname() != "" {
+		message = u.Hostname() + " · " + message
+	}
+	return &p.TransportError{Stage: stage, Message: message, Err: err}
 }
 
 func (c *core) dialRelayPeer(ctx context.Context, hostID, addr string) (net.Conn, error) {
@@ -478,43 +451,41 @@ func (c *core) dialRelayPeer(ctx context.Context, hostID, addr string) (net.Conn
 		if err != nil {
 			cloudErr = err
 		} else {
-			ct, err := c.getOrMintMobileConnectTicket(ctx, cli, target, false)
+			ct, err := c.getOrMintMobileConnectTicket(ctx, cli, target, nil)
 			if err == nil {
 				dialCT := func(t cloudclient.ConnectTicket) (net.Conn, error) {
-					endpoint := strings.TrimRight(t.Relay.Endpoint, "/")
-					quicPort := t.Relay.QUICPort
-					if t.CustomRelayURL != "" {
-						endpoint = strings.TrimRight(t.CustomRelayURL, "/")
-						quicPort = mobileRelayQUICPort(t.CustomRelayURL, 0)
-					}
+					route := mobileTicketRoute(t)
 					var tlsCfg *tls.Config
 					if ccfg.RelayTLSPin != "" {
 						tlsCfg = p.PinnedTLSConfig(ccfg.RelayTLSPin)
 					}
-					return relay.DialConnect(ctx, relay.DialOptions{
-						Endpoint:     endpoint,
-						QUICPort:     quicPort,
+					conn, dialErr := relay.DialConnect(ctx, relay.DialOptions{
+						Endpoint:     route.endpoint,
+						QUICPort:     route.quicPort,
 						Ticket:       t.Ticket,
 						DeviceID:     cli.DeviceID,
 						TargetHostID: target,
 						Protocol:     relay.ProtocolMTLS,
 						TLSConfig:    tlsCfg,
 					})
+					return conn, wrapMobileRelayDialError(dialErr, true, route.endpoint)
 				}
 				conn, dErr := dialCT(ct)
-				if dErr != nil {
+				if dErr != nil && !errors.Is(ctx.Err(), context.Canceled) {
 					var authErr relay.AuthError
-					if errors.As(dErr, &authErr) {
-						c.invalidateMobileConnectLease(target)
-						if fresh, fErr := c.getOrMintMobileConnectTicket(ctx, cli, target, true); fErr == nil {
-							conn, dErr = dialCT(fresh)
+					var rejection relay.ConnectError
+					failed := failedRelayDial{ticket: ct.Ticket, auth: errors.As(dErr, &authErr)}
+					if !errors.As(dErr, &rejection) || rejection.Status >= 500 {
+						fresh, refreshErr := c.getOrMintMobileConnectTicket(ctx, cli, target, &failed)
+						if refreshErr != nil && failed.auth {
+							return nil, wrapMobileCloudTicketError(refreshErr)
+						}
+						if refreshErr == nil && ctx.Err() == nil && (failed.auth || mobileTicketRoute(fresh) != mobileTicketRoute(ct)) {
+							return dialCT(fresh)
 						}
 					}
 				}
-				if dErr != nil {
-					return nil, wrapMobileRelayDialError(dErr, true)
-				}
-				return conn, nil
+				return conn, dErr
 			}
 			cloudErr = wrapMobileCloudTicketError(err)
 			var apiErr *cloudclient.APIError
@@ -546,7 +517,7 @@ func (c *core) dialRelayPeer(ctx context.Context, hostID, addr string) (net.Conn
 			TLSConfig:    tlsCfg,
 		})
 		if dErr != nil {
-			return nil, wrapMobileRelayDialError(dErr, false)
+			return nil, wrapMobileRelayDialError(dErr, false, rcfg.Endpoint)
 		}
 		return conn, nil
 	}
@@ -806,9 +777,7 @@ func (c *core) handleRelayCloudRequest(reqID uint64, method, path, body string) 
 				wg.Wait()
 
 				if authErr != nil {
-					c.cloudStateMu.Lock()
-					c.cloudSessionExpired = true
-					c.cloudStateMu.Unlock()
+					cli.OnAuthExpired(authErr)
 					out["sessionExpired"] = true
 					out["error"] = authErr.Error()
 				}
@@ -2137,9 +2106,7 @@ func (c *core) syncMobileCloudHosts(ctx context.Context) (int, error) {
 	res, err := cli.ListDevices(ctx)
 	if err != nil {
 		if cloudclient.IsDefinitiveAuthError(err) {
-			c.cloudStateMu.Lock()
-			c.cloudSessionExpired = true
-			c.cloudStateMu.Unlock()
+			cli.OnAuthExpired(err)
 		}
 		return 0, err
 	}
@@ -2510,11 +2477,8 @@ func (c *core) enqueueMobileDropbox(ctx context.Context, targetHostID string, ta
 	ccfg := c.loadMobileCloudConfig()
 	if ccfg.Enabled && ccfg.AccessToken != "" && ccfg.Registered {
 		if cli, cerr := c.mobileCloudClient(ccfg); cerr == nil {
-			if ct, terr := c.getOrMintMobileConnectTicket(ctx, cli, targetHostID, false); terr == nil {
-				endpoint = strings.TrimRight(ct.Relay.Endpoint, "/")
-				if ct.CustomRelayURL != "" {
-					endpoint = strings.TrimRight(ct.CustomRelayURL, "/")
-				}
+			if ct, terr := c.getOrMintMobileConnectTicket(ctx, cli, targetHostID, nil); terr == nil {
+				endpoint = mobileTicketRoute(ct).endpoint
 				tlsPin = ccfg.RelayTLSPin
 				ticket = ct.Ticket
 			}

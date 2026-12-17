@@ -61,8 +61,6 @@ import (
 	"time"
 	"unsafe"
 
-	"golang.org/x/sync/singleflight"
-
 	"lever/internal/bonjour"
 	"lever/internal/cloudclient"
 	"lever/internal/lanclient"
@@ -92,11 +90,11 @@ type pushPreference struct {
 }
 
 type core struct {
-	mu             sync.Mutex
-	accountMu      sync.Mutex
-	pushMu         sync.Mutex
-	reqMu          sync.Mutex
-	reqCancels     map[uint64]context.CancelFunc
+	mu           sync.Mutex
+	accountMu    sync.Mutex
+	pushMu       sync.Mutex
+	reqMu        sync.Mutex
+	reqCancels   map[uint64]context.CancelFunc
 	directory    multinode.MobileDirectory
 	terminal     multinode.MobileTerminal
 	ports        multinode.MobilePortForwarder
@@ -113,21 +111,21 @@ type core struct {
 	secretCacheMu sync.RWMutex
 	secretCache   map[string][]byte
 
-	cloudCfgMu           sync.Mutex
-	cloudCliMu           sync.Mutex
-	cloudCli             *cloudclient.Client
-	cloudCliBase         string
-	cloudCliDevID        string
-	cloudStateMu         sync.RWMutex
-	cloudSessionExpired  bool
-	cloudConnectLeases   map[string]cloudclient.ConnectTicket
-	cloudTicketGroup     singleflight.Group
-	cloudProvidersCache  *cloudclient.AuthProvidersResult
-	cloudProvidersURL    string
-	cloudProvidersAt     time.Time
-	oauthMu              sync.Mutex
-	pendingOAuth         map[string]mobilePendingOAuth
-	activeCloudInvites   map[string]mobileActiveCloudInvite
+	cloudCfgMu          sync.Mutex
+	cloudCliMu          sync.Mutex
+	cloudCli            *cloudclient.Client
+	cloudCliBase        string
+	cloudCliDevID       string
+	cloudStateMu        sync.RWMutex
+	cloudSessionExpired bool
+	cloudLeases         *mobileLeaseCache // guarded by cloudCfgMu
+	cloudCliAccountID   string
+	cloudProvidersCache *cloudclient.AuthProvidersResult
+	cloudProvidersURL   string
+	cloudProvidersAt    time.Time
+	oauthMu             sync.Mutex
+	pendingOAuth        map[string]mobilePendingOAuth
+	activeCloudInvites  map[string]mobileActiveCloudInvite
 
 	cbMu         sync.RWMutex
 	getFn        C.lever_secret_get_fn
@@ -495,7 +493,6 @@ func (c *core) reconnectAnyPeer(ctx context.Context, hostID string) (p.Device, e
 	if _, ok := accounts.DirectPeer(hostID); !ok {
 		return p.Device{}, errors.New(c.tr("未找到对应的已配对设备", "Paired device not found"))
 	}
-	c.invalidateMobileConnectLease(hostID)
 	relay.ResetTransportHints()
 	c.lan.ClearDiscoveryBackoff()
 	c.lan.ResetIdle()
@@ -660,6 +657,7 @@ func (c *core) prepareReconnect(forceRestart bool) {
 	// forceRestart=true to recycle potentially NAT-dead idle sockets immediately.
 	if !forceRestart {
 		if c.directory.HasOfflineNode() {
+			relay.ResetTransportHints()
 			cloudclient.ResetIdleConnections()
 			c.directory.ResetRouteHysteresis()
 			c.lan.ResetIdle()
@@ -701,6 +699,7 @@ func (c *core) forget(st p.ClientState) (bool, error) {
 	if !removed {
 		return false, nil
 	}
+	c.forgetMobileLease(st.Membership.Hub.ID)
 	c.lan.Forget(st)
 	c.terminal.Close()
 	c.ports.CloseAll()
@@ -1366,12 +1365,40 @@ func (c *core) reconcileRealtimeRoutes() {
 	c.reconcileMu.Lock()
 	defer c.reconcileMu.Unlock()
 
+	// Shared SSH nodes are discovered after watch() starts. Keep them out
+	// of persisted direct accounts and scope subscriptions to this gateway.
+	shared := c.directory.SharedPeers()
+	var retired []*directPeerRealtime
 	c.mu.Lock()
+	if ctx := c.watchCtx; ctx != nil {
+		for id, dr := range c.directRTs {
+			if dr.st.Via == nil {
+				continue
+			}
+			st, ok := shared[id]
+			if !ok || st.DirectGrant != dr.st.DirectGrant || st.Via.DirectGrant != dr.st.Via.DirectGrant {
+				retired = append(retired, dr)
+				delete(c.directRTs, id)
+			}
+		}
+		for id, st := range shared {
+			parent := c.directRTs[st.Via.Membership.Hub.ID]
+			if parent == nil || parent.st.DirectGrant != st.Via.DirectGrant || c.directRTs[id] != nil {
+				continue
+			}
+			dr := newDirectPeerRealtime(c, st, id)
+			c.directRTs[id] = dr
+			dr.Start(ctx)
+		}
+	}
 	directs := make(map[string]*directPeerRealtime, len(c.directRTs))
 	for id, dr := range c.directRTs {
 		directs[id] = dr
 	}
 	c.mu.Unlock()
+	for _, dr := range retired {
+		dr.Close()
+	}
 
 	if len(directs) == 0 {
 		return

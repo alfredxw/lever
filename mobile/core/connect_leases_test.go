@@ -1,0 +1,219 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"lever/internal/cloudclient"
+	"lever/internal/multinode"
+)
+
+func leaseClient(t *testing.T, c *core) *cloudclient.Client {
+	t.Helper()
+	cli, err := c.mobileCloudClient(c.loadMobileCloudConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cli
+}
+
+func leaseCloud(t *testing.T, c *core, mint func(int32) cloudclient.ConnectTicket) *atomic.Int32 {
+	t.Helper()
+	var count atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/relay/connect-ticket" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(mint(count.Add(1)))
+	}))
+	t.Cleanup(srv.Close)
+	if err := c.saveMobileCloudConfig(mobileCloudConfig{Enabled: true, Registered: true, Endorsed: true, AccountID: "a", AccessToken: "access", ControlPlaneURL: srv.URL}); err != nil {
+		t.Fatal(err)
+	}
+	return &count
+}
+
+func testLease(ticket string, ttl time.Duration) cloudclient.ConnectTicket {
+	return cloudclient.ConnectTicket{Ticket: ticket, Reusable: true, ExpiresAt: time.Now().Add(ttl), Relay: cloudclient.RelayNode{Endpoint: "https://relay.example.org"}, CustomRelayURL: "https://custom.example.org"}
+}
+
+func TestMobileLeaseColdStartManualReconnect(t *testing.T) {
+	c := newCore()
+	st, priv := mobileRelayState()
+	st.CloudAccountID = "a"
+	host := st.Membership.Hub.ID
+	raw, _ := json.Marshal(multinode.Accounts{ClientState: st})
+	if err := c.secretSet(accountKey, raw); err != nil {
+		t.Fatal(err)
+	}
+	count := leaseCloud(t, c, func(n int32) cloudclient.ConnectTicket { return testLease("cached", 30*time.Minute) })
+	if _, err := c.getOrMintMobileConnectTicket(t.Context(), leaseClient(t, c), host, nil); err != nil {
+		t.Fatal(err)
+	}
+	restarted := newCore()
+	restarted.memStore = c.memStore
+	cli := leaseClient(t, restarted)
+	addr, stop := startTestDirectHost(t, host, "Mac", priv)
+	defer stop()
+	restarted.lan.SetLANAvailable(false)
+	restarted.lan.DialCustom = func(ctx context.Context, id, _ string) (net.Conn, error) {
+		ct, err := restarted.getOrMintMobileConnectTicket(ctx, cli, id, nil)
+		if err != nil {
+			return nil, err
+		}
+		if ct.CustomRelayURL != "https://custom.example.org" || ct.Ticket != "cached" {
+			return nil, errors.New("lost custom route")
+		}
+		return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+	}
+	dev, err := restarted.reconnectAnyPeer(t.Context(), host)
+	if err != nil || !dev.Online || count.Load() != 1 {
+		t.Fatalf("online=%v err=%v mints=%d", dev.Online, err, count.Load())
+	}
+	if _, err := restarted.forget(st); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := restarted.secretGet(mobileLeasesKey); !errors.Is(err, errSecretNotFound) {
+		t.Fatal("unpair retained lease")
+	}
+}
+
+func TestMobileLeaseRefreshDoesNotBlockOrResurrectLogout(t *testing.T) {
+	c := newCore()
+	started, release := make(chan struct{}), make(chan struct{})
+	count := leaseCloud(t, c, func(n int32) cloudclient.ConnectTicket {
+		if n == 1 {
+			return testLease("old", time.Minute)
+		}
+		if n == 2 {
+			close(started)
+			<-release
+		}
+		return testLease("new", time.Hour)
+	})
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	})
+	cli := leaseClient(t, c)
+	if _, err := c.getOrMintMobileConnectTicket(t.Context(), cli, "h", nil); err != nil {
+		t.Fatal(err)
+	}
+	c.cloudLeases = nil // cold start within the renewal window
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	for range 5 {
+		ct, err := c.getOrMintMobileConnectTicket(ctx, cli, "h", nil)
+		if err != nil || ct.Ticket != "old" {
+			t.Fatalf("cache blocked: %v", err)
+		}
+	}
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("refresh not started")
+	}
+	done := c.cloudLeases.Hosts["h"].flight.DoChan("mint", func() (any, error) { return nil, errors.New("expected pending renewal") })
+	if err := c.saveMobileCloudConfig(mobileCloudConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	if res := <-done; !errors.Is(res.Err, context.Canceled) {
+		t.Fatalf("late refresh: %v", res.Err)
+	}
+	cli.OnTokensRefreshed(cloudclient.Account{ID: "a"}, cloudclient.SessionTokens{AccessToken: "late"})
+	if count.Load() != 2 || c.loadMobileCloudConfig().AccessToken != "" {
+		t.Fatal("late refresh restored session or minted repeatedly")
+	}
+	if _, err := c.secretGet(mobileLeasesKey); !errors.Is(err, errSecretNotFound) {
+		t.Fatal("late refresh restored credential")
+	}
+}
+
+func TestMobileLeaseExpiryAndRejection(t *testing.T) {
+	c := newCore()
+	count := leaseCloud(t, c, func(n int32) cloudclient.ConnectTicket {
+		switch n {
+		case 1:
+			return testLease("expiring", 10*time.Second)
+		case 2:
+			return testLease("rejected", time.Hour)
+		case 3:
+			return testLease("replacement", time.Hour)
+		default:
+			return testLease("other", time.Hour)
+		}
+	})
+	cli := leaseClient(t, c)
+	rejected := &failedRelayDial{ticket: "rejected", auth: true}
+	for _, tc := range []struct {
+		fail *failedRelayDial
+		want string
+	}{{nil, "expiring"}, {nil, "rejected"}, {rejected, "replacement"}, {rejected, "replacement"}} {
+		ct, err := c.getOrMintMobileConnectTicket(t.Context(), cli, "h", tc.fail)
+		if err != nil || ct.Ticket != tc.want {
+			t.Fatalf("expected %s, err=%v mints=%d", tc.want, err, count.Load())
+		}
+	}
+	cfg := c.loadMobileCloudConfig()
+	cfg.AccountID = "b"
+	if err := c.saveMobileCloudConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	ct, err := c.getOrMintMobileConnectTicket(t.Context(), leaseClient(t, c), "h", nil)
+	if err != nil || ct.Ticket != "other" || count.Load() != 4 {
+		t.Fatalf("wrong account lease: %v", err)
+	}
+}
+
+func TestMobileLeaseRouteChangeAfterRestart(t *testing.T) {
+	for _, status := range []int{http.StatusUnauthorized, http.StatusServiceUnavailable} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			var oldHits, newHits atomic.Int32
+			old := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				oldHits.Add(1)
+				http.Error(w, "stale route", status)
+			}))
+			defer old.Close()
+			next := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				newHits.Add(1)
+				if r.Header.Get("Authorization") != "Bearer updated" {
+					t.Error("wrong ticket on new route")
+				}
+				http.Error(w, "new relay reached", http.StatusPaymentRequired)
+			}))
+			defer next.Close()
+			c := newCore()
+			count := leaseCloud(t, c, func(n int32) cloudclient.ConnectTicket {
+				ct := testLease("updated", time.Hour)
+				ct.CustomRelayURL = next.URL
+				if n == 1 {
+					ct.Ticket = "original"
+					ct.CustomRelayURL = old.URL
+				}
+				return ct
+			})
+			if _, err := c.getOrMintMobileConnectTicket(t.Context(), leaseClient(t, c), "target", nil); err != nil {
+				t.Fatal(err)
+			}
+			restarted := newCore()
+			restarted.memStore = c.memStore
+			_, err := restarted.dialRelayPeer(t.Context(), "target", "")
+			if err == nil || oldHits.Load() != 1 || newHits.Load() != 1 || count.Load() != 2 {
+				t.Fatalf("old=%d new=%d mint=%d err=%v", oldHits.Load(), newHits.Load(), count.Load(), err)
+			}
+		})
+	}
+}

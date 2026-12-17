@@ -8,11 +8,13 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"io"
 	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -1031,4 +1033,23 @@ func mustBase64URL(b []byte) []byte {
 		}
 	}
 	return out
+}
+
+func TestRelayDialDiagnostic(t *testing.T) {
+	const endpoint = "https://user:secret@relay.example.org:443/private?ticket=secret"
+	for _, cloud := range []bool{true, false} {
+		err := wrapMobileRelayDialError(context.DeadlineExceeded, cloud, endpoint)
+		if !errors.Is(err, context.DeadlineExceeded) || err.Error() != "relay.example.org · Relay connection timed out" {
+			t.Fatal(err)
+		}
+	}
+	requestErr := &url.Error{Op: "Get", URL: endpoint, Err: io.EOF}
+	if got := wrapMobileRelayDialError(requestErr, true, endpoint).Error(); got != "relay.example.org · EOF" {
+		t.Fatal(got)
+	}
+	var auth relay.AuthError
+	err := wrapMobileRelayDialError(relay.AuthError{Message: "expired"}, true, endpoint)
+	if !errors.As(err, &auth) {
+		t.Fatal("lost retryable auth error")
+	}
 }

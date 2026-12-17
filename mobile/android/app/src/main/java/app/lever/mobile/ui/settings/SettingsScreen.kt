@@ -681,6 +681,7 @@ fun SettingsScreen(
             stage == "local_offline" -> L("本机无可用网络，请检查 Wi-Fi 或移动数据后重试。", "No internet on this phone. Check Wi-Fi or mobile data and retry.")
             stage == "cloud_auth_expired" -> L("Lever Cloud 登录态已过期，请前往账号页重新登录。", "Lever Cloud session expired. Sign in again to restore access.")
             stage == "cloud_unreachable" -> L("本机无法连接 Lever Cloud 控制面，请检查网络后重试。", "Cannot reach Lever Cloud control plane. Check network and retry.")
+            stage == "relay_timeout" -> L("等待电脑响应超时。请检查手机和电脑的网络，确认电脑已唤醒并运行 Lever 后重试。", "Timed out waiting for the computer. Check both devices’ connections and make sure the computer is awake and running Lever, then retry.")
             stage == "relay_unreachable" -> L("本机 ↔ 云端中继连接中断，请检查当前网络/代理后点击立即重连。", "Phone ↔ Cloud Relay disconnected. Check network/proxy and retry.")
             stage == "host_offline" -> L("本机已连上云端中继，但目标电脑当前离线（可能已休眠或未启动 Lever）。", "Phone ↔ Cloud Relay is reachable, but the target computer is offline.")
             else -> L("局域网未连接，可点按立即重试或在下方更新电脑的局域网 IP:Port。", "LAN disconnected. Retry or update the computer's LAN IP:Port below.")
@@ -705,7 +706,7 @@ fun SettingsScreen(
                         val hop1Ok = liveDev?.online == true || stage == "host_offline"
                         val hop2Ok = liveDev?.online == true
                         Text(
-                            text = "${L("本机", "Phone")} ${if (hop1Ok) "✓" else "✗"} → ${L("云端中继", "Cloud Relay")} ${if (hop2Ok) "✓" else if (hop1Ok) "✗" else "?"} → ${peer.hostName.ifBlank { L("目标电脑", "Host") }}",
+                            text = "${L("本机", "Phone")} ${if (hop1Ok) "✓" else if (stage == "relay_timeout") "?" else "✗"} → ${L("云端中继", "Cloud Relay")} ${if (hop2Ok) "✓" else if (hop1Ok) "✗" else "?"} → ${peer.hostName.ifBlank { L("目标电脑", "Host") }}",
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.SemiBold,
                             color = if (hop2Ok) colors.runningEmerald else if (hop1Ok) colors.approvalAmber else colors.unreadRed,
@@ -716,6 +717,11 @@ fun SettingsScreen(
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.inkSecondary,
                     )
+                    if (liveDev?.online != true && stage == "relay_unreachable") {
+                        (liveDev?.disconnectReason ?: peer.disconnectReason)?.takeIf { it.isNotBlank() }?.let {
+                            Text(it, style = MaterialTheme.typography.bodySmall, color = colors.inkSecondary)
+                        }
+                    }
                     if (!retryErr.isNullOrBlank()) {
                         Text(
                             retryErr.orEmpty(),
