@@ -719,11 +719,34 @@ function DecisionStreamCard({
           "PATCH",
         );
       } else if (item.kind === "automation_run" && item.automationRun) {
-        await host.api(
-          `/tasks/automation-runs/${encodeURIComponent(item.automationRun.id)}`,
-          { done: true },
-          "PATCH",
+        const hasLinkedTriage = (item.linkedIssues ?? []).some(
+          (linked) => linked.status === "triage" && !linked.archived && !linked.done,
         );
+        if (hasLinkedTriage) {
+          try {
+            await host.api(
+              "/tasks/automation-runs/batch",
+              {
+                ids: [item.automationRun.id],
+                done: true,
+                dismissLinkedIssues: true,
+              } satisfies AutomationRunBatchUpdate,
+              "POST",
+            );
+          } catch {
+            await host.api(
+              `/tasks/automation-runs/${encodeURIComponent(item.automationRun.id)}`,
+              { done: true },
+              "PATCH",
+            );
+          }
+        } else {
+          await host.api(
+            `/tasks/automation-runs/${encodeURIComponent(item.automationRun.id)}`,
+            { done: true },
+            "PATCH",
+          );
+        }
         onUnsnoozeLocal?.(item.id);
       }
 
@@ -780,6 +803,18 @@ function DecisionStreamCard({
           "PATCH",
         );
         invalidateDomainQueries();
+      } else if (item.kind === "automation_run" && item.automationRun) {
+        try {
+          await host.api(
+            `/tasks/automation-runs/${encodeURIComponent(item.automationRun.id)}`,
+            { snoozedUntil: untilMs },
+            "PATCH",
+          );
+          onUnsnoozeLocal?.(item.id);
+          invalidateDomainQueries();
+        } catch {
+          onSnoozeLocal?.(item.id, untilMs);
+        }
       } else if (item.kind === "automation_run") {
         onSnoozeLocal?.(item.id, untilMs);
       }
@@ -803,6 +838,18 @@ function DecisionStreamCard({
           "PATCH",
         );
         invalidateDomainQueries();
+      } else if (item.kind === "automation_run" && item.automationRun) {
+        try {
+          await host.api(
+            `/tasks/automation-runs/${encodeURIComponent(item.automationRun.id)}`,
+            { snoozedUntil: 0 },
+            "PATCH",
+          );
+          invalidateDomainQueries();
+        } catch {
+          // Older remote hosts fall back to local snooze removal below.
+        }
+        onUnsnoozeLocal?.(item.id);
       } else {
         onUnsnoozeLocal?.(item.id);
       }
@@ -827,11 +874,34 @@ function DecisionStreamCard({
           "PATCH",
         );
       } else if (item.kind === "automation_run" && item.automationRun) {
-        await host.api(
-          `/tasks/automation-runs/${encodeURIComponent(item.automationRun.id)}`,
-          { done: true },
-          "PATCH",
+        const hasLinkedTriage = (item.linkedIssues ?? []).some(
+          (linked) => linked.status === "triage" && !linked.archived && !linked.done,
         );
+        if (hasLinkedTriage) {
+          try {
+            await host.api(
+              "/tasks/automation-runs/batch",
+              {
+                ids: [item.automationRun.id],
+                done: true,
+                dismissLinkedIssues: true,
+              } satisfies AutomationRunBatchUpdate,
+              "POST",
+            );
+          } catch {
+            await host.api(
+              `/tasks/automation-runs/${encodeURIComponent(item.automationRun.id)}`,
+              { done: true },
+              "PATCH",
+            );
+          }
+        } else {
+          await host.api(
+            `/tasks/automation-runs/${encodeURIComponent(item.automationRun.id)}`,
+            { done: true },
+            "PATCH",
+          );
+        }
         onUnsnoozeLocal?.(item.id);
       }
       invalidateDomainQueries();
@@ -2012,10 +2082,17 @@ export function AttentionInbox({
         }
         if (item.kind === "automation_run" && item.automationRun) {
           bucket.autoRunIds.push(item.automationRun.id);
-          if (mode === "accept") {
-            for (const linked of item.linkedIssues ?? []) {
-              if (linked.status === "triage") {
+          for (const linked of item.linkedIssues ?? []) {
+            if (linked.status === "triage" && !linked.archived && !linked.done) {
+              if (mode === "accept") {
                 bucket.autoLinkedIssueIds.push(linked.id);
+              } else {
+                bucket.triageIssueIds.push(linked.id);
+                bucket.previousIssueStates.push({
+                  id: linked.id,
+                  status: linked.status,
+                  archived: Boolean(linked.archived),
+                });
               }
             }
           }
@@ -2175,58 +2252,106 @@ export function AttentionInbox({
         return next;
       });
 
-      const workByHost = new Map<
+      const byHost = new Map<
         string,
-        { host: ReturnType<typeof resolveHost>; issueIds: string[] }
+        {
+          host: ReturnType<typeof resolveHost>;
+          issueIds: string[];
+          autoRunIds: string[];
+          autoItemIds: string[];
+        }
       >();
-      const localAutoIds: string[] = [];
+      const fallbackLocalAutoIds: string[] = [];
 
       for (const item of actionable) {
+        let bucket = byHost.get(item.hostId);
+        if (!bucket) {
+          bucket = {
+            host: resolveHost(item.hostId, item.nodeId),
+            issueIds: [],
+            autoRunIds: [],
+            autoItemIds: [],
+          };
+          byHost.set(item.hostId, bucket);
+        }
         if (item.kind === "work_item" && item.issue) {
-          let bucket = workByHost.get(item.hostId);
-          if (!bucket) {
-            bucket = {
-              host: resolveHost(item.hostId, item.nodeId),
-              issueIds: [],
-            };
-            workByHost.set(item.hostId, bucket);
-          }
           bucket.issueIds.push(item.issue.id);
+        } else if (item.kind === "automation_run" && item.automationRun) {
+          bucket.autoRunIds.push(item.automationRun.id);
+          bucket.autoItemIds.push(item.id);
         } else if (item.kind === "automation_run") {
-          localAutoIds.push(item.id);
+          fallbackLocalAutoIds.push(item.id);
           onSnoozeLocal?.(item.id, untilMs);
         }
       }
 
       try {
         await Promise.allSettled(
-          [...workByHost.values()].map(async (bucket) => {
-            await bucket.host.api(
-              "/tasks/issues/batch",
-              {
-                ids: bucket.issueIds,
-                action: "snooze",
-                snoozedUntil: untilMs,
-              } satisfies IssueBatchUpdate,
-              "POST",
-            );
+          [...byHost.values()].map(async (bucket) => {
+            if (bucket.issueIds.length > 0) {
+              await bucket.host.api(
+                "/tasks/issues/batch",
+                {
+                  ids: bucket.issueIds,
+                  action: "snooze",
+                  snoozedUntil: untilMs,
+                } satisfies IssueBatchUpdate,
+                "POST",
+              );
+            }
+            if (bucket.autoRunIds.length > 0) {
+              try {
+                await bucket.host.api(
+                  "/tasks/automation-runs/batch",
+                  {
+                    ids: bucket.autoRunIds,
+                    done: false,
+                    snoozedUntil: untilMs,
+                  } satisfies AutomationRunBatchUpdate,
+                  "POST",
+                );
+                for (const id of bucket.autoItemIds) onUnsnoozeLocal?.(id);
+              } catch {
+                for (const id of bucket.autoItemIds) {
+                  fallbackLocalAutoIds.push(id);
+                  onSnoozeLocal?.(id, untilMs);
+                }
+              }
+            }
             invalidateHostAttention(bucket.host);
           }),
         );
 
         const undoSnooze = async () => {
           clearOptimisticallyDismissedMany(targetIds);
-          for (const id of localAutoIds) onUnsnoozeLocal?.(id);
+          for (const id of fallbackLocalAutoIds) onUnsnoozeLocal?.(id);
           await Promise.allSettled(
-            [...workByHost.values()].map(async (bucket) => {
-              await bucket.host.api(
-                "/tasks/issues/batch",
-                {
-                  ids: bucket.issueIds,
-                  action: "unsnooze",
-                } satisfies IssueBatchUpdate,
-                "POST",
-              );
+            [...byHost.values()].map(async (bucket) => {
+              if (bucket.issueIds.length > 0) {
+                await bucket.host.api(
+                  "/tasks/issues/batch",
+                  {
+                    ids: bucket.issueIds,
+                    action: "unsnooze",
+                  } satisfies IssueBatchUpdate,
+                  "POST",
+                );
+              }
+              if (bucket.autoRunIds.length > 0) {
+                try {
+                  await bucket.host.api(
+                    "/tasks/automation-runs/batch",
+                    {
+                      ids: bucket.autoRunIds,
+                      done: false,
+                      snoozedUntil: 0,
+                    } satisfies AutomationRunBatchUpdate,
+                    "POST",
+                  );
+                } catch {
+                  // Already cleared local fallback above.
+                }
+              }
               invalidateHostAttention(bucket.host);
             }),
           );
@@ -2351,6 +2476,18 @@ export function AttentionInbox({
             "PATCH",
           );
           invalidateHostAttention(itemHost);
+        } else if (item.kind === "automation_run" && item.automationRun) {
+          try {
+            await itemHost.api(
+              `/tasks/automation-runs/${encodeURIComponent(item.automationRun.id)}`,
+              { snoozedUntil: untilMs },
+              "PATCH",
+            );
+            onUnsnoozeLocal?.(item.id);
+            invalidateHostAttention(itemHost);
+          } catch {
+            onSnoozeLocal?.(item.id, untilMs);
+          }
         } else if (item.kind === "automation_run") {
           onSnoozeLocal?.(item.id, untilMs);
         }

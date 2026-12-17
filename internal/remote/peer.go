@@ -1571,6 +1571,10 @@ func (q *peerRequest) events(w http.ResponseWriter, r *http.Request) (any, error
 				e.NodeID = q.host.App.Store.DeviceID
 				return true, nil
 			}
+			if allowAdmin && chat == "" && e.Type == "script-decision" {
+				e.NodeID = q.host.App.Store.DeviceID
+				return true, nil
+			}
 			if chat == "" && e.Type == "provider-usage" {
 				e.NodeID = q.host.App.Store.DeviceID
 				return true, nil

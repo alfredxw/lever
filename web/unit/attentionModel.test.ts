@@ -693,3 +693,70 @@ test("selectUnifiedAttentionItems syncs cards with Topic follow-up progress unde
   assert.equal(updated.title, "Merged PR #428 and verified recovery");
   assert.equal(updated.runId, "r-ru2");
 });
+
+test("selectUnifiedAttentionItems respects server-persisted automation run snoozedUntil and covers linked issues", () => {
+  const now = Date.parse("2026-12-17T10:00:00Z");
+  const overview = {
+    agents: [{ id: "ag-core", name: "Core Agent" }],
+    chats: [],
+    conversations: [],
+    runs: [],
+    requests: [],
+  } as unknown as Overview;
+  const automations: Automation[] = [
+    {
+      id: "plan-digest",
+      name: "Daily Digest",
+      notifyPolicy: "always",
+      destination: { mode: "topic", agentId: "ag-core" },
+    } as unknown as Automation,
+  ];
+  const automationRuns: AutomationRun[] = [
+    {
+      id: "arun-server-snoozed",
+      automationId: "plan-digest",
+      name: "Daily Digest",
+      trigger: "schedule",
+      status: "completed",
+      done: false,
+      snoozedUntil: now + 3 * 3600_000,
+      createdAt: "2026-12-17T08:00:00Z",
+      finishedAt: "2026-12-17T08:02:00Z",
+      reportItems: ["2 pending PRs"],
+      workItemIds: ["iss-linked-snoozed"],
+      notificationState: "active",
+    } as unknown as AutomationRun,
+  ];
+  const issues: Issue[] = [
+    {
+      id: "iss-linked-snoozed",
+      title: "Review PR #99",
+      status: "triage",
+      boardStatus: "triage",
+      done: false,
+      createdAt: "2026-12-17T08:02:00Z",
+      updatedAt: "2026-12-17T08:02:00Z",
+    } as unknown as Issue,
+  ];
+
+  const res = selectUnifiedAttentionItems({
+    hosts: [
+      {
+        hostId: "local",
+        isRemote: false,
+        overview,
+        automations,
+        automationRuns,
+        issues,
+      },
+    ],
+    nowMs: now,
+  });
+
+  assert.deepEqual(res.pending, []);
+  assert.deepEqual(
+    res.snoozed.map((i) => i.id),
+    ["auto:local:arun-server-snoozed"],
+  );
+  assert.equal(res.snoozed[0].snoozedUntil, now + 3 * 3600_000);
+});

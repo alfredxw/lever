@@ -222,6 +222,7 @@ type AutomationRun struct {
 	EventPayload     string                   `json:"eventPayload,omitempty"`
 	Status           string                   `json:"status"`
 	Done             bool                     `json:"done,omitempty"`
+	SnoozedUntil     int64                    `json:"snoozedUntil,omitempty"`
 	Error            string                   `json:"error,omitempty"`
 	Summary          string                   `json:"summary,omitempty"`
 	PullRequests     []AutomationPullRequest  `json:"pullRequests,omitempty"`
@@ -246,9 +247,11 @@ type AutomationRun struct {
 }
 
 type AutomationRunBatchUpdate struct {
-	IDs                []string `json:"ids"`
-	Done               bool     `json:"done"`
-	AcceptLinkedIssues bool     `json:"acceptLinkedIssues,omitempty"`
+	IDs                 []string `json:"ids"`
+	Done                bool     `json:"done"`
+	SnoozedUntil        *int64   `json:"snoozedUntil,omitempty"`
+	AcceptLinkedIssues  bool     `json:"acceptLinkedIssues,omitempty"`
+	DismissLinkedIssues bool     `json:"dismissLinkedIssues,omitempty"`
 }
 
 type AutomationRunBatchResult struct {

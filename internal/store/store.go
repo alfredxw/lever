@@ -104,6 +104,7 @@ func addStoreColumns(tx *sql.Tx) error {
 		{"automation_runs", "target_id", "TEXT NOT NULL DEFAULT ''"},
 		{"automation_runs", "agent_id", "TEXT NOT NULL DEFAULT ''"},
 		{"automation_runs", "event_payload", "TEXT NOT NULL DEFAULT ''"},
+		{"automation_runs", "snoozed_until", "INTEGER NOT NULL DEFAULT 0"},
 		{"task_triage", "disposition", "TEXT NOT NULL DEFAULT '' CHECK (disposition IN ('','todo','deleted'))"},
 		{"task_triage", "snoozed_until", "INTEGER NOT NULL DEFAULT 0"},
 		{"chats", "title_run_id", "TEXT"},

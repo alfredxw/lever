@@ -16,7 +16,8 @@ import (
 // Version 10 adds cloud account and expiry metadata to trusted controllers.
 // Version 11 persists outstanding recipients of multi-target event batches.
 // Version 12 records SSH sharing consent per peer and personal account.
-const CurrentSchemaVersion = 12
+// Version 13 persists automation_runs.snoozed_until for cross-device pending snooze sync.
+const CurrentSchemaVersion = 13
 
 // OpenOptions customizes Store.OpenWithOptions behavior.
 type OpenOptions struct {
@@ -28,7 +29,7 @@ func storeMigrateOptions(dbPath string, onProgress func(sqlitedb.MigrationProgre
 		Label:        "Lever",
 		DBPath:       dbPath,
 		FreshVersion: CurrentSchemaVersion,
-		FreshName:    "init_v12",
+		FreshName:    "init_v13",
 		InitFresh:    initFreshStore,
 		Migrations: []sqlitedb.Migration{
 			{
@@ -69,6 +70,11 @@ func storeMigrateOptions(dbPath string, onProgress func(sqlitedb.MigrationProgre
 					_, err := tx.ExecContext(ctx, remoteSSHSharesDDL)
 					return err
 				},
+			},
+			{
+				Version: 13,
+				Name:    "automation_run_snooze",
+				Up:      migrateAutomationRunSnooze,
 			},
 		},
 		OnProgress: onProgress,
@@ -192,6 +198,19 @@ func migrateV06UnifiedStorage(ctx context.Context, tx *sql.Tx) error {
 func migrateV06MaterializedTurnDiffs(ctx context.Context, tx *sql.Tx) error {
 	_, err := tx.ExecContext(ctx, runChangeDiffsDDL)
 	return err
+}
+
+func migrateAutomationRunSnooze(ctx context.Context, tx *sql.Tx) error {
+	var hasSnoozed bool
+	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('automation_runs') WHERE name='snoozed_until')").Scan(&hasSnoozed); err != nil {
+		return err
+	}
+	if !hasSnoozed {
+		if _, err := tx.ExecContext(ctx, "ALTER TABLE automation_runs ADD COLUMN snoozed_until INTEGER NOT NULL DEFAULT 0"); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func migrateV06PushNotifyAlerts(ctx context.Context, tx *sql.Tx) error {
@@ -508,7 +527,8 @@ CREATE TABLE automation_runs(
   work_item INTEGER NOT NULL DEFAULT 1,
   target_id TEXT NOT NULL DEFAULT '',
   agent_id TEXT NOT NULL DEFAULT '',
-  event_payload TEXT NOT NULL DEFAULT ''
+  event_payload TEXT NOT NULL DEFAULT '',
+  snoozed_until INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX automation_history ON automation_runs(automation_id);
 CREATE UNIQUE INDEX automation_slot_target ON automation_runs(automation_id, target_id, planned_at)
@@ -679,7 +699,8 @@ CREATE TABLE IF NOT EXISTS automation_runs(
   work_item INTEGER NOT NULL DEFAULT 1,
   target_id TEXT NOT NULL DEFAULT '',
   agent_id TEXT NOT NULL DEFAULT '',
-  event_payload TEXT NOT NULL DEFAULT ''
+  event_payload TEXT NOT NULL DEFAULT '',
+  snoozed_until INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS automation_history ON automation_runs(automation_id);
 CREATE TABLE IF NOT EXISTS automation_events(

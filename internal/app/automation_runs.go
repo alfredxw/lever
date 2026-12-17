@@ -686,6 +686,7 @@ var automationRunSelect = `SELECT json_object(
     'eventPayload',NULLIF(ar.event_payload,''),
     'status',COALESCE(r.status,NULLIF(ar.status,''),'cancelled'),
     'done',json(CASE ar.done WHEN 1 THEN 'true' ELSE 'false' END),
+    'snoozedUntil',NULLIF(ar.snoozed_until,0),
     'error',COALESCE(NULLIF(ar.error,''),json_extract(r.data,'$.error')),
     'scopePath',COALESCE((SELECT root.value->>'path' FROM json_each(s.data,'$.roots') root
       WHERE root.value->>'id'=s.data->>'primaryRootId' LIMIT 1),json_extract(s.data,'$.roots[0].path')),
@@ -794,11 +795,29 @@ func (a *App) AllAutomationRuns(ctx context.Context, limit int) ([]model.Automat
 }
 
 func (a *App) SetAutomationRunDone(ctx context.Context, id string, done bool) error {
+	return a.UpdateAutomationRun(ctx, id, &done, nil)
+}
+
+func (a *App) UpdateAutomationRun(ctx context.Context, id string, done *bool, snoozedUntil *int64) error {
+	if done == nil && snoozedUntil == nil {
+		return invalid("Provide done or snoozedUntil")
+	}
 	return a.Store.Write(ctx, func(tx *sql.Tx) error {
 		if err := checkTaskInBoard(ctx, tx, id); err != nil {
 			return err
 		}
-		return setAutomationRunDone(ctx, tx, id, "", done)
+		if done != nil {
+			if err := updateAutomationRunDoneTx(ctx, tx, id, "", *done); err != nil {
+				return err
+			}
+		}
+		if snoozedUntil != nil {
+			if err := updateAutomationRunSnoozeTx(ctx, tx, id, *snoozedUntil); err != nil {
+				return err
+			}
+		}
+		_ = store.Event(tx, model.Event{Type: "issues"})
+		return store.Event(tx, model.Event{Type: "automation-runs"})
 	})
 }
 
@@ -830,18 +849,40 @@ func (a *App) BatchUpdateAutomationRuns(ctx context.Context, input model.Automat
 				}
 				return err
 			}
-			if input.Done && input.AcceptLinkedIssues {
+			if input.SnoozedUntil != nil {
+				if err := updateAutomationRunSnoozeTx(ctx, tx, id, *input.SnoozedUntil); err != nil {
+					if errors.Is(err, sql.ErrNoRows) {
+						res.Skipped++
+						continue
+					}
+					return err
+				}
+				res.Updated++
+				continue
+			}
+			if input.Done && (input.AcceptLinkedIssues || input.DismissLinkedIssues) {
 				var runID string
 				_ = tx.QueryRowContext(ctx, "SELECT COALESCE(run_id,'') FROM automation_runs WHERE id=?", id).Scan(&runID)
 				if runID != "" {
-					if _, err := tx.ExecContext(ctx, `
+					if input.AcceptLinkedIssues {
+						if _, err := tx.ExecContext(ctx, `
 UPDATE issues SET
   accepted = 1,
   status = CASE WHEN status='triage' THEN 'todo' ELSE status END,
   snoozed_until = 0,
   updated_at = ?
 WHERE source_kind='manual' AND origin_run_id=? AND deleted=0 AND archived=0 AND status='triage'`, now(), runID); err != nil {
-						return err
+							return err
+						}
+					} else if input.DismissLinkedIssues {
+						if _, err := tx.ExecContext(ctx, `
+UPDATE issues SET
+  archived = 1,
+  snoozed_until = 0,
+  updated_at = ?
+WHERE source_kind='manual' AND origin_run_id=? AND deleted=0 AND archived=0 AND status='triage'`, now(), runID); err != nil {
+							return err
+						}
 					}
 				}
 			}
@@ -863,15 +904,36 @@ WHERE source_kind='manual' AND origin_run_id=? AND deleted=0 AND archived=0 AND 
 	return res, err
 }
 
+func updateAutomationRunSnoozeTx(ctx context.Context, tx *sql.Tx, id string, snoozedUntil int64) error {
+	if snoozedUntil < 0 {
+		snoozedUntil = 0
+	}
+	result, err := tx.ExecContext(ctx, "UPDATE automation_runs SET snoozed_until=? WHERE id=?", snoozedUntil, id)
+	if err != nil {
+		return err
+	}
+	if count, err := result.RowsAffected(); err != nil {
+		return err
+	} else if count == 0 {
+		return sql.ErrNoRows
+	}
+	_, _ = tx.ExecContext(ctx, `
+UPDATE issues SET
+  snoozed_until=?,
+  updated_at=?
+WHERE id=? AND source_kind='automation'`, snoozedUntil, now(), id)
+	return nil
+}
+
 func updateAutomationRunDoneTx(ctx context.Context, tx *sql.Tx, id, runID string, done bool) error {
 	var (
 		result sql.Result
 		err    error
 	)
 	if runID != "" {
-		result, err = tx.ExecContext(ctx, "UPDATE automation_runs SET done=? WHERE id=? AND run_id=? AND work_item=1", done, id, runID)
+		result, err = tx.ExecContext(ctx, "UPDATE automation_runs SET done=?, snoozed_until=CASE WHEN ? THEN 0 ELSE snoozed_until END WHERE id=? AND run_id=? AND work_item=1", done, boolInt(done), id, runID)
 	} else {
-		result, err = tx.ExecContext(ctx, "UPDATE automation_runs SET done=? WHERE id=?", done, id)
+		result, err = tx.ExecContext(ctx, "UPDATE automation_runs SET done=?, snoozed_until=CASE WHEN ? THEN 0 ELSE snoozed_until END WHERE id=?", done, boolInt(done), id)
 	}
 	if err != nil {
 		return err

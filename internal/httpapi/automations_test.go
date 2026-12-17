@@ -865,3 +865,82 @@ func TestTopicBoundSessionWatchIsolatesCyclesAndFollowUps(t *testing.T) {
 		t.Fatalf("latest topic-watch cycle did not track follow-up: replyCount=%d latestRunId=%s wantFollowUp=%s", latest.ReplyCount, latest.LatestRunID, followUp.ID)
 	}
 }
+
+func TestAutomationRunSnoozeAndBatchDismissLinkedIssues(t *testing.T) {
+	f := newFixture(t)
+	chat := f.chat(f.agent("codex"))
+	plan := f.createAutomation(model.AutomationInput{
+		Name:        "Daily Digest",
+		Prompt:      "Summarize status.",
+		Trigger:     model.AutomationTrigger{Kind: "event", BatchSize: 1},
+		Destination: model.AutomationDestination{ChatID: chat.ID},
+		WorkItem:    new(true),
+	})
+	f.postAutomationEvent(plan, plan.EventToken, "evt-1", `{"id":1}`, http.StatusOK)
+	ar := f.waitAutomationRuns(plan.ID, 1)[0]
+	f.wait(ar.Execution.RunID, "completed")
+
+	// Snooze via PATCH persists to DB and surfaces on GET /tasks/automation-runs and snapshot.
+	snoozeUntil := time.Now().Add(3 * time.Hour).UnixMilli()
+	f.request("PATCH", "/tasks/automation-runs/"+ar.ID, map[string]any{"snoozedUntil": snoozeUntil}, http.StatusOK, nil)
+
+	var snap model.AutomationSnapshot
+	f.request("GET", "/tasks/automation-snapshot", nil, http.StatusOK, &snap)
+	if len(snap.Runs) != 1 || snap.Runs[0].SnoozedUntil != snoozeUntil || snap.Runs[0].Done {
+		t.Fatalf("expected persisted snoozedUntil=%d, got %+v", snoozeUntil, snap.Runs)
+	}
+
+	// Batch unsnooze via POST /tasks/automation-runs/batch clears snoozedUntil.
+	zero := int64(0)
+	var batchRes model.AutomationRunBatchResult
+	f.request("POST", "/tasks/automation-runs/batch", model.AutomationRunBatchUpdate{
+		IDs:          []string{ar.ID},
+		SnoozedUntil: &zero,
+	}, http.StatusOK, &batchRes)
+	if batchRes.Updated != 1 {
+		t.Fatalf("expected 1 updated on batch unsnooze, got %+v", batchRes)
+	}
+	f.request("GET", "/tasks/automation-snapshot", nil, http.StatusOK, &snap)
+	if snap.Runs[0].SnoozedUntil != 0 {
+		t.Fatalf("expected snoozedUntil cleared to 0, got %d", snap.Runs[0].SnoozedUntil)
+	}
+
+	// Create a linked triage manual issue originated from this run.
+	var linked model.Issue
+	f.request("POST", "/tasks/issues", model.IssueCreate{
+		Title:       "Proposed follow-up",
+		Status:      model.IssueStatusTriage,
+		OriginRunID: ar.Execution.RunID,
+	}, http.StatusOK, &linked)
+	if linked.Status != model.IssueStatusTriage || linked.Archived {
+		t.Fatalf("expected triage unarchived issue, got %+v", linked)
+	}
+
+	// Snooze again, then batch mark done with DismissLinkedIssues=true: clears snooze and archives linked triage issue.
+	f.request("PATCH", "/tasks/automation-runs/"+ar.ID, map[string]any{"snoozedUntil": snoozeUntil}, http.StatusOK, nil)
+	f.request("POST", "/tasks/automation-runs/batch", model.AutomationRunBatchUpdate{
+		IDs:                 []string{ar.ID},
+		Done:                true,
+		DismissLinkedIssues: true,
+	}, http.StatusOK, &batchRes)
+	if batchRes.Updated != 1 {
+		t.Fatalf("expected 1 updated on batch done, got %+v", batchRes)
+	}
+
+	f.request("GET", "/tasks/automation-snapshot", nil, http.StatusOK, &snap)
+	if !snap.Runs[0].Done || snap.Runs[0].SnoozedUntil != 0 {
+		t.Fatalf("expected done=true and snoozedUntil=0 after batch done, got %+v", snap.Runs[0])
+	}
+	var issues []model.Issue
+	f.request("GET", "/tasks/issues", nil, http.StatusOK, &issues)
+	var foundLinked *model.Issue
+	for i := range issues {
+		if issues[i].ID == linked.ID {
+			foundLinked = &issues[i]
+			break
+		}
+	}
+	if foundLinked == nil || !foundLinked.Archived {
+		t.Fatalf("expected linked triage issue to be archived on batch dismiss, got %+v", foundLinked)
+	}
+}

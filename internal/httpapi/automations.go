@@ -128,13 +128,18 @@ func (s *Server) automationRoutes(mux *http.ServeMux) {
 	})
 	mux.HandleFunc("PATCH /api/tasks/automation-runs/{id}", func(w http.ResponseWriter, r *http.Request) {
 		var input struct {
-			Done bool `json:"done"`
+			Done         *bool  `json:"done"`
+			SnoozedUntil *int64 `json:"snoozedUntil"`
 		}
 		if err := read(w, r, &input); err != nil {
 			respond(w, nil, err)
 			return
 		}
-		respond(w, nil, a.SetAutomationRunDone(r.Context(), r.PathValue("id"), input.Done))
+		if input.Done == nil && input.SnoozedUntil == nil {
+			respond(w, nil, &app.Error{Status: 400, Message: "Provide done or snoozedUntil"})
+			return
+		}
+		respond(w, nil, a.UpdateAutomationRun(r.Context(), r.PathValue("id"), input.Done, input.SnoozedUntil))
 	})
 }
 

@@ -176,6 +176,7 @@ export interface AutomationRun {
   eventPayload?: string;
   status: string;
   done?: boolean;
+  snoozedUntil?: number /* int64 */;
   error?: string;
   summary?: string;
   pullRequests?: AutomationPullRequest[];
@@ -203,7 +204,9 @@ export interface AutomationRun {
 export interface AutomationRunBatchUpdate {
   ids: string[];
   done: boolean;
+  snoozedUntil?: number /* int64 */;
   acceptLinkedIssues?: boolean;
+  dismissLinkedIssues?: boolean;
 }
 export interface AutomationRunBatchResult {
   updated: number /* int */;

@@ -804,7 +804,13 @@ export function selectUnifiedAttentionItems(params: {
       }
 
       const id = `auto:${host.hostId}:${run.id}`;
+      const serverSnooze =
+        run.snoozedUntil && run.snoozedUntil > 0 ? run.snoozedUntil : undefined;
       const localSnooze = locallySnoozedUntil[id];
+      const effectiveSnooze =
+        serverSnooze && localSnooze
+          ? Math.max(serverSnooze, localSnooze)
+          : (serverSnooze ?? localSnooze);
       const item: AttentionItem = {
         id,
         hostId: host.hostId,
@@ -846,14 +852,14 @@ export function selectUnifiedAttentionItems(params: {
         evidence: evidence.length ? evidence : undefined,
         pullRequests: run.pullRequests,
         changeSummary: run.changeSummary,
-        snoozedUntil: localSnooze,
+        snoozedUntil: effectiveSnooze,
         chatId: run.execution?.chatId,
         sessionId: run.execution?.sessionId,
         topicId: run.execution?.topic ? run.execution.sessionId : undefined,
         runId: pendingRunId || effectiveRunId,
       };
 
-      if (localSnooze && localSnooze > nowMs) {
+      if (effectiveSnooze && effectiveSnooze > nowMs) {
         snoozed.push(item);
       } else {
         automationItems.push(item);
