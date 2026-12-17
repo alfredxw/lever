@@ -12,10 +12,8 @@ import {
   AtSign,
   Ban,
   ChevronDown,
-  Clock,
   Copy,
   FileText,
-  ListChecks,
   Plus,
   RefreshCw,
   Search,
@@ -82,16 +80,7 @@ function splitIds(raw: string): string[] {
 }
 
 function presetIcon(preset: LarkxPresetId) {
-  switch (preset) {
-    case "todos":
-      return ListChecks;
-    case "investigate":
-      return Zap;
-    case "waiting":
-      return Clock;
-    case "digest":
-      return FileText;
-  }
+  return preset === "assistant" ? Zap : FileText;
 }
 
 function triggerDisplayLabel(
@@ -311,8 +300,8 @@ export function LarkxArchiveSection({
       return preset;
     },
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ["automations"] });
       toast.success(t("personal.archive.presetCreated"));
+      return queryClient.invalidateQueries({ queryKey: ["automations"] });
     },
     onError: (err: Error) => toast.error(err.message),
   });
@@ -522,7 +511,7 @@ export function LarkxArchiveSection({
                 <span>{t("personal.archive.autoTitle")}</span>
               </div>
               <p className="larkx-use-card-desc">
-                {t("personal.archive.preset.todos.desc")}
+                {t("personal.archive.autoIntro")}
               </p>
             </div>
           </div>
@@ -1021,7 +1010,7 @@ export function LarkxArchiveSection({
                           type="button"
                           size="sm"
                           variant="outline"
-                          disabled={!presetAgentId || createPreset.isPending}
+                          disabled={!presetAgentId || !automations.isSuccess || automations.isFetching || createPreset.isPending}
                           onClick={() => createPreset.mutate(preset)}
                         >
                           <Plus className="size-3.5" />

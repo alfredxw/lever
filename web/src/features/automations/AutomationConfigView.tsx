@@ -35,7 +35,7 @@ import {
   snapshotAgentSelection,
 } from "./AutomationRuntimeControls";
 import { AutomationScheduleFields } from "./AutomationScheduleFields";
-import { scheduleDraft, scheduleInput } from "./automationSchedule";
+import { editorEventSource, editorSchedule, scheduleInput } from "./automationSchedule";
 import {
   automationMemoryEnabledOf,
   automationMemorySupported,
@@ -116,13 +116,13 @@ export function AutomationConfigView({
     plan.trigger.kind,
   );
   const [schedule, setSchedule] = useState(() =>
-    scheduleDraft(plan.trigger.schedule),
+    editorSchedule(plan),
   );
   const [sourceKey, setSourceKey] = useState(
-    eventSourceKey(plan.trigger.source),
+    eventSourceKey(editorEventSource(plan)),
   );
   const [sourceFields, setSourceFields] = useState(
-    plan.trigger.source?.config ?? {},
+    editorEventSource(plan)?.config ?? {},
   );
   const [batchSize, setBatchSize] = useState(
     String(plan.trigger.batchSize ?? 1),
@@ -162,9 +162,9 @@ export function AutomationConfigView({
     setName(plan.name);
     setPrompt(plan.prompt);
     setTrigger(plan.trigger.kind);
-    setSchedule(scheduleDraft(plan.trigger.schedule));
-    setSourceKey(eventSourceKey(plan.trigger.source));
-    setSourceFields(plan.trigger.source?.config ?? {});
+    setSchedule(editorSchedule(plan));
+    setSourceKey(eventSourceKey(editorEventSource(plan)));
+    setSourceFields(editorEventSource(plan)?.config ?? {});
     setBatchSize(String(plan.trigger.batchSize ?? 1));
     setMode(plan.destination.mode);
     setChatId(plan.destination.chatId ?? "");
@@ -245,7 +245,7 @@ export function AutomationConfigView({
     name?: string;
     prompt?: string;
     trigger?: AutomationTrigger["kind"];
-    schedule?: ReturnType<typeof scheduleDraft>;
+    schedule?: ReturnType<typeof editorSchedule>;
     sourceKey?: string;
     sourceFields?: Record<string, string>;
     batchSize?: string;
@@ -416,7 +416,7 @@ export function AutomationConfigView({
     JSON.stringify(scheduleInput(schedule)) !==
       JSON.stringify(plan.trigger.schedule) ||
     trigger !== plan.trigger.kind ||
-    sourceKey !== eventSourceKey(plan.trigger.source) ||
+    sourceKey !== eventSourceKey(editorEventSource(plan)) ||
     Number(batchSize) !== (plan.trigger.batchSize ?? 1);
 
   const subtleTransition = reducedMotion
@@ -950,8 +950,8 @@ export function AutomationConfigView({
                       onChange={(value) => {
                         setSourceKey(value);
                         const nextFields =
-                          value === eventSourceKey(plan.trigger.source)
-                            ? (plan.trigger.source?.config ?? {})
+                          value === eventSourceKey(editorEventSource(plan))
+                            ? (editorEventSource(plan)?.config ?? {})
                             : {};
                         setSourceFields(nextFields);
                         commit({

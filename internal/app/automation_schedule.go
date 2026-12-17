@@ -17,12 +17,25 @@ const (
 type automationCalendar struct {
 	zone        *time.Location
 	clock       time.Time
+	checks      []time.Time
 	once        time.Time
 	weekdays    []int
 	dayOfMonth  int
 	interval    time.Duration
 	afterFinish bool
 	expiresAt   int64
+}
+
+// A digest and its daytime checks share one schedule, time zone and pause state.
+func automationScheduleFor(plan model.AutomationInput) (automationCalendar, error) {
+	c, err := parseAutomationSchedule(plan.Trigger.Schedule)
+	if err != nil || plan.PreRunHook.EffectiveKind() != "larkx_digest" || c.interval != 0 || !c.once.IsZero() || c.dayOfMonth != 0 {
+		return c, err
+	}
+	for hour := 9; hour < c.clock.Hour(); hour += 2 {
+		c.checks = append(c.checks, time.Date(0, 1, 1, hour, 0, 0, 0, time.UTC))
+	}
+	return c, nil
 }
 
 func parseAutomationSchedule(s *model.AutomationSchedule) (automationCalendar, error) {
@@ -135,9 +148,20 @@ func (c automationCalendar) slot(at time.Time, forward bool) time.Time {
 }
 
 func (c automationCalendar) slotOn(date, at time.Time, forward bool) time.Time {
+	best := slotAtClock(date, at, forward, c.clock, c.zone)
+	for _, check := range c.checks {
+		candidate := slotAtClock(date, at, forward, check, c.zone)
+		if !candidate.IsZero() && (best.IsZero() || candidate.Before(best) == forward) {
+			best = candidate
+		}
+	}
+	return best
+}
+
+func slotAtClock(date, at time.Time, forward bool, wall time.Time, zone *time.Location) time.Time {
 	year, month, day := date.Date()
-	hour, minute, _ := c.clock.Clock()
-	clock := time.Date(year, month, day, hour, minute, 0, 0, c.zone)
+	hour, minute, _ := wall.Clock()
+	clock := time.Date(year, month, day, hour, minute, 0, 0, zone)
 	if clock.Year() != year || clock.Month() != month || clock.Day() != day ||
 		clock.Hour() != hour || clock.Minute() != minute || clock.After(at) != forward {
 		return time.Time{}

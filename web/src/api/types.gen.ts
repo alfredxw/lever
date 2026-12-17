@@ -52,7 +52,7 @@ export interface AutomationSchedule {
   expiresAt?: number /* int64 */; // Optional Unix timestamp (seconds) after which the schedule auto-pauses.
 }
 export interface AutomationPreRunHook {
-  kind?: '' | 'command';
+  kind?: '' | 'command' | 'larkx_digest' | 'larkx_assistant';
   command?: string; // Shell command (kind='' or 'command'): exit 0=run, 2=skip zero-token, other=fail.
   timeoutSeconds?: number /* int */; // Optional timeout in seconds (default 30, max 300).
 }

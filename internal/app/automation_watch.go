@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os/exec"
+	"reflect"
 	"runtime"
 	"strings"
 	"time"
@@ -58,6 +59,11 @@ func normalizeAutomationPreRunHook(raw *model.AutomationPreRunHook) (*model.Auto
 		}
 	}
 	switch kind {
+	case "larkx_digest", "larkx_assistant":
+		if cmd != "" {
+			return nil, invalid("The built-in Feishu check does not accept a shell command")
+		}
+		return &model.AutomationPreRunHook{Kind: kind}, nil
 	case "command":
 		if cmd == "" {
 			return nil, invalid("Enter a pre-run check command")
@@ -382,7 +388,19 @@ func (a *App) executeAutomationPreRunHook(fire automationFire, cwd, key string) 
 		wakeOutput string
 		failReason string
 	)
-	if hook.EffectiveKind() == "browser_text_changed" {
+	isLarkx := hook.Kind == "larkx_digest" || hook.Kind == "larkx_assistant"
+	if isLarkx {
+		var err error
+		wakeOutput, err = a.larkxPreRunCheck(a.ctx, fire)
+		if err != nil {
+			failReason = err.Error()
+		} else if wakeOutput == "" {
+			skip = true
+			skipReason = larkxEmptyBatch
+		} else {
+			wake = true
+		}
+	} else if hook.EffectiveKind() == "browser_text_changed" {
 		failReason = legacyBrowserWatchRemovedMessage
 	} else {
 		payload, _ := json.Marshal(map[string]any{
@@ -427,6 +445,10 @@ func (a *App) executeAutomationPreRunHook(fire automationFire, cwd, key string) 
 	}
 	plan, loadErr := getAutomation(a.ctx, a.Store.DB, fire.plan.ID)
 	if loadErr != nil || !plan.Enabled {
+		a.mu.Unlock()
+		return
+	}
+	if isLarkx && (plan.NextAt != fire.plan.NextAt || !reflect.DeepEqual(plan.AutomationInput, fire.plan.AutomationInput)) {
 		a.mu.Unlock()
 		return
 	}

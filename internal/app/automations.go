@@ -156,7 +156,7 @@ func (a *App) SaveAutomation(ctx context.Context, id string, input model.Automat
 	switch input.Trigger.Kind {
 	case "schedule":
 		var err error
-		calendar, err = parseAutomationSchedule(input.Trigger.Schedule)
+		calendar, err = automationScheduleFor(input)
 		if err != nil {
 			return model.Automation{}, err
 		}
@@ -168,6 +168,11 @@ func (a *App) SaveAutomation(ctx context.Context, id string, input model.Automat
 		input.Trigger.BatchSize = 0
 		input.Trigger.Source = nil
 	case "event":
+		source := input.Trigger.Source
+		if input.PreRunHook.EffectiveKind() == "larkx_digest" ||
+			(input.PreRunHook.EffectiveKind() == "larkx_assistant" && (source == nil || source.PluginID != "lever.larkx" || source.ContributionID != "messages")) {
+			input.PreRunHook = nil
+		}
 		input.Trigger.Schedule = nil
 		if input.Trigger.BatchSize == 0 {
 			input.Trigger.BatchSize = 1
@@ -284,7 +289,8 @@ func (a *App) SaveAutomation(ctx context.Context, id string, input model.Automat
 		nextAt, token := old.NextAt, old.EventToken
 		if input.Trigger.Kind == "schedule" {
 			token = ""
-			if !reflect.DeepEqual(old.Trigger.Schedule, input.Trigger.Schedule) {
+			checksChanged := (old.PreRunHook.EffectiveKind() == "larkx_digest") != (input.PreRunHook.EffectiveKind() == "larkx_digest")
+			if checksChanged || !reflect.DeepEqual(old.Trigger.Schedule, input.Trigger.Schedule) {
 				nowTime := time.Now()
 				if calendar.expiresAt > 0 && calendar.expiresAt <= nowTime.Unix() {
 					return invalid("Choose a future expiration time")
@@ -483,7 +489,7 @@ func (a *App) SetAutomationEnabled(ctx context.Context, id string, enabled bool)
 			return err
 		}
 		if plan.Trigger.Kind == "schedule" {
-			calendar, err := parseAutomationSchedule(plan.Trigger.Schedule)
+			calendar, err := automationScheduleFor(plan.AutomationInput)
 			if err != nil {
 				return err
 			}

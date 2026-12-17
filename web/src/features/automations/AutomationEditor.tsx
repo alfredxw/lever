@@ -44,7 +44,7 @@ import {
   AUTOMATION_STARTER_PRESETS,
   type AutomationStarterPreset,
 } from "./automationPresets";
-import { scheduleDraft, scheduleInput } from "./automationSchedule";
+import { editorEventSource, editorSchedule, scheduleInput } from "./automationSchedule";
 import {
   automationMemoryEnabledOf,
   automationMemorySupported,
@@ -87,7 +87,7 @@ export function AutomationEditor({
   const [selectedPresetId, setSelectedPresetId] = useState<
     AutomationStarterPreset["id"] | null
   >(null);
-  const initialSource = plan?.trigger.source;
+  const initialSource = editorEventSource(plan);
   const [name, setName] = useState(plan?.name ?? "");
   const [prompt, setPrompt] = useState(plan?.prompt ?? "");
   const [trigger, setTrigger] = useState<AutomationTrigger["kind"]>(
@@ -99,7 +99,7 @@ export function AutomationEditor({
     String(plan?.trigger.batchSize ?? 1),
   );
   const [schedule, setSchedule] = useState(() =>
-    scheduleDraft(plan?.trigger.schedule),
+    editorSchedule(plan),
   );
   const scheduleValue = scheduleInput(schedule);
   const [mode, setMode] = useState<AutomationDestination["mode"]>(

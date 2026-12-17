@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { editorEventSource, editorSchedule, scheduleInput } from "../src/features/automations/automationSchedule.ts";
 import type { TFunction } from "i18next";
 import type {
   Automation,
@@ -32,10 +33,7 @@ function makeAutomationFromInput(
 ): Automation {
   return {
     id,
-    name: input.name,
-    prompt: input.prompt,
-    trigger: input.trigger,
-    destination: input.destination,
+    ...input,
     enabled,
     pendingEvents: 0,
     createdAt: "2026-12-08T00:00:00Z",
@@ -43,7 +41,7 @@ function makeAutomationFromInput(
   };
 }
 
-test("matchLarkxAutomations matches all four built-in presets and collects custom automations", () => {
+test("matchLarkxAutomations matches both built-in presets and collects custom automations", () => {
   const pluginId = "lever.larkx";
   const presets = LARKX_PRESET_IDS.map((preset, index) =>
     makeAutomationFromInput(
@@ -109,35 +107,33 @@ test("matchLarkxAutomations matches all four built-in presets and collects custo
     [...presets, customEvent, customSchedule, unrelated],
     pluginId,
   );
-  assert.equal(result.presetMatches.todos?.id, "preset-todos");
-  assert.equal(result.presetMatches.investigate?.id, "preset-investigate");
-  assert.equal(result.presetMatches.waiting?.id, "preset-waiting");
+  assert.equal(result.presetMatches.assistant?.id, "preset-assistant");
   assert.equal(result.presetMatches.digest?.id, "preset-digest");
   assert.deepEqual(
     result.customAutomations.map((p) => p.id),
     ["custom-event", "custom-schedule"],
   );
-  assert.equal(result.activeCount, 4);
-  assert.equal(result.totalCount, 6);
+  assert.equal(result.activeCount, 2);
+  assert.equal(result.totalCount, 4);
 });
 
 test("matchLarkxAutomations prefers an enabled duplicate for a preset slot", () => {
   const pluginId = "lever.larkx";
-  const disabledTodos = makeAutomationFromInput(
-    "todos-old",
-    buildLarkxPresetAutomation("todos", pluginId, "agent-1", true),
+  const disabledAssistant = makeAutomationFromInput(
+    "assistant-old",
+    buildLarkxPresetAutomation("assistant", pluginId, "agent-1", true),
     false,
   );
-  const enabledTodos = makeAutomationFromInput(
-    "todos-new",
-    buildLarkxPresetAutomation("todos", pluginId, "agent-1", true),
+  const enabledAssistant = makeAutomationFromInput(
+    "assistant-new",
+    buildLarkxPresetAutomation("assistant", pluginId, "agent-1", true),
     true,
   );
-  const result = matchLarkxAutomations([disabledTodos, enabledTodos], pluginId);
-  assert.equal(result.presetMatches.todos?.id, "todos-new");
+  const result = matchLarkxAutomations([disabledAssistant, enabledAssistant], pluginId);
+  assert.equal(result.presetMatches.assistant?.id, "assistant-new");
   assert.deepEqual(
     result.customAutomations.map((p) => p.id),
-    ["todos-old"],
+    ["assistant-old"],
   );
 });
 
@@ -315,4 +311,59 @@ test("effectiveChannelReplyMode and summarizeRouteOverrides handle defaults and 
   assert.ok(
     partial.summary.includes('personal.advanced.contextRecent:{"count":8}'),
   );
+});
+
+test("both languages create a confirmation-first assistant and a calendar digest", () => {
+  assert.deepEqual(LARKX_PRESET_IDS, ["assistant", "digest"]);
+  for (const zh of [true, false]) {
+    const assistant = buildLarkxPresetAutomation("assistant", "installed", "a", zh);
+    const digest = buildLarkxPresetAutomation("digest", "installed", "a", zh);
+    for (const input of [assistant, digest]) {
+      assert.equal(input.memoryEnabled, true);
+      assert.equal(input.workItem, false);
+      assert.equal(input.notifyPolicy, "actionable");
+      assert.deepEqual(input.destination, { mode: "topic", agentId: "a" });
+      assert.match(input.prompt, /installed\/messages/);
+    }
+    assert.deepEqual(assistant.trigger, { kind: "schedule", schedule: { intervalMinutes: 30 } });
+    assert.deepEqual(assistant.preRunHook, { kind: "larkx_assistant" });
+    assert.match(assistant.prompt, /--state awaiting_me --since <since> --until <until>/);
+    const plan = makeAutomationFromInput("batch", assistant);
+    const source = editorEventSource(plan);
+    assert.equal(source?.pluginId, "lever.larkx");
+    assert.deepEqual(source?.config, {
+      triggers: "mention,dm", quietSeconds: "45", ignoreMineOnly: "true",
+    });
+    const event = { ...plan, trigger: { kind: "event" as const, source, batchSize: 1 } };
+    assert.deepEqual(scheduleInput(editorSchedule(event)), { intervalMinutes: 30 });
+    assert.equal(editorEventSource(event), source);
+    assert.ok(assistant.prompt.startsWith(zh ? "智能代回授权范围：无" : "Auto-reply scope: none"));
+    assert.match(assistant.prompt, /--payload-label/);
+    assert.match(assistant.prompt, /primary:/);
+    assert.match(assistant.prompt, /subtle:/);
+    assert.deepEqual(digest.trigger.schedule, {
+      time: "19:00", weekdays: [1, 2, 3, 4, 5],
+      timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
+    });
+    assert.deepEqual(digest.preRunHook, { kind: "larkx_digest" });
+    assert.match(digest.prompt, /URGENT_CHECK/);
+    assert.match(digest.prompt, /--status triage/);
+    assert.match(digest.prompt, /--state waiting_on/);
+  }
+});
+
+test("old tasks stay manageable without occupying either new slot", () => {
+  const old = [
+    ["飞书待办与承诺整理", "lever.larkx/messages --trigger mention,dm,my_reply lever work-items create"],
+    ["飞书等待回复提醒", "lever.larkx/messages --state waiting_on"],
+    ["每日进展与飞书汇总", "lever.larkx/messages lever context find"],
+    ["飞书提问自动排查", "飞书高信号消息事件"],
+  ].map(([name, prompt], i) => makeAutomationFromInput(name, {
+    ...buildLarkxPresetAutomation(i === 3 ? "assistant" : "digest", "lever.larkx", "a", true),
+    ...(i === 3 ? { trigger: { kind: "event" as const, source: { pluginId: "lever.larkx", contributionId: "messages" } } } : {}),
+    preRunHook: undefined, name, prompt,
+  }));
+  const result = matchLarkxAutomations(old, "lever.larkx");
+  assert.deepEqual(result.presetMatches, {});
+  assert.deepEqual(result.customAutomations, old);
 });

@@ -103,7 +103,7 @@ func (a *App) dispatchDueAutomation(ctx context.Context, id string, at time.Time
 	var calendar automationCalendar
 	var batch automationEventBatch
 	if plan.Trigger.Kind == "schedule" {
-		calendar, err = parseAutomationSchedule(plan.Trigger.Schedule)
+		calendar, err = automationScheduleFor(plan.AutomationInput)
 		if err != nil {
 			return err
 		}

@@ -131,11 +131,15 @@ final class AutomationFormModel {
         }
 
         triggerKind = plan.trigger.kind
+        let isMessageAssistant = plan.preRunHook?.effectiveKind == "larkx_assistant"
         let s = plan.trigger.schedule
         if let tz = s?.timezone, !tz.isEmpty { timezone = tz }
         if let minutes = s?.intervalMinutes, minutes > 0 {
             frequency = .interval
             intervalMinutes = minutes
+        } else if isMessageAssistant && s == nil {
+            frequency = .interval
+            intervalMinutes = 30
         } else if let day = s?.date, !day.isEmpty {
             frequency = .once
             date = Self.dayFormat.date(from: day) ?? .now
@@ -164,6 +168,11 @@ final class AutomationFormModel {
             initialSourceKey = key
             initialSourceConfig = src.config ?? [:]
             sourceFields = src.config ?? [:]
+        } else if isMessageAssistant && triggerKind == "schedule" {
+            sourceKey = "lever.larkx/messages"
+            initialSourceKey = sourceKey
+            sourceFields = ["triggers": "mention,dm", "quietSeconds": "45", "ignoreMineOnly": "true"]
+            initialSourceConfig = sourceFields
         } else {
             sourceKey = "webhook"
             initialSourceKey = "webhook"
@@ -344,6 +353,10 @@ final class AutomationFormModel {
         }
 
         let resolvedPreRunHook: AutomationPreRunHook? = {
+            if initialPreRunHook?.effectiveKind == "larkx_assistant" { return initialPreRunHook }
+            if initialPreRunHook?.effectiveKind == "larkx_digest" {
+                return trigger.kind == "schedule" ? initialPreRunHook : nil
+            }
             let trimmed = preRunCommand.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty { return nil }
             if let initial = initialPreRunHook,

@@ -1,4 +1,4 @@
-import type { AutomationSchedule } from "@/api/types.gen";
+import type { Automation, AutomationEventSource, AutomationSchedule } from "@/api/types.gen";
 
 export const frequencies = [
   "once",
@@ -123,4 +123,20 @@ export function scheduleInput(
     dayOfMonth: frequency === "monthly" ? dayOfMonth : undefined,
     ...(expiresAt ? { expiresAt } : {}),
   };
+}
+
+// Switching trigger type should start with the other mode of the same assistant.
+export function editorEventSource(plan?: Automation): AutomationEventSource | undefined {
+  if (plan?.trigger.kind === "event" || plan?.preRunHook?.kind !== "larkx_assistant")
+    return plan?.trigger.source;
+  return {
+    pluginId: "lever.larkx",
+    contributionId: "messages",
+    config: { triggers: "mention,dm", quietSeconds: "45", ignoreMineOnly: "true" },
+  };
+}
+
+export function editorSchedule(plan?: Automation) {
+  return scheduleDraft(plan?.trigger.schedule ??
+    (plan?.preRunHook?.kind === "larkx_assistant" ? { intervalMinutes: 30 } : undefined));
 }

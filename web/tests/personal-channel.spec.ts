@@ -516,7 +516,7 @@ test("builtin Larkx organizes slash commands first, live message listening secon
       enabled: true,
       trigger: {
         kind: "schedule",
-        schedule: { intervalMinutes: 120, timezone: "Asia/Shanghai" },
+        schedule: { intervalMinutes: 120 },
       },
       destination: { mode: "topic", agentId: firstAgent.id },
       notifyPolicy: "actionable",
@@ -925,7 +925,7 @@ test("builtin Larkx organizes slash commands first, live message listening secon
   await expect(page.getByText("聊天输入框 @ 引用")).toBeVisible();
   await expect(page.getByText("对话里直接让 Agent 查飞书")).toBeVisible();
   await expect(page.getByText("线上告警跟进")).toBeVisible();
-  await expect(page.getByText("自定义", { exact: true })).toBeVisible();
+  await expect(page.getByText("自定义", { exact: true })).toHaveCount(2);
 
   // Toggle existing preset automation off via PATCH
   const todosSwitch = page.getByRole("switch", {
@@ -937,18 +937,34 @@ test("builtin Larkx organizes slash commands first, live message listening secon
     .poll(() => patchedAutomations.at(-1))
     .toEqual({ id: "auto-todos-1", enabled: false });
 
-  // Enable an uncreated preset (飞书提问自动排查) via POST
+  // Enable an uncreated preset (消息助手) via POST
   const investigateRow = page
     .locator(".larkx-auto-row")
-    .filter({ hasText: "飞书提问自动排查" });
+    .filter({ hasText: "消息助手" });
   await investigateRow.getByRole("button", { name: "启用场景" }).click();
   await expect.poll(() => createdAutomations.length).toBe(1);
-  expect(createdAutomations[0].name).toBe("飞书提问自动排查");
+  expect(createdAutomations[0]).toMatchObject({
+    name: "消息助手",
+    preRunHook: { kind: "larkx_assistant" },
+  });
+  expect(createdAutomations[0].trigger).toEqual({
+    kind: "schedule", schedule: { intervalMinutes: 30 },
+  });
   await expect(
     investigateRow.getByRole("switch", {
-      name: "切换自动化 飞书提问自动排查",
+      name: "切换自动化 消息助手",
     }),
   ).toBeChecked();
+
+  const digestRow = page.locator(".larkx-auto-row").filter({ hasText: "工作总结" });
+  await digestRow.getByRole("button", { name: "启用场景" }).click();
+  await expect(digestRow.getByRole("switch")).toBeChecked();
+  expect(createdAutomations[1]).toMatchObject({
+    name: "工作总结",
+    preRunHook: { kind: "larkx_digest" },
+    trigger: { kind: "schedule", schedule: { time: "19:00", weekdays: [1, 2, 3, 4, 5] } },
+  });
+  await expect(page.getByRole("button", { name: "启用场景" })).toHaveCount(0);
 
   // Collapsible collection rules & retention is collapsed by default
   const rulesTrigger = page.getByRole("button", { name: /收集范围与保留策略/ });

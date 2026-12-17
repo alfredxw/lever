@@ -189,7 +189,20 @@ export function planTargets(plan: Automation): AutomationTarget[] {
   ];
 }
 
-export function triggerLabel(plan: Pick<Automation, "trigger">, t: TFunction) {
+export function triggerLabel(plan: Pick<Automation, "trigger" | "preRunHook">, t: TFunction) {
+  const label = scheduleLabel(plan, t);
+  const schedule = plan.trigger.schedule;
+  if (
+    plan.preRunHook?.kind === "larkx_digest" &&
+    schedule?.time && schedule.time >= "10:00" &&
+    !schedule.date && !schedule.dayOfMonth
+  ) {
+    return t("personal.archive.digestTiming", { label });
+  }
+  return label;
+}
+
+function scheduleLabel(plan: Pick<Automation, "trigger">, t: TFunction) {
   const schedule = plan.trigger.schedule;
   if (!schedule)
     return t("automations.eventBatch", { count: plan.trigger.batchSize });

@@ -12,7 +12,7 @@ type AutomationSchedule struct {
 }
 
 type AutomationPreRunHook struct {
-	Kind           string `json:"kind,omitempty" tstype:"'' | 'command'"`
+	Kind           string `json:"kind,omitempty" tstype:"'' | 'command' | 'larkx_digest' | 'larkx_assistant'"`
 	Command        string `json:"command,omitempty"`        // Shell command (kind='' or 'command'): exit 0=run, 2=skip zero-token, other=fail.
 	TimeoutSeconds int    `json:"timeoutSeconds,omitempty"` // Optional timeout in seconds (default 30, max 300).
 }
@@ -35,6 +35,8 @@ func (h *AutomationPreRunHook) Active() bool {
 		return false
 	}
 	switch h.EffectiveKind() {
+	case "larkx_digest", "larkx_assistant":
+		return true
 	case "command":
 		return h.Command != ""
 	case "browser_text_changed":

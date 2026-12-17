@@ -196,12 +196,21 @@ fun AutomationEditorSheet(
     var name by remember(existing?.id) { mutableStateOf(existing?.name.orEmpty()) }
     var prompt by remember(existing?.id) { mutableStateOf(existing?.prompt.orEmpty()) }
 
+    val isMessageAssistant = existing?.preRunHook?.kind == "larkx_assistant"
+    val editorTrigger = existing?.trigger?.let {
+        if (isMessageAssistant && it.kind == "schedule") it.copy(
+            source = AutomationEventSource(
+                pluginId = "lever.larkx", contributionId = "messages",
+                config = mapOf("triggers" to "mention,dm", "quietSeconds" to "45", "ignoreMineOnly" to "true"),
+            ),
+        ) else it
+    }
     val initialMode = remember(existing?.id) {
         existing?.trigger?.let { AutomationScheduleCodec.detectMode(it) } ?: "interval"
     }
     var triggerMode by remember(existing?.id) { mutableStateOf(initialMode) }
     var intervalMinutes by remember(existing?.id) {
-        mutableStateOf((existing?.trigger?.schedule?.intervalMinutes ?: 60).toString())
+        mutableStateOf((existing?.trigger?.schedule?.intervalMinutes ?: if (isMessageAssistant) 30 else 60).toString())
     }
     var afterFinish by remember(existing?.id) {
         mutableStateOf(existing?.trigger?.schedule?.afterFinish == true)
@@ -303,7 +312,7 @@ fun AutomationEditorSheet(
                             dayOfMonth = dayOfMonth.toIntOrNull() ?: 1,
                             timezone = timezone,
                             batchSize = batchSize.toIntOrNull() ?: 1,
-                            existingTrigger = existing?.trigger,
+                            existingTrigger = editorTrigger,
                         )
                         val dest = (existing?.destination ?: AutomationDestination()).copy(
                             mode = destinationMode,
@@ -392,7 +401,7 @@ fun AutomationEditorSheet(
                     add("monthly" to L("每月", "Monthly"))
                     add("once" to L("单次", "Once"))
                     add("webhook" to "Webhook")
-                    if (existing?.trigger?.source != null) {
+                    if (editorTrigger?.source != null) {
                         add("source" to L("插件事件", "Plugin Event"))
                     }
                 }
@@ -498,7 +507,7 @@ fun AutomationEditorSheet(
                     "webhook", "source" -> {
                         if (triggerMode == "source") {
                             Text(
-                                L("保留桌面端已配置的插件事件源：${existing?.trigger?.source?.pluginId.orEmpty()}", "Preserving desktop event source: ${existing?.trigger?.source?.pluginId.orEmpty()}"),
+                                L("插件事件源：${editorTrigger?.source?.pluginId.orEmpty()}", "Plugin event source: ${editorTrigger?.source?.pluginId.orEmpty()}"),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = colors.inkSecondary,
                             )
