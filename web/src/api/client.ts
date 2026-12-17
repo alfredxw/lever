@@ -410,6 +410,7 @@ function sameConversation(a: Conversation, b: Conversation) {
     a.unreadSequence === b.unreadSequence &&
     a.readSequence === b.readSequence &&
     a.clearedSequence === b.clearedSequence &&
+    a.clearedAt === b.clearedAt &&
     a.pinnedAt === b.pinnedAt &&
     Boolean(a.backgroundOnly) === Boolean(b.backgroundOnly) &&
     a.workingCopyId === b.workingCopyId &&
@@ -764,7 +765,8 @@ export function connectEvents(
         conversation &&
         state?.fetchStatus === "idle" &&
         !state.isInvalidated &&
-        (conversation.clearedSequence ?? 0) !== clearedSeq
+        ((conversation.clearedSequence ?? 0) !== clearedSeq ||
+          conversation.clearedAt !== event.clearedAt)
       ) {
         queryClient.setQueryData<Overview>(
           ["overview"],
@@ -773,7 +775,7 @@ export function connectEvents(
               ...old,
               conversations: old.conversations.map((item) =>
                 item === conversation
-                  ? { ...item, clearedSequence: clearedSeq }
+                  ? { ...item, clearedSequence: clearedSeq, clearedAt: event.clearedAt }
                   : item,
               ),
             },
@@ -870,6 +872,7 @@ export function connectEvents(
           queryKey: ["chat", event.chatId],
         });
       }
+      void queryClient.invalidateQueries({ queryKey: ["automation-runs"] });
       return;
     }
     if (event.type === "task-reminder-settings") {

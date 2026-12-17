@@ -218,6 +218,7 @@ struct QueuedMessagesBarView: View {
     var onOpenDependency: ((RunDependency) -> Void)? = nil
 
     @State private var isExpanded = true
+    @State private var queueHeight: CGFloat?
 
     private var sortedRuns: [ArchiveRecord] {
         runs.sorted {
@@ -302,7 +303,13 @@ struct QueuedMessagesBarView: View {
                             }
                         }
                     }
-                    .frame(maxHeight: 190)
+                    .onScrollGeometryChange(for: CGFloat.self) { geometry in
+                        min(geometry.contentSize.height, 190)
+                    } action: { _, height in
+                        queueHeight = height
+                    }
+                    .frame(maxHeight: queueHeight ?? 190)
+                    .scrollBounceBehavior(.basedOnSize)
                 }
             }
             .composerGlassSurface(

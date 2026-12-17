@@ -84,6 +84,12 @@ struct MasterAttentionItem: Identifiable, Equatable {
     let canControl: Bool
 
     var isBlocker: Bool { domain == .blocker }
+    var isBatchCleanable: Bool { !isBlocker && isOnline && canControl }
+    var isReportOrFailedAutomation: Bool {
+        guard case .automationRun(_, _, let run, _, _, _) = kind else { return false }
+        let hasPendingNotice = !(run.pendingNotificationRunId ?? "").isEmpty
+        return !hasPendingNotice && (run.workItemIds ?? []).isEmpty
+    }
 
     var quoteText: String {
         let base = subtitle.isEmpty ? title : "\(title) — \(subtitle)"
@@ -131,6 +137,8 @@ struct MasterAttentionSnapshot: Equatable {
 
     var totalCount: Int { pending.count }
     var hasBlockers: Bool { blockerCount > 0 }
+    var cleanableAsyncItems: [MasterAttentionItem] { pending.filter(\.isBatchCleanable) }
+    var cleanableAsyncCount: Int { cleanableAsyncItems.count }
 
     static let empty = MasterAttentionSnapshot(
         pending: [],
@@ -354,10 +362,18 @@ enum MasterAttentionProjector {
 
         // 3. Automations & Works from WorksStore (if available)
         if let works {
-            let autoEntries = works.runs.filter { entry in
-                guard let filter = includedDeviceIds else { return true }
-                return filter.contains(entry.device)
-            }
+            let autoEntries = works.runs
+                .filter { entry in
+                    guard let filter = includedDeviceIds else { return true }
+                    return filter.contains(entry.device)
+                }
+                .sorted { a, b in
+                    let ta = LeverDate.timestamp(a.run.latestActivityAt ?? a.run.createdAt)
+                    let tb = LeverDate.timestamp(b.run.latestActivityAt ?? b.run.createdAt)
+                    return ta > tb
+                }
+            var seenAutoPlan: Set<String> = []
+            var coveredWorkTaskKeys: Set<String> = []
             for (deviceId, run) in autoEntries {
                 guard !works.isAutomationRunDone(deviceId, run) else { continue }
                 let runKey = "\(deviceId):\(run.id)"
@@ -379,6 +395,22 @@ enum MasterAttentionProjector {
                 }
 
                 guard works.runNeedsAttention(deviceId, run) else { continue }
+                let hasFollowUp = (run.replyCount ?? 0) > 0
+                    || (run.latestRunId != nil && !(run.latestRunId ?? "").isEmpty && run.latestRunId != run.execution?.runId)
+                let effectiveStatus = (hasFollowUp ? run.latestStatus : nil) ?? run.status
+                let effectiveError = (hasFollowUp ? run.latestError : run.error)?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+                let pendingRunId = run.pendingNotificationRunId?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+                let isFailed = effectiveStatus == "failed" || effectiveError != nil
+                let isWaiting = effectiveStatus == "waiting_user"
+
+                let planKey = "\(deviceId):\(run.automationId):\(run.targetId ?? "")"
+                if !isFailed && pendingRunId == nil && !seenAutoPlan.insert(planKey).inserted {
+                    continue
+                }
+                for wid in run.workItemIds ?? [] {
+                    coveredWorkTaskKeys.insert("\(deviceId)|\(wid)")
+                }
+
                 if let execRunId = run.execution?.runId, !execRunId.isEmpty,
                    coveredRunKeys.contains("\(deviceId)|\(execRunId)") {
                     continue
@@ -392,18 +424,19 @@ enum MasterAttentionProjector {
                 let device = deviceLookup[deviceId]
                 let online = device.map { $0.online && !$0.draining } ?? works.isOnline(deviceId)
                 let canControl = online && works.canEditWorks(deviceId)
-                let isFailed = run.status == "failed"
-                let isWaiting = run.status == "waiting_user"
                 let title = run.name.nilIfEmpty ?? plan?.name ?? L("自动化执行", "Automation run")
-                let subtitle = run.error?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
-                    ?? run.summary?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+                let effectiveSummary = (hasFollowUp && (pendingRunId == nil || pendingRunId == run.latestRunId))
+                    ? (run.latestSummary ?? run.summary)
+                    : run.summary
+                let subtitle = effectiveError
+                    ?? effectiveSummary?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
                     ?? (isFailed ? L("自动化执行失败，可立即重跑或忽略", "Automation run failed; retry or dismiss")
                         : L("自动化产生待确认结果", "Automation produced items to review"))
                 let badge = isFailed ? L("巡检异常", "Failed")
                     : isWaiting ? L("等待处理", "Waiting")
                     : L("自动化提案", "Proposal")
                 let tone: MasterAttentionBadgeTone = isFailed ? .danger : (isWaiting ? .attention : .info)
-                let ts = LeverDate.timestamp(run.finishedAt ?? run.createdAt)
+                let ts = LeverDate.timestamp(run.latestActivityAt ?? run.latestFinishedAt ?? run.finishedAt ?? run.createdAt)
 
                 items.append(MasterAttentionItem(
                     id: itemId,
@@ -426,7 +459,7 @@ enum MasterAttentionProjector {
                     subtitle: subtitle,
                     badge: badge,
                     badgeTone: tone,
-                    timeText: LeverDate.compact(run.finishedAt ?? run.createdAt),
+                    timeText: LeverDate.compact(run.latestActivityAt ?? run.finishedAt ?? run.createdAt),
                     sortTimestamp: ts,
                     isOnline: online,
                     canControl: canControl
@@ -441,6 +474,11 @@ enum MasterAttentionProjector {
             for task in scopedTasks {
                 guard task.record != "automation" else { continue }
                 guard task.status != .done && task.status != .closed else { continue }
+                if coveredWorkTaskKeys.contains("\(task.deviceId)|\(task.taskId)") { continue }
+                if let execStatus = task.execution?.status,
+                   execStatus == "queued" || execStatus == "starting" || execStatus == "running" || execStatus == "cancelling" {
+                    continue
+                }
 
                 let itemId = "work:\(task.id)"
                 let resolvedAgentId = task.execution?.agentId ?? task.agentId ?? task.defaultAgentId

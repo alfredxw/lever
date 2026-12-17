@@ -117,6 +117,15 @@ func (s *Server) automationRoutes(mux *http.ServeMux) {
 		runs, err := a.AllAutomationRuns(r.Context(), 120)
 		respond(w, runs, err)
 	})
+	mux.HandleFunc("POST /api/tasks/automation-runs/batch", func(w http.ResponseWriter, r *http.Request) {
+		var input model.AutomationRunBatchUpdate
+		if err := read(w, r, &input); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		result, err := a.BatchUpdateAutomationRuns(r.Context(), input)
+		respond(w, result, err)
+	})
 	mux.HandleFunc("PATCH /api/tasks/automation-runs/{id}", func(w http.ResponseWriter, r *http.Request) {
 		var input struct {
 			Done bool `json:"done"`

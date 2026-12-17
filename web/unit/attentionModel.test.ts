@@ -597,7 +597,7 @@ test("selectUnifiedAttentionItems syncs cards with Topic follow-up progress unde
       createdAt: "2026-12-14T09:20:00Z",
       execution: { chatId: "chat-1", sessionId: "sess-replied-unread", runId: "r-ru1", topic: true },
     } as unknown as AutomationRun,
-    // 4) Completed report with NO reply and NOT cleared, merely read -> KEPT (Option 1 conservative!)
+    // 4) Plain completed report with NO pending decisions/triage, explicitly read in Topic -> auto-graduated!
     {
       id: "arun-glanced",
       automationId: "auto-4",
@@ -607,6 +607,17 @@ test("selectUnifiedAttentionItems syncs cards with Topic follow-up progress unde
       reportItems: ["Investigate DB query plan"],
       createdAt: "2026-12-14T09:30:00Z",
       execution: { chatId: "chat-1", sessionId: "sess-glanced", runId: "r-g1", topic: true },
+    } as unknown as AutomationRun,
+    // 4b) Pending actionable decision card merely read (not clicked/replied) -> KEPT!
+    {
+      id: "arun-glanced-decision",
+      automationId: "auto-4",
+      name: "Metric Watch",
+      status: "completed",
+      summary: "Confirm scaling replica count",
+      pendingNotificationRunId: "r-gd1",
+      createdAt: "2026-12-14T09:31:00Z",
+      execution: { chatId: "chat-1", sessionId: "sess-glanced", runId: "r-gd1", topic: true },
     } as unknown as AutomationRun,
     // 5) Follow-up actively running right now -> temporarily hidden!
     {
@@ -669,7 +680,11 @@ test("selectUnifiedAttentionItems syncs cards with Topic follow-up progress unde
 
   assert.deepEqual(
     res.pending.map((item) => item.id),
-    ["auto:local:arun-replied-unread", "auto:local:arun-glanced", "work:local:iss-triage-keep"],
+    [
+      "auto:local:arun-replied-unread",
+      "auto:local:arun-glanced-decision",
+      "work:local:iss-triage-keep",
+    ],
   );
   const updated = res.pending[0];
   assert.equal(updated.effectiveStatus, "completed");

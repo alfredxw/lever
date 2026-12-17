@@ -598,13 +598,40 @@ LEFT JOIN runs lr ON r.session_id IS NOT NULL AND lr.id=(
 const pendingNotice = `n.value->>'$.acted' IS NULL AND
   (json_array_length(n.value,'$.actions')>0 OR n.value->>'$.severity'='error')`
 
+// A direct user reply in the same cycle (as opposed to a single-card notification
+// receipt click) supersedes earlier unacted notifications in that cycle so
+// answering directly in the sub-agent conversation does not leave stale cards.
+const supersededByUserReply = `EXISTS (
+  SELECT 1 FROM cycle cf JOIN runs fr ON fr.id=cf.id
+  WHERE fr.position>sr.position
+    AND COALESCE(fr.data->>'$.automationId','')=''
+    AND NOT EXISTS (
+      SELECT 1 FROM runs src, json_each(src.data->'$.notifications') n
+      WHERE src.id=fr.data->>'$.quote.runId' AND src.session_id=fr.session_id
+        AND n.value->>'$.acted.runId'=fr.id
+    )
+)`
+
 const pendingNotificationRun = `(` + automationCycle + `
   SELECT sr.id FROM cycle c JOIN runs sr ON sr.id=c.id
   WHERE EXISTS (SELECT 1 FROM json_each(sr.data->'$.notifications') n WHERE ` + pendingNotice + `)
+    AND NOT ` + supersededByUserReply + `
   ORDER BY sr.position DESC LIMIT 1)`
 
-// Derive attention on read, including historical receipts. Do not change
-// ar.done: that is an explicit decision about the whole run and its work item.
+const sessionReadSQL = `json(CASE WHEN s.activity IS NOT NULL
+  AND COALESCE(json_extract(s.activity,'$.readSequence'),0) > 0
+  AND COALESCE(json_extract(s.activity,'$.readSequence'),0) >= COALESCE(json_extract(s.activity,'$.unreadSequence'),0)
+THEN 'true' ELSE 'false' END)`
+
+const sessionClearedSQL = `json(CASE WHEN s.activity IS NOT NULL
+  AND COALESCE(json_extract(s.activity,'$.pinnedAt'),0) = 0
+  AND COALESCE(json_extract(s.activity,'$.clearedSequence'),0) > 0
+  AND COALESCE(json_extract(s.activity,'$.unreadSequence'),0) <= COALESCE(json_extract(s.activity,'$.clearedSequence'),0)
+THEN 'true' ELSE 'false' END)`
+
+// Derive attention on read, including historical receipts and direct user
+// follow-ups. Do not change ar.done: that is an explicit decision about the
+// whole run and its work item.
 func automationNotificationStateSQL(runAlias string) string {
 	return strings.ReplaceAll(`CASE
     WHEN turn.id IS NULL OR turn.status<>'completed' THEN NULL
@@ -615,6 +642,15 @@ func automationNotificationStateSQL(runAlias string) string {
       THEN 'handled'
     WHEN json_array_length(turn.data,'$.notifications')>0 THEN 'active'
     WHEN `+notificationReply+` THEN 'handled'
+    WHEN turn.id<>r.id AND COALESCE(turn.data->>'$.automationId','')=''
+      AND EXISTS (
+        SELECT 1 FROM runs pr
+        WHERE pr.session_id=turn.session_id
+          AND pr.position>=r.position AND pr.position<turn.position
+          AND pr.position<COALESCE(next_fire.position,9223372036854775807)
+          AND pr.status NOT IN ('steering','steered','cancelled')
+          AND json_array_length(pr.data,'$.notifications')>0
+      ) THEN 'handled'
     WHEN turn.data->>'$.quiet'=1 AND COALESCE(turn.data->>'$.customNotified',0)=0 THEN 'quiet'
     ELSE 'active' END`, "turn.", runAlias+".")
 }
@@ -626,6 +662,8 @@ var automationExecution = `json_object(
   'dispatchedAt',ar.created_at,
   'activityAt',COALESCE(NULLIF(json_extract(r.data,'$.finishedAt'),''),NULLIF(json_extract(r.data,'$.startedAt'),''),ar.created_at),
   'notificationState',` + automationNotificationStateSQL("r") + `,
+  'sessionRead',` + sessionReadSQL + `,
+  'sessionCleared',` + sessionClearedSQL + `,
   'done',json(CASE ar.done WHEN 1 THEN 'true' ELSE 'false' END))`
 
 type automationRunRow struct {
@@ -704,14 +742,18 @@ func (a *App) queryAutomationRuns(ctx context.Context, suffix string, args ...an
 // linked to an automation run or work item. This ensures unified Pending cards appear
 // immediately on completion and stay synchronized with Topic follow-up progress.
 func emitLinkedWorkEventsTx(ctx context.Context, tx *sql.Tx, run model.Run) error {
-	emitAutomations := run.AutomationID != ""
-	if !emitAutomations && run.SessionID != "" {
+	return emitSessionLinkedWorkEventsTx(ctx, tx, run.SessionID, run.AutomationID != "")
+}
+
+func emitSessionLinkedWorkEventsTx(ctx context.Context, tx *sql.Tx, sessionID string, forceAutomations bool) error {
+	emitAutomations := forceAutomations
+	if !emitAutomations && sessionID != "" {
 		var exists int
 		err := tx.QueryRowContext(ctx, `
 SELECT 1 FROM automation_runs ar
 JOIN runs r ON r.id = ar.run_id
 WHERE r.session_id = ?
-LIMIT 1`, run.SessionID).Scan(&exists)
+LIMIT 1`, sessionID).Scan(&exists)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
@@ -722,12 +764,12 @@ LIMIT 1`, run.SessionID).Scan(&exists)
 			return err
 		}
 	}
-	if run.SessionID != "" {
+	if sessionID != "" {
 		var hasIssue int
 		err := tx.QueryRowContext(ctx, `
 SELECT 1 FROM issues
 WHERE session_id = ? AND deleted = 0
-LIMIT 1`, run.SessionID).Scan(&hasIssue)
+LIMIT 1`, sessionID).Scan(&hasIssue)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
@@ -760,7 +802,68 @@ func (a *App) SetAutomationRunDone(ctx context.Context, id string, done bool) er
 	})
 }
 
-func setAutomationRunDone(ctx context.Context, tx *sql.Tx, id, runID string, done bool) error {
+func (a *App) BatchUpdateAutomationRuns(ctx context.Context, input model.AutomationRunBatchUpdate) (model.AutomationRunBatchResult, error) {
+	if len(input.IDs) == 0 || len(input.IDs) > maxTaskWorkflowBatch {
+		return model.AutomationRunBatchResult{}, invalid("Select between 1 and 200 automation runs")
+	}
+	seen := make(map[string]bool, len(input.IDs))
+	ids := make([]string, 0, len(input.IDs))
+	for _, raw := range input.IDs {
+		id := strings.TrimSpace(raw)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		return model.AutomationRunBatchResult{}, invalid("Select between 1 and 200 automation runs")
+	}
+
+	var res model.AutomationRunBatchResult
+	err := a.Store.Write(ctx, func(tx *sql.Tx) error {
+		for _, id := range ids {
+			if err := checkTaskInBoard(ctx, tx, id); err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					res.Skipped++
+					continue
+				}
+				return err
+			}
+			if input.Done && input.AcceptLinkedIssues {
+				var runID string
+				_ = tx.QueryRowContext(ctx, "SELECT COALESCE(run_id,'') FROM automation_runs WHERE id=?", id).Scan(&runID)
+				if runID != "" {
+					if _, err := tx.ExecContext(ctx, `
+UPDATE issues SET
+  accepted = 1,
+  status = CASE WHEN status='triage' THEN 'todo' ELSE status END,
+  snoozed_until = 0,
+  updated_at = ?
+WHERE source_kind='manual' AND origin_run_id=? AND deleted=0 AND archived=0 AND status='triage'`, now(), runID); err != nil {
+						return err
+					}
+				}
+			}
+			if err := updateAutomationRunDoneTx(ctx, tx, id, "", input.Done); err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					res.Skipped++
+					continue
+				}
+				return err
+			}
+			res.Updated++
+		}
+		if res.Updated > 0 {
+			_ = store.Event(tx, model.Event{Type: "issues"})
+			return store.Event(tx, model.Event{Type: "automation-runs"})
+		}
+		return nil
+	})
+	return res, err
+}
+
+func updateAutomationRunDoneTx(ctx context.Context, tx *sql.Tx, id, runID string, done bool) error {
 	var (
 		result sql.Result
 		err    error
@@ -788,6 +891,13 @@ UPDATE issues SET
   snoozed_until=CASE WHEN ? THEN 0 ELSE snoozed_until END,
   updated_at=?
 WHERE id=? AND source_kind='automation'`, nextIssueStatus, boolInt(done), now(), id)
+	return nil
+}
+
+func setAutomationRunDone(ctx context.Context, tx *sql.Tx, id, runID string, done bool) error {
+	if err := updateAutomationRunDoneTx(ctx, tx, id, runID, done); err != nil {
+		return err
+	}
 	_ = store.Event(tx, model.Event{Type: "issues"})
 	return store.Event(tx, model.Event{Type: "automation-runs"})
 }

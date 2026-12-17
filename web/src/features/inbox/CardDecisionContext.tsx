@@ -465,11 +465,13 @@ export function AutomationDecisionContext({
   liveState,
   locale,
   onOpenWorks,
+  onAllNotificationsActed,
 }: {
   item: AttentionItem;
   liveState: LiveSessionTurnState;
   locale: string;
   onOpenWorks?: (issueId: string, hostId?: string) => void;
+  onAllNotificationsActed?: (summary: string) => void;
 }) {
   const { t } = useTranslation();
   const [payloadOpen, setPayloadOpen] = useState(false);
@@ -589,6 +591,7 @@ export function AutomationDecisionContext({
               sessionId={item.sessionId}
               disabled={!item.online || !item.canControl}
               inInbox
+              onActedAll={onAllNotificationsActed}
             />
           )}
           <RecentToolsStrip tools={live.recentTools} />
@@ -628,6 +631,7 @@ export function AutomationDecisionContext({
               sessionId={item.sessionId}
               disabled={!item.online || !item.canControl}
               inInbox
+              onActedAll={onAllNotificationsActed}
             />
           )}
         </div>
@@ -671,6 +675,7 @@ export function AutomationDecisionContext({
                     sessionId={item.sessionId}
                     disabled={!item.online || !item.canControl}
                     inInbox
+                    onActedAll={onAllNotificationsActed}
                   />
                 )}
                 {(effectiveStatus === "failed" || isFollowUpFailed) && (

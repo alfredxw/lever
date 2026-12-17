@@ -44,7 +44,9 @@ import {
 import type {
   Agent,
   Answer,
+  AutomationRunBatchUpdate,
   Issue,
+  IssueBatchUpdate,
   IssueUpdate,
   Run,
   ScriptDecision,
@@ -92,10 +94,13 @@ import type { LiveTurnPhase } from "./decisionContextModel";
 import {
   clampDeckIndex,
   filterActiveStackItems,
-  isPlainAutomationReportItem,
+  isBatchCleanableItem,
+  isReportOrFailedAutomationItem,
   isRunningBlockerItem,
+  partitionTriageItems,
   peekNextStackItem,
   stepDeckIndex,
+  toggleRangeSelection,
   type DeckMode,
   type DomainFilter,
 } from "./floatingStackModel";
@@ -978,6 +983,9 @@ function DecisionStreamCard({
             liveState={liveState}
             locale={locale}
             onOpenWorks={onOpenWorks}
+            onAllNotificationsActed={(summary) => {
+              onResolved(item, summary);
+            }}
           />
         ) : (
           <WorkItemDecisionContext
@@ -1423,7 +1431,11 @@ export function AttentionInbox({
   >(undefined);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [historyTab, setHistoryTab] = useState<HistoryTab>("snoozed");
-  const [ackPlainBusy, setAckPlainBusy] = useState(false);
+  const [batchBusy, setBatchBusy] = useState(false);
+  const [rowBusyId, setRowBusyId] = useState<string | null>(null);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [lastSelectedId, setLastSelectedId] = useState<string | null>(null);
+  const [expandedRowId, setExpandedRowId] = useState<string | null>(null);
   const [memoryModal, setMemoryModal] = useState<{
     hostId: HostId;
     agent: Agent;
@@ -1455,6 +1467,31 @@ export function AttentionInbox({
   const markOptimisticallyDismissed = useCallback((id: string) => {
     const now = Date.now();
     setOptimisticallyDismissed((prev) => ({ ...prev, [id]: now }));
+  }, []);
+
+  const markOptimisticallyDismissedMany = useCallback((ids: readonly string[]) => {
+    if (!ids.length) return;
+    const now = Date.now();
+    setOptimisticallyDismissed((prev) => {
+      const next = { ...prev };
+      for (const id of ids) next[id] = now;
+      return next;
+    });
+  }, []);
+
+  const clearOptimisticallyDismissedMany = useCallback((ids: readonly string[]) => {
+    if (!ids.length) return;
+    setOptimisticallyDismissed((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const id of ids) {
+        if (Object.prototype.hasOwnProperty.call(next, id)) {
+          delete next[id];
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
   }, []);
 
   // Reconcile optimistic dismissals once items have left the source list or TTL elapses.
@@ -1560,8 +1597,24 @@ export function AttentionInbox({
     [effectivePendingItems, domainFilter],
   );
 
-  // Auto-reset domain filter or fold expanded deck when filtered items clear out
+  // Auto-reset domain filter, stale selection, or fold expanded deck when items clear out
   useEffect(() => {
+    const activeIds = new Set(effectivePendingItems.map((it) => it.id));
+    setSelectedIds((prev) => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (activeIds.has(id)) {
+          next.add(id);
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+    setExpandedRowId((cur) => (cur && activeIds.has(cur) ? cur : null));
+
     if (effectivePendingItems.length === 0) {
       if (domainFilter !== "all") setDomainFilter("all");
       if (deckMode !== "focused") setDeckMode("focused");
@@ -1578,7 +1631,7 @@ export function AttentionInbox({
       setDockIndex(clamped);
     }
   }, [
-    effectivePendingItems.length,
+    effectivePendingItems,
     visibleItems.length,
     domainFilter,
     deckMode,
@@ -1671,6 +1724,17 @@ export function AttentionInbox({
           setHistoryOpen(false);
           return;
         }
+        if (selectedIds.size > 0) {
+          event.preventDefault();
+          setSelectedIds(new Set());
+          setLastSelectedId(null);
+          return;
+        }
+        if (expandedRowId) {
+          event.preventDefault();
+          setExpandedRowId(null);
+          return;
+        }
         if (deckMode === "expanded") {
           event.preventDefault();
           setDeckMode("focused");
@@ -1694,7 +1758,16 @@ export function AttentionInbox({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [keyboardActive, onClose, originTarget, historyOpen, deckMode, visibleItems.length]);
+  }, [
+    keyboardActive,
+    onClose,
+    originTarget,
+    historyOpen,
+    selectedIds.size,
+    expandedRowId,
+    deckMode,
+    visibleItems.length,
+  ]);
 
   const handleInlineReplySent = useCallback(
     (item: AttentionItem, sentText: string) => {
@@ -1807,48 +1880,498 @@ export function AttentionInbox({
     });
   }, []);
 
-  const plainAutomationItems = useMemo(
-    () =>
-      visibleItems.filter(
-        (it) =>
-          isPlainAutomationReportItem(it) &&
-          it.online &&
-          it.canControl &&
-          Boolean(it.automationRun),
-      ),
+  const { blockers: visibleBlockers, asyncItems: visibleAsyncItems } = useMemo(
+    () => partitionTriageItems(visibleItems),
     [visibleItems],
   );
 
-  const handleAckPlainAutomations = async () => {
-    if (ackPlainBusy || plainAutomationItems.length === 0) return;
-    setAckPlainBusy(true);
-    try {
-      let cleared = 0;
-      await Promise.allSettled(
-        plainAutomationItems.map(async (item) => {
-          const itemHost = resolveHost(item.hostId, item.nodeId);
+  const allCleanableAsync = useMemo(
+    () => effectivePendingItems.filter(isBatchCleanableItem),
+    [effectivePendingItems],
+  );
+
+  const visibleCleanableAsync = useMemo(
+    () => visibleAsyncItems.filter(isBatchCleanableItem),
+    [visibleAsyncItems],
+  );
+
+  const visibleReportOrFailedItems = useMemo(
+    () =>
+      visibleCleanableAsync.filter((it) => isReportOrFailedAutomationItem(it)),
+    [visibleCleanableAsync],
+  );
+
+  const orderedSelectableIds = useMemo(
+    () => visibleCleanableAsync.map((it) => it.id),
+    [visibleCleanableAsync],
+  );
+
+  const selectedItems = useMemo(
+    () => visibleCleanableAsync.filter((it) => selectedIds.has(it.id)),
+    [visibleCleanableAsync, selectedIds],
+  );
+
+  const selectedHasTriageWorks = useMemo(
+    () =>
+      selectedItems.some(
+        (it) => it.kind === "work_item" && it.workReason === "triage",
+      ),
+    [selectedItems],
+  );
+
+  const allVisibleAsyncSelected =
+    visibleCleanableAsync.length > 0 &&
+    selectedItems.length === visibleCleanableAsync.length;
+
+  const batchSetAutomationRunsDone = useCallback(
+    async (
+      itemHost: ReturnType<typeof resolveHost>,
+      runIds: readonly string[],
+      done: boolean,
+      acceptLinkedIssues = false,
+    ) => {
+      if (!runIds.length) return;
+      try {
+        await itemHost.api(
+          "/tasks/automation-runs/batch",
+          {
+            ids: [...runIds],
+            done,
+            ...(acceptLinkedIssues ? { acceptLinkedIssues: true } : {}),
+          } satisfies AutomationRunBatchUpdate,
+          "POST",
+        );
+      } catch {
+        // Graceful fallback for older remote hosts without the batch endpoint.
+        await Promise.allSettled(
+          runIds.map((id) =>
+            itemHost.api(
+              `/tasks/automation-runs/${encodeURIComponent(id)}`,
+              { done },
+              "PATCH",
+            ),
+          ),
+        );
+      }
+    },
+    [],
+  );
+
+  const invalidateHostAttention = useCallback(
+    (itemHost: ReturnType<typeof resolveHost>) => {
+      void itemHost.client.invalidateQueries({ queryKey: ["automation-runs"] });
+      void itemHost.client.invalidateQueries({ queryKey: ["issues"] });
+      void itemHost.client.invalidateQueries({ queryKey: ["overview"] });
+    },
+    [],
+  );
+
+  const handleBatchClear = useCallback(
+    async (targets: readonly AttentionItem[], mode: "done" | "accept") => {
+      const actionable = targets.filter(isBatchCleanableItem);
+      if (batchBusy || actionable.length === 0) return;
+      setBatchBusy(true);
+      const targetIds = actionable.map((it) => it.id);
+      markOptimisticallyDismissedMany(targetIds);
+      setSelectedIds((prev) => {
+        if (prev.size === 0) return prev;
+        const next = new Set(prev);
+        for (const id of targetIds) next.delete(id);
+        return next;
+      });
+
+      const byHost = new Map<
+        string,
+        {
+          host: ReturnType<typeof resolveHost>;
+          autoRunIds: string[];
+          autoLinkedIssueIds: string[];
+          triageIssueIds: string[];
+          doneIssueIds: string[];
+          previousIssueStates: Array<{
+            id: string;
+            status: Issue["status"];
+            archived: boolean;
+          }>;
+        }
+      >();
+
+      for (const item of actionable) {
+        const key = item.hostId;
+        let bucket = byHost.get(key);
+        if (!bucket) {
+          bucket = {
+            host: resolveHost(item.hostId, item.nodeId),
+            autoRunIds: [],
+            autoLinkedIssueIds: [],
+            triageIssueIds: [],
+            doneIssueIds: [],
+            previousIssueStates: [],
+          };
+          byHost.set(key, bucket);
+        }
+        if (item.kind === "automation_run" && item.automationRun) {
+          bucket.autoRunIds.push(item.automationRun.id);
+          if (mode === "accept") {
+            for (const linked of item.linkedIssues ?? []) {
+              if (linked.status === "triage") {
+                bucket.autoLinkedIssueIds.push(linked.id);
+              }
+            }
+          }
+          onUnsnoozeLocal?.(item.id);
+        } else if (item.kind === "work_item" && item.issue) {
+          bucket.previousIssueStates.push({
+            id: item.issue.id,
+            status: item.issue.status,
+            archived: Boolean(item.issue.archived),
+          });
+          if (item.workReason === "triage") {
+            bucket.triageIssueIds.push(item.issue.id);
+          } else {
+            bucket.doneIssueIds.push(item.issue.id);
+          }
+        }
+      }
+
+      try {
+        await Promise.allSettled(
+          [...byHost.values()].map(async (bucket) => {
+            if (bucket.autoRunIds.length > 0) {
+              await batchSetAutomationRunsDone(
+                bucket.host,
+                bucket.autoRunIds,
+                true,
+                mode === "accept",
+              );
+            }
+            if (bucket.triageIssueIds.length > 0) {
+              await bucket.host.api(
+                "/tasks/issues/batch",
+                {
+                  ids: bucket.triageIssueIds,
+                  action: mode === "accept" ? "accept" : "archive",
+                } satisfies IssueBatchUpdate,
+                "POST",
+              );
+            }
+            if (bucket.doneIssueIds.length > 0) {
+              await bucket.host.api(
+                "/tasks/issues/batch",
+                {
+                  ids: bucket.doneIssueIds,
+                  action: mode === "accept" ? "accept" : "done",
+                } satisfies IssueBatchUpdate,
+                "POST",
+              );
+            }
+            invalidateHostAttention(bucket.host);
+          }),
+        );
+
+        const receiptLabel =
+          mode === "accept"
+            ? t("attentionInbox.receiptWorkAccepted")
+            : t("attentionInbox.receiptMarkedHandled");
+        for (const item of actionable) {
+          handleResolvedItem(item, receiptLabel);
+        }
+
+        const undoBatch = async () => {
+          clearOptimisticallyDismissedMany(targetIds);
+          await Promise.allSettled(
+            [...byHost.values()].map(async (bucket) => {
+              if (bucket.autoRunIds.length > 0) {
+                await batchSetAutomationRunsDone(
+                  bucket.host,
+                  bucket.autoRunIds,
+                  false,
+                );
+              }
+              if (bucket.autoLinkedIssueIds.length > 0) {
+                await bucket.host.api(
+                  "/tasks/issues/batch",
+                  {
+                    ids: bucket.autoLinkedIssueIds,
+                    action: "unaccept",
+                  } satisfies IssueBatchUpdate,
+                  "POST",
+                );
+              }
+              for (const prev of bucket.previousIssueStates) {
+                if (mode === "accept" && prev.status === "triage") {
+                  await bucket.host.api(
+                    `/tasks/issues/${encodeURIComponent(prev.id)}`,
+                    { action: "unaccept" } satisfies IssueUpdate,
+                    "PATCH",
+                  );
+                } else {
+                  await bucket.host.api(
+                    `/tasks/issues/${encodeURIComponent(prev.id)}`,
+                    {
+                      status: prev.status,
+                      archived: prev.archived,
+                    } satisfies IssueUpdate,
+                    "PATCH",
+                  );
+                }
+              }
+              invalidateHostAttention(bucket.host);
+            }),
+          );
+          toast.success(
+            t("attentionInbox.bulkUndoRestoredToast", {
+              count: actionable.length,
+            }),
+          );
+        };
+
+        toast.success(
+          mode === "accept"
+            ? t("attentionInbox.bulkAcceptedToast", { count: actionable.length })
+            : t("attentionInbox.bulkHandledToast", { count: actionable.length }),
+          {
+            duration: 8_000,
+            action: {
+              label: t("attentionInbox.bulkUndoAction"),
+              onClick: () => {
+                void undoBatch();
+              },
+            },
+          },
+        );
+      } catch (err) {
+        clearOptimisticallyDismissedMany(targetIds);
+        toast.error(err instanceof Error ? err.message : String(err));
+      } finally {
+        setBatchBusy(false);
+      }
+    },
+    [
+      batchBusy,
+      batchSetAutomationRunsDone,
+      clearOptimisticallyDismissedMany,
+      handleResolvedItem,
+      invalidateHostAttention,
+      markOptimisticallyDismissedMany,
+      onUnsnoozeLocal,
+      resolveHost,
+      t,
+    ],
+  );
+
+  const handleBatchSnooze = useCallback(
+    async (targets: readonly AttentionItem[]) => {
+      const actionable = targets.filter(isBatchCleanableItem);
+      if (batchBusy || actionable.length === 0) return;
+      setBatchBusy(true);
+      const untilMs = computeSnoozePresetUntil("tomorrow", Date.now());
+      const targetIds = actionable.map((it) => it.id);
+      markOptimisticallyDismissedMany(targetIds);
+      setSelectedIds((prev) => {
+        if (prev.size === 0) return prev;
+        const next = new Set(prev);
+        for (const id of targetIds) next.delete(id);
+        return next;
+      });
+
+      const workByHost = new Map<
+        string,
+        { host: ReturnType<typeof resolveHost>; issueIds: string[] }
+      >();
+      const localAutoIds: string[] = [];
+
+      for (const item of actionable) {
+        if (item.kind === "work_item" && item.issue) {
+          let bucket = workByHost.get(item.hostId);
+          if (!bucket) {
+            bucket = {
+              host: resolveHost(item.hostId, item.nodeId),
+              issueIds: [],
+            };
+            workByHost.set(item.hostId, bucket);
+          }
+          bucket.issueIds.push(item.issue.id);
+        } else if (item.kind === "automation_run") {
+          localAutoIds.push(item.id);
+          onSnoozeLocal?.(item.id, untilMs);
+        }
+      }
+
+      try {
+        await Promise.allSettled(
+          [...workByHost.values()].map(async (bucket) => {
+            await bucket.host.api(
+              "/tasks/issues/batch",
+              {
+                ids: bucket.issueIds,
+                action: "snooze",
+                snoozedUntil: untilMs,
+              } satisfies IssueBatchUpdate,
+              "POST",
+            );
+            invalidateHostAttention(bucket.host);
+          }),
+        );
+
+        const undoSnooze = async () => {
+          clearOptimisticallyDismissedMany(targetIds);
+          for (const id of localAutoIds) onUnsnoozeLocal?.(id);
+          await Promise.allSettled(
+            [...workByHost.values()].map(async (bucket) => {
+              await bucket.host.api(
+                "/tasks/issues/batch",
+                {
+                  ids: bucket.issueIds,
+                  action: "unsnooze",
+                } satisfies IssueBatchUpdate,
+                "POST",
+              );
+              invalidateHostAttention(bucket.host);
+            }),
+          );
+          toast.success(
+            t("attentionInbox.bulkUndoRestoredToast", {
+              count: actionable.length,
+            }),
+          );
+        };
+
+        toast.success(
+          t("attentionInbox.bulkSnoozedToast", { count: actionable.length }),
+          {
+            duration: 8_000,
+            action: {
+              label: t("attentionInbox.bulkUndoAction"),
+              onClick: () => {
+                void undoSnooze();
+              },
+            },
+          },
+        );
+      } catch (err) {
+        clearOptimisticallyDismissedMany(targetIds);
+        toast.error(err instanceof Error ? err.message : String(err));
+      } finally {
+        setBatchBusy(false);
+      }
+    },
+    [
+      batchBusy,
+      clearOptimisticallyDismissedMany,
+      invalidateHostAttention,
+      markOptimisticallyDismissedMany,
+      onSnoozeLocal,
+      onUnsnoozeLocal,
+      resolveHost,
+      t,
+    ],
+  );
+
+  const handleRowQuickAction = useCallback(
+    async (item: AttentionItem) => {
+      if (!item.online || !item.canControl || rowBusyId || batchBusy) return;
+      setRowBusyId(item.id);
+      const itemHost = resolveHost(item.hostId, item.nodeId);
+      try {
+        if (item.kind === "work_item" && item.issue) {
+          const patch: IssueUpdate =
+            item.workReason === "review"
+              ? { done: true }
+              : { action: "accept", snoozedUntil: 0 };
+          await itemHost.api<Issue>(
+            `/tasks/issues/${encodeURIComponent(item.issue.id)}`,
+            patch,
+            "PATCH",
+          );
+          invalidateHostAttention(itemHost);
+          const summary =
+            item.workReason === "review"
+              ? t("attentionInbox.receiptWorkDone")
+              : t("attentionInbox.receiptWorkAccepted");
+          toast.success(summary);
+          handleResolvedItem(item, summary);
+        } else if (item.kind === "automation_run" && item.automationRun) {
+          const linkedIds = item.automationRun.workItemIds ?? [];
+          if (linkedIds.length > 0) {
+            await Promise.allSettled(
+              linkedIds.map((id) =>
+                itemHost.api<Issue>(
+                  `/tasks/issues/${encodeURIComponent(id)}`,
+                  { action: "accept" } satisfies IssueUpdate,
+                  "PATCH",
+                ),
+              ),
+            );
+          }
           await itemHost.api(
-            `/tasks/automation-runs/${encodeURIComponent(item.automationRun!.id)}`,
+            `/tasks/automation-runs/${encodeURIComponent(item.automationRun.id)}`,
             { done: true },
             "PATCH",
           );
           onUnsnoozeLocal?.(item.id);
-          void itemHost.client.invalidateQueries({
-            queryKey: ["automation-runs"],
-          });
-          handleResolvedItem(item, t("attentionInbox.receiptMarkedHandled"));
-          cleared += 1;
-        }),
-      );
-      if (cleared > 0) {
-        toast.success(
-          t("attentionInbox.stackAckPlainToast", { count: cleared }),
-        );
+          invalidateHostAttention(itemHost);
+          const summary =
+            linkedIds.length > 0
+              ? t("attentionInbox.receiptAutoAcceptedLinked", {
+                  count: linkedIds.length,
+                })
+              : t("attentionInbox.receiptMarkedHandled");
+          toast.success(summary);
+          handleResolvedItem(item, summary);
+        }
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : String(err));
+      } finally {
+        setRowBusyId(null);
       }
-    } finally {
-      setAckPlainBusy(false);
-    }
-  };
+    },
+    [
+      batchBusy,
+      handleResolvedItem,
+      invalidateHostAttention,
+      onUnsnoozeLocal,
+      resolveHost,
+      rowBusyId,
+      t,
+    ],
+  );
+
+  const handleRowQuickSnooze = useCallback(
+    async (item: AttentionItem) => {
+      if (!item.online || !item.canControl || rowBusyId || batchBusy) return;
+      setRowBusyId(item.id);
+      const untilMs = computeSnoozePresetUntil("tomorrow", Date.now());
+      const itemHost = resolveHost(item.hostId, item.nodeId);
+      try {
+        if (item.kind === "work_item" && item.issue) {
+          await itemHost.api<Issue>(
+            `/tasks/issues/${encodeURIComponent(item.issue.id)}`,
+            { snoozedUntil: untilMs } satisfies IssueUpdate,
+            "PATCH",
+          );
+          invalidateHostAttention(itemHost);
+        } else if (item.kind === "automation_run") {
+          onSnoozeLocal?.(item.id, untilMs);
+        }
+        handleSnoozedItem(item);
+        toast.success(t("attentionInbox.snoozedTomorrowToast"));
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : String(err));
+      } finally {
+        setRowBusyId(null);
+      }
+    },
+    [
+      batchBusy,
+      handleSnoozedItem,
+      invalidateHostAttention,
+      onSnoozeLocal,
+      resolveHost,
+      rowBusyId,
+      t,
+    ],
+  );
 
   const renderCard = (
     item: AttentionItem,
@@ -1984,116 +2507,454 @@ export function AttentionInbox({
             }
             transition={motionTransition}
           >
-            <div className="master-deck-head">
-              <ToggleGroup
-                type="single"
-                variant="segmented"
-                size="sm"
-                value={domainFilter}
-                aria-label={t("attentionInbox.domainFilterLabel")}
-                onValueChange={(value) => {
-                  if (
-                    value === "all" ||
-                    value === "agent" ||
-                    value === "automation" ||
-                    value === "works"
-                  ) {
-                    setDomainFilter(value);
-                    setDockIndex(0);
-                  }
-                }}
-              >
-                <ToggleGroupItem value="all">
-                  <span className="tabular-nums">
-                    {t("attentionInbox.domainAll", { count: counts.total })}
-                  </span>
-                </ToggleGroupItem>
-                {(counts.agent > 0 || domainFilter === "agent") && (
-                  <ToggleGroupItem value="agent" className="gap-1.5">
-                    {counts.agent > 0 && (
-                      <span
-                        className="decision-live-dot text-(--status-attention)"
-                        aria-hidden="true"
-                      />
-                    )}
+            <div className="master-triage-panel">
+              <div className="master-deck-head">
+                <ToggleGroup
+                  type="single"
+                  variant="segmented"
+                  size="sm"
+                  value={domainFilter}
+                  aria-label={t("attentionInbox.domainFilterLabel")}
+                  onValueChange={(value) => {
+                    if (
+                      value === "all" ||
+                      value === "agent" ||
+                      value === "automation" ||
+                      value === "works"
+                    ) {
+                      setDomainFilter(value);
+                      setSelectedIds(new Set());
+                      setLastSelectedId(null);
+                      setDockIndex(0);
+                    }
+                  }}
+                >
+                  <ToggleGroupItem value="all">
                     <span className="tabular-nums">
-                      {t("attentionInbox.domainAgent", { count: counts.agent })}
+                      {t("attentionInbox.domainAll", { count: counts.total })}
                     </span>
                   </ToggleGroupItem>
-                )}
-                {(counts.automation > 0 || domainFilter === "automation") && (
-                  <ToggleGroupItem value="automation">
-                    <span className="tabular-nums">
-                      {t("attentionInbox.domainAutomation", {
-                        count: counts.automation,
-                      })}
-                    </span>
-                  </ToggleGroupItem>
-                )}
-                {(counts.works > 0 || domainFilter === "works") && (
-                  <ToggleGroupItem value="works">
-                    <span className="tabular-nums">
-                      {t("attentionInbox.domainWorks", { count: counts.works })}
-                    </span>
-                  </ToggleGroupItem>
-                )}
-              </ToggleGroup>
+                  {(counts.agent > 0 || domainFilter === "agent") && (
+                    <ToggleGroupItem value="agent" className="gap-1.5">
+                      {counts.agent > 0 && (
+                        <span
+                          className="decision-live-dot text-(--status-attention)"
+                          aria-hidden="true"
+                        />
+                      )}
+                      <span className="tabular-nums">
+                        {t("attentionInbox.domainAgent", {
+                          count: counts.agent,
+                        })}
+                      </span>
+                    </ToggleGroupItem>
+                  )}
+                  {(counts.automation > 0 || domainFilter === "automation") && (
+                    <ToggleGroupItem value="automation">
+                      <span className="tabular-nums">
+                        {t("attentionInbox.domainAutomation", {
+                          count: counts.automation,
+                        })}
+                      </span>
+                    </ToggleGroupItem>
+                  )}
+                  {(counts.works > 0 || domainFilter === "works") && (
+                    <ToggleGroupItem value="works">
+                      <span className="tabular-nums">
+                        {t("attentionInbox.domainWorks", {
+                          count: counts.works,
+                        })}
+                      </span>
+                    </ToggleGroupItem>
+                  )}
+                </ToggleGroup>
 
-              <div className="master-deck-head-actions">
-                {plainAutomationItems.length > 0 && (
+                <div className="master-deck-head-actions">
+                  {visibleCleanableAsync.length > 0 && (
+                    <>
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="ghost"
+                        disabled={batchBusy}
+                        onClick={() => {
+                          if (allVisibleAsyncSelected) {
+                            setSelectedIds(new Set());
+                            setLastSelectedId(null);
+                          } else {
+                            setSelectedIds(new Set(orderedSelectableIds));
+                            setLastSelectedId(
+                              orderedSelectableIds[
+                                orderedSelectableIds.length - 1
+                              ] ?? null,
+                            );
+                          }
+                        }}
+                      >
+                        <span className="tabular-nums">
+                          {allVisibleAsyncSelected
+                            ? t("attentionInbox.stackUnselectAll")
+                            : t("attentionInbox.stackSelectAllAsync", {
+                                count: visibleCleanableAsync.length,
+                              })}
+                        </span>
+                      </Button>
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        disabled={batchBusy}
+                        onClick={() =>
+                          void handleBatchClear(visibleCleanableAsync, "done")
+                        }
+                      >
+                        {batchBusy && (
+                          <LoaderCircle className="size-3 animate-spin motion-reduce:animate-none" />
+                        )}
+                        <span className="tabular-nums">
+                          {t("attentionInbox.stackClearVisible", {
+                            count: visibleCleanableAsync.length,
+                          })}
+                        </span>
+                      </Button>
+                    </>
+                  )}
                   <Button
                     type="button"
                     size="xs"
-                    variant="outline"
-                    disabled={ackPlainBusy}
-                    onClick={() => void handleAckPlainAutomations()}
+                    variant="secondary"
+                    onClick={() => setDeckMode("focused")}
                   >
-                    {ackPlainBusy && (
-                      <LoaderCircle className="size-3 animate-spin motion-reduce:animate-none" />
-                    )}
-                    <span className="tabular-nums">
-                      {t("attentionInbox.stackAckPlain", {
-                        count: plainAutomationItems.length,
-                      })}
-                    </span>
+                    <ChevronDown className="size-3.5" />
+                    <span>{t("attentionInbox.stackCollapse")}</span>
                   </Button>
-                )}
-                <Button
-                  type="button"
-                  size="xs"
-                  variant="secondary"
-                  onClick={() => setDeckMode("focused")}
-                >
-                  <ChevronDown className="size-3.5" />
-                  <span>{t("attentionInbox.stackCollapse")}</span>
-                </Button>
+                </div>
               </div>
-            </div>
 
-            <div className="master-deck-list">
-              <AnimatePresence initial={false} mode="popLayout">
-                {visibleItems.map((item) => (
-                  <motion.div
-                    key={item.id}
-                    layout={reducedMotion ? false : "position"}
-                    initial={
-                      reducedMotion
-                        ? false
-                        : { opacity: 0, y: 8, scale: 0.985 }
-                    }
-                    animate={{ opacity: 1, y: 0, scale: 1 }}
-                    exit={
-                      reducedMotion
-                        ? undefined
-                        : { opacity: 0, y: -8, scale: 0.975 }
-                    }
-                    transition={motionTransition}
-                    className="master-deck-flat-slot"
-                  >
-                    {renderCard(item, "flat")}
-                  </motion.div>
-                ))}
-              </AnimatePresence>
+              <div className="master-deck-list">
+                {visibleBlockers.length > 0 && (
+                  <div className="master-triage-section">
+                    <div className="master-triage-section-head">
+                      <span
+                        className="master-triage-section-title tabular-nums"
+                        data-tone="attention"
+                      >
+                        <span
+                          className="decision-live-dot"
+                          aria-hidden="true"
+                        />
+                        <span>
+                          {t("attentionInbox.triageBlockerHeading", {
+                            count: visibleBlockers.length,
+                          })}
+                        </span>
+                      </span>
+                      <span className="master-triage-section-hint">
+                        {t("attentionInbox.triageBlockerHint")}
+                      </span>
+                    </div>
+                    <AnimatePresence initial={false} mode="popLayout">
+                      {visibleBlockers.map((item) => (
+                        <motion.div
+                          key={item.id}
+                          layout={reducedMotion ? false : "position"}
+                          initial={
+                            reducedMotion
+                              ? false
+                              : { opacity: 0, y: 6, scale: 0.99 }
+                          }
+                          animate={{ opacity: 1, y: 0, scale: 1 }}
+                          exit={
+                            reducedMotion
+                              ? undefined
+                              : { opacity: 0, y: -6, scale: 0.98 }
+                          }
+                          transition={motionTransition}
+                          className="master-deck-flat-slot"
+                        >
+                          {renderCard(item, "flat")}
+                        </motion.div>
+                      ))}
+                    </AnimatePresence>
+                  </div>
+                )}
+
+                {visibleAsyncItems.length > 0 && (
+                  <div className="master-triage-section">
+                    <div className="master-triage-section-head">
+                      <span className="master-triage-section-title tabular-nums">
+                        {t("attentionInbox.triageAsyncHeading", {
+                          count: visibleAsyncItems.length,
+                        })}
+                      </span>
+                      {visibleReportOrFailedItems.length > 0 &&
+                        visibleReportOrFailedItems.length <
+                          visibleCleanableAsync.length && (
+                          <Button
+                            type="button"
+                            size="xs"
+                            variant="ghost"
+                            disabled={batchBusy}
+                            onClick={() =>
+                              void handleBatchClear(
+                                visibleReportOrFailedItems,
+                                "done",
+                              )
+                            }
+                          >
+                            <span className="tabular-nums">
+                              {t("attentionInbox.stackClearReports", {
+                                count: visibleReportOrFailedItems.length,
+                              })}
+                            </span>
+                          </Button>
+                        )}
+                    </div>
+                    <AnimatePresence initial={false} mode="popLayout">
+                      {visibleAsyncItems.map((item) => {
+                        const isChecked = selectedIds.has(item.id);
+                        const isRowExpanded = expandedRowId === item.id;
+                        const canSelect = isBatchCleanableItem(item);
+                        const pill = pillInfoForItem(item, t);
+                        const waitText = formatWaitDuration(
+                          item.createdAtMs,
+                          nowMs,
+                          zh,
+                        );
+                        const isRowBusy = rowBusyId === item.id || batchBusy;
+                        const quickLabel =
+                          item.kind === "automation_run" &&
+                          (item.linkedIssues?.length ?? 0) === 0 &&
+                          (item.effectiveStatus || item.automationRun?.status) !==
+                            "failed"
+                            ? t("attentionInbox.actionMarkHandled")
+                            : acceptLabelForItem(item, t);
+                        return (
+                          <motion.div
+                            key={item.id}
+                            layout={reducedMotion ? false : "position"}
+                            initial={
+                              reducedMotion
+                                ? false
+                                : { opacity: 0, y: 6, scale: 0.99 }
+                            }
+                            animate={{ opacity: 1, y: 0, scale: 1 }}
+                            exit={
+                              reducedMotion
+                                ? undefined
+                                : { opacity: 0, y: -6, scale: 0.98 }
+                            }
+                            transition={motionTransition}
+                            className="master-triage-row"
+                            data-selected={isChecked || undefined}
+                            data-expanded={isRowExpanded || undefined}
+                          >
+                            <div
+                              className="master-triage-row-line"
+                              role="button"
+                              tabIndex={0}
+                              aria-expanded={isRowExpanded}
+                              onClick={() =>
+                                setExpandedRowId((cur) =>
+                                  cur === item.id ? null : item.id,
+                                )
+                              }
+                              onKeyDown={(event) => {
+                                if (
+                                  event.key === "Enter" ||
+                                  event.key === " "
+                                ) {
+                                  event.preventDefault();
+                                  setExpandedRowId((cur) =>
+                                    cur === item.id ? null : item.id,
+                                  );
+                                }
+                              }}
+                            >
+                              <button
+                                type="button"
+                                className="master-triage-checkbox"
+                                role="checkbox"
+                                aria-checked={isChecked}
+                                aria-label={t("attentionInbox.triageSelectRow")}
+                                data-checked={isChecked || undefined}
+                                disabled={!canSelect || batchBusy}
+                                onClick={(event) => {
+                                  event.stopPropagation();
+                                  const res = toggleRangeSelection({
+                                    selectedIds,
+                                    targetId: item.id,
+                                    lastSelectedId,
+                                    orderedSelectableIds,
+                                    shiftKey: event.shiftKey,
+                                  });
+                                  setSelectedIds(res.next);
+                                  setLastSelectedId(res.lastSelectedId);
+                                }}
+                              >
+                                {isChecked && <Check className="size-3" />}
+                              </button>
+                              {item.agent && (
+                                <AgentAvatar agent={item.agent} size="xs" />
+                              )}
+                              <div className="master-triage-row-main">
+                                <div className="master-triage-row-top">
+                                  <span
+                                    className="decision-status-inline"
+                                    data-tone={pill.tone}
+                                  >
+                                    {pill.label}
+                                  </span>
+                                  <span
+                                    className="master-triage-row-title truncate"
+                                    title={item.title}
+                                  >
+                                    {item.title}
+                                  </span>
+                                </div>
+                                <div className="master-triage-row-sub">
+                                  <span className="truncate">
+                                    {item.sourceLabel &&
+                                    item.sourceLabel !== item.agentName
+                                      ? `${item.agentName} · ${item.sourceLabel}`
+                                      : item.agentName}
+                                  </span>
+                                  {waitText && (
+                                    <>
+                                      <span
+                                        className="decision-meta-sep"
+                                        aria-hidden="true"
+                                      >
+                                        ·
+                                      </span>
+                                      <span className="shrink-0 tabular-nums">
+                                        {waitText}
+                                      </span>
+                                    </>
+                                  )}
+                                </div>
+                              </div>
+                              <div
+                                className="master-triage-row-actions"
+                                onClick={(event) => event.stopPropagation()}
+                              >
+                                {canSelect && (
+                                  <>
+                                    <Button
+                                      type="button"
+                                      size="xs"
+                                      variant="outline"
+                                      className="rounded-full"
+                                      disabled={isRowBusy}
+                                      onClick={() =>
+                                        void handleRowQuickAction(item)
+                                      }
+                                    >
+                                      {rowBusyId === item.id ? (
+                                        <LoaderCircle className="size-3 animate-spin motion-reduce:animate-none" />
+                                      ) : (
+                                        <Check className="size-3" />
+                                      )}
+                                      <span>{quickLabel}</span>
+                                    </Button>
+                                    <Button
+                                      type="button"
+                                      size="icon-xs"
+                                      variant="ghost"
+                                      className="rounded-full"
+                                      title={t("attentionInbox.actionSnooze")}
+                                      aria-label={t(
+                                        "attentionInbox.actionSnooze",
+                                      )}
+                                      disabled={isRowBusy}
+                                      onClick={() =>
+                                        void handleRowQuickSnooze(item)
+                                      }
+                                    >
+                                      <Clock className="size-3.5" />
+                                    </Button>
+                                  </>
+                                )}
+                                <span
+                                  className="inline-flex size-5 items-center justify-center text-muted-foreground"
+                                  aria-hidden="true"
+                                >
+                                  {isRowExpanded ? (
+                                    <ChevronDown className="size-3.5" />
+                                  ) : (
+                                    <ChevronRight className="size-3.5" />
+                                  )}
+                                </span>
+                              </div>
+                            </div>
+                            {isRowExpanded && (
+                              <div className="master-triage-row-detail">
+                                {renderCard(item, "flat")}
+                              </div>
+                            )}
+                          </motion.div>
+                        );
+                      })}
+                    </AnimatePresence>
+                  </div>
+                )}
+              </div>
+
+              {selectedItems.length > 0 && (
+                <div className="master-bulk-bar" role="toolbar">
+                  <span className="master-bulk-bar-count tabular-nums">
+                    {t("attentionInbox.bulkSelectedCount", {
+                      count: selectedItems.length,
+                    })}
+                  </span>
+                  <div className="master-bulk-bar-actions">
+                    {selectedHasTriageWorks && (
+                      <button
+                        type="button"
+                        className="master-bulk-btn"
+                        disabled={batchBusy}
+                        onClick={() =>
+                          void handleBatchClear(selectedItems, "accept")
+                        }
+                      >
+                        <Check className="size-3" />
+                        <span>{t("attentionInbox.bulkAcceptWorks")}</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="master-bulk-btn"
+                      disabled={batchBusy}
+                      onClick={() =>
+                        void handleBatchClear(selectedItems, "done")
+                      }
+                    >
+                      <Check className="size-3" />
+                      <span>{t("attentionInbox.bulkMarkHandled")}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="master-bulk-btn"
+                      disabled={batchBusy}
+                      onClick={() => void handleBatchSnooze(selectedItems)}
+                    >
+                      <Clock className="size-3" />
+                      <span>{t("attentionInbox.bulkSnooze")}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="master-bulk-btn"
+                      disabled={batchBusy}
+                      onClick={() => {
+                        setSelectedIds(new Set());
+                        setLastSelectedId(null);
+                      }}
+                    >
+                      <span>{t("attentionInbox.bulkCancel")}</span>
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           </motion.section>
         </motion.div>
@@ -2128,6 +2989,25 @@ export function AttentionInbox({
                 )}
                 <span className="tabular-nums">{railSummaryLabel}</span>
               </button>
+              {allCleanableAsync.length >= 2 && (
+                <button
+                  type="button"
+                  className="master-rail-btn"
+                  disabled={batchBusy}
+                  onClick={() =>
+                    void handleBatchClear(allCleanableAsync, "done")
+                  }
+                >
+                  {batchBusy && (
+                    <LoaderCircle className="size-3 animate-spin motion-reduce:animate-none" />
+                  )}
+                  <span className="tabular-nums">
+                    {t("attentionInbox.stackClearAsync", {
+                      count: allCleanableAsync.length,
+                    })}
+                  </span>
+                </button>
+              )}
             </div>
 
             <div className="master-rail-right">

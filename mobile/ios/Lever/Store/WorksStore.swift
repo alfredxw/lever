@@ -1133,6 +1133,9 @@ final class WorksStore {
         "task-notes-directory",
         "automations",
         "automation-runs",
+        "script-notification",
+        "conversation-read",
+        "conversation-cleared",
         "request",
         "agents",
         "chats",
@@ -3155,6 +3158,12 @@ final class WorksStore {
             return nil
         }
         if task.status == .attention || (task.queue?.error?.isEmpty == false) {
+            if task.execution?.sessionCleared == true {
+                return nil
+            }
+            if (task.execution?.replyCount ?? 0) > 0 && task.execution?.status == "completed" {
+                return nil
+            }
             return .attention
         }
         if let urgency = task.deadlineUrgency(now: now, allDayTime: allDayTime(for: task.deviceId)),
@@ -3165,6 +3174,12 @@ final class WorksStore {
             return .snoozed
         }
         if task.status == .review {
+            if task.execution?.sessionCleared == true {
+                return nil
+            }
+            if (task.execution?.replyCount ?? 0) > 0 && task.execution?.status == "completed" {
+                return nil
+            }
             if task.record == "automation",
                task.execution?.status == "completed" {
                 let state = task.execution?.notificationState
@@ -3433,15 +3448,67 @@ final class WorksStore {
             && workflow(device, run.id)?.closed != true
     }
 
+    private static func isActiveRunStatus(_ status: String?) -> Bool {
+        status == "queued" || status == "starting" || status == "running" || status == "cancelling"
+    }
+
     func runNeedsAttention(_ device: String, _ run: AutomationRun) -> Bool {
-        if run.status == "waiting_user" { return true }
+        if isAutomationRunDone(device, run) { return false }
+        let hasFollowUp = (run.replyCount ?? 0) > 0
+            || (run.latestRunId != nil && !(run.latestRunId ?? "").isEmpty && run.latestRunId != run.execution?.runId)
+        let effectiveStatus = (hasFollowUp ? run.latestStatus : nil) ?? run.status
+        let effectiveError = (hasFollowUp ? run.latestError : run.error)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let pendingRunId = run.pendingNotificationRunId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        if effectiveStatus == "skipped" { return false }
+        if Self.isActiveRunStatus(effectiveStatus) && (pendingRunId.isEmpty || Self.isActiveRunStatus(run.status)) {
+            return false
+        }
+        if effectiveStatus == "waiting_user" { return true }
         if let runId = run.execution?.runId, pendingRequest(deviceId: device, runId: runId) != nil {
             return true
         }
-        if run.status == "failed" && !isAutomationRunDone(device, run) {
+        let hasLinkedUnaccepted = hasPendingRunWorkItems(device, run)
+        let sessionCleared = run.execution?.sessionCleared == true
+        let sessionRead = run.execution?.sessionRead == true
+        if sessionCleared && !hasLinkedUnaccepted {
+            return false
+        }
+        if hasFollowUp
+            && effectiveStatus == "completed"
+            && (sessionRead || run.latestNotificationState == "handled")
+            && pendingRunId.isEmpty
+            && effectiveError.isEmpty
+            && !hasLinkedUnaccepted {
+            return false
+        }
+        if !hasFollowUp
+            && effectiveStatus == "completed"
+            && sessionRead
+            && pendingRunId.isEmpty
+            && effectiveError.isEmpty
+            && !hasLinkedUnaccepted {
+            return false
+        }
+        if !pendingRunId.isEmpty || effectiveStatus == "failed" || !effectiveError.isEmpty || hasLinkedUnaccepted {
             return true
         }
-        return hasPendingRunWorkItems(device, run)
+        let notificationState = hasFollowUp ? run.latestNotificationState : run.notificationState
+        let plan = self.plan(device, run.automationId)
+        let skipsRoutine: Bool = {
+            guard effectiveStatus == "completed" else { return false }
+            if notificationState == "quiet" || notificationState == "handled" { return true }
+            return notificationState == nil && (plan.map { notifyPolicy(of: $0) == "silent" } ?? false)
+        }()
+        if !skipsRoutine && effectiveStatus == "completed" {
+            let hasRich = !(run.reportItems ?? []).isEmpty
+                || !(run.pullRequests ?? []).isEmpty
+                || (run.changeSummary?.files ?? 0) > 0
+            if hasRich || (hasFollowUp && !sessionRead) {
+                return true
+            }
+        }
+        return false
     }
 
     func planHasAttentionAlert(_ device: String, _ plan: Automation) -> Bool {
@@ -3683,8 +3750,8 @@ final class WorksStore {
         let latestRun = primaryHistory.first ?? allSnapRuns.sorted { $0.createdAt > $1.createdAt }.first
         let hasError = watches.contains(where: { !($0.error ?? "").isEmpty || !($0.sourceError ?? "").isEmpty })
             || latestRun?.status == "failed"
-        let isRunning = allSnapRuns.contains(where: { isActiveRunStatus($0.status) })
-            || (primary.recentRuns ?? []).contains(where: { isActiveRunStatus($0.status) })
+        let isRunning = allSnapRuns.contains(where: { Self.isActiveRunStatus($0.status) })
+            || (primary.recentRuns ?? []).contains(where: { Self.isActiveRunStatus($0.status) })
         let pulseRuns = resolvedPulseRuns(for: primary, device: device, limit: 7)
         return SessionWatchSummary(
             watches: watches,

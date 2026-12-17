@@ -200,6 +200,15 @@ export interface AutomationRun {
   workItemIds?: string[];
   execution?: TaskExecution;
 }
+export interface AutomationRunBatchUpdate {
+  ids: string[];
+  done: boolean;
+  acceptLinkedIssues?: boolean;
+}
+export interface AutomationRunBatchResult {
+  updated: number /* int */;
+  skipped: number /* int */;
+}
 
 //////////
 // source: channels.go
@@ -1194,6 +1203,8 @@ export interface TaskExecution {
    * quiet or was handled. Empty for non-automation executions and old hosts.
    */
   notificationState?: '' | 'quiet' | 'active' | 'handled';
+  sessionRead?: boolean;
+  sessionCleared?: boolean;
   done: boolean;
 }
 export interface TaskLocation {
@@ -2053,6 +2064,7 @@ export interface Conversation {
   unreadSequence: number /* int64 */;
   readSequence?: number /* int64 */;
   clearedSequence?: number /* int64 */;
+  clearedAt?: number /* int64 */;
   pinnedAt?: number /* int64 */;
   evidences?: SessionEvidence[];
 }
@@ -3154,6 +3166,7 @@ export interface Event {
   progress?: TextProgress;
   readSequence?: number /* int64 */;
   clearedSequence?: number /* int64 */;
+  clearedAt?: number /* int64 */;
   nodeId?: string; // Assigned by the multi-device HTTP gateway.
   epoch?: string; // Durable SQLite db_epoch for monotonic reset detection.
   sessionId?: string;
@@ -3310,6 +3323,10 @@ export interface DiscoveredPort {
   pid?: number /* int */;
   process?: string;
   address?: string;
+  bindHost?: string;
+  connectHost?: string;
+  socketId?: string;
+  ownership?: string;
   url: string;
   title?: string;
   http: boolean;

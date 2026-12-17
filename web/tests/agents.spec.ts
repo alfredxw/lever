@@ -4840,6 +4840,54 @@ test("Recent clears read completed conversations and restores priority on a new 
   }
 });
 
+test("cleared history follows clear time across reloads", async ({ page }) => {
+  await createAgent(page, "清理顺序");
+  const overview = async (): Promise<Overview> =>
+    (await page.request.get("/api/overview")).json();
+  const agentId = (await overview()).agents.find((a) => a.name === "清理顺序")!.id;
+  const sidebar = page.locator("#agent-sidebar");
+  const start = async (text: string) => {
+    const response = await page.request.post("/api/messages", {
+      data: { agentId, operation: "topic", commandId: randomUUID(), text },
+    });
+    expect(response.ok()).toBeTruthy();
+    const run: Run = await response.json();
+    const conversation = async () =>
+      (await overview()).conversations.find((item) => item.id === run.sessionId);
+    await expect.poll(async () => (await conversation())?.finishedAt).toBeTruthy();
+    return {
+      sessionId: run.sessionId,
+      sequence: (await conversation())!.unreadSequence,
+    };
+  };
+  const older = await start("先执行");
+  const newer = await start("后执行");
+  const items = [newer, older];
+  const read = await page.request.post("/api/sessions/read", { data: { items } });
+  expect(read.ok()).toBeTruthy();
+  for (const item of items) {
+    const response = await page.request.post("/api/sessions/cleared", {
+      data: { items: [item] },
+    });
+    expect(response.ok()).toBeTruthy();
+  }
+  const rows = sidebar.locator(
+    `[data-agent-id$="${agentId}"] [data-cleared="true"]`,
+  );
+  const show = sidebar.getByRole("button", { name: "显示已清理会话" });
+  await show.click();
+  await expect(rows.first()).toHaveAttribute("data-session-id", older.sessionId);
+  await page.reload();
+  await show.click();
+  await expect(rows.first()).toHaveAttribute("data-session-id", older.sessionId);
+  await expect(rows.last()).toHaveAttribute("data-session-id", newer.sessionId);
+  const restore = await page.request.post("/api/sessions/cleared", {
+    data: { items: items.map(({ sessionId }) => ({ sessionId, sequence: 0 })) },
+  });
+  expect(restore.ok()).toBeTruthy();
+  await expect(rows).toHaveCount(0);
+});
+
 test("All and Recent share cleared sessions and the cleared lens restores them", async ({
   page,
 }) => {

@@ -242,3 +242,14 @@ type AutomationRun struct {
 	WorkItemIDs              []string       `json:"workItemIds,omitempty"`
 	Execution                *TaskExecution `json:"execution,omitempty"`
 }
+
+type AutomationRunBatchUpdate struct {
+	IDs                []string `json:"ids"`
+	Done               bool     `json:"done"`
+	AcceptLinkedIssues bool     `json:"acceptLinkedIssues,omitempty"`
+}
+
+type AutomationRunBatchResult struct {
+	Updated int `json:"updated"`
+	Skipped int `json:"skipped"`
+}

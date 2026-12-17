@@ -152,3 +152,63 @@ test("an actionable fire covers its own routine review, but not a deadline", () 
   const deadline = { ...review, dueAt: Date.now() + 1000 };
   assert.equal(project([decision], false, [deadline]).domainCounts.works, 1);
 });
+
+test("explicitly reading a plain completed automation report graduates it without dropping pending decisions", () => {
+  const plainReport: AutomationRun = {
+    ...original,
+    notificationState: "active",
+    reportItems: ["Daily digest"],
+  };
+  const review = {
+    id: "fire",
+    sourceKind: "automation",
+    boardStatus: "review",
+    status: "in_review",
+  } as Issue;
+  // Unread: still pending (and covers its own routine review issue so no duplicate card).
+  const unread = project([plainReport], false, [review]);
+  assert.equal(unread.domainCounts.total, 1);
+  assert.equal(unread.domainCounts.automation, 1);
+  assert.equal(unread.domainCounts.works, 0);
+
+  // Explicitly read in origin sub-agent: auto-graduates cleanly (and suppresses duplicate review).
+  const readRes = project([plainReport], true, [review]);
+  assert.equal(readRes.domainCounts.total, 0);
+
+  // Server-projected sessionRead also graduates even without conversations cache.
+  const serverReadRun: AutomationRun = {
+    ...plainReport,
+    execution: { ...plainReport.execution!, sessionRead: true },
+  };
+  const serverRes = selectUnifiedAttentionItems({
+    hosts: [
+      {
+        hostId: "host",
+        isRemote: true,
+        automationRuns: [serverReadRun],
+        overview: { conversations: [] } as unknown as Overview,
+        issues: [review],
+      },
+    ],
+  });
+  assert.equal(serverRes.domainCounts.total, 0);
+});
+
+test("completed user follow-up on a review work item auto-graduates even before re-reading", () => {
+  const workReview = {
+    id: "work-1",
+    title: "Fix reconnect",
+    sourceKind: "manual",
+    status: "in_review",
+    boardStatus: "review",
+    done: false,
+    execution: {
+      taskId: "work-1",
+      sessionId: "topic",
+      status: "completed",
+      replyCount: 1,
+    },
+  } as unknown as Issue;
+  const result = project([], false, [workReview]);
+  assert.equal(result.domainCounts.total, 0);
+});

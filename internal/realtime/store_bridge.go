@@ -174,6 +174,7 @@ func overviewSignal(e model.Event) model.Event {
 		RequestID:       e.RequestID,
 		ReadSequence:    e.ReadSequence,
 		ClearedSequence: e.ClearedSequence,
+		ClearedAt:       e.ClearedAt,
 		Conversation:    e.Conversation,
 		TaskNoteID:      e.TaskNoteID,
 		TaskNoteVersion: e.TaskNoteVersion,

@@ -1046,6 +1046,8 @@ final class LeverStore {
             return L("登录已过期", "Sign-In Expired")
         case "cloud_unreachable":
             return L("云端服务异常", "Cloud Unreachable")
+        case "relay_timeout":
+            return L("连接超时", "Connection Timed Out")
         case "relay_unreachable":
             return L("中继已断开", "Relay Disconnected")
         case "host_offline":
@@ -1287,7 +1289,12 @@ final class LeverStore {
             backgroundedAt = nil
             let effectiveNetworkChanged = networkChanged || pendingNetworkChangeOnForeground
             pendingNetworkChangeOnForeground = false
-            guard isPaired else { return }
+            guard isPaired else {
+                if effectiveNetworkChanged {
+                    Task { await bridge.networkChanged() }
+                }
+                return
+            }
             // Avoid tearing down warm sockets or triggering a duplicate refresh on the
             // routine `.inactive -> .active` transition fired right during cold launch.
             if !effectiveNetworkChanged {

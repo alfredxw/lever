@@ -179,9 +179,11 @@ test("Master floating decision stack hovers cleanly above composer, unfurls flat
   await expect(expandVeil).toBeVisible();
   await expect(expandedWrap).toBeVisible();
 
-  // All 3 cards are laid flat & immediately visible (no second click required!).
-  const flatCards = expandedWrap.locator(".decision-card[data-surface='flat']");
-  await expect(flatCards).toHaveCount(3);
+  // Blocker is rendered directly as an actionable card; async items are compact triage rows.
+  const blockerCards = expandedWrap.locator(".decision-card[data-surface='flat']");
+  const triageRows = expandedWrap.locator(".master-triage-row");
+  await expect(blockerCards).toHaveCount(1);
+  await expect(triageRows).toHaveCount(2);
   await expect(expandedWrap).toContainText("批准推送分支 feat/markdown-table 到远端仓库");
   await expect(expandedWrap).toContainText(issue1.title);
   await expect(expandedWrap).toContainText(issue2.title);
@@ -194,9 +196,24 @@ test("Master floating decision stack hovers cleanly above composer, unfurls flat
   expect(expandedBox!.y).toBeGreaterThanOrEqual(topbarBox!.y + topbarBox!.height - 1);
   expect(expandedBox!.y + expandedBox!.height).toBeLessThanOrEqual(composerBox!.y + 2);
 
-  // Resolve the blocking script card directly inside the flat expanded list!
+  // Resolve the blocking script card directly inside the expanded triage view!
   await expandedWrap.getByRole("button", { name: "批准并继续", exact: true }).click();
-  await expect(flatCards).toHaveCount(2);
+  await expect(blockerCards).toHaveCount(0);
+  await expect(triageRows).toHaveCount(2);
+
+  // Multi-select async rows, batch clear, and undo restoration.
+  await expandedWrap.getByRole("button", { name: /全选非阻塞/ }).click();
+  const bulkBar = expandedWrap.locator(".master-bulk-bar");
+  await expect(bulkBar).toBeVisible();
+  await expect(bulkBar).toContainText("已选 2 项");
+  await bulkBar.getByRole("button", { name: "标为已处理" }).click();
+  await expect(triageRows).toHaveCount(0);
+  await page.getByRole("button", { name: "撤销" }).click();
+  // After restore, deck re-opens or shows the 2 restored items in focused mode; expand again to check veil fold.
+  await expect(focusedDock).toBeVisible();
+  await focusedDock.locator(".master-peek-layer.is-layer-1").click();
+  await expect(expandedWrap).toBeVisible();
+  await expect(triageRows).toHaveCount(2);
 
   // Click backdrop veil to fold smoothly back to focused stack!
   await expandVeil.click({ position: { x: 40, y: 60 } });

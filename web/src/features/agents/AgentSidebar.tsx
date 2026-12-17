@@ -593,7 +593,11 @@ export function AgentSidebar({
             Date.parse(item.conversation.finishedAt ?? "") || 0,
           ),
         }))
-        .sort((a, b) => b.lastActivity - a.lastActivity);
+        .sort(
+          (a, b) =>
+            (b.conversation.clearedAt ?? 0) - (a.conversation.clearedAt ?? 0) ||
+            b.lastActivity - a.lastActivity,
+        );
       totalCleared += cleared.length;
       const clearedByAgent = groupBy(cleared, ({ agent }) => agent.id);
 
@@ -1900,7 +1904,7 @@ const AgentClearedRow = memo(function AgentClearedRow({
 }) {
   const label = title || t("chat.topic");
   const restoreLabel = t("agents.restoreConversation");
-  const time = formatClearedTime(lastActivity, locale);
+  const time = formatClearedTime(conversation.clearedAt || lastActivity, locale);
   const watchLabel = formatSessionWatchLabel(watchSummary, t);
   return (
     <li className="agent-activity-row">

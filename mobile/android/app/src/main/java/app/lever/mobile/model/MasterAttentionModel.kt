@@ -94,6 +94,13 @@ data class MasterAttentionItem(
     val canControl: Boolean,
 ) {
     val isBlocker: Boolean get() = domain == MasterAttentionDomain.BLOCKER
+    val isBatchCleanable: Boolean get() = !isBlocker && isOnline && canControl
+    val isReportOrFailedAutomation: Boolean
+        get() {
+            val auto = kind as? MasterAttentionKind.AutomationRunItem ?: return false
+            val hasPendingDecision = !auto.run.pendingNotificationRunId.isNullOrEmpty()
+            return !hasPendingDecision && auto.run.workItemIds.isNullOrEmpty()
+        }
 
     val quoteAuthor: String get() = agentName.ifBlank { "Lever" }
 
@@ -138,6 +145,8 @@ data class MasterAttentionSnapshot(
 ) {
     val totalCount: Int get() = pending.size
     val hasBlockers: Boolean get() = blockerCount > 0
+    val cleanableAsyncItems: List<MasterAttentionItem> get() = pending.filter { it.isBatchCleanable }
+    val cleanableAsyncCount: Int get() = cleanableAsyncItems.size
 
     val breakdownSummary: String
         get() {
@@ -322,20 +331,59 @@ object MasterAttentionProjector {
         }
 
         // 3. Automations: Attention runs across active devices
+        val taskByDeviceAndId = unifiedTasks.associateBy { "${it.deviceId}|${it.taskId}" }
+        val coveredTaskKeys = HashSet<String>()
+        fun isActiveRunStatus(status: String?): Boolean =
+            status == "queued" || status == "starting" || status == "running" || status == "cancelling"
+
         for ((deviceId, snapshot) in automationsByDevice) {
             if (includedDeviceIds != null && deviceId !in includedDeviceIds) continue
             val planMap = snapshot.automations.associateBy { it.id }
             val dev = deviceMap[deviceId]
             val online = dev?.let { it.online && !it.draining } ?: false
             val canControl = online && dev?.node?.readOnlyFs != true && dev?.node?.accessLevel == "admin"
+            val seenSessionPlan = HashSet<String>()
 
             for (run in snapshot.runs) {
-                if (run.done == true) continue
-                val status = run.latestStatus ?: run.status
-                val state = run.latestNotificationState ?: run.notificationState
+                if (run.done == true || run.execution?.done == true) continue
+                val hasFollowUp = (run.replyCount ?: 0) > 0 ||
+                    (!run.latestRunId.isNullOrEmpty() && !run.execution?.runId.isNullOrEmpty() && run.latestRunId != run.execution?.runId)
+                val status = if (hasFollowUp && !run.latestStatus.isNullOrEmpty()) run.latestStatus else (run.latestStatus ?: run.status)
+                val effectiveError = (if (hasFollowUp) run.latestError else run.error)?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: run.latestError?.trim()?.takeIf { it.isNotEmpty() }
+                val state = if (hasFollowUp) run.latestNotificationState else (run.latestNotificationState ?: run.notificationState)
                 val hasDecision = !run.pendingNotificationRunId.isNullOrEmpty()
-                val hasExplicitProposal = !run.workItemIds.isNullOrEmpty()
-                if (status == "completed" && state == "handled" && !hasDecision && !hasExplicitProposal) continue
+                if (status == "skipped") continue
+                if (isActiveRunStatus(status) && (!hasDecision || isActiveRunStatus(run.status))) continue
+
+                val hasExplicitProposal = (run.workItemIds ?: emptyList()).any { wid ->
+                    val linked = taskByDeviceAndId["$deviceId|$wid"]
+                    if (linked == null) {
+                        true
+                    } else {
+                        !linked.isCompletedOrClosed && (linked.boardStatus == "triage" || !linked.accepted)
+                    }
+                }
+                val sessionCleared = run.execution?.sessionCleared == true
+                val sessionRead = run.execution?.sessionRead == true
+                if (sessionCleared && !hasExplicitProposal && status != "waiting_user") {
+                    for (wid in run.workItemIds ?: emptyList()) coveredTaskKeys += "$deviceId|$wid"
+                    continue
+                }
+                if (status == "completed" && !hasDecision && !hasExplicitProposal && effectiveError == null) {
+                    if (state == "handled") {
+                        for (wid in run.workItemIds ?: emptyList()) coveredTaskKeys += "$deviceId|$wid"
+                        continue
+                    }
+                    if (hasFollowUp && sessionRead) {
+                        for (wid in run.workItemIds ?: emptyList()) coveredTaskKeys += "$deviceId|$wid"
+                        continue
+                    }
+                    if (!hasFollowUp && sessionRead) {
+                        for (wid in run.workItemIds ?: emptyList()) coveredTaskKeys += "$deviceId|$wid"
+                        continue
+                    }
+                }
                 val runKey = "$deviceId:${run.id}"
                 val itemId = "auto:$runKey"
                 val plan = planMap[run.automationId]
@@ -361,7 +409,7 @@ object MasterAttentionProjector {
                     continue
                 }
 
-                val isFailed = status == "failed"
+                val isFailed = status == "failed" || effectiveError != null
                 val isWaiting = status == "waiting_user" || status == "unknown"
                 val legacySilent = state.isNullOrEmpty() && plan?.let {
                     when (it.notifyPolicy) {
@@ -371,17 +419,27 @@ object MasterAttentionProjector {
                 } == true
                 val hidesRoutineReport = state == "quiet" || state == "handled" || legacySilent
                 val hasReportProposal = !run.reportItems.isNullOrEmpty() && !hidesRoutineReport
-                val hasProposal = run.status == "completed" && (hasDecision || hasExplicitProposal || hasReportProposal)
+                val hasProposal = status == "completed" && (hasDecision || hasExplicitProposal || hasReportProposal)
                 if (!isFailed && !isWaiting && !hasProposal) continue
 
                 val execRunId = run.execution?.runId
                 if (!execRunId.isNullOrEmpty() && "$deviceId|$execRunId" in coveredRunKeys) continue
                 val execSessionId = run.execution?.sessionId
                 if (!execSessionId.isNullOrEmpty() && "$deviceId|$execSessionId" in coveredSessionKeys) continue
+                if (!isFailed && !hasDecision && !hasExplicitProposal && !execSessionId.isNullOrEmpty()) {
+                    val sessionPlanKey = "$deviceId|${run.automationId}|$execSessionId"
+                    if (!seenSessionPlan.add(sessionPlanKey)) continue
+                }
+                for (wid in run.workItemIds ?: emptyList()) coveredTaskKeys += "$deviceId|$wid"
                 if (itemId in dismissedIds) continue
 
-                val subtitle = (run.latestError ?: run.error)?.trim()?.takeIf { it.isNotEmpty() }
-                    ?: run.summary?.trim()?.takeIf { it.isNotEmpty() }
+                val effectiveSummary = if (hasFollowUp && (!hasDecision || run.pendingNotificationRunId == run.latestRunId)) {
+                    run.latestSummary ?: run.summary
+                } else {
+                    run.summary
+                }
+                val subtitle = effectiveError
+                    ?: effectiveSummary?.trim()?.takeIf { it.isNotEmpty() }
                     ?: if (isFailed) L("自动化执行失败，可立即重跑或忽略", "Automation failed; retry or dismiss")
                     else L("自动化产生待确认结果", "Automation produced items to review")
 
@@ -396,6 +454,7 @@ object MasterAttentionProjector {
                     else -> MasterAttentionBadgeTone.INFO
                 }
 
+                val timeSource = run.latestActivityAt ?: run.latestFinishedAt ?: run.finishedAt ?: run.createdAt
                 items += MasterAttentionItem(
                     id = itemId,
                     domain = MasterAttentionDomain.AUTOMATION,
@@ -417,8 +476,8 @@ object MasterAttentionProjector {
                     subtitle = subtitle,
                     badge = badge,
                     badgeTone = tone,
-                    timeText = LeverDate.compact(run.finishedAt ?: run.createdAt),
-                    sortTimestamp = LeverDate.timestamp(run.finishedAt ?: run.createdAt),
+                    timeText = LeverDate.compact(timeSource),
+                    sortTimestamp = LeverDate.timestamp(timeSource),
                     isOnline = online,
                     canControl = canControl,
                 )
@@ -430,6 +489,8 @@ object MasterAttentionProjector {
             if (includedDeviceIds != null && task.deviceId !in includedDeviceIds) continue
             if (task.sourceKind == "automation") continue
             if (task.isCompletedOrClosed) continue
+            if ("${task.deviceId}|${task.taskId}" in coveredTaskKeys) continue
+            if (isActiveRunStatus(task.execution?.status)) continue
 
             val itemId = "work:${task.compositeId}"
             val resolvedAgentId = task.execution?.agentId ?: task.assigneeAgentId
@@ -460,6 +521,10 @@ object MasterAttentionProjector {
                 else -> null
             }
             if (reason == null) continue
+            if (reason == WorkAttentionReason.REVIEW || reason == WorkAttentionReason.ATTENTION) {
+                if (task.execution?.sessionCleared == true) continue
+                if ((task.execution?.replyCount ?: 0) > 0 && task.execution?.status == "completed") continue
+            }
 
             val execRunId = task.execution?.runId
             if (!execRunId.isNullOrEmpty() && "${task.deviceId}|$execRunId" in coveredRunKeys) continue

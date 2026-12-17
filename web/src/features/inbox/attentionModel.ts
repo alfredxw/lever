@@ -478,6 +478,7 @@ interface TopicProgressState {
   isActive: boolean;
   isCleared: boolean;
   isRead: boolean;
+  isExplicitlyRead: boolean;
   unreadSequence: number;
 }
 
@@ -488,11 +489,21 @@ function inspectTopicProgress(
   readCursors?: Readonly<Record<string, number>>,
   clearedCursors?: Readonly<Record<string, number>>,
   pinnedSessionIds?: ReadonlySet<string>,
+  execution?: { sessionRead?: boolean; sessionCleared?: boolean },
 ): TopicProgressState {
   const conv = sessionId ? convsById.get(sessionId) : undefined;
   const isActive = Boolean(sessionId && activeSessionIds.has(sessionId));
+  const serverSessionRead = Boolean(execution?.sessionRead);
+  const serverSessionCleared = Boolean(execution?.sessionCleared);
   if (!conv || !sessionId) {
-    return { conv, isActive, isCleared: false, isRead: false, unreadSequence: 0 };
+    return {
+      conv,
+      isActive,
+      isCleared: serverSessionCleared,
+      isRead: serverSessionRead,
+      isExplicitlyRead: serverSessionRead,
+      unreadSequence: 0,
+    };
   }
   const isPinned =
     (conv.pinnedAt ?? 0) > 0 || Boolean(pinnedSessionIds?.has(sessionId));
@@ -508,19 +519,25 @@ function inspectTopicProgress(
   );
   const isCleared =
     !isPinned &&
-    effectiveCleared >= 0 &&
-    conv.unreadSequence <= effectiveCleared;
+    ((effectiveCleared >= 0 && conv.unreadSequence <= effectiveCleared) ||
+      (!hasLocalCleared && serverSessionCleared));
   const effectiveRead = Math.max(
     conv.readSequence ?? 0,
     readCursors?.[sessionId] ?? 0,
   );
+  const isExplicitlyRead =
+    (effectiveRead > 0 && effectiveRead >= conv.unreadSequence) ||
+    (conv.unreadSequence === 0 && serverSessionRead);
   const isRead =
-    conv.unreadSequence === 0 || effectiveRead >= conv.unreadSequence;
+    conv.unreadSequence === 0 ||
+    effectiveRead >= conv.unreadSequence ||
+    serverSessionRead;
   return {
     conv,
     isActive,
     isCleared,
     isRead,
+    isExplicitlyRead,
     unreadSequence: conv.unreadSequence,
   };
 }
@@ -628,6 +645,7 @@ export function selectUnifiedAttentionItems(params: {
         host.readCursors,
         host.clearedCursors,
         host.pinnedSessionIds,
+        run.execution,
       );
 
       if (
@@ -655,14 +673,27 @@ export function selectUnifiedAttentionItems(params: {
         );
       });
 
-      // Option 1 (Conservative Topic sync):
-      // - Explicitly clearing the Topic in Agents graduates its non-triage pending card.
-      // - Reading a follow-up doesn't answer the other cards in a batch.
+      const coverAutomationReview = () => {
+        const review = issuesById.get(run.id);
+        if (
+          review?.sourceKind === "automation" &&
+          resolveIssuePendingReason(review, nowMs) === "review"
+        ) {
+          coveredIssueKeys.add(`${host.hostId}:${run.id}`);
+        }
+      };
+
+      // Topic auto-convergence:
+      // 1. Clearing the Topic graduates non-triage automation cards.
+      // 2. A completed follow-up reply settles the card once handled or read.
+      // 3. Explicitly reading a plain completed report (no pending buttons,
+      //    no error, no triage proposals) also graduates it without extra clicks.
       if (
         topicState.isCleared &&
         !hasLinkedUnaccepted &&
         effectiveStatus !== "waiting_user"
       ) {
+        coverAutomationReview();
         for (const wid of run.workItemIds ?? []) {
           coveredIssueKeys.add(`${host.hostId}:${wid}`);
         }
@@ -671,11 +702,26 @@ export function selectUnifiedAttentionItems(params: {
       if (
         hasFollowUp &&
         effectiveStatus === "completed" &&
-        topicState.isRead &&
+        (topicState.isRead || run.latestNotificationState === "handled") &&
         !pendingRunId &&
         !effectiveError &&
         !hasLinkedUnaccepted
       ) {
+        coverAutomationReview();
+        for (const wid of run.workItemIds ?? []) {
+          coveredIssueKeys.add(`${host.hostId}:${wid}`);
+        }
+        continue;
+      }
+      if (
+        !hasFollowUp &&
+        effectiveStatus === "completed" &&
+        topicState.isExplicitlyRead &&
+        !pendingRunId &&
+        !effectiveError &&
+        !hasLinkedUnaccepted
+      ) {
+        coverAutomationReview();
         for (const wid of run.workItemIds ?? []) {
           coveredIssueKeys.add(`${host.hostId}:${wid}`);
         }
@@ -720,16 +766,10 @@ export function selectUnifiedAttentionItems(params: {
       if (!isFailed && !pendingRunId && seenAutoPlan.has(planKey)) continue;
       seenAutoPlan.add(planKey);
 
-      // A board-backed fire may also appear as its own review. Keep independent
-      // deadlines and manual proposals, but don't show the same decision twice.
-      const review = issuesById.get(run.id);
-      if (
-        pendingRunId &&
-        review?.sourceKind === "automation" &&
-        resolveIssuePendingReason(review, nowMs) === "review"
-      ) {
-        coveredIssueKeys.add(`${host.hostId}:${run.id}`);
-      }
+      // A board-backed automation fire also exists as its own routine review
+      // issue. Never show both cards for the same fire, while keeping
+      // independent deadlines and manual proposals visible.
+      coverAutomationReview();
 
       const linkedIssues: Issue[] = [];
       for (const wid of run.workItemIds ?? []) {
@@ -846,6 +886,7 @@ export function selectUnifiedAttentionItems(params: {
         host.readCursors,
         host.clearedCursors,
         host.pinnedSessionIds,
+        issue.execution,
       );
       if (topicState.isActive || isRunStatusActive(issue.execution?.status)) {
         continue;
@@ -948,15 +989,15 @@ export function selectUnifiedAttentionItems(params: {
         continue;
       }
 
-      // Option 1 (Conservative Topic sync for execution-driven review/attention work items):
-      // External triage and deadline items remain strictly visible until explicitly acted on.
+      // Execution-driven review/attention work items auto-converge once the user
+      // clears the origin Topic or replies in it and that follow-up completes cleanly.
+      // External triage and deadline items remain visible until explicitly acted on.
       if (reason === "review" || reason === "attention") {
         if (topicState.isCleared) continue;
         if (
           workFollowUpCount &&
           workFollowUpCount > 0 &&
-          issue.execution?.status === "completed" &&
-          topicState.isRead
+          issue.execution?.status === "completed"
         ) {
           continue;
         }

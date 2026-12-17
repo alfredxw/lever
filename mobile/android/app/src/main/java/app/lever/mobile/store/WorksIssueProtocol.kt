@@ -123,9 +123,28 @@ object WorksIssueApi {
         note?.trim()?.takeIf { it.isNotEmpty() }?.let { put("note", it) }
     }
 
-    fun buildBatchIssuesPayload(ids: List<String>, action: String): JsonObject = buildJsonObject {
+    fun buildBatchIssuesPayload(
+        ids: List<String>,
+        action: String,
+        snoozedUntil: Long? = null,
+    ): JsonObject = buildJsonObject {
         put("ids", JsonArray(ids.map { JsonPrimitive(it) }))
         put("action", action)
+        if (snoozedUntil != null && snoozedUntil > 0L) {
+            put("snoozedUntil", snoozedUntil)
+        }
+    }
+
+    fun buildBatchAutomationRunsPayload(
+        ids: List<String>,
+        done: Boolean,
+        acceptLinkedIssues: Boolean = false,
+    ): JsonObject = buildJsonObject {
+        put("ids", JsonArray(ids.map { JsonPrimitive(it) }))
+        put("done", done)
+        if (acceptLinkedIssues) {
+            put("acceptLinkedIssues", true)
+        }
     }
 
     fun buildAgentTaskQueuePayload(

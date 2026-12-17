@@ -4,10 +4,14 @@ import type { AttentionItem } from "../src/features/inbox/attentionModel.ts";
 import {
   clampDeckIndex,
   filterActiveStackItems,
+  isBatchCleanableItem,
   isPlainAutomationReportItem,
+  isReportOrFailedAutomationItem,
   isRunningBlockerItem,
+  partitionTriageItems,
   peekNextStackItem,
   stepDeckIndex,
+  toggleRangeSelection,
 } from "../src/features/inbox/floatingStackModel.ts";
 
 function makeItem(
@@ -119,5 +123,69 @@ describe("floatingStackModel", () => {
       ),
       false,
     );
+    assert.equal(
+      isPlainAutomationReportItem(
+        makeItem("r4", {
+          domain: "automation",
+          kind: "automation_run",
+          effectiveStatus: "completed",
+          automationRun: {
+            id: "ar-4",
+            pendingNotificationRunId: "run-4",
+          } as NonNullable<AttentionItem["automationRun"]>,
+        }),
+      ),
+      false,
+    );
+    assert.equal(
+      isReportOrFailedAutomationItem(
+        makeItem("r5", {
+          domain: "automation",
+          kind: "automation_run",
+          effectiveStatus: "failed",
+        }),
+      ),
+      true,
+    );
+  });
+
+  it("partitions blockers vs async items and supports range multi-selection", () => {
+    const b1 = makeItem("b1", { domain: "agent", kind: "approval" });
+    const a1 = makeItem("a1", { domain: "automation", kind: "automation_run" });
+    const w1 = makeItem("w1", { domain: "works", kind: "work_item" });
+    const w2 = makeItem("w2", { domain: "works", kind: "work_item", online: false });
+
+    const { blockers, asyncItems } = partitionTriageItems([b1, a1, w1, w2]);
+    assert.deepEqual(
+      blockers.map((i) => i.id),
+      ["b1"],
+    );
+    assert.deepEqual(
+      asyncItems.map((i) => i.id),
+      ["a1", "w1", "w2"],
+    );
+    assert.equal(isBatchCleanableItem(b1), false);
+    assert.equal(isBatchCleanableItem(a1), true);
+    assert.equal(isBatchCleanableItem(w1), true);
+    assert.equal(isBatchCleanableItem(w2), false);
+
+    const ordered = ["a1", "w1", "w3", "w4"];
+    const first = toggleRangeSelection({
+      selectedIds: new Set(),
+      targetId: "a1",
+      lastSelectedId: null,
+      orderedSelectableIds: ordered,
+      shiftKey: false,
+    });
+    assert.deepEqual([...first.next], ["a1"]);
+
+    const shifted = toggleRangeSelection({
+      selectedIds: first.next,
+      targetId: "w3",
+      lastSelectedId: first.lastSelectedId,
+      orderedSelectableIds: ordered,
+      shiftKey: true,
+    });
+    assert.deepEqual([...shifted.next], ["a1", "w1", "w3"]);
   });
 });

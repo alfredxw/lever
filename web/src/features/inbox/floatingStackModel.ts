@@ -11,11 +11,67 @@ export function isRunningBlockerItem(item: AttentionItem): boolean {
   );
 }
 
+export function isBatchCleanableItem(item: AttentionItem): boolean {
+  return !isRunningBlockerItem(item) && item.online && item.canControl;
+}
+
 export function isPlainAutomationReportItem(item: AttentionItem): boolean {
   if (item.kind !== "automation_run") return false;
+  if (item.automationRun?.pendingNotificationRunId) return false;
   const status = item.effectiveStatus || item.automationRun?.status;
   if (status === "failed") return false;
   return (item.linkedIssues?.length ?? 0) === 0;
+}
+
+export function isReportOrFailedAutomationItem(item: AttentionItem): boolean {
+  if (item.kind !== "automation_run") return false;
+  if (item.automationRun?.pendingNotificationRunId) return false;
+  return (item.linkedIssues?.length ?? 0) === 0;
+}
+
+export function partitionTriageItems(items: readonly AttentionItem[]): {
+  blockers: AttentionItem[];
+  asyncItems: AttentionItem[];
+} {
+  const blockers: AttentionItem[] = [];
+  const asyncItems: AttentionItem[] = [];
+  for (const item of items) {
+    if (isRunningBlockerItem(item)) {
+      blockers.push(item);
+    } else {
+      asyncItems.push(item);
+    }
+  }
+  return { blockers, asyncItems };
+}
+
+export function toggleRangeSelection(params: {
+  selectedIds: ReadonlySet<string>;
+  targetId: string;
+  lastSelectedId: string | null;
+  orderedSelectableIds: readonly string[];
+  shiftKey: boolean;
+}): { next: Set<string>; lastSelectedId: string } {
+  const { selectedIds, targetId, lastSelectedId, orderedSelectableIds, shiftKey } =
+    params;
+  const next = new Set(selectedIds);
+  if (shiftKey && lastSelectedId) {
+    const startIdx = orderedSelectableIds.indexOf(lastSelectedId);
+    const endIdx = orderedSelectableIds.indexOf(targetId);
+    if (startIdx !== -1 && endIdx !== -1) {
+      const [lo, hi] = startIdx < endIdx ? [startIdx, endIdx] : [endIdx, startIdx];
+      for (let i = lo; i <= hi; i++) {
+        next.add(orderedSelectableIds[i]);
+      }
+      return { next, lastSelectedId: targetId };
+    }
+  }
+  if (next.has(targetId)) {
+    next.delete(targetId);
+  } else {
+    next.add(targetId);
+  }
+  return { next, lastSelectedId: targetId };
 }
 
 export function filterActiveStackItems(

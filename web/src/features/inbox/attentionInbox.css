@@ -1394,6 +1394,217 @@
   gap: 10px;
 }
 
+/* ── Scheme A Compact Triage List & Batch Selection ── */
+.master-triage-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  border-radius: 16px;
+  border: 1px solid color-mix(in srgb, var(--foreground) 14%, transparent);
+  background: var(--card);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.8),
+    0 12px 32px -12px rgba(0, 0, 0, 0.16);
+  overflow: hidden;
+}
+.dark .master-triage-panel {
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.08),
+    0 16px 38px -12px rgba(0, 0, 0, 0.68);
+}
+.master-triage-panel > .master-deck-head {
+  border: none;
+  border-bottom: 1px solid var(--surface-border);
+  border-radius: 0;
+  box-shadow: none;
+  background: var(--panel-background);
+  padding: 8px 10px;
+}
+.master-triage-panel > .master-deck-list {
+  padding: 8px 10px 10px;
+  gap: 10px;
+}
+
+.master-triage-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.master-triage-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 4px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted-foreground);
+}
+.master-triage-section-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.master-triage-section-title[data-tone="attention"] {
+  color: var(--status-attention);
+}
+.master-triage-section-hint {
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--muted-foreground);
+  opacity: 0.82;
+  white-space: nowrap;
+}
+
+.master-triage-row {
+  border-radius: 12px;
+  border: 1px solid var(--surface-border);
+  background: var(--background);
+  transition:
+    border-color 140ms ease,
+    background-color 140ms ease;
+  overflow: hidden;
+}
+.master-triage-row:hover {
+  border-color: color-mix(in srgb, var(--foreground) 18%, transparent);
+}
+.master-triage-row[data-selected="true"] {
+  border-color: color-mix(in srgb, var(--foreground) 36%, transparent);
+  background: color-mix(in srgb, var(--foreground) 3%, var(--background));
+}
+.master-triage-row[data-expanded="true"] {
+  border-color: color-mix(in srgb, var(--foreground) 22%, transparent);
+}
+
+.master-triage-row-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  cursor: pointer;
+  min-width: 0;
+}
+.master-triage-row-line:hover {
+  background: var(--control-hover);
+}
+
+.master-triage-checkbox {
+  width: 16px;
+  height: 16px;
+  border-radius: 5px;
+  border: 1.5px solid color-mix(in srgb, var(--foreground) 28%, transparent);
+  background: var(--background);
+  color: var(--primary-foreground);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  transition:
+    background-color 120ms ease,
+    border-color 120ms ease;
+}
+.master-triage-checkbox:hover:not(:disabled) {
+  border-color: var(--foreground);
+}
+.master-triage-checkbox[data-checked="true"] {
+  background: var(--primary);
+  border-color: var(--primary);
+}
+.master-triage-checkbox:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.master-triage-row-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.master-triage-row-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.master-triage-row-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--foreground);
+  min-width: 0;
+}
+.master-triage-row-sub {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--muted-foreground);
+  min-width: 0;
+}
+.master-triage-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+
+.master-triage-row-detail {
+  border-top: 1px solid var(--surface-border);
+  padding: 8px;
+  background: var(--panel-background);
+}
+.master-triage-row-detail .decision-card[data-surface="flat"] {
+  border: none;
+  box-shadow: none;
+  border-radius: 10px;
+  padding: 10px 12px;
+}
+
+.master-bulk-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  margin: 0 10px 10px;
+  border-radius: 11px;
+  background: var(--primary);
+  color: var(--primary-foreground);
+  font-size: 12px;
+}
+.master-bulk-bar-count {
+  font-weight: 600;
+}
+.master-bulk-bar-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.master-bulk-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--primary-foreground);
+  background: color-mix(in srgb, var(--primary-foreground) 15%, transparent);
+  transition: background-color 130ms ease;
+}
+.master-bulk-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--primary-foreground) 25%, transparent);
+}
+.master-bulk-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
 /* ── Responsive & Reduced Motion ── */
 @container inbox (max-width: 480px) {
   .attention-inbox-topbar {
@@ -1404,6 +1615,9 @@
   }
   .master-rail {
     flex-wrap: wrap;
+  }
+  .master-triage-row-line {
+    padding: 8px;
   }
   .master-side-drawer,
   .master-side-drawer.is-origin {

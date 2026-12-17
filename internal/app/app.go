@@ -832,6 +832,9 @@ RETURNING chat_id,json_extract(activity,'$.readSequence')`, item.Sequence, item.
 			if err = store.Event(tx, event); err != nil {
 				return err
 			}
+			if err = emitSessionLinkedWorkEventsTx(ctx, tx, item.SessionID, false); err != nil {
+				return err
+			}
 		}
 		return nil
 	})
@@ -849,6 +852,7 @@ func (a *App) MarkSessionsCleared(ctx context.Context, items []model.ClearMark) 
 		return invalid("Too many cleared cursors in one request")
 	}
 	return a.Store.Write(ctx, func(tx *sql.Tx) error {
+		batchTime := time.Now().UnixMilli()
 		for _, item := range items {
 			if item.SessionID == "" {
 				continue
@@ -856,7 +860,7 @@ func (a *App) MarkSessionsCleared(ctx context.Context, items []model.ClearMark) 
 			if item.Sequence <= 0 {
 				var chatID string
 				err := tx.QueryRow(`UPDATE sessions
-SET activity=json_remove(activity,'$.clearedSequence')
+SET activity=json_remove(activity,'$.clearedSequence','$.clearedAt')
 WHERE id=?1 AND activity IS NOT NULL AND json_extract(activity,'$.clearedSequence') IS NOT NULL
 RETURNING chat_id`, item.SessionID).Scan(&chatID)
 				if errors.Is(err, sql.ErrNoRows) {
@@ -870,6 +874,9 @@ RETURNING chat_id`, item.SessionID).Scan(&chatID)
 					ChatID:    chatID,
 					SessionID: item.SessionID,
 				}); err != nil {
+					return err
+				}
+				if err = emitSessionLinkedWorkEventsTx(ctx, tx, item.SessionID, false); err != nil {
 					return err
 				}
 				continue
@@ -894,14 +901,14 @@ RETURNING chat_id`, item.SessionID).Scan(&chatID)
 				continue
 			}
 			var chatID string
-			var clearedSeq int64
+			var clearedSeq, clearedAt int64
 			sessionChanged := false
 			err := tx.QueryRow(`UPDATE sessions
-SET activity=json_set(activity,'$.clearedSequence',max(?1,COALESCE(json_extract(activity,'$.unreadSequence'),0),1))
+SET activity=json_set(activity,'$.clearedSequence',max(?1,COALESCE(json_extract(activity,'$.unreadSequence'),0),1),'$.clearedAt',?3)
 WHERE id=?2 AND activity IS NOT NULL
   AND COALESCE(json_extract(activity,'$.clearedSequence'),0) < max(?1,COALESCE(json_extract(activity,'$.unreadSequence'),0),1)
-RETURNING chat_id, COALESCE(json_extract(activity,'$.clearedSequence'),0)`,
-				item.Sequence, item.SessionID).Scan(&chatID, &clearedSeq)
+RETURNING chat_id, json_extract(activity,'$.clearedSequence'), json_extract(activity,'$.clearedAt')`,
+				item.Sequence, item.SessionID, batchTime).Scan(&chatID, &clearedSeq, &clearedAt)
 			if err == nil {
 				sessionChanged = true
 			} else if !errors.Is(err, sql.ErrNoRows) {
@@ -931,7 +938,7 @@ WHERE id=?1 AND json_extract(data,'$.queuePaused')=1
 				continue
 			}
 			if chatID == "" {
-				if err := tx.QueryRow("SELECT chat_id, COALESCE(json_extract(activity,'$.clearedSequence'),0) FROM sessions WHERE id=?", item.SessionID).Scan(&chatID, &clearedSeq); err != nil {
+				if err := tx.QueryRow("SELECT chat_id, COALESCE(json_extract(activity,'$.clearedSequence'),0), COALESCE(json_extract(activity,'$.clearedAt'),0) FROM sessions WHERE id=?", item.SessionID).Scan(&chatID, &clearedSeq, &clearedAt); err != nil {
 					if errors.Is(err, sql.ErrNoRows) {
 						continue
 					}
@@ -943,7 +950,11 @@ WHERE id=?1 AND json_extract(data,'$.queuePaused')=1
 				ChatID:          chatID,
 				SessionID:       item.SessionID,
 				ClearedSequence: clearedSeq,
+				ClearedAt:       clearedAt,
 			}); err != nil {
+				return err
+			}
+			if err = emitSessionLinkedWorkEventsTx(ctx, tx, item.SessionID, false); err != nil {
 				return err
 			}
 		}

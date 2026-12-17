@@ -713,6 +713,7 @@ export function RunNotifications({
   sessionId,
   disabled = false,
   inInbox = false,
+  onActedAll,
 }: {
   notifications?: ScriptNotification[];
   runId?: string;
@@ -720,6 +721,7 @@ export function RunNotifications({
   sessionId?: string;
   disabled?: boolean;
   inInbox?: boolean;
+  onActedAll?: (summary: string) => void;
 }) {
   const { t } = useTranslation();
   const host = useHost();
@@ -839,6 +841,25 @@ export function RunNotifications({
       }
       void host.client.invalidateQueries({ queryKey: ["overview"] });
       void host.client.invalidateQueries({ queryKey: ["automation-runs"] });
+      void host.client.invalidateQueries({ queryKey: ["issues"] });
+
+      if (onActedAll) {
+        const remainingPending = items.some(
+          (n) =>
+            !n.acted &&
+            !actedIds.has(n.id) &&
+            ((n.actions?.length ?? 0) > 0 || n.severity === "error"),
+        );
+        if (!remainingPending) {
+          const summary =
+            vars.payload.items.length > 1
+              ? t("chat.notification.sentBatchToast", {
+                  count: vars.payload.items.length,
+                })
+              : vars.toastLabel || t("chat.notification.sentReplyToast");
+          onActedAll(summary);
+        }
+      }
     },
     onError: (err: Error) => {
       setSubmittingKey(null);

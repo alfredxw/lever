@@ -277,4 +277,88 @@ class MasterAttentionProjectorTest {
             snapshot.pending.map { it.id }.toSet(),
         )
     }
+
+    @Test
+    fun autoConvergesReadReportsDirectFollowUpsAndCompletedLinkedWorkItems() {
+        val onlineDev = hostDevice("dev-1", online = true)
+        val readPlainReport = AutomationRun(
+            id = "auto-read",
+            automationId = "plan-1",
+            status = "completed",
+            reportItems = listOf("Daily summary"),
+            notificationState = "active",
+            execution = TaskExecution(
+                taskId = "auto-read",
+                sessionId = "sess-1",
+                status = "completed",
+                sessionRead = true,
+            ),
+        )
+        val readWithPendingDecision = AutomationRun(
+            id = "auto-pending-decision",
+            automationId = "plan-1",
+            status = "completed",
+            notificationState = "active",
+            pendingNotificationRunId = "run-decision",
+            execution = TaskExecution(
+                taskId = "auto-pending-decision",
+                sessionId = "sess-2",
+                status = "completed",
+                sessionRead = true,
+            ),
+        )
+        val directReplyHandled = AutomationRun(
+            id = "auto-replied",
+            automationId = "plan-1",
+            status = "completed",
+            replyCount = 1,
+            latestRunId = "run-reply",
+            latestStatus = "completed",
+            latestNotificationState = "handled",
+            reportItems = listOf("Earlier report"),
+            execution = TaskExecution(taskId = "auto-replied", sessionId = "sess-3", runId = "run-orig", status = "completed"),
+        )
+        val closedLinkedIssue = UnifiedTaskItem(
+            deviceId = "dev-1",
+            deviceName = "MacBook",
+            taskId = "issue-done",
+            sourceKind = "manual",
+            title = "Already accepted",
+            boardStatus = "done",
+            done = true,
+            accepted = true,
+        )
+        val runWithDoneLinkedIssue = AutomationRun(
+            id = "auto-done-linked",
+            automationId = "plan-1",
+            status = "completed",
+            notificationState = "handled",
+            workItemIds = listOf("issue-done"),
+        )
+        val workReviewWithReply = UnifiedTaskItem(
+            deviceId = "dev-1",
+            deviceName = "MacBook",
+            taskId = "work-rev-1",
+            sourceKind = "manual",
+            title = "Replied in sub-agent",
+            boardStatus = "review",
+            accepted = true,
+            execution = TaskExecution(taskId = "work-rev-1", sessionId = "sess-4", status = "completed", replyCount = 1),
+        )
+
+        val snap = MasterAttentionProjector.project(
+            devices = listOf(onlineDev),
+            feedRows = emptyList(),
+            pendingRequests = emptyList(),
+            pendingScripts = emptyList(),
+            automationsByDevice = mapOf(
+                "dev-1" to AutomationSnapshot(
+                    runs = listOf(readPlainReport, readWithPendingDecision, directReplyHandled, runWithDoneLinkedIssue),
+                ),
+            ),
+            unifiedTasks = listOf(closedLinkedIssue, workReviewWithReply),
+        )
+
+        assertEquals(listOf("auto:dev-1:auto-pending-decision"), snap.pending.map { it.id })
+    }
 }

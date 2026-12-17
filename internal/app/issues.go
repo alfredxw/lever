@@ -51,10 +51,13 @@ non_auto_exec AS (
           AND sr.status NOT IN ('queued','steering','steered','cancelled')
           AND NOT COALESCE(json_extract(sr.data,'$.superseded'),0)
       )) ELSE 0 END,
+      'sessionRead', ` + sessionReadSQL + `,
+      'sessionCleared', ` + sessionClearedSQL + `,
       'done', json(CASE WHEN i2.status='done' THEN 'true' ELSE 'false' END)
     ) AS exec_json
   FROM task_sess ts
   JOIN issues i2 ON i2.id = ts.task_id AND i2.deleted = 0 AND i2.source_kind <> 'automation'
+  LEFT JOIN sessions s ON s.id = ts.session_id
   LEFT JOIN runs r ON r.id = (
     SELECT id FROM runs WHERE session_id = ts.session_id AND position IS NOT NULL
       AND status NOT IN ('steering','steered','cancelled')
@@ -77,6 +80,8 @@ auto_exec AS (
     'activityAt', COALESCE(NULLIF(json_extract(COALESCE(lr.data, r.data),'$.finishedAt'),''),NULLIF(json_extract(COALESCE(lr.data, r.data),'$.startedAt'),''),ar.created_at),
     'notificationState',` + automationNotificationStateSQL("lr") + `,
     'replyCount',` + automationReplyCount + `,
+    'sessionRead',` + sessionReadSQL + `,
+    'sessionCleared',` + sessionClearedSQL + `,
     'done', json(CASE ar.done WHEN 1 THEN 'true' ELSE 'false' END)
   ) AS exec_json
   ` + automationCycleJoin + `

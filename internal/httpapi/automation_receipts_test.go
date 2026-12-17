@@ -147,3 +147,126 @@ func TestAutomationHistoricalReceiptsWithoutFollowUp(t *testing.T) {
 		t.Fatalf("new error suppressed: %+v", row)
 	}
 }
+
+func TestDirectSubAgentReplySupersedesPendingNotificationsAndSessionReadProjects(t *testing.T) {
+	f := newFixture(t)
+	chat := f.chat(f.agent("codex"))
+	topic := f.send(chat.ID, "topic", "", "Start watch")
+	f.wait(topic.ID, "completed")
+	plan := f.createAutomation(model.AutomationInput{
+		Name: "Direct reply watch", Prompt: "Check status", NotifyPolicy: "actionable",
+		Trigger:      model.AutomationTrigger{Kind: "schedule", Schedule: &model.AutomationSchedule{IntervalMinutes: 30, AfterFinish: true}},
+		Destination:  model.AutomationDestination{Mode: "session", ChatID: chat.ID, SessionID: topic.SessionID},
+		SessionBound: true, WorkItem: new(true),
+	})
+	path := "/tasks/automations/" + plan.ID
+	f.request("POST", path+"/run", map[string]string{"commandId": app.ID()}, 200, nil)
+	firstFire := f.waitAutomationRuns(plan.ID, 1)[0]
+	firstRun := f.wait(firstFire.Execution.RunID, "completed")
+	firstRun.CustomNotified, firstRun.Quiet = true, false
+	firstRun.Notifications = []model.ScriptNotification{
+		{
+			ID: "draft-1", Title: "Send reply?", Severity: "info", CreatedAt: firstRun.CreatedAt,
+			Actions: []model.NotificationAction{{ID: "send", Label: "Send", Style: "primary"}},
+		},
+		{
+			ID: "err-1", Title: "Transient timeout", Severity: "error", CreatedAt: firstRun.CreatedAt,
+		},
+	}
+	if err := f.a.Store.Write(t.Context(), func(tx *sql.Tx) error {
+		return store.SaveRunSnapshot(tx, &firstRun)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var rows []model.AutomationRun
+	f.request("GET", "/tasks/automation-runs", nil, 200, &rows)
+	if len(rows) != 1 || rows[0].PendingNotificationRunID != firstRun.ID {
+		t.Fatalf("expected pending notification before reply, got %+v", rows)
+	}
+	if rows[0].Execution == nil || rows[0].Execution.SessionRead {
+		t.Fatalf("expected unread execution before mark-read, got %+v", rows[0].Execution)
+	}
+
+	// Mark session read -> projects sessionRead=true on execution.
+	f.request("POST", "/sessions/read", map[string]any{
+		"items": []map[string]any{{"sessionId": topic.SessionID, "sequence": 999999}},
+	}, 200, nil)
+	f.request("GET", "/tasks/automation-runs", nil, 200, &rows)
+	if rows[0].Execution == nil || !rows[0].Execution.SessionRead {
+		t.Fatalf("expected sessionRead=true after marking session read, got %+v", rows[0].Execution)
+	}
+	// Reading alone does NOT clear actionable/error notifications.
+	if rows[0].PendingNotificationRunID != firstRun.ID {
+		t.Fatalf("reading alone should not clear actionable notifications: %+v", rows[0])
+	}
+
+	// User replies directly in the sub-agent conversation without clicking the card buttons.
+	reply := f.send(chat.ID, "reply", topic.SessionID, "我已经直接处理好了，不用发草稿了")
+	f.wait(reply.ID, "completed")
+
+	f.request("GET", "/tasks/automation-runs", nil, 200, &rows)
+	if len(rows) != 1 {
+		t.Fatalf("expected 1 run, got %d", len(rows))
+	}
+	if rows[0].PendingNotificationRunID != "" {
+		t.Fatalf("direct user reply should supersede earlier pending notifications: %+v", rows[0])
+	}
+	if rows[0].LatestNotificationState != "handled" {
+		t.Fatalf("expected clean follow-up reply to settle latestNotificationState=handled, got %+v", rows[0])
+	}
+	var issue model.Issue
+	f.request("GET", "/tasks/issues/"+firstFire.ID, nil, 200, &issue)
+	if issue.Execution == nil || issue.Execution.NotificationState != "handled" {
+		t.Fatalf("expected linked automation review issue to also settle to handled, got %+v", issue.Execution)
+	}
+}
+
+func TestBatchUpdateAutomationRunsAndUndo(t *testing.T) {
+	f := newFixture(t)
+	agent := f.agent("codex")
+	plan := f.createAutomation(model.AutomationInput{
+		Name: "Batch plan", Prompt: "Report", NotifyPolicy: "always",
+		Trigger:     model.AutomationTrigger{Kind: "schedule", Schedule: &model.AutomationSchedule{Time: "09:00", Timezone: "UTC"}},
+		Destination: model.AutomationDestination{Mode: "topic", AgentID: agent.ID},
+		WorkItem:    new(true),
+	})
+	path := "/tasks/automations/" + plan.ID
+	f.request("POST", path+"/run", map[string]string{"commandId": app.ID()}, 200, nil)
+	first := f.waitAutomationRuns(plan.ID, 1)[0]
+	f.wait(first.Execution.RunID, "completed")
+	f.request("POST", path+"/run", map[string]string{"commandId": app.ID()}, 200, nil)
+	runs := f.waitAutomationRuns(plan.ID, 2)
+	f.wait(runs[0].Execution.RunID, "completed")
+
+	var batchRes model.AutomationRunBatchResult
+	f.request("POST", "/tasks/automation-runs/batch", model.AutomationRunBatchUpdate{
+		IDs:  []string{runs[0].ID, runs[1].ID, "missing-id"},
+		Done: true,
+	}, 200, &batchRes)
+	if batchRes.Updated != 2 || batchRes.Skipped != 1 {
+		t.Fatalf("unexpected batch result: %+v", batchRes)
+	}
+	var feed []model.AutomationRun
+	f.request("GET", "/tasks/automation-runs", nil, 200, &feed)
+	for _, r := range feed {
+		if !r.Done {
+			t.Fatalf("expected run %s done=true after batch", r.ID)
+		}
+	}
+
+	// Undo via batch done=false.
+	f.request("POST", "/tasks/automation-runs/batch", model.AutomationRunBatchUpdate{
+		IDs:  []string{runs[0].ID, runs[1].ID},
+		Done: false,
+	}, 200, &batchRes)
+	if batchRes.Updated != 2 {
+		t.Fatalf("unexpected undo result: %+v", batchRes)
+	}
+	f.request("GET", "/tasks/automation-runs", nil, 200, &feed)
+	for _, r := range feed {
+		if r.Done {
+			t.Fatalf("expected run %s done=false after batch undo", r.ID)
+		}
+	}
+}

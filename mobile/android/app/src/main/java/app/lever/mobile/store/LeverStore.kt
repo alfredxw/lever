@@ -169,6 +169,7 @@ data class LeverUiState(
         "local_offline" -> L("本机无网络", "No Internet")
         "cloud_auth_expired" -> L("登录已过期", "Sign-In Expired")
         "cloud_unreachable" -> L("云端服务异常", "Cloud Unreachable")
+        "relay_timeout" -> L("连接超时", "Connection Timed Out")
         "relay_unreachable" -> L("中继已断开", "Relay Disconnected")
         "host_offline" -> L("目标电脑离线", "Computer Offline")
         "revoked", "denied" -> L("授权已撤销", "Access Revoked")
@@ -728,6 +729,7 @@ class LeverStore(context: Context) {
         upsertRecordInCaches(deviceId, chatId, isPrivate, result.sourceRun.toRecord())
         upsertRecordInCaches(deviceId, chatId, isPrivate, result.run.toRecord())
         refreshChat(deviceId, chatId, isPrivate)
+        worksStore.refreshAll(silent = true)
     }
 
     suspend fun renameConversation(

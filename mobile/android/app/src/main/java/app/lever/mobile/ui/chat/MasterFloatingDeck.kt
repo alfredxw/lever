@@ -35,6 +35,7 @@ import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.KeyboardArrowUp
@@ -122,8 +123,6 @@ fun MasterFloatingDecisionDeck(
     onAskMaster: (MessageQuote) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    if (snapshot.pending.isEmpty()) return
-
     val colors = LeverTheme.colors
     val view = LocalView.current
     val scope = rememberCoroutineScope()
@@ -134,16 +133,40 @@ fun MasterFloatingDecisionDeck(
     val submittingIds = remember { mutableStateMapOf<String, Boolean>() }
     val errorById = remember { mutableStateMapOf<String, String>() }
     var armedDangerKey by remember { mutableStateOf<String?>(null) }
+    var selectedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var expandedRowId by remember { mutableStateOf<String?>(null) }
+    var undoBanner by remember { mutableStateOf<Pair<String, () -> Unit>?>(null) }
+    var undoJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+
+    if (snapshot.pending.isEmpty() && undoBanner == null) return
 
     val filteredItems = remember(snapshot.pending, filter) {
         val list = snapshot.filtered(filter)
         if (list.isEmpty() && filter != MasterAttentionFilter.ALL) snapshot.pending else list
     }
+    val filteredBlockers = remember(filteredItems) { filteredItems.filter { it.isBlocker } }
+    val filteredAsyncItems = remember(filteredItems) { filteredItems.filter { !it.isBlocker } }
+    val filteredCleanableAsync = remember(filteredAsyncItems) { filteredAsyncItems.filter { it.isBatchCleanable } }
+    val filteredReportOrFailed = remember(filteredCleanableAsync) { filteredCleanableAsync.filter { it.isReportOrFailedAutomation } }
+    val selectedAsyncItems = remember(filteredCleanableAsync, selectedIds) {
+        filteredCleanableAsync.filter { it.id in selectedIds }
+    }
+    val selectedHasTriageWork = remember(selectedAsyncItems) {
+        selectedAsyncItems.any { item ->
+            val wk = item.kind as? MasterAttentionKind.WorkTaskItem
+            wk?.reason == WorkAttentionReason.TRIAGE
+        }
+    }
+    val allVisibleAsyncSelected =
+        filteredCleanableAsync.isNotEmpty() && selectedAsyncItems.size == filteredCleanableAsync.size
     val safeIndex = if (filteredItems.isEmpty()) 0 else activeIndex.coerceIn(0, filteredItems.lastIndex)
     val activeItem = filteredItems.getOrNull(safeIndex)
     val nextItem = if (filteredItems.size > 1) filteredItems[(safeIndex + 1) % filteredItems.size] else null
 
-    LaunchedEffect(snapshot.pending.size, filter) {
+    LaunchedEffect(snapshot.pending.map { it.id }, filter) {
+        val activeSet = snapshot.pending.map { it.id }.toSet()
+        selectedIds = selectedIds.intersect(activeSet)
+        if (expandedRowId != null && expandedRowId !in activeSet) expandedRowId = null
         if (snapshot.pending.isEmpty()) {
             filter = MasterAttentionFilter.ALL
             activeIndex = 0
@@ -153,6 +176,139 @@ fun MasterFloatingDecisionDeck(
         } else {
             if (snapshot.filtered(filter).isEmpty()) filter = MasterAttentionFilter.ALL
             if (activeIndex >= filteredItems.size) activeIndex = (filteredItems.size - 1).coerceAtLeast(0)
+        }
+    }
+
+    fun showUndo(label: String, onUndo: () -> Unit) {
+        undoJob?.cancel()
+        undoBanner = label to onUndo
+        undoJob = scope.launch {
+            delay(8000)
+            undoBanner = null
+        }
+    }
+
+    fun batchClear(targets: List<MasterAttentionItem>, acceptTriage: Boolean) {
+        val actionable = targets.filter { it.isBatchCleanable }
+        if (actionable.isEmpty()) return
+        LeverHaptics.light(view)
+
+        val autoByDevice = LinkedHashMap<String, MutableList<String>>()
+        val triageByDevice = LinkedHashMap<String, MutableList<String>>()
+        val doneByDevice = LinkedHashMap<String, MutableList<String>>()
+        val otherByDevice = LinkedHashMap<String, MutableList<String>>()
+        val ids = actionable.map { it.id }
+
+        for (item in actionable) {
+            store.markMasterOptimisticDismissed(item.id)
+            when (val kind = item.kind) {
+                is MasterAttentionKind.AutomationRunItem -> {
+                    autoByDevice.getOrPut(kind.deviceId) { mutableListOf() }.add(kind.run.id)
+                }
+                is MasterAttentionKind.WorkTaskItem -> {
+                    when (kind.reason) {
+                        WorkAttentionReason.TRIAGE ->
+                            triageByDevice.getOrPut(kind.task.deviceId) { mutableListOf() }.add(kind.task.taskId)
+                        WorkAttentionReason.REVIEW ->
+                            doneByDevice.getOrPut(kind.task.deviceId) { mutableListOf() }.add(kind.task.taskId)
+                        else ->
+                            otherByDevice.getOrPut(kind.task.deviceId) { mutableListOf() }.add(kind.task.taskId)
+                    }
+                }
+                else -> Unit
+            }
+        }
+        selectedIds = selectedIds - ids.toSet()
+
+        val receipt = if (acceptTriage) L("已批量纳入待办", "Batch accepted") else L("已批量标为已处理", "Batch handled")
+        for ((deviceId, runIds) in autoByDevice) {
+            store.worksStore.batchUpdateAutomationRuns(deviceId, runIds, done = true, acceptLinkedIssues = acceptTriage, silent = true)
+        }
+        for ((deviceId, issueIds) in triageByDevice) {
+            store.worksStore.batchUpdateIssues(deviceId, issueIds, if (acceptTriage) "accept" else "archive", silent = true)
+        }
+        for ((deviceId, issueIds) in doneByDevice) {
+            store.worksStore.batchUpdateIssues(deviceId, issueIds, if (acceptTriage) "accept" else "done", silent = true)
+        }
+        for ((deviceId, issueIds) in otherByDevice) {
+            store.worksStore.batchUpdateIssues(deviceId, issueIds, if (acceptTriage) "accept" else "archive", silent = true)
+        }
+        for (item in actionable) {
+            store.recordMasterResolved(item.id, item.domain, item.agentName, item.title, receipt)
+        }
+
+        scope.launch {
+            delay(4500)
+            for (id in ids) store.clearMasterOptimisticDismissed(id)
+        }
+
+        val count = actionable.size
+        val toastText = if (acceptTriage) {
+            L("已批量纳入 $count 项到待办", "Accepted $count items")
+        } else {
+            L("已批量处理 $count 项", "Cleared $count items")
+        }
+        showUndo(toastText) {
+            for (id in ids) store.clearMasterOptimisticDismissed(id)
+            for ((deviceId, runIds) in autoByDevice) {
+                store.worksStore.batchUpdateAutomationRuns(deviceId, runIds, done = false, silent = true)
+            }
+            for ((deviceId, issueIds) in triageByDevice) {
+                store.worksStore.batchUpdateIssues(deviceId, issueIds, if (acceptTriage) "unaccept" else "reopen", silent = true)
+            }
+            for ((deviceId, issueIds) in doneByDevice) {
+                store.worksStore.batchUpdateIssues(deviceId, issueIds, "todo", silent = true)
+            }
+            for ((deviceId, issueIds) in otherByDevice) {
+                store.worksStore.batchUpdateIssues(deviceId, issueIds, if (acceptTriage) "unaccept" else "reopen", silent = true)
+            }
+            store.showBanner(L("已撤销，恢复 $count 项", "Restored $count items"))
+        }
+    }
+
+    fun batchSnooze(targets: List<MasterAttentionItem>) {
+        val actionable = targets.filter { it.isBatchCleanable }
+        if (actionable.isEmpty()) return
+        LeverHaptics.light(view)
+
+        val untilMs = MasterDateFormat.tomorrowMorningMs()
+        val snoozedAutos = mutableListOf<Pair<String, String>>()
+        val worksByDevice = LinkedHashMap<String, MutableList<String>>()
+        val ids = actionable.map { it.id }
+
+        for (item in actionable) {
+            when (val kind = item.kind) {
+                is MasterAttentionKind.AutomationRunItem -> {
+                    snoozedAutos += kind.deviceId to kind.run.id
+                    store.snoozeMasterAutomation(kind.deviceId, kind.run.id, untilMs)
+                }
+                is MasterAttentionKind.WorkTaskItem -> {
+                    store.markMasterOptimisticDismissed(item.id)
+                    worksByDevice.getOrPut(kind.task.deviceId) { mutableListOf() }.add(kind.task.taskId)
+                }
+                else -> Unit
+            }
+        }
+        selectedIds = selectedIds - ids.toSet()
+
+        for ((deviceId, issueIds) in worksByDevice) {
+            store.worksStore.batchUpdateIssues(deviceId, issueIds, "snooze", snoozedUntil = untilMs, silent = true)
+        }
+        scope.launch {
+            delay(4500)
+            for (id in ids) store.clearMasterOptimisticDismissed(id)
+        }
+
+        val count = actionable.size
+        showUndo(L("已将 $count 项延后至明早 09:00", "Snoozed $count items until tomorrow 09:00")) {
+            for (id in ids) store.clearMasterOptimisticDismissed(id)
+            for ((deviceId, runId) in snoozedAutos) {
+                store.unsnoozeMasterAutomation(deviceId, runId)
+            }
+            for ((deviceId, issueIds) in worksByDevice) {
+                store.worksStore.batchUpdateIssues(deviceId, issueIds, "unsnooze", silent = true)
+            }
+            store.showBanner(L("已撤销延后，恢复 $count 项", "Restored $count items"))
         }
     }
 
@@ -214,19 +370,61 @@ fun MasterFloatingDecisionDeck(
         }
     }
 
-    AnimatedContent(
-        targetState = effectiveMode,
-        transitionSpec = {
-            (fadeIn(tween(170)) + slideInVertically(
-                animationSpec = spring(dampingRatio = 0.86f, stiffness = Spring.StiffnessMediumLow),
-            ) { it / 6 }) togetherWith (fadeOut(tween(130)) + slideOutVertically(tween(140)) { it / 8 })
-        },
+    fun quickHandleRow(item: MasterAttentionItem) {
+        LeverHaptics.light(view)
+        when (val kind = item.kind) {
+            is MasterAttentionKind.AutomationRunItem -> {
+                val label = L("已标为已处理", "Marked handled")
+                store.markMasterOptimisticDismissed(item.id)
+                store.worksStore.markAutomationRunDone(kind.deviceId, kind.run.id, done = true)
+                store.recordMasterResolved(item.id, item.domain, item.agentName, item.title, label)
+                scope.launch {
+                    delay(4000)
+                    store.clearMasterOptimisticDismissed(item.id)
+                }
+            }
+            is MasterAttentionKind.WorkTaskItem -> {
+                val task = kind.task
+                when (kind.reason) {
+                    WorkAttentionReason.TRIAGE -> {
+                        val label = L("已纳入待办", "Accepted")
+                        store.markMasterOptimisticDismissed(item.id)
+                        store.worksStore.updateIssue(task.deviceId, task.taskId, action = "accept", successBanner = label)
+                        store.recordMasterResolved(item.id, item.domain, item.agentName, item.title, label)
+                    }
+                    WorkAttentionReason.REVIEW -> {
+                        val label = L("已完成", "Completed")
+                        store.markMasterOptimisticDismissed(item.id)
+                        store.worksStore.toggleTaskDone(task)
+                        store.recordMasterResolved(item.id, item.domain, item.agentName, item.title, label)
+                        store.showBanner(label)
+                    }
+                    else -> openOrigin(item)
+                }
+            }
+            else -> Unit
+        }
+    }
+
+    Column(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 10.dp, vertical = 6.dp)
-            .animateContentSize(spring(dampingRatio = 0.86f, stiffness = Spring.StiffnessMediumLow)),
-        label = "master-floating-deck",
-    ) { mode ->
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        if (snapshot.pending.isNotEmpty()) {
+            AnimatedContent(
+                targetState = effectiveMode,
+                transitionSpec = {
+                    (fadeIn(tween(170)) + slideInVertically(
+                        animationSpec = spring(dampingRatio = 0.86f, stiffness = Spring.StiffnessMediumLow),
+                    ) { it / 6 }) togetherWith (fadeOut(tween(130)) + slideOutVertically(tween(140)) { it / 8 })
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .animateContentSize(spring(dampingRatio = 0.86f, stiffness = Spring.StiffnessMediumLow)),
+                label = "master-floating-deck",
+            ) { mode ->
         when (mode) {
             MasterFloatingDeckMode.MINIMIZED -> {
                 Box(
@@ -308,37 +506,60 @@ fun MasterFloatingDecisionDeck(
                                 L("待处理 ${snapshot.totalCount}", "Pending ${snapshot.totalCount}")
                         }
                         Row(
-                            verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(5.dp),
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(999.dp))
-                                .background(colors.surface)
-                                .border(
-                                    0.75.dp,
-                                    if (snapshot.hasBlockers) colors.approvalAmber.copy(alpha = 0.42f) else colors.hairlineStrong,
-                                    RoundedCornerShape(999.dp),
-                                )
-                                .iosPressClickable {
-                                    LeverHaptics.light(view)
-                                    onDeckModeChange(MasterFloatingDeckMode.EXPANDED)
-                                }
-                                .padding(horizontal = 10.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            if (snapshot.hasBlockers) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(6.dp)
-                                        .clip(CircleShape)
-                                        .background(colors.approvalAmber),
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(colors.surface)
+                                    .border(
+                                        0.75.dp,
+                                        if (snapshot.hasBlockers) colors.approvalAmber.copy(alpha = 0.42f) else colors.hairlineStrong,
+                                        RoundedCornerShape(999.dp),
+                                    )
+                                    .iosPressClickable {
+                                        LeverHaptics.light(view)
+                                        onDeckModeChange(MasterFloatingDeckMode.EXPANDED)
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                            ) {
+                                if (snapshot.hasBlockers) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(6.dp)
+                                            .clip(CircleShape)
+                                            .background(colors.approvalAmber),
+                                    )
+                                }
+                                Text(
+                                    text = statusLabel,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (snapshot.hasBlockers) colors.approvalAmber else colors.inkPrimary,
+                                    style = TabularNumberStyle,
                                 )
                             }
-                            Text(
-                                text = statusLabel,
-                                fontSize = 11.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = if (snapshot.hasBlockers) colors.approvalAmber else colors.inkPrimary,
-                                style = TabularNumberStyle,
-                            )
+
+                            if (snapshot.cleanableAsyncCount >= 2) {
+                                Text(
+                                    text = L("清非阻塞 ${snapshot.cleanableAsyncCount}", "Clear ${snapshot.cleanableAsyncCount}"),
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = colors.inkPrimary,
+                                    style = TabularNumberStyle,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(colors.surface)
+                                        .border(0.75.dp, colors.hairlineStrong, RoundedCornerShape(999.dp))
+                                        .iosPressClickable {
+                                            batchClear(snapshot.cleanableAsyncItems, acceptTriage = false)
+                                        }
+                                        .padding(horizontal = 9.dp, vertical = 5.dp),
+                                )
+                            }
                         }
 
                         Row(
@@ -602,6 +823,43 @@ fun MasterFloatingDecisionDeck(
                             }
                         }
 
+                        if (filteredCleanableAsync.isNotEmpty()) {
+                            Text(
+                                text = if (allVisibleAsyncSelected) L("取消", "None") else L("全选", "All"),
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = colors.inkPrimary,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(colors.surface)
+                                    .border(0.75.dp, colors.hairlineStrong, RoundedCornerShape(999.dp))
+                                    .iosPressClickable {
+                                        LeverHaptics.light(view)
+                                        selectedIds = if (allVisibleAsyncSelected) {
+                                            emptySet()
+                                        } else {
+                                            filteredCleanableAsync.map { it.id }.toSet()
+                                        }
+                                    }
+                                    .padding(horizontal = 9.dp, vertical = 7.dp),
+                            )
+                            Text(
+                                text = L("清空 ${filteredCleanableAsync.size}", "Clear ${filteredCleanableAsync.size}"),
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = colors.inkPrimary,
+                                style = TabularNumberStyle,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(colors.surface)
+                                    .border(0.75.dp, colors.hairlineStrong, RoundedCornerShape(999.dp))
+                                    .iosPressClickable {
+                                        batchClear(filteredCleanableAsync, acceptTriage = false)
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                            )
+                        }
+
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(3.dp),
@@ -611,9 +869,11 @@ fun MasterFloatingDecisionDeck(
                                 .border(0.75.dp, colors.hairlineStrong, RoundedCornerShape(999.dp))
                                 .iosPressClickable {
                                     LeverHaptics.light(view)
+                                    selectedIds = emptySet()
+                                    expandedRowId = null
                                     onDeckModeChange(MasterFloatingDeckMode.FOCUSED)
                                 }
-                                .padding(horizontal = 11.dp, vertical = 7.dp),
+                                .padding(horizontal = 10.dp, vertical = 7.dp),
                         ) {
                             Icon(
                                 Icons.Outlined.KeyboardArrowDown,
@@ -630,51 +890,399 @@ fun MasterFloatingDecisionDeck(
                         }
                     }
 
-                    // Flattened scrollable list — every card open & actionable immediately
+                    // Scheme A partitioned list: Protected Blockers + Compact Async Triage Rows
                     LazyColumn(
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                         contentPadding = PaddingValues(vertical = 2.dp),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(max = 420.dp),
+                            .heightIn(max = 430.dp),
                     ) {
-                        items(filteredItems, key = { it.id }) { item ->
-                            Box(modifier = Modifier.animateItem()) {
-                                MasterDecisionCard(
-                                    item = item,
-                                    store = store,
-                                    state = state,
-                                    showDeviceBadge = showDeviceBadge,
-                                    isSubmitting = submittingIds[item.id] == true,
-                                    errorText = errorById[item.id],
-                                    armedDangerKey = armedDangerKey,
-                                    onArmDanger = { armedDangerKey = it },
-                                    onSubmitStart = { id ->
-                                        submittingIds[id] = true
-                                        errorById.remove(id)
-                                    },
-                                    onSubmitFinish = { id, err ->
-                                        submittingIds.remove(id)
-                                        if (err != null) errorById[id] = err
-                                    },
-                                    onAskMaster = {
-                                        onDeckModeChange(MasterFloatingDeckMode.FOCUSED)
-                                        onAskMaster(
-                                            MessageQuote(
-                                                role = "assistant",
-                                                author = item.quoteAuthor,
-                                                text = item.quoteText,
-                                            ),
+                        if (filteredBlockers.isNotEmpty()) {
+                            item(key = "sec-blockers") {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(6.dp)
+                                                .clip(CircleShape)
+                                                .background(colors.approvalAmber),
                                         )
-                                    },
-                                    onOpenOrigin = { openOrigin(item) },
-                                    scope = scope,
-                                    elevated = false,
-                                )
+                                        Text(
+                                            text = L("必须你拍板（${filteredBlockers.size}）", "Needs decision (${filteredBlockers.size})"),
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = colors.approvalAmber,
+                                            style = TabularNumberStyle,
+                                        )
+                                    }
+                                    Text(
+                                        text = L("保护项 · 不参与盲清", "Protected"),
+                                        fontSize = 10.5.sp,
+                                        color = colors.inkTertiary,
+                                    )
+                                }
+                            }
+                            items(filteredBlockers, key = { it.id }) { item ->
+                                Box(modifier = Modifier.animateItem()) {
+                                    MasterDecisionCard(
+                                        item = item,
+                                        store = store,
+                                        state = state,
+                                        showDeviceBadge = showDeviceBadge,
+                                        isSubmitting = submittingIds[item.id] == true,
+                                        errorText = errorById[item.id],
+                                        armedDangerKey = armedDangerKey,
+                                        onArmDanger = { armedDangerKey = it },
+                                        onSubmitStart = { id ->
+                                            submittingIds[id] = true
+                                            errorById.remove(id)
+                                        },
+                                        onSubmitFinish = { id, err ->
+                                            submittingIds.remove(id)
+                                            if (err != null) errorById[id] = err
+                                        },
+                                        onAskMaster = {
+                                            onDeckModeChange(MasterFloatingDeckMode.FOCUSED)
+                                            onAskMaster(
+                                                MessageQuote(
+                                                    role = "assistant",
+                                                    author = item.quoteAuthor,
+                                                    text = item.quoteText,
+                                                ),
+                                            )
+                                        },
+                                        onOpenOrigin = { openOrigin(item) },
+                                        scope = scope,
+                                        elevated = false,
+                                    )
+                                }
+                            }
+                        }
+
+                        if (filteredAsyncItems.isNotEmpty()) {
+                            item(key = "sec-async") {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 4.dp, vertical = 2.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        text = L("异步确认与汇报（${filteredAsyncItems.size}）", "Async updates (${filteredAsyncItems.size})"),
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = colors.inkSecondary,
+                                        style = TabularNumberStyle,
+                                    )
+                                    if (filteredReportOrFailed.isNotEmpty() && filteredReportOrFailed.size < filteredCleanableAsync.size) {
+                                        Text(
+                                            text = L("仅清汇报/异常 (${filteredReportOrFailed.size})", "Clear reports (${filteredReportOrFailed.size})"),
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = colors.inkSecondary,
+                                            style = TabularNumberStyle,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(999.dp))
+                                                .iosPressClickable {
+                                                    batchClear(filteredReportOrFailed, acceptTriage = false)
+                                                }
+                                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                                        )
+                                    }
+                                }
+                            }
+                            items(filteredAsyncItems, key = { it.id }) { item ->
+                                val isSelected = item.id in selectedIds
+                                val isExpanded = expandedRowId == item.id
+                                val canSelect = item.isBatchCleanable
+                                Box(modifier = Modifier.animateItem()) {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .background(colors.surface)
+                                            .border(
+                                                width = if (isSelected) 1.dp else 0.75.dp,
+                                                color = if (isSelected) colors.inkPrimary.copy(alpha = 0.45f) else colors.hairlineStrong,
+                                                shape = RoundedCornerShape(14.dp),
+                                            ),
+                                    ) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .iosPressClickable {
+                                                    LeverHaptics.light(view)
+                                                    expandedRowId = if (isExpanded) null else item.id
+                                                }
+                                                .padding(horizontal = 10.dp, vertical = 9.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            Box(
+                                                contentAlignment = Alignment.Center,
+                                                modifier = Modifier
+                                                    .size(18.dp)
+                                                    .clip(RoundedCornerShape(5.dp))
+                                                    .background(if (isSelected) colors.userBubbleBg else Color.Transparent)
+                                                    .border(
+                                                        width = 1.25.dp,
+                                                        color = if (isSelected) colors.userBubbleBg else colors.hairlineStrong,
+                                                        shape = RoundedCornerShape(5.dp),
+                                                    )
+                                                    .then(
+                                                        if (canSelect) {
+                                                            Modifier.iosPressClickable {
+                                                                LeverHaptics.light(view)
+                                                                selectedIds = if (isSelected) selectedIds - item.id else selectedIds + item.id
+                                                            }
+                                                        } else {
+                                                            Modifier
+                                                        },
+                                                    ),
+                                            ) {
+                                                if (isSelected) {
+                                                    Icon(
+                                                        Icons.Outlined.Check,
+                                                        contentDescription = null,
+                                                        tint = colors.userBubbleInk,
+                                                        modifier = Modifier.size(12.dp),
+                                                    )
+                                                }
+                                            }
+
+                                            AgentAvatarView(
+                                                name = item.agentName,
+                                                avatar = item.agentAvatar,
+                                                avatarSpec = item.agentAvatarSpec,
+                                                spaceId = state.spaceId,
+                                                deviceId = item.deviceId,
+                                                imageLoader = store.imagePipeline.imageLoader,
+                                                size = 19.dp,
+                                            )
+
+                                            Column(
+                                                modifier = Modifier.weight(1f),
+                                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                                            ) {
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                                ) {
+                                                    DeckBadgePill(text = item.badge, tone = item.badgeTone, showDot = false)
+                                                    Text(
+                                                        text = item.title,
+                                                        fontSize = 12.5.sp,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        color = colors.inkPrimary,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                        modifier = Modifier.weight(1f),
+                                                    )
+                                                }
+                                                Text(
+                                                    text = if (item.timeText.isNotEmpty()) "${item.agentName} · ${item.timeText}" else item.agentName,
+                                                    fontSize = 11.sp,
+                                                    color = colors.inkTertiary,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    style = TabularNumberStyle,
+                                                )
+                                            }
+
+                                            if (canSelect) {
+                                                val quickLabel = when (val k = item.kind) {
+                                                    is MasterAttentionKind.AutomationRunItem -> {
+                                                        val eff = k.run.latestStatus ?: k.run.status
+                                                        if (eff == "failed") L("忽略", "Dismiss") else L("已阅", "Done")
+                                                    }
+                                                    is MasterAttentionKind.WorkTaskItem -> when (k.reason) {
+                                                        WorkAttentionReason.TRIAGE -> L("纳入", "Accept")
+                                                        WorkAttentionReason.REVIEW -> L("完成", "Done")
+                                                        else -> L("打开", "Open")
+                                                    }
+                                                    else -> L("处理", "Act")
+                                                }
+                                                Text(
+                                                    text = quickLabel,
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = colors.inkPrimary,
+                                                    modifier = Modifier
+                                                        .clip(RoundedCornerShape(999.dp))
+                                                        .background(colors.surfaceInset)
+                                                        .iosPressClickable { quickHandleRow(item) }
+                                                        .padding(horizontal = 9.dp, vertical = 4.dp),
+                                                )
+                                            }
+
+                                            Icon(
+                                                imageVector = if (isExpanded) Icons.Outlined.KeyboardArrowDown else Icons.AutoMirrored.Outlined.KeyboardArrowRight,
+                                                contentDescription = null,
+                                                tint = colors.inkTertiary,
+                                                modifier = Modifier.size(16.dp),
+                                            )
+                                        }
+
+                                        if (isExpanded) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .height(0.75.dp)
+                                                    .background(colors.hairline),
+                                            )
+                                            Box(modifier = Modifier.padding(6.dp)) {
+                                                MasterDecisionCard(
+                                                    item = item,
+                                                    store = store,
+                                                    state = state,
+                                                    showDeviceBadge = showDeviceBadge,
+                                                    isSubmitting = submittingIds[item.id] == true,
+                                                    errorText = errorById[item.id],
+                                                    armedDangerKey = armedDangerKey,
+                                                    onArmDanger = { armedDangerKey = it },
+                                                    onSubmitStart = { id ->
+                                                        submittingIds[id] = true
+                                                        errorById.remove(id)
+                                                    },
+                                                    onSubmitFinish = { id, err ->
+                                                        submittingIds.remove(id)
+                                                        if (err != null) errorById[id] = err
+                                                    },
+                                                    onAskMaster = {
+                                                        onDeckModeChange(MasterFloatingDeckMode.FOCUSED)
+                                                        onAskMaster(
+                                                            MessageQuote(
+                                                                role = "assistant",
+                                                                author = item.quoteAuthor,
+                                                                text = item.quoteText,
+                                                            ),
+                                                        )
+                                                    },
+                                                    onOpenOrigin = { openOrigin(item) },
+                                                    scope = scope,
+                                                    elevated = false,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
+
+                    if (selectedAsyncItems.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(13.dp))
+                                .background(colors.userBubbleBg)
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = L("已选 ${selectedAsyncItems.size} 项", "${selectedAsyncItems.size} selected"),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = colors.userBubbleInk,
+                                style = TabularNumberStyle,
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (selectedHasTriageWork) {
+                                Text(
+                                    text = L("纳入待办", "Accept"),
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = colors.userBubbleInk,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(colors.userBubbleInk.copy(alpha = 0.16f))
+                                        .iosPressClickable { batchClear(selectedAsyncItems, acceptTriage = true) }
+                                        .padding(horizontal = 9.dp, vertical = 5.dp),
+                                )
+                            }
+                            Text(
+                                text = L("标为已处理", "Done"),
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = colors.userBubbleInk,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(colors.userBubbleInk.copy(alpha = 0.16f))
+                                    .iosPressClickable { batchClear(selectedAsyncItems, acceptTriage = false) }
+                                    .padding(horizontal = 9.dp, vertical = 5.dp),
+                            )
+                            Text(
+                                text = L("延后", "Snooze"),
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = colors.userBubbleInk,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(colors.userBubbleInk.copy(alpha = 0.16f))
+                                    .iosPressClickable { batchSnooze(selectedAsyncItems) }
+                                    .padding(horizontal = 9.dp, vertical = 5.dp),
+                            )
+                            Icon(
+                                Icons.Outlined.Close,
+                                contentDescription = L("取消", "Cancel"),
+                                tint = colors.userBubbleInk.copy(alpha = 0.85f),
+                                modifier = Modifier
+                                    .size(20.dp)
+                                    .iosPressClickable { selectedIds = emptySet() },
+                            )
+                        }
+                    }
                 }
+            }
+        }
+        }
+        }
+
+        undoBanner?.let { (label, onUndo) ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(colors.userBubbleBg)
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = label,
+                    fontSize = 12.sp,
+                    color = colors.userBubbleInk,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    text = L("撤销", "Undo"),
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.userBubbleInk,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(colors.userBubbleInk.copy(alpha = 0.18f))
+                        .iosPressClickable {
+                            undoJob?.cancel()
+                            undoBanner = null
+                            onUndo()
+                        }
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                )
             }
         }
     }

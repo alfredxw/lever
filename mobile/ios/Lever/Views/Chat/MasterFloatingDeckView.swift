@@ -32,6 +32,8 @@ struct MasterFloatingDeckView: View {
     @State private var submittingIds: Set<String> = []
     @State private var errorById: [String: String] = [:]
     @State private var armedDangerKey: String? = nil
+    @State private var selectedIds: Set<String> = []
+    @State private var expandedRowId: String? = nil
 
     private var filteredItems: [MasterAttentionItem] {
         let list = snapshot.filtered(by: filter)
@@ -39,6 +41,39 @@ struct MasterFloatingDeckView: View {
             return snapshot.pending
         }
         return list
+    }
+
+    private var filteredBlockers: [MasterAttentionItem] {
+        filteredItems.filter(\.isBlocker)
+    }
+
+    private var filteredAsyncItems: [MasterAttentionItem] {
+        filteredItems.filter { !$0.isBlocker }
+    }
+
+    private var filteredCleanableAsync: [MasterAttentionItem] {
+        filteredAsyncItems.filter(\.isBatchCleanable)
+    }
+
+    private var filteredReportOrFailed: [MasterAttentionItem] {
+        filteredCleanableAsync.filter(\.isReportOrFailedAutomation)
+    }
+
+    private var selectedAsyncItems: [MasterAttentionItem] {
+        filteredCleanableAsync.filter { selectedIds.contains($0.id) }
+    }
+
+    private var selectedHasTriageWork: Bool {
+        selectedAsyncItems.contains { item in
+            if case .workTask(_, let reason, _, _, _) = item.kind {
+                return reason == .unconfirmed
+            }
+            return false
+        }
+    }
+
+    private var allVisibleAsyncSelected: Bool {
+        !filteredCleanableAsync.isEmpty && selectedAsyncItems.count == filteredCleanableAsync.count
     }
 
     private var safeIndex: Int {
@@ -89,8 +124,13 @@ struct MasterFloatingDeckView: View {
         .padding(.horizontal, 12)
         .animation(deckAnimation, value: effectiveMode)
         .animation(deckAnimation, value: snapshot.pending.map(\.id))
-        .onChange(of: snapshot.pending.count) { _, newCount in
-            if newCount == 0 {
+        .onChange(of: snapshot.pending.map(\.id)) { _, newIds in
+            let activeSet = Set(newIds)
+            selectedIds = selectedIds.intersection(activeSet)
+            if let exp = expandedRowId, !activeSet.contains(exp) {
+                expandedRowId = nil
+            }
+            if newIds.isEmpty {
                 filter = .all
                 activeIndex = 0
                 if deckMode == .expanded {
@@ -181,6 +221,20 @@ struct MasterFloatingDeckView: View {
                     .modifier(DeckCapsuleGlassModifier(highlightAmber: snapshot.hasBlockers))
                 }
                 .buttonStyle(.plain)
+
+                if snapshot.cleanableAsyncCount >= 2 {
+                    Button {
+                        batchClear(snapshot.cleanableAsyncItems, acceptTriage: false)
+                    } label: {
+                        Text(L("清非阻塞 \(snapshot.cleanableAsyncCount)", "Clear \(snapshot.cleanableAsyncCount)"))
+                            .font(.system(size: 11, weight: .medium).monospacedDigit())
+                            .foregroundStyle(LeverTheme.inkPrimary)
+                            .padding(.horizontal, 9)
+                            .frame(height: 27)
+                            .modifier(DeckCapsuleGlassModifier(highlightAmber: false))
+                    }
+                    .buttonStyle(.plain)
+                }
 
                 Spacer(minLength: 4)
 
@@ -312,12 +366,12 @@ struct MasterFloatingDeckView: View {
         }
     }
 
-    // MARK: - 3. In-Place Flattened Expanded View
+    // MARK: - 3. In-Place Scheme A Compact Batch Triage View
 
     private var expandedFlatView: some View {
-        let maxListHeight = min(UIScreen.main.bounds.height * 0.54, 450)
+        let maxListHeight = min(UIScreen.main.bounds.height * 0.56, 470)
         return VStack(spacing: 8) {
-            // Filter bar + Fold button
+            // Top bar: domain filter pills + batch actions + fold
             HStack(spacing: 6) {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 4) {
@@ -340,45 +394,451 @@ struct MasterFloatingDeckView: View {
                         .strokeBorder(LeverTheme.hairlineStrong, lineWidth: 0.75)
                 )
 
-                Button {
-                    Haptics.light()
-                    withAnimation(deckAnimation) {
-                        deckMode = .focused
+                LiquidGlassGroup(spacing: 5) {
+                    HStack(spacing: 5) {
+                        if !filteredCleanableAsync.isEmpty {
+                            Button {
+                                Haptics.light()
+                                withAnimation(deckAnimation) {
+                                    if allVisibleAsyncSelected {
+                                        selectedIds.removeAll()
+                                    } else {
+                                        selectedIds = Set(filteredCleanableAsync.map(\.id))
+                                    }
+                                }
+                            } label: {
+                                Text(allVisibleAsyncSelected ? L("取消", "None") : L("全选", "All"))
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(LeverTheme.inkPrimary)
+                                    .padding(.horizontal, 9)
+                                    .frame(height: 31)
+                                    .modifier(DeckCapsuleGlassModifier(highlightAmber: false))
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                batchClear(filteredCleanableAsync, acceptTriage: false)
+                            } label: {
+                                Text(L("清空 \(filteredCleanableAsync.count)", "Clear \(filteredCleanableAsync.count)"))
+                                    .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                                    .foregroundStyle(LeverTheme.inkPrimary)
+                                    .padding(.horizontal, 10)
+                                    .frame(height: 31)
+                                    .modifier(DeckCapsuleGlassModifier(highlightAmber: false))
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        Button {
+                            Haptics.light()
+                            withAnimation(deckAnimation) {
+                                selectedIds.removeAll()
+                                expandedRowId = nil
+                                deckMode = .focused
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                Text(L("叠回", "Fold"))
+                                    .font(.system(size: 12, weight: .semibold))
+                            }
+                            .foregroundStyle(LeverTheme.inkPrimary)
+                            .padding(.horizontal, 10)
+                            .frame(height: 31)
+                            .modifier(DeckCapsuleGlassModifier(highlightAmber: false))
+                        }
+                        .buttonStyle(.plain)
                     }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 10.5, weight: .semibold))
-                        Text(L("叠回", "Fold"))
-                            .font(.system(size: 12, weight: .semibold))
-                    }
-                    .foregroundStyle(LeverTheme.inkPrimary)
-                    .padding(.horizontal, 11)
-                    .frame(height: 31)
-                    .background(LeverTheme.surface, in: Capsule())
-                    .overlay(
-                        Capsule()
-                            .strokeBorder(LeverTheme.hairlineStrong, lineWidth: 0.75)
-                    )
                 }
-                .buttonStyle(.plain)
             }
 
-            // Flattened scrollable list — every card immediately actionable (zero second click!)
+            // Partitioned triage list: Protected Blockers (actionable) + Compact Async Rows (selectable)
             ScrollView {
-                LazyVStack(spacing: 10) {
-                    ForEach(filteredItems) { item in
-                        attentionCard(item, compact: false)
-                            .transition(.asymmetric(
-                                insertion: .opacity.combined(with: .move(edge: .top)),
-                                removal: .opacity.combined(with: .scale(scale: 0.96))
-                            ))
+                LazyVStack(alignment: .leading, spacing: 8) {
+                    if !filteredBlockers.isEmpty {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(LeverTheme.approvalAmberDot)
+                                .frame(width: 6, height: 6)
+                            Text(L("必须你拍板（\(filteredBlockers.count)）", "Needs decision (\(filteredBlockers.count))"))
+                                .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                                .foregroundStyle(LeverTheme.approvalAmber)
+                            Spacer(minLength: 4)
+                            Text(L("保护项 · 不参与盲清", "Protected"))
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(LeverTheme.inkTertiary)
+                        }
+                        .padding(.horizontal, 4)
+
+                        ForEach(filteredBlockers) { item in
+                            attentionCard(item, compact: false)
+                                .transition(.asymmetric(
+                                    insertion: .opacity.combined(with: .move(edge: .top)),
+                                    removal: .opacity.combined(with: .scale(scale: 0.96))
+                                ))
+                        }
+                    }
+
+                    if !filteredAsyncItems.isEmpty {
+                        HStack(spacing: 6) {
+                            Text(L("异步确认与汇报（\(filteredAsyncItems.count)）", "Async updates (\(filteredAsyncItems.count))"))
+                                .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                                .foregroundStyle(LeverTheme.inkSecondary)
+                            Spacer(minLength: 4)
+                            if !filteredReportOrFailed.isEmpty && filteredReportOrFailed.count < filteredCleanableAsync.count {
+                                Button {
+                                    batchClear(filteredReportOrFailed, acceptTriage: false)
+                                } label: {
+                                    Text(L("仅清汇报/异常 (\(filteredReportOrFailed.count))", "Clear reports (\(filteredReportOrFailed.count))"))
+                                        .font(.system(size: 11, weight: .medium).monospacedDigit())
+                                        .foregroundStyle(LeverTheme.inkSecondary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.horizontal, 4)
+                        .padding(.top, filteredBlockers.isEmpty ? 0 : 4)
+
+                        ForEach(filteredAsyncItems) { item in
+                            compactAsyncRow(item)
+                                .transition(.asymmetric(
+                                    insertion: .opacity.combined(with: .move(edge: .top)),
+                                    removal: .opacity.combined(with: .scale(scale: 0.96))
+                                ))
+                        }
                     }
                 }
                 .padding(.vertical, 2)
             }
             .scrollIndicators(.hidden)
             .frame(maxHeight: maxListHeight)
+
+            // Floating multi-select bulk bar
+            if !selectedAsyncItems.isEmpty {
+                HStack(spacing: 8) {
+                    Text(L("已选 \(selectedAsyncItems.count) 项", "\(selectedAsyncItems.count) selected"))
+                        .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(LeverTheme.userBubbleInk)
+
+                    Spacer(minLength: 4)
+
+                    if selectedHasTriageWork {
+                        bulkBarButton(title: L("纳入待办", "Accept")) {
+                            batchClear(selectedAsyncItems, acceptTriage: true)
+                        }
+                    }
+                    bulkBarButton(title: L("标为已处理", "Done")) {
+                        batchClear(selectedAsyncItems, acceptTriage: false)
+                    }
+                    bulkBarButton(title: L("延后", "Snooze")) {
+                        batchSnooze(selectedAsyncItems)
+                    }
+                    Button {
+                        Haptics.light()
+                        withAnimation(deckAnimation) {
+                            selectedIds.removeAll()
+                        }
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(LeverTheme.userBubbleInk.opacity(0.85))
+                            .frame(width: 24, height: 24)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(LeverTheme.userBubbleBg, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func bulkBarButton(title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(LeverTheme.userBubbleInk)
+                .padding(.horizontal, 9)
+                .frame(height: 26)
+                .background(LeverTheme.userBubbleInk.opacity(0.16), in: Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private func compactAsyncRow(_ item: MasterAttentionItem) -> some View {
+        let isSelected = selectedIds.contains(item.id)
+        let isExpanded = expandedRowId == item.id
+        let canSelect = item.isBatchCleanable
+
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Button {
+                    guard canSelect else { return }
+                    Haptics.light()
+                    withAnimation(deckAnimation) {
+                        if isSelected {
+                            selectedIds.remove(item.id)
+                        } else {
+                            selectedIds.insert(item.id)
+                        }
+                    }
+                } label: {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .fill(isSelected ? LeverTheme.userBubbleBg : Color.clear)
+                            .frame(width: 18, height: 18)
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .strokeBorder(
+                                isSelected ? LeverTheme.userBubbleBg : LeverTheme.hairlineStrong,
+                                lineWidth: 1.25
+                            )
+                            .frame(width: 18, height: 18)
+                        if isSelected {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(LeverTheme.userBubbleInk)
+                        }
+                    }
+                    .opacity(canSelect ? 1 : 0.35)
+                }
+                .buttonStyle(.plain)
+                .disabled(!canSelect)
+
+                Button {
+                    Haptics.light()
+                    withAnimation(deckAnimation) {
+                        expandedRowId = isExpanded ? nil : item.id
+                    }
+                } label: {
+                    HStack(spacing: 8) {
+                        itemAvatar(item, size: 19)
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 5) {
+                                badgePill(item.badge, tone: item.badgeTone, showDot: false)
+                                Text(item.title)
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .foregroundStyle(LeverTheme.inkPrimary)
+                                    .lineLimit(1)
+                            }
+                            HStack(spacing: 4) {
+                                Text(item.agentName)
+                                    .lineLimit(1)
+                                if !item.timeText.isEmpty {
+                                    Text("·")
+                                    Text(item.timeText)
+                                        .monospacedDigit()
+                                }
+                            }
+                            .font(.system(size: 11))
+                            .foregroundStyle(LeverTheme.inkTertiary)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                .buttonStyle(.plain)
+
+                if canSelect {
+                    Button {
+                        quickHandleRow(item)
+                    } label: {
+                        Text(quickRowActionLabel(item))
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(LeverTheme.inkPrimary)
+                            .padding(.horizontal, 9)
+                            .frame(height: 25)
+                            .background(LeverTheme.surfaceInset, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(LeverTheme.inkTertiary)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 9)
+
+            if isExpanded {
+                Divider()
+                    .overlay(LeverTheme.hairline)
+                attentionCard(item, compact: false)
+                    .padding(6)
+            }
+        }
+        .background(LeverTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(isSelected ? LeverTheme.inkPrimary.opacity(0.45) : LeverTheme.hairlineStrong, lineWidth: isSelected ? 1 : 0.75)
+        )
+    }
+
+    private func quickRowActionLabel(_ item: MasterAttentionItem) -> String {
+        switch item.kind {
+        case .automationRun(_, _, let run, _, _, _):
+            let effStatus = (run.replyCount ?? 0) > 0 ? (run.latestStatus ?? run.status) : run.status
+            return effStatus == "failed" ? L("忽略", "Dismiss") : L("已阅", "Done")
+        case .workTask(_, let reason, _, _, _):
+            if reason == .unconfirmed { return L("纳入", "Accept") }
+            if reason == .review { return L("完成", "Complete") }
+            return L("打开", "Open")
+        default:
+            return L("处理", "Act")
+        }
+    }
+
+    private func quickHandleRow(_ item: MasterAttentionItem) {
+        switch item.kind {
+        case .automationRun(let deviceId, _, let run, _, _, _):
+            markAutomationDone(item: item, deviceId: deviceId, run: run, label: L("已标为已处理", "Marked handled"))
+        case .workTask(let task, let reason, _, _, _):
+            if reason == .unconfirmed {
+                mutateWorkTask(item: item, task: task, action: "accept", label: L("已纳入待办", "Accepted"))
+            } else if reason == .review {
+                completeWorkTask(item: item, task: task)
+            } else {
+                openOrigin(item)
+            }
+        default:
+            break
+        }
+    }
+
+    private func batchClear(_ targets: [MasterAttentionItem], acceptTriage: Bool) {
+        guard let works else { return }
+        let actionable = targets.filter(\.isBatchCleanable)
+        guard !actionable.isEmpty else { return }
+        Haptics.light()
+
+        var autoEntries: [(device: String, run: AutomationRun)] = []
+        var triageTasks: [BoardTask] = []
+        var doneTasks: [BoardTask] = []
+        var otherTasks: [BoardTask] = []
+
+        for item in actionable {
+            switch item.kind {
+            case .automationRun(let deviceId, _, let run, _, _, _):
+                autoEntries.append((device: deviceId, run: run))
+            case .workTask(let task, let reason, _, _, _):
+                if reason == .unconfirmed {
+                    triageTasks.append(task)
+                } else if reason == .review {
+                    doneTasks.append(task)
+                } else {
+                    otherTasks.append(task)
+                }
+            default:
+                break
+            }
+        }
+
+        let idsToClear = Set(actionable.map(\.id))
+        let receiptSummary = acceptTriage ? L("已批量纳入待办", "Batch accepted") : L("已批量标为已处理", "Batch handled")
+        withAnimation(deckAnimation) {
+            selectedIds.subtract(idsToClear)
+            if !autoEntries.isEmpty {
+                works.setAutomationRunsDone(autoEntries, done: true)
+            }
+            if !triageTasks.isEmpty {
+                works.batchWorkflow(triageTasks, action: acceptTriage ? "accept" : "close")
+            }
+            if !doneTasks.isEmpty {
+                for task in doneTasks {
+                    works.setDone(task, true)
+                }
+            }
+            if !otherTasks.isEmpty {
+                works.batchWorkflow(otherTasks, action: acceptTriage ? "accept" : "close")
+            }
+            for item in actionable {
+                store.recordMasterResolved(
+                    id: item.id,
+                    domain: item.domain,
+                    agentName: item.agentName,
+                    title: item.title,
+                    summary: receiptSummary
+                )
+            }
+        }
+
+        let count = actionable.count
+        let bannerText = acceptTriage
+            ? L("已批量纳入 \(count) 项到待办", "Accepted \(count) items")
+            : L("已批量处理 \(count) 项", "Cleared \(count) items")
+        store.showBanner(bannerText, actionLabel: L("撤销", "Undo"), duration: 8) {
+            withAnimation(deckAnimation) {
+                if !autoEntries.isEmpty {
+                    works.setAutomationRunsDone(autoEntries, done: false)
+                }
+                if !triageTasks.isEmpty {
+                    works.batchWorkflow(triageTasks, action: acceptTriage ? "unaccept" : "reopen")
+                }
+                if !doneTasks.isEmpty {
+                    for task in doneTasks {
+                        works.setDone(task, false)
+                    }
+                }
+                if !otherTasks.isEmpty {
+                    works.batchWorkflow(otherTasks, action: acceptTriage ? "unaccept" : "reopen")
+                }
+            }
+            store.showBanner(L("已撤销，恢复 \(count) 项", "Restored \(count) items"))
+        }
+    }
+
+    private func batchSnooze(_ targets: [MasterAttentionItem]) {
+        guard let works else { return }
+        let actionable = targets.filter(\.isBatchCleanable)
+        guard !actionable.isEmpty else { return }
+        Haptics.light()
+
+        let untilDate = MasterDateFormat.tomorrowMorning()
+        let untilMs = Int64(untilDate.timeIntervalSince1970 * 1000)
+        var snoozedAutos: [(deviceId: String, runId: String)] = []
+        var snoozedTasks: [BoardTask] = []
+
+        for item in actionable {
+            switch item.kind {
+            case .automationRun(let deviceId, _, let run, _, _, _):
+                snoozedAutos.append((deviceId: deviceId, runId: run.id))
+            case .workTask(let task, _, _, _, _) where task.canSnooze:
+                snoozedTasks.append(task)
+            default:
+                break
+            }
+        }
+        let count = snoozedAutos.count + snoozedTasks.count
+        guard count > 0 else { return }
+
+        let idsToClear = Set(actionable.map(\.id))
+        withAnimation(deckAnimation) {
+            selectedIds.subtract(idsToClear)
+            for entry in snoozedAutos {
+                store.snoozeMasterAutomation(deviceId: entry.deviceId, runId: entry.runId, until: untilDate)
+            }
+            if !snoozedTasks.isEmpty {
+                works.batchWorkflow(snoozedTasks, action: "snooze", snoozedUntil: untilMs)
+            }
+        }
+
+        store.showBanner(
+            L("已将 \(count) 项延后至明早 09:00", "Snoozed \(count) items until tomorrow 09:00"),
+            actionLabel: L("撤销", "Undo"),
+            duration: 8
+        ) {
+            withAnimation(deckAnimation) {
+                for entry in snoozedAutos {
+                    store.unsnoozeMasterAutomation(deviceId: entry.deviceId, runId: entry.runId)
+                }
+                if !snoozedTasks.isEmpty {
+                    works.batchWorkflow(snoozedTasks, action: "unsnooze")
+                }
+            }
+            store.showBanner(L("已撤销延后，恢复 \(count) 项", "Restored \(count) items"))
         }
     }
 

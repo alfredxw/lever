@@ -359,17 +359,25 @@ class WorksStore(private val parent: LeverStore) {
         }
     }
 
-    fun batchUpdateIssues(deviceId: String, issueIds: List<String>, action: String) {
+    fun batchUpdateIssues(
+        deviceId: String,
+        issueIds: List<String>,
+        action: String,
+        snoozedUntil: Long? = null,
+        silent: Boolean = false,
+    ) {
         if (issueIds.isEmpty()) return
         parent.scope.launch {
             runCatching {
-                val payload = WorksIssueApi.buildBatchIssuesPayload(issueIds, action)
+                val payload = WorksIssueApi.buildBatchIssuesPayload(issueIds, action, snoozedUntil)
                 LeverBridge.requestVoid(
                     "POST",
                     "/api/nodes/${LeverStore.enc(deviceId)}/tasks/issues/batch",
                     LeverJson.encodeToString(payload),
                 )
-                parent.showBanner(L("批量操作已完成（${issueIds.size} 项）", "Batch action completed (${issueIds.size})"))
+                if (!silent) {
+                    parent.showBanner(L("批量操作已完成（${issueIds.size} 项）", "Batch action completed (${issueIds.size})"))
+                }
                 refreshAll(silent = true)
             }.onFailure { parent.showBanner(it.message ?: L("批量操作失败", "Batch update failed")) }
         }
@@ -746,10 +754,49 @@ class WorksStore(private val parent: LeverStore) {
         queueOrSendChange(
             deviceId,
             "PATCH",
-            "/tasks/automations/runs/${LeverStore.enc(runId)}",
+            "/tasks/automation-runs/${LeverStore.enc(runId)}",
             payload,
             successBanner = if (done) L("已标为已处理", "Marked as done") else L("已恢复未处理", "Marked as open"),
         )
+    }
+
+    fun batchUpdateAutomationRuns(
+        deviceId: String,
+        runIds: List<String>,
+        done: Boolean = true,
+        acceptLinkedIssues: Boolean = false,
+        silent: Boolean = false,
+    ) {
+        if (runIds.isEmpty()) return
+        parent.scope.launch {
+            val payload = WorksIssueApi.buildBatchAutomationRunsPayload(runIds, done, acceptLinkedIssues)
+            val batchAttempt = runCatching {
+                LeverBridge.requestVoid(
+                    "POST",
+                    "/api/nodes/${LeverStore.enc(deviceId)}/tasks/automation-runs/batch",
+                    LeverJson.encodeToString(payload),
+                )
+            }
+            if (batchAttempt.isFailure) {
+                val singlePayload = buildJsonObject { put("done", done) }
+                for (runId in runIds) {
+                    runCatching {
+                        LeverBridge.requestVoid(
+                            "PATCH",
+                            "/api/nodes/${LeverStore.enc(deviceId)}/tasks/automation-runs/${LeverStore.enc(runId)}",
+                            LeverJson.encodeToString(singlePayload),
+                        )
+                    }
+                }
+            }
+            if (!silent) {
+                parent.showBanner(
+                    if (done) L("已批量处理 ${runIds.size} 条自动化", "Cleared ${runIds.size} automations")
+                    else L("已恢复 ${runIds.size} 条自动化", "Restored ${runIds.size} automations"),
+                )
+            }
+            refreshAll(silent = true)
+        }
     }
 
     suspend fun saveAutomation(deviceId: String, existingId: String?, input: AutomationInput): Result<Unit> = runCatching {

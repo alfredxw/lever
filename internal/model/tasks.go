@@ -279,6 +279,8 @@ type TaskExecution struct {
 	// NotificationState reports whether this execution's completed turn stayed
 	// quiet or was handled. Empty for non-automation executions and old hosts.
 	NotificationState string `json:"notificationState,omitempty" tstype:"'' | 'quiet' | 'active' | 'handled'"`
+	SessionRead       bool   `json:"sessionRead,omitempty"`
+	SessionCleared    bool   `json:"sessionCleared,omitempty"`
 	Done              bool   `json:"done"`
 }
 
