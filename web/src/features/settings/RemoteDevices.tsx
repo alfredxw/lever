@@ -176,6 +176,7 @@ interface UnifiedDevice {
   remoteArch?: string;
   remoteVersion?: string;
   sshLastError?: string;
+  sshShared?: boolean;
   route?: string;
   rttMs?: number;
   accessMode?: string;
@@ -537,6 +538,7 @@ export function RemoteDevices({
           existing.remoteOs = sshInfo?.remoteOs;
           existing.remoteArch = sshInfo?.remoteArch;
           existing.remoteVersion = sshInfo?.remoteVersion;
+          existing.sshShared = sshInfo?.shared;
           existing.sshLastError = sshInfo?.lastError;
         }
         if (liveNode) {
@@ -574,6 +576,7 @@ export function RemoteDevices({
           remoteOs: sshInfo?.remoteOs,
           remoteArch: sshInfo?.remoteArch,
           remoteVersion: sshInfo?.remoteVersion,
+          sshShared: sshInfo?.shared,
           sshLastError: sshInfo?.lastError,
           route: liveEntry?.route,
           rttMs: liveEntry?.rttMs,
@@ -585,6 +588,31 @@ export function RemoteDevices({
           accessLevel: liveNode?.accessLevel,
         });
       }
+    }
+
+    for (const entry of nodeMap.values()) {
+      const node = entry.node;
+      if (entry.accessMode !== "via" || map.has(node.nodeId)) continue;
+      map.set(node.nodeId, {
+        id: node.nodeId,
+        name: node.name,
+        role: "workstation",
+        platform: node.platform,
+        online: node.online,
+        draining: node.draining,
+        revoked: false,
+        isSelf: false,
+        viaCloud: false,
+        cloudIsRoot: false,
+        cloudEndorsed: true,
+        viaDirectController: false,
+        viaDirectPeer: false,
+        viaSSH: false,
+        route: entry.route,
+        accessMode: entry.accessMode,
+        rttMs: entry.rttMs,
+        accessLevel: node.accessLevel,
+      });
     }
 
     // 3. Merge Direct LAN trusted controllers
@@ -926,6 +954,7 @@ export function RemoteDevices({
 
             const channelLabels: string[] = [];
             if (d.viaCloud) channelLabels.push("Cloud");
+            if (d.accessMode === "via") channelLabels.push("SSH 共享");
             if (d.viaSSH) {
               channelLabels.push("SSH");
             } else if (
@@ -1116,15 +1145,19 @@ export function RemoteDevices({
                         地址码
                       </Button>
                     )}
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    className="text-foreground"
-                    onClick={() => setEditingDeviceId(d.id)}
-                  >
-                    <SlidersHorizontal data-icon="inline-start" />
-                    管理
-                  </Button>
+                  {d.accessMode === "via" ? (
+                    <span className="text-xs text-muted-foreground">由中转设备管理</span>
+                  ) : (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="text-foreground"
+                      onClick={() => setEditingDeviceId(d.id)}
+                    >
+                      <SlidersHorizontal data-icon="inline-start" />
+                      管理
+                    </Button>
+                  )}
                 </div>
               </div>
             );
@@ -2193,6 +2226,7 @@ function DeviceManageDialog({
           {device.viaSSH && (
             <SSHDeviceControls
               nodeId={device.id}
+              shared={Boolean(device.sshShared)}
               sshHost={device.sshHost}
               remoteOs={device.remoteOs}
               remoteArch={device.remoteArch}

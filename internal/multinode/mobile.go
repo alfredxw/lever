@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"mime/multipart"
 	"net/http"
 	"net/url"
@@ -58,7 +59,13 @@ func (d *MobileDirectory) Refresh(ctx context.Context, accounts Accounts, lan *l
 		next[id] = n
 		result = append(result, t.Info)
 	}
-	d.nodes = next
+	// Keep the previous shared nodes available while their gateways refresh.
+	for id, n := range d.nodes {
+		if st, ok := n.DirectState(); ok && st.Via != nil && next[id] == nil && next[st.Via.Membership.Hub.ID] != nil {
+			next[id] = n
+		}
+	}
+	d.nodes = maps.Clone(next)
 	d.refreshed = true
 	d.mu.Unlock()
 	var (
@@ -76,6 +83,7 @@ func (d *MobileDirectory) Refresh(ctx context.Context, accounts Accounts, lan *l
 		go func(i int, devID string, n *Node) {
 			defer wg.Done()
 			n.Probe(ctx)
+			n.RefreshShares(ctx)
 			st := n.Status()
 			if st.Revoked {
 				if peer, ok := directByID[devID]; ok {
@@ -88,21 +96,7 @@ func (d *MobileDirectory) Refresh(ctx context.Context, accounts Accounts, lan *l
 					revokedMu.Unlock()
 				}
 			}
-			if st.NodeID != "" {
-				result[i].Online = st.Online
-				result[i].Name = st.Name
-				result[i].Platform = st.Platform
-				result[i].Route = st.Route
-				result[i].RTT = st.RTT
-				result[i].AccessMode = st.AccessMode
-				result[i].CloudManaged = st.CloudManaged
-				result[i].LastRoute = st.LastRoute
-				result[i].DisconnectStage = st.DisconnectStage
-				result[i].DisconnectReason = st.DisconnectReason
-				if st.Supports(p.FeaturePeer) {
-					result[i].Node = &st.NodeDescriptor
-				}
-			}
+			applyDeviceStatus(&result[i], st)
 		}(i, dev.ID, n)
 	}
 	wg.Wait()
@@ -120,6 +114,44 @@ func (d *MobileDirectory) Refresh(ctx context.Context, accounts Accounts, lan *l
 		}
 		result = filtered
 	}
+	for _, dev := range result {
+		next[dev.ID].AddSharedTargets(targets)
+	}
+	var shared []*Node
+	d.mu.Lock()
+	for id, n := range d.nodes {
+		if st, ok := n.DirectState(); ok && st.Via != nil {
+			if _, keep := targets[id]; !keep {
+				delete(d.nodes, id)
+			}
+		}
+	}
+	for id, t := range targets {
+		if t.LAN.Via == nil || d.nodes[t.LAN.Via.Membership.Hub.ID] != next[t.LAN.Via.Membership.Hub.ID] {
+			continue
+		}
+		n := d.nodes[id]
+		if n == nil || n.DirectGrant() != t.LAN.DirectGrant {
+			n = New(t, lan)
+			n.onRouteChanged = d.OnRouteChanged
+			d.nodes[id] = n
+		} else {
+			n.Update(t)
+		}
+		shared = append(shared, n)
+		result = append(result, t.Info)
+	}
+	d.mu.Unlock()
+	for i, n := range shared {
+		dev := &result[len(result)-len(shared)+i]
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			n.Probe(ctx)
+			applyDeviceStatus(dev, n.Status())
+		}()
+	}
+	wg.Wait()
 	if d.OnRevoked != nil {
 		for _, peer := range revokedPeers {
 			d.OnRevoked(peer)
@@ -254,6 +286,14 @@ func (d *MobileDirectory) StatusOf(id string) (Status, bool) {
 func (d *MobileDirectory) ProbeOne(ctx context.Context, accounts Accounts, lan *lanclient.Client, id string) (p.Device, bool) {
 	peer, ok := accounts.DirectPeer(id)
 	if !ok {
+		if n := d.node(id); n != nil {
+			if st, found := n.DirectState(); found && st.Via != nil {
+				n.Probe(ctx)
+				dev := p.Device{Identity: st.Membership.Hub, SpaceID: id, Role: p.Workstation}
+				applyDeviceStatus(&dev, n.Status())
+				return dev, true
+			}
+		}
 		return p.Device{}, false
 	}
 	pCopy := peer
@@ -284,6 +324,11 @@ func (d *MobileDirectory) ProbeOne(ctx context.Context, accounts Accounts, lan *
 	n.Probe(ctx)
 	st := n.Status()
 	dev := target.Info
+	applyDeviceStatus(&dev, st)
+	return dev, true
+}
+
+func applyDeviceStatus(dev *p.Device, st Status) {
 	if st.NodeID != "" {
 		dev.Online = st.Online
 		dev.Name = st.Name
@@ -299,7 +344,7 @@ func (d *MobileDirectory) ProbeOne(ctx context.Context, accounts Accounts, lan *
 			dev.Node = &st.NodeDescriptor
 		}
 	}
-	return dev, true
+
 }
 
 func (d *MobileDirectory) Attachment(ctx context.Context, id, attachment string) ([]byte, string, error) {

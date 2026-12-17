@@ -44,6 +44,13 @@ type peerPolicy struct {
 
 func (h *Host) peerPolicy(ctx context.Context, a peerActor) (peerPolicy, error) {
 	var out peerPolicy
+	if a.lan != nil && a.lan.Via != "" {
+		gateway, ok := authorizedIngress(ctx, *a.lan)
+		if !ok {
+			return out, sql.ErrNoRows
+		}
+		return h.peerPolicy(ctx, gateway)
+	}
 	// A direct grant remains revocable even while an event stream is open.
 	var direct, lan bool
 	var epoch int64
@@ -68,7 +75,7 @@ func (h *Host) peerPolicy(ctx context.Context, a peerActor) (peerPolicy, error) 
 }
 
 func (h *Host) descriptor(ctx context.Context, m p.Membership) (p.NodeDescriptor, error) {
-	features := []string{p.FeaturePeer, p.FeatureFiles, p.FeatureHostFiles, p.FeatureWorkspaceAssets, p.FeatureManage, p.FeatureTerminal, p.FeatureTerminalV2, p.FeatureDelegate, p.FeatureGit, p.FeaturePushNotices, p.FeatureChatControls, p.FeatureHealth, p.FeatureAgentSkills, p.FeatureDelegationTargets, p.FeatureMailbox, p.FeatureLiveRuns, p.FeatureUsage, p.FeatureModelRefresh}
+	features := []string{p.FeatureSSHIngress, p.FeaturePeer, p.FeatureFiles, p.FeatureHostFiles, p.FeatureWorkspaceAssets, p.FeatureManage, p.FeatureTerminal, p.FeatureTerminalV2, p.FeatureDelegate, p.FeatureGit, p.FeaturePushNotices, p.FeatureChatControls, p.FeatureHealth, p.FeatureAgentSkills, p.FeatureDelegationTargets, p.FeatureMailbox, p.FeatureLiveRuns, p.FeatureUsage, p.FeatureModelRefresh}
 	n := p.NodeDescriptor{NodeID: h.App.Store.DeviceID, Platform: runtime.GOOS, Online: true, CanControl: m.Role.Controls(), ProtocolVersion: p.Version, MinCompatibleProtocol: p.Version}
 	n.Name, _ = os.Hostname()
 	if id := h.directScopeID(); id != "" && m.Hub.ID == id && m.SpaceID == id {
@@ -160,6 +167,10 @@ func (h *Host) peerRoutes() http.Handler {
 			}
 		})
 	}
+	handle("GET /peer/v1/ssh-shares", p.AccessAdmin, "", (*peerRequest).sshShares)
+	handle("GET /peer/v1/ssh-shares/{id}/connect", p.AccessAdmin, "", (*peerRequest).connectSSHShare)
+	handle("POST /peer/v1/ssh-ingress/grant", p.AccessAdmin, "", (*peerRequest).issueSSHGrant)
+	handle("GET /peer/v1/ssh-ingress/{id}", p.AccessAdmin, "", (*peerRequest).sshIngress)
 	handle("GET /peer/v1/delegation-targets", p.AccessChat, "", (*peerRequest).delegationTargets)
 	handle("GET /peer/v1/delegation/remote-targets", p.AccessChat, "", (*peerRequest).remoteDelegationTargets)
 	handle("GET /peer/v1/settings/delegation", p.AccessChat, "", (*peerRequest).delegationSettings)
@@ -279,8 +290,8 @@ func (h *Host) peerRoutes() http.Handler {
 	handle("GET /peer/v1/agents/{id}/terminals/{terminalId}/snapshot", p.AccessAdmin, "agent", (*peerRequest).terminalSnapshot)
 	handle("GET /peer/v1/agents/{id}/terminal", p.AccessAdmin, "agent", (*peerRequest).terminal)
 	handle("DELETE /peer/v1/agents/{id}/terminal", p.AccessAdmin, "agent", (*peerRequest).closeTerminal)
-	handle("GET /peer/v1/ports", p.AccessChat, "", (*peerRequest).listPorts)
-	handle("POST /peer/v1/ports/{port}/probe", p.AccessChat, "", (*peerRequest).probePort)
+	handle("GET /peer/v1/ports", p.AccessWorkspace, "", (*peerRequest).listPorts)
+	handle("POST /peer/v1/ports/{port}/probe", p.AccessWorkspace, "", (*peerRequest).probePort)
 	handle("GET /peer/v1/ports/{port}/connect", p.AccessWorkspace, "", (*peerRequest).connectPort)
 	handle("GET /peer/v1/screen-share", p.AccessWorkspace, "", (*peerRequest).screenShareStatus)
 	handle("GET /peer/v1/preview/connect", p.AccessWorkspace, "", (*peerRequest).connectPreview)
@@ -1073,26 +1084,26 @@ func (q *peerRequest) message(w http.ResponseWriter, r *http.Request) (any, erro
 		}
 	}
 	return q.apply(r, p.Intent{
-		ID:              in.CommandID,
-		Kind:            "send",
-		AgentID:         in.AgentID,
-		ChatID:          in.ChatID,
-		SessionID:       in.SessionID,
-		Operation:       in.Operation,
-		Delivery:        in.Delivery,
-		SteerRunID:      in.SteerRunID,
-		AfterRunIDs:     in.AfterRunIDs,
+		ID:                   in.CommandID,
+		Kind:                 "send",
+		AgentID:              in.AgentID,
+		ChatID:               in.ChatID,
+		SessionID:            in.SessionID,
+		Operation:            in.Operation,
+		Delivery:             in.Delivery,
+		SteerRunID:           in.SteerRunID,
+		AfterRunIDs:          in.AfterRunIDs,
 		EditRunID:            in.EditRunID,
 		ReplaceRunID:         in.ReplaceRunID,
 		HandoffFromSessionID: in.HandoffFromSessionID,
 		ReferenceSource:      in.ReferenceSource,
-		Quiet:           in.Quiet,
-		Text:            in.Text,
-		Selection:       sel,
-		AttachmentIDs:   in.AttachmentIDs,
-		References:      refs,
-		Quote:           quote,
-		WorkingCopyID:   in.WorkingCopyID,
+		Quiet:                in.Quiet,
+		Text:                 in.Text,
+		Selection:            sel,
+		AttachmentIDs:        in.AttachmentIDs,
+		References:           refs,
+		Quote:                quote,
+		WorkingCopyID:        in.WorkingCopyID,
 	})
 }
 func (q *peerRequest) createComparison(w http.ResponseWriter, r *http.Request) (any, error) {

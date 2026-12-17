@@ -26,6 +26,7 @@ var sshFailureCooldown = 3 * time.Second
 
 // SSHPeerConfig holds persisted SSH transport settings for a paired remote node.
 type SSHPeerConfig struct {
+	Shared        bool   `json:"shared"`
 	NodeID        string `json:"nodeId"`
 	SSHHost       string `json:"sshHost"`
 	RemoteBin     string `json:"remoteBin,omitempty"`

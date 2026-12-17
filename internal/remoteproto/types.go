@@ -73,7 +73,7 @@ type Device struct {
 	AccessMode       string `json:"accessMode,omitempty"` // "cloud" | "standalone_relay" | "lan_only" | "ssh"
 	CloudManaged     bool   `json:"cloudManaged,omitempty"`
 	LastRoute        string `json:"lastRoute,omitempty"`
-	DisconnectStage  string `json:"disconnectStage,omitempty"` // "local_offline" | "cloud_auth_expired" | "cloud_unreachable" | "relay_unreachable" | "host_offline" | "lan_unreachable" | "ssh_unreachable" | "revoked" | "denied"
+	DisconnectStage  string `json:"disconnectStage,omitempty"` // "local_offline" | "cloud_auth_expired" | "cloud_unreachable" | "relay_unreachable" | "relay_timeout" | "host_offline" | "lan_unreachable" | "ssh_unreachable" | "revoked" | "denied"
 	DisconnectReason string `json:"disconnectReason,omitempty"`
 }
 
@@ -295,6 +295,7 @@ type Record struct {
 	UnreadSequence    int64           `json:"unreadSequence,omitempty"`
 	ReadSequence      int64           `json:"readSequence,omitempty"`
 	ClearedSequence   int64           `json:"clearedSequence,omitempty"`
+	ClearedAt         int64           `json:"clearedAt,omitempty"`
 	PinnedAt          int64           `json:"pinnedAt,omitempty"`
 	Preview           string          `json:"preview,omitempty"`
 	MessageAt         string          `json:"messageAt,omitempty"`
@@ -536,6 +537,8 @@ const (
 
 const (
 	FeatureWorkspaceAssets   = "workspace_assets_v1"
+	FeatureSSHGateway        = "ssh_gateway_v1"
+	FeatureSSHIngress        = "ssh_ingress_v1"
 	FeatureAgentSkills       = "agent_skills_v1"
 	FeatureHealth            = "peer_health_v1"
 	FeatureChatControls      = "chat_controls_v1"

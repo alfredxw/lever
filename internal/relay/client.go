@@ -30,6 +30,11 @@ const (
 	hostControlReadTimeout = 55 * time.Second
 )
 
+// quicPooledStreamTimeout bounds how long opening a connect stream on an
+// already-pooled QUIC session may wait before assuming the UDP path/NAT
+// mapping died, evicting the session, and falling back to Happy Eyeballs.
+var quicPooledStreamTimeout = 2500 * time.Millisecond
+
 var (
 	relayTLSSessionCache = tls.NewLRUClientSessionCache(64)
 
@@ -532,6 +537,32 @@ func dialHostWS(ctx context.Context, opts DialOptions) (*HostConn, error) {
 	return &HostConn{Session: session, Ctrl: ctrl, Hello: hello, Transport: "ws"}, nil
 }
 
+// pooledQUICStreamBudget returns a per-attempt timeout strictly shorter than
+// ctx's remaining deadline so a dead pooled QUIC session can be evicted and
+// retried via Happy Eyeballs (fresh QUIC + WSS) within the same DialConnect.
+func pooledQUICStreamBudget(ctx context.Context) (time.Duration, bool) {
+	budget := quicPooledStreamTimeout
+	if budget <= 0 {
+		return 0, false
+	}
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return budget, true
+	}
+	rem := time.Until(deadline)
+	if rem <= 0 {
+		return 0, false
+	}
+	minFallback := min(budget, time.Second)
+	if rem < 2*minFallback {
+		return 0, false
+	}
+	if rem-budget < budget {
+		return rem / 2, true
+	}
+	return budget, true
+}
+
 // DialConnect opens a raw blind net.Conn bridged through the Relay to the target
 // Host. The caller runs end-to-end TLS / E2EE directly over the returned net.Conn.
 func DialConnect(ctx context.Context, opts DialOptions) (net.Conn, error) {
@@ -543,14 +574,29 @@ func DialConnect(ctx context.Context, opts DialOptions) (net.Conn, error) {
 		poolKey := makeQUICPoolKey(opts)
 		if canPool {
 			if pooled := clientQUICPool.get(poolKey); pooled != nil {
-				conn, err := openConnectStreamQUIC(ctx, pooled, opts, false)
+				streamCtx := ctx
+				var cancel context.CancelFunc
+				bounded := false
+				if budget, ok := pooledQUICStreamBudget(ctx); ok {
+					streamCtx, cancel = context.WithTimeout(ctx, budget)
+					bounded = true
+				}
+				conn, err := openConnectStreamQUIC(streamCtx, pooled, opts, false)
+				if cancel != nil {
+					cancel()
+				}
 				if err == nil {
 					return conn, nil
 				}
-				if isTerminalRelayError(err) || ctx.Err() != nil {
+				if isTerminalRelayError(err) || errors.Is(ctx.Err(), context.Canceled) {
 					return nil, err
 				}
-				clientQUICPool.evict(poolKey, pooled)
+				if ctx.Err() == nil || (bounded && errors.Is(streamCtx.Err(), context.DeadlineExceeded)) {
+					clientQUICPool.evict(poolKey, pooled)
+				}
+				if ctx.Err() != nil {
+					return nil, err
+				}
 			}
 		}
 		return dialConnectHappyEyeballs(ctx, opts, poolKey, canPool)
@@ -682,6 +728,10 @@ func openConnectStreamQUIC(ctx context.Context, session tunnelmux.Session, opts 
 		}
 		return nil, err
 	}
+	_ = st.SetDeadline(time.Now().Add(10 * time.Second))
+	stopDeadline := context.AfterFunc(ctx, func() {
+		_ = st.SetDeadline(time.Now())
+	})
 	ctrl := tunnelmux.NewControlConn(st)
 	if err := ctrl.WriteFrame(QUICHandshake{
 		Action:       ActionConnect,
@@ -690,16 +740,19 @@ func openConnectStreamQUIC(ctx context.Context, session tunnelmux.Session, opts 
 		TargetHostID: opts.TargetHostID,
 		Protocol:     opts.Protocol,
 	}); err != nil {
+		stopDeadline()
 		_ = st.Close()
 		if ownsSession {
 			_ = session.Close()
 		}
 		return nil, err
 	}
-	_ = ctrl.SetReadDeadline(deadlineFromCtx(ctx, 10*time.Second))
 	var reply QUICReply
 	err = ctrl.ReadFrame(&reply)
-	_ = st.SetDeadline(time.Time{})
+	cancelled := !stopDeadline()
+	if err == nil && cancelled && ctx.Err() != nil {
+		err = ctx.Err()
+	}
 	if err != nil {
 		_ = st.Close()
 		if ownsSession {
@@ -707,6 +760,7 @@ func openConnectStreamQUIC(ctx context.Context, session tunnelmux.Session, opts 
 		}
 		return nil, err
 	}
+	_ = st.SetDeadline(time.Time{})
 	if !reply.OK {
 		_ = st.Close()
 		if ownsSession {

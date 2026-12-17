@@ -19,6 +19,7 @@ export interface NodeOverview extends PeerNodeOverview, NodeDiagnostics {
 }
 
 const ROUTE_DISPLAY_LABEL: Record<string, string> = {
+  via: "SSH 共享",
   ssh: "SSH 直连",
   lan: "局域网直连",
   relay: "云端中继",
@@ -34,6 +35,7 @@ export function resolveRouteDisplayLabel(opts: {
   const mode = (opts.accessMode ?? "").trim().toLowerCase();
   const route = (opts.route ?? "").trim().toLowerCase();
   const last = (opts.lastRoute ?? "").trim().toLowerCase();
+  if (route === "via" || mode === "via") return "SSH 共享";
   if (route === "ssh" || mode === "ssh") return "SSH 直连";
   if (route === "lan") {
     return mode === "cloud_lan" ? "局域网直连" : "局域网直连";
@@ -59,6 +61,9 @@ export function formatDisconnectSummary(opts: {
   if (opts.reconnecting) {
     return { headline: "正在自动重连，当前显示只读缓存" };
   }
+  if (opts.accessMode === "via" || opts.lastRoute === "via") {
+    return { headline: "共享连接已断开，请检查中转设备和 SSH 连接" };
+  }
   const stage = (opts.disconnectStage ?? "").trim().toLowerCase();
   const reason = (opts.disconnectReason ?? "").trim();
   const mode = (opts.accessMode ?? "").trim().toLowerCase();
@@ -73,6 +78,8 @@ export function formatDisconnectSummary(opts: {
         headline: "本机暂时无法连接云端控制面，正在重试",
         detail: reason || undefined,
       };
+    case "relay_timeout":
+      return { headline: "等待目标电脑响应超时，请检查两端网络后重试" };
     case "relay_unreachable":
       return {
         headline: "本机与云端中继连接断开",

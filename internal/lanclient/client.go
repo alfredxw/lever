@@ -10,11 +10,13 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -30,6 +32,51 @@ const (
 	defaultLANFastFallbackTimeout  = 450 * time.Millisecond
 	defaultRelayLANReprobeInterval = 30 * time.Second
 )
+
+// Transport liveness and per-attempt timeout budgets. Each transport-level
+// timeout is strictly shorter than standard caller budgets (Desktop 8s/15s
+// overview, Mobile 25s request, ProbeHost 3.5s/10s/15s) so half-open pooled
+// HTTP/2 connections fail with a transport error while the caller ctx is still
+// alive and can be evicted instead of being misread as caller cancellation.
+var (
+	lanResponseHeaderTimeout   = 6 * time.Second
+	relayResponseHeaderTimeout = 12 * time.Second
+	lanHTTP2SendPingTimeout    = 10 * time.Second
+	lanHTTP2PingTimeout        = 4 * time.Second
+	relayHTTP2SendPingTimeout  = 12 * time.Second
+	relayHTTP2PingTimeout      = 5 * time.Second
+	cachedLANProbeTimeout      = 2500 * time.Millisecond
+	cachedLANOnlyProbeTimeout  = 2 * time.Second
+	cachedRelayProbeTimeout    = 5 * time.Second
+	cachedSSHProbeTimeout      = 7 * time.Second
+)
+
+type probeAttemptBudgets struct {
+	lan   time.Duration
+	relay time.Duration
+	ssh   time.Duration
+}
+
+type probeAttemptBudgetsKey struct{}
+
+func withProbeAttemptBudgets(ctx context.Context, b probeAttemptBudgets) context.Context {
+	return context.WithValue(ctx, probeAttemptBudgetsKey{}, b)
+}
+
+func cachedAttemptBudget(ctx context.Context, r route) time.Duration {
+	b, ok := ctx.Value(probeAttemptBudgetsKey{}).(probeAttemptBudgets)
+	if !ok {
+		return 0
+	}
+	switch {
+	case p.IsRelayAddr(r.address):
+		return b.relay
+	case p.IsSSHAddr(r.address):
+		return b.ssh
+	default:
+		return b.lan
+	}
+}
 
 var ErrDiscoveryCoolingDown = errors.New("LAN discovery cooling down")
 
@@ -73,6 +120,7 @@ func shouldIgnoreCooldown(ctx context.Context) bool {
 }
 
 type route struct {
+	via               *p.ClientState
 	address, token    string
 	ifaceIndex        int
 	grant             p.SignedGrant
@@ -325,6 +373,22 @@ func (c *Client) RecordMiss(st p.ClientState, host string) {
 	c.mu.Unlock()
 }
 
+func (c *Client) evictTransport(r route) {
+	if r.address == "" || len(r.grant.Grant.Host.PublicKey) == 0 {
+		return
+	}
+	poolKey := routePoolKey(r.address, r.ifaceIndex, r.grant.Grant.Host.PublicKey)
+	c.mu.Lock()
+	stale := c.transports[poolKey]
+	if stale != nil {
+		delete(c.transports, poolKey)
+	}
+	c.mu.Unlock()
+	if stale != nil {
+		stale.CloseIdleConnections()
+	}
+}
+
 func (c *Client) clearRouteAddress(key string, r route) {
 	var stale *http.Transport
 	c.mu.Lock()
@@ -347,6 +411,11 @@ func (c *Client) clearRouteAddress(key string, r route) {
 }
 
 func (c *Client) dialFuncFor(r route) func(context.Context, string, string) (net.Conn, error) {
+	if r.via != nil {
+		return func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return c.OpenSSHStream(ctx, *r.via, "ssh-shares/"+r.grant.Grant.Host.ID+"/connect")
+		}
+	}
 	if p.IsSSHAddr(r.address) || p.IsRelayAddr(r.address) {
 		custom := c.DialCustom
 		hostID := r.grant.Grant.Host.ID
@@ -376,10 +445,26 @@ func (c *Client) pooledTransport(r route) *http.Transport {
 		return tr
 	}
 	idleTimeout := 60 * time.Second
+	respHeaderTimeout := lanResponseHeaderTimeout
+	http2Cfg := &http.HTTP2Config{
+		SendPingTimeout: lanHTTP2SendPingTimeout,
+		PingTimeout:     lanHTTP2PingTimeout,
+	}
 	if p.IsRelayAddr(r.address) {
 		// Keep E2EE Relay HTTP/2 (or HTTP/1.1 Keep-Alive) streams warm across brief
 		// background pauses to avoid re-minting connect tickets on every burst.
 		idleTimeout = 180 * time.Second
+		respHeaderTimeout = relayResponseHeaderTimeout
+		http2Cfg = &http.HTTP2Config{
+			SendPingTimeout: relayHTTP2SendPingTimeout,
+			PingTimeout:     relayHTTP2PingTimeout,
+		}
+	} else if r.via != nil || p.IsSSHAddr(r.address) {
+		respHeaderTimeout = relayResponseHeaderTimeout
+		http2Cfg = &http.HTTP2Config{
+			SendPingTimeout: relayHTTP2SendPingTimeout,
+			PingTimeout:     relayHTTP2PingTimeout,
+		}
 	}
 	tr := &http.Transport{
 		DialContext:           c.dialFuncFor(r),
@@ -387,8 +472,9 @@ func (c *Client) pooledTransport(r route) *http.Transport {
 		MaxIdleConns:          12,
 		MaxIdleConnsPerHost:   6,
 		IdleConnTimeout:       idleTimeout,
-		ResponseHeaderTimeout: 35 * time.Second,
+		ResponseHeaderTimeout: respHeaderTimeout,
 		TLSClientConfig:       tlsConfig(r.grant.Grant.Host.PublicKey),
+		HTTP2:                 http2Cfg,
 	}
 	if p.IsRelayAddr(r.address) {
 		// A cold burst would otherwise mint one ticket and do two handshakes
@@ -396,7 +482,6 @@ func (c *Client) pooledTransport(r route) *http.Transport {
 		// Leave a second slot for HTTP/1 peers and long transfers.
 		tr.MaxConnsPerHost = 2
 		tr.TLSHandshakeTimeout = relaySetupTimeout
-		tr.HTTP2 = &http.HTTP2Config{SendPingTimeout: 20 * time.Second, PingTimeout: 12 * time.Second}
 	}
 	if c.transports == nil {
 		c.transports = map[string]*http.Transport{}
@@ -728,6 +813,15 @@ func (c *Client) VerifyAndPinDirectAddr(ctx context.Context, st p.ClientState, h
 }
 
 func (c *Client) readRoute(ctx context.Context, st p.ClientState, host string, renew, forceDiscover bool, skipAddr string, skipIface int) (route, bool, error) {
+	// A shared target must never fall through to address discovery, Cloud
+	// fallback, or a cached direct grant for the same device.
+	if st.Via != nil {
+		g, err := p.ParseGrant(st.DirectGrant)
+		if err != nil || st.Via.Via != nil || g.Grant.Via == "" || g.Grant.Via != st.Via.Membership.Hub.ID || g.Grant.Controller.ID != st.Membership.DeviceID || !g.Authentic(st.Membership.Hub, host, st.Membership.SpaceID) {
+			return route{}, false, errors.New("invalid SSH gateway grant")
+		}
+		return route{via: st.Via, address: "via://" + g.Grant.Via + "/" + host + "/" + p.Digest([]byte(st.Via.DirectGrant)), token: st.DirectGrant, grant: g}, true, nil
+	}
 	key := routeKey(st, host)
 	c.mu.Lock()
 	r := c.routes[key]
@@ -858,26 +952,71 @@ func (c *Client) readRoute(ctx context.Context, st p.ClientState, host string, r
 
 // withRoute retries a safe read at most once. A broken Relay stream doesn't
 // invalidate the other streams sharing its transport. net/http retires the
-// broken connection and the next attempt signs a new request.
-func (c *Client) withRoute(ctx context.Context, st p.ClientState, host string, retryRead bool, do func(route) error) error {
+// broken connection and the next attempt signs a new request. Half-open pooled
+// connections that time out without RST are evicted explicitly so reads can
+// failover (LAN -> Relay or fresh Relay/SSH) and subsequent writes never reuse
+// the same zombie connection.
+func (c *Client) withRoute(ctx context.Context, st p.ClientState, host string, retryRead bool, do func(context.Context, route) error) error {
 	r, discovered, err := c.readRoute(ctx, st, host, false, false, "", 0)
 	if err != nil {
 		return err
 	}
-	err = do(r)
+
+	if r.via != nil {
+		return do(ctx, r)
+	}
+	var reused atomic.Bool
+	attemptCtx := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GotConn: func(info httptrace.GotConnInfo) {
+			if info.Reused {
+				reused.Store(true)
+			}
+		},
+	})
+	var attemptCancel context.CancelFunc
+	if !discovered {
+		if budget := cachedAttemptBudget(ctx, r); budget > 0 {
+			if deadline, hasDeadline := ctx.Deadline(); !hasDeadline || time.Until(deadline) > budget {
+				attemptCtx, attemptCancel = context.WithTimeout(attemptCtx, budget)
+			}
+		}
+	}
+	err = do(attemptCtx, r)
+	if attemptCancel != nil {
+		attemptCancel()
+	}
+
 	var response *p.HTTPError
 	if err == nil || ctx.Err() != nil || errors.As(err, &response) {
 		return err
 	}
 
-	if retryRead && p.IsRelayAddr(r.address) && interruptedStream(err) {
-		err = do(r)
-	} else if !retryRead && p.IsRelayAddr(r.address) && interruptedStream(err) {
-		// Do not destroy the entire pooled relay HTTP/2 transport on a single
-		// non-GET stream interruption; net/http retires the broken connection
-		// automatically while other concurrent streams stay alive.
-		return err
-	} else {
+	switch {
+	case p.IsRelayAddr(r.address) && interruptedStream(err):
+		if !retryRead {
+			// Do not destroy the entire pooled relay HTTP/2 transport on a single
+			// non-GET stream interruption; net/http retires the broken connection
+			// automatically while other concurrent streams stay alive.
+			return err
+		}
+		err = do(ctx, r)
+	case p.IsRelayAddr(r.address) && reused.Load() && isTimeoutErr(err):
+		// A timeout on a reused HTTP/2 connection does not make net/http close
+		// the zombie ClientConn (and stream cleanup resets its idle timer).
+		// Evict the stale transport immediately; retry safe reads once on a
+		// fresh connection without auto-retrying non-idempotent writes.
+		c.evictTransport(r)
+		if !retryRead {
+			return err
+		}
+		err = do(ctx, r)
+	case p.IsSSHAddr(r.address) && reused.Load() && isTimeoutErr(err):
+		c.evictTransport(r)
+		if !retryRead {
+			return err
+		}
+		err = do(ctx, r)
+	default:
 		c.clearRouteAddress(routeKey(st, host), r)
 		if !retryRead || discovered || p.IsSSHAddr(r.address) {
 			return err
@@ -888,12 +1027,23 @@ func (c *Client) withRoute(ctx context.Context, st p.ClientState, host string, r
 			return err
 		}
 		r = fresh
-		err = do(r)
+		err = do(ctx, r)
 	}
 	if err != nil && ctx.Err() == nil && !errors.As(err, &response) {
 		c.clearRouteAddress(routeKey(st, host), r)
 	}
 	return err
+}
+
+func isTimeoutErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
 }
 
 func interruptedStream(err error) bool {
@@ -924,12 +1074,14 @@ func (c *Client) ProbeHost(ctx context.Context, st p.ClientState, host string) (
 		(p.IsRelayAddr(st.LANAddr) || (c.CanDialRelay != nil && c.CanDialRelay(host)))
 	if !viaRelay {
 		budget := 3500 * time.Millisecond
-		if p.IsSSHAddr(st.LANAddr) {
+		cached := probeAttemptBudgets{lan: cachedLANOnlyProbeTimeout}
+		if st.Via != nil || p.IsSSHAddr(st.LANAddr) {
 			budget = 15 * time.Second
+			cached = probeAttemptBudgets{ssh: cachedSSHProbeTimeout}
 		}
 		probe, cancel := context.WithTimeout(ctx, budget)
 		defer cancel()
-		return c.HostInfo(WithIgnoreCooldown(probe), st, host)
+		return c.HostInfo(withProbeAttemptBudgets(WithIgnoreCooldown(probe), cached), st, host)
 	}
 	c.mu.Lock()
 	if c.probes == nil {
@@ -943,7 +1095,11 @@ func (c *Client) ProbeHost(ctx context.Context, st p.ClientState, host string) (
 	result := group.DoChan(key, func() (any, error) {
 		probe, cancel := context.WithTimeout(group.ctx, relaySetupTimeout)
 		defer cancel()
-		return c.HostInfo(WithIgnoreCooldown(probe), st, host)
+		cached := probeAttemptBudgets{
+			lan:   cachedLANProbeTimeout,
+			relay: cachedRelayProbeTimeout,
+		}
+		return c.HostInfo(withProbeAttemptBudgets(WithIgnoreCooldown(probe), cached), st, host)
 	})
 	select {
 	case <-ctx.Done():
@@ -958,9 +1114,9 @@ func (c *Client) ProbeHost(ctx context.Context, st p.ClientState, host string) (
 
 func (c *Client) HostInfo(ctx context.Context, st p.ClientState, host string) (p.Device, error) {
 	var d p.Device
-	err := c.withRoute(WithTryLANUpgrade(ctx), st, host, true, func(r route) error {
+	err := c.withRoute(WithTryLANUpgrade(ctx), st, host, true, func(reqCtx context.Context, r route) error {
 		d = p.Device{}
-		return c.direct(ctx, st, r, http.MethodGet, "/host", nil, &d)
+		return c.direct(reqCtx, st, r, http.MethodGet, "/host", nil, &d)
 	})
 	return d, err
 }
@@ -971,6 +1127,7 @@ type RealtimeTarget struct {
 	URL          string
 	TLSConfig    *tls.Config
 	DialContext  func(ctx context.Context, network, addr string) (net.Conn, error)
+	Proxy        func(*http.Request) (*url.URL, error)
 	Grant        string
 	GrantExpires int64
 }
@@ -991,7 +1148,7 @@ func (c *Client) DirectRealtimeTarget(ctx context.Context, st p.ClientState, hos
 		q.Set("space", r.grant.Grant.SpaceID)
 	}
 	wsHost := r.address
-	if p.IsSSHAddr(wsHost) {
+	if r.via != nil || p.IsSSHAddr(wsHost) {
 		wsHost = "ssh-peer.invalid"
 	} else if p.IsRelayAddr(wsHost) {
 		wsHost = "relay-peer.invalid"
@@ -1004,6 +1161,7 @@ func (c *Client) DirectRealtimeTarget(ctx context.Context, st p.ClientState, hos
 		URL:          wsURL,
 		TLSConfig:    tlsConfig(r.grant.Grant.Host.PublicKey),
 		DialContext:  c.dialFuncFor(r),
+		Proxy:        func(*http.Request) (*url.URL, error) { return nil, nil },
 		Grant:        r.token,
 		GrantExpires: r.grant.Grant.Expires,
 	}, nil
@@ -1011,8 +1169,8 @@ func (c *Client) DirectRealtimeTarget(ctx context.Context, st p.ClientState, hos
 
 func (c *Client) UnpairDirect(ctx context.Context, st p.ClientState, host string) error {
 	var ok bool
-	return c.withRoute(ctx, st, host, false, func(r route) error {
-		return c.direct(ctx, st, r, http.MethodPost, "/unpair", nil, &ok)
+	return c.withRoute(ctx, st, host, false, func(reqCtx context.Context, r route) error {
+		return c.direct(reqCtx, st, r, http.MethodPost, "/unpair", nil, &ok)
 	})
 }
 
@@ -1048,12 +1206,12 @@ func isStreamingPeerRequest(path string, headers http.Header) bool {
 func (c *Client) OpenPeer(ctx context.Context, st p.ClientState, host, method, path string, body []byte, headers http.Header) (*http.Response, error) {
 	streaming := isStreamingPeerRequest(path, headers)
 	var resp *http.Response
-	err := c.withRoute(ctx, st, host, method == http.MethodGet && !streaming, func(r route) error {
+	err := c.withRoute(ctx, st, host, method == http.MethodGet && !streaming, func(reqCtx context.Context, r route) error {
 		var tr *http.Transport
 		if !streaming {
 			tr = c.pooledTransport(r)
 		}
-		client, req, err := c.signedLANRequest(ctx, st, r, tr, method, path, body, 0)
+		client, req, err := c.signedLANRequest(reqCtx, st, r, tr, method, path, body, 0)
 		if err != nil {
 			return err
 		}
@@ -1087,7 +1245,7 @@ func (c *Client) signedLANRequest(ctx context.Context, st p.ClientState, r route
 	}
 	u.Scheme = "https"
 	u.Host = r.address
-	if p.IsSSHAddr(r.address) {
+	if r.via != nil || p.IsSSHAddr(r.address) {
 		u.Host = "ssh-peer.invalid"
 	} else if p.IsRelayAddr(r.address) {
 		u.Host = "relay-peer.invalid"

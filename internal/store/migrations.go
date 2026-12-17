@@ -15,7 +15,8 @@ import (
 // exists on databases upgraded before that column was added to v7.
 // Version 10 adds cloud account and expiry metadata to trusted controllers.
 // Version 11 persists outstanding recipients of multi-target event batches.
-const CurrentSchemaVersion = 11
+// Version 12 records SSH sharing consent per peer and personal account.
+const CurrentSchemaVersion = 12
 
 // OpenOptions customizes Store.OpenWithOptions behavior.
 type OpenOptions struct {
@@ -27,7 +28,7 @@ func storeMigrateOptions(dbPath string, onProgress func(sqlitedb.MigrationProgre
 		Label:        "Lever",
 		DBPath:       dbPath,
 		FreshVersion: CurrentSchemaVersion,
-		FreshName:    "init_v11",
+		FreshName:    "init_v12",
 		InitFresh:    initFreshStore,
 		Migrations: []sqlitedb.Migration{
 			{
@@ -60,6 +61,14 @@ func storeMigrateOptions(dbPath string, onProgress func(sqlitedb.MigrationProgre
 				Version: 11,
 				Name:    "automation_event_deliveries",
 				Up:      migrateAutomationEventDeliveries,
+			},
+			{
+				Version: 12,
+				Name:    "remote_ssh_shares",
+				Up: func(ctx context.Context, tx *sql.Tx) error {
+					_, err := tx.ExecContext(ctx, remoteSSHSharesDDL)
+					return err
+				},
 			},
 		},
 		OnProgress: onProgress,
@@ -119,7 +128,7 @@ func initFreshStore(ctx context.Context, tx *sql.Tx) error {
 	if _, err := tx.ExecContext(ctx, perfIndexesDDL); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, remoteCoreSchema); err != nil {
+	if _, err := tx.ExecContext(ctx, remoteCoreSchema+remoteSSHSharesDDL); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, remoteViewsDDL); err != nil {

@@ -34,6 +34,7 @@ import { Switch } from "@/components/ui/switch";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 
 export interface SSHPeerConfig {
+  shared?: boolean;
   nodeId: string;
   sshHost: string;
   remoteBin?: string;
@@ -56,6 +57,7 @@ export interface SSHProbeResult {
   remoteVersion?: string;
   localVersion?: string;
   needsDeploy: boolean;
+  supportsSharing?: boolean;
   systemdUser: boolean;
   detectedRuntimes?: string[];
   binaryAvailable: boolean;
@@ -94,6 +96,28 @@ const ACCESS_HINT: Record<SSHAccess, string> = {
   chat: "仅允许与该主机上已开放的 Agent 对话，不开放工作区文件。",
 };
 
+function SSHSharingSwitch({
+  checked,
+  disabled,
+  onChange,
+}: {
+  checked: boolean;
+  disabled: boolean;
+  onChange: (value: boolean) => void;
+}) {
+  return (
+    <label className="flex items-center justify-between gap-4">
+      <span className="flex flex-col gap-1">
+        <span className="text-[13px] font-medium">允许其他个人设备通过本机访问</span>
+        <span className="text-xs text-muted-foreground">
+          同一账号下可管理本机的可信设备也能管理此节点，包括文件和终端。本机需要保持在线。
+        </span>
+      </span>
+      <Switch checked={checked} disabled={disabled} onCheckedChange={onChange} />
+    </label>
+  );
+}
+
 export function SSHHostConnectDialog({
   open,
   onOpenChange,
@@ -107,12 +131,14 @@ export function SSHHostConnectDialog({
   const [sshHost, setSshHost] = useState("");
   const [name, setName] = useState("");
   const [access, setAccess] = useState<SSHAccess>("admin");
+  const [shared, setShared] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [remoteBin, setRemoteBin] = useState("");
   const [browseRootsText, setBrowseRootsText] = useState("");
   const [rebuildBinary, setRebuildBinary] = useState(false);
   const [installSystemd, setInstallSystemd] = useState(true);
   const [probe, setProbe] = useState<SSHProbeResult | null>(null);
+  const needsDeploy = probe?.needsDeploy || (shared && !probe?.supportsSharing);
   const [testing, setTesting] = useState(false);
   const [connecting, setConnecting] = useState(false);
   const [error, setError] = useState("");
@@ -123,6 +149,7 @@ export function SSHHostConnectDialog({
   const resetOnClose = (nextOpen: boolean) => {
     if (!nextOpen && !connecting) {
       setError("");
+      setShared(false);
     }
     if (!connecting) {
       onOpenChange(nextOpen);
@@ -164,6 +191,7 @@ export function SSHHostConnectDialog({
           name: name.trim() || undefined,
           remoteBin: remoteBin.trim() || undefined,
           access,
+          shared: shared && access === "admin",
           rebuildBinary,
           installSystemd,
           browseRoots: browseRoots.length > 0 ? browseRoots : undefined,
@@ -180,6 +208,7 @@ export function SSHHostConnectDialog({
           ? `已部署并连接 ${res.name}`
           : `已连接 SSH 主机 ${res.name}`,
       );
+      setShared(false);
       setSshHost("");
       setName("");
       setProbe(null);
@@ -276,8 +305,12 @@ export function SSHHostConnectDialog({
                 <span>
                   后台保活：{probe.systemdUser ? "systemd --user" : "后台常驻进程"}
                 </span>
-                {probe.needsDeploy && probe.binaryAvailable && (
-                  <span>将自动上传匹配版本</span>
+                {needsDeploy && probe.binaryAvailable && (
+                  <span>
+                    {probe.installed
+                      ? "将升级并重启节点，有任务运行时会暂停升级"
+                      : "将自动上传匹配版本"}
+                  </span>
                 )}
               </div>
               {probe.detectedRuntimes && probe.detectedRuntimes.length > 0 && (
@@ -296,7 +329,7 @@ export function SSHHostConnectDialog({
                   ))}
                 </div>
               )}
-              {probe.needsDeploy && !probe.binaryAvailable && (
+              {needsDeploy && !probe.binaryAvailable && (
                 <p className="rounded-md bg-destructive/10 px-2.5 py-1.5 text-[11.5px] text-destructive">
                   {probe.binaryUnavailable ||
                     `未找到 ${probe.os}/${probe.arch} 对应的 Lever 二进制文件`}
@@ -330,6 +363,7 @@ export function SSHHostConnectDialog({
               value={access}
               onValueChange={(v) => {
                 if (v === "admin" || v === "workspace" || v === "chat") {
+                  if (v !== "admin") setShared(false);
                   setAccess(v);
                 }
               }}
@@ -352,6 +386,10 @@ export function SSHHostConnectDialog({
               {ACCESS_HINT[access]}
             </p>
           </div>
+
+          {access === "admin" && (
+            <SSHSharingSwitch checked={shared} disabled={busy} onChange={setShared} />
+          )}
 
           <div className="border-t border-border pt-2">
             <button
@@ -381,7 +419,10 @@ export function SSHHostConnectDialog({
                     className="font-mono text-xs"
                     value={remoteBin}
                     disabled={busy}
-                    onChange={(e) => setRemoteBin(e.target.value)}
+                    onChange={(e) => {
+                      setRemoteBin(e.target.value);
+                      setProbe(null);
+                    }}
                   />
                 </div>
                 <div className="flex flex-col gap-1">
@@ -469,7 +510,7 @@ export function SSHHostConnectDialog({
             disabled={
               !trimmedHost ||
               busy ||
-              (probe !== null && probe.needsDeploy && !probe.binaryAvailable)
+              (probe !== null && needsDeploy && !probe.binaryAvailable)
             }
             onClick={() => void handleConnect()}
           >
@@ -478,7 +519,11 @@ export function SSHHostConnectDialog({
             ) : (
               <Server data-icon="inline-start" />
             )}
-            {probe && !probe.needsDeploy ? "直接连接" : "一键部署并连接"}
+            {probe?.installed
+              ? needsDeploy || rebuildBinary
+                ? "升级并连接"
+                : "直接连接"
+              : "一键部署并连接"}
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -487,6 +532,7 @@ export function SSHHostConnectDialog({
 }
 
 export function SSHDeviceControls({
+  shared,
   nodeId,
   sshHost,
   remoteOs,
@@ -498,6 +544,7 @@ export function SSHDeviceControls({
   canAdmin,
   onUpdated,
 }: {
+  shared: boolean;
   nodeId: string;
   sshHost?: string;
   remoteOs?: string;
@@ -510,6 +557,7 @@ export function SSHDeviceControls({
   onUpdated: () => void;
 }) {
   const qc = useQueryClient();
+  const [sharing, setSharing] = useState(false);
   const [reconnecting, setReconnecting] = useState(false);
   const [deploying, setDeploying] = useState(false);
   const [ticketLoading, setTicketLoading] = useState(false);
@@ -526,6 +574,18 @@ export function SSHDeviceControls({
       qc.invalidateQueries({ queryKey: ["nodes"] }),
     ]);
     onUpdated();
+  };
+
+  const handleSharing = async (enabled: boolean) => {
+    setSharing(true);
+    try {
+      await localApi("/remote", { action: "ssh_share", id: nodeId, enabled });
+      await refreshAll();
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : String(e));
+    } finally {
+      setSharing(false);
+    }
   };
 
   const handleReconnect = async () => {
@@ -639,6 +699,13 @@ export function SSHDeviceControls({
             </div>
           )}
         </div>
+        {(canAdmin || shared) && (
+          <SSHSharingSwitch
+            checked={shared}
+            disabled={sharing || deploying || (!shared && !online)}
+            onChange={(value) => void handleSharing(value)}
+          />
+        )}
         {lastError && (
           <p className="rounded-md bg-destructive/10 px-2.5 py-1.5 text-[11.5px] text-destructive">
             {lastError}

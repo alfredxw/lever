@@ -398,7 +398,12 @@ func (h *Host) authenticateLANRealtimeTokenForScope(ctx context.Context, expecte
 	if !h.consumeLANNonce(tok.Nonce, now.Unix()) {
 		return "", errors.New("replayed LAN nonce")
 	}
-	if g.Expires <= now.Unix() {
+	_, via := ctx.Value(ingressKey{}).(sshIngressIdentity)
+	if via || g.Via != "" {
+		if _, ok := authorizedIngress(ctx, g); !ok || g.UserID != m.UserID {
+			return "", errors.New("invalid SSH gateway")
+		}
+	} else if g.Expires <= now.Unix() {
 		var trusted bool
 		if err := h.App.Store.ReadDB().QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM remote_trusted_controllers WHERE hub=? AND space=? AND controller=? AND pub=? AND (expires_at=0 OR expires_at>?))", g.HubID, g.SpaceID, g.Controller.ID, g.Controller.PublicKey, now.Unix()).Scan(&trusted); err != nil || !trusted || m.UserID != g.UserID {
 			return "", errors.New("expired LAN grant")

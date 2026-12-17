@@ -8,6 +8,8 @@ import (
 )
 
 type ClientState struct {
+	// Via is an in-memory route, never an independently paired or saved peer.
+	Via            *ClientState       `json:"-"`
 	DirectGrant    string             `json:"directGrant,omitempty"`
 	Origin         string             `json:"origin,omitempty"`
 	Direct         bool               `json:"direct,omitempty"`

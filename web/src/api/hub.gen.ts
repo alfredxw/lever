@@ -150,7 +150,7 @@ export interface Device extends Identity {
   accessMode?: string; // "cloud" | "standalone_relay" | "lan_only" | "ssh"
   cloudManaged?: boolean;
   lastRoute?: string;
-  disconnectStage?: string; // "local_offline" | "cloud_auth_expired" | "cloud_unreachable" | "relay_unreachable" | "host_offline" | "lan_unreachable" | "ssh_unreachable" | "revoked" | "denied"
+  disconnectStage?: string; // "local_offline" | "cloud_auth_expired" | "cloud_unreachable" | "relay_unreachable" | "relay_timeout" | "host_offline" | "lan_unreachable" | "ssh_unreachable" | "revoked" | "denied"
   disconnectReason?: string;
 }
 /**
@@ -353,6 +353,7 @@ export interface Record {
   unreadSequence?: number /* int64 */;
   readSequence?: number /* int64 */;
   clearedSequence?: number /* int64 */;
+  clearedAt?: number /* int64 */;
   pinnedAt?: number /* int64 */;
   preview?: string;
   messageAt?: string;

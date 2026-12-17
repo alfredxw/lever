@@ -515,6 +515,7 @@ func TestDirectLANCentrifugeRealtimeTokenAuth(t *testing.T) {
 	client := cgo.NewJsonClient(target.URL, cgo.Config{
 		TLSConfig:         target.TLSConfig,
 		NetDialContext:    target.DialContext,
+		Proxy:             target.Proxy,
 		MinReconnectDelay: 50 * time.Millisecond,
 		MaxReconnectDelay: 200 * time.Millisecond,
 		GetToken: func(_ cgo.ConnectionTokenEvent) (string, error) {
@@ -683,6 +684,7 @@ func TestLANRealtimeEnforcesScopeSanitizationAndInvalidation(t *testing.T) {
 	client := cgo.NewJsonClient(target.URL, cgo.Config{
 		TLSConfig:         target.TLSConfig,
 		NetDialContext:    target.DialContext,
+		Proxy:             target.Proxy,
 		MinReconnectDelay: 50 * time.Millisecond,
 		MaxReconnectDelay: 150 * time.Millisecond,
 		GetToken: func(_ cgo.ConnectionTokenEvent) (string, error) {

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"lever/internal/app"
+	"lever/internal/model"
 	p "lever/internal/remoteproto"
 	"lever/internal/store"
 	"lever/internal/tunnelmux"
@@ -109,6 +110,12 @@ func TestSSHTunnelEndToEnd(t *testing.T) {
 		t.Fatalf("ReadPeerAddr: rec=%+v err=%v (listen=%s)", peerRec, err, listenAddr)
 	}
 
+	if _, err := remoteApp.Store.DB.ExecContext(ctx, "INSERT INTO agents(id,data) VALUES('ssh-agent',?)", store.JSON(model.Agent{ID: "ssh-agent", Name: "Devbox Agent"})); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := remoteApp.Store.DB.ExecContext(ctx, "INSERT INTO chats(id,agent_id,data) VALUES('ssh-chat','ssh-agent',?)", store.JSON(model.Chat{ID: "ssh-chat", AgentID: "ssh-agent", Title: "Devbox Chat"})); err != nil {
+		t.Fatal(err)
+	}
 	// Run bootstrap on remote host (admin + expose-all + browse-root + ticket).
 	expose := true
 	rawBoot, err := remoteHost.Manage(ctx, Management{
@@ -311,5 +318,71 @@ func TestSSHTunnelEndToEnd(t *testing.T) {
 	if len(listed) != 1 || listed[0].SSHHost != "devbox-test" {
 		t.Fatalf("unexpected ssh_list: %+v", listed)
 	}
-	_ = store.JSON(listed)
+	if listed[0].Shared {
+		t.Fatal("unexpected default SSH sharing")
+	}
+	t.Run("gateway", func(t *testing.T) { testSSHGateway(t, localHost, remoteHost) })
+}
+
+func TestSSHProbeCompatibility(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell")
+	}
+	dir := t.TempDir()
+	write := func(name, script string) string {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte("#!/bin/sh\n"+script), 0700); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	write("ssh", `for cmd do :; done
+exec sh -c "$cmd"`)
+	write("systemctl", "exit 1")
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	bin := write("lever", `case "$*" in
+ "remote bootstrap --help")
+   printf '  -access string\n  -expose-all\n  -ticket\n  -browse-root value\n'
+   if [ "$MODE" != old ]; then echo '  -add-default-roots'; fi ;;
+ "serve --help") if [ "$MODE" != missing ]; then echo '  -stdio'; fi ;;
+ "--print-ssh-service "*) printf '\n%s\n' "$TEST_DIR" ;;
+ "--data-dir "*) echo true ;;
+ "version --json") if [ "$MODE" = sharing ]; then echo '{"sshIngress":"ssh_ingress_v1"}'; fi ;;
+ "version --short") touch "$0.called"; echo "$FAKE_VERSION" ;;
+ *) exit 2 ;;
+esac`)
+	h := &Host{App: &app.App{Version: "1", Store: &store.Store{Dir: dir}}}
+	for _, tc := range []struct {
+		mode, version string
+		deploy        bool
+	}{
+		{"old", "1", true}, {"missing", "1", true}, {"current", "", true}, {"current", "2", true}, {"current", "1", false},
+	} {
+		t.Setenv("MODE", tc.mode)
+		t.Setenv("FAKE_VERSION", tc.version)
+		p, err := h.ProbeSSH(t.Context(), "devbox", bin)
+		if err != nil || !p.Installed || p.NeedsDeploy != tc.deploy {
+			t.Fatalf("%+v: %+v, %v", tc, p, err)
+		}
+		if _, err := os.Stat(bin + ".called"); tc.mode != "current" && !os.IsNotExist(err) {
+			t.Fatal("version called on incompatible node")
+		}
+	}
+	t.Setenv("MODE", "sharing")
+	if probe, err := h.ProbeSSH(t.Context(), "devbox", bin); err != nil || !probe.SupportsSharing {
+		t.Fatalf("sharing probe: %+v %v", probe, err)
+	}
+	t.Setenv("MODE", "current")
+	t.Setenv("TEST_DIR", dir)
+	target := write("original", "exit 1")
+	if _, err := deployBinarySSH(t.Context(), "devbox", target, bin, true, true); err == nil || !strings.Contains(err.Error(), "不支持共享") {
+		t.Fatalf("incompatible sharing deployment: %v", err)
+	}
+	_, err := deployBinarySSH(t.Context(), "devbox", target, bin, true, false)
+	if err == nil || !strings.Contains(err.Error(), "任务") {
+		t.Fatalf("busy deployment: %v", err)
+	}
+	if got, err := os.ReadFile(target); err != nil || string(got) != "#!/bin/sh\nexit 1" {
+		t.Fatal("replaced busy node")
+	}
 }

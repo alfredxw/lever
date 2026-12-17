@@ -51,6 +51,7 @@ func RelayHostFromAddr(addr string) string {
 }
 
 type Grant struct {
+	Via        string   `json:"via,omitempty"`
 	Draining   bool     `json:"draining,omitempty"`
 	HubID      string   `json:"hubId"`
 	SpaceID    string   `json:"spaceId"`
@@ -66,8 +67,12 @@ type SignedGrant struct {
 }
 
 func (g Grant) canonical() []byte {
+	domain := "lever-lan-v2"
+	if g.Via != "" {
+		domain = "lever-ssh-via-v1:" + base64.RawURLEncoding.EncodeToString([]byte(g.Via))
+	}
 	return []byte(strings.Join([]string{
-		"lever-lan-v2",
+		domain,
 		g.HubID,
 		g.SpaceID,
 		g.UserID,
@@ -577,4 +582,11 @@ func PairDirect(ctx context.Context, params DirectPairParams, in PairInput, key 
 		Key:          key,
 	}
 	return state, receipt, nil
+}
+
+type SSHShare struct {
+	NodeID   string `json:"nodeId"`
+	Name     string `json:"name"`
+	Platform string `json:"platform"`
+	Grant    string `json:"grant"`
 }

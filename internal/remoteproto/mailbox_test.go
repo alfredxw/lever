@@ -12,6 +12,8 @@ func TestMailboxAllowsUnifiedIssueSingleAndBatch(t *testing.T) {
 		{"DELETE", "/tasks/issues/task-123"},
 		{"POST", "/tasks/issues/batch"},
 		{"POST", "/tasks/issues/task-123/remind-snooze"},
+		{"POST", "/tasks/automation-runs/batch"},
+		{"PATCH", "/tasks/automation-runs/run-123"},
 	}
 	for _, tc := range allowed {
 		if !MailboxAllows(tc.method, tc.path) {

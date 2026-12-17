@@ -1,8 +1,10 @@
 package multinode
 
 import (
+	"context"
 	"errors"
 	"net/http"
+	"net/url"
 	"testing"
 
 	"lever/internal/cloudclient"
@@ -73,5 +75,22 @@ func TestClassifyDisconnectStages(t *testing.T) {
 				t.Fatalf("classifyDisconnect(%v, %q) = %q, want %q", tc.err, tc.mode, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestRelayDisconnectDiagnostic(t *testing.T) {
+	for _, tc := range []struct {
+		cause         error
+		stage, reason string
+	}{
+		{context.DeadlineExceeded, DisconnectRelayTimeout, ""},
+		{errors.New("EOF"), DisconnectRelayUnreachable, "EOF"},
+		{&p.TransportError{Stage: DisconnectCloudUnreachable, Message: "ticket timeout", Err: context.DeadlineExceeded}, DisconnectCloudUnreachable, "ticket timeout"},
+	} {
+		err := &url.Error{Op: "Get", URL: "https://relay-peer.invalid/host", Err: tc.cause}
+		stage, reason := classifyDisconnect(err, AccessModeCloud)
+		if stage != tc.stage || reason != tc.reason {
+			t.Errorf("got %q %q, want %q %q", stage, reason, tc.stage, tc.reason)
+		}
 	}
 }

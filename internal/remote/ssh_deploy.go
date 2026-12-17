@@ -35,6 +35,7 @@ type SSHProbeResult struct {
 	Installed         bool     `json:"installed"`
 	RemoteVersion     string   `json:"remoteVersion,omitempty"`
 	LocalVersion      string   `json:"localVersion,omitempty"`
+	SupportsSharing   bool     `json:"supportsSharing"`
 	NeedsDeploy       bool     `json:"needsDeploy"`
 	SystemdUser       bool     `json:"systemdUser"`
 	DetectedRuntimes  []string `json:"detectedRuntimes,omitempty"`
@@ -45,6 +46,7 @@ type SSHProbeResult struct {
 
 // SSHAddConfig configures probing, deploying, bootstrapping, and pairing an SSH node.
 type SSHAddConfig struct {
+	Shared         bool          `json:"shared,omitempty"`
 	SSHHost        string        `json:"sshHost"`
 	Name           string        `json:"name,omitempty"`
 	RemoteBin      string        `json:"remoteBin,omitempty"`
@@ -92,6 +94,21 @@ func normalizeTargetArch(raw string) string {
 	}
 }
 
+// Older CLIs treat an unknown command like "version" as a request to start
+// a host. Check the side-effect-free command help before invoking version.
+const sshCapabilityCheck = `
+supports_ssh() {
+  help="$("$1" remote bootstrap --help 2>&1 || true)"
+  for opt in access expose-all add-default-roots ticket browse-root; do
+    printf '%s\n' "$help" | grep -Eq "^[[:space:]]+-$opt([[:space:]]|$)" || return 1
+  done
+  "$1" serve --help 2>&1 | grep -Eq '^[[:space:]]+-stdio([[:space:]]|$)'
+}
+supports_sharing() {
+  "$1" version --json 2>/dev/null | grep -q '"sshIngress":"` + p.FeatureSSHIngress + `"'
+}
+`
+
 // ProbeSSH checks SSH connectivity, remote OS/Arch, installed lever binary,
 // systemd user service availability, and detected local agent CLIs.
 func (h *Host) ProbeSSH(ctx context.Context, sshHost, remoteBin string) (SSHProbeResult, error) {
@@ -105,7 +122,7 @@ func (h *Host) ProbeSSH(ctx context.Context, sshHost, remoteBin string) (SSHProb
 	bin := effectiveRemoteBin(remoteBin)
 	quotedBin := shellQuoteRemotePath(bin)
 
-	script := fmt.Sprintf(`
+	script := sshCapabilityCheck + fmt.Sprintf(`
 set -e
 printf 'OS=%%s\n' "$(uname -s 2>/dev/null || echo unknown)"
 printf 'ARCH=%%s\n' "$(uname -m 2>/dev/null || echo unknown)"
@@ -119,7 +136,11 @@ fi
 BIN=%s
 if [ -x "$BIN" ]; then
   printf 'INSTALLED=1\n'
-  VER="$("$BIN" version --short 2>/dev/null || "$BIN" --version 2>/dev/null || true)"
+  VER=""
+  if supports_ssh "$BIN"; then
+    if supports_sharing "$BIN"; then echo SHARING=1; fi
+    VER="$("$BIN" version --short 2>/dev/null || true)"
+  fi
   printf 'VER=%%s\n' "$(printf '%%s' "$VER" | head -n 1)"
 else
   printf 'INSTALLED=0\n'
@@ -167,6 +188,8 @@ printf 'RUNTIMES=%%s\n' "$RUNTIMES"
 			out.SystemdUser = v == "1"
 		case "INSTALLED":
 			out.Installed = v == "1"
+		case "SHARING":
+			out.SupportsSharing = v == "1"
 		case "VER":
 			out.RemoteVersion = v
 		case "RUNTIMES":
@@ -181,7 +204,7 @@ printf 'RUNTIMES=%%s\n' "$RUNTIMES"
 	if out.Arch != "amd64" && out.Arch != "arm64" {
 		return out, fmt.Errorf("暂不支持目标架构 %q（目前支持 amd64 和 arm64）", out.Arch)
 	}
-	out.NeedsDeploy = !out.Installed || (out.LocalVersion != "" && out.RemoteVersion != "" && out.RemoteVersion != out.LocalVersion)
+	out.NeedsDeploy = !out.Installed || out.RemoteVersion == "" || (out.LocalVersion != "" && out.RemoteVersion != out.LocalVersion)
 
 	if src, err := h.checkBinarySource(out.OS, out.Arch, ""); err == nil {
 		out.BinaryAvailable = true
@@ -336,7 +359,7 @@ func (h *Host) resolveNodeBinary(ctx context.Context, targetOS, targetArch, expl
 // deployBinarySSH streams a gzip-compressed binary over SSH, runs `version`
 // self-check before swapping atomically (backing up `.prev`), and optionally
 // installs/restarts the systemd user service (or stops an older detached daemon).
-func deployBinarySSH(ctx context.Context, sshHost, remoteBin, localBinPath string, installSystemd bool) (string, error) {
+func deployBinarySSH(ctx context.Context, sshHost, remoteBin, localBinPath string, installSystemd, requireSharing bool) (string, error) {
 	if err := validateSSHHost(sshHost); err != nil {
 		return "", err
 	}
@@ -355,7 +378,7 @@ func deployBinarySSH(ctx context.Context, sshHost, remoteBin, localBinPath strin
 		systemdFlag = "1"
 	}
 
-	script := fmt.Sprintf(`
+	script := sshCapabilityCheck + fmt.Sprintf(`
 set -e
 BIN=%s
 DIR="$(dirname "$BIN")"
@@ -364,18 +387,74 @@ TMP="$BIN.new.$$"
 trap 'rm -f "$TMP"' EXIT
 gzip -dc > "$TMP"
 chmod 0755 "$TMP"
+if ! supports_ssh "$TMP"; then
+  echo "待上传的节点程序不支持 SSH 配对，请重新编译后重试" >&2
+  exit 1
+fi
+if [ "%t" = true ] && ! supports_sharing "$TMP"; then
+  echo "待上传的节点程序不支持共享，请重新编译后重试" >&2
+  exit 1
+fi
 NEW_VER="$("$TMP" version --short 2>/dev/null || true)"
 if [ -z "$NEW_VER" ]; then
   echo "self-check failed: remote binary did not return version" >&2
   exit 1
 fi
+SERVICE="$("$TMP" --print-ssh-service "$BIN" 2>&1)" || {
+  echo "无法识别远端服务，请检查服务配置或重新编译节点程序：$SERVICE" >&2
+  exit 1
+}
+UNIT="$(printf '%%s\n' "$SERVICE" | sed -n '1p')"
+DATA_DIR="$(printf '%%s\n' "$SERVICE" | sed -n '2p')"
+[ -n "$DATA_DIR" ] || exit 1
+BUSY="$("$TMP" --data-dir "$DATA_DIR" --print-restart-busy)"
+if [ "$BUSY" != false ]; then
+  echo "远端仍有任务在运行或等待处理，已保留原服务，请在任务结束后重试" >&2
+  exit 1
+fi
+if [ -z "$UNIT" ] && command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
+  for name in lever-node.service lever-node-user.service; do
+    state="$(systemctl --user show -p LoadState --value "$name")"
+    if [ "$state" != not-found ]; then
+      echo "已有 $name，但无法确认它的数据目录。请先检查服务状态，再重试升级" >&2
+      exit 1
+    fi
+  done
+fi
 if [ -f "$BIN" ]; then
-  cp -f "$BIN" "$BIN.prev" || true
+  cp -f "$BIN" "$BIN.prev"
+fi
+# A stale peer.addr can refer to a recycled PID. Only stop a verified
+# detached node, and do so before switching the executable.
+if [ -z "$UNIT" ] && [ -f "$DATA_DIR/peer.addr" ]; then
+  OLD_PID="$(sed -n 's/.*"pid":\([0-9][0-9]*\).*/\1/p' "$DATA_DIR/peer.addr" | head -n 1)"
+  if [ -n "$OLD_PID" ] && [ "$OLD_PID" -gt 1 ] && kill -0 "$OLD_PID" 2>/dev/null; then
+    EXE="/proc/$OLD_PID/exe"
+    if [ "$(uname -s)" = Darwin ]; then
+      EXE="$(ps -p "$OLD_PID" -o comm=)"
+    fi
+    if ! [ "$EXE" -ef "$BIN" ] || ! ps -ww -p "$OLD_PID" -o args= | grep -q ' serve '; then
+      echo "无法确认已有节点进程，已取消升级" >&2
+      exit 1
+    fi
+    kill "$OLD_PID"
+    n=0
+    while kill -0 "$OLD_PID" 2>/dev/null; do
+      n=$((n+1))
+      if [ "$n" -ge 60 ]; then
+        echo "等待原节点退出超时，已取消升级" >&2
+        exit 1
+      fi
+      sleep 0.25
+    done
+  fi
 fi
 mv -f "$TMP" "$BIN"
 trap - EXIT
-DATA_DIR="$("$BIN" --print-data-dir 2>/dev/null || printf '%%s' "$HOME/.config/Lever")"
-if [ %s = "1" ] && command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
+if [ -n "$UNIT" ]; then
+  systemctl --user restart "$UNIT"
+elif [ %s = "1" ] && command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
+  UNIT=lever-node-user.service
   UNIT_DIR="$HOME/.config/systemd/user"
   mkdir -p "$UNIT_DIR"
   cat > "$UNIT_DIR/lever-node-user.service" <<EOF
@@ -395,23 +474,30 @@ NoNewPrivileges=true
 WantedBy=default.target
 EOF
   systemctl --user daemon-reload
-  systemctl --user enable --now lever-node-user.service >/dev/null 2>&1 || true
-  systemctl --user restart lever-node-user.service >/dev/null 2>&1 || true
+  systemctl --user enable "$UNIT" >/dev/null
+  systemctl --user restart "$UNIT"
   if command -v loginctl >/dev/null 2>&1; then
     loginctl enable-linger "$USER" >/dev/null 2>&1 || true
   fi
-else
-  # Stop an older resident daemon if present so the upgraded binary starts cleanly.
-  if [ -f "$DATA_DIR/peer.addr" ]; then
-    OLD_PID="$(sed -n 's/.*"pid":\([0-9][0-9]*\).*/\1/p' "$DATA_DIR/peer.addr" | head -n 1)"
-    if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null; then
-      kill "$OLD_PID" 2>/dev/null || true
-      sleep 0.5
+fi
+if [ -n "$UNIT" ]; then
+  ready=0
+  for i in $(seq 1 60); do
+    PID="$(systemctl --user show -p MainPID --value "$UNIT")"
+    if [ "$PID" -gt 0 ] && [ "/proc/$PID/exe" -ef "$BIN" ] &&
+       grep -q "\"pid\":$PID," "$DATA_DIR/peer.addr" 2>/dev/null; then
+      ready=1
+      break
     fi
+    sleep 0.25
+  done
+  if [ "$ready" = 0 ]; then
+    echo "远端节点未就绪，请检查 $UNIT 的启动日志" >&2
+    exit 1
   fi
 fi
 printf 'DEPLOYED_VERSION=%%s\n' "$NEW_VER"
-`, quotedBin, systemdFlag)
+`, quotedBin, requireSharing, systemdFlag)
 
 	pr, pw := io.Pipe()
 	go func() {
@@ -447,16 +533,17 @@ printf 'DEPLOYED_VERSION=%%s\n' "$NEW_VER"
 			return strings.TrimSpace(v), nil
 		}
 	}
-	return "", nil
+	return "", errors.New("未收到远端节点部署结果")
 }
 
 type remoteBootstrapOutput struct {
-	NodeID      string          `json:"nodeId"`
-	HostName    string          `json:"hostName"`
-	Version     string          `json:"version"`
-	Access      p.AccessLevel   `json:"access"`
-	BrowseRoots []string        `json:"browseRoots"`
-	Ticket      LANTicketResult `json:"ticket"`
+	SupportsSharing bool            `json:"supportsSharing"`
+	NodeID          string          `json:"nodeId"`
+	HostName        string          `json:"hostName"`
+	Version         string          `json:"version"`
+	Access          p.AccessLevel   `json:"access"`
+	BrowseRoots     []string        `json:"browseRoots"`
+	Ticket          LANTicketResult `json:"ticket"`
 }
 
 func runRemoteBootstrapSSH(ctx context.Context, sshHost, remoteBin string, access p.AccessLevel, browseRoots []string) (remoteBootstrapOutput, error) {
@@ -523,6 +610,10 @@ func (h *Host) AddSSHHost(ctx context.Context, in SSHAddConfig) (SSHAddResult, e
 		return res, errors.New("access must be chat, workspace or admin")
 	}
 
+	account := h.sharingAccount(ctx)
+	if in.Shared && (account == "" || in.Access != p.AccessAdmin) {
+		return res, errSSHSharing
+	}
 	probe, err := h.ProbeSSH(ctx, in.SSHHost, in.RemoteBin)
 	if err != nil {
 		return res, err
@@ -534,7 +625,8 @@ func (h *Host) AddSSHHost(ctx context.Context, in SSHAddConfig) (SSHAddResult, e
 	res.RemoteArch = probe.Arch
 	res.RemoteVersion = probe.RemoteVersion
 
-	shouldDeploy := probe.NeedsDeploy || in.RebuildBinary || in.BinaryPath != ""
+	needsSharingUpgrade := in.Shared && !probe.SupportsSharing
+	shouldDeploy := probe.NeedsDeploy || needsSharingUpgrade || in.RebuildBinary || in.BinaryPath != ""
 	if in.Deploy != nil {
 		shouldDeploy = *in.Deploy
 	}
@@ -547,7 +639,7 @@ func (h *Host) AddSSHHost(ctx context.Context, in SSHAddConfig) (SSHAddResult, e
 		if in.InstallSystemd != nil {
 			installSystemd = *in.InstallSystemd
 		}
-		ver, err := deployBinarySSH(ctx, in.SSHHost, in.RemoteBin, localBin, installSystemd)
+		ver, err := deployBinarySSH(ctx, in.SSHHost, in.RemoteBin, localBin, installSystemd, in.Shared)
 		if err != nil {
 			return res, err
 		}
@@ -555,13 +647,16 @@ func (h *Host) AddSSHHost(ctx context.Context, in SSHAddConfig) (SSHAddResult, e
 		if ver != "" {
 			res.RemoteVersion = ver
 		}
-	} else if !probe.Installed {
-		return res, errors.New("远端主机未安装 Lever，请开启自动部署后重试")
+	} else if needsSharingUpgrade || !probe.Installed || probe.RemoteVersion == "" {
+		return res, errors.New("远端缺少兼容的 Lever 节点程序，请开启自动部署后重试")
 	}
 
 	boot, err := runRemoteBootstrapSSH(ctx, in.SSHHost, in.RemoteBin, in.Access, in.BrowseRoots)
 	if err != nil {
 		return res, err
+	}
+	if in.Shared && !boot.SupportsSharing {
+		return res, errors.New("远端运行中的节点程序不支持共享，请更新节点后重试")
 	}
 	if boot.NodeID == h.App.Store.DeviceID {
 		return res, errors.New("不能将本机与自身配对")
@@ -656,7 +751,10 @@ func (h *Host) AddSSHHost(ctx context.Context, in SSHAddConfig) (SSHAddResult, e
 				remote_version=excluded.remote_version,
 				last_error=''`,
 			sshCfg.NodeID, sshCfg.SSHHost, sshCfg.RemoteBin, sshCfg.RemoteOS, sshCfg.RemoteArch, sshCfg.RemoteVersion)
-		return err
+		if err != nil {
+			return err
+		}
+		return saveSSHSharing(tx, sshCfg.NodeID, account, in.Shared)
 	})
 	if err != nil {
 		return res, err
@@ -694,7 +792,7 @@ func (h *Host) RedeploySSHHost(ctx context.Context, nodeID string, rebuild bool,
 	if err != nil {
 		return cfg, err
 	}
-	ver, err := deployBinarySSH(ctx, cfg.SSHHost, cfg.RemoteBin, localBin, probe.SystemdUser)
+	ver, err := deployBinarySSH(ctx, cfg.SSHHost, cfg.RemoteBin, localBin, probe.SystemdUser, probe.SupportsSharing)
 	if err != nil {
 		return cfg, err
 	}
@@ -713,8 +811,12 @@ func (h *Host) RedeploySSHHost(ctx context.Context, nodeID string, rebuild bool,
 }
 
 func (h *Host) sshPeerConfigs(ctx context.Context) ([]SSHPeerConfig, error) {
+	return h.sshPeerConfigsForAccount(ctx, h.sharingAccount(ctx))
+}
+func (h *Host) sshPeerConfigsForAccount(ctx context.Context, account string) ([]SSHPeerConfig, error) {
 	return store.List[SSHPeerConfig](ctx, h.App.Store.DB, `SELECT json_object(
 		'nodeId', s.node_id,
+		'shared', json(CASE WHEN EXISTS(SELECT 1 FROM remote_ssh_shares sh WHERE sh.node_id=s.node_id AND sh.account_id=?) THEN 'true' ELSE 'false' END),
 		'sshHost', s.ssh_host,
 		'remoteBin', s.remote_bin,
 		'remoteOs', s.remote_os,
@@ -723,7 +825,7 @@ func (h *Host) sshPeerConfigs(ctx context.Context) ([]SSHPeerConfig, error) {
 		'lastError', s.last_error,
 		'name', p.name,
 		'platform', p.platform
-	) FROM remote_ssh_peers s JOIN remote_peers p ON p.node_id=s.node_id ORDER BY p.name, s.node_id`)
+	) FROM remote_ssh_peers s JOIN remote_peers p ON p.node_id=s.node_id ORDER BY p.name, s.node_id`, account)
 }
 
 func (h *Host) recordSSHPeerError(nodeID, message string) {

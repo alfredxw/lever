@@ -377,15 +377,16 @@ func TestPeerClearedStarredAndPersonalScopeMarks(t *testing.T) {
 	callPeer(t, h, actor, http.MethodPost, "/peer/v1/sessions/cleared", map[string]any{
 		"items": []model.ClearMark{{SessionID: "sess-clear", Sequence: 10}},
 	}, http.StatusOK)
-	var clearedSeq int64
-	if err := a.Store.DB.QueryRow("SELECT coalesce(json_extract(activity,'$.clearedSequence'),0) FROM sessions WHERE id='sess-clear'").Scan(&clearedSeq); err != nil || clearedSeq != 10 {
-		t.Fatalf("expected clearedSequence=10 after peer clear, got %d (%v)", clearedSeq, err)
+	const clearState = "SELECT coalesce(json_extract(activity,'$.clearedSequence'),0), coalesce(json_extract(activity,'$.clearedAt'),0) FROM sessions WHERE id='sess-clear'"
+	var clearedSeq, clearedAt int64
+	if err := a.Store.DB.QueryRow(clearState).Scan(&clearedSeq, &clearedAt); err != nil || clearedSeq != 10 || clearedAt <= 0 {
+		t.Fatalf("after clear: sequence=%d clearedAt=%d (%v)", clearedSeq, clearedAt, err)
 	}
 	callPeer(t, h, actor, http.MethodPost, "/peer/v1/sessions/cleared", map[string]any{
 		"items": []model.ClearMark{{SessionID: "sess-clear", Sequence: 0}},
 	}, http.StatusOK)
-	if err := a.Store.DB.QueryRow("SELECT coalesce(json_extract(activity,'$.clearedSequence'),0) FROM sessions WHERE id='sess-clear'").Scan(&clearedSeq); err != nil || clearedSeq != 0 {
-		t.Fatalf("expected clearedSequence=0 after peer restore, got %d (%v)", clearedSeq, err)
+	if err := a.Store.DB.QueryRow(clearState).Scan(&clearedSeq, &clearedAt); err != nil || clearedSeq != 0 || clearedAt != 0 {
+		t.Fatalf("after restore: sequence=%d clearedAt=%d (%v)", clearedSeq, clearedAt, err)
 	}
 	callPeer(t, h, actor, http.MethodPost, "/peer/v1/sessions/cleared", map[string]any{
 		"items": []model.ClearMark{{SessionID: "sess-hidden", Sequence: 10}},

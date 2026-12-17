@@ -28,12 +28,14 @@ import (
 
 	"lever/internal/analytics"
 	"lever/internal/bonjour"
+	"lever/internal/device"
 	"lever/internal/model"
 	p "lever/internal/remoteproto"
 )
 
 type lanServer struct {
 	ln                net.Listener
+	unregisterPort    func()
 	http              *http.Server
 	mdns              io.Closer
 	addr              string
@@ -60,6 +62,9 @@ func (l *lanServer) close() {
 	}
 	if l.ln != nil {
 		_ = l.ln.Close()
+	}
+	if l.unregisterPort != nil {
+		l.unregisterPort()
 	}
 	l.http.Close()
 }
@@ -258,6 +263,7 @@ func (h *Host) listenLAN() (*lanServer, error) {
 	if err != nil {
 		return nil, err
 	}
+	unregisterPort := device.RegisterInternalAddr(l.Addr())
 	ips := collectLANIPs()
 	actual := l.Addr().(*net.TCPAddr)
 	addr := h.advertiseAddr
@@ -265,6 +271,7 @@ func (h *Host) listenLAN() (*lanServer, error) {
 		ip := actual.IP
 		if ip.IsUnspecified() {
 			if len(ips) == 0 {
+				unregisterPort()
 				l.Close()
 				return nil, errors.New("supply an explicit advertise address")
 			}
@@ -275,6 +282,7 @@ func (h *Host) listenLAN() (*lanServer, error) {
 	hostname, port, err := net.SplitHostPort(addr)
 	number, portErr := strconv.Atoi(port)
 	if err != nil || hostname == "" || strings.ContainsAny(hostname, "/@?#%") || (net.ParseIP(hostname) != nil && net.ParseIP(hostname).IsUnspecified()) || portErr != nil || number <= 0 || number > 65535 {
+		unregisterPort()
 		l.Close()
 		return nil, errors.New("advertise requires a concrete host and TCP port")
 	}
@@ -294,6 +302,7 @@ func (h *Host) listenLAN() (*lanServer, error) {
 	go s.ServeTLS(l, "", "")
 	return &lanServer{
 		ln:                l,
+		unregisterPort:    unregisterPort,
 		http:              s,
 		mdns:              ad,
 		addr:              addr,
@@ -587,6 +596,11 @@ func saveCloudController(tx *sql.Tx, scope model.SharedScope, controller p.Ident
 
 // ServeLAN serves the Host's dedicated, authenticated TLS endpoint.
 func (h *Host) ServeLAN(w http.ResponseWriter, r *http.Request) {
+	_, via := r.Context().Value(ingressKey{}).(sshIngressIdentity)
+	if via && !(r.Method == "GET" && r.URL.Path == "/host") && !strings.HasPrefix(r.URL.Path, "/peer/v1/") {
+		http.Error(w, "unsupported gateway request", 403)
+		return
+	}
 	if r.Method == "GET" && r.URL.Path == "/identity" {
 		var pub []byte
 		if err := h.App.Store.ReadDB().QueryRowContext(r.Context(), "SELECT substr(key,33,32) FROM remote_identity WHERE singleton=1").Scan(&pub); err != nil {
@@ -633,6 +647,12 @@ func (h *Host) ServeLAN(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	g := grant.Grant
+	if via || g.Via != "" {
+		if _, ok := authorizedIngress(r.Context(), g); !ok {
+			http.Error(w, "invalid SSH gateway", 403)
+			return
+		}
+	}
 	var m p.Membership
 	isDirect := g.HubID == h.App.Store.DeviceID && g.SpaceID == h.App.Store.DeviceID
 	isUnpair := r.Method == http.MethodPost && r.URL.Path == "/unpair"
@@ -663,7 +683,11 @@ func (h *Host) ServeLAN(w http.ResponseWriter, r *http.Request) {
 			err = errors.New("replayed LAN nonce")
 		}
 		if err == nil {
-			if g.Expires <= now.Unix() {
+			if g.Via != "" {
+				if g.UserID != m.UserID {
+					err = errors.New("invalid gateway scope")
+				}
+			} else if g.Expires <= now.Unix() {
 				var trusted bool
 				if err = h.App.Store.ReadDB().QueryRowContext(r.Context(), "SELECT EXISTS(SELECT 1 FROM remote_trusted_controllers WHERE hub=? AND space=? AND controller=? AND pub=? AND (expires_at=0 OR expires_at>?))", g.HubID, g.SpaceID, g.Controller.ID, g.Controller.PublicKey, now.Unix()).Scan(&trusted); err == nil && (!trusted || m.UserID != g.UserID) {
 					var pending bool
@@ -738,6 +762,12 @@ func (h *Host) ServeLAN(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			http.Error(w, "device unavailable", 500)
 			return
+		}
+		if !via && isDirect && node.AccessLevel == p.AccessAdmin {
+			var shared bool
+			if h.App.Store.ReadDB().QueryRowContext(r.Context(), "SELECT EXISTS(SELECT 1 FROM remote_ssh_shares)").Scan(&shared) == nil && shared {
+				node.Features = append(node.Features, p.FeatureSSHGateway)
+			}
 		}
 		hostName, _ := os.Hostname()
 		if hostName == "" {

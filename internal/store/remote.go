@@ -10,6 +10,8 @@ import (
 	p "lever/internal/remoteproto"
 )
 
+const remoteSSHSharesDDL = `CREATE TABLE IF NOT EXISTS remote_ssh_shares(node_id TEXT PRIMARY KEY REFERENCES remote_ssh_peers(node_id) ON DELETE CASCADE, account_id TEXT NOT NULL);`
+
 const remoteCoreSchema = `
 CREATE TABLE IF NOT EXISTS remote_identity(singleton INTEGER PRIMARY KEY CHECK(singleton=1),id TEXT NOT NULL,key BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS remote_memberships(hub TEXT NOT NULL,space TEXT NOT NULL,origin TEXT NOT NULL,credential TEXT NOT NULL,epoch TEXT NOT NULL,lan INTEGER NOT NULL DEFAULT 0,policy INTEGER NOT NULL DEFAULT 0,expose_all INTEGER NOT NULL DEFAULT 0,allow_delegation INTEGER NOT NULL DEFAULT 1,last_notice_seq INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(hub,space));

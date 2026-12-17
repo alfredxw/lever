@@ -193,6 +193,8 @@ func (h *Host) Manage(ctx context.Context, in Management) (any, error) {
 			}
 		}
 		return h.AddSSHHost(ctx, cfg)
+	case "ssh_share":
+		return true, h.setSSHSharing(ctx, in.ID, in.Enabled)
 	case "ssh_list":
 		return h.sshPeerConfigs(ctx)
 	case "ssh_deploy":

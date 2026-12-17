@@ -176,3 +176,30 @@ INSERT INTO automation_runs(id,automation_id,name,trigger,created_at,target_id,e
 		t.Fatalf("upgrade must preserve inboxes and pause only ambiguous legacy deliveries: ok=%v err=%v", ok, err)
 	}
 }
+
+func TestSSHSharingUpgradePreservesPrivatePeer(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = s.DB.Exec(`
+DROP TABLE remote_ssh_shares;
+INSERT INTO remote_peers VALUES ('devbox','{}','grant','ssh://devbox','Devbox','linux');
+INSERT INTO remote_ssh_peers(node_id,ssh_host) VALUES ('devbox','remote');
+DELETE FROM schema_migrations WHERE version>=12;
+PRAGMA user_version=11;`)
+	s.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err = Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	var host string
+	if err = s.DB.QueryRow("SELECT ssh_host FROM remote_ssh_peers LEFT JOIN remote_ssh_shares USING(node_id) WHERE node_id='devbox' AND account_id IS NULL").Scan(&host); err != nil || host != "remote" {
+		t.Fatalf("private SSH peer after upgrade: %q %v", host, err)
+	}
+}

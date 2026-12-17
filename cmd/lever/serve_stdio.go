@@ -22,6 +22,7 @@ import (
 	"lever/internal/device"
 	"lever/internal/host"
 	"lever/internal/remote"
+	"lever/internal/remoteproto"
 	"lever/internal/tunnelmux"
 )
 
@@ -54,10 +55,11 @@ func runVersion(args []string, out io.Writer) error {
 	}
 	if *asJSON {
 		return json.NewEncoder(out).Encode(map[string]string{
-			"version": ver,
-			"commit":  commit,
-			"os":      runtime.GOOS,
-			"arch":    runtime.GOARCH,
+			"version":    ver,
+			"sshIngress": remoteproto.FeatureSSHIngress,
+			"commit":     commit,
+			"os":         runtime.GOOS,
+			"arch":       runtime.GOARCH,
 		})
 	}
 	if *short {

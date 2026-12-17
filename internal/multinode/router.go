@@ -33,6 +33,7 @@ const (
 	DisconnectLocalOffline     = "local_offline"
 	DisconnectCloudAuthExpired = "cloud_auth_expired"
 	DisconnectCloudUnreachable = "cloud_unreachable"
+	DisconnectRelayTimeout     = "relay_timeout"
 	DisconnectRelayUnreachable = "relay_unreachable"
 	DisconnectHostOffline      = "host_offline"
 	DisconnectLANUnreachable   = "lan_unreachable"
@@ -58,25 +59,33 @@ type Status struct {
 	DisconnectReason string `json:"disconnectReason,omitempty"`
 }
 type Node struct {
-	lastRoute                     string
-	mu                            sync.RWMutex
-	target                        Target
-	lan                           *lanclient.Client
-	status                        Status
-	lastSwitch, lastSeen          time.Time
-	reprobeMinGap                 time.Duration
-	onRouteChanged                func()
-	probingDone       chan struct{}
-	lastProbeFailedAt time.Time
-	openFailures      int
-	mobileOverview    mobileSnapshot
-	mobileHistory     map[string]mobileSnapshot
-	mobileHistoryLRU  []string
+	shares               []p.SSHShare
+	lastRoute            string
+	mu                   sync.RWMutex
+	target               Target
+	lan                  *lanclient.Client
+	status               Status
+	lastSwitch, lastSeen time.Time
+	reprobeMinGap        time.Duration
+	onRouteChanged       func()
+	probingDone          chan struct{}
+	lastProbeFailedAt    time.Time
+	openFailures         int
+	mobileOverview       mobileSnapshot
+	mobileHistory        map[string]mobileSnapshot
+	mobileHistoryLRU     []string
 }
 
 func New(t Target, lan *lanclient.Client) *Node { return &Node{target: t, lan: lan} }
-func (n *Node) Update(t Target)                 { n.mu.Lock(); n.target = t; n.mu.Unlock() }
-func (n *Node) Status() Status                  { n.mu.RLock(); defer n.mu.RUnlock(); return n.status }
+func (n *Node) Update(t Target) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.target.LAN == nil || t.LAN == nil || n.target.LAN.DirectGrant != t.LAN.DirectGrant {
+		n.shares = nil
+	}
+	n.target = t
+}
+func (n *Node) Status() Status { n.mu.RLock(); defer n.mu.RUnlock(); return n.status }
 func (n *Node) ResetRouteHysteresis() {
 	n.mu.Lock()
 	n.lastProbeFailedAt = time.Time{}
@@ -159,6 +168,9 @@ func (n *Node) accessModeFor(t Target) (string, bool) {
 	if st == nil {
 		return AccessModeLANOnly, false
 	}
+	if st.Via != nil {
+		return "via", false
+	}
 	if p.IsSSHAddr(st.LANAddr) {
 		return AccessModeSSH, false
 	}
@@ -176,9 +188,22 @@ func classifyDisconnect(err error, accessMode string) (stage, reason string) {
 		return "", ""
 	}
 	reason = strings.TrimSpace(err.Error())
+	// The outer HTTP URL names a virtual peer, never the Relay endpoint.
+	var requestErr *url.Error
+	relayRequest := false
+	if errors.As(err, &requestErr) {
+		if u, parseErr := url.Parse(requestErr.URL); parseErr == nil && u.Hostname() == "relay-peer.invalid" {
+			relayRequest = true
+			reason = strings.TrimSpace(requestErr.Err.Error())
+		}
+	}
 	var te *p.TransportError
 	if errors.As(err, &te) && te.Stage != "" {
 		return te.Stage, reason
+	}
+	// An overall deadline cannot identify which hop failed.
+	if relayRequest && (errors.Is(err, context.DeadlineExceeded) || requestErr.Timeout()) {
+		return DisconnectRelayTimeout, ""
 	}
 	var he *p.HTTPError
 	if errors.As(err, &he) {
@@ -211,7 +236,7 @@ func classifyDisconnect(err error, accessMode string) (stage, reason string) {
 		return DisconnectRelayUnreachable, reason
 	}
 	switch accessMode {
-	case AccessModeSSH:
+	case AccessModeSSH, "via":
 		return DisconnectSSHUnreachable, reason
 	case AccessModeCloud, AccessModeStandaloneRelay:
 		return DisconnectRelayUnreachable, reason
@@ -231,7 +256,11 @@ func (n *Node) recordProbe(t Target, direct p.Device, directErr error, lanTime t
 	lanRevoked := st != nil && errors.As(directErr, &response) && response.Revoked
 	if lanOK {
 		route := "lan"
-		if p.IsSSHAddr(st.LANAddr) {
+		if st.Via != nil {
+			route = "via"
+			direct.Node.Name = t.Info.Name
+			direct.Node.LANAddrs = nil
+		} else if p.IsSSHAddr(st.LANAddr) {
 			route = "ssh"
 		} else if p.IsRelayAddr(n.lan.ActiveRouteAddress(*st, t.Info.ID)) {
 			route = "relay"
@@ -364,11 +393,13 @@ func (n *Node) Open(ctx context.Context, method, path string, body []byte, heade
 	}
 	resp, err := n.lan.OpenPeer(ctx, *t.LAN, t.Info.ID, method, "/peer/v1"+path, body, headers)
 	if err != nil {
-		if ctx.Err() == nil {
+		activeAddr := n.lan.ActiveRouteAddress(*t.LAN, t.Info.ID)
+		if ctx.Err() == nil || (activeAddr == "" && !errors.Is(ctx.Err(), context.Canceled)) {
 			n.mu.Lock()
-			// On a recently verified Relay route, tolerate one transient timeout/EOF
-			// without immediately tearing down the route and Desktop's live SSE stream.
-			if n.status.Route == "relay" && isTransientRelayFailure(err) && n.openFailures == 0 && time.Since(n.lastSeen) < 30*time.Second {
+			// On a recently verified Relay route that is still cached in lanclient,
+			// tolerate one transient EOF/reset without immediately tearing down the
+			// route and Desktop's live SSE stream.
+			if n.status.Route == "relay" && p.IsRelayAddr(activeAddr) && isTransientRelayFailure(err) && n.openFailures == 0 && time.Since(n.lastSeen) < 30*time.Second {
 				n.openFailures++
 			} else {
 				n.status.Route = ""
@@ -383,9 +414,29 @@ func (n *Node) Open(ctx context.Context, method, path string, body []byte, heade
 		}
 		return nil, err
 	}
+	routeChanged := false
+	activeAddr := n.lan.ActiveRouteAddress(*t.LAN, t.Info.ID)
 	n.mu.Lock()
 	n.openFailures = 0
+	if activeAddr != "" && t.LAN.Via == nil {
+		nextRoute := "lan"
+		if p.IsSSHAddr(activeAddr) {
+			nextRoute = "ssh"
+		} else if p.IsRelayAddr(activeAddr) {
+			nextRoute = "relay"
+		}
+		if n.status.Route != "" && n.status.Route != nextRoute {
+			n.status.Route = nextRoute
+			n.status.LastRoute = nextRoute
+			n.lastRoute = nextRoute
+			n.lastSwitch = time.Now()
+			routeChanged = true
+		}
+	}
 	n.mu.Unlock()
+	if routeChanged {
+		n.notifyRouteChanged()
+	}
 	return resp, nil
 }
 

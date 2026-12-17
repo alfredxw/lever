@@ -57,6 +57,7 @@ func (n *connectedNode) pokeWatch() {
 	default:
 	}
 }
+
 type NodeView struct {
 	NodeOverview
 	Route            string `json:"route,omitempty"`
@@ -192,8 +193,17 @@ func (h *Host) refreshNodes(ctx context.Context) bool {
 	}
 	h.nodesMu.Lock()
 	defer h.nodesMu.Unlock()
+	for _, st := range direct {
+		if parent := h.nodes[st.Membership.Hub.ID]; parent != nil {
+			if current, ok := parent.router.DirectState(); ok && current.DirectGrant == st.DirectGrant {
+				parent.router.AddSharedTargets(targets)
+			}
+		}
+	}
 	for id, n := range h.nodes {
-		if _, ok := targets[id]; !ok {
+		t, ok := targets[id]
+		old, _ := n.router.DirectState()
+		if !ok || ((old.Via != nil || t.LAN.Via != nil) && (old.DirectGrant != t.LAN.DirectGrant || old.Via == nil || t.LAN.Via == nil || old.Via.DirectGrant != t.LAN.Via.DirectGrant)) {
 			n.cancel()
 			delete(h.nodes, id)
 		}
@@ -274,6 +284,13 @@ func (h *Host) followNode(ctx context.Context, n *connectedNode) {
 			time.Since(lastProbeAt) >= probeInterval
 		if needProbe {
 			n.router.Probe(ctx)
+			if n.router.RefreshShares(ctx) {
+				select {
+				case h.nodesChanged <- struct{}{}:
+				default:
+				}
+				h.App.RemoteNodeChanged()
+			}
 			lastProbeAt = time.Now()
 			status = n.router.Status()
 			if status.Route != loggedRoute && ctx.Err() == nil {

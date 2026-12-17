@@ -38,6 +38,7 @@ func main() {
 	trayMode := flag.String("tray-mode", desktophelper.TrayStatusTextIcon, "Initial macOS menu bar status text mode")
 	trayDark := flag.Bool("tray-dark", false, "Initial menu bar dark appearance hint for rendered tray icons")
 	trayZh := flag.Bool("tray-zh", false, "Use Chinese localization for tray tooltips")
+	sshTarget := flag.String("print-ssh-service", "", "Print the active service and data directory for an SSH deployment target")
 	printDir := flag.Bool("print-data-dir", false, "Print the effective data directory and exit")
 	printRestartBusy := flag.Bool("print-restart-busy", false, "Print whether active runs need the current desktop backend")
 	printRestartBlockers := flag.Bool("print-restart-blockers", false, "Print active runs blocking a desktop restart")
@@ -60,6 +61,16 @@ func main() {
 	}
 	if *isDev {
 		host.DesktopIsDev = true
+	}
+	if *sshTarget != "" {
+		unit, dataDir, err := sshService(*sshTarget, *dir)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Println(unit)
+		fmt.Println(dataDir)
+		return
 	}
 	if *printDir {
 		fmt.Println(filepath.Clean(*dir))
@@ -131,6 +142,25 @@ func main() {
 		}
 		return
 	}
+	// Older SSH clients invoke both commands without a data directory.
+	if (flag.Arg(0) == "remote" && flag.Arg(1) == "bootstrap" && flag.Arg(2) != "--help") || (flag.Arg(0) == "serve" && flag.Arg(1) == "--stdio") {
+		explicit := os.Getenv("LEVER_DATA_DIR") != ""
+		flag.Visit(func(f *flag.Flag) {
+			if f.Name == "data-dir" {
+				explicit = true
+			}
+		})
+		if !explicit {
+			exe, err := os.Executable()
+			if err == nil {
+				_, *dir, err = sshService(exe, *dir)
+			}
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
+		}
+	}
 	if flag.Arg(0) == "serve" {
 		defaultBind := "127.0.0.1:8091"
 		flag.Visit(func(f *flag.Flag) {
@@ -183,6 +213,57 @@ func serveNode(args []string, dir, defaultBind string) error {
 	if os.Getenv("LEVER_EXECUTION_TOKEN") != "" {
 		return errors.New("starting a Node requires a local operator")
 	}
+	opts, err := parseServeFlags(args, dir, defaultBind)
+	if err != nil {
+		return err
+	}
+	if opts.stdio {
+		return serveNodeStdio(opts.dir, opts.bind)
+	}
+	if opts.caCert != "" {
+		if err := remoteproto.ConfigureRootCA(opts.caCert); err != nil {
+			return err
+		}
+	}
+	if opts.advertise != "" {
+		bindHost, _, bindErr := net.SplitHostPort(opts.bind)
+		advHost, _, advErr := net.SplitHostPort(opts.advertise)
+		if bindErr == nil && advErr == nil {
+			bindIP := net.ParseIP(bindHost)
+			advIP := net.ParseIP(advHost)
+			if bindIP != nil && bindIP.IsLoopback() && (advIP == nil || !advIP.IsLoopback()) && advHost != "localhost" {
+				return fmt.Errorf("cannot advertise %q while --listen %q is bound to loopback; pass --listen 0.0.0.0:<port>", opts.advertise, opts.bind)
+			}
+		}
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	server, err := host.Start(opts.dir, "127.0.0.1:0", "")
+	if err != nil {
+		return err
+	}
+	addr, err := server.Remote.ListenPeer(opts.bind, opts.advertise)
+	if err != nil {
+		return errors.Join(err, host.Stop(server))
+	}
+	if opts.jsonReady {
+		err = json.NewEncoder(os.Stdout).Encode(map[string]any{"version": 1, "ready": true, "nodeId": server.App.Store.DeviceID, "listen": opts.bind, "advertise": addr})
+	} else {
+		_, err = fmt.Fprintln(os.Stdout, "Lever Node", server.App.Store.DeviceID, addr)
+	}
+	if err == nil {
+		<-ctx.Done()
+	}
+	return errors.Join(err, host.Stop(server))
+}
+
+type serveOptions struct {
+	dir                     string
+	bind, advertise, caCert string
+	jsonReady, stdio        bool
+}
+
+func parseServeFlags(args []string, dir, defaultBind string) (*serveOptions, error) {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.StringVar(&dir, "data-dir", dir, "Node data directory")
 	bind := fs.String("listen", defaultBind, "peer TLS listener address")
@@ -191,47 +272,10 @@ func serveNode(args []string, dir, defaultBind string) error {
 	jsonReady := fs.Bool("json", false, "emit one versioned JSON readiness record")
 	stdio := fs.Bool("stdio", false, "bridge stdin/stdout via SMUX to the resident peer listener (for SSH)")
 	if err := fs.Parse(args); err != nil {
-		return err
+		return nil, err
 	}
 	if fs.NArg() != 0 {
-		return errors.New("unexpected serve argument")
+		return nil, errors.New("unexpected serve argument")
 	}
-	if *stdio {
-		return serveNodeStdio(dir, *bind)
-	}
-	if *caCert != "" {
-		if err := remoteproto.ConfigureRootCA(*caCert); err != nil {
-			return err
-		}
-	}
-	if *advertise != "" {
-		bindHost, _, bindErr := net.SplitHostPort(*bind)
-		advHost, _, advErr := net.SplitHostPort(*advertise)
-		if bindErr == nil && advErr == nil {
-			bindIP := net.ParseIP(bindHost)
-			advIP := net.ParseIP(advHost)
-			if bindIP != nil && bindIP.IsLoopback() && (advIP == nil || !advIP.IsLoopback()) && advHost != "localhost" {
-				return fmt.Errorf("cannot advertise %q while --listen %q is bound to loopback; pass --listen 0.0.0.0:<port>", *advertise, *bind)
-			}
-		}
-	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	server, err := host.Start(dir, "127.0.0.1:0", "")
-	if err != nil {
-		return err
-	}
-	addr, err := server.Remote.ListenPeer(*bind, *advertise)
-	if err != nil {
-		return errors.Join(err, host.Stop(server))
-	}
-	if *jsonReady {
-		err = json.NewEncoder(os.Stdout).Encode(map[string]any{"version": 1, "ready": true, "nodeId": server.App.Store.DeviceID, "listen": *bind, "advertise": addr})
-	} else {
-		_, err = fmt.Fprintln(os.Stdout, "Lever Node", server.App.Store.DeviceID, addr)
-	}
-	if err == nil {
-		<-ctx.Done()
-	}
-	return errors.Join(err, host.Stop(server))
+	return &serveOptions{dir, *bind, *advertise, *caCert, *jsonReady, *stdio}, nil
 }
