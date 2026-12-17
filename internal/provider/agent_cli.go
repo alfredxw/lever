@@ -82,7 +82,7 @@ func allowedAgentCLIRoute(method, path string) bool {
 		"/larkx/send",
 		"/memory/write", "/memory/review/utterances", "/memory/review/suggest",
 		"/issues/propose",
-		"/task/complete", "/transfer", "/run/ask", "/run/notify", "/run/silence",
+		"/browser/attach", "/task/complete", "/transfer", "/run/ask", "/run/notify", "/run/silence",
 		"/messages", "/script/ask", "/script/notify", "/remote", "/remote/transfer":
 		return method == http.MethodPost
 	case "/resources", "/larkx/status", "/larkx/chats", "/larkx/search", "/memory", "/transfer/nodes", "/providers", "/automation-runs", "/events", "/ports", "/nodes":

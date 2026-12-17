@@ -43,39 +43,47 @@ func (a *App) ensureBuiltinSkillPaths(scope builtinSkillScope) ([]string, error)
 			return nil, err
 		}
 		dir := filepath.Join(baseDir, name)
-		if err := os.MkdirAll(dir, 0755); err != nil {
+		dir, err = writeBuiltinSkill(dir, data)
+		if err != nil {
 			return nil, err
-		}
-		target := filepath.Join(dir, model.SkillEntry)
-		if existing, err := os.ReadFile(target); err != nil || !bytes.Equal(existing, data) {
-			tmp, err := os.CreateTemp(dir, ".skill-*")
-			if err != nil {
-				return nil, err
-			}
-			tmpPath := tmp.Name()
-			if err := tmp.Chmod(0644); err != nil {
-				_ = tmp.Close()
-				_ = os.Remove(tmpPath)
-				return nil, err
-			}
-			if _, err := tmp.Write(data); err != nil {
-				_ = tmp.Close()
-				_ = os.Remove(tmpPath)
-				return nil, err
-			}
-			if err := tmp.Close(); err != nil {
-				_ = os.Remove(tmpPath)
-				return nil, err
-			}
-			if err := os.Rename(tmpPath, target); err != nil {
-				_ = os.Remove(tmpPath)
-				return nil, err
-			}
-		}
-		if resolved, err := filepath.EvalSymlinks(dir); err == nil {
-			dir = resolved
 		}
 		paths = append(paths, dir)
 	}
 	return paths, nil
+}
+
+func writeBuiltinSkill(dir string, data []byte) (string, error) {
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return "", err
+	}
+	target := filepath.Join(dir, model.SkillEntry)
+	if existing, err := os.ReadFile(target); err != nil || !bytes.Equal(existing, data) {
+		tmp, err := os.CreateTemp(dir, ".skill-*")
+		if err != nil {
+			return "", err
+		}
+		tmpPath := tmp.Name()
+		if err := tmp.Chmod(0644); err != nil {
+			_ = tmp.Close()
+			_ = os.Remove(tmpPath)
+			return "", err
+		}
+		if _, err := tmp.Write(data); err != nil {
+			_ = tmp.Close()
+			_ = os.Remove(tmpPath)
+			return "", err
+		}
+		if err := tmp.Close(); err != nil {
+			_ = os.Remove(tmpPath)
+			return "", err
+		}
+		if err := os.Rename(tmpPath, target); err != nil {
+			_ = os.Remove(tmpPath)
+			return "", err
+		}
+	}
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = resolved
+	}
+	return dir, nil
 }

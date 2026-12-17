@@ -122,12 +122,16 @@ func (a *App) writeMCPSecrets(id string, secrets mcpSecretsFile) error {
 		a.removeMCPSecrets(id)
 		return nil
 	}
-	dir := a.mcpSecretsDir()
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return err
-	}
 	data, err := json.Marshal(secrets)
 	if err != nil {
+		return err
+	}
+	return writePrivateSecret(a.mcpSecretPath(id), data)
+}
+
+func writePrivateSecret(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
 	tmp, err := os.CreateTemp(dir, ".mcp-secret-*")
@@ -149,7 +153,7 @@ func (a *App) writeMCPSecrets(id string, secrets mcpSecretsFile) error {
 		_ = os.Remove(tmpPath)
 		return err
 	}
-	if err := os.Rename(tmpPath, a.mcpSecretPath(id)); err != nil {
+	if err := os.Rename(tmpPath, path); err != nil {
 		_ = os.Remove(tmpPath)
 		return err
 	}
@@ -656,6 +660,9 @@ func (a *App) saveMCPServer(ctx context.Context, input model.MCPServerInput, cre
 		if _, err := tx.ExecContext(ctx, "INSERT INTO mcp_servers(id,data) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data", srv.ID, store.JSON(srv)); err != nil {
 			return err
 		}
+		if err := pauseBrowserCLI(tx, srv); err != nil {
+			return err
+		}
 		return store.Event(tx, model.Event{Type: "mcp-servers"})
 	})
 	if err != nil {
@@ -712,6 +719,9 @@ func (a *App) SetMCPServerEnabled(ctx context.Context, id string, enabled bool) 
 		srv.UpdatedAt = now()
 		changed = true
 		if _, err := tx.ExecContext(ctx, "UPDATE mcp_servers SET data=? WHERE id=?", store.JSON(srv), normID); err != nil {
+			return err
+		}
+		if err := pauseBrowserCLI(tx, srv); err != nil {
 			return err
 		}
 		return store.Event(tx, model.Event{Type: "mcp-servers"})

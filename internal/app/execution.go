@@ -813,7 +813,22 @@ func (e *execution) execute() error {
 			builtinScope = builtinSkillsFull
 		}
 	}
-	plan, cleanup, err := e.app.prepareSkillPlan(e.ctx, e.session.Scope, e.profile, e.provider, assets, builtinScope)
+	profile := e.profile
+	var browserHint string
+	if !e.run.DisableWriteTools && e.run.Selection.Permission != "read_only" {
+		path, hint, err := e.app.browserSkill(e.ctx, e.session, profile)
+		if err != nil {
+			return err
+		}
+		if path != "" {
+			profile.Skills = append(slices.Clone(profile.Skills), path)
+			browserHint = hint
+			if provider.ConfiguredCapabilities(e.provider).Skills {
+				browserHint = "For browser tasks, use the lever-browser skill selected for this session."
+			}
+		}
+	}
+	plan, cleanup, err := e.app.prepareSkillPlan(e.ctx, e.session.Scope, profile, e.provider, assets, builtinScope)
 	defer cleanup()
 	if plan.Changed && e.session.ID != "" {
 		e.app.evictRuntimeSessionsAsync(provider.EvictFilter{SessionID: e.session.ID})
@@ -858,6 +873,9 @@ func (e *execution) execute() error {
 		e.mu.Lock()
 		run := e.run
 		input := e.providerInput(run)
+		if browserHint != "" {
+			input.TaskPrompt = strings.TrimSpace(input.TaskPrompt + "\n" + browserHint)
+		}
 		e.mu.Unlock()
 		if len(input.Attachments) > 0 {
 			err = stageSessionAttachments(assets, input.Attachments)

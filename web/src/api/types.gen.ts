@@ -2362,11 +2362,20 @@ export interface CuaPermissionsReadiness {
   responsibleApp?: string;
   message?: string;
 }
+export interface BrowserCLI {
+  lastMcp?: string;
+  mode: 'extension' | 'standalone' | 'agent-browser' | 'ego-lite';
+  enabled: boolean;
+  agentScope: 'all' | 'selected';
+  agentIds?: string[];
+}
 /**
  * AutomationEnvironment reports lightweight, non-sensitive host availability
  * and live readiness signals for browser and desktop automation setup guidance.
  */
 export interface AutomationEnvironment {
+  browserTokenSaved?: boolean;
+  browserCLI?: BrowserCLI;
   os: string;
   arch?: string;
   npxAvailable: boolean;

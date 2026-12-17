@@ -817,9 +817,19 @@ type CuaPermissionsReadiness struct {
 	Message             string `json:"message,omitempty"`
 }
 
+type BrowserCLI struct {
+	LastMCP    string   `json:"lastMcp,omitempty"`
+	Mode       string   `json:"mode" tstype:"'extension' | 'standalone' | 'agent-browser' | 'ego-lite'"`
+	Enabled    bool     `json:"enabled"`
+	AgentScope string   `json:"agentScope" tstype:"'all' | 'selected'"`
+	AgentIDs   []string `json:"agentIds,omitempty"`
+}
+
 // AutomationEnvironment reports lightweight, non-sensitive host availability
 // and live readiness signals for browser and desktop automation setup guidance.
 type AutomationEnvironment struct {
+	BrowserTokenSaved      bool                     `json:"browserTokenSaved,omitempty"`
+	BrowserCLI             *BrowserCLI              `json:"browserCLI,omitempty"`
 	OS                     string                   `json:"os"`
 	Arch                   string                   `json:"arch,omitempty"`
 	NpxAvailable           bool                     `json:"npxAvailable"`

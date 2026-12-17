@@ -5016,7 +5016,7 @@ export const enUS = {
   "plugins.hostCapabilitiesTarget": "Managed in Settings → Browser & desktop",
   "plugins.hostCapabilityPill": "Host",
   "plugins.hostCapabilityBrowserDesc":
-    "Pick Chrome DevTools, Playwright, or agent-browser for Agent web control with per-Agent access.",
+    "Pick Playwright, Ego Lite, agent-browser, or Chrome DevTools for Agent web control with per-Agent access.",
   "plugins.hostCapabilityComputerDesc":
     "Desktop screenshots and mouse/keyboard control via local cua-driver with host permissions.",
   "plugins.goToSettings": "Open Settings",
@@ -5551,7 +5551,7 @@ export const enUS = {
   "settings.browserComputer": "Browser & desktop",
   "settings.browserComputerDescription":
     "Enable browser control and desktop Computer Use for this host machine, and pick which Agents can use them.",
-  "settings.browserComputerBrowser": "browser control playwright agent-browser browser use extension",
+  "settings.browserComputerBrowser": "browser control playwright ego lite egolite agent-browser browser use extension",
   "settings.browserComputerChrome": "connect my chrome chrome-devtools remote debugging EPERM files and folders",
   "settings.browserComputerProfiles": "built-in browser profiles import cookies session chrome firefox edge brave arc",
   "settings.browserComputerDesktop": "desktop control computer use cua-driver screen mouse keyboard",
@@ -5586,7 +5586,7 @@ export const enUS = {
   "automation.browser.enableDesc":
     "Lets authorized Agents open pages, interact with forms, and inspect page state.",
   "automation.browser.modeTitle": "Control mode",
-  "automation.browser.modeChrome": "Connect my Chrome",
+  "automation.browser.modeChrome": "Chrome debugging · Advanced",
   "automation.browser.modePlaywright": "Playwright",
   "automation.browser.modeAgentBrowser": "agent-browser",
   "automation.browser.chromeModeDesc":
@@ -5664,8 +5664,25 @@ export const enUS = {
   "automation.browser.agentBudgetHint": "Watch Antigravity tool budget",
   "automation.browser.claudeNativeChromeNotice":
     "One or more Claude Code connections already enable native --chrome. Prefer one method per Agent to avoid duplicate browser tools.",
-  "automation.browser.offHint":
-    "Off by default. Once enabled, choose between Connect my Chrome, Playwright, or agent-browser.",
+  "automation.browser.offHint": "Start with the Playwright extension to reuse your browser, or choose a separate environment.",
+  "automation.browser.cliExtension": "Playwright extension · Recommended",
+  "automation.browser.cliStandalone": "Playwright standalone",
+  "automation.browser.cliDesc.extension": "Reuse Chrome sign-ins. Save the extension token to approve new connections automatically.",
+  "automation.browser.cliAutoTitle": "Automatic approval",
+  "automation.browser.cliAutoHint": "Click the Playwright extension in Chrome and paste its token once. Without a token, approve each new connection.",
+  "automation.browser.cliAutoSaved": "Applies to new connections for assigned agents. Clearing restores manual approval and leaves current connections open.",
+  "automation.browser.cliAutoReady": "New connections open a separate tab using your browser sign-ins.",
+  "automation.browser.cliDesc.standalone": "Use a persistent browser per conversation with separate sign-ins and tabs.",
+  "automation.browser.cliDesc.ego-lite": "Use your Ego Lite sign-ins in a separate Space. Install the app on the execution host.",
+  "automation.browser.cliDesc.agent-browser": "Browse and extract data in separate sessions. First use may require a browser download.",
+  "automation.browser.installEgo": "Install Ego Lite",
+  "automation.browser.cliEnabled": "CLI enabled",
+  "automation.browser.cliReady": "Enabled for the next task via shell commands. The browser may request approval when connecting.",
+  "automation.browser.egoSetup": "Check the ego-browser command after installation.",
+  "automation.browser.cliSetup": "Uses the installed CLI or fetches it with npx. The current mode stays active until the check succeeds.",
+  "automation.browser.cliEnable": "Check and enable",
+  "automation.browser.cliChecking": "Checking…",
+  "automation.browser.cliScope": "Provide the browser skill to current and future agents, subject to shell permissions.",
   "automation.computer.sectionTitle": "Desktop control",
   "automation.computer.enableTitle": "Allow Agents to control desktop (Computer Use)",
   "automation.computer.enableDesc":

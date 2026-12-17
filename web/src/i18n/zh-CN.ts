@@ -4822,7 +4822,7 @@ export const zhCN: Record<keyof typeof enUS, string> = {
   "plugins.hostCapabilitiesTarget": "在「设置 → 浏览器与桌面」配置",
   "plugins.hostCapabilityPill": "宿主能力",
   "plugins.hostCapabilityBrowserDesc":
-    "在 Chrome DevTools、Playwright 或 agent-browser 之间选择浏览器控制方案，并按 Agent 授权。",
+    "在 Playwright、Ego Lite、agent-browser 或 Chrome DevTools 之间选择浏览器控制方案，并按 Agent 授权。",
   "plugins.hostCapabilityComputerDesc":
     "通过本机 cua-driver 驱动进行桌面截图与键鼠操作，需在本机完成权限授权。",
   "plugins.goToSettings": "去设置",
@@ -5346,7 +5346,7 @@ export const zhCN: Record<keyof typeof enUS, string> = {
   "settings.browserComputer": "浏览器与桌面",
   "settings.browserComputerDescription":
     "为当前宿主机开启浏览器访问与桌面控制（Computer Use），并按 Agent 单独授权。配置仅作用于当前设备。",
-  "settings.browserComputerBrowser": "浏览器控制 playwright agent-browser browser use 扩展 extension",
+  "settings.browserComputerBrowser": "浏览器控制 playwright ego lite egolite agent-browser browser use 扩展 extension",
   "settings.browserComputerChrome": "连接我的 Chrome chrome-devtools remote debugging EPERM 文件与文件夹",
   "settings.browserComputerProfiles": "内置浏览器配置 导入 cookie 登录态 profile chrome firefox edge brave arc",
   "settings.browserComputerDesktop": "桌面控制 computer use cua-driver 键鼠 截图",
@@ -5381,7 +5381,7 @@ export const zhCN: Record<keyof typeof enUS, string> = {
   "automation.browser.enableDesc":
     "开启后，已授权的 Agent 可浏览网页、点击填表与查看页面状态。",
   "automation.browser.modeTitle": "控制方式",
-  "automation.browser.modeChrome": "连接我的 Chrome",
+  "automation.browser.modeChrome": "Chrome 调试 · 高级",
   "automation.browser.modePlaywright": "Playwright",
   "automation.browser.modeAgentBrowser": "agent-browser",
   "automation.browser.chromeModeDesc":
@@ -5458,8 +5458,25 @@ export const zhCN: Record<keyof typeof enUS, string> = {
   "automation.browser.agentBudgetHint": "注意 Antigravity 工具预算",
   "automation.browser.claudeNativeChromeNotice":
     "检测到部分 Claude Code 连接已开启原生 --chrome，两者可按需二选一，避免重复暴露浏览器工具。",
-  "automation.browser.offHint":
-    "默认关闭。开启后可在「连接我的 Chrome」、Playwright 与 agent-browser 三种标准方案间切换。",
+  "automation.browser.offHint": "开启后，推荐通过 Playwright 扩展使用日常浏览器，也可选择独立环境。",
+  "automation.browser.cliExtension": "Playwright 扩展 · 推荐",
+  "automation.browser.cliStandalone": "Playwright 独立",
+  "automation.browser.cliDesc.extension": "复用 Chrome 登录态。保存扩展 Token 后，新连接自动授权。",
+  "automation.browser.cliAutoTitle": "自动授权",
+  "automation.browser.cliAutoHint": "点击 Chrome 工具栏里的 Playwright 扩展，复制 Token 并粘贴一次。留空时每次新连接都需确认。",
+  "automation.browser.cliAutoSaved": "仅用于已分配 Agent 的新连接。清除后恢复手动确认，不会断开现有连接。",
+  "automation.browser.cliAutoReady": "新连接会自动打开独立标签页，沿用当前浏览器的登录态。",
+  "automation.browser.cliDesc.standalone": "使用单独的持久化浏览器，每个会话独立登录，不占用日常标签页。",
+  "automation.browser.cliDesc.ego-lite": "使用 Ego Lite 的登录态，在独立空间操作网页。需在执行设备上安装应用。",
+  "automation.browser.cliDesc.agent-browser": "适合批量浏览与数据提取，每个会话独立运行。首次使用可能需要下载浏览器。",
+  "automation.browser.installEgo": "安装 Ego Lite",
+  "automation.browser.cliEnabled": "已启用 CLI",
+  "automation.browser.cliReady": "已启用。Agent 将在下次任务中通过 Shell 调用浏览器，实际连接时可能需要授权。",
+  "automation.browser.egoSetup": "安装后检测 ego-browser 命令。",
+  "automation.browser.cliSetup": "优先使用已安装的命令，缺少时通过 npx 获取。切换成功前保留原配置。",
+  "automation.browser.cliEnable": "检测并启用",
+  "automation.browser.cliChecking": "检测中…",
+  "automation.browser.cliScope": "为当前和新建 Agent 提供浏览器 Skill，实际执行受 Shell 权限限制。",
   "automation.computer.sectionTitle": "桌面控制",
   "automation.computer.enableTitle": "允许 Agent 操作桌面（Computer Use）",
   "automation.computer.enableDesc":

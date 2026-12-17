@@ -19,10 +19,12 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import type { QueryClient } from "@tanstack/react-query";
+import { clientApi } from "@/api/client";
 import { useHost } from "@/api/hostContext";
 import type {
   Agent,
   AutomationEnvironment,
+  BrowserCLI,
   CuaDriverSetup,
   MCPServer,
   Overview,
@@ -171,13 +173,21 @@ export function browserCapabilityStatus(
   t: TFunction,
 ): {
   enabled: boolean;
-  mode: BrowserControlMode;
+  mode: BrowserControlMode | BrowserCLI["mode"];
   server?: MCPServer;
   tone: CapabilityTone;
   label: string;
 } {
   const active = activeBrowserServerFrom(servers);
   const mode = preferredBrowserModeFrom(servers);
+  if (env?.browserCLI?.enabled) {
+    return {
+      enabled: true,
+      mode: env.browserCLI.mode,
+      tone: "positive",
+      label: t("automation.browser.cliEnabled"),
+    };
+  }
   if (!active) {
     return {
       enabled: false,
@@ -517,22 +527,106 @@ export function SettingsBrowserComputer({
     () => activeBrowserServerFrom(servers),
     [servers],
   );
+  const cli = env?.browserCLI;
+  const lastMcp = cli?.lastMcp;
+  const savedMode =
+    lastMcp && isBrowserCapabilityMcpId(lastMcp) && findBrowserServer(servers, lastMcp)
+      ? lastMcp
+      : undefined;
   const effectiveBrowserMode: BrowserControlMode =
     enabledBrowserServer && isBrowserCapabilityMcpId(enabledBrowserServer.id)
       ? enabledBrowserServer.id
-      : (browserModeDraft ?? preferredBrowserModeFrom(servers));
+      : (browserModeDraft ?? savedMode ?? preferredBrowserModeFrom(servers));
   const selectedBrowserServer = useMemo(
     () => findBrowserServer(servers, effectiveBrowserMode),
     [servers, effectiveBrowserMode],
   );
-  const browserSwitchOn = Boolean(enabledBrowserServer) || browserGuideOpen;
+  const [cliDraft, setCliDraft] = useState<BrowserCLI["mode"] | null>(null);
+  const cliMode = cliDraft ?? (cli?.enabled ? cli.mode : null);
+  const cliActive = cli?.enabled && cli.mode === cliMode;
+  const browserSwitchOn = Boolean(
+    enabledBrowserServer || cli?.enabled || cliDraft || browserGuideOpen,
+  );
+  const saveCLI = useMutation({
+    mutationFn: (value: BrowserCLI) =>
+      clientApi<BrowserCLI>(
+        queryClient,
+        "/automation/browser-cli",
+        value,
+        "PUT",
+      ),
+    onSuccess: async (saved) => {
+      queryClient.setQueryData<AutomationEnvironment>(
+        automationEnvironmentQuery(true, host.id).queryKey,
+        (prev) => prev && { ...prev, browserCLI: saved },
+      );
+      setCliDraft(null);
+      setBrowserGuideOpen(false);
+      await queryClient.invalidateQueries({
+        queryKey: mcpServersQuery.queryKey,
+      });
+    },
+    onError: (err) =>
+      toast.error(err instanceof Error ? err.message : t("common.error")),
+  });
+  const updateCLI = (patch: Partial<BrowserCLI>) =>
+    saveCLI.mutate({
+      agentScope: enabledBrowserServer?.agentScope ?? "all",
+      agentIds: enabledBrowserServer
+        ? agents
+            .filter((a) => a.profile.mcpServers?.includes(enabledBrowserServer.id))
+            .map((a) => a.id)
+        : [],
+      ...cli,
+      enabled: true,
+      mode: cliMode ?? "extension",
+      ...patch,
+    });
+  const [cliTokenDraft, setCliTokenDraft] = useState("");
+  const cliToken = normalizePlaywrightExtensionToken(cliTokenDraft);
+  const cliTokenSaved = env?.browserTokenSaved === true;
+  const saveCliToken = useMutation({
+    mutationFn: (action: "save" | "clear" | "enable") =>
+      clientApi<{ saved: boolean }>(
+        queryClient,
+        "/automation/browser-cli/token",
+        { token: action === "clear" ? "" : cliToken },
+        "PUT",
+      ),
+    onSuccess: ({ saved }, action) => {
+      setCliTokenDraft("");
+      queryClient.setQueryData<AutomationEnvironment>(
+        automationEnvironmentQuery(true, host.id).queryKey,
+        (prev) => prev && { ...prev, browserTokenSaved: saved },
+      );
+      toast.success(t(saved
+        ? "automation.browser.playwrightTokenSavedToast"
+        : "automation.browser.playwrightTokenClearedToast"));
+      if (action === "enable") updateCLI({});
+    },
+    onError: (err) =>
+      toast.error(err instanceof Error ? err.message : t("common.error")),
+  });
+  useEffect(() => {
+    if (!visible || cliMode !== "extension") setCliTokenDraft("");
+  }, [visible, cliMode, host.id]);
+  const cliIds = cli?.agentIds ?? [];
+  const cliOptions = [
+    ["extension", t("automation.browser.cliExtension")],
+    ["ego-lite", "Ego Lite"],
+    ["standalone", t("automation.browser.cliStandalone")],
+    ["agent-browser", "agent-browser"],
+  ] as const;
+
   const cuaSwitchOn =
     cuaServer?.enabled === true || cuaGuideOpen || cuaInstallBusy;
 
   const bSummary = browserCapabilityStatus(servers, env, t);
   const cSummary = computerCapabilityStatus(cuaServer, env, t);
   const effectiveBrowserSummary =
-    !bSummary.enabled && browserGuideOpen
+    cliMode && !cliActive
+      ? { tone: "attention" as const, label: t("automation.browser.pendingVerify") }
+      : !bSummary.enabled && browserGuideOpen
       ? {
           tone: "attention" as const,
           label:
@@ -655,8 +749,19 @@ export function SettingsBrowserComputer({
   const toggleBrowserMutation = useMutation({
     mutationFn: async (nextEnabled: boolean) => {
       if (!nextEnabled) {
+        if (cli?.enabled) await saveCLI.mutateAsync({ ...cli, enabled: false });
+        setCliDraft(null);
         setBrowserGuideOpen(false);
         await pauseOtherBrowserServers(undefined);
+        return;
+      }
+      if (cli && !savedMode) {
+        setCliDraft(cli.mode);
+        await saveCLI.mutateAsync({ ...cli, enabled: true });
+        return;
+      }
+      if (!servers.some((s) => isBrowserCapabilityMcpId(s.id))) {
+        setCliDraft("extension");
         return;
       }
       await pauseOtherBrowserServers(effectiveBrowserMode);
@@ -684,7 +789,9 @@ export function SettingsBrowserComputer({
       setBrowserGuideOpen(false);
     },
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: mcpServersQuery.queryKey });
+      void queryClient.invalidateQueries({
+        queryKey: mcpServersQuery.queryKey,
+      });
     },
     onError: (err) => {
       toast.error(err instanceof Error ? err.message : t("common.error"));
@@ -693,21 +800,27 @@ export function SettingsBrowserComputer({
 
   const switchBrowserModeMutation = useMutation({
     mutationFn: async (nextMode: BrowserControlMode) => {
+      if (cli?.enabled && !findBrowserServer(servers, nextMode)) {
+        await saveCLI.mutateAsync({ ...cli, enabled: false });
+      }
+      setCliDraft(null);
       setBrowserModeDraft(nextMode);
       await pauseOtherBrowserServers(nextMode);
       const existing = findBrowserServer(servers, nextMode);
       if (existing) {
         if (!existing.enabled) {
-          const updated = await setMcpServerEnabled(nextMode, true, queryClient);
+          const updated = await setMcpServerEnabled(
+            nextMode,
+            true,
+            queryClient,
+          );
           updateServerInCache(queryClient, updated);
+          if (cli?.enabled) await envQuery.refetch();
         }
         setBrowserGuideOpen(false);
         return;
       }
-      if (
-        nextMode === CHROME_DEVTOOLS_MCP_ID ||
-        env?.npxAvailable === false
-      ) {
+      if (nextMode === CHROME_DEVTOOLS_MCP_ID || env?.npxAvailable === false) {
         setBrowserGuideOpen(true);
         return;
       }
@@ -715,7 +828,9 @@ export function SettingsBrowserComputer({
       setBrowserGuideOpen(false);
     },
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: mcpServersQuery.queryKey });
+      void queryClient.invalidateQueries({
+        queryKey: mcpServersQuery.queryKey,
+      });
     },
     onError: (err) => {
       toast.error(err instanceof Error ? err.message : t("common.error"));
@@ -1445,6 +1560,9 @@ export function SettingsBrowserComputer({
     [activeAgents],
   );
   const browserBusy =
+    saveCliToken.isPending ||
+    saveCLI.isPending ||
+    envQuery.isPending ||
     toggleBrowserMutation.isPending ||
     switchBrowserModeMutation.isPending ||
     switchPlaywrightConnectionMutation.isPending;
@@ -1571,42 +1689,191 @@ export function SettingsBrowserComputer({
           {browserSwitchOn && (
             <>
               <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
-                <div className="min-w-0 flex-1">
+                <div className="min-w-0 flex-[1_1_18rem]">
                   <div className="text-[13.5px] font-medium">
                     {t("automation.browser.modeTitle")}
                   </div>
                   <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
-                    {t(browserModeDescriptionKey(effectiveBrowserMode))}
+                    {cliMode
+                      ? t(`automation.browser.cliDesc.${cliMode}`)
+                      : t(browserModeDescriptionKey(effectiveBrowserMode))}
                   </p>
                 </div>
                 <ToggleGroup
                   type="single"
                   variant="segmented"
                   size="sm"
+                  style={{ flexWrap: "wrap" }}
                   aria-label={t("automation.browser.modeTitle")}
-                  value={effectiveBrowserMode}
+                  value={cliMode ? "cli-" + cliMode : effectiveBrowserMode}
                   disabled={!canEditHost || browserBusy}
                   onValueChange={(value) => {
-                    if (
+                    const option = cliOptions.find(
+                      ([mode]) => "cli-" + mode === value,
+                    );
+                    if (option) setCliDraft(option[0]);
+                    else if (
                       isBrowserCapabilityMcpId(value) &&
-                      value !== effectiveBrowserMode
-                    ) {
+                      (cliMode || value !== effectiveBrowserMode)
+                    )
                       switchBrowserModeMutation.mutate(value);
-                    }
                   }}
                 >
+                  {cliOptions.map(([mode, label]) => (
+                    <ToggleGroupItem key={mode} value={"cli-" + mode}>
+                      {label}
+                    </ToggleGroupItem>
+                  ))}
                   <ToggleGroupItem value={CHROME_DEVTOOLS_MCP_ID}>
                     {t("automation.browser.modeChrome")}
                   </ToggleGroupItem>
-                  <ToggleGroupItem value={PLAYWRIGHT_MCP_ID}>
-                    {t("automation.browser.modePlaywright")}
-                  </ToggleGroupItem>
-                  <ToggleGroupItem value={AGENT_BROWSER_MCP_ID}>
-                    {t("automation.browser.modeAgentBrowser")}
-                  </ToggleGroupItem>
+                  {servers
+                    .filter(
+                      (s) =>
+                        s.id === PLAYWRIGHT_MCP_ID ||
+                        s.id === AGENT_BROWSER_MCP_ID,
+                    )
+                    .map((s) => (
+                      <ToggleGroupItem key={s.id} value={s.id}>
+                        {s.name} MCP
+                      </ToggleGroupItem>
+                    ))}
                 </ToggleGroup>
               </div>
 
+              {cliMode && (
+                <>
+                  <div className="flex flex-wrap items-center gap-3 px-4 py-3">
+                    <div className="min-w-0 flex-1 text-xs leading-relaxed text-muted-foreground">
+                      {cliMode === "extension" && (
+                        <a
+                          className="mr-2 underline underline-offset-2 text-foreground"
+                          target="_blank"
+                          rel="noreferrer"
+                          href={PLAYWRIGHT_EXTENSION_STORE_URL}
+                        >
+                          {t("automation.browser.playwrightExtStep1Title")}
+                        </a>
+                      )}
+                      {cliMode === "ego-lite" && (
+                        <a
+                          className="mr-2 underline underline-offset-2 text-foreground"
+                          target="_blank"
+                          rel="noreferrer"
+                          href="https://lite.ego.app/"
+                        >
+                          {t("automation.browser.installEgo")}
+                        </a>
+                      )}
+                      {cliActive
+                        ? t(cliMode === "extension" && cliTokenSaved
+                            ? "automation.browser.cliAutoReady"
+                            : "automation.browser.cliReady")
+                        : cliMode === "ego-lite"
+                          ? t("automation.browser.egoSetup")
+                          : t("automation.browser.cliSetup")}
+                    </div>
+                    {!cliActive && (
+                      <Button
+                        size="sm"
+                        disabled={!canEditHost || browserBusy || (cliMode === "extension" && !!cliTokenDraft && !cliToken)}
+                        onClick={() => cliMode === "extension" && cliToken
+                          ? saveCliToken.mutate("enable")
+                          : updateCLI({})}
+                      >
+                        {saveCLI.isPending
+                          ? t("automation.browser.cliChecking")
+                          : t("automation.browser.cliEnable")}
+                      </Button>
+                    )}
+                  </div>
+                  {cliMode === "extension" && (
+                    <div className="flex flex-wrap items-center gap-3 px-4 py-3">
+                      <div className="min-w-0 flex-[1_1_16rem]">
+                        <div className="text-[13px] font-medium">
+                          {t("automation.browser.cliAutoTitle")}
+                          {cliTokenSaved && (
+                            <span className="ml-2 text-xs text-[var(--status-positive)]">
+                              {t("automation.browser.playwrightTokenSaved")}
+                            </span>
+                          )}
+                        </div>
+                        <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
+                          {t(cliTokenSaved ? "automation.browser.cliAutoSaved" : "automation.browser.cliAutoHint")}
+                        </p>
+                      </div>
+                      {canEditHost && (
+                        <div className="flex min-w-0 flex-[1_1_18rem] flex-wrap items-center gap-1.5">
+                          <Input
+                            type="password"
+                            autoComplete="off"
+                            spellCheck={false}
+                            aria-label="Playwright Extension Token"
+                            value={cliTokenDraft}
+                            onChange={(e) => setCliTokenDraft(e.target.value)}
+                            placeholder={t(cliTokenSaved
+                              ? "automation.browser.playwrightTokenSavedPlaceholder"
+                              : "automation.browser.playwrightTokenPlaceholder")}
+                            disabled={browserBusy}
+                            className="h-8 min-w-36 flex-1 text-xs"
+                          />
+                          {cliActive && (
+                            <Button size="xs" variant="outline"
+                              disabled={!cliToken || browserBusy}
+                              onClick={() => saveCliToken.mutate("save")}>
+                              {t("automation.browser.playwrightTokenSave")}
+                            </Button>
+                          )}
+                          {cliTokenSaved && (
+                            <Button size="xs" variant="ghost"
+                              disabled={browserBusy}
+                              onClick={() => saveCliToken.mutate("clear")}>
+                              {t("automation.browser.playwrightTokenClear")}
+                            </Button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                  {cliActive && (
+                    <AgentAssignmentDisclosure
+                      requiresMcp={false}
+                      scope={cli.agentScope}
+                      scopeDisabled={!canEditHost || browserBusy}
+                      allScopeNote={t("automation.browser.cliScope")}
+                      onScopeChange={(agentScope) => updateCLI({ agentScope })}
+                      open={browserAgentsOpen}
+                      onOpenChange={setBrowserAgentsOpen}
+                      activeAgents={activeAgents}
+                      assignedAgents={activeAgents.filter((a) =>
+                        cliIds.includes(a.id),
+                      )}
+                      providerById={providerById}
+                      disabled={!canEditHost || browserBusy}
+                      isChecked={(a) => cliIds.includes(a.id)}
+                      isPending={() => saveCLI.isPending}
+                      onBatchToggle={(enabled) =>
+                        updateCLI({
+                          agentIds: enabled
+                            ? activeAgents.map((a) => a.id)
+                            : [],
+                        })
+                      }
+                      onToggle={(a, enabled) =>
+                        updateCLI({
+                          agentIds: enabled
+                            ? [...cliIds, a.id]
+                            : cliIds.filter((id) => id !== a.id),
+                        })
+                      }
+                    />
+                  )}
+                </>
+              )}
+            </>
+          )}
+          {browserSwitchOn && !cliMode && (
+            <>
               <div className="flex flex-col gap-2.5 px-4 py-3">
                 {env && !env.npxAvailable && (
                   <div className="flex items-start gap-2 rounded-lg border border-border bg-background px-3 py-2 text-xs text-[var(--status-attention)]">
@@ -2887,6 +3154,7 @@ export function SettingsBrowserComputer({
 }
 
 function AgentAssignmentDisclosure({
+  requiresMcp = true,
   scope,
   scopeDisabled,
   onScopeChange,
@@ -2906,6 +3174,7 @@ function AgentAssignmentDisclosure({
   onToggle,
 }: {
   scope: "all" | "selected";
+  requiresMcp?: boolean;
   scopeDisabled: boolean;
   onScopeChange: (nextScope: "all" | "selected") => void;
   allScopeNote?: string;
@@ -2926,7 +3195,7 @@ function AgentAssignmentDisclosure({
   const { t } = useTranslation();
   const eligibleCount = activeAgents.filter((agent) => {
     const runtime = providerById.get(agent.profile.provider);
-    return !runtime || runtime.capabilities.mcp;
+    return !requiresMcp || !runtime || runtime.capabilities.mcp;
   }).length;
   const allEligibleChecked =
     eligibleCount > 0 && assignedAgents.length >= eligibleCount;
@@ -3047,7 +3316,8 @@ function AgentAssignmentDisclosure({
               ) : (
                 activeAgents.map((agent) => {
                   const runtime = providerById.get(agent.profile.provider);
-                  const mcpSupported = !runtime || runtime.capabilities.mcp;
+                  const mcpSupported =
+                    !requiresMcp || !runtime || runtime.capabilities.mcp;
                   const note = agentNote?.(agent, runtime);
                   return (
                     <div

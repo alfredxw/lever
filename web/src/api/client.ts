@@ -1228,6 +1228,7 @@ export function connectEvents(
         void queryClient.invalidateQueries({ queryKey: ["models"] });
       }
       if (event.type === "mcp-servers") {
+        void queryClient.invalidateQueries({ queryKey: ["automation-environment"] });
         void queryClient.invalidateQueries({ queryKey: ["mcp-servers"] });
       }
       if (event.type === "text-generators") {

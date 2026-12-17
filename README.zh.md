@@ -80,7 +80,7 @@
 
 - **工作区终端与对话双向语义联动**：在内置持久终端划选输出可一键**「引用到对话 / 交给 Agent 修复」**（<kbd>⌘⇧L</kbd> / <kbd>Ctrl+Shift+L</kbd>），一键截取清洗后的最近输出、`@` 引用活跃终端并被动识别 `OSC 133` 语义命令块；iOS 与 Android 远程终端同样支持一键发回原对话草稿。
 - **严格只读 Diff 与无侵入轮次快照**：工作区 Diff 严格只读，拖选行号即可把划行意见直接发回原会话；轮次变更快照压缩物化在 Lever 本地 SQLite 中，**不向用户 Git 仓库写入任何引用或对象**。
-- **工作区浏览器与标准 MCP 浏览器/桌面操控**：桌面端内置工作区浏览器支持多 Profile 隔离、按域名从 Chrome/Firefox 等系统浏览器导入 Cookie、点选 DOM 元素与截图直插输入框；在 **设置 → 浏览器与桌面** 统一启用 **连接我的 Chrome（`chrome-devtools-mcp`）**、**Playwright**、**agent-browser** 与 **`cua-driver`** 桌面操控。
+- **工作区浏览器与浏览器 / 桌面操控**：桌面端内置工作区浏览器支持多 Profile 隔离、按域名从 Chrome/Firefox 等系统浏览器导入 Cookie、点选 DOM 元素与截图直插输入框；在 **设置 → 浏览器与桌面** 推荐通过 Playwright CLI 和官方扩展复用日常浏览器的登录态，也可选择独立 Playwright、Ego Lite、agent-browser 或 Chrome 远程调试。已有浏览器 MCP 配置继续可用。桌面操控使用 `cua-driver`。
 - **25+ 文件预览与隔离源 HTML 预览**：原地编辑代码并预览图片、PDF、Mermaid、Office、SQLite、隔离源 HTML 与最大 200 MiB 视频附件。
 
 ### Works、自动化、飞书渠道与零知识多端协同

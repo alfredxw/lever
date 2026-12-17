@@ -221,8 +221,11 @@ export default function PluginsPage({
     automationEnvQuery.data,
     t,
   );
+  const browserCLI = automationEnvQuery.data?.browserCLI;
   const browserAgentCount = activeAgents.filter((agent) =>
-    (agent.profile.mcpServers ?? []).includes(browserSummary.mode),
+    browserCLI?.enabled
+      ? browserCLI.agentScope === "all" || browserCLI.agentIds?.includes(agent.id)
+      : (agent.profile.mcpServers ?? []).includes(browserSummary.mode),
   ).length;
   const computerAgentCount = activeAgents.filter((agent) =>
     (agent.profile.mcpServers ?? []).includes(CUA_DRIVER_MCP_ID),

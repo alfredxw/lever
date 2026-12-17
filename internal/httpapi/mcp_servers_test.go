@@ -263,3 +263,19 @@ func TestMCPServersControlPlaneCRUDProbeSecretsAndClaudeChrome(t *testing.T) {
 	codexCfg.Chrome = true
 	f.request("POST", "/providers", codexCfg, 400, nil)
 }
+
+func TestBrowserExtensionTokenWriteOnly(t *testing.T) {
+	f := newFixture(t)
+	const path = "/automation/browser-cli/token"
+	f.request("PUT", path, map[string]string{}, 400, nil)
+	f.request("PUT", path, map[string]string{"token": "bad\nvalue"}, 400, nil)
+	for _, token := range []string{"PLAYWRIGHT_MCP_EXTENSION_TOKEN=test-private-browser-value", ""} {
+		var response map[string]bool
+		f.request("PUT", path, map[string]string{"token": token}, 200, &response)
+		var env model.AutomationEnvironment
+		f.request("GET", "/automation/environment", nil, 200, &env)
+		if response["saved"] != (token != "") || env.BrowserTokenSaved != (token != "") {
+			t.Fatal("unexpected token status")
+		}
+	}
+}

@@ -40,6 +40,7 @@ var UsageText = workspaceHelp(`Usage: lever [server flags]
        lever memory read|append|replace|utterances|suggest [flags]
        lever resources list|query|read [flags]
        lever larkx status|chats|search|send [flags]
+       lever browser attach
        lever task complete [flags]
        lever transfer list|send|fetch [flags]
        lever automations list|get|create|update|enable|disable|archive|run|history|emit|import-codex [flags]
@@ -65,6 +66,11 @@ func RunWithInput(args []string, dataDir string, in io.Reader, out, errOut io.Wr
 		return true, err
 	}
 	switch args[0] {
+	case "browser":
+		if len(args) != 2 || args[1] != "attach" {
+			return true, errors.New("usage: lever browser attach")
+		}
+		return true, request(dataDir, http.MethodPost, "/browser/attach", strings.TrimSpace(os.Getenv(executionTokenEnv)), nil, out)
 	case "remote":
 		return true, runRemote(args[1:], dataDir, in, out, errOut)
 	case "agent":

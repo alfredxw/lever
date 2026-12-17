@@ -73,6 +73,30 @@ func (s *Server) mcpServerRoutes(mux *http.ServeMux) {
 		v, err := a.ImportDiscoveredMCPServer(r.Context(), in)
 		respond(w, v, err)
 	})
+	mux.HandleFunc("PUT /api/automation/browser-cli/token", func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Token *string `json:"token"`
+		}
+		if err := readLimit(w, r, &in, 20<<10); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		if in.Token == nil {
+			respond(w, nil, &app.Error{Status: http.StatusBadRequest, Message: "token is required"})
+			return
+		}
+		err := a.SetBrowserToken(*in.Token)
+		respond(w, map[string]bool{"saved": err == nil && *in.Token != ""}, err)
+	})
+	mux.HandleFunc("PUT /api/automation/browser-cli", func(w http.ResponseWriter, r *http.Request) {
+		var in model.BrowserCLI
+		if err := read(w, r, &in); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		v, err := a.SetBrowserCLI(r.Context(), in)
+		respond(w, v, err)
+	})
 	mux.HandleFunc("GET /api/automation/environment", func(w http.ResponseWriter, r *http.Request) {
 		respond(w, a.AutomationEnvironment(r.Context()), nil)
 	})

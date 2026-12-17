@@ -1839,6 +1839,14 @@ ORDER BY json_extract(c.data,'$.updatedAt') DESC, c.rowid DESC LIMIT ?4`, agentI
 		out, err := a.CreateAgentIssueCLI(r.Context(), auth, input)
 		respond(w, out, err)
 	})
+	mux.HandleFunc("POST /browser/attach", func(w http.ResponseWriter, r *http.Request) {
+		auth, ok := requireExecCap(w, r, "Browser connection requires an active execution")
+		if !ok {
+			return
+		}
+		dir, err := a.AttachBrowserCLI(r.Context(), auth)
+		respond(w, map[string]string{"directory": dir}, err)
+	})
 	mux.HandleFunc("POST /task/complete", func(w http.ResponseWriter, r *http.Request) {
 		auth, ok := requireExecCap(w, r, "Completing a task requires an active execution capability")
 		if !ok {

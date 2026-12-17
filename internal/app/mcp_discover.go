@@ -165,7 +165,10 @@ func (a *App) AutomationEnvironment(ctx context.Context) model.AutomationEnviron
 
 	wg.Wait()
 
+	browserCLI, _ := a.browserCLI(ctx)
 	return model.AutomationEnvironment{
+		BrowserCLI:             browserCLI,
+		BrowserTokenSaved:      a.hasBrowserToken(),
 		OS:                     cfg.goos,
 		Arch:                   cfg.goarch,
 		NpxAvailable:           npxErr == nil,
