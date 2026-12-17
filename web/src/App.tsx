@@ -1092,7 +1092,8 @@ export type HubPrimaryPage =
   | "tasks"
   | "automations"
   | "devices"
-  | "settings";
+  | "settings"
+  | "admin";
 
 export type HubNavigateTarget = {
   hostId?: HostId;

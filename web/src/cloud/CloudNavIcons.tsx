@@ -5,7 +5,7 @@ export function CloudNavIcon({
   name,
   size = 19,
 }: {
-  name: "agents" | "tasks" | "automations" | "devices" | "settings";
+  name: "agents" | "tasks" | "automations" | "devices" | "settings" | "admin";
   size?: number;
 }) {
   const maskId = useId();
@@ -109,6 +109,19 @@ export function CloudNavIcon({
           aria-hidden="true"
         >
           <path d="M9.671 4.136a2.34 2.34 0 0 1 4.659 0 2.34 2.34 0 0 0 3.319 1.915 2.34 2.34 0 0 1 2.33 4.033 2.34 2.34 0 0 0 0 3.831 2.34 2.34 0 0 1-2.33 4.033 2.34 2.34 0 0 0-3.319 1.915 2.34 2.34 0 0 1-4.659 0 2.34 2.34 0 0 0-3.32-1.915 2.34 2.34 0 0 1-2.33-4.033 2.34 2.34 0 0 0 0-3.831A2.34 2.34 0 0 1 6.35 6.051a2.34 2.34 0 0 0 3.319-1.915ZM12 8.6a3.4 3.4 0 1 0 0 6.8 3.4 3.4 0 0 0 0-6.8Z" />
+        </svg>
+      );
+    case "admin":
+      return (
+        <svg
+          width={size}
+          height={size}
+          viewBox="0 0 24 24"
+          fill="currentColor"
+          fillRule="evenodd"
+          aria-hidden="true"
+        >
+          <path d="M12.716 2.275a1.5 1.5 0 0 0-1.432 0L4.784 5.83A1.5 1.5 0 0 0 4 7.145v4.316c0 4.682 2.94 8.704 7.367 10.305a1.85 1.85 0 0 0 1.266 0C17.06 20.165 20 16.143 20 11.46V7.145a1.5 1.5 0 0 0-.784-1.315l-6.5-3.555Zm2.814 7.455a.9.9 0 0 0-1.272-1.272l-3.158 3.158-1.358-1.358a.9.9 0 1 0-1.272 1.272l1.994 1.994a.9.9 0 0 0 1.272 0l3.794-3.794Z" />
         </svg>
       );
   }

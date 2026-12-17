@@ -38,6 +38,8 @@ export interface CloudEntitlements {
   accountId: string;
   plan: string;
   status: string;
+  provider?: string;
+  currentPeriodEnd?: string;
   maxOnlineHosts: number;
   maxDevices: number;
   monthlyRelayBytes: number;
@@ -181,7 +183,7 @@ export function normalizeOrigin(raw: string): string {
 
 const DEFAULT_CLOUD_FETCH_TIMEOUT_MS = 15_000;
 
-async function cloudFetch<T>(
+export async function cloudFetch<T>(
   baseUrl: string,
   method: string,
   path: string,
@@ -483,6 +485,7 @@ export async function getCloudMe(
   account: CloudAccount;
   entitlements: CloudEntitlements;
   session?: CloudMeSessionMeta;
+  isAdmin?: boolean;
 }> {
   return cloudFetch(baseUrl, "GET", "/v1/me", { accessToken });
 }

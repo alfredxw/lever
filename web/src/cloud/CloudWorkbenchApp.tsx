@@ -1,4 +1,6 @@
 import {
+  lazy,
+  Suspense,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -78,6 +80,8 @@ import {
   type NavigationSizing,
 } from "@/components/workbench/PrimaryNavigation";
 import { NavigationSplitFooter } from "@/components/workbench/NavigationSplitFooter";
+
+const LazyCloudAdminPage = lazy(() => import("./CloudAdminPage"));
 import { SecondarySidebar } from "@/components/workbench/SecondarySidebar";
 import { AccountAvatar } from "@/features/cloud/AccountAvatar";
 import {
@@ -1639,6 +1643,10 @@ function AuthenticatedCloudWorkbench({
     (Boolean(persisted.session.ephemeral) ||
       Boolean(selfCloudDevice?.endorsementExp) ||
       Boolean(cloudMeQuery.data?.session?.ephemeral));
+  const isCloudAdmin =
+    persisted.mode === "cloud" &&
+    !isTemporaryCloudSession &&
+    Boolean(cloudMeQuery.data?.isAdmin);
 
   useEffect(() => {
     if (
@@ -2557,6 +2565,23 @@ function AuthenticatedCloudWorkbench({
 
           <div className="hub-nav-spacer flex-1" />
 
+          {isCloudAdmin && (
+            <button
+              type="button"
+              className={cn(
+                "navigation-item",
+                section === "admin" && "active",
+              )}
+              aria-label={t("cloudAdmin.navLabel")}
+              title={t("cloudAdmin.navLabel")}
+              aria-current={section === "admin" ? "page" : undefined}
+              onClick={() => setSection("admin")}
+            >
+              <CloudNavIcon name="admin" />
+              <span>{t("cloudAdmin.navLabel")}</span>
+            </button>
+          )}
+
           <NavigationSplitFooter
             visualState={footerVisualState}
             label={accountLabel}
@@ -2605,6 +2630,7 @@ function AuthenticatedCloudWorkbench({
       verifiedHosts,
       tunnels,
       isCloudEndorsed,
+      isCloudAdmin,
       accountMenuOpen,
       handleFullLogout,
       qc,
@@ -2664,6 +2690,43 @@ function AuthenticatedCloudWorkbench({
 
   const renderPage = useCallback(
     (page: Exclude<HubPrimaryPage, "agents" | "tasks" | "automations">) => {
+      if (page === "admin") {
+        if (persisted.mode === "cloud" && isCloudAdmin) {
+          return (
+            <Suspense
+              fallback={
+                <div className="workspace-frame flex items-center justify-center">
+                  <Loader2 className="size-5 animate-spin text-muted-foreground" />
+                </div>
+              }
+            >
+              <LazyCloudAdminPage
+                controlPlaneUrl={persisted.controlPlaneUrl}
+                currentAccountId={persisted.account.id}
+                getAccessToken={getValidAccessToken}
+                sidebarOpen={sidebarOpen}
+                onSidebarOpenChange={setSidebarOpen}
+              />
+            </Suspense>
+          );
+        }
+        return (
+          <div className="workspace-frame flex items-center justify-center p-6">
+            {persisted.mode === "cloud" && cloudMeQuery.isLoading ? (
+              <Loader2 className="size-5 animate-spin text-muted-foreground" />
+            ) : (
+              <Empty>
+                <EmptyHeader>
+                  <EmptyTitle>{t("cloudAdmin.noAccessTitle")}</EmptyTitle>
+                  <EmptyDescription>
+                    {t("cloudAdmin.noAccessDesc")}
+                  </EmptyDescription>
+                </EmptyHeader>
+              </Empty>
+            )}
+          </div>
+        );
+      }
       const devices =
         cloudDevicesQuery.data?.devices.filter((d) => !d.revokedAt) ?? [];
       const verifiedMap = cloudDevicesQuery.data?.verifiedMap;
@@ -3613,6 +3676,8 @@ function AuthenticatedCloudWorkbench({
       renderPageTunnels,
       identity,
       isCloudEndorsed,
+      isCloudAdmin,
+      cloudMeQuery.isLoading,
       isTemporaryCloudSession,
       webPushSupported,
       webPushBusy,

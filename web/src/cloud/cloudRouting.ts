@@ -4,14 +4,16 @@ export type CloudRouteSection =
   | "automations"
   | "inbox"
   | "devices"
-  | "settings";
+  | "settings"
+  | "admin";
 
 export type CloudPrimaryPage =
   | "agents"
   | "tasks"
   | "automations"
   | "devices"
-  | "settings";
+  | "settings"
+  | "admin";
 
 export interface CloudDeepLinkTarget {
   hostId?: string;
@@ -158,6 +160,8 @@ function parseSectionSlug(slug: string | undefined): CloudRouteSection | null {
     case "settings":
     case "me":
       return "settings";
+    case "admin":
+      return "admin";
     default:
       return null;
   }

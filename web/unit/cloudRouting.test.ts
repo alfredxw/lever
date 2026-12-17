@@ -17,6 +17,7 @@ test("parseCloudLocation handles primary hash sections on static SPA hosts", () 
     ["#/automations", "automations", "automations"],
     ["#/devices", "devices", "devices"],
     ["#/settings", "settings", "settings"],
+    ["#/admin", "admin", "admin"],
   ] as const) {
     assert.deepEqual(
       parseCloudLocation({ pathname: "/cloud.html", search: "", hash }),
