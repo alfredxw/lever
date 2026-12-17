@@ -6,6 +6,7 @@ import {
   classifyChatSource,
   filterChatHistory,
   preferredAgentChat,
+  preferredMasterChat,
   type ChatHistoryOverview,
 } from "../src/components/workbench/chatHistoryModel.ts";
 
@@ -508,4 +509,24 @@ test("buildChatHistory prioritizes chats with un-cleared topics ahead of newer c
     ["c-older-active", "c-newest-main", "c-newer-cleared"],
   );
   assert.equal(revived.entries[0].activeTopicCount, 1);
+});
+
+test("master prefers continuous user chat and never falls back to external activity", () => {
+  const other = [
+    makeChat({ id: "channel", channel: "feishu" }),
+    makeChat({ id: "automation", source: "automation" }),
+    makeChat({ id: "task", taskId: "task-1" }),
+    makeChat({ id: "worker", agentId: "agent-2" }),
+  ];
+  const topic = makeChat({ id: "recent" });
+  const main = makeChat({ id: "main" });
+  const conversations = [
+    makeConversation({ id: "s1", chatId: topic.id, kind: "topic" }),
+    makeConversation({ id: "s2", chatId: main.id }),
+  ];
+  const pick = (chats: Chat[]) =>
+    preferredMasterChat({ chats, conversations }, "agent-1");
+  assert.equal(pick([...other, topic, main]), main);
+  assert.equal(pick([...other, topic]), topic);
+  assert.equal(pick(other), undefined);
 });

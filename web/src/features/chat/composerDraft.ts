@@ -2,6 +2,7 @@ import {
   createContext,
   useCallback,
   useContext,
+  useLayoutEffect,
   useMemo,
   useSyncExternalStore,
   type Context,
@@ -819,7 +820,7 @@ export function migrateDeviceDrafts(
   });
 }
 
-export function useComposerDraft(key: string) {
+export function useComposerDraft(key: string, defaultToMain = false) {
   const subscribe = useCallback(
     (notify: () => void) => {
       attachStorageListener();
@@ -831,6 +832,23 @@ export function useComposerDraft(key: string) {
   const getSnapshot = useCallback(() => getStoredRaw(storageKey(key)), [key]);
   const raw = useSyncExternalStore(subscribe, getSnapshot);
   const draft = useMemo(() => readDraft(key, raw), [key, raw]);
+
+  // A mode-only draft can carry the old topic default. Keep real drafts and
+  // in-flight submissions intact, and only apply the default on entry.
+  useLayoutEffect(() => {
+    if (!defaultToMain || readSubmission(key)) return;
+    const current = readDraft(key, getStoredRaw(storageKey(key)));
+    if (
+      current.topic &&
+      !hasInput(current) &&
+      !current.comparisonAgents &&
+      !current.side &&
+      !current.workingCopyId &&
+      !current.afterRunIds
+    ) {
+      saveComposerDraft(key, { ...current, topic: false });
+    }
+  }, [key, defaultToMain]);
 
   function updateDraft(change: Draft | ((current: Draft) => Draft)) {
     // An upload or send can finish after the original composer has unmounted.

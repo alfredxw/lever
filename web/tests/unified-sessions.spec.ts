@@ -198,3 +198,55 @@ test("unified all-sessions hub merges main and topic sessions, stays in list on 
     sideStrip.getByRole("tab", { name: "全部会话", exact: true }),
   ).toBeVisible();
 });
+
+test("master defaults to continuous chat, keeps topics inline and can return from all sessions", async ({
+  page,
+}) => {
+  await page.goto(context().url);
+  await page.waitForURL((address) => !address.hash);
+  const master = page.locator(".sidebar-secretary-chat");
+  await master.click();
+  const composer = page.locator(".attention-inbox-page .composer:visible");
+  const mode = composer.locator(".composer-mode-button");
+  const send = async (text: string) => {
+    await composer.getByRole("textbox", { name: "发送消息" }).fill(text);
+    const response = page.waitForResponse(
+      (res) =>
+        res.url().endsWith("/api/messages") &&
+        res.request().method() === "POST",
+    );
+    await composer.getByRole("button", { name: "发送", exact: true }).click();
+    const result = await response;
+    expect(result.ok()).toBeTruthy();
+    const run = (await result.json()) as Run;
+    await waitRunCompleted(page, run.id);
+    return run;
+  };
+  await expect(mode).toHaveAttribute("aria-pressed", "false");
+  const first = await send("主对话第一条");
+  expect(first.operation).toBe("main");
+  await expect(mode).toHaveAttribute("aria-pressed", "false");
+  await mode.click();
+  const topic = await send("独立的主助手话题");
+  expect(topic.operation).toBe("topic");
+  expect(topic.chatId).toBe(first.chatId);
+  await expect(
+    page.locator(".topic-thread").filter({ hasText: "独立的主助手话题" }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "返回全部会话" }).click();
+  await expect(mode).toHaveCount(0);
+  await master.click();
+  await expect(mode).toHaveAttribute("aria-pressed", "false");
+  const next = await send("继续刚才的主对话");
+  expect(next.sessionId).toBe(first.sessionId);
+  await mode.click();
+  await composer
+    .getByRole("textbox", { name: "发送消息" })
+    .fill("保留话题草稿");
+  await page.reload();
+  await master.click();
+  await expect(mode).toHaveAttribute("aria-pressed", "true");
+  await expect(
+    composer.getByRole("textbox", { name: "发送消息" }),
+  ).toContainText("保留话题草稿");
+});

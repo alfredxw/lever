@@ -82,6 +82,7 @@ export function WorkspaceStart({
   chats,
   conversations,
   visible,
+  defaultToMain,
   hasDraft,
   allowedTools,
   onFocus,
@@ -95,6 +96,7 @@ export function WorkspaceStart({
   chats: Chat[];
   conversations: Conversation[];
   visible: boolean;
+  defaultToMain?: boolean;
   hasDraft: boolean;
   allowedTools?: readonly WorkspaceTool[];
   onFocus: () => void;
@@ -149,6 +151,7 @@ export function WorkspaceStart({
             </header>
             {!agent.archived && !hasDraft && (
               <NewChatComposer
+                defaultToMain={defaultToMain}
                 agent={agent}
                 agents={agents}
                 visible={visible}

@@ -13,6 +13,7 @@ export { draftChatId };
 type NewChatProps = {
   agent: Agent;
   agents: Agent[];
+  defaultToMain?: boolean;
   visible: boolean;
   onSent: (chatId: string, sessionId?: string) => void;
 };
@@ -21,6 +22,7 @@ export function NewChatComposer({
   agent,
   agents,
   visible,
+  defaultToMain,
   autoFocus,
   onSent,
 }: NewChatProps & { autoFocus?: boolean }) {
@@ -33,7 +35,8 @@ export function NewChatComposer({
         autoFocus={autoFocus}
         visible={visible}
         draftAgentId={agent.id}
-        newSessionOnly
+        defaultToMain={defaultToMain}
+        newSessionOnly={!defaultToMain}
         profile={agent.profile}
         archived={agent.archived}
         onSent={(result) =>

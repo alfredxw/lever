@@ -149,6 +149,33 @@ export function preferredAgentChat<
   return fallback;
 }
 
+// Keep the continuous conversation even when a newer Chat only has topics.
+// Never route a direct message to a channel, task or automation by default.
+export function preferredMasterChat(
+  overview: Pick<ChatHistoryOverview, "chats" | "conversations">,
+  agentId: string,
+): Chat | undefined {
+  const userChats = overview.chats.filter(
+    (chat) =>
+      chat.agentId === agentId &&
+      (!chat.source || chat.source === "user") &&
+      !chat.channel &&
+      !chat.taskId &&
+      !chat.noteId,
+  );
+  const mainIds = new Set(
+    overview.conversations
+      .filter(
+        (session) =>
+          session.agentId === agentId &&
+          session.kind === "main" &&
+          !session.backgroundOnly,
+      )
+      .map((session) => session.chatId),
+  );
+  return userChats.find((chat) => mainIds.has(chat.id)) ?? userChats[0];
+}
+
 function aggregateStatus(
   runs: readonly ChatHistoryRun[],
   hasPendingRequest: boolean,

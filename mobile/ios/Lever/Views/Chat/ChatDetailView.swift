@@ -62,6 +62,10 @@ struct ChatDetailView: View {
             _afterRunIds = State(initialValue: draft.afterRunIds)
             _comparisonAgentIds = State(initialValue: draft.comparisonAgents)
             _comparisonSharedScope = State(initialValue: draft.comparisonSharedScope ?? false)
+        } else if route.scope != .allTopics {
+            _composeNewTopic = State(initialValue: !MasterAgentIdentity.isMasterAgent(
+                store: store, deviceId: route.deviceId, agentId: route.agentId
+            ))
         }
 
         if route.scope == .allTopics {
@@ -3365,7 +3369,7 @@ struct ChatDetailView: View {
             comparisonSelections = [:]
         } else {
             composerText = ""
-            composeNewTopic = true
+            composeNewTopic = isAllTopicsMode || !isMasterChat
             selectedWorkingCopyId = nil
             draftReferences = []
             draftAttachments = []

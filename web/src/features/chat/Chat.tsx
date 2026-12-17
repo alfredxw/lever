@@ -172,6 +172,7 @@ type ChatProps = {
   /** Standalone single-chat mode (detached side-pane or cross-agent chat); hides cross-chat switcher. */
   standalone?: boolean;
   /** Controlled container mode when hosted inside the primary `chats` hub tab. */
+  defaultToMain?: boolean;
   chatMode?: ChatHubMode;
   onHubChange?: (patch: ChatHubPatch) => void;
   onDetachChat?: (chatId: string, title: string) => void;
@@ -274,6 +275,7 @@ export const Chat = memo(function Chat(props: ChatProps) {
 function ChatContent(props: ChatProps) {
   const {
     tabId,
+    defaultToMain,
     standalone = false,
     chatMode,
     onHubChange,
@@ -1639,6 +1641,7 @@ function ChatContent(props: ChatProps) {
         />
         <div className="chat-view-content">
           <NewChat
+            defaultToMain={defaultToMain}
             visible={visible}
             agent={agent}
             agents={agents}
@@ -2313,6 +2316,7 @@ function ChatContent(props: ChatProps) {
             chatId={aggregateDraftAgentId ? "" : sendChatId}
             draftAgentId={aggregateDraftAgentId}
             draftKeyOverride={aggregateAll ? draftChatId(agent.id) : undefined}
+            defaultToMain={defaultToMain && !aggregateAll}
             newSessionOnly={aggregateAll}
             session={aggregateAll ? undefined : main}
             profile={agent.profile}

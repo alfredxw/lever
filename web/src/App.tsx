@@ -47,7 +47,7 @@ import {
   WorkspaceActions,
   WorkspacePanelControls,
 } from "@/components/workbench/WorkspaceActions";
-import { preferredAgentChat } from "@/components/workbench/chatHistoryModel";
+import { preferredAgentChat, preferredMasterChat } from "@/components/workbench/chatHistoryModel";
 import { WorkspaceDivider } from "@/components/workbench/WorkspaceDivider";
 import {
   selectAgentActivity,
@@ -2036,12 +2036,21 @@ export default function App({
         : [],
     [selectedActivity?.chats, selectedAddr],
   );
+  const masterChat = useMemo(() => {
+    if (!secretaryEntry) return;
+    const overview = overviewsByHost.get(secretaryEntry.hostId);
+    if (!overview) return;
+    return preferredMasterChat(overview, secretaryEntry.agent.id);
+  }, [secretaryEntry, overviewsByHost]);
+  const isMaster = secretaryEntry?.key === selected;
   const firstChat = useMemo(
     () =>
-      selectedAddr
-        ? preferredAgentChat(activityChats, selectedAddr.agentId)
-        : undefined,
-    [activityChats, selectedAddr],
+      isMaster
+        ? masterChat
+        : selectedAddr
+          ? preferredAgentChat(activityChats, selectedAddr.agentId)
+          : undefined,
+    [activityChats, selectedAddr, isMaster, masterChat],
   );
   const fallback = useMemo<Workspace>(
     () => ({
@@ -2051,14 +2060,14 @@ export default function App({
               id: chatHubTabId(selected),
               kind: "chats",
               title: t("chat.activeChatsAll"),
-              chatMode: "all",
+              chatMode: isMaster ? "chat" : "all",
               chatId: firstChat.id,
             },
           ]
         : [],
       selected: firstChat ? chatHubTabId(selected) : "",
     }),
-    [firstChat, selected, t],
+    [firstChat, isMaster, selected, t],
   );
   const {
     workspaces,
@@ -2079,6 +2088,18 @@ export default function App({
     toggleSideMaximized,
     resizePanes,
   } = useWorkspaces(selected, fallback, workspaceStorageKey);
+  // Restore the old persisted hub once. Explicit navigation to All Sessions
+  // during this session must stay there, including while new messages arrive.
+  const restoredMaster = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (!secretaryEntry || restoredMaster.current === secretaryEntry.key) return;
+    const key = secretaryEntry.key;
+    restoredMaster.current = key;
+    const tab = workspaces[key]?.tabs.find((item) => item.kind === "chats");
+    if (tab && !tab.expandedTopicId && tab.chatMode !== "draft" && masterChat) {
+      updateChatHub(key, { chatMode: "chat", chatId: masterChat.id });
+    }
+  }, [secretaryEntry, masterChat, workspaces, updateChatHub]);
   const allChats = selectedOverview?.chats ?? noChats;
   const tabStrips = useMemo(() => {
     const strips: Record<Pane, WorkspaceTab[]> = { main: [], side: [] };
@@ -2091,7 +2112,12 @@ export default function App({
     );
     for (const tab of workspace.tabs) {
       let title = tab.title;
-      if (tab.kind === "chats") title = t("chat.activeChatsAll");
+      if (tab.kind === "chats")
+        title = t(
+          isMaster && tab.chatMode === "chat"
+            ? "workspace.chat"
+            : "chat.activeChatsAll",
+        );
       else if (tab.kind === "chat") title = chatTitles.get(tab.id) ?? title;
       else if (tab.kind === "topic")
         title =
@@ -2123,6 +2149,7 @@ export default function App({
     agent,
     sharedWorkspace,
     allChats,
+    isMaster,
     selectedOverview?.conversations,
     workspace.tabs,
     pluginViews.byKey,
@@ -3317,7 +3344,10 @@ export default function App({
           id: hubId,
           kind: "chats",
           title: t("chat.activeChatsAll"),
-          chatMode: hasAgentSessions ? "all" : "draft",
+          chatMode:
+            hasAgentSessions && (agentKey !== secretaryEntry?.key || masterChat)
+              ? "all"
+              : "draft",
           ...(preferredChatId ? { chatId: preferredChatId } : {}),
           expandedTopicId: undefined,
         };
@@ -3369,7 +3399,7 @@ export default function App({
       return;
     }
     const hubId = openChatInHub(agentKey, chatId, {
-      chatMode: "all",
+      chatMode: agentKey === secretaryEntry?.key ? "chat" : "all",
       pane: fallbackPane,
       activatePane: focus,
       clearExpandedTopic: true,
@@ -5588,6 +5618,18 @@ export default function App({
     const agentKey = agentAddressKey(hostId, target.id);
     const hostOverview = overviewsByHost.get(hostId);
     const hostActivity = activitiesByHost.get(hostId);
+    if (agentKey === secretaryEntry?.key) {
+      if (masterChat) {
+        openChatInHub(agentKey, masterChat.id, {
+          chatMode: "chat",
+          clearExpandedTopic: true,
+        });
+        choose(agentKey);
+      } else {
+        newChat(hostId, target.id, "main");
+      }
+      return;
+    }
     const remembered = workspaces[agentKey]?.lastChatId;
     const chat =
       hostOverview?.chats.find(
@@ -6470,6 +6512,7 @@ export default function App({
                                 key={selected}
                                 agent={agent}
                                 agents={agents}
+                                defaultToMain={isMaster}
                                 chats={activityChats}
                                 conversations={
                                   selectedActivity?.conversations ?? []
@@ -6916,6 +6959,10 @@ export default function App({
                                                 }
                                                 positions={panelPositions}
                                                 tabId={t.id}
+                                                defaultToMain={
+                                                  isChatHub &&
+                                                  owner === secretaryEntry?.key
+                                                }
                                                 standalone={!isChatHub}
                                                 chatMode={
                                                   isChatHub

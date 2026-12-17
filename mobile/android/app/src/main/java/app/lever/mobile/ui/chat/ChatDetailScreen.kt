@@ -499,6 +499,7 @@ fun ChatDetailScreen(
             draftKey = draftKey,
             isChatComposer = true,
             newSessionOnly = isAllSessions,
+            defaultToMain = isMasterChat && !isAllSessions,
             initialDraft = state.composerDrafts[draftKey],
             quotedMessage = quotedMessage,
             onClearQuote = { quotedMessage = null },

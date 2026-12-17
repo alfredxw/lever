@@ -199,6 +199,7 @@ type ComposerProps = {
   profile: Profile;
   reply?: boolean;
   fixedSession?: boolean;
+  defaultToMain?: boolean;
   newSessionOnly?: boolean;
   draftKeyOverride?: string;
   topicLauncher?: { topicId: string };
@@ -277,6 +278,7 @@ export function areComposerPropsEqual(
     prev.profile === next.profile &&
     prev.reply === next.reply &&
     prev.fixedSession === next.fixedSession &&
+    prev.defaultToMain === next.defaultToMain &&
     prev.newSessionOnly === next.newSessionOnly &&
     prev.draftKeyOverride === next.draftKeyOverride &&
     prev.topicLauncher?.topicId === next.topicLauncher?.topicId &&
@@ -310,6 +312,7 @@ export const Composer = memo(function Composer({
   profile,
   reply,
   fixedSession,
+  defaultToMain,
   newSessionOnly,
   draftKeyOverride,
   topicLauncher,
@@ -342,7 +345,7 @@ export const Composer = memo(function Composer({
       recoverTopicLauncherDraft(chatId, scope);
   }, [chatId, draftAgentId, fixedSession, newSessionOnly, reply, scope]);
   const sending = useIsMutating({ mutationKey: ["message", key] }) > 0;
-  const [draft, setDraft] = useComposerDraft(draftKey);
+  const [draft, setDraft] = useComposerDraft(draftKey, defaultToMain);
   const preferences = useRuntimePreferences(agentId);
   const pending = readSubmission(draftKey);
   const prompt = serializePrompt(draft.content);

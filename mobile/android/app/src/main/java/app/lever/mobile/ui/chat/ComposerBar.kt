@@ -78,6 +78,7 @@ fun ComposerBar(
     editingSentRun: ArchiveRecord? = null,
     onCancelEditSent: (() -> Unit)? = null,
     newSessionOnly: Boolean = false,
+    defaultToMain: Boolean = false,
     isLaunchingNewTopic: Boolean = false,
     hasOtherModeDraft: Boolean = false,
     newTopicAgentName: String? = null,
@@ -133,7 +134,7 @@ fun ComposerBar(
             runCatching { focusRequester.requestFocus() }
         }
     }
-    var composeNewTopic by remember(draftKey) { mutableStateOf(initialDraft?.composeNewTopic ?: true) }
+    var composeNewTopic by remember(draftKey) { mutableStateOf(initialDraft?.composeNewTopic ?: !defaultToMain) }
     LaunchedEffect(editingSentRun?.id) {
         val target = editingSentRun ?: return@LaunchedEffect
         text = target.text.orEmpty()
