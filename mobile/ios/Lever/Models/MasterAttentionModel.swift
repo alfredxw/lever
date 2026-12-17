@@ -374,6 +374,7 @@ enum MasterAttentionProjector {
                 }
             var seenAutoPlan: Set<String> = []
             var coveredWorkTaskKeys: Set<String> = []
+            let nowMs = Int64(now.timeIntervalSince1970 * 1000)
             for (deviceId, run) in autoEntries {
                 guard !works.isAutomationRunDone(deviceId, run) else { continue }
                 let runKey = "\(deviceId):\(run.id)"
@@ -382,7 +383,19 @@ enum MasterAttentionProjector {
                 let agentRec = works.resolveRunAgentRecord(deviceId, run: run, plan: plan)
                 let agentName = agentRec?.title?.nilIfEmpty ?? plan?.name ?? L("自动化", "Automation")
 
-                if let until = snoozedAutomationUntil[runKey], until > now {
+                let serverSnoozeDate: Date? = (run.snoozedUntil ?? 0) > nowMs
+                    ? Date(timeIntervalSince1970: TimeInterval(run.snoozedUntil!) / 1000.0)
+                    : nil
+                let fallbackSnoozeDate: Date? = snoozedAutomationUntil[runKey].flatMap { $0 > now ? $0 : nil }
+                let effectiveSnoozeDate: Date? = {
+                    if let s = serverSnoozeDate, let f = fallbackSnoozeDate { return max(s, f) }
+                    return serverSnoozeDate ?? fallbackSnoozeDate
+                }()
+
+                if let until = effectiveSnoozeDate {
+                    for wid in run.workItemIds ?? [] {
+                        coveredWorkTaskKeys.insert("\(deviceId)|\(wid)")
+                    }
                     snoozed.append(MasterSnoozedItem(
                         id: itemId,
                         domain: .automation,
@@ -394,7 +407,17 @@ enum MasterAttentionProjector {
                     continue
                 }
 
-                guard works.runNeedsAttention(deviceId, run) else { continue }
+                if !works.runNeedsAttention(deviceId, run, now: now) {
+                    // Match Desktop auto-convergence: if the automation run converged
+                    // without unaccepted triage proposals, cover its linked work items so
+                    // they don't resurface as orphan Works cards.
+                    if !works.hasPendingRunWorkItems(deviceId, run) {
+                        for wid in run.workItemIds ?? [] {
+                            coveredWorkTaskKeys.insert("\(deviceId)|\(wid)")
+                        }
+                    }
+                    continue
+                }
                 let hasFollowUp = (run.replyCount ?? 0) > 0
                     || (run.latestRunId != nil && !(run.latestRunId ?? "").isEmpty && run.latestRunId != run.execution?.runId)
                 let effectiveStatus = (hasFollowUp ? run.latestStatus : nil) ?? run.status
@@ -478,6 +501,13 @@ enum MasterAttentionProjector {
                 if let execStatus = task.execution?.status,
                    execStatus == "queued" || execStatus == "starting" || execStatus == "running" || execStatus == "cancelling" {
                     continue
+                }
+                if let execSessionId = task.execution?.sessionId, !execSessionId.isEmpty {
+                    let overlay = store.activeSessionOverlay(for: task.deviceId)
+                    if let st = overlay[execSessionId]?.status,
+                       st == "queued" || st == "starting" || st == "running" || st == "cancelling" {
+                        continue
+                    }
                 }
 
                 let itemId = "work:\(task.id)"

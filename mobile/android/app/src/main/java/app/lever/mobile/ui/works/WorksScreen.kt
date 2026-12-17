@@ -71,6 +71,7 @@ fun WorksScreen(
     state: LeverUiState,
     worksStore: WorksStore,
     onOpenNote: (deviceId: String, noteId: String) -> Unit,
+    onOpenPending: ((MasterAttentionFilter) -> Unit)? = null,
 ) {
     val colors = LeverTheme.colors
     val view = LocalView.current
@@ -193,6 +194,44 @@ fun WorksScreen(
         ) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(L("工作", "Works"), style = MaterialTheme.typography.headlineSmall, color = colors.inkPrimary)
+                val pendingWorksCount = remember(
+                    state.devices,
+                    state.feedRows,
+                    worksState.automationsByDevice,
+                    worksState.unifiedTasks,
+                    deviceFilter,
+                    state.masterOptimisticDismissedIds,
+                    state.masterSnoozedAutomationsMs,
+                ) {
+                    MasterAttentionProjector.project(
+                        devices = state.devices,
+                        feedRows = state.feedRows,
+                        pendingRequests = state.pendingAttentionRequests,
+                        pendingScripts = state.pendingScriptDecisions,
+                        automationsByDevice = worksState.automationsByDevice,
+                        unifiedTasks = worksState.unifiedTasks,
+                        includedDeviceIds = deviceFilter?.let { setOf(it) },
+                        dismissedIds = state.masterOptimisticDismissedIds,
+                        snoozedAutomationUntilMs = state.masterSnoozedAutomationsMs,
+                    ).worksCount
+                }
+                if (pendingWorksCount > 0 && onOpenPending != null) {
+                    Text(
+                        text = L("$pendingWorksCount 待处理 ›", "$pendingWorksCount pending ›"),
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.inkPrimary,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(colors.surfaceInset)
+                            .border(0.5.dp, colors.hairlineStrong, RoundedCornerShape(999.dp))
+                            .iosPressClickable {
+                                LeverHaptics.light(view)
+                                onOpenPending(MasterAttentionFilter.WORKS)
+                            }
+                            .padding(horizontal = 9.dp, vertical = 3.dp),
+                    )
+                }
                 if (worksState.pendingChangesCount > 0) {
                     Text(
                         text = L("${worksState.pendingChangesCount} 待同步", "${worksState.pendingChangesCount} pending"),

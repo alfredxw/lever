@@ -361,4 +361,42 @@ class MasterAttentionProjectorTest {
 
         assertEquals(listOf("auto:dev-1:auto-pending-decision"), snap.pending.map { it.id })
     }
+
+    @Test
+    fun serverSnoozedAutomationMovesToSnoozedAndCoversLinkedProposals() {
+        val nowMs = 1_750_000_000_000L
+        val onlineDev = hostDevice("dev-1", online = true)
+        val snoozedRun = AutomationRun(
+            id = "auto-snoozed-1",
+            automationId = "plan-1",
+            name = "Morning Digest",
+            status = "completed",
+            snoozedUntil = nowMs + 7_200_000L,
+            reportItems = listOf("Summary item"),
+            workItemIds = listOf("linked-triage-1"),
+            notificationState = "active",
+        )
+        val linkedTriage = UnifiedTaskItem(
+            deviceId = "dev-1",
+            deviceName = "MacBook",
+            taskId = "linked-triage-1",
+            sourceKind = "manual",
+            title = "Follow up on digest",
+            boardStatus = "triage",
+            accepted = false,
+        )
+
+        val snap = MasterAttentionProjector.project(
+            devices = listOf(onlineDev),
+            feedRows = emptyList(),
+            pendingRequests = emptyList(),
+            pendingScripts = emptyList(),
+            automationsByDevice = mapOf("dev-1" to AutomationSnapshot(runs = listOf(snoozedRun))),
+            unifiedTasks = listOf(linkedTriage),
+            nowMs = nowMs,
+        )
+
+        assertTrue(snap.pending.isEmpty())
+        assertEquals(listOf("auto:dev-1:auto-snoozed-1"), snap.snoozed.map { it.id })
+    }
 }

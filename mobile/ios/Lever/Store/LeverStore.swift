@@ -645,7 +645,7 @@ final class LeverStore {
     @ObservationIgnored var liveRunsByDevice: [String: [ArchiveRecord]] = [:]
     @ObservationIgnored var trackedActiveRunsByKey: [String: TrackedRunMeta] = [:]
     @ObservationIgnored var recentTerminalRuns: [RecentTerminalRun] = []
-    @ObservationIgnored var onWorksRefreshRequested: (() -> Void)?
+    @ObservationIgnored var onWorksRefreshRequested: ((Bool) -> Void)?
     @ObservationIgnored var activities: LiveActivityCoordinator { .shared }
     @ObservationIgnored private var pendingActivityLink: URL?
     @ObservationIgnored private var pendingPushPayload: String?
@@ -733,6 +733,7 @@ final class LeverStore {
     var isTestingPush: Bool = false
     var pendingTabSelection: String? = nil
     var pendingWorksTaskRoute: PendingWorksTaskRoute? = nil
+    var pendingMasterQuote: MessageQuote? = nil
     @ObservationIgnored private var isApplyingRemotePushSettings = false
     @ObservationIgnored private var lastAppliedBadgeCount: Int = -1
     @ObservationIgnored private var lastAPNsDeviceTokenHex: String? = nil
@@ -1334,7 +1335,7 @@ final class LeverStore {
                 await bridge.watch(true)
                 syncActiveChatWatch(forceRestart: effectiveNetworkChanged || wasBackgroundedLong)
                 await refreshAll(silent: true)
-                onWorksRefreshRequested?()
+                onWorksRefreshRequested?(false)
                 await refreshDirectPeerEndpoints()
                 startPollingLoop()
                 scheduleForegroundPushSync()
@@ -1520,7 +1521,7 @@ final class LeverStore {
             guard !Task.isCancelled, isPaired, isSatisfied, isSceneActive else { return }
             syncActiveChatWatch(forceRestart: true)
             await refreshAll(silent: true)
-            onWorksRefreshRequested?()
+            onWorksRefreshRequested?(true)
         }
     }
 

@@ -22,6 +22,7 @@ struct FeedView: View {
     let onOpenChat: (ChatRoute) -> Void
     let onOpenTopic: (TopicRoute) -> Void
     var onOpenAutomationPlan: ((PlanRoute) -> Void)? = nil
+    var onOpenPending: ((MasterAttentionFilter) -> Void)? = nil
 
     @State private var manuallyCollapsedAgentIds: Set<String> = []
     @State private var manuallyExpandedAgentIds: Set<String> = []
@@ -122,8 +123,10 @@ struct FeedView: View {
     private func openMasterAttentionEntry() {
         Haptics.light()
         swipeCoordinator.closeOpenRow()
-        if let master = masterFeedRow {
-            openAgent(master, topicId: nil, chatIdOverride: master.latestChat?.id, isPrivateOverride: master.isPrivate)
+        if let onOpenPending {
+            onOpenPending(.all)
+        } else if let master = masterFeedRow {
+            openMasterChat(master)
         } else {
             showAttentionSheet = true
         }
@@ -232,7 +235,7 @@ struct FeedView: View {
                                     onOpenChat: {
                                         swipeCoordinator.closeOpenRow()
                                         if isMasterRow {
-                                            openAgent(row, topicId: nil, chatIdOverride: row.latestChat?.id, isPrivateOverride: row.isPrivate)
+                                            openMasterChat(row)
                                         } else {
                                             openAgent(row, topicId: nil)
                                         }
@@ -427,13 +430,8 @@ struct FeedView: View {
                     .foregroundStyle(LeverTheme.inkPrimary)
                     .fixedSize()
 
-                if masterAttentionSnapshot.totalCount > 0 {
-                    feedHeaderAttentionPill(snapshot: masterAttentionSnapshot)
-                        .fixedSize()
-                } else {
-                    connectionDotPill
-                        .layoutPriority(-1)
-                }
+                connectionDotPill
+                    .layoutPriority(-1)
 
                 Spacer(minLength: 4)
 
@@ -884,6 +882,19 @@ struct FeedView: View {
     }
 
     // MARK: - Navigation Helpers
+
+    private func openMasterChat(_ row: AgentFeedRow) {
+        Haptics.light()
+        dismissKeyboard()
+        let target = store.defaultSendChat(deviceId: row.device.id, agentId: row.agentId)
+        onOpenChat(ChatRoute(
+            deviceId: row.device.id,
+            agentId: row.agentId,
+            chatId: target?.chatId,
+            isPrivate: target?.isPrivate ?? false,
+            initialTopicId: nil
+        ))
+    }
 
     private func openAgent(
         _ row: AgentFeedRow,

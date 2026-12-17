@@ -1140,6 +1140,12 @@ struct ChatDetailView: View {
 
                     desktopAlignedComposer
                 }
+                .onChange(of: store.pendingMasterQuote, initial: true) { _, nextQuote in
+                    guard isMasterChat, let nextQuote else { return }
+                    quotedMessage = nextQuote
+                    inputFocused = true
+                    store.pendingMasterQuote = nil
+                }
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
                     onBottomBarHeightChange?(height)
                 }

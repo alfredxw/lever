@@ -751,6 +751,19 @@ class WorksStore(private val parent: LeverStore) {
 
     fun markAutomationRunDone(deviceId: String, runId: String, done: Boolean = true) {
         val payload = buildJsonObject { put("done", done) }
+        _state.update { s ->
+            val snap = s.automationsByDevice[deviceId] ?: return@update s
+            val updatedSnap = snap.copy(
+                runs = snap.runs.map { run ->
+                    if (run.id != runId) run else run.copy(
+                        done = done,
+                        snoozedUntil = if (done) null else run.snoozedUntil,
+                        execution = run.execution?.copy(done = done),
+                    )
+                },
+            )
+            s.copy(automationsByDevice = s.automationsByDevice + (deviceId to updatedSnap))
+        }
         queueOrSendChange(
             deviceId,
             "PATCH",
@@ -760,16 +773,110 @@ class WorksStore(private val parent: LeverStore) {
         )
     }
 
+    fun snoozeAutomationRun(deviceId: String, runId: String, untilMs: Long, silent: Boolean = false) {
+        val clamped = untilMs.coerceAtLeast(0L)
+        _state.update { s ->
+            val snap = s.automationsByDevice[deviceId] ?: return@update s
+            val updatedSnap = snap.copy(
+                runs = snap.runs.map { run ->
+                    if (run.id != runId) run else run.copy(snoozedUntil = clamped.takeIf { it > 0L })
+                },
+            )
+            s.copy(automationsByDevice = s.automationsByDevice + (deviceId to updatedSnap))
+        }
+        val payload = buildJsonObject { put("snoozedUntil", clamped) }
+        queueOrSendChange(
+            deviceId,
+            "PATCH",
+            "/tasks/automation-runs/${LeverStore.enc(runId)}",
+            payload,
+            successBanner = if (silent) null else (if (clamped > 0L) L("已延后", "Snoozed") else L("已唤回", "Unsnoozed")),
+        )
+    }
+
+    fun batchSnoozeAutomationRuns(
+        deviceId: String,
+        runIds: List<String>,
+        untilMs: Long,
+        silent: Boolean = false,
+    ) {
+        if (runIds.isEmpty()) return
+        val clamped = untilMs.coerceAtLeast(0L)
+        val idSet = runIds.toSet()
+        _state.update { s ->
+            val snap = s.automationsByDevice[deviceId] ?: return@update s
+            val updatedSnap = snap.copy(
+                runs = snap.runs.map { run ->
+                    if (run.id !in idSet) run else run.copy(snoozedUntil = clamped.takeIf { it > 0L })
+                },
+            )
+            s.copy(automationsByDevice = s.automationsByDevice + (deviceId to updatedSnap))
+        }
+        parent.scope.launch {
+            val payload = WorksIssueApi.buildBatchAutomationRunsPayload(
+                ids = runIds,
+                done = false,
+                snoozedUntil = clamped,
+            )
+            val batchAttempt = runCatching {
+                LeverBridge.requestVoid(
+                    "POST",
+                    "/api/nodes/${LeverStore.enc(deviceId)}/tasks/automation-runs/batch",
+                    LeverJson.encodeToString(payload),
+                )
+            }
+            if (batchAttempt.isFailure) {
+                val singlePayload = buildJsonObject { put("snoozedUntil", clamped) }
+                for (runId in runIds) {
+                    runCatching {
+                        LeverBridge.requestVoid(
+                            "PATCH",
+                            "/api/nodes/${LeverStore.enc(deviceId)}/tasks/automation-runs/${LeverStore.enc(runId)}",
+                            LeverJson.encodeToString(singlePayload),
+                        )
+                    }
+                }
+            }
+            if (!silent) {
+                parent.showBanner(
+                    if (clamped > 0L) L("已延后 ${runIds.size} 条自动化", "Snoozed ${runIds.size} automations")
+                    else L("已唤回 ${runIds.size} 条自动化", "Unsnoozed ${runIds.size} automations"),
+                )
+            }
+            refreshAll(silent = true)
+        }
+    }
+
     fun batchUpdateAutomationRuns(
         deviceId: String,
         runIds: List<String>,
         done: Boolean = true,
         acceptLinkedIssues: Boolean = false,
+        dismissLinkedIssues: Boolean = false,
         silent: Boolean = false,
     ) {
         if (runIds.isEmpty()) return
+        val idSet = runIds.toSet()
+        _state.update { s ->
+            val snap = s.automationsByDevice[deviceId] ?: return@update s
+            val updatedSnap = snap.copy(
+                runs = snap.runs.map { run ->
+                    if (run.id !in idSet) run else run.copy(
+                        done = done,
+                        snoozedUntil = if (done) null else run.snoozedUntil,
+                        execution = run.execution?.copy(done = done),
+                    )
+                },
+            )
+            s.copy(automationsByDevice = s.automationsByDevice + (deviceId to updatedSnap))
+        }
         parent.scope.launch {
-            val payload = WorksIssueApi.buildBatchAutomationRunsPayload(runIds, done, acceptLinkedIssues)
+            val payload = WorksIssueApi.buildBatchAutomationRunsPayload(
+                ids = runIds,
+                done = done,
+                acceptLinkedIssues = acceptLinkedIssues,
+                dismissLinkedIssues = dismissLinkedIssues,
+            )
             val batchAttempt = runCatching {
                 LeverBridge.requestVoid(
                     "POST",

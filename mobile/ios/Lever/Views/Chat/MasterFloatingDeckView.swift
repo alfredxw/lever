@@ -741,7 +741,12 @@ struct MasterFloatingDeckView: View {
         withAnimation(deckAnimation) {
             selectedIds.subtract(idsToClear)
             if !autoEntries.isEmpty {
-                works.setAutomationRunsDone(autoEntries, done: true)
+                works.setAutomationRunsDone(
+                    autoEntries,
+                    done: true,
+                    acceptLinkedIssues: acceptTriage,
+                    dismissLinkedIssues: !acceptTriage
+                )
             }
             if !triageTasks.isEmpty {
                 works.batchWorkflow(triageTasks, action: acceptTriage ? "accept" : "close")
@@ -798,13 +803,13 @@ struct MasterFloatingDeckView: View {
 
         let untilDate = MasterDateFormat.tomorrowMorning()
         let untilMs = Int64(untilDate.timeIntervalSince1970 * 1000)
-        var snoozedAutos: [(deviceId: String, runId: String)] = []
+        var snoozedAutos: [(device: String, run: AutomationRun)] = []
         var snoozedTasks: [BoardTask] = []
 
         for item in actionable {
             switch item.kind {
             case .automationRun(let deviceId, _, let run, _, _, _):
-                snoozedAutos.append((deviceId: deviceId, runId: run.id))
+                snoozedAutos.append((device: deviceId, run: run))
             case .workTask(let task, _, _, _, _) where task.canSnooze:
                 snoozedTasks.append(task)
             default:
@@ -817,8 +822,8 @@ struct MasterFloatingDeckView: View {
         let idsToClear = Set(actionable.map(\.id))
         withAnimation(deckAnimation) {
             selectedIds.subtract(idsToClear)
-            for entry in snoozedAutos {
-                store.snoozeMasterAutomation(deviceId: entry.deviceId, runId: entry.runId, until: untilDate)
+            if !snoozedAutos.isEmpty {
+                works.batchSetAutomationRunsSnoozedUntil(snoozedAutos, untilMs: untilMs)
             }
             if !snoozedTasks.isEmpty {
                 works.batchWorkflow(snoozedTasks, action: "snooze", snoozedUntil: untilMs)
@@ -831,8 +836,8 @@ struct MasterFloatingDeckView: View {
             duration: 8
         ) {
             withAnimation(deckAnimation) {
-                for entry in snoozedAutos {
-                    store.unsnoozeMasterAutomation(deviceId: entry.deviceId, runId: entry.runId)
+                if !snoozedAutos.isEmpty {
+                    works.batchSetAutomationRunsSnoozedUntil(snoozedAutos, untilMs: 0)
                 }
                 if !snoozedTasks.isEmpty {
                     works.batchWorkflow(snoozedTasks, action: "unsnooze")
@@ -1171,14 +1176,16 @@ struct MasterFloatingDeckView: View {
                     }
                 }
 
-                deckGhostButton(title: L("延后", "Snooze"), disabled: false) {
+                deckGhostButton(title: L("延后", "Snooze"), disabled: disabled) {
                     Haptics.light()
+                    let until = MasterDateFormat.tomorrowMorning()
+                    let untilMs = Int64(until.timeIntervalSince1970 * 1000)
                     withAnimation(deckAnimation) {
-                        store.snoozeMasterAutomation(
-                            deviceId: deviceId,
-                            runId: run.id,
-                            until: MasterDateFormat.tomorrowMorning()
-                        )
+                        if let works {
+                            works.setAutomationRunSnoozedUntil(deviceId, run, untilMs: untilMs)
+                        } else {
+                            store.snoozeMasterAutomation(deviceId: deviceId, runId: run.id, until: until)
+                        }
                     }
                     store.showBanner(L("已延后至明早 09:00", "Snoozed until tomorrow 09:00"))
                 }
@@ -1840,6 +1847,7 @@ struct MasterAttentionHistorySheet: View {
                 Haptics.light()
                 switch item.source {
                 case .automationRun(let deviceId, let run, _):
+                    works?.setAutomationRunSnoozedUntil(deviceId, run, untilMs: 0)
                     store.unsnoozeMasterAutomation(deviceId: deviceId, runId: run.id)
                 case .workTask(let task):
                     works?.workflow(task, "unsnooze")

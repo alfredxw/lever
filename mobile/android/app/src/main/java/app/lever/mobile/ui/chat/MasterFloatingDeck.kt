@@ -222,7 +222,14 @@ fun MasterFloatingDecisionDeck(
 
         val receipt = if (acceptTriage) L("已批量纳入待办", "Batch accepted") else L("已批量标为已处理", "Batch handled")
         for ((deviceId, runIds) in autoByDevice) {
-            store.worksStore.batchUpdateAutomationRuns(deviceId, runIds, done = true, acceptLinkedIssues = acceptTriage, silent = true)
+            store.worksStore.batchUpdateAutomationRuns(
+                deviceId = deviceId,
+                runIds = runIds,
+                done = true,
+                acceptLinkedIssues = acceptTriage,
+                dismissLinkedIssues = !acceptTriage,
+                silent = true,
+            )
         }
         for ((deviceId, issueIds) in triageByDevice) {
             store.worksStore.batchUpdateIssues(deviceId, issueIds, if (acceptTriage) "accept" else "archive", silent = true)
@@ -272,15 +279,14 @@ fun MasterFloatingDecisionDeck(
         LeverHaptics.light(view)
 
         val untilMs = MasterDateFormat.tomorrowMorningMs()
-        val snoozedAutos = mutableListOf<Pair<String, String>>()
+        val autoByDevice = LinkedHashMap<String, MutableList<String>>()
         val worksByDevice = LinkedHashMap<String, MutableList<String>>()
         val ids = actionable.map { it.id }
 
         for (item in actionable) {
             when (val kind = item.kind) {
                 is MasterAttentionKind.AutomationRunItem -> {
-                    snoozedAutos += kind.deviceId to kind.run.id
-                    store.snoozeMasterAutomation(kind.deviceId, kind.run.id, untilMs)
+                    autoByDevice.getOrPut(kind.deviceId) { mutableListOf() }.add(kind.run.id)
                 }
                 is MasterAttentionKind.WorkTaskItem -> {
                     store.markMasterOptimisticDismissed(item.id)
@@ -291,6 +297,9 @@ fun MasterFloatingDecisionDeck(
         }
         selectedIds = selectedIds - ids.toSet()
 
+        for ((deviceId, runIds) in autoByDevice) {
+            store.worksStore.batchSnoozeAutomationRuns(deviceId, runIds, untilMs, silent = true)
+        }
         for ((deviceId, issueIds) in worksByDevice) {
             store.worksStore.batchUpdateIssues(deviceId, issueIds, "snooze", snoozedUntil = untilMs, silent = true)
         }
@@ -302,8 +311,8 @@ fun MasterFloatingDecisionDeck(
         val count = actionable.size
         showUndo(L("已将 $count 项延后至明早 09:00", "Snoozed $count items until tomorrow 09:00")) {
             for (id in ids) store.clearMasterOptimisticDismissed(id)
-            for ((deviceId, runId) in snoozedAutos) {
-                store.unsnoozeMasterAutomation(deviceId, runId)
+            for ((deviceId, runIds) in autoByDevice) {
+                store.worksStore.batchSnoozeAutomationRuns(deviceId, runIds, 0L, silent = true)
             }
             for ((deviceId, issueIds) in worksByDevice) {
                 store.worksStore.batchUpdateIssues(deviceId, issueIds, "unsnooze", silent = true)
@@ -1711,10 +1720,10 @@ private fun MasterDecisionCard(
                         }
                         DeckGhostBtn(
                             text = L("延后", "Snooze"),
-                            enabled = true,
+                            enabled = !disabled,
                             onClick = {
                                 LeverHaptics.light(view)
-                                store.snoozeMasterAutomation(kind.deviceId, run.id, MasterDateFormat.tomorrowMorningMs())
+                                store.worksStore.snoozeAutomationRun(kind.deviceId, run.id, MasterDateFormat.tomorrowMorningMs(), silent = true)
                                 store.showBanner(L("已延后至明早 09:00", "Snoozed until tomorrow 09:00"))
                             },
                         )
@@ -2165,6 +2174,7 @@ fun MasterAttentionHistorySheet(
                                 onRestore = {
                                     LeverHaptics.light(view)
                                     if (snoozed.automationDeviceId != null && snoozed.automationRunId != null) {
+                                        store.worksStore.snoozeAutomationRun(snoozed.automationDeviceId, snoozed.automationRunId, 0L, silent = true)
                                         store.unsnoozeMasterAutomation(snoozed.automationDeviceId, snoozed.automationRunId)
                                     } else if (snoozed.workTask != null) {
                                         store.worksStore.snoozeTask(snoozed.workTask.deviceId, snoozed.workTask.taskId, 0L)

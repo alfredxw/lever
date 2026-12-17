@@ -42,7 +42,7 @@ private enum class AutomationTab {
 
     val label: String
         get() = when (this) {
-            RUNS -> L("收件箱", "Inbox")
+            RUNS -> L("产物记录", "Outputs")
             PLANS -> L("计划列表", "Plans")
         }
 }
@@ -53,6 +53,7 @@ fun AutomationsScreen(
     store: LeverStore,
     state: LeverUiState,
     worksStore: WorksStore,
+    onOpenPending: ((MasterAttentionFilter) -> Unit)? = null,
 ) {
     val colors = LeverTheme.colors
     val view = LocalView.current
@@ -189,6 +190,27 @@ fun AutomationsScreen(
         ) {
             when (activeTab) {
                 AutomationTab.RUNS -> {
+                    val pendingAutoCount = remember(
+                        state.devices,
+                        state.feedRows,
+                        worksState.automationsByDevice,
+                        worksState.unifiedTasks,
+                        deviceFilter,
+                        state.masterOptimisticDismissedIds,
+                        state.masterSnoozedAutomationsMs,
+                    ) {
+                        MasterAttentionProjector.project(
+                            devices = state.devices,
+                            feedRows = state.feedRows,
+                            pendingRequests = state.pendingAttentionRequests,
+                            pendingScripts = state.pendingScriptDecisions,
+                            automationsByDevice = worksState.automationsByDevice,
+                            unifiedTasks = worksState.unifiedTasks,
+                            includedDeviceIds = deviceFilter?.let { setOf(it) },
+                            dismissedIds = state.masterOptimisticDismissedIds,
+                            snoozedAutomationUntilMs = state.masterSnoozedAutomationsMs,
+                        ).automationCount
+                    }
                     if (runs.isEmpty()) {
                         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                             Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(32.dp)) {
@@ -202,6 +224,35 @@ fun AutomationsScreen(
                             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
+                            if (pendingAutoCount > 0 && onOpenPending != null) {
+                                item(key = "pending-auto-banner") {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(13.dp))
+                                            .background(colors.surface)
+                                            .border(0.6.dp, colors.hairlineStrong, RoundedCornerShape(13.dp))
+                                            .iosPressClickable {
+                                                LeverHaptics.light(view)
+                                                onOpenPending(MasterAttentionFilter.AUTOMATION)
+                                            }
+                                            .padding(horizontal = 13.dp, vertical = 10.dp),
+                                    ) {
+                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                                            Box(Modifier.size(7.dp).clip(CircleShape).background(colors.approvalAmber))
+                                            Text(
+                                                text = L("有 $pendingAutoCount 条自动化产物待确认", "$pendingAutoCount automation outputs awaiting review"),
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = colors.inkPrimary,
+                                            )
+                                        }
+                                        Text(L("去处理 ›", "Review ›"), fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = colors.inkSecondary)
+                                    }
+                                }
+                            }
                             items(runs, key = { "${it.first}:${it.third.id}" }) { (devId, devName, run) ->
                                 val statusColor = when (run.status) {
                                     "waiting_user" -> colors.approvalAmber

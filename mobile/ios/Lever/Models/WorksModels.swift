@@ -542,6 +542,7 @@ struct AutomationRun: Codable, Sendable, Hashable, Identifiable {
     var eventPayload: String? = nil
     var status: String
     var done: Bool? = nil
+    var snoozedUntil: Int64? = nil
     var error: String? = nil
     var summary: String? = nil
     var pullRequests: [AutomationPullRequest]? = nil

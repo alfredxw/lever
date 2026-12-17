@@ -789,8 +789,15 @@ final class WorksStore {
             }
         }
         guard eventTask == nil else { return }
-        store.onWorksRefreshRequested = { [weak self] in
-            self?.scheduleCoalescedRefresh(delayMs: 120)
+        store.onWorksRefreshRequested = { [weak self] force in
+            guard let self else { return }
+            if force {
+                Task { [weak self] in
+                    await self?.refresh(forceReconnect: true)
+                }
+            } else {
+                self.scheduleCoalescedRefresh(delayMs: 120)
+            }
         }
         let bridge = self.bridge
         eventTask = Task.detached(priority: .utility) { [weak self] in
@@ -1039,29 +1046,75 @@ final class WorksStore {
         }
     }
 
+    private struct PendingAutomationRunOverride {
+        var done: Bool?
+        var snoozedUntil: Int64?
+    }
+
+    private func pendingAutomationRunOverrides(for device: String) -> [String: PendingAutomationRunOverride] {
+        var overrides: [String: PendingAutomationRunOverride] = [:]
+        for change in changes where change.deviceId == device {
+            if change.method == "PATCH", change.path.hasPrefix("/tasks/automation-runs/") {
+                let runId = String(change.path.dropFirst("/tasks/automation-runs/".count))
+                guard !runId.isEmpty, !runId.contains("/") else { continue }
+                var entry = overrides[runId] ?? PendingAutomationRunOverride()
+                if let done = change.body?["done"]?.bool {
+                    entry.done = done
+                    if done { entry.snoozedUntil = 0 }
+                }
+                if let snoozed = change.body?["snoozedUntil"]?.int64 {
+                    entry.snoozedUntil = max(0, snoozed)
+                }
+                if entry.done != nil || entry.snoozedUntil != nil {
+                    overrides[runId] = entry
+                }
+            } else if change.method == "POST", change.path == "/tasks/automation-runs/batch",
+                      let ids = change.body?["ids"]?.array?.compactMap(\.string) {
+                let done = change.body?["done"]?.bool
+                let snoozed = change.body?["snoozedUntil"]?.int64
+                for runId in ids where !runId.isEmpty {
+                    var entry = overrides[runId] ?? PendingAutomationRunOverride()
+                    if let snoozed {
+                        entry.snoozedUntil = max(0, snoozed)
+                    } else if let done {
+                        entry.done = done
+                        if done { entry.snoozedUntil = 0 }
+                    }
+                    overrides[runId] = entry
+                }
+            }
+        }
+        return overrides
+    }
+
     private func pendingAutomationRunDoneOverrides(for device: String) -> [String: Bool] {
         var overrides: [String: Bool] = [:]
-        for change in changes where change.deviceId == device && change.method == "PATCH" && change.path.hasPrefix("/tasks/automation-runs/") {
-            let runId = String(change.path.dropFirst("/tasks/automation-runs/".count))
-            guard !runId.isEmpty, !runId.contains("/"), let done = change.body?["done"]?.bool else { continue }
-            overrides[runId] = done
+        for (runId, entry) in pendingAutomationRunOverrides(for: device) {
+            if let done = entry.done {
+                overrides[runId] = done
+            }
         }
         return overrides
     }
 
     private func applyAutomationsOptimisticOverlay(_ raw: AutomationSnapshot, for device: String) -> AutomationSnapshot {
-        let overrides = pendingAutomationRunDoneOverrides(for: device)
+        let overrides = pendingAutomationRunOverrides(for: device)
         guard !overrides.isEmpty else { return raw }
         var out = raw
         var execRunDoneByRunID: [String: Bool] = [:]
         for idx in out.runs.indices {
-            guard let done = overrides[out.runs[idx].id] else { continue }
-            out.runs[idx].done = done
-            if out.runs[idx].execution != nil {
-                out.runs[idx].execution?.done = done
-                if let execRunId = out.runs[idx].execution?.runId, !execRunId.isEmpty {
-                    execRunDoneByRunID[execRunId] = done
+            guard let override = overrides[out.runs[idx].id] else { continue }
+            if let done = override.done {
+                out.runs[idx].done = done
+                if out.runs[idx].execution != nil {
+                    out.runs[idx].execution?.done = done
+                    if let execRunId = out.runs[idx].execution?.runId, !execRunId.isEmpty {
+                        execRunDoneByRunID[execRunId] = done
+                    }
                 }
+            }
+            if let snoozed = override.snoozedUntil {
+                out.runs[idx].snoozedUntil = snoozed > 0 ? snoozed : nil
             }
         }
         if !execRunDoneByRunID.isEmpty {
@@ -1801,8 +1854,26 @@ final class WorksStore {
         }
         if change.method == "PATCH", change.path.hasPrefix("/tasks/automation-runs/") {
             let runId = String(change.path.dropFirst("/tasks/automation-runs/".count))
-            if !runId.isEmpty, !runId.contains("/"), let done = change.body?["done"]?.bool {
-                applyAutomationRunDoneOnServerSnapshot(device: change.deviceId, runId: runId, done: done)
+            if !runId.isEmpty, !runId.contains("/") {
+                if let done = change.body?["done"]?.bool {
+                    applyAutomationRunDoneOnServerSnapshot(device: change.deviceId, runId: runId, done: done)
+                }
+                if let snoozed = change.body?["snoozedUntil"]?.int64 {
+                    applyAutomationRunSnoozeOnServerSnapshot(device: change.deviceId, runId: runId, untilMs: max(0, snoozed))
+                }
+            }
+            return
+        }
+        if change.method == "POST", change.path == "/tasks/automation-runs/batch",
+           let ids = change.body?["ids"]?.array?.compactMap(\.string) {
+            if let snoozed = change.body?["snoozedUntil"]?.int64 {
+                for runId in ids where !runId.isEmpty {
+                    applyAutomationRunSnoozeOnServerSnapshot(device: change.deviceId, runId: runId, untilMs: max(0, snoozed))
+                }
+            } else if let done = change.body?["done"]?.bool {
+                for runId in ids where !runId.isEmpty {
+                    applyAutomationRunDoneOnServerSnapshot(device: change.deviceId, runId: runId, done: done)
+                }
             }
             return
         }
@@ -2888,16 +2959,93 @@ final class WorksStore {
         applyAutomationRunDoneToPlanHistory(device: device, runId: run.id, automationId: run.automationId, done: done)
     }
 
-    func setAutomationRunsDone(_ entries: [(device: String, run: AutomationRun)], done: Bool) {
+    func setAutomationRunSnoozedUntil(_ device: String, _ run: AutomationRun, untilMs: Int64) {
+        let clamped = max(0, untilMs)
+        queue(device, "PATCH", "/tasks/automation-runs/\(run.id)", body: .object(["snoozedUntil": .int(clamped)]))
+        reprojectAutomations(for: device)
+        reprojectWorks(for: device)
+    }
+
+    func batchSetAutomationRunsSnoozedUntil(_ entries: [(device: String, run: AutomationRun)], untilMs: Int64) {
         guard !entries.isEmpty else { return }
-        var touchedDevices = Set<String>()
-        for entry in entries {
-            queue(entry.device, "PATCH", "/tasks/automation-runs/\(entry.run.id)", body: .object(["done": .bool(done)]))
-            touchedDevices.insert(entry.device)
-            applyAutomationRunDoneToPlanHistory(device: entry.device, runId: entry.run.id, automationId: entry.run.automationId, done: done)
-        }
-        for device in touchedDevices {
+        let clamped = max(0, untilMs)
+        let byDevice = Dictionary(grouping: entries, by: \.device)
+        for (device, list) in byDevice {
+            let ids = list.map(\.run.id)
+            queue(device, "POST", "/tasks/automation-runs/batch", body: .object([
+                "ids": .array(ids.map { .string($0) }),
+                "done": .bool(false),
+                "snoozedUntil": .int(clamped),
+            ]))
             reprojectAutomations(for: device)
+            reprojectWorks(for: device)
+        }
+    }
+
+    func setAutomationRunsDone(
+        _ entries: [(device: String, run: AutomationRun)],
+        done: Bool,
+        acceptLinkedIssues: Bool = false,
+        dismissLinkedIssues: Bool = false
+    ) {
+        guard !entries.isEmpty else { return }
+        let byDevice = Dictionary(grouping: entries, by: \.device)
+        for (device, list) in byDevice {
+            let ids = list.map(\.run.id)
+            if acceptLinkedIssues || dismissLinkedIssues || ids.count > 1 {
+                var payload: [String: JSONValue] = [
+                    "ids": .array(ids.map { .string($0) }),
+                    "done": .bool(done),
+                ]
+                if acceptLinkedIssues { payload["acceptLinkedIssues"] = .bool(true) }
+                if dismissLinkedIssues { payload["dismissLinkedIssues"] = .bool(true) }
+                queue(device, "POST", "/tasks/automation-runs/batch", body: .object(payload))
+            } else if let first = list.first {
+                queue(device, "PATCH", "/tasks/automation-runs/\(first.run.id)", body: .object(["done": .bool(done)]))
+            }
+            for entry in list {
+                applyAutomationRunDoneToPlanHistory(device: entry.device, runId: entry.run.id, automationId: entry.run.automationId, done: done)
+            }
+            if done && (acceptLinkedIssues || dismissLinkedIssues) {
+                let linkedIds = list.flatMap { $0.run.workItemIds ?? [] }
+                if !linkedIds.isEmpty, var rawWorks = serverWorks[device] ?? works[device] {
+                    var changed = false
+                    for linkedId in linkedIds {
+                        if let idx = rawWorks.issues.firstIndex(where: { $0.id == linkedId && $0.status == "triage" && $0.archived != true && !$0.done }) {
+                            if acceptLinkedIssues {
+                                rawWorks.issues[idx].status = "todo"
+                                rawWorks.issues[idx].boardStatus = "todo"
+                                rawWorks.issues[idx].snoozedUntil = 0
+                            } else if dismissLinkedIssues {
+                                rawWorks.issues[idx].archived = true
+                                rawWorks.issues[idx].snoozedUntil = 0
+                            }
+                            changed = true
+                        }
+                    }
+                    if changed {
+                        commitWorks(rawWorks, for: device, persist: true)
+                    }
+                }
+            }
+            reprojectAutomations(for: device)
+            reprojectWorks(for: device)
+        }
+    }
+
+    private func applyAutomationRunSnoozeOnServerSnapshot(device: String, runId: String, untilMs: Int64) {
+        if var rawAuto = serverAutomations[device] ?? automations[device],
+           let idx = rawAuto.runs.firstIndex(where: { $0.id == runId }) {
+            rawAuto.runs[idx].snoozedUntil = untilMs > 0 ? untilMs : nil
+            commitAutomations(rawAuto, for: device, persist: true)
+        } else {
+            reprojectAutomations(for: device)
+        }
+        if var rawWorks = serverWorks[device] ?? works[device],
+           let idx = rawWorks.issues.firstIndex(where: { $0.id == runId && $0.sourceKind == "automation" }) {
+            rawWorks.issues[idx].snoozedUntil = untilMs > 0 ? untilMs : 0
+            commitWorks(rawWorks, for: device, persist: true)
+        } else {
             reprojectWorks(for: device)
         }
     }
@@ -3146,6 +3294,29 @@ final class WorksStore {
         return execution?.status == "waiting_user"
     }
 
+    private func liveSessionProgress(deviceId: String, sessionId: String?, execution: TaskExecution?) -> (isActive: Bool, isCleared: Bool, isRead: Bool, isExplicitlyRead: Bool) {
+        let serverRead = execution?.sessionRead == true
+        let serverCleared = execution?.sessionCleared == true
+        guard let sessionId, !sessionId.isEmpty else {
+            return (false, serverCleared, serverRead, serverRead)
+        }
+        let overlay = store.activeSessionOverlay(for: deviceId)
+        let activeStatus = overlay[sessionId]?.status
+        let isActive = Self.isActiveRunStatus(activeStatus) || activeStatus == "waiting_user"
+        guard let sess = store.mergedIndex(for: deviceId).first(where: { $0.kind == "session" && $0.id == sessionId }) else {
+            return (isActive, serverCleared, serverRead, serverRead)
+        }
+        let isPinned = store.isTopicPinned(deviceId: deviceId, session: sess)
+        let unreadSeq = sess.unreadSequence ?? 0
+        let effectiveCleared = store.effectiveClearedCursor(deviceId: deviceId, session: sess)
+        let hasLocalCleared = store.localClearedCursors["\(deviceId):\(sessionId)"] != nil
+        let isCleared = !isPinned && ((effectiveCleared > 0 && unreadSeq <= effectiveCleared) || (!hasLocalCleared && serverCleared))
+        let effectiveRead = store.effectiveReadCursor(deviceId: deviceId, session: sess)
+        let isExplicitlyRead = (effectiveRead > 0 && effectiveRead >= unreadSeq) || (unreadSeq == 0 && serverRead)
+        let isRead = unreadSeq == 0 || effectiveRead >= unreadSeq || serverRead
+        return (isActive, isCleared, isRead, isExplicitlyRead)
+    }
+
     func inboxReason(for task: BoardTask, now: Date = .now) -> InboxReason? {
         guard task.status != .closed && task.status != .done else { return nil }
         if let runId = task.execution?.runId, pendingRequest(deviceId: task.deviceId, runId: runId) != nil {
@@ -3157,8 +3328,9 @@ final class WorksStore {
         if task.isTaskSnoozed(now: now) {
             return nil
         }
+        let liveProg = liveSessionProgress(deviceId: task.deviceId, sessionId: task.execution?.sessionId, execution: task.execution)
         if task.status == .attention || (task.queue?.error?.isEmpty == false) {
-            if task.execution?.sessionCleared == true {
+            if liveProg.isCleared {
                 return nil
             }
             if (task.execution?.replyCount ?? 0) > 0 && task.execution?.status == "completed" {
@@ -3166,15 +3338,15 @@ final class WorksStore {
             }
             return .attention
         }
-        if let urgency = task.deadlineUrgency(now: now, allDayTime: allDayTime(for: task.deviceId)),
-           urgency == .overdue || urgency == .today {
+        let nowMs = Int64(now.timeIntervalSince1970 * 1000)
+        if let dueAt = task.dueAt, dueAt > 0, dueAt <= nowMs + 24 * 60 * 60 * 1000 {
             return .deadline
         }
         if task.isTaskSnoozeEnded(now: now) {
             return .snoozed
         }
         if task.status == .review {
-            if task.execution?.sessionCleared == true {
+            if liveProg.isCleared {
                 return nil
             }
             if (task.execution?.replyCount ?? 0) > 0 && task.execution?.status == "completed" {
@@ -3452,16 +3624,19 @@ final class WorksStore {
         status == "queued" || status == "starting" || status == "running" || status == "cancelling"
     }
 
-    func runNeedsAttention(_ device: String, _ run: AutomationRun) -> Bool {
+    func runNeedsAttention(_ device: String, _ run: AutomationRun, now: Date = .now) -> Bool {
         if isAutomationRunDone(device, run) { return false }
+        let nowMs = Int64(now.timeIntervalSince1970 * 1000)
+        if let snoozed = run.snoozedUntil, snoozed > nowMs { return false }
         let hasFollowUp = (run.replyCount ?? 0) > 0
             || (run.latestRunId != nil && !(run.latestRunId ?? "").isEmpty && run.latestRunId != run.execution?.runId)
         let effectiveStatus = (hasFollowUp ? run.latestStatus : nil) ?? run.status
         let effectiveError = (hasFollowUp ? run.latestError : run.error)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let pendingRunId = run.pendingNotificationRunId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let liveProg = liveSessionProgress(deviceId: device, sessionId: run.execution?.sessionId, execution: run.execution)
 
         if effectiveStatus == "skipped" { return false }
-        if Self.isActiveRunStatus(effectiveStatus) && (pendingRunId.isEmpty || Self.isActiveRunStatus(run.status)) {
+        if (Self.isActiveRunStatus(effectiveStatus) || liveProg.isActive) && (pendingRunId.isEmpty || Self.isActiveRunStatus(run.status)) {
             return false
         }
         if effectiveStatus == "waiting_user" { return true }
@@ -3469,14 +3644,12 @@ final class WorksStore {
             return true
         }
         let hasLinkedUnaccepted = hasPendingRunWorkItems(device, run)
-        let sessionCleared = run.execution?.sessionCleared == true
-        let sessionRead = run.execution?.sessionRead == true
-        if sessionCleared && !hasLinkedUnaccepted {
+        if liveProg.isCleared && !hasLinkedUnaccepted {
             return false
         }
         if hasFollowUp
             && effectiveStatus == "completed"
-            && (sessionRead || run.latestNotificationState == "handled")
+            && (liveProg.isRead || run.latestNotificationState == "handled")
             && pendingRunId.isEmpty
             && effectiveError.isEmpty
             && !hasLinkedUnaccepted {
@@ -3484,7 +3657,7 @@ final class WorksStore {
         }
         if !hasFollowUp
             && effectiveStatus == "completed"
-            && sessionRead
+            && liveProg.isExplicitlyRead
             && pendingRunId.isEmpty
             && effectiveError.isEmpty
             && !hasLinkedUnaccepted {
@@ -3504,7 +3677,7 @@ final class WorksStore {
             let hasRich = !(run.reportItems ?? []).isEmpty
                 || !(run.pullRequests ?? []).isEmpty
                 || (run.changeSummary?.files ?? 0) > 0
-            if hasRich || (hasFollowUp && !sessionRead) {
+            if hasRich || (hasFollowUp && !liveProg.isRead) {
                 return true
             }
         }

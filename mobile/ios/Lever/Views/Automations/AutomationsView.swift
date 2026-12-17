@@ -2,9 +2,8 @@ import SwiftUI
 import UIKit
 
 private enum AutomationWorkbenchTab: String, CaseIterable, Identifiable {
-    case inbox
-    case attention
     case plans
+    case inbox
     var id: String { rawValue }
 }
 
@@ -32,8 +31,9 @@ struct AutomationsView: View {
     var searchPresentation: SearchPresentationState
     let onOpenPlan: (PlanRoute) -> Void
     let onOpenRun: (RunRoute) -> Void
+    var onOpenPending: ((MasterAttentionFilter) -> Void)? = nil
 
-    @State private var chromeState = WorkbenchTabChromeState(initial: AutomationWorkbenchTab.inbox)
+    @State private var chromeState = WorkbenchTabChromeState(initial: AutomationWorkbenchTab.plans)
     @State private var tabStripHeight: CGFloat = 40
     @State private var showSilentInInbox = false
     @State private var showSessionWatches = true
@@ -77,56 +77,50 @@ struct AutomationsView: View {
         let runs = scopedRuns
         let nonSilent = runs.filter { !works.isSilentOutcome($0.run, plan: works.plan($0.device, $0.run.automationId)) }
         let hiddenSilent = max(0, runs.count - nonSilent.count)
-        let attnRuns = runs.filter { works.runNeedsAttention($0.device, $0.run) }
+        let pendingAutoCount = MasterAttentionProjector.project(
+            store: works.store,
+            works: works,
+            includedDeviceIds: deviceFilter.map { Set([$0]) },
+            dismissedIds: works.store.masterOptimisticDismissedIds,
+            snoozedAutomationUntil: works.store.masterSnoozedAutomations
+        ).automationCount
         let attnPlans = plans.filter { works.planHasAttentionAlert($0.device, $0.plan) }
-        let attnCount = attnRuns.count + attnPlans.count
         let activeCount = plans.filter(\.plan.enabled).count
         let tabItems: [SegmentedOptionItem<AutomationWorkbenchTab>] = [
+            SegmentedOptionItem(
+                value: AutomationWorkbenchTab.plans,
+                title: L("计划", "Plans"),
+                badge: attnPlans.count > 0 ? attnPlans.count : plans.count,
+                badgeTone: attnPlans.count > 0 ? .attention : .neutral
+            ),
             SegmentedOptionItem(
                 value: AutomationWorkbenchTab.inbox,
                 title: L("产物", "Outputs"),
                 badge: nonSilent.count,
                 badgeTone: .neutral
             ),
-            SegmentedOptionItem(
-                value: AutomationWorkbenchTab.attention,
-                title: L("需处理", "Attention"),
-                badge: attnCount,
-                badgeTone: .attention
-            ),
-            SegmentedOptionItem(
-                value: AutomationWorkbenchTab.plans,
-                title: L("计划", "Plans"),
-                badge: plans.count,
-                badgeTone: .neutral
-            ),
         ]
 
         ZStack(alignment: .top) {
             HorizontalTabPager(chromeState: chromeState) {
+                plansOverviewView(
+                    plans: plans,
+                    attentionPlans: attnPlans,
+                    activePlanCount: activeCount,
+                    pendingAutoCount: pendingAutoCount
+                )
+                .containerRelativeFrame(.horizontal)
+                .id(AutomationWorkbenchTab.plans)
+
                 inboxFeedView(
                     plans: plans,
                     runs: runs,
                     nonSilent: nonSilent,
-                    hiddenSilentCount: hiddenSilent
+                    hiddenSilentCount: hiddenSilent,
+                    pendingAutoCount: pendingAutoCount
                 )
                 .containerRelativeFrame(.horizontal)
                 .id(AutomationWorkbenchTab.inbox)
-
-                attentionFeedView(
-                    attentionPlans: attnPlans,
-                    attentionRuns: attnRuns
-                )
-                .containerRelativeFrame(.horizontal)
-                .id(AutomationWorkbenchTab.attention)
-
-                plansOverviewView(
-                    plans: plans,
-                    activePlanCount: activeCount,
-                    totalAttentionBadge: attnCount
-                )
-                .containerRelativeFrame(.horizontal)
-                .id(AutomationWorkbenchTab.plans)
             }
 
             WorkbenchFloatingTabStrip(chromeState: chromeState) { measured in
@@ -145,14 +139,12 @@ struct AutomationsView: View {
                 tabItems: tabItems,
                 devices: devices,
                 deviceFilter: deviceFilterBinding,
-                attnCount: attnCount,
+                attnCount: attnPlans.count,
                 activeCount: activeCount,
                 attentionCountForDevice: { devId in
-                    let devRuns = (works.automations[devId]?.runs ?? []).filter { works.runNeedsAttention(devId, $0) }.count
-                    let devPlans = (works.automations[devId]?.automations ?? []).filter {
+                    (works.automations[devId]?.automations ?? []).filter {
                         works.planHasAttentionAlert(devId, $0)
                     }.count
-                    return devRuns + devPlans
                 },
                 onOpenSearch: {
                     searchPresentation.open(initialDeviceId: deviceFilter, origin: .headerButton)
@@ -236,13 +228,46 @@ struct AutomationsView: View {
         plans: [(device: String, plan: Automation)],
         runs: [(device: String, run: AutomationRun)],
         nonSilent: [(device: String, run: AutomationRun)],
-        hiddenSilentCount: Int
+        hiddenSilentCount: Int,
+        pendingAutoCount: Int
     ) -> some View {
         let shownRuns = showSilentInInbox ? runs : nonSilent
         let dayGroups = groupRunsByDay(shownRuns)
 
         return ScrollView {
             LazyVStack(alignment: .leading, spacing: 14) {
+                if pendingAutoCount > 0 {
+                    Button {
+                        Haptics.light()
+                        onOpenPending?(.automation)
+                    } label: {
+                        HStack(spacing: 8) {
+                            Circle()
+                                .fill(LeverTheme.approvalAmberDot)
+                                .frame(width: 7, height: 7)
+                            Text(L("有 \(pendingAutoCount) 条自动化产物待确认", "\(pendingAutoCount) automation outputs awaiting review"))
+                                .font(.system(size: 13, weight: .semibold).monospacedDigit())
+                                .foregroundStyle(LeverTheme.inkPrimary)
+                                .lineLimit(1)
+                            Spacer(minLength: 4)
+                            Text(L("去处理", "Review"))
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(LeverTheme.inkSecondary)
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(LeverTheme.inkTertiary)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .background(LeverTheme.surface, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                                .strokeBorder(LeverTheme.hairlineStrong, lineWidth: 0.6)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.horizontal, 16)
+                }
                 if hiddenSilentCount > 0 {
                     HStack {
                         HStack(spacing: 6) {
@@ -344,115 +369,13 @@ struct AutomationsView: View {
         .frame(maxWidth: .infinity)
     }
 
-    // MARK: - View 2: Attention Center (Failed / Pending Approval / Config Alerts)
-
-    private func attentionFeedView(
-        attentionPlans: [(device: String, plan: Automation)],
-        attentionRuns: [(device: String, run: AutomationRun)]
-    ) -> some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 16) {
-                if attentionPlans.isEmpty && attentionRuns.isEmpty {
-                    VStack(spacing: 12) {
-                        Image(systemName: "checkmark.shield")
-                            .font(.system(size: 34, weight: .light))
-                            .foregroundStyle(LeverTheme.runningEmerald)
-                        Text(L("全部自动化运行健康", "All automations are healthy"))
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(LeverTheme.inkPrimary)
-                        Text(L("当前没有失败冒泡、等待确认的权限审批或配置异常。", "No failed runs, pending approvals, or configuration issues."))
-                            .font(.system(size: 13))
-                            .foregroundStyle(LeverTheme.inkSecondary)
-                            .multilineTextAlignment(.center)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.top, 48)
-                    .padding(.horizontal, 24)
-                } else {
-                    if !attentionPlans.isEmpty {
-                        VStack(alignment: .leading, spacing: 8) {
-                            WorkbenchSectionHeader(title: L("配置与权限需关注", "Config & Permissions"), count: attentionPlans.count)
-                                .padding(.horizontal, 16)
-
-                            ForEach(attentionPlans, id: \.plan.id) { entry in
-                                AutomationPlanCardView(
-                                    works: works,
-                                    deviceId: entry.device,
-                                    plan: entry.plan,
-                                    showDevice: devices.count > 1 && deviceFilter == nil,
-                                    isTriggering: runningPlanIds.contains(entry.plan.id),
-                                    isFixingPermission: fixingPlanIds.contains(entry.plan.id),
-                                    onOpen: { onOpenPlan(PlanRoute(deviceId: entry.device, planId: entry.plan.id)) },
-                                    onRunNow: { triggerPlanNow(entry.device, entry.plan) },
-                                    onFixAskPermission: { fixAskPermissionNow(entry.device, entry.plan) }
-                                )
-                                .padding(.horizontal, 16)
-                            }
-                        }
-                    }
-
-                    if !attentionRuns.isEmpty {
-                        let dismissibleRuns = attentionRuns.filter {
-                            works.canEditWorks($0.device) && works.isAutomationRunDismissible($0.device, $0.run)
-                        }
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack(alignment: .center, spacing: 8) {
-                                WorkbenchSectionHeader(title: L("运行需处理", "Runs Needing Attention"), count: attentionRuns.count)
-                                if dismissibleRuns.count > 1 {
-                                    LiquidGlassCapsuleButton(
-                                        title: dismissibleRuns.count == attentionRuns.count
-                                            ? L("全部标为已处理", "Mark All Handled")
-                                            : L("失败项标为已处理 (\(dismissibleRuns.count))", "Mark Failed Handled (\(dismissibleRuns.count))"),
-                                        systemImage: "checkmark",
-                                        size: .xs
-                                    ) {
-                                        markAllHandled(dismissibleRuns)
-                                    }
-                                    .fixedSize()
-                                }
-                            }
-                            .padding(.horizontal, 16)
-
-                            ForEach(attentionRuns, id: \.run.id) { entry in
-                                AutomationRunCardView(
-                                    works: works,
-                                    deviceId: entry.device,
-                                    run: entry.run,
-                                    plan: works.plan(entry.device, entry.run.automationId),
-                                    showDevice: devices.count > 1 && deviceFilter == nil,
-                                    isAttentionFeed: true,
-                                    onOpen: { onOpenRun(RunRoute(deviceId: entry.device, runId: entry.run.id)) },
-                                    onDispatchWorkItem: { itemTask in dispatchingTask = itemTask }
-                                )
-                                .padding(.horizontal, 16)
-                            }
-                        }
-                    }
-                }
-            }
-            .padding(.top, tabStripHeight + 2)
-            .padding(.bottom, 28)
-        }
-        .scrollDismissesKeyboard(.interactively)
-        .onScrollGeometryChange(for: CGFloat.self) { geo in
-            let scrollY = geo.contentOffset.y + geo.contentInsets.top
-            if scrollY < 0 {
-                return max(-120, scrollY)
-            }
-            guard geo.contentSize.height > geo.containerSize.height + 12 else { return 0 }
-            return min(tabStripHeight + 12, scrollY)
-        } action: { _, clampedY in
-            chromeState.updateScrollY(clampedY, for: .attention)
-        }
-        .refreshable { await works.refresh(forceReconnect: true) }
-    }
-
-    // MARK: - View 3: Plans Monitor & Grouped List
+    // MARK: - View 2: Plans Monitor & Grouped List
 
     private func plansOverviewView(
         plans: [(device: String, plan: Automation)],
+        attentionPlans: [(device: String, plan: Automation)],
         activePlanCount: Int,
-        totalAttentionBadge: Int
+        pendingAutoCount: Int
     ) -> some View {
         let standingPlans = plans.filter { !$0.plan.isSessionWatch }
         let sessionWatchPlans = plans
@@ -476,9 +399,36 @@ struct AutomationsView: View {
                         active: activePlanCount,
                         total: plans.count,
                         silent: totalSilentCount,
-                        attention: totalAttentionBadge
+                        configAlerts: attentionPlans.count,
+                        pendingRuns: pendingAutoCount
                     )
                     .padding(.horizontal, 16)
+                }
+
+                // On-demand plan config & permission health strip (0 space when all plans are healthy)
+                if !attentionPlans.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        WorkbenchSectionHeader(
+                            title: L("配置与权限需关注", "Config & Permissions"),
+                            count: attentionPlans.count
+                        )
+                        .padding(.horizontal, 16)
+
+                        ForEach(attentionPlans, id: \.plan.id) { entry in
+                            AutomationPlanCardView(
+                                works: works,
+                                deviceId: entry.device,
+                                plan: entry.plan,
+                                showDevice: devices.count > 1 && deviceFilter == nil,
+                                isTriggering: runningPlanIds.contains(entry.plan.id),
+                                isFixingPermission: fixingPlanIds.contains(entry.plan.id),
+                                onOpen: { onOpenPlan(PlanRoute(deviceId: entry.device, planId: entry.plan.id)) },
+                                onRunNow: { triggerPlanNow(entry.device, entry.plan) },
+                                onFixAskPermission: { fixAskPermissionNow(entry.device, entry.plan) }
+                            )
+                            .padding(.horizontal, 16)
+                        }
+                    }
                 }
 
                 if plans.isEmpty {
@@ -526,16 +476,33 @@ struct AutomationsView: View {
         .refreshable { await works.refresh(forceReconnect: true) }
     }
 
-    private func kpiStrip(active: Int, total: Int, silent: Int, attention: Int) -> some View {
+    private func kpiStrip(active: Int, total: Int, silent: Int, configAlerts: Int, pendingRuns: Int) -> some View {
         HStack(spacing: 8) {
             kpiCell(label: L("启用计划", "Active"), value: "\(active)", sub: L("共 \(total) 条", "\(total) total"), tone: .neutral)
             kpiCell(label: L("静默守护", "Silent"), value: "\(silent)", sub: L("零打扰巡检", "Background checks"), tone: .neutral)
-            kpiCell(
-                label: L("需处理", "Attention"),
-                value: "\(attention)",
-                sub: attention == 0 ? L("全部健康", "All healthy") : L("异常或待审", "Errors or pending"),
-                tone: attention > 0 ? .attention : .running
-            )
+            if configAlerts > 0 {
+                kpiCell(
+                    label: L("配置异常", "Alerts"),
+                    value: "\(configAlerts)",
+                    sub: L("需检查权限/源", "Check config"),
+                    tone: .attention
+                )
+            } else {
+                Button {
+                    if pendingRuns > 0 {
+                        Haptics.light()
+                        onOpenPending?(.automation)
+                    }
+                } label: {
+                    kpiCell(
+                        label: L("待确认", "Pending"),
+                        value: "\(pendingRuns)",
+                        sub: pendingRuns == 0 ? L("全部健康", "All healthy") : L("点此统一处理", "Tap to triage"),
+                        tone: pendingRuns > 0 ? .attention : .running
+                    )
+                }
+                .buttonStyle(.plain)
+            }
         }
     }
 
@@ -758,7 +725,7 @@ private struct AutomationsTopRowHeader<CreateButton: View>: View {
                     .layoutPriority(-1)
                 } else if attnCount > 0 {
                     WorkbenchStatusPill(
-                        text: L("\(attnCount) 需处理", "\(attnCount) Attention"),
+                        text: L("\(attnCount) 配置异常", "\(attnCount) Config Alerts"),
                         showDot: true,
                         tone: .attention
                     )

@@ -139,11 +139,19 @@ object WorksIssueApi {
         ids: List<String>,
         done: Boolean,
         acceptLinkedIssues: Boolean = false,
+        dismissLinkedIssues: Boolean = false,
+        snoozedUntil: Long? = null,
     ): JsonObject = buildJsonObject {
         put("ids", JsonArray(ids.map { JsonPrimitive(it) }))
         put("done", done)
+        if (snoozedUntil != null) {
+            put("snoozedUntil", snoozedUntil.coerceAtLeast(0L))
+        }
         if (acceptLinkedIssues) {
             put("acceptLinkedIssues", true)
+        }
+        if (dismissLinkedIssues) {
+            put("dismissLinkedIssues", true)
         }
     }
 

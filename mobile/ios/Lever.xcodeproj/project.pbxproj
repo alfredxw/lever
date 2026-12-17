@@ -198,6 +198,7 @@ D8298818B7734E0834D62B26 = {isa = XCBuildConfiguration; buildSettings = {
 		4C995D6AB56F47283B17747E /* StreamingMarkdownNormalizer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3A4E21A7A86D1CF6368D1BD2 /* StreamingMarkdownNormalizer.swift */; };
 		760ACCBDB799D507C8AD9A86 /* TimelineScrollAnchor.swift in Sources */ = {isa = PBXBuildFile; fileRef = A9393B534B01CCCC51966F94 /* TimelineScrollAnchor.swift */; };
 		46D031EC3366D97CBDFA45E8 /* TopicDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0734C8DF3F2C0883DC7E466F /* TopicDetailView.swift */; };
+		8DA6A4FC8FC7C55FE63A3137 /* UnifiedPendingDockView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 978EF8CC2DE65AC3929E018F /* UnifiedPendingDockView.swift */; };
 		314605AD9510F2AA5D1E941B /* UnreadStart.swift in Sources */ = {isa = PBXBuildFile; fileRef = 86ABB0F9F34B658D7073F131 /* UnreadStart.swift */; };
 		66884C56F823E7FA43849421 /* WaitRunPickerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49FD404F9D99D4863A0531D1 /* WaitRunPickerView.swift */; };
 		5F8711C7D2C0ADEF41B5F1E5 /* WorkspaceActions.swift in Sources */ = {isa = PBXBuildFile; fileRef = DD493C867A77DFD26407F0B1 /* WorkspaceActions.swift */; };
@@ -307,6 +308,7 @@ D8298818B7734E0834D62B26 = {isa = XCBuildConfiguration; buildSettings = {
 		3A4E21A7A86D1CF6368D1BD2 /* StreamingMarkdownNormalizer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "StreamingMarkdownNormalizer.swift"; path = "Lever/Views/Chat/StreamingMarkdownNormalizer.swift"; sourceTree = "<group>"; };
 		A9393B534B01CCCC51966F94 /* TimelineScrollAnchor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "TimelineScrollAnchor.swift"; path = "Lever/Views/Chat/TimelineScrollAnchor.swift"; sourceTree = "<group>"; };
 		0734C8DF3F2C0883DC7E466F /* TopicDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "TopicDetailView.swift"; path = "Lever/Views/Chat/TopicDetailView.swift"; sourceTree = "<group>"; };
+		978EF8CC2DE65AC3929E018F /* UnifiedPendingDockView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "UnifiedPendingDockView.swift"; path = "Lever/Views/Chat/UnifiedPendingDockView.swift"; sourceTree = "<group>"; };
 		86ABB0F9F34B658D7073F131 /* UnreadStart.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "UnreadStart.swift"; path = "Lever/Views/Chat/UnreadStart.swift"; sourceTree = "<group>"; };
 		49FD404F9D99D4863A0531D1 /* WaitRunPickerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "WaitRunPickerView.swift"; path = "Lever/Views/Chat/WaitRunPickerView.swift"; sourceTree = "<group>"; };
 		DD493C867A77DFD26407F0B1 /* WorkspaceActions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "WorkspaceActions.swift"; path = "Lever/Views/Chat/WorkspaceActions.swift"; sourceTree = "<group>"; };
@@ -424,6 +426,7 @@ D8298818B7734E0834D62B26 = {isa = XCBuildConfiguration; buildSettings = {
 				3A4E21A7A86D1CF6368D1BD2 /* StreamingMarkdownNormalizer.swift */,
 				A9393B534B01CCCC51966F94 /* TimelineScrollAnchor.swift */,
 				0734C8DF3F2C0883DC7E466F /* TopicDetailView.swift */,
+				978EF8CC2DE65AC3929E018F /* UnifiedPendingDockView.swift */,
 				86ABB0F9F34B658D7073F131 /* UnreadStart.swift */,
 				49FD404F9D99D4863A0531D1 /* WaitRunPickerView.swift */,
 				DD493C867A77DFD26407F0B1 /* WorkspaceActions.swift */,
@@ -612,6 +615,7 @@ D8298818B7734E0834D62B26 = {isa = XCBuildConfiguration; buildSettings = {
 				4C995D6AB56F47283B17747E /* StreamingMarkdownNormalizer.swift in Sources */,
 				760ACCBDB799D507C8AD9A86 /* TimelineScrollAnchor.swift in Sources */,
 				46D031EC3366D97CBDFA45E8 /* TopicDetailView.swift in Sources */,
+				8DA6A4FC8FC7C55FE63A3137 /* UnifiedPendingDockView.swift in Sources */,
 				314605AD9510F2AA5D1E941B /* UnreadStart.swift in Sources */,
 				66884C56F823E7FA43849421 /* WaitRunPickerView.swift in Sources */,
 				5F8711C7D2C0ADEF41B5F1E5 /* WorkspaceActions.swift in Sources */,

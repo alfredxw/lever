@@ -606,6 +606,8 @@ private struct RootContainerView: View {
     @State private var worksSearchPresentation = SearchPresentationState()
     @State private var automationsSearchPresentation = SearchPresentationState()
     @State private var toastMetrics = RootToastMetrics()
+    @State private var showUnifiedPendingSheet = false
+    @State private var unifiedPendingInitialFilter: MasterAttentionFilter = .all
 
     @ViewBuilder
     private func destinationView(for dest: NavDestination) -> some View {
@@ -844,6 +846,11 @@ private struct RootContainerView: View {
         automationsSearchPresentation.dismissImmediately()
     }
 
+    private func openUnifiedPending(filter: MasterAttentionFilter = .all) {
+        unifiedPendingInitialFilter = filter
+        showUnifiedPendingSheet = true
+    }
+
     var body: some View {
         let rootContent = Group {
             if store.isBootstrapping {
@@ -902,6 +909,9 @@ private struct RootContainerView: View {
                             },
                             onOpenSettings: { settingsDest in
                                 navPath = [.settings(settingsDest)]
+                            },
+                            onOpenPending: { filter in
+                                openUnifiedPending(filter: filter)
                             },
                             onTabBottomSafeAreaChange: { inset in
                                 if abs(toastMetrics.tabBottomSafeArea - inset) > 0.5 {
@@ -982,12 +992,27 @@ private struct RootContainerView: View {
             return false
         }()
 
+        let anySearchExpanded = searchPresentation.isExpanded || worksSearchPresentation.isExpanded || automationsSearchPresentation.isExpanded
+        let rootPendingSnapshot: MasterAttentionSnapshot = store.isPaired
+            ? MasterAttentionProjector.project(
+                store: store,
+                works: works,
+                includedDeviceIds: nil,
+                dismissedIds: store.masterOptimisticDismissedIds,
+                snoozedAutomationUntil: store.masterSnoozedAutomations
+            )
+            : .empty
+        let hasLegacyFloatingAccessory: Bool = {
+            if #available(iOS 26.1, *) { return false }
+            return store.isPaired && navPath.isEmpty && !anySearchExpanded && rootPendingSnapshot.totalCount > 0
+        }()
+
         let withOverlays = rootContent
         .overlay(alignment: .bottom) {
             VStack(spacing: 8) {
-                if store.isPaired && !isViewingMasterChat && !searchPresentation.isExpanded && !worksSearchPresentation.isExpanded && !automationsSearchPresentation.isExpanded {
+                if store.isPaired && !navPath.isEmpty && !isViewingMasterChat && !anySearchExpanded {
                     ScriptDecisionsBannerView(store: store)
-                        .padding(.bottom, navPath.isEmpty ? 64 : max(toastMetrics.chatBottomBarHeight, toastMetrics.topicBottomBarHeight, 76) + 10)
+                        .padding(.bottom, max(toastMetrics.chatBottomBarHeight, toastMetrics.topicBottomBarHeight, 76) + 10)
                 }
                 RootToastOverlay(
                     store: store,
@@ -995,7 +1020,8 @@ private struct RootContainerView: View {
                     worksSearchPresentation: worksSearchPresentation,
                     automationsSearchPresentation: automationsSearchPresentation,
                     navPath: navPath,
-                    metrics: toastMetrics
+                    metrics: toastMetrics,
+                    extraBottomClearance: hasLegacyFloatingAccessory ? 56 : 0
                 )
             }
             .task(id: store.isPaired) {
@@ -1005,6 +1031,77 @@ private struct RootContainerView: View {
                     try? await Task.sleep(for: .seconds(30))
                 }
             }
+        }
+        .sheet(isPresented: $showUnifiedPendingSheet) {
+            UnifiedPendingSheetView(
+                store: store,
+                works: works,
+                initialFilter: unifiedPendingInitialFilter,
+                onOpenChat: { chatRoute in
+                    dismissAllSearchesImmediately()
+                    selectedTab = .chats
+                    if let cid = chatRoute.chatId, !cid.isEmpty {
+                        store.prepareChatForOpen(
+                            deviceId: chatRoute.deviceId,
+                            chatId: cid,
+                            isPrivate: chatRoute.isPrivate
+                        )
+                    }
+                    navPath = [.chat(chatRoute)]
+                },
+                onOpenTopic: { topicRoute in
+                    dismissAllSearchesImmediately()
+                    selectedTab = .chats
+                    store.prepareTopicForOpen(
+                        deviceId: topicRoute.deviceId,
+                        chatId: topicRoute.chatId,
+                        isPrivate: topicRoute.isPrivate,
+                        topicId: topicRoute.topicId
+                    )
+                    navPath = [.topic(topicRoute)]
+                },
+                onOpenAutomationPlan: { planRoute in
+                    dismissAllSearchesImmediately()
+                    selectedTab = .automations
+                    navPath = [.automationPlan(planRoute)]
+                },
+                onOpenAutomationRun: { runRoute in
+                    dismissAllSearchesImmediately()
+                    selectedTab = .automations
+                    navPath = [.automationRun(runRoute)]
+                },
+                onOpenWorkTask: { deviceId, taskId in
+                    dismissAllSearchesImmediately()
+                    navPath = []
+                    selectedTab = .works
+                    store.pendingWorksTaskRoute = PendingWorksTaskRoute(deviceId: deviceId, taskId: taskId)
+                },
+                onAskMaster: { quote in
+                    dismissAllSearchesImmediately()
+                    if let master = MasterAgentIdentity.findMasterRow(in: store.cachedFeedRows) {
+                        selectedTab = .chats
+                        store.pendingMasterQuote = quote
+                        if let cid = master.latestChat?.id, !cid.isEmpty {
+                            store.prepareChatForOpen(
+                                deviceId: master.device.id,
+                                chatId: cid,
+                                isPrivate: master.isPrivate
+                            )
+                        }
+                        navPath = [.chat(ChatRoute(
+                            deviceId: master.device.id,
+                            agentId: master.agentId,
+                            chatId: master.latestChat?.id,
+                            isPrivate: master.isPrivate,
+                            initialTopicId: nil
+                        ))]
+                    } else {
+                        store.showBanner(L("未找到主 Agent（Lever）", "Master Agent (Lever) not found"))
+                    }
+                }
+            )
+            .presentationDetents([.large])
+            .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: Binding(get: { store.isPaired && store.pendingPairLink != nil }, set: { if !$0 { store.pendingPairLink = nil } })) {
             PairingView(store: store)
@@ -1160,9 +1257,20 @@ private struct RootTabView: View {
     let onOpenPlan: (PlanRoute) -> Void
     let onOpenRun: (RunRoute) -> Void
     let onOpenSettings: (SettingsDestination) -> Void
+    let onOpenPending: (MasterAttentionFilter) -> Void
     let onTabBottomSafeAreaChange: (CGFloat) -> Void
 
     var body: some View {
+        let pendingSnapshot = MasterAttentionProjector.project(
+            store: store,
+            works: works,
+            includedDeviceIds: nil,
+            dismissedIds: store.masterOptimisticDismissedIds,
+            snoozedAutomationUntil: store.masterSnoozedAutomations
+        )
+        let anySearchExpanded = searchPresentation.isExpanded || worksSearchPresentation.isExpanded || automationsSearchPresentation.isExpanded
+        let showAccessory = store.isPaired && !anySearchExpanded && pendingSnapshot.totalCount > 0
+
         let baseTabView = TabView(selection: $selectedTab) {
             Tab(L("聊天", "Chats"), systemImage: "message", value: RootTab.chats) {
                 FeedView(
@@ -1171,7 +1279,8 @@ private struct RootTabView: View {
                     searchPresentation: searchPresentation,
                     onOpenChat: onOpenChat,
                     onOpenTopic: onOpenTopic,
-                    onOpenAutomationPlan: onOpenPlan
+                    onOpenAutomationPlan: onOpenPlan,
+                    onOpenPending: onOpenPending
                 )
                 .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.bottom } action: { inset in
                     if selectedTab == .chats, inset > 0 {
@@ -1186,7 +1295,8 @@ private struct RootTabView: View {
                     WorksView(
                         works: works,
                         searchPresentation: worksSearchPresentation,
-                        onOpenNote: onOpenNote
+                        onOpenNote: onOpenNote,
+                        onOpenPending: onOpenPending
                     )
                     .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.bottom } action: { inset in
                         if selectedTab == .works, inset > 0 {
@@ -1194,14 +1304,14 @@ private struct RootTabView: View {
                         }
                     }
                 }
-                .badge(works.inboxCount)
 
                 Tab(L("自动化", "Automations"), systemImage: "infinity", value: RootTab.automations) {
                     AutomationsView(
                         works: works,
                         searchPresentation: automationsSearchPresentation,
                         onOpenPlan: onOpenPlan,
-                        onOpenRun: onOpenRun
+                        onOpenRun: onOpenRun,
+                        onOpenPending: onOpenPending
                     )
                     .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.bottom } action: { inset in
                         if selectedTab == .automations, inset > 0 {
@@ -1209,7 +1319,6 @@ private struct RootTabView: View {
                         }
                     }
                 }
-                .badge(works.attentionAutomationCount)
             }
 
             Tab(L("我", "Me"), systemImage: "person.crop.circle", value: RootTab.settings) {
@@ -1241,10 +1350,51 @@ private struct RootTabView: View {
             Task { await works.handleLocaleDidChange() }
         }
 
-        if #available(iOS 26.0, *) {
-            baseTabView.tabBarMinimizeBehavior(.never)
+        if #available(iOS 26.1, *) {
+            baseTabView
+                .tabBarMinimizeBehavior(.never)
+                .tabViewBottomAccessory(isEnabled: showAccessory) {
+                    UnifiedPendingAccessoryBar(
+                        store: store,
+                        works: works,
+                        snapshot: pendingSnapshot,
+                        isNativeAccessory: true,
+                        onOpenSheet: onOpenPending
+                    )
+                }
+        } else if #available(iOS 26.0, *) {
+            baseTabView
+                .tabBarMinimizeBehavior(.never)
+                .overlay(alignment: .bottom) {
+                    if showAccessory {
+                        UnifiedPendingAccessoryBar(
+                            store: store,
+                            works: works,
+                            snapshot: pendingSnapshot,
+                            isNativeAccessory: false,
+                            onOpenSheet: onOpenPending
+                        )
+                        .padding(.bottom, 74)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
+                }
+                .animation(.spring(response: 0.30, dampingFraction: 0.86), value: showAccessory)
         } else {
             baseTabView
+                .overlay(alignment: .bottom) {
+                    if showAccessory {
+                        UnifiedPendingAccessoryBar(
+                            store: store,
+                            works: works,
+                            snapshot: pendingSnapshot,
+                            isNativeAccessory: false,
+                            onOpenSheet: onOpenPending
+                        )
+                        .padding(.bottom, 58)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
+                }
+                .animation(.spring(response: 0.30, dampingFraction: 0.86), value: showAccessory)
         }
     }
 }
@@ -1305,6 +1455,7 @@ private struct RootToastOverlay: View {
     let automationsSearchPresentation: SearchPresentationState
     let navPath: [NavDestination]
     let metrics: RootToastMetrics
+    var extraBottomClearance: CGFloat = 0
 
     private var bottomPadding: CGFloat {
         if !store.isPaired || store.isBootstrapping {
@@ -1321,7 +1472,7 @@ private struct RootToastOverlay: View {
             let measuredTabBar = metrics.tabBottomSafeArea > 0
                 ? max(0, metrics.tabBottomSafeArea - metrics.rootBottomSafeArea)
                 : fallbackTabBar
-            return measuredTabBar + 12
+            return measuredTabBar + 12 + extraBottomClearance
         }
         switch navPath.last {
         case .chat:

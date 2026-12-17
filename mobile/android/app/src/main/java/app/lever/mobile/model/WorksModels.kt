@@ -448,6 +448,7 @@ data class AutomationRun(
     val eventPayload: String? = null,
     val status: String = "",
     val done: Boolean? = null,
+    val snoozedUntil: Long? = null,
     val error: String? = null,
     val summary: String? = null,
     val pullRequests: List<AutomationPullRequest>? = null,

@@ -40,6 +40,7 @@ fun FeedScreen(
     state: LeverUiState,
     onOpenSearch: () -> Unit,
     onOpenCreateAgent: (() -> Unit)? = null,
+    onOpenPending: ((MasterAttentionFilter) -> Unit)? = null,
 ) {
     val colors = LeverTheme.colors
     val view = LocalView.current
@@ -101,19 +102,30 @@ fun FeedScreen(
     val masterRow = remember(filteredRows) { MasterAgentIdentity.findMasterRow(filteredRows) }
     val totalAttentionCount = masterSnapshot.totalCount
 
+    fun openMasterChat(row: AgentFeedRow) {
+        val (chatId, isPrivate) = store.resolveNewTopicDestination(
+            row.device.id, row.agentId, row.latestChat?.id.orEmpty(), row.isPrivate,
+        )
+        store.openChat(
+            ChatRoute(
+                deviceId = row.device.id,
+                agentId = row.agentId,
+                chatId = chatId?.takeIf { it.isNotBlank() },
+                isPrivate = isPrivate,
+                scope = ChatViewScope.SINGLE_CHAT,
+            ),
+        )
+    }
+
     fun openMasterAttentionEntry() {
         LeverHaptics.light(view)
+        if (onOpenPending != null) {
+            onOpenPending(MasterAttentionFilter.ALL)
+            return
+        }
         val master = masterRow
         if (master != null) {
-            store.openChat(
-                ChatRoute(
-                    deviceId = master.device.id,
-                    agentId = master.agentId,
-                    chatId = master.latestChat?.id,
-                    isPrivate = master.isPrivate,
-                    scope = if (master.latestChat != null) ChatViewScope.SINGLE_CHAT else ChatViewScope.ALL_SESSIONS,
-                ),
-            )
+            openMasterChat(master)
         } else {
             showAttentionSheet = true
         }
@@ -145,39 +157,6 @@ fun FeedScreen(
                         strokeWidth = 1.8.dp,
                         color = colors.inkTertiary,
                     )
-                }
-                if (totalAttentionCount > 0) {
-                    val hasBlockers = masterSnapshot.hasBlockers
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(if (hasBlockers) colors.approvalAmberSoft else colors.surfaceInset)
-                            .border(
-                                0.5.dp,
-                                if (hasBlockers) colors.approvalAmber.copy(alpha = 0.30f) else colors.hairline,
-                                RoundedCornerShape(999.dp),
-                            )
-                            .iosPressClickable { openMasterAttentionEntry() }
-                            .padding(horizontal = 9.dp, vertical = 4.dp),
-                    ) {
-                        if (hasBlockers) {
-                            Box(
-                                modifier = Modifier
-                                    .size(6.dp)
-                                    .clip(CircleShape)
-                                    .background(colors.approvalAmber),
-                            )
-                        }
-                        Text(
-                            text = L("$totalAttentionCount 待处理", "$totalAttentionCount pending"),
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = if (hasBlockers) colors.approvalAmber else colors.inkPrimary,
-                            style = TabularNumberStyle,
-                        )
-                    }
                 }
             }
 
@@ -460,19 +439,19 @@ fun FeedScreen(
                                 onClear = { store.clearSessions(row.device.id, row.clearableMarks, row.clearableReadMarks) },
                                 onOpenAgent = {
                                     LeverHaptics.light(view)
-                                    store.openChat(
-                                        ChatRoute(
-                                            deviceId = row.device.id,
-                                            agentId = row.agentId,
-                                            chatId = row.latestChat?.id,
-                                            isPrivate = row.isPrivate,
-                                            scope = if (isMasterRow && row.latestChat != null) {
-                                                ChatViewScope.SINGLE_CHAT
-                                            } else {
-                                                ChatViewScope.ALL_SESSIONS
-                                            },
-                                        ),
-                                    )
+                                    if (isMasterRow) {
+                                        openMasterChat(row)
+                                    } else {
+                                        store.openChat(
+                                            ChatRoute(
+                                                deviceId = row.device.id,
+                                                agentId = row.agentId,
+                                                chatId = row.latestChat?.id,
+                                                isPrivate = row.isPrivate,
+                                                scope = ChatViewScope.ALL_SESSIONS,
+                                            ),
+                                        )
+                                    }
                                 },
                                 onOpenTopic = { topic ->
                                     LeverHaptics.light(view)

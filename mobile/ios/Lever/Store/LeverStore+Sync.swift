@@ -46,6 +46,10 @@ extension LeverStore {
             }
             await performSingleRefresh(silent: currentSilent, revision: revision)
             guard revision == workspaceRevision else { return }
+            if !currentSilent {
+                await refreshScriptDecisions()
+            }
+            onWorksRefreshRequested?(currentForceReconnect || !currentSilent)
             if pendingRefresh {
                 currentSilent = pendingRefreshSilent
                 currentForceReconnect = pendingRefreshForceReconnect

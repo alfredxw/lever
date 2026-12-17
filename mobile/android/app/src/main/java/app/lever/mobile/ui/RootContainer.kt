@@ -35,6 +35,8 @@ import app.lever.mobile.ui.automations.AutomationsScreen
 import app.lever.mobile.ui.chat.ChatDetailScreen
 import app.lever.mobile.ui.chat.ScriptDecisionsBanner
 import app.lever.mobile.ui.chat.TopicDetailScreen
+import app.lever.mobile.ui.chat.UnifiedPendingFloatingBar
+import app.lever.mobile.ui.chat.UnifiedPendingSheet
 import kotlinx.coroutines.delay
 import app.lever.mobile.ui.feed.FeedScreen
 import app.lever.mobile.ui.feed.GlobalSearchSheet
@@ -74,6 +76,35 @@ fun RootContainer(store: LeverStore) {
     var profileModal by remember { mutableStateOf<Pair<DeviceInfo, ArchiveRecord>?>(null) }
     var openedNote by remember { mutableStateOf<Pair<String, String>?>(null) }
     var showAddPairing by remember { mutableStateOf(false) }
+    var showUnifiedPendingSheet by remember { mutableStateOf(false) }
+    var unifiedPendingFilter by remember { mutableStateOf(MasterAttentionFilter.ALL) }
+
+    val worksState by store.worksStore.state.collectAsState()
+    val rootPendingSnapshot = remember(
+        state.devices,
+        state.feedRows,
+        state.pendingAttentionRequests,
+        state.pendingScriptDecisions,
+        state.masterOptimisticDismissedIds,
+        state.masterSnoozedAutomationsMs,
+        worksState.automationsByDevice,
+        worksState.unifiedTasks,
+    ) {
+        MasterAttentionProjector.project(
+            devices = state.devices,
+            feedRows = state.feedRows,
+            pendingRequests = state.pendingAttentionRequests,
+            pendingScripts = state.pendingScriptDecisions,
+            automationsByDevice = worksState.automationsByDevice,
+            unifiedTasks = worksState.unifiedTasks,
+            dismissedIds = state.masterOptimisticDismissedIds,
+            snoozedAutomationUntilMs = state.masterSnoozedAutomationsMs,
+        )
+    }
+    fun openUnifiedPending(filter: MasterAttentionFilter = MasterAttentionFilter.ALL) {
+        unifiedPendingFilter = filter
+        showUnifiedPendingSheet = true
+    }
 
     LaunchedEffect(state.isPaired, state.devices.size) {
         if (!state.isPaired) return@LaunchedEffect
@@ -173,17 +204,20 @@ fun RootContainer(store: LeverStore) {
                                 state = state,
                                 onOpenSearch = { showGlobalSearch = true },
                                 onOpenCreateAgent = { showCreateAgent = true },
+                                onOpenPending = { openUnifiedPending(it) },
                             )
                             MainTab.WORKS -> WorksScreen(
                                 store = store,
                                 state = state,
                                 worksStore = store.worksStore,
                                 onOpenNote = { devId, noteId -> openedNote = devId to noteId },
+                                onOpenPending = { openUnifiedPending(it) },
                             )
                             MainTab.AUTOMATIONS -> AutomationsScreen(
                                 store = store,
                                 state = state,
                                 worksStore = store.worksStore,
+                                onOpenPending = { openUnifiedPending(it) },
                             )
                             MainTab.SETTINGS -> SettingsScreen(
                                 store = store,
@@ -193,9 +227,15 @@ fun RootContainer(store: LeverStore) {
                         }
                     }
 
+                    UnifiedPendingFloatingBar(
+                        store = store,
+                        snapshot = rootPendingSnapshot,
+                        onOpenSheet = { openUnifiedPending(it) },
+                    )
+
                     MonochromeTabBar(
                         selectedTab = state.selectedTab,
-                        unreadChats = state.totalUnread + state.totalPending,
+                        unreadChats = state.totalUnread,
                         onSelect = { tab ->
                             LeverHaptics.light(view)
                             store.selectTab(tab)
@@ -214,15 +254,14 @@ fun RootContainer(store: LeverStore) {
             )
         } == true
 
-        if (state.isPaired && !isViewingMasterChat && state.pendingScriptDecisions.isNotEmpty() && terminalTarget == null && openedNote == null) {
-            val bottomOffset = if (state.activeChatRoute != null || state.activeTopicRoute != null) 88.dp else 72.dp
+        if (state.isPaired && !isViewingMasterChat && (state.activeChatRoute != null || state.activeTopicRoute != null) && state.pendingScriptDecisions.isNotEmpty() && terminalTarget == null && openedNote == null) {
             ScriptDecisionsBanner(
                 state = state,
                 store = store,
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .navigationBarsPadding()
-                    .padding(bottom = bottomOffset),
+                    .padding(bottom = 88.dp),
             )
         }
 
@@ -249,6 +288,16 @@ fun RootContainer(store: LeverStore) {
                 )
             }
         }
+    }
+
+    if (showUnifiedPendingSheet) {
+        UnifiedPendingSheet(
+            store = store,
+            state = state,
+            snapshot = rootPendingSnapshot,
+            initialFilter = unifiedPendingFilter,
+            onDismiss = { showUnifiedPendingSheet = false },
+        )
     }
 
     if (showGlobalSearch) {

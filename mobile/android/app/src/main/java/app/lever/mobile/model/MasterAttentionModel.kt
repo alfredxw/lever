@@ -195,6 +195,56 @@ object MasterDateFormat {
         }
         return cal.timeInMillis
     }
+
+    fun nextMondayMorningMs(nowMs: Long = System.currentTimeMillis()): Long {
+        val cal = Calendar.getInstance().apply {
+            timeInMillis = nowMs
+            var daysUntilMonday = (Calendar.MONDAY - get(Calendar.DAY_OF_WEEK) + 7) % 7
+            if (daysUntilMonday == 0) daysUntilMonday = 7
+            add(Calendar.DAY_OF_YEAR, daysUntilMonday)
+            set(Calendar.HOUR_OF_DAY, 9)
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+        }
+        return cal.timeInMillis
+    }
+}
+
+enum class MasterSnoozePreset {
+    ONE_HOUR,
+    THREE_HOURS,
+    TOMORROW,
+    THREE_DAYS,
+    NEXT_MONDAY,
+    ;
+
+    val label: String
+        get() = when (this) {
+            ONE_HOUR -> L("1 小时后", "In 1 hour")
+            THREE_HOURS -> L("3 小时后", "In 3 hours")
+            TOMORROW -> L("明早 09:00", "Tomorrow 09:00")
+            THREE_DAYS -> L("3 天后 09:00", "In 3 days")
+            NEXT_MONDAY -> L("下周一 09:00", "Next Monday")
+        }
+
+    fun targetMs(nowMs: Long = System.currentTimeMillis()): Long = when (this) {
+        ONE_HOUR -> nowMs + 3_600_000L
+        THREE_HOURS -> nowMs + 3L * 3_600_000L
+        TOMORROW -> MasterDateFormat.tomorrowMorningMs(nowMs)
+        THREE_DAYS -> {
+            val cal = Calendar.getInstance().apply {
+                timeInMillis = nowMs
+                add(Calendar.DAY_OF_YEAR, 3)
+                set(Calendar.HOUR_OF_DAY, 9)
+                set(Calendar.MINUTE, 0)
+                set(Calendar.SECOND, 0)
+                set(Calendar.MILLISECOND, 0)
+            }
+            cal.timeInMillis
+        }
+        NEXT_MONDAY -> MasterDateFormat.nextMondayMorningMs(nowMs)
+    }
 }
 
 object MasterAgentIdentity {
@@ -392,8 +442,14 @@ object MasterAttentionProjector {
                 val agentName = agentRow?.name ?: plan?.name?.takeIf { it.isNotBlank() } ?: L("自动化", "Automation")
                 val runTitle = run.name.takeIf { it.isNotBlank() } ?: plan?.name?.takeIf { it.isNotBlank() } ?: L("自动化执行", "Automation run")
 
-                val snoozedUntil = snoozedAutomationUntilMs[runKey]
+                val serverSnooze = run.snoozedUntil?.takeIf { it > nowMs }
+                val fallbackSnooze = snoozedAutomationUntilMs[runKey]?.takeIf { it > nowMs }
+                val snoozedUntil = when {
+                    serverSnooze != null && fallbackSnooze != null -> maxOf(serverSnooze, fallbackSnooze)
+                    else -> serverSnooze ?: fallbackSnooze
+                }
                 if (snoozedUntil != null && snoozedUntil > nowMs) {
+                    for (wid in run.workItemIds ?: emptyList()) coveredTaskKeys += "$deviceId|$wid"
                     snoozed += MasterSnoozedItem(
                         id = itemId,
                         domain = MasterAttentionDomain.AUTOMATION,
