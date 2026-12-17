@@ -1104,7 +1104,7 @@ private struct RootContainerView: View {
             .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: Binding(get: { store.isPaired && store.pendingPairLink != nil }, set: { if !$0 { store.pendingPairLink = nil } })) {
-            PairingView(store: store)
+            PairingView(store: store, manualOnly: true)
         }
         .sheet(item: Binding(
             get: { store.isPaired ? store.pendingShareBatch : nil },

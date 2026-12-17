@@ -16,9 +16,10 @@ struct SettingsView: View {
     var onOpenSettings: (SettingsDestination) -> Void = { _ in }
 
     @State private var confirmUnpair = false
-    @State private var pairAnother = false
+    @State private var showDemoPairing = false
     @State private var reconnectTarget: DeviceInfo?
     @State private var unpairTarget: String?
+    @State private var showManualPairing = false
     @State private var showQuickScanner = false
     @State private var pendingWebQRLink: String?
     @State private var pendingWebQRName: String = ""
@@ -259,17 +260,23 @@ struct SettingsView: View {
                     }
                 }
 
-                Button {
-                    Haptics.light()
-                    pairAnother = true
-                } label: {
-                    Label(
-                        store.isDemoMode
-                            ? L("配对真实电脑", "Pair Real Computer")
-                            : L("配对另一台设备", "Pair Another Device"),
-                        systemImage: "qrcode.viewfinder"
-                    )
+                if store.isDemoMode || store.hostDevices.isEmpty {
+                    Button {
+                        Haptics.light()
+                        if store.isDemoMode {
+                            showDemoPairing = true
+                        } else {
+                            openScanner()
+                        }
+                    } label: {
+                        Label(
+                            store.isDemoMode
+                                ? L("配对真实电脑", "Pair Real Computer")
+                                : L("添加电脑", "Add Computer"),
+                            systemImage: "qrcode.viewfinder"
+                        )
                         .foregroundStyle(LeverTheme.inkPrimary)
+                    }
                 }
             }
 
@@ -370,8 +377,7 @@ struct SettingsView: View {
                     accessibilityLabel: L("扫一扫", "Scan QR Code"),
                     size: 36
                 ) {
-                    scanErrorMessage = nil
-                    showQuickScanner = true
+                    openScanner()
                 }
             }
             .padding(.horizontal, 16)
@@ -394,19 +400,25 @@ struct SettingsView: View {
             }
         }
         .sheet(isPresented: $showQuickScanner) {
-            QRScannerSheet(
-                title: L("扫一扫", "Scan QR Code"),
-                hint: store.cloudStatus?.signedIn == true
-                    ? L("对准网页登录、新设备添加或电脑配对二维码", "Align a web login, device invite, or pairing QR code")
-                    : L("对准已有设备的添加二维码或电脑配对二维码", "Align a cloud invite QR or computer pairing QR code"),
-                validator: { raw in
-                    Self.parseWebQR(from: raw) != nil
-                        || Self.isCloudInviteQR(raw)
-                        || LeverBridge.shared.isValidPairLink(raw)
+            if showManualPairing {
+                PairingView(store: store, manualOnly: true)
+            } else {
+                QRScannerSheet(
+                    title: L("扫一扫", "Scan QR Code"),
+                    hint: store.cloudStatus?.signedIn == true
+                        ? L("对准网页登录、新设备添加或电脑配对二维码", "Align a web login, device invite, or pairing QR code")
+                        : L("对准已有设备的添加二维码或电脑配对二维码", "Align a cloud invite QR or computer pairing QR code"),
+                    unavailableHint: L("可在下方粘贴配对链接，或输入电脑地址与配对码", "Enter a pairing link or your computer’s address and code below."),
+                    onManualEntry: { showManualPairing = true },
+                    validator: { raw in
+                        Self.parseWebQR(from: raw) != nil
+                            || Self.isCloudInviteQR(raw)
+                            || LeverBridge.shared.isValidPairLink(raw)
+                    }
+                ) { scanned in
+                    showQuickScanner = false
+                    handleQuickScannedQR(scanned)
                 }
-            ) { scanned in
-                showQuickScanner = false
-                handleQuickScannedQR(scanned)
             }
         }
         .alert(
@@ -456,7 +468,7 @@ struct SettingsView: View {
                     )
             )
         }
-        .sheet(isPresented: $pairAnother) {
+        .sheet(isPresented: $showDemoPairing) {
             PairingView(store: store)
         }
         .sheet(item: $reconnectTarget) { device in
@@ -504,6 +516,13 @@ struct SettingsView: View {
     @MainActor
     private func refreshCloudRelaySummary() async {
         await store.refreshCloudSummary(cachedFirst: true, includeSecurity: false)
+    }
+
+    private func openScanner() {
+        scanErrorMessage = nil
+        scanBannerMessage = nil
+        showManualPairing = false
+        showQuickScanner = true
     }
 
     private func handleQuickScannedQR(_ raw: String) {
