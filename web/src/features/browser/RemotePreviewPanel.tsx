@@ -1,3 +1,4 @@
+import { CaptureTools } from "./CaptureTools";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
@@ -482,6 +483,17 @@ export default function RemotePreviewPanel({
             >
               <MousePointer2 size={14} />
             </Button>
+            {visible && (
+              <CaptureTools
+                disabled={!connected || picking}
+                frame={async () => {
+                  const c = canvasRef.current;
+                  if (!c?.width) throw new Error(t("browser.recordFailed"));
+                  return c;
+                }}
+                add={(file) => handleAdd({ file })}
+              />
+            )}
             <Button
               type="button"
               variant="ghost"

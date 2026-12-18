@@ -191,6 +191,7 @@ import {
 import {
   b64Decode,
   b64urlDecode,
+  deviceSafetyCode,
   generateBrowserIdentity,
   restoreBrowserIdentity,
   serializeBrowserIdentity,
@@ -1634,6 +1635,32 @@ function AuthenticatedCloudWorkbench({
   const isCloudEndorsed =
     persisted.mode === "standalone" ||
     Boolean(cloudDevicesQuery.data?.selfVerified);
+  const [selfSafetyCode, setSelfSafetyCode] = useState("");
+  useEffect(() => {
+    let cancelled = false;
+    void deviceSafetyCode(identity.deviceId, identity.publicKeyRaw).then(
+      (code) => {
+        if (!cancelled) setSelfSafetyCode(code);
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [identity.deviceId, identity.publicKeyRaw]);
+  const trustedApproverNames = useMemo(() => {
+    const map = cloudDevicesQuery.data?.verifiedMap;
+    if (!map) return [];
+    return Array.from(map.values())
+      .filter(
+        (d) =>
+          d.id !== identity.deviceId &&
+          !d.revokedAt &&
+          d.platform !== "web" &&
+          d.platform !== "web_ephemeral",
+      )
+      .map((d) => d.name)
+      .slice(0, 4);
+  }, [cloudDevicesQuery.data?.verifiedMap, identity.deviceId]);
   const selfCloudDevice =
     persisted.mode === "cloud"
       ? cloudDevicesQuery.data?.devices.find((d) => d.id === identity.deviceId)
@@ -4253,15 +4280,101 @@ function AuthenticatedCloudWorkbench({
         <div className="workspace-frame agents-frame">
           <main className="workbench">
             <div className="flex flex-1 items-center justify-center p-6">
+              {!isCloudEndorsed ? (
+                <div className="cloud-web-pending-card">
+                  <div className="cloud-web-pending-mark">
+                    <span className="cloud-web-pending-ring" aria-hidden="true" />
+                    <LeverMark size={52} />
+                  </div>
+                  <div className="flex flex-col items-center gap-1.5">
+                    <h1 className="text-[20px] leading-[1.3] font-semibold tracking-[-0.025em] text-foreground">
+                      {t("cloudWeb.emptyPendingTitle")}
+                    </h1>
+                    <p className="max-w-[360px] text-[13px] leading-[1.6] text-muted-foreground">
+                      {t("cloudWeb.emptyPendingDesc", {
+                        device: persisted.deviceName,
+                      })}
+                    </p>
+                  </div>
+                  {selfSafetyCode && (
+                    <div className="cloud-web-pending-codebox">
+                      <span className="text-[11.5px] font-medium text-muted-foreground">
+                        {t("cloudWeb.emptyPendingCodeLabel")}
+                      </span>
+                      <div className="cloud-web-pending-digits">
+                        <span className="cloud-web-pending-part">
+                          {selfSafetyCode.slice(0, 4)}
+                        </span>
+                        <span
+                          className="cloud-web-pending-sep"
+                          aria-hidden="true"
+                        >
+                          ·
+                        </span>
+                        <span className="cloud-web-pending-part">
+                          {selfSafetyCode.slice(-4)}
+                        </span>
+                      </div>
+                      <span className="text-[11.5px] text-muted-foreground">
+                        {persisted.deviceName}
+                        {cloudMeQuery.data?.account.email
+                          ? ` · ${cloudMeQuery.data.account.email}`
+                          : ""}
+                      </span>
+                    </div>
+                  )}
+                  <div className="cloud-web-pending-steps">
+                    <div className="cloud-web-pending-step" data-state="done">
+                      <span className="cloud-web-pending-step-dot">
+                        <Check className="size-[11px]" aria-hidden="true" />
+                      </span>
+                      <span>{t("cloudWeb.emptyPendingStep1")}</span>
+                    </div>
+                    <div className="cloud-web-pending-step" data-state="active">
+                      <span className="cloud-web-pending-step-dot tabular-nums">
+                        2
+                      </span>
+                      <span>{t("cloudWeb.emptyPendingStep2")}</span>
+                    </div>
+                    <div className="cloud-web-pending-step">
+                      <span className="cloud-web-pending-step-dot tabular-nums">
+                        3
+                      </span>
+                      <span>{t("cloudWeb.emptyPendingStep3")}</span>
+                    </div>
+                  </div>
+                  {trustedApproverNames.length > 0 ? (
+                    <p className="text-[12px] text-muted-foreground">
+                      {t("cloudWeb.emptyPendingNotified", {
+                        devices: trustedApproverNames.join(" · "),
+                      })}
+                    </p>
+                  ) : (
+                    <p className="text-[12px] text-muted-foreground">
+                      {t("cloudWeb.emptyPendingFallback", {
+                        device: persisted.deviceName,
+                      })}
+                    </p>
+                  )}
+                  <div className="flex flex-wrap items-center justify-center gap-2">
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => void handleFullLogout()}
+                    >
+                      <LogOut data-icon="inline-start" />
+                      {t("cloudNav.webSessionBurn")}
+                    </Button>
+                  </div>
+                </div>
+              ) : (
               <Empty>
                 <EmptyHeader>
                   <div className="mb-2 flex justify-center">
                     <LeverMark size={48} />
                   </div>
                   <EmptyTitle>
-                    {!isCloudEndorsed
-                      ? t("cloudWeb.emptyPendingTitle")
-                      : allTargetsErrored
+                    {allTargetsErrored
                         ? t("cloudWeb.emptyErrorTitle")
                         : targetHosts.length > 0
                           ? t("cloudWeb.emptyConnectingTitle")
@@ -4270,11 +4383,7 @@ function AuthenticatedCloudWorkbench({
                             : t("cloudWeb.emptyNoHostsTitle")}
                   </EmptyTitle>
                   <EmptyDescription>
-                    {!isCloudEndorsed
-                      ? t("cloudWeb.emptyPendingDesc", {
-                          device: persisted.deviceName,
-                        })
-                      : allTargetsErrored
+                    {allTargetsErrored
                         ? firstTargetError || t("cloudWeb.emptyErrorDesc")
                         : targetHosts.length > 0
                           ? targetHosts.length > 1
@@ -4335,6 +4444,7 @@ function AuthenticatedCloudWorkbench({
                   </Button>
                 </div>
               </Empty>
+              )}
             </div>
           </main>
         </div>

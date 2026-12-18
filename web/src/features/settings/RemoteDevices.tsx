@@ -1610,7 +1610,12 @@ export function RemoteDevices({
                     <div className="border-t border-[var(--surface-border)]" />
                   </>
                 )}
-                <StandaloneRelayBlock controller={cloudRelay} />
+                <StandaloneRelayBlock
+                  controller={cloudRelay}
+                  sshHosts={Array.from(
+                    new Set((sshPeers.data ?? []).map((peer) => peer.sshHost)),
+                  )}
+                />
               </div>
             </CollapsibleContent>
           </Collapsible>

@@ -22,6 +22,9 @@ export interface CloudDeviceView {
   name: string;
   platform: string;
   role: string;
+  publicKey?: string;
+  safetyCode?: string;
+  createdAt?: string;
   isRoot: boolean;
   online: boolean;
   draining?: boolean;
@@ -361,6 +364,51 @@ export function activeCloudDevices(
       if (a.online !== b.online) return a.online ? -1 : 1;
       return a.name.localeCompare(b.name);
     });
+}
+
+export function isWebCloudPlatform(platform?: string): boolean {
+  const normalized = (platform ?? "").trim().toLowerCase();
+  return normalized === "web" || normalized === "web_ephemeral";
+}
+
+/**
+ * Returns active, unendorsed cloud devices awaiting approval from this device.
+ * Only already-endorsed native accounts can approve other devices.
+ */
+export function pendingCloudEndorsementDevices(
+  cloud?: Pick<CloudStatus, "signedIn" | "endorsed" | "devices">,
+): CloudDeviceView[] {
+  if (!cloud?.signedIn || !cloud.endorsed || !cloud.devices?.length) {
+    return [];
+  }
+  return cloud.devices
+    .filter((d) => !d.revokedAt && !d.current && !d.verifiedEndorsed)
+    .slice()
+    .sort((a, b) => {
+      const aMs = a.createdAt ? Date.parse(a.createdAt) : 0;
+      const bMs = b.createdAt ? Date.parse(b.createdAt) : 0;
+      if (Number.isFinite(aMs) && Number.isFinite(bMs) && aMs !== bMs) {
+        return bMs - aMs;
+      }
+      return a.name.localeCompare(b.name);
+    });
+}
+
+export function summarizePendingDeviceNames(
+  devices: readonly Pick<CloudDeviceView, "name">[],
+  separator = "、",
+): string {
+  if (!devices.length) return "";
+  if (devices.length === 1) return devices[0].name;
+  return devices
+    .map((d) => d.name.split(" · ")[0]?.trim() || d.name)
+    .join(separator);
+}
+
+export function splitSafetyCode(code?: string): [string, string] | null {
+  const clean = (code ?? "").replace(/[^0-9A-Fa-f]/g, "").toUpperCase();
+  if (clean.length !== 8) return null;
+  return [clean.slice(0, 4), clean.slice(4, 8)];
 }
 
 export function deriveCloudVisualState(cloud?: CloudStatus): CloudVisualState {

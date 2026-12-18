@@ -6,6 +6,8 @@ export type ComposerCommand =
   | "chat"
   | "topic"
   | "side"
+  | "new"
+  | "clear"
   | "model"
   | "compare"
   | "after";

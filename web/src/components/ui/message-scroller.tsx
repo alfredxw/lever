@@ -262,6 +262,7 @@ export function MessageTimeline<Item>({
   onLoadNewer,
   loadingNewer,
   onLatest,
+  onVisibleEnd,
   bottomInset = 0,
   empty,
   notice,
@@ -281,6 +282,7 @@ export function MessageTimeline<Item>({
   onLoadNewer?: () => void;
   loadingNewer?: boolean;
   onLatest?: () => void;
+  onVisibleEnd?: () => void;
   bottomInset?: number;
   empty?: React.ReactNode;
   notice?: React.ReactNode;
@@ -310,6 +312,30 @@ export function MessageTimeline<Item>({
     return saved;
   });
   const [atEnd, setAtEnd] = React.useState(!initial);
+  // Observe the rendered end, not the virtualizer's estimated height. A
+  // retained panel, a prefetched page or a jump into history is not a read.
+  React.useEffect(() => {
+    const node = viewport.current;
+    if (!onVisibleEnd || !active || inert || onLoadNewer || !node) return;
+    let frame = 0;
+    const check = () => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => {
+        if (!node.clientHeight || node.closest('[data-visible="false"], [inert]')) return;
+        if (node.scrollHeight - node.clientHeight - node.scrollTop <= 2) onVisibleEnd();
+      });
+    };
+    const observer = new ResizeObserver(check);
+    observer.observe(node);
+    if (node.firstElementChild) observer.observe(node.firstElementChild);
+    node.addEventListener("scroll", check, { passive: true });
+    check();
+    return () => {
+      cancelAnimationFrame(frame);
+      node.removeEventListener("scroll", check);
+      observer.disconnect();
+    };
+  }, [active, inert, onLoadNewer, onVisibleEnd, tailKey]);
   const atEndRef = React.useRef(!initial);
   const stickingToEndRef = React.useRef(!initial);
   const programmaticPositionRef = React.useRef(false);

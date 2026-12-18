@@ -2430,7 +2430,11 @@ export function SettingsBrowserComputer({
                   {t("automation.computer.enableTitle")}
                 </div>
                 <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
-                  {t("automation.computer.enableDesc")}
+                  {t(
+                    cuaServer?.cuaCliPreferred
+                      ? "mcp.toolLoading.cuaAutoDesc"
+                      : "automation.computer.enableDesc",
+                  )}
                 </p>
               </div>
             </div>

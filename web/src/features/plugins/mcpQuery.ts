@@ -95,6 +95,32 @@ export function setMcpServerAgentScope(
   );
 }
 
+export function setMcpServerToolLoading(
+  id: string,
+  toolLoading: "auto" | "direct" | "on_demand",
+  client: QueryClient = localQueryClient,
+) {
+  return clientApi<MCPServer>(
+    client,
+    `/mcp-servers/${encodeURIComponent(id)}/tool-loading`,
+    { toolLoading },
+    "PATCH",
+  );
+}
+
+export function setMcpServerDisabledTools(
+  id: string,
+  disabledTools: string[],
+  client: QueryClient = localQueryClient,
+) {
+  return clientApi<MCPServer>(
+    client,
+    `/mcp-servers/${encodeURIComponent(id)}/disabled-tools`,
+    { disabledTools },
+    "PATCH",
+  );
+}
+
 export function deleteMcpServer(
   id: string,
   client: QueryClient = localQueryClient,

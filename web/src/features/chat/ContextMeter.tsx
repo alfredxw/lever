@@ -34,7 +34,21 @@ export function formatCacheRemaining(ms: number, t: TFunction): string {
   return t("context.cacheDurationSeconds", { seconds });
 }
 
-export function ContextMeter({ context }: { context?: ContextUsage }) {
+export function ContextMeter({
+  context,
+  canReset,
+  busy,
+  resetting,
+  onResetContext,
+  onCompactContext,
+}: {
+  context?: ContextUsage;
+  canReset?: boolean;
+  busy?: boolean;
+  resetting?: boolean;
+  onResetContext?: (mode: "summary" | "clear") => void;
+  onCompactContext?: () => void;
+}) {
   const { t, i18n } = useTranslation();
   const [open, setOpen] = useState(false);
   const [now, setNow] = useState(() => Date.now());
@@ -50,12 +64,13 @@ export function ContextMeter({ context }: { context?: ContextUsage }) {
     return () => window.clearInterval(timer);
   }, [open, expiresAt]);
 
-  if (!snapshot) return null;
+  const showActions = Boolean(canReset && onResetContext);
+  if (!snapshot && !showActions) return null;
 
   const locale = i18n.resolvedLanguage || i18n.language;
   const cacheRemainingMs = expiresAt > now ? expiresAt - now : 0;
-  const triggerLabel =
-    snapshot.window !== null && snapshot.percent !== null
+  const triggerLabel = snapshot
+    ? snapshot.window !== null && snapshot.percent !== null
       ? t("context.triggerUsed", {
           percent: snapshot.percent,
           used: formatTokenCount(snapshot.used),
@@ -63,7 +78,8 @@ export function ContextMeter({ context }: { context?: ContextUsage }) {
         })
       : t("context.triggerTokens", {
           used: formatTokenCount(snapshot.used),
-        });
+        })
+    : t("context.title");
 
   return (
     <Popover open={open} onOpenChange={setOpen}>
@@ -71,20 +87,22 @@ export function ContextMeter({ context }: { context?: ContextUsage }) {
         <InputGroupButton
           type="button"
           variant="ghost"
-          size={snapshot.window !== null ? "icon-sm" : "xs"}
+          size={!snapshot || snapshot.window !== null ? "icon-sm" : "xs"}
           className={cn(
-            snapshot.window === null && "px-1.5 text-xs font-medium tabular-nums",
+            snapshot &&
+              snapshot.window === null &&
+              "px-1.5 text-xs font-medium tabular-nums",
             open && "bg-control-selected text-foreground",
-            snapshot.level === "critical"
+            snapshot?.level === "critical"
               ? "text-destructive"
-              : snapshot.level === "warn"
+              : snapshot?.level === "warn"
                 ? "text-(--status-attention)"
                 : !open && "text-muted-foreground hover:text-foreground",
           )}
           aria-label={triggerLabel}
           title={triggerLabel}
         >
-          {snapshot.window !== null && snapshot.ratio !== null ? (
+          {!snapshot || (snapshot.window !== null && snapshot.ratio !== null) ? (
             <svg
               width="16"
               height="16"
@@ -101,17 +119,19 @@ export function ContextMeter({ context }: { context?: ContextUsage }) {
                 strokeWidth="2"
                 opacity="0.22"
               />
-              <circle
-                cx="8"
-                cy="8"
-                r={RING_RADIUS}
-                stroke="currentColor"
-                strokeWidth="2"
-                strokeLinecap="round"
-                strokeDasharray={RING_CIRCUMFERENCE}
-                strokeDashoffset={RING_CIRCUMFERENCE * (1 - snapshot.ratio)}
-                transform="rotate(-90 8 8)"
-              />
+              {snapshot?.ratio !== null && snapshot?.ratio !== undefined && (
+                <circle
+                  cx="8"
+                  cy="8"
+                  r={RING_RADIUS}
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeDasharray={RING_CIRCUMFERENCE}
+                  strokeDashoffset={RING_CIRCUMFERENCE * (1 - snapshot.ratio)}
+                  transform="rotate(-90 8 8)"
+                />
+              )}
             </svg>
           ) : (
             formatTokenCount(snapshot.used)
@@ -120,17 +140,17 @@ export function ContextMeter({ context }: { context?: ContextUsage }) {
       </PopoverTrigger>
       {open && (
         <PopoverContent
-          align="center"
+          align="end"
           side="top"
           sideOffset={8}
-          className="w-60 max-w-[calc(100vw-24px)] p-3"
+          className="w-72 max-w-[calc(100vw-24px)] p-3"
         >
           <div className="flex flex-col gap-2">
             <div className="flex items-baseline justify-between gap-3">
               <span className="text-xs font-medium text-foreground">
                 {t("context.title")}
               </span>
-              {snapshot.percent !== null && (
+              {snapshot?.percent !== null && snapshot?.percent !== undefined && (
                 <span
                   className={cn(
                     "text-xs font-medium tabular-nums",
@@ -145,7 +165,7 @@ export function ContextMeter({ context }: { context?: ContextUsage }) {
                 </span>
               )}
             </div>
-            {snapshot.window !== null && snapshot.percent !== null && (
+            {snapshot && snapshot.window !== null && snapshot.percent !== null && (
               <div
                 className="relative h-1 w-full rounded-full bg-muted"
                 role="progressbar"
@@ -180,23 +200,26 @@ export function ContextMeter({ context }: { context?: ContextUsage }) {
                 )}
               </div>
             )}
-            <span className="text-xs tabular-nums text-muted-foreground">
-              {snapshot.window !== null
-                ? t("context.tokenCounts", {
-                    used: snapshot.used.toLocaleString(locale),
-                    window: snapshot.window.toLocaleString(locale),
-                  })
-                : t("context.tokensUsed", {
-                    used: snapshot.used.toLocaleString(locale),
-                  })}
-            </span>
-            {snapshot.autoCompactThreshold !== null && (
+            {snapshot && (
               <span className="text-xs tabular-nums text-muted-foreground">
-                {t("context.autoCompactAt", {
-                  tokens: snapshot.autoCompactThreshold.toLocaleString(locale),
-                })}
+                {snapshot.window !== null
+                  ? t("context.tokenCounts", {
+                      used: snapshot.used.toLocaleString(locale),
+                      window: snapshot.window.toLocaleString(locale),
+                    })
+                  : t("context.tokensUsed", {
+                      used: snapshot.used.toLocaleString(locale),
+                    })}
               </span>
             )}
+            {snapshot?.autoCompactThreshold !== null &&
+              snapshot?.autoCompactThreshold !== undefined && (
+                <span className="text-xs tabular-nums text-muted-foreground">
+                  {t("context.autoCompactAt", {
+                    tokens: snapshot.autoCompactThreshold.toLocaleString(locale),
+                  })}
+                </span>
+              )}
             {cacheRemainingMs > 0 && (
               <div className="flex items-center justify-between gap-2 text-xs tabular-nums">
                 <span className="text-muted-foreground">
@@ -211,6 +234,65 @@ export function ContextMeter({ context }: { context?: ContextUsage }) {
                 >
                   {formatCacheRemaining(cacheRemainingMs, t)}
                 </span>
+              </div>
+            )}
+            {showActions && onResetContext && (
+              <div className="mt-1 flex flex-col gap-0.5 border-t border-border/70 pt-2">
+                {busy && (
+                  <p className="px-2 py-1 text-[11px] text-muted-foreground">
+                    {t("context.resetBusy")}
+                  </p>
+                )}
+                <button
+                  type="button"
+                  disabled={busy || resetting}
+                  className="flex w-full flex-col gap-0.5 rounded-md px-2 py-1.5 text-left transition-colors hover:bg-control-hover disabled:cursor-not-allowed disabled:opacity-45"
+                  onClick={() => {
+                    setOpen(false);
+                    onResetContext("summary");
+                  }}
+                >
+                  <span className="text-xs font-medium text-foreground">
+                    {t("context.resetNewTitle")}
+                  </span>
+                  <span className="text-[11px] text-muted-foreground">
+                    {t("context.resetNewDesc")}
+                  </span>
+                </button>
+                {onCompactContext && (
+                  <button
+                    type="button"
+                    disabled={busy || resetting}
+                    className="flex w-full flex-col gap-0.5 rounded-md px-2 py-1.5 text-left transition-colors hover:bg-control-hover disabled:cursor-not-allowed disabled:opacity-45"
+                    onClick={() => {
+                      setOpen(false);
+                      onCompactContext();
+                    }}
+                  >
+                    <span className="text-xs font-medium text-foreground">
+                      {t("context.resetCompactTitle")}
+                    </span>
+                    <span className="text-[11px] text-muted-foreground">
+                      {t("context.resetCompactDesc")}
+                    </span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={busy || resetting}
+                  className="flex w-full flex-col gap-0.5 rounded-md px-2 py-1.5 text-left transition-colors hover:bg-control-hover disabled:cursor-not-allowed disabled:opacity-45"
+                  onClick={() => {
+                    setOpen(false);
+                    onResetContext("clear");
+                  }}
+                >
+                  <span className="text-xs font-medium text-foreground">
+                    {t("context.resetClearTitle")}
+                  </span>
+                  <span className="text-[11px] text-muted-foreground">
+                    {t("context.resetClearDesc")}
+                  </span>
+                </button>
               </div>
             )}
           </div>

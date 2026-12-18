@@ -48,6 +48,8 @@ import {
 } from "@/features/plugins/views/pluginViewsModel";
 import { SubscriptionUsage } from "@/features/runtime/SubscriptionUsage";
 import { CloudAccountFooter } from "@/features/cloud/CloudAccountFooter";
+import { DeviceEndorsementRailPill } from "@/features/cloud/DeviceEndorsementPrompt";
+import type { CloudDeviceView } from "@/features/cloud/cloudStatusModel";
 import { usePreferences } from "@/features/settings/Preferences";
 import {
   ariaShortcut,
@@ -267,6 +269,9 @@ type NavigationProps = {
   pluginViews?: readonly PluginViewDescriptor[];
   taskAlert?: boolean;
   settingsAlert?: boolean;
+  pendingEndorseDevices?: readonly CloudDeviceView[];
+  showEndorseRailPill?: boolean;
+  onReviewPendingEndorse?: () => void;
   onPreview: (page: BuiltinPrimaryPage) => void;
   onAgents: () => void;
   onTasks: () => void;
@@ -286,12 +291,14 @@ type NavigationProps = {
 
 export function WorkbenchShell({
   children,
+  topBanner,
   secondarySidebarWidth,
   customNavigation,
   className,
   ...navigationProps
 }: NavigationProps & {
   children: ReactNode;
+  topBanner?: ReactNode;
   secondarySidebarWidth: number | null;
   customNavigation?: (navigation: NavigationSizing) => ReactNode;
   className?: string;
@@ -329,7 +336,14 @@ export function WorkbenchShell({
       ) : (
         <PrimaryNavigation {...navigationProps} navigation={navigation} />
       )}
-      {children}
+      {topBanner ? (
+        <div className="workbench-shell-stage">
+          {topBanner}
+          {children}
+        </div>
+      ) : (
+        children
+      )}
     </motion.div>
   );
 }
@@ -575,6 +589,9 @@ const PrimaryNavigation = memo(function PrimaryNavigation({
   pluginViews = [],
   taskAlert = false,
   settingsAlert = false,
+  pendingEndorseDevices = [],
+  showEndorseRailPill = false,
+  onReviewPendingEndorse,
   onPreview,
   onAgents,
   onTasks,
@@ -732,6 +749,12 @@ const PrimaryNavigation = memo(function PrimaryNavigation({
         </>
       )}
       <div className="flex-1" />
+      {showEndorseRailPill && pendingEndorseDevices.length > 0 && onReviewPendingEndorse && (
+        <DeviceEndorsementRailPill
+          count={pendingEndorseDevices.length}
+          onClick={onReviewPendingEndorse}
+        />
+      )}
       <SubscriptionUsage
         providers={providers}
         activeHostId={activeHostId}
@@ -755,6 +778,8 @@ const PrimaryNavigation = memo(function PrimaryNavigation({
         onSettings={onSettings}
         onOpenCloudSettings={onOpenCloudSettings}
         onOpenAccountSettings={onOpenAccountSettings}
+        pendingEndorseDevices={pendingEndorseDevices}
+        onReviewPendingEndorse={onReviewPendingEndorse}
       />
       <div
         className="navigation-resize"

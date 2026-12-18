@@ -4,6 +4,11 @@ export const CHROME_DEVTOOLS_MCP_ID = "chrome-devtools";
 export const PLAYWRIGHT_MCP_ID = "playwright";
 export const AGENT_BROWSER_MCP_ID = "agent-browser";
 export const CUA_DRIVER_MCP_ID = "cua-driver";
+export const MCP_HUB_SERVER_ID = "lever-tools";
+export const MCP_AUTO_TOKEN_THRESHOLD = 4000;
+export const MCP_AUTO_TOOL_THRESHOLD = 20;
+export const MCP_HUB_META_TOKENS = 650;
+export const MCP_HUB_META_TOOLS = 3;
 export const CHROME_REMOTE_DEBUGGING_URL =
   "chrome://inspect/#remote-debugging";
 export const PLAYWRIGHT_EXTENSION_STORE_URL =
@@ -295,6 +300,7 @@ export function buildCuaDriverServerInput(
     transport: existing?.transport ?? CUA_DRIVER_MCP_INPUT.transport,
     enabled: existing ? existing.enabled : true,
     agentScope: existing?.agentScope ?? CUA_DRIVER_MCP_INPUT.agentScope,
+    disabledTools: existing?.disabledTools,
     command: existing?.command || CUA_DRIVER_MCP_INPUT.command,
     args: nextArgs,
     env: existing?.env ? { ...existing.env } : undefined,
@@ -376,7 +382,9 @@ export function suggestUniqueMcpId(
   existingIds?: ReadonlySet<string>,
 ): string {
   let base = sanitizeMcpId(raw);
-  if (!base || base === "lever") base = "mcp-server";
+  if (!base || base === "lever" || base === MCP_HUB_SERVER_ID) {
+    base = "mcp-server";
+  }
   if (!existingIds || !existingIds.has(base)) return base;
   for (let i = 2; i < 100; i++) {
     const suffix = `-${i}`;
@@ -476,8 +484,13 @@ export function parseMcpServersJson(raw: string): ParseMcpJsonResult {
     }
     const cfg = value as Record<string, unknown>;
     const id = sanitizeMcpId(rawKey);
-    if (!id || id === "lever" || seen.has(id)) {
-      return { error: id === "lever" ? "reserved_id" : "invalid_id" };
+    if (!id || id === "lever" || id === MCP_HUB_SERVER_ID || seen.has(id)) {
+      return {
+        error:
+          id === "lever" || id === MCP_HUB_SERVER_ID
+            ? "reserved_id"
+            : "invalid_id",
+      };
     }
     seen.add(id);
 
@@ -688,4 +701,169 @@ export function formatTokenCount(tokens: number): string {
     return `~${(tokens / 1000).toFixed(1).replace(/\.0$/, "")}k`;
   }
   return `~${tokens}`;
+}
+
+export type EffectiveMcpToolLoading = "auto" | "direct" | "on_demand";
+
+export function effectiveMcpToolLoading(
+  srv: Pick<MCPServer, "toolLoading">,
+): EffectiveMcpToolLoading {
+  if (srv.toolLoading === "direct") return "direct";
+  if (srv.toolLoading === "on_demand") return "on_demand";
+  return "auto";
+}
+
+export interface EffectiveMcpServerStats {
+  enabledTools: number;
+  totalTools: number;
+  effectiveTokens: number;
+  disabledCount: number;
+  known: boolean;
+}
+
+export function effectiveMcpServerStats(
+  srv: Pick<MCPServer, "probe" | "disabledTools">,
+): EffectiveMcpServerStats {
+  if (!srv.probe?.ok) {
+    return {
+      enabledTools: 0,
+      totalTools: 0,
+      effectiveTokens: 0,
+      disabledCount: srv.disabledTools?.length ?? 0,
+      known: false,
+    };
+  }
+  const disabledSet = new Set(srv.disabledTools ?? []);
+  if (disabledSet.size === 0) {
+    return {
+      enabledTools: srv.probe.toolCount,
+      totalTools: srv.probe.toolCount,
+      effectiveTokens: srv.probe.estimatedTokens,
+      disabledCount: 0,
+      known: true,
+    };
+  }
+  let disabledTools = 0;
+  let disabledTokens = 0;
+  for (const tool of srv.probe.tools ?? []) {
+    if (disabledSet.has(tool.name)) {
+      disabledTools += 1;
+      disabledTokens += tool.tokens ?? 0;
+    }
+  }
+  return {
+    enabledTools: Math.max(0, srv.probe.toolCount - disabledTools),
+    totalTools: srv.probe.toolCount,
+    effectiveTokens: Math.max(0, srv.probe.estimatedTokens - disabledTokens),
+    disabledCount: disabledTools,
+    known: true,
+  };
+}
+
+export interface AgentMcpFootprintPlan {
+  directIds: Set<string>;
+  deferredIds: Set<string>;
+  initialTokens: number;
+  savedTokens: number;
+  rawTokens: number;
+}
+
+/**
+ * Mirrors backend planAgentMCPServers so Profile and MCP views display accurate
+ * turn-1 token usage and on-demand folded savings.
+ */
+export function planAgentMcpFootprint(
+  servers: readonly MCPServer[],
+  selectedIds: ReadonlySet<string>,
+  opts?: { nativeToolSearch?: boolean; skills?: boolean },
+): AgentMcpFootprintPlan {
+  type Entry = { srv: MCPServer; tools: number; tokens: number };
+  const forcedDirect: Entry[] = [];
+  const forcedOnDemand: Entry[] = [];
+  const autoEntries: Entry[] = [];
+
+  for (const srv of servers) {
+    if (!srv.enabled || (srv.cuaCliPreferred && opts?.skills)) continue;
+    if (srv.agentScope !== "all" && !selectedIds.has(srv.id)) continue;
+    const stats = effectiveMcpServerStats(srv);
+    const entry: Entry = {
+      srv,
+      tools: stats.enabledTools,
+      tokens: stats.effectiveTokens,
+    };
+    const mode = effectiveMcpToolLoading(srv);
+    if (mode === "direct") forcedDirect.push(entry);
+    else if (mode === "on_demand") forcedOnDemand.push(entry);
+    else autoEntries.push(entry);
+  }
+
+  const direct: Entry[] = [...forcedDirect];
+  const deferred: Entry[] = [...forcedOnDemand];
+
+  if (opts?.nativeToolSearch) {
+    direct.push(...autoEntries);
+  } else {
+    let directTokens = 0;
+    let directTools = 0;
+    for (const e of forcedDirect) {
+      directTokens += e.tokens;
+      directTools += e.tools;
+    }
+    for (const e of autoEntries) {
+      directTokens += e.tokens;
+      directTools += e.tools;
+    }
+    let hubActive = deferred.length > 0;
+    const overBudget = (tokens: number, tools: number, hasHub: boolean) => {
+      const effTokens = tokens + (hasHub ? MCP_HUB_META_TOKENS : 0);
+      const effTools = tools + (hasHub ? MCP_HUB_META_TOOLS : 0);
+      return (
+        effTokens > MCP_AUTO_TOKEN_THRESHOLD ||
+        effTools > MCP_AUTO_TOOL_THRESHOLD
+      );
+    };
+
+    if (!overBudget(directTokens, directTools, hubActive)) {
+      direct.push(...autoEntries);
+    } else {
+      const sorted = [...autoEntries].sort(
+        (a, b) =>
+          b.tokens - a.tokens ||
+          b.tools - a.tools ||
+          a.srv.id.localeCompare(b.srv.id),
+      );
+      for (const e of sorted) {
+        const stillOver = overBudget(directTokens, directTools, hubActive);
+        const worthFolding =
+          hubActive ||
+          e.tokens > MCP_HUB_META_TOKENS ||
+          e.tools > MCP_HUB_META_TOOLS + 1;
+        if (stillOver && worthFolding && (e.tokens > 0 || e.tools > 0)) {
+          deferred.push(e);
+          directTokens -= e.tokens;
+          directTools -= e.tools;
+          hubActive = true;
+        } else {
+          direct.push(e);
+        }
+      }
+    }
+  }
+
+  const directIds = new Set(direct.map((e) => e.srv.id));
+  const deferredIds = new Set(deferred.map((e) => e.srv.id));
+  const directTokenSum = direct.reduce((acc, e) => acc + e.tokens, 0);
+  const deferredTokenSum = deferred.reduce((acc, e) => acc + e.tokens, 0);
+  const rawTokens = directTokenSum + deferredTokenSum;
+  const hubCost = deferred.length > 0 ? MCP_HUB_META_TOKENS : 0;
+  const initialTokens = directTokenSum + hubCost;
+  const savedTokens = Math.max(0, deferredTokenSum - hubCost);
+
+  return {
+    directIds,
+    deferredIds,
+    initialTokens,
+    savedTokens,
+    rawTokens,
+  };
 }

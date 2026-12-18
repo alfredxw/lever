@@ -760,3 +760,57 @@ test("selectUnifiedAttentionItems respects server-persisted automation run snooz
   );
   assert.equal(res.snoozed[0].snoozedUntil, now + 3 * 3600_000);
 });
+
+test("receipts follow the result, not the newest message in its session", () => {
+  const report = (id: string, reportState: "read" | "unread" | "kept", sequence: number) =>
+    ({
+      id,
+      name: "Daily",
+      automationId: "plan",
+      status: "completed",
+      notificationState: "active",
+      reportItems: ["Daily status"],
+      execution: {
+        runId: id, sessionId: "topic", chatId: "chat", resultSequence: sequence,
+        reportState, sessionRead: reportState !== "read",
+      },
+    }) as unknown as AutomationRun;
+  const old = report("old", "read", 12);
+  const kept = report("kept", "kept", 13);
+  const latest = report("latest", "unread", 17);
+  const decision = { ...old, id: "decision", pendingNotificationRunId: "choice" };
+  const issue = {
+    id: "old", sourceKind: "automation", status: "in_review", boardStatus: "review",
+    execution: old.execution,
+  } as Issue;
+  const host = {
+    hostId: "local", isRemote: false,
+    overview: {
+      conversations: [{ id: "topic", readSequence: 12, unreadSequence: 17 }],
+    } as Overview,
+    automationRuns: [old, latest, kept, decision],
+    issues: [issue],
+  };
+  const result = selectUnifiedAttentionItems({ hosts: [host] });
+  assert.deepEqual(result.readReports.map((v) => v.report), [
+    { id: "old", runId: "old", sequence: 12 },
+  ]);
+  assert.deepEqual(result.pending.map((v) => v.automationRun?.id).sort(), [
+    "decision", "kept", "latest",
+  ]);
+  assert.equal(result.pending.find((v) => v.automationRun?.id === "decision")?.report, undefined);
+  assert.equal(result.domainCounts.total, 3);
+  // No revival when the original automation leaves the recent feed.
+  assert.equal(selectUnifiedAttentionItems({ hosts: [{ ...host, automationRuns: [] }] }).pending.length, 0);
+});
+
+test("an explicit snooze wins over automatic report dismissal", () => {
+  const run = {
+    id: "r", automationId: "a", name: "Later", status: "completed",
+    reportItems: ["Summary"], snoozedUntil: 3000,
+    execution: { sessionId: "s", runId: "run", resultSequence: 7, reportState: "read" },
+  } as unknown as AutomationRun;
+  const hosts = [{ hostId: "local", isRemote: false, automationRuns: [run] }];
+  assert.equal(selectUnifiedAttentionItems({ hosts, nowMs: 2000 }).snoozed.length, 1);
+  assert.equal(selectUnifiedAttentionItems({ hosts, nowMs: 4000 }).pending.length, 1);
+});

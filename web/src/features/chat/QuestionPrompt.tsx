@@ -12,6 +12,7 @@ import {
   Eye,
   EyeOff,
   LoaderCircle,
+  Paperclip,
   X,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
@@ -24,6 +25,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { KeepConversationOpen } from "./ComposerContext";
+import { uploadAttachmentFile } from "./attachmentUpload";
 import { useQuestionDraft } from "./questionDraft";
 import {
   allowsCustomAnswer,
@@ -159,7 +161,7 @@ export function QuestionPrompt({
     remainingQuestionTimeoutSeconds(request.expiresAt),
   );
 
-  const { draft, toggleOption, setCustomAnswer, setQuestionIndex } =
+  const { draft, setFiles, toggleOption, setCustomAnswer, setQuestionIndex } =
     useQuestionDraft(request.id);
 
   const questions = request.questions;
@@ -170,12 +172,45 @@ export function QuestionPrompt({
   );
   const activeQuestion = progress.activeQuestion;
 
+  const picker = useRef<HTMLInputElement>(null);
+  const uploads = useRef(new WeakMap<File, string>());
   const answerMutation = useMutation({
     onMutate: () => keepOpen?.(),
-    mutationFn: (value: Answer) =>
-      onSubmit
+    mutationFn: async (value: Answer) => {
+      if (value.allow) {
+        const pairs: [string, string[]][] = [];
+        const base = `/chats/${request.chatId}`;
+        let count = 0;
+        for (const q of questions) {
+          const files = draft.answers[q.id]?.files;
+          if (!files?.length) continue;
+          if ((count += files.length) > 8)
+            throw new Error(t("attachments.countLimit"));
+          const ids: string[] = [];
+          for (const file of files) {
+            let id = uploads.current.get(file);
+            if (!id) {
+              id = (
+                await uploadAttachmentFile({
+                  file,
+                  client: host.client,
+                  singleShotPath: base + "/attachments",
+                  chunkedPath: base + "/attachment-uploads",
+                })
+              ).id;
+              uploads.current.set(file, id);
+            }
+            ids.push(id);
+          }
+          pairs.push([q.id, ids]);
+        }
+        if (pairs.length)
+          value = { ...value, attachmentIds: Object.fromEntries(pairs) };
+      }
+      return onSubmit
         ? onSubmit(value)
-        : host.api(`/requests/${request.id}/answer`, value),
+        : host.api(`/requests/${request.id}/answer`, value);
+    },
     onSuccess: () => {
       void host.client.invalidateQueries({ queryKey: ["overview"] });
       if (onSubmit) {
@@ -341,6 +376,18 @@ export function QuestionPrompt({
   if (!activeQuestion) return null;
 
   const actionLink = safeQuestionActionUrl(activeQuestion.actionUrl);
+  const canAttach =
+    activeQuestion.allowAttachments &&
+    !activeQuestion.secret &&
+    !!request.chatId &&
+    !request.delegationAgentId;
+  const files = progress.activeDraft?.files ?? [];
+  const attach = (incoming: FileList | null) => {
+    if (!incoming?.length || !canAttach || isPending) return;
+    pauseTimeout();
+    keepOpen?.();
+    setFiles(activeQuestion.id, [...files, ...Array.from(incoming)]);
+  };
   const customAllowed = allowsCustomAnswer(activeQuestion);
   const optional = !isQuestionRequired(activeQuestion);
   const headerLabel =
@@ -431,8 +478,8 @@ export function QuestionPrompt({
         )}
 
         <div className="flex shrink-0 items-center gap-0.5">
-          {remainingSeconds !== null && (
-            !canCancelTimeout ? (
+          {remainingSeconds !== null &&
+            (!canCancelTimeout ? (
               <span
                 data-question-countdown=""
                 title={t("chat.questionCountdownReadonlyTooltip")}
@@ -466,8 +513,7 @@ export function QuestionPrompt({
                 <Clock className="size-3 shrink-0" aria-hidden="true" />
                 <span>{formatQuestionCountdown(remainingSeconds)}</span>
               </button>
-            )
-          )}
+            ))}
           {queueCount > 1 && (
             <span className="px-1.5 text-xs text-muted-foreground tabular-nums">
               {t("chat.questionMorePending", { count: queueCount - 1 })}
@@ -654,7 +700,27 @@ export function QuestionPrompt({
               )}
 
               {showCustomInput && (
-                <div className="flex flex-col gap-1">
+                <div
+                  className="flex flex-col gap-1"
+                  onPaste={(event) => {
+                    if (canAttach && event.clipboardData.files.length) {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      attach(event.clipboardData.files);
+                    }
+                  }}
+                  onDragOver={(event) => {
+                    if (canAttach && event.dataTransfer.types.includes("Files"))
+                      event.preventDefault();
+                  }}
+                  onDrop={(event) => {
+                    if (canAttach && event.dataTransfer.files.length) {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      attach(event.dataTransfer.files);
+                    }
+                  }}
+                >
                   {activeQuestion.secret ? (
                     <>
                       <div className="relative flex items-center">
@@ -752,6 +818,53 @@ export function QuestionPrompt({
                         }
                       }}
                     />
+                  )}
+                  {canAttach && (
+                    <div className="flex flex-wrap items-center gap-1">
+                      <input
+                        ref={picker}
+                        type="file"
+                        multiple
+                        hidden
+                        onChange={(event) => {
+                          attach(event.target.files);
+                          event.target.value = "";
+                        }}
+                      />
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        disabled={isPending}
+                        onClick={() => {
+                          pauseTimeout();
+                          picker.current?.click();
+                        }}
+                      >
+                        <Paperclip />
+                        {t("attachments.add")}
+                      </Button>
+                      {files.map((file, i) => (
+                        <Button
+                          key={i}
+                          variant="secondary"
+                          size="sm"
+                          className="max-w-full"
+                          disabled={isPending}
+                          aria-label={t("attachments.remove", {
+                            name: file.name,
+                          })}
+                          onClick={() =>
+                            setFiles(
+                              activeQuestion.id,
+                              files.filter((_, j) => j !== i),
+                            )
+                          }
+                        >
+                          <span className="truncate">{file.name}</span>
+                          <X />
+                        </Button>
+                      ))}
+                    </div>
                   )}
                 </div>
               )}

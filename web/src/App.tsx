@@ -166,6 +166,11 @@ import {
 } from "@/features/chat/composerDraft";
 import { textPrompt } from "@/features/chat/prompt";
 import type { TerminalChatContext } from "@/features/terminal/terminalReference";
+import {
+  DeviceEndorsementDialog,
+  DeviceEndorsementStrip,
+} from "@/features/cloud/DeviceEndorsementPrompt";
+import { useDeviceEndorsement } from "@/features/cloud/useDeviceEndorsement";
 import { pluginsQuery } from "@/features/plugins/pluginsQuery";
 import type { PluginBridgeHostActions } from "@/features/plugins/views/PluginViewHost";
 const PluginViewHost = lazy(() =>
@@ -1505,6 +1510,7 @@ export default function App({
     onOpenUpdates: openUpdatesSettings,
     viewingUpdates: page === "settings",
   });
+  const deviceEndorsement = useDeviceEndorsement({ enabled: !isHub });
   const [selectedAutomation, setSelectedAutomation] =
     useState<AutomationSelection>();
   const [tasksOpened, setTasksOpened] = useState(
@@ -2042,6 +2048,18 @@ export default function App({
     if (!overview) return;
     return preferredMasterChat(overview, secretaryEntry.agent.id);
   }, [secretaryEntry, overviewsByHost]);
+  const legacyMasterChats = useMemo(() => {
+    if (!secretaryEntry || !masterChat) return noChats;
+    const overview = overviewsByHost.get(secretaryEntry.hostId);
+    if (!overview) return noChats;
+    return overview.chats.filter(
+      (chat) =>
+        chat.agentId === secretaryEntry.agent.id &&
+        chat.id !== masterChat.id &&
+        !chat.channel &&
+        !chat.taskId,
+    );
+  }, [secretaryEntry, masterChat, overviewsByHost]);
   const isMaster = secretaryEntry?.key === selected;
   const firstChat = useMemo(
     () =>
@@ -3859,6 +3877,10 @@ export default function App({
       nodeId,
       section,
     }: NotificationTarget) => {
+      if (kind === "device-endorse") {
+        deviceEndorsement.openDialog(requestId);
+        return;
+      }
       if (kind === "inbox") {
         openAttentionInbox({
           hostId: nodeId || LOCAL_HOST_ID,
@@ -6062,6 +6084,8 @@ export default function App({
   }
 
   function renderAttentionInbox(chat?: ReactNode) {
+    const activeSideSessionId =
+      sideTab?.kind === "topic" ? sideTab.topic.sessionId : undefined;
     return (
       <Suspense fallback={<Loading />}>
         <AttentionInbox
@@ -6070,6 +6094,10 @@ export default function App({
           activeSessionKeys={unifiedPending.activeSessionKeys}
           domainCounts={unifiedPending.domainCounts}
           secretary={secretaryMatch}
+          masterChatId={masterChat?.id}
+          legacyMasterChats={legacyMasterChats}
+          sideSplitOpen={split}
+          activeSideSessionId={activeSideSessionId}
           keyboardActive={
             page === "agents" && (standaloneInbox || activeTab?.id === inboxTabId)
           }
@@ -6082,7 +6110,7 @@ export default function App({
           onRecordResolved={recordResolvedAttention}
           onSnoozeLocal={snoozeLocalPendingItem}
           onUnsnoozeLocal={unsnoozeLocalPendingItem}
-          onMarkTopicRead={markRead}
+          readReports={unifiedPending.readReports}
           onAskSecretary={(item, liveText) => {
             if (!secretaryEntry || !inboxTabId) return;
             const quote = buildCardQuoteForSecretary(
@@ -6095,6 +6123,33 @@ export default function App({
           }}
           renderOrigin={renderInboxOrigin}
           onClose={closeAttentionInbox}
+          onOpenMasterSideItem={(target) => {
+            if (!secretaryEntry) return;
+            openRun(
+              secretaryEntry.hostId,
+              {
+                agentId: target.agentId,
+                chatId: target.chatId,
+                sessionId: target.sessionId,
+                runId: target.runId ?? "",
+                topic: target.topic ?? true,
+              },
+              target.title,
+              { sideBySide: true },
+            );
+          }}
+          onOpenLegacyChat={(legacyChat) => {
+            if (!secretaryEntry) return;
+            openTab(
+              {
+                id: legacyChat.id,
+                kind: "chat",
+                title: displayChatTitle(legacyChat, t),
+              },
+              secretaryEntry.key,
+              "side",
+            );
+          }}
           onOpenConversation={({
             hostId,
             nodeId,
@@ -6134,6 +6189,15 @@ export default function App({
         <WorkbenchShell
           className={isHub ? "hub-workbench-shell" : undefined}
           customNavigation={hub?.renderNavigation}
+          topBanner={
+            !isHub && deviceEndorsement.showTopStrip ? (
+              <DeviceEndorsementStrip
+                devices={deviceEndorsement.pendingDevices}
+                onReview={() => deviceEndorsement.openDialog()}
+                onLater={deviceEndorsement.deferAll}
+              />
+            ) : undefined
+          }
           secondarySidebarWidth={preferences.secondarySidebarWidth}
           page={page}
           providers={providers.data ?? noProviders}
@@ -6141,6 +6205,13 @@ export default function App({
           pluginViews={pinnedPrimaryPluginViews}
           taskAlert={taskAlert && page !== "tasks"}
           settingsAlert={desktopUpdates.hasActionableUpdate && page !== "settings"}
+          pendingEndorseDevices={
+            isHub ? undefined : deviceEndorsement.pendingDevices
+          }
+          showEndorseRailPill={!isHub && deviceEndorsement.showRailHandoff}
+          onReviewPendingEndorse={
+            isHub ? undefined : () => deviceEndorsement.openDialog()
+          }
           onPreview={prefetchPrimaryPage}
           onAgents={() => {
             resumeAgents();
@@ -7965,6 +8036,24 @@ export default function App({
               onClose={() => setExternalResourceRef(null)}
             />
           </Suspense>
+        )}
+        {!isHub && (
+          <DeviceEndorsementDialog
+            open={deviceEndorsement.dialogOpen}
+            devices={deviceEndorsement.pendingDevices}
+            selectedDevice={deviceEndorsement.selectedDevice}
+            currentDeviceName={deviceEndorsement.currentDeviceName}
+            accountEmail={deviceEndorsement.cloud?.email}
+            endorsing={deviceEndorsement.endorsing}
+            rejecting={deviceEndorsement.rejecting}
+            onSelectDevice={deviceEndorsement.selectDevice}
+            onOpenChange={(nextOpen) => {
+              if (!nextOpen) deviceEndorsement.closeDialog();
+            }}
+            onLater={deviceEndorsement.deferAll}
+            onApprove={deviceEndorsement.endorseDevice}
+            onReject={deviceEndorsement.rejectDevice}
+          />
         )}
         </DiffNavigation.Provider>
       </ChangeActionsContext.Provider>

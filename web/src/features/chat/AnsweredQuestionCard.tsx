@@ -27,6 +27,8 @@ function formatItemValue(
     ...item.selectedOptionLabels,
     ...item.customValues,
   ];
+  if (item.attachmentCount)
+    parts.push(t("agents.draftAttachments", { count: item.attachmentCount }));
   if (item.usedRecommendationFallback) {
     parts.push(t("chat.questionAutoFallback"));
   }
@@ -267,7 +269,8 @@ export function AnsweredQuestionCard({
                                   <span
                                     className={cn(
                                       "wrap-break-word",
-                                      isSelected && "font-medium text-foreground",
+                                      isSelected &&
+                                        "font-medium text-foreground",
                                     )}
                                   >
                                     {optLabel}
@@ -291,6 +294,13 @@ export function AnsweredQuestionCard({
                       </ul>
                     )}
 
+                    {item.attachmentCount && (
+                      <span className="text-xs text-muted-foreground">
+                        {t("agents.draftAttachments", {
+                          count: item.attachmentCount,
+                        })}
+                      </span>
+                    )}
                     {hasCustomOrNote && (
                       <div className="rounded-lg bg-muted/50 px-2.5 py-1.5 text-xs text-foreground">
                         {item.maskedSecret ? (

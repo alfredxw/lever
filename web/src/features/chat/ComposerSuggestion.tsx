@@ -4,9 +4,11 @@ import {
   Clock,
   Columns2,
   CornerDownLeft,
+  Eraser,
   GitBranch,
   MessageCircle,
   Paperclip,
+  RotateCcw,
   ShieldCheck,
   Slash,
   SlidersHorizontal,
@@ -29,6 +31,8 @@ const icons = {
   chat: MessageCircle,
   topic: MessageCircle,
   side: GitBranch,
+  new: RotateCcw,
+  clear: Eraser,
   model: SlidersHorizontal,
 };
 

@@ -1,3 +1,4 @@
+import { CaptureTools } from "./CaptureTools";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -116,6 +117,7 @@ function DesktopBrowserPanel({
   const host = useHost();
   const { preferences, updatePreferences } = usePreferences();
   const desktop = isDesktopApp();
+  const [marking, setMarking] = useState(false);
   const slot = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLInputElement>(null);
   const initialURL = useRef(tab.url ?? "");
@@ -248,13 +250,14 @@ function DesktopBrowserPanel({
       !desktop ||
       !loaded ||
       !slot.current ||
+      marking ||
       menu ||
       clear ||
       importOpen
     )
       return;
     return trackBrowserSurface(tab.id, slot.current, device ? size : undefined);
-  }, [desktop, shown, loaded, tab.id, menu, clear, importOpen, floating, device, size]);
+  }, [desktop, shown, loaded, tab.id, marking, menu, clear, importOpen, floating, device, size]);
   useEffect(() => {
     if (!shown || !desktop) return;
     return () => {
@@ -447,6 +450,22 @@ function DesktopBrowserPanel({
               !loaded || !onAdd,
               undefined,
               pickActive,
+            )}
+            {shown && onAdd && (
+              <CaptureTools
+                key={tab.id}
+                disabled={!loaded || pickActive}
+                overlay={setMarking}
+                frame={async () => {
+                  const img = new Image();
+                  img.src =
+                    "data:image/png;base64," +
+                    (await Browser.screenshot(tab.id));
+                  await img.decode();
+                  return img;
+                }}
+                add={(file) => addToDraft({ file })}
+              />
             )}
             {icon(
               t("browser.capture"),

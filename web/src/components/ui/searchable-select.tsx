@@ -35,6 +35,7 @@ export function SearchableSelect({
   onChange,
   onCloseAutoFocus,
   disabled,
+  onOpenChange,
   defaultOpen = false,
   side,
   align = "end",
@@ -52,13 +53,18 @@ export function SearchableSelect({
   onChange: (value: string) => void;
   onCloseAutoFocus?: ComponentProps<typeof PopoverContent>["onCloseAutoFocus"];
   disabled?: boolean;
+  onOpenChange?: (open: boolean) => void;
   defaultOpen?: boolean;
   side?: ComponentProps<typeof PopoverContent>["side"];
   align?: ComponentProps<typeof PopoverContent>["align"];
   className?: string;
   trigger?: ReactNode;
 }) {
-  const [open, setOpen] = useState(defaultOpen);
+  const [open, setOpenState] = useState(defaultOpen);
+  const setOpen = (next: boolean) => {
+    setOpenState(next);
+    onOpenChange?.(next);
+  };
   const valueId = useId();
   const selected = options.find((option) => option.id === value);
   const valueLabel = selected?.label ?? currentLabel;

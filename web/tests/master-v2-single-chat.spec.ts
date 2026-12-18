@@ -1,0 +1,164 @@
+import { expect, test } from "@playwright/test";
+import { readFileSync } from "node:fs";
+import type { Agent, Overview } from "../src/api/types.gen";
+
+function context() {
+  return JSON.parse(
+    readFileSync(
+      process.env.LEVER_TEST_CONTEXT ?? "../output/e2e/context.json",
+      "utf8",
+    ),
+  ) as { url: string; scope: string };
+}
+
+test("Master single-chat + V2 adaptive tasks pad + native Files/Browser split pane + context reset", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1380, height: 860 });
+  const { url, scope } = context();
+  const pageErrors: string[] = [];
+  page.on("pageerror", (err) => pageErrors.push(err.message));
+
+  await page.goto(url);
+  await page.waitForURL((address) => !address.hash);
+
+  // Ensure starter Lever (Master) agent exists.
+  const overviewRes = await page.request.get("/api/overview");
+  expect(overviewRes.ok()).toBeTruthy();
+  const overview = (await overviewRes.json()) as Overview;
+  let master = overview.agents.find(
+    (a) =>
+      !a.archived &&
+      ((a.avatar?.kind === "preset" && a.avatar.value === "lever") ||
+        a.name.trim().toLowerCase() === "lever"),
+  );
+  if (!master) {
+    const createMaster = await page.request.post("/api/agents", {
+      data: {
+        name: "Lever",
+        avatar: { kind: "preset", value: "lever" },
+        profile: {
+          provider: "codex",
+          model: "gpt-test",
+          effort: "medium",
+          permission: "auto_review",
+          instructions: "",
+          roots: [{ id: "root", path: scope }],
+          primaryRootId: "root",
+          skills: [],
+          delegations: [],
+        },
+      },
+    });
+    expect(createMaster.ok()).toBeTruthy();
+    master = (await createMaster.json()) as Agent;
+  }
+
+  // Open Master via the pinned sidebar row.
+  await page.reload();
+  const masterRow = page.locator(".sidebar-secretary-chat").first();
+  await expect(masterRow).toBeVisible();
+  await masterRow.click();
+
+  const inboxPage = page.locator(".attention-inbox-page");
+  await expect(inboxPage).toBeVisible();
+
+  // Send a main chat message to Master.
+  const editor = inboxPage.locator(".prompt-editor").first();
+  await expect(editor).toBeVisible();
+  await editor.click();
+  await page.keyboard.type("整理一下今天发版的核心事项");
+  await page.keyboard.press("Enter");
+
+  // Wait for Master's reply to settle.
+  await expect(
+    inboxPage.getByRole("log").getByText("整理一下今天发版的核心事项").first(),
+  ).toBeVisible({
+    timeout: 15_000,
+  });
+
+  // Switch Composer to Topic mode, send one Topic, and verify it appears in the V2 embedded Tasks pad
+  // AND Composer auto-switches back to Chat mode.
+  const topicToggle = inboxPage.locator(".composer-mode-button").first();
+  await expect(topicToggle).toBeVisible();
+  await topicToggle.click();
+  await expect(topicToggle).toHaveAttribute("aria-pressed", "true");
+  await editor.click();
+  await page.keyboard.type("排查 OAuth 并发刷新锁");
+  await page.keyboard.press("Enter");
+
+  // Auto-snap back to Chat mode in Master!
+  await expect(topicToggle).toHaveAttribute("aria-pressed", "false", {
+    timeout: 10_000,
+  });
+
+  // 1. Old ChatActiveStrip second bar must NOT appear inside Master.
+  await expect(inboxPage.locator(".chat-active-strip")).toHaveCount(0);
+
+  // 2. V2 embedded right tasks column is visible and lists the created topic;
+  // once finished, it must settle cleanly into Completed (never stuck in In progress).
+  const embeddedPad = inboxPage.locator(".master-tasks-pad.is-embedded");
+  await expect(embeddedPad).toBeVisible({ timeout: 10_000 });
+  await expect(embeddedPad.locator(".master-pad-row").first()).toBeVisible({
+    timeout: 10_000,
+  });
+  await expect(embeddedPad.locator(".master-pad-row.is-done").first()).toBeVisible({
+    timeout: 15_000,
+  });
+  await expect(embeddedPad.locator(".master-tasks-pad-title")).toContainText("0");
+
+  // 3. Native Lever right split pane (Files / Browser / Terminal via PanelRight) is 100% preserved!
+  // Open Files directly in the right split pane via the PanelRight menu button.
+  const panelRightTrigger = page
+    .locator(".workspace-panel-controls button")
+    .filter({ has: page.locator("svg.lucide-panel-right") })
+    .first();
+  await expect(panelRightTrigger).toBeVisible();
+  await panelRightTrigger.click();
+  await page.getByRole("menuitem", { name: /文件|Files/ }).click();
+
+  // Wait for right split pane to open; V2 embedded column MUST yield immediately (no 4-column squish).
+  await expect(page.locator('.workspace-layout[data-view="split"]')).toBeVisible({
+    timeout: 10_000,
+  });
+  await expect(inboxPage.locator(".master-tasks-pad.is-embedded")).toHaveCount(0);
+
+  // Clicking Master topbar "在办" opens the floating quick-inspector popover without closing Files!
+  const padTrigger = inboxPage.locator(".master-topbar-ghost-btn").last();
+  await expect(padTrigger).toBeVisible();
+  await padTrigger.click();
+  const popoverPad = page.locator(".master-tasks-pad.is-popover");
+  await expect(popoverPad).toBeVisible();
+  await expect(page.locator('.workspace-layout[data-view="split"]')).toBeVisible();
+
+  // Close popover & collapse right split pane back to pure Master + V2 embedded column.
+  await page.keyboard.press("Escape");
+  await panelRightTrigger.click();
+  await expect(inboxPage.locator(".master-tasks-pad.is-embedded")).toBeVisible({
+    timeout: 10_000,
+  });
+
+  // 4. Test /new Context Reset from Composer -> quiet ContextResetDivider -> expand -> Undo!
+  // Wait for any active run to finish before resetting.
+  await expect(inboxPage.locator(".composer-stop-button")).toHaveCount(0, {
+    timeout: 15_000,
+  });
+  await editor.click();
+  await page.keyboard.type("/new");
+  await page.keyboard.press("Enter");
+
+  const divider = inboxPage.locator(".context-reset-divider").last();
+  await expect(divider).toBeVisible({ timeout: 10_000 });
+
+  // Expand carryover summary bullets.
+  await divider.locator("button").first().click();
+  await expect(divider.locator("ul li").first()).toBeVisible();
+
+  // Click Undo and confirm divider disappears cleanly.
+  await divider.getByRole("button", { name: /撤销|Undo/ }).click();
+  await expect(inboxPage.locator(".context-reset-divider")).toHaveCount(0, {
+    timeout: 10_000,
+  });
+
+  expect(pageErrors).toEqual([]);
+});

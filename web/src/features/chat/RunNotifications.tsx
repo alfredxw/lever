@@ -138,6 +138,11 @@ function RunNotificationCard({
   const payloadTextareaRef = useRef<HTMLTextAreaElement>(null);
   const noteInputRef = useRef<HTMLInputElement>(null);
 
+  const host = useHost();
+  // Keep a local edit available for comparison. Never submit it against a newer card.
+  const priorEdit = notice.previousNoticeId
+    ? host.client.getQueryData<string>(["notification-edit", notice.previousNoticeId])
+    : undefined;
   const isError = notice.severity === "error";
   const actions = notice.actions ?? [];
   const hasActions = actions.length > 0;
@@ -550,6 +555,16 @@ function RunNotificationCard({
             </div>
           )}
 
+          {!acted && priorEdit && priorEdit !== payloadValue && (
+            <details className="mt-2 text-xs text-muted-foreground">
+              <summary className="cursor-pointer">
+                {t("chat.notification.previousEdit")}
+              </summary>
+              <p className="select-text whitespace-pre-wrap wrap-break-word">
+                {priorEdit}
+              </p>
+            </details>
+          )}
           {!acted && noteOpen && (
             <div className="mt-2.5 flex items-center gap-1.5 rounded-full border border-foreground/30 bg-background py-1 pr-1.5 pl-3">
               <input
@@ -648,11 +663,15 @@ function RunNotificationCard({
               <div className="flex min-w-0 flex-wrap items-center gap-1.5 font-medium">
                 <Check className="size-3.5 shrink-0" aria-hidden />
                 <span>
-                  {acted.label
-                    ? t("chat.notification.receiptActed", {
-                        label: acted.label,
-                      })
-                    : t("chat.notification.receiptReplied")}
+                  {acted.actionId.startsWith("follow:") && acted.muted
+                    ? acted.actionId === "follow:open"
+                      ? t("chat.notification.newer")
+                      : acted.label
+                    : acted.label
+                      ? t("chat.notification.receiptActed", {
+                          label: acted.label,
+                        })
+                      : t("chat.notification.receiptReplied")}
                   {receiptHadLocalEdit
                     ? t("chat.notification.receiptEditedSuffix")
                     : ""}
@@ -662,9 +681,11 @@ function RunNotificationCard({
                     · {receiptTime}
                   </span>
                 )}
-                <span className="font-normal text-muted-foreground">
-                  · {t("chat.notification.receiptDeduped")}
-                </span>
+                {!acted.actionId.startsWith("follow:") && (
+                  <span className="font-normal text-muted-foreground">
+                    · {t("chat.notification.receiptDeduped")}
+                  </span>
+                )}
               </div>
             </div>
           ) : hasActions ? (
@@ -835,6 +856,7 @@ export function RunNotifications({
     },
     onSuccess: (_data, vars) => {
       const actedIds = new Set(vars.payload.items.map((it) => it.noticeId));
+      for (const id of actedIds) host.client.removeQueries({queryKey:["notification-edit",id]});
       setStaged((prev) => {
         const next = { ...prev };
         for (const id of actedIds) delete next[id];
@@ -1036,16 +1058,18 @@ export function RunNotifications({
           noteOpen={noteOpenId === notice.id}
           onSelectAction={(action) => handleSelectAction(notice, action)}
           onOpenPayloadEdit={() => setEditingPayloadId(notice.id)}
-          onChangePayload={(val) =>
-            setEditedPayloads((prev) => ({ ...prev, [notice.id]: val }))
-          }
-          onResetPayload={() =>
+          onChangePayload={(val) => {
+            host.client.setQueryData(["notification-edit", notice.id],val);
+            setEditedPayloads((prev) => ({ ...prev, [notice.id]: val }));
+          }}
+          onResetPayload={() => {
+            host.client.removeQueries({queryKey:["notification-edit",notice.id]});
             setEditedPayloads((prev) => {
               const next = { ...prev };
               delete next[notice.id];
               return next;
-            })
-          }
+            });
+          }}
           onFinishPayloadEdit={() => {
             setEditingPayloadId(null);
             autoStagePreferredIfNeeded(notice);

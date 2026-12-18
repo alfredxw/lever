@@ -259,7 +259,22 @@ export function AutomationRunCard({
   onDispatchWorkItem: OpenAutomationDispatch;
 }) {
   const { t, i18n } = useTranslation();
-  const silent = isSilentOutcome(run, plan);
+  const host=useHost()
+  const restore = useMutation({
+    mutationFn: (restoreRevision: string) =>
+      host.api(
+        `/tasks/automation-runs/${run.id}`,
+        { restoreRevision },
+        "PATCH",
+      ),
+    onSuccess: () =>
+      Promise.all([
+        host.client.invalidateQueries({ queryKey: ["automation-runs"] }),
+        host.client.invalidateQueries({ queryKey: ["automation-snapshot"] }),
+      ]),
+    onError: (err) => toast.error(err.message),
+  });
+  const silent = isSilentOutcome(run, plan) && !run.followUps?.length;
   const policy = plan ? notifyPolicyOf(plan) : "always";
   const delivery = plan ? deliveryModeOf(plan) : "deliver";
   const handled = run.status === "failed" && isAutomationRunDone(run, workflows);
@@ -408,6 +423,46 @@ export function AutomationRunCard({
         </span>
       </div>
 
+      {run.followUps?.map((item) => (
+        <div
+          key={item.revision}
+          className="flex flex-wrap items-center gap-2 text-sm"
+        >
+          <span className="text-xs text-muted-foreground">
+            {t(
+              item.state === "active"
+                ? "automations.tracking"
+                : item.state === "wait"
+                  ? "automations.waitingForUpdate"
+                  : "automations.resolvedFollow",
+            )}
+          </span>
+          <span className="min-w-0 break-words">{item.title}</span>
+          {item.reason && (
+            <span className="text-muted-foreground">{item.reason}</span>
+          )}
+          {item.checkAt && (
+            <time>{new Date(item.checkAt * 1000).toLocaleString()}</time>
+          )}
+          {item.state !== "active" && !run.done && (
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={
+                restore.isPending ||
+                !host.capabilities.online ||
+                !host.capabilities.canControl
+              }
+              onClick={(event) => {
+                event.stopPropagation();
+                restore.mutate(item.revision);
+              }}
+            >
+              {t("automations.restoreFollow")}
+            </Button>
+          )}
+        </div>
+      ))}
       {run.error && <div className="automation-run-error">{run.error}</div>}
 
       {summaryText &&
@@ -454,7 +509,13 @@ export function AutomationRunCard({
           {t("automations.repliesCount", { count: run.replyCount ?? 0 })}
         </span>
         <div className="ml-auto flex max-w-full flex-wrap items-center justify-end gap-1">
-          {run.execution?.runId && <AutomationRunControls id={run.execution.runId} status={run.status} canPause={run.canPause} />}
+          {run.execution?.runId && (
+            <AutomationRunControls
+              id={run.execution.runId}
+              status={run.status}
+              canPause={run.canPause}
+            />
+          )}
           {onEditRule && (
             <Button size="xs" variant="ghost" onClick={onEditRule}>
               {t("automations.editRule")}

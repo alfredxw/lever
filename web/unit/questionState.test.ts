@@ -104,7 +104,10 @@ test("initialAnswer seeds untouched draft and stays empty once cleared", () => {
   ]);
   const cleared = setQuestionCustomAnswer(prefilledText, undefined, "");
   assert.deepEqual(resolveQuestionAnswer(prefilledText, cleared), []);
-  assert.deepEqual(buildQuestionAnswers([prefilledText], { notes: cleared }), {});
+  assert.deepEqual(
+    buildQuestionAnswers([prefilledText], { notes: cleared }),
+    {},
+  );
 });
 
 test("buildQuestionAnswers skips optional questions and rejects missing required ones", () => {
@@ -156,11 +159,17 @@ test("question countdown helpers compute and format remaining time", () => {
   assert.equal(remainingQuestionTimeoutSeconds(undefined, 1000), null);
   assert.equal(remainingQuestionTimeoutSeconds("invalid", 1000), null);
   assert.equal(
-    remainingQuestionTimeoutSeconds("2026-11-28T00:01:00.000Z", Date.parse("2026-11-28T00:00:00.200Z")),
+    remainingQuestionTimeoutSeconds(
+      "2026-11-28T00:01:00.000Z",
+      Date.parse("2026-11-28T00:00:00.200Z"),
+    ),
     60,
   );
   assert.equal(
-    remainingQuestionTimeoutSeconds("2026-11-28T00:00:00.000Z", Date.parse("2026-11-28T00:00:05.000Z")),
+    remainingQuestionTimeoutSeconds(
+      "2026-11-28T00:00:00.000Z",
+      Date.parse("2026-11-28T00:00:05.000Z"),
+    ),
     0,
   );
   assert.equal(formatQuestionCountdown(0), "0:00");
@@ -170,10 +179,7 @@ test("question countdown helpers compute and format remaining time", () => {
 });
 
 test("resolveQuestionSummary preserves question order, maps option labels, masks secrets, and recognizes timeout fallback", () => {
-  assert.equal(
-    QUESTION_TIMEOUT_FALLBACK_ANSWER,
-    QuestionTimeoutFallbackAnswer,
-  );
+  assert.equal(QUESTION_TIMEOUT_FALLBACK_ANSWER, QuestionTimeoutFallbackAnswer);
 
   const summary = resolveQuestionSummary({
     status: "answered",
@@ -299,7 +305,9 @@ test("groupResolvedQuestionsByRun deduplicates pages newest-first and keeps only
 
 test("safeQuestionActionUrl allows only http(s) URLs without credentials or control chars", () => {
   assert.deepEqual(
-    safeQuestionActionUrl("https://accounts.google.com/o/oauth2/v2/auth?scope=openid"),
+    safeQuestionActionUrl(
+      "https://accounts.google.com/o/oauth2/v2/auth?scope=openid",
+    ),
     {
       href: "https://accounts.google.com/o/oauth2/v2/auth?scope=openid",
       host: "accounts.google.com",
@@ -312,6 +320,37 @@ test("safeQuestionActionUrl allows only http(s) URLs without credentials or cont
   assert.equal(safeQuestionActionUrl(""), null);
   assert.equal(safeQuestionActionUrl("javascript:alert(1)"), null);
   assert.equal(safeQuestionActionUrl("file:///etc/passwd"), null);
-  assert.equal(safeQuestionActionUrl("https://user:pass@example.com/auth"), null);
+  assert.equal(
+    safeQuestionActionUrl("https://user:pass@example.com/auth"),
+    null,
+  );
   assert.equal(safeQuestionActionUrl("https://example.com/a b"), null);
+});
+
+test("question files count as answers only on enabled questions and survive changes", () => {
+  const q = { ...singleChoice, allowAttachments: true };
+  const files = [new File(["data"], "answer.txt")];
+  const draft = { files };
+  assert.equal(
+    deriveQuestionProgress([q], { [q.id]: draft }, 0).isComplete,
+    true,
+  );
+  assert.equal(resolveQuestionAnswer(singleChoice, draft), null);
+  assert.deepEqual(setQuestionCustomAnswer(q, draft, "hello").files, files);
+  assert.deepEqual(toggleQuestionOption(q, draft, "oauth").files, files);
+});
+
+test("question attachments keep selected choices and show in resolved summaries", () => {
+  const q = { ...singleChoice, allowAttachments: true };
+  const files = [new File(["data"], "answer.txt")];
+  assert.deepEqual(
+    resolveQuestionAnswer(q, { files, selectedOptionIds: ["oauth"] }),
+    ["oauth"],
+  );
+  const summary = resolveQuestionSummary({
+    questions: [q],
+    answer: { allow: true, answers: {}, attachmentIds: { [q.id]: ["file"] } },
+  });
+  assert.equal(summary.items[0].skipped, false);
+  assert.equal(summary.items[0].attachmentCount, 1);
 });

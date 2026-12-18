@@ -62,22 +62,26 @@ export function DelegatedTasks({
   const [remoteTarget, setRemoteTarget] =
     useState<RemoteDelegationTarget | null>(null);
   if (!runs?.length && !approvals.length) return null;
+  const heading = runs?.every((r) => r.subagent) && !approvals.length
+    ? t("chat.subagentCount", { count: runs.length })
+    : t("chat.delegatedTasks");
   return (
     <div
       className="flex min-w-0 flex-col gap-2"
       role="group"
-      aria-label={t("chat.delegatedTasks")}
+      aria-label={heading}
     >
       <span className="text-xs font-medium text-muted-foreground">
-        {t("chat.delegatedTasks")}
+        {heading}
       </span>
       {runs?.map((run) => {
         const isRemote = Boolean(run.deviceId);
-        const agent = isRemote
+        const agent = isRemote || run.subagent
           ? undefined
           : agents.find((item) => item.id === run.agentId);
-        const agentName =
-          agent?.name ?? run.agentName ?? t("chat.delegationAgent");
+        const agentName = run.subagent
+          ? t("chat.subagent")
+          : agent?.name ?? run.agentName ?? t("chat.delegationAgent");
         const turns = Math.max(run.turn ?? 1, run.turns ?? 1);
         const childRequests = isRemote
           ? (run.remoteRequests ?? [])
@@ -285,7 +289,7 @@ export function DelegationReceiptsBanner({
             <ChevronRight className="size-3.5 shrink-0" aria-hidden />
           )}
           <span className="font-medium text-foreground tabular-nums">
-            {t("chat.delegationReceiptSummary", { count: receipts.length })}
+            {t(receipts.every((r) => r.subagentModel) ? "chat.subagentCount" : "chat.delegationReceiptSummary", { count: receipts.length })}
           </span>
           {failedCount > 0 && (
             <span className="text-destructive tabular-nums">
@@ -297,6 +301,7 @@ export function DelegationReceiptsBanner({
               ·{" "}
               {receipts
                 .map((r) => {
+                  if (r.subagentModel) return r.subagentModel;
                   const local = !r.deviceId
                     ? agents.find((a) => a.id === r.agentId)
                     : undefined;
@@ -310,11 +315,11 @@ export function DelegationReceiptsBanner({
       {(!grouped || expanded) &&
         receipts.map((receipt) => {
         const isRemote = Boolean(receipt.deviceId);
-        const agent = isRemote
+        const agent = isRemote || receipt.subagentModel
           ? undefined
           : agents.find((item) => item.id === receipt.agentId);
         const name =
-          agent?.name ?? receipt.agentName ?? t("chat.delegationAgent");
+          receipt.subagentModel ?? agent?.name ?? receipt.agentName ?? t("chat.delegationAgent");
         const title = receipt.title || name;
         return (
           <Button

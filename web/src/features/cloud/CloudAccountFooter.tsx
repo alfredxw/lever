@@ -15,6 +15,7 @@ import {
   LogOut,
   Pencil,
   RefreshCw,
+  ShieldAlert,
   ShieldCheck,
   User,
 } from "lucide-react";
@@ -38,8 +39,10 @@ import {
   cloudUsedBytes,
   deriveCloudVisualState,
   formatCloudBytes,
+  summarizePendingDeviceNames,
   type CloudAccountAvatar,
   type CloudAuthProvidersResponse,
+  type CloudDeviceView,
   type CloudStatus,
   type PendingDesktopOAuth,
 } from "@/features/cloud/cloudStatusModel";
@@ -59,6 +62,8 @@ export function CloudAccountFooter({
   onSettings,
   onOpenCloudSettings,
   onOpenAccountSettings,
+  pendingEndorseDevices = [],
+  onReviewPendingEndorse,
 }: {
   settingsActive: boolean;
   settingsAlert?: boolean;
@@ -71,8 +76,10 @@ export function CloudAccountFooter({
   onSettings: () => void;
   onOpenCloudSettings?: () => void;
   onOpenAccountSettings?: () => void;
+  pendingEndorseDevices?: readonly CloudDeviceView[];
+  onReviewPendingEndorse?: () => void;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const qc = useQueryClient();
   const [open, setOpen] = useState(false);
   const [editProfileOpen, setEditProfileOpen] = useState(false);
@@ -299,7 +306,19 @@ export function CloudAccountFooter({
   );
   const initial = accountInitial(cloud?.displayName, cloud?.email);
 
+  const pendingEndorseCount =
+    visualState !== "pending" ? pendingEndorseDevices.length : 0;
+  const effectiveVisualState =
+    pendingEndorseCount > 0 && visualState === "online"
+      ? "pending"
+      : visualState;
+
   const shortStatusLabel = (() => {
+    if (pendingEndorseCount > 0) {
+      return t("deviceEndorse.footerSubPending", {
+        count: pendingEndorseCount,
+      });
+    }
     switch (visualState) {
       case "online":
         return onlineDeviceCount > 0
@@ -654,6 +673,51 @@ export function CloudAccountFooter({
           </div>
         )}
 
+        {pendingEndorseCount > 0 && (
+          <div className="cloud-pop-alert" data-tone="attention">
+            <div className="flex items-center gap-1.5 font-semibold">
+              <ShieldAlert className="size-3.5 shrink-0" aria-hidden="true" />
+              <span>
+                {pendingEndorseCount > 1
+                  ? t("deviceEndorse.popoverTitleMulti", {
+                      count: pendingEndorseCount,
+                    })
+                  : t("deviceEndorse.popoverTitleSingle")}
+              </span>
+            </div>
+            <span className="text-foreground/85">
+              {pendingEndorseCount > 1
+                ? t("deviceEndorse.popoverDescMulti", {
+                    names: summarizePendingDeviceNames(
+                      pendingEndorseDevices,
+                      i18n.language.toLowerCase().startsWith("zh")
+                        ? "、"
+                        : ", ",
+                    ),
+                  })
+                : pendingEndorseDevices[0]?.safetyCode
+                  ? t("deviceEndorse.popoverDescSingle", {
+                      name: pendingEndorseDevices[0].name,
+                      code: pendingEndorseDevices[0].safetyCode,
+                    })
+                  : t("deviceEndorse.popoverDescSingleNoCode", {
+                      name: pendingEndorseDevices[0]?.name ?? "",
+                    })}
+            </span>
+            <button
+              type="button"
+              className="cloud-pop-alert-cta"
+              onClick={() => {
+                setOpen(false);
+                if (onReviewPendingEndorse) onReviewPendingEndorse();
+                else openCloudSettings();
+              }}
+            >
+              {t("deviceEndorse.popoverAction")}
+            </button>
+          </div>
+        )}
+
         {visualState === "error" && (
           <div className="cloud-pop-alert" data-tone="danger">
             <span>
@@ -858,7 +922,7 @@ export function CloudAccountFooter({
   return (
     <>
       <NavigationSplitFooter
-        visualState={visualState}
+        visualState={effectiveVisualState}
         label={signedIn ? displayName : t("cloudNav.signIn")}
         initial={initial}
         avatar={
@@ -868,15 +932,19 @@ export function CloudAccountFooter({
               email={cloud?.email}
               avatar={cloud?.avatar}
               size="xs"
-              statusState={visualState}
+              statusState={effectiveVisualState}
               className="cloud-nav-avatar"
             />
           ) : undefined
         }
         sublabel={shortStatusLabel}
         active={settingsActive}
-        alert={settingsAlert}
-        alertLabel={settingsAlertLabel}
+        alert={settingsAlert || pendingEndorseCount > 0}
+        alertLabel={
+          pendingEndorseCount > 0
+            ? t("deviceEndorse.railAria", { count: pendingEndorseCount })
+            : settingsAlertLabel
+        }
         accountTitle={accountTitle}
         accountAriaLabel={accountTitle}
         popoverOpen={open}

@@ -23,6 +23,7 @@ import type {
   Root,
 } from "@/api/types.gen";
 import type { NodeDescriptor } from "@/api/hub.gen";
+import { SubagentModelRow } from "@/features/agents/SubagentModelRow";
 import { AgentAvatar } from "@/features/agents/AgentAvatar";
 import AvatarPicker from "@/features/agents/AvatarPicker";
 import { AgentMemoryCard } from "@/features/agents/AgentMemoryCard";
@@ -229,6 +230,7 @@ export function NodeAgentForm({
   );
   const [provider, setProvider] = useState(agent?.profile.provider ?? "");
   const [model, setModel] = useState(agent?.profile.model ?? "");
+  const [subagentModel, setSubagentModel] = useState(agent?.profile.subagentModel);
   const [effort, setEffort] = useState(agent?.profile.effort ?? "");
   const [permission, setPermission] = useState<string>(
     agent?.profile.permission ?? initialDraft?.permission ?? "",
@@ -441,6 +443,7 @@ export function NodeAgentForm({
         instructions,
         provider,
         model,
+        subagentModel: node.features.includes("subagent_model_v1") ? subagentModel ?? null : undefined,
         effort,
         permission,
         memoryEnabled,
@@ -759,6 +762,15 @@ export function NodeAgentForm({
             />
           )}
 
+          {node.features.includes("subagent_model_v1") && (
+            <SubagentModelRow
+              mainProvider={provider}
+              providers={providers.data ?? []}
+              nodeId={id}
+              value={subagentModel}
+              onChange={setSubagentModel}
+            />
+          )}
           {efforts.length > 0 && (
             <div className="profile-panel-row is-responsive">
               <div className="profile-row-copy">

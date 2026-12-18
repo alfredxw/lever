@@ -253,6 +253,9 @@ function SubagentRow({
       <TraceTitle className="flex-1 text-foreground">
         {subagentTitle(item) || t("chat.subagent")}
       </TraceTitle>
+      {activity?.model && (
+        <span className="max-w-48 truncate text-xs" title={activity.model}>{activity.model}</span>
+      )}
       <span className="shrink-0 text-xs tabular-nums">
         {t(`status.${status}`, { defaultValue: status })}
         {duration && ` · ${duration}`}

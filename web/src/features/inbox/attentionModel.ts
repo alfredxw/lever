@@ -66,7 +66,7 @@ export interface AttentionItem {
   effectiveStatus?: string;
   followUpCount?: number;
   topicUpdated?: boolean;
-  sessionUnreadSequence?: number;
+  report?: { id: string; runId: string; sequence: number };
   issue?: Issue;
   workReason?: WorkPendingReason;
   snoozedUntil?: number;
@@ -94,7 +94,8 @@ export interface ResolvedAttentionEntry {
   isRemote: boolean;
   summary: string;
   tuning?: { sent: boolean; detail: string };
-  resolvedAtMs: number;
+  resolvedAtMs?: number;
+  report?: AttentionItem["report"];
   chatId?: string;
   topicId?: string;
 }
@@ -128,6 +129,7 @@ export interface AttentionDomainCounts {
 
 export interface UnifiedPendingResult {
   pending: AttentionItem[];
+  readReports: AttentionItem[];
   snoozed: AttentionItem[];
   domainCounts: AttentionDomainCounts;
   activeSessionKeys: ReadonlySet<string>;
@@ -479,7 +481,6 @@ interface TopicProgressState {
   isCleared: boolean;
   isRead: boolean;
   isExplicitlyRead: boolean;
-  unreadSequence: number;
 }
 
 function inspectTopicProgress(
@@ -502,7 +503,6 @@ function inspectTopicProgress(
       isCleared: serverSessionCleared,
       isRead: serverSessionRead,
       isExplicitlyRead: serverSessionRead,
-      unreadSequence: 0,
     };
   }
   const isPinned =
@@ -538,7 +538,6 @@ function inspectTopicProgress(
     isCleared,
     isRead,
     isExplicitlyRead,
-    unreadSequence: conv.unreadSequence,
   };
 }
 
@@ -573,6 +572,7 @@ export function selectUnifiedAttentionItems(params: {
   }
 
   const automationItems: AttentionItem[] = [];
+  const readReports: AttentionItem[] = [];
   const worksItems: AttentionItem[] = [];
   const snoozed: AttentionItem[] = [];
   const coveredIssueKeys = new Set<string>();
@@ -669,7 +669,7 @@ export function selectUnifiedAttentionItems(params: {
       const hasLinkedUnaccepted = (run.workItemIds ?? []).some((id) => {
         const linked = issuesById.get(id);
         return (
-          linked && !linked.done && !linked.archived && linked.status === "triage"
+          !linked || (!linked.done && !linked.archived && linked.status === "triage")
         );
       });
 
@@ -683,50 +683,25 @@ export function selectUnifiedAttentionItems(params: {
         }
       };
 
-      // Topic auto-convergence:
-      // 1. Clearing the Topic graduates non-triage automation cards.
-      // 2. A completed follow-up reply settles the card once handled or read.
-      // 3. Explicitly reading a plain completed report (no pending buttons,
-      //    no error, no triage proposals) also graduates it without extra clicks.
-      if (
-        topicState.isCleared &&
-        !hasLinkedUnaccepted &&
-        effectiveStatus !== "waiting_user"
-      ) {
+      const reportState = run.execution?.reportState;
+      // An exact receipt wins over a session-wide read flag, in either direction.
+      // Older hosts lack result cursors and retain their existing fallback.
+      const read = reportState
+        ? reportState === "read"
+        : hasFollowUp ? topicState.isRead : topicState.isExplicitlyRead;
+      const plainReport = effectiveStatus === "completed" &&
+        !pendingRunId && !effectiveError && !hasLinkedUnaccepted;
+      const id = `auto:${host.hostId}:${run.id}`;
+      const effectiveSnooze = Math.max(
+        run.snoozedUntil ?? 0, locallySnoozedUntil[id] ?? 0,
+      ) || undefined;
+      const readReport = plainReport && read && !effectiveSnooze;
+      if (topicState.isCleared && !hasLinkedUnaccepted && !pendingRunId &&
+          effectiveStatus !== "waiting_user" && !effectiveSnooze && reportState !== "kept") {
         coverAutomationReview();
-        for (const wid of run.workItemIds ?? []) {
-          coveredIssueKeys.add(`${host.hostId}:${wid}`);
-        }
         continue;
       }
-      if (
-        hasFollowUp &&
-        effectiveStatus === "completed" &&
-        (topicState.isRead || run.latestNotificationState === "handled") &&
-        !pendingRunId &&
-        !effectiveError &&
-        !hasLinkedUnaccepted
-      ) {
-        coverAutomationReview();
-        for (const wid of run.workItemIds ?? []) {
-          coveredIssueKeys.add(`${host.hostId}:${wid}`);
-        }
-        continue;
-      }
-      if (
-        !hasFollowUp &&
-        effectiveStatus === "completed" &&
-        topicState.isExplicitlyRead &&
-        !pendingRunId &&
-        !effectiveError &&
-        !hasLinkedUnaccepted
-      ) {
-        coverAutomationReview();
-        for (const wid of run.workItemIds ?? []) {
-          coveredIssueKeys.add(`${host.hostId}:${wid}`);
-        }
-        continue;
-      }
+      if (readReport) coverAutomationReview();
 
       const notificationState = hasFollowUp
         ? run.latestNotificationState
@@ -737,10 +712,9 @@ export function selectUnifiedAttentionItems(params: {
         hasFollowUp ? undefined : plan,
         effectiveStatus,
       );
-      const hasUnreadFollowUpResult =
+      const hasFollowUpResult =
         hasFollowUp &&
         effectiveStatus === "completed" &&
-        !topicState.isRead &&
         !skipReview;
       const hasRichDeliverable =
         !skipReview &&
@@ -757,14 +731,19 @@ export function selectUnifiedAttentionItems(params: {
         effectiveStatus === "waiting_user" ||
         hasLinkedUnaccepted ||
         hasRichDeliverable ||
-        hasUnreadFollowUpResult;
+        hasFollowUpResult;
 
       if (!needsAttention) continue;
 
       // Coalesce reports, never distinct decisions from different fires.
       const planKey = `${host.hostId}:${run.automationId}:${run.targetId || ""}`;
-      if (!isFailed && !pendingRunId && seenAutoPlan.has(planKey)) continue;
-      seenAutoPlan.add(planKey);
+      if (!readReport && plainReport && reportState !== "kept" && !effectiveSnooze) {
+        if (seenAutoPlan.has(planKey)) {
+          coverAutomationReview();
+          continue;
+        }
+        seenAutoPlan.add(planKey);
+      }
 
       // A board-backed automation fire also exists as its own routine review
       // issue. Never show both cards for the same fire, while keeping
@@ -773,9 +752,11 @@ export function selectUnifiedAttentionItems(params: {
 
       const linkedIssues: Issue[] = [];
       for (const wid of run.workItemIds ?? []) {
-        coveredIssueKeys.add(`${host.hostId}:${wid}`);
         const found = issuesById.get(wid);
-        if (found) linkedIssues.push(found);
+        if (found && !found.archived && !found.done && found.status === "triage") {
+          coveredIssueKeys.add(`${host.hostId}:${wid}`);
+          linkedIssues.push(found);
+        }
       }
 
       const agent = resolveAutomationRunAgent(run, plan, agentsById, chatsById);
@@ -803,14 +784,6 @@ export function selectUnifiedAttentionItems(params: {
         });
       }
 
-      const id = `auto:${host.hostId}:${run.id}`;
-      const serverSnooze =
-        run.snoozedUntil && run.snoozedUntil > 0 ? run.snoozedUntil : undefined;
-      const localSnooze = locallySnoozedUntil[id];
-      const effectiveSnooze =
-        serverSnooze && localSnooze
-          ? Math.max(serverSnooze, localSnooze)
-          : (serverSnooze ?? localSnooze);
       const item: AttentionItem = {
         id,
         hostId: host.hostId,
@@ -848,7 +821,9 @@ export function selectUnifiedAttentionItems(params: {
         effectiveStatus,
         followUpCount: run.replyCount || (hasFollowUp ? 1 : undefined),
         topicUpdated: showingFollowUp || (hasFollowUp && Boolean(effectiveError)),
-        sessionUnreadSequence: topicState.unreadSequence || undefined,
+        report: plainReport && effectiveRunId && run.execution?.resultSequence
+          ? { id: run.id, runId: effectiveRunId, sequence: run.execution.resultSequence }
+          : undefined,
         evidence: evidence.length ? evidence : undefined,
         pullRequests: run.pullRequests,
         changeSummary: run.changeSummary,
@@ -859,7 +834,9 @@ export function selectUnifiedAttentionItems(params: {
         runId: pendingRunId || effectiveRunId,
       };
 
-      if (effectiveSnooze && effectiveSnooze > nowMs) {
+      if (readReport) {
+        if (item.report && online) readReports.push(item);
+      } else if (effectiveSnooze && effectiveSnooze > nowMs) {
         snoozed.push(item);
       } else {
         automationItems.push(item);
@@ -960,7 +937,6 @@ export function selectUnifiedAttentionItems(params: {
         effectiveStatus: issue.execution?.status,
         followUpCount: workFollowUpCount,
         topicUpdated: Boolean(workFollowUpCount && workFollowUpCount > 0),
-        sessionUnreadSequence: topicState.unreadSequence || undefined,
         snoozedUntil: issue.snoozedUntil,
         evidence: evidence.length ? evidence : undefined,
         chatId: issue.execution?.chatId || issue.origin?.chatId,
@@ -983,11 +959,11 @@ export function selectUnifiedAttentionItems(params: {
       if (
         reason === "review" &&
         issue.sourceKind === "automation" &&
-        skipsRoutineReview(
+        (issue.execution?.reportState === "read" || skipsRoutineReview(
           issue.execution?.notificationState,
           plansById.get(issue.automationId || ""),
           issue.execution?.status,
-        )
+        ))
       ) {
         // The automation's own execution record is an audit surface, not a
         // proposal awaiting review. Explicit manual work items are separate
@@ -1033,6 +1009,7 @@ export function selectUnifiedAttentionItems(params: {
   const pending = [...agentItems, ...automationItems, ...worksItems];
   return {
     pending,
+    readReports,
     snoozed,
     domainCounts: {
       agent: agentItems.length,

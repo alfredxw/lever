@@ -279,6 +279,7 @@ export interface Question {
   actionUrl?: string;
   actionLabel?: string;
   multiple?: boolean;
+  allowAttachments?: boolean;
   allowCustom?: boolean;
   required?: boolean;
   initialAnswer?: string;
@@ -288,6 +289,7 @@ export interface Question {
   options?: Option[];
 }
 export interface Answer {
+  attachmentIds?: { [key: string]: string[]};
   allow: boolean;
   optionId?: string;
   answers?: { [key: string]: string[]};
@@ -590,6 +592,8 @@ export const AccessChat: AccessLevel = "chat";
 export const AccessWorkspace: AccessLevel = "workspace";
 export const AccessAdmin: AccessLevel = "admin";
 export const FeatureWorkspaceAssets = "workspace_assets_v1";
+export const FeatureSSHGateway = "ssh_gateway_v1";
+export const FeatureSSHIngress = "ssh_ingress_v1";
 export const FeatureAgentSkills = "agent_skills_v1";
 export const FeatureHealth = "peer_health_v1";
 export const FeatureChatControls = "chat_controls_v1";
@@ -610,8 +614,9 @@ export const FeatureLiveRuns = "live_runs_v1";
 export const FeaturePushNotices = "push_notices_v1";
 export const FeatureClearSync = "clear_sync_v1";
 export const FeatureUsage = "usage_v1";
+export const FeatureSubagentModel = "subagent_model_v1";
 export const FeatureModelRefresh = "model_refresh_v1";
-export type Feature = typeof FeatureWorkspaceAssets | typeof FeatureAgentSkills | typeof FeatureHealth | typeof FeatureChatControls | typeof FeatureTerminal | typeof FeatureTerminalV2 | typeof FeatureDelegationTargets | typeof FeatureDelegate | typeof FeatureManage | typeof FeatureGit | typeof FeaturePeer | typeof FeatureTunnel | typeof FeatureFiles | typeof FeatureHostFiles | typeof FeatureWorks | typeof FeatureAutomations | typeof FeatureMailbox | typeof FeatureLiveRuns | typeof FeaturePushNotices | typeof FeatureClearSync | typeof FeatureUsage | typeof FeatureModelRefresh;
+export type Feature = typeof FeatureWorkspaceAssets | typeof FeatureSSHGateway | typeof FeatureSSHIngress | typeof FeatureAgentSkills | typeof FeatureHealth | typeof FeatureChatControls | typeof FeatureTerminal | typeof FeatureTerminalV2 | typeof FeatureDelegationTargets | typeof FeatureDelegate | typeof FeatureManage | typeof FeatureGit | typeof FeaturePeer | typeof FeatureTunnel | typeof FeatureFiles | typeof FeatureHostFiles | typeof FeatureWorks | typeof FeatureAutomations | typeof FeatureMailbox | typeof FeatureLiveRuns | typeof FeaturePushNotices | typeof FeatureClearSync | typeof FeatureUsage | typeof FeatureSubagentModel | typeof FeatureModelRefresh;
 export interface BrowseRootInfo {
   id: string;
   name: string;

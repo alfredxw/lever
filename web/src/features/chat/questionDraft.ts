@@ -17,9 +17,7 @@ function notify(id: string) {
 }
 
 function isEmptyDraft(draft: QuestionRequestDraft) {
-  return (
-    draft.questionIndex === 0 && Object.keys(draft.answers).length === 0
-  );
+  return draft.questionIndex === 0 && Object.keys(draft.answers).length === 0;
 }
 
 export function hasQuestionDraft(id: string) {
@@ -104,5 +102,20 @@ export function useQuestionDraft(id: string) {
     [update],
   );
 
-  return { draft, toggleOption, setCustomAnswer, setQuestionIndex } as const;
+  function setFiles(key: string, files: File[]) {
+    update((current) => ({
+      ...current,
+      answers: {
+        ...current.answers,
+        [key]: { ...current.answers[key], files },
+      },
+    }));
+  }
+  return {
+    draft,
+    setFiles,
+    toggleOption,
+    setCustomAnswer,
+    setQuestionIndex,
+  } as const;
 }

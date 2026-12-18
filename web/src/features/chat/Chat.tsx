@@ -19,6 +19,7 @@ import type {
   Chat as ChatRecord,
   ChatDelegations,
   Comparison,
+  ContextReset,
   DelegatedRun,
   DelegationTarget,
   MessageQuote,
@@ -51,6 +52,7 @@ import {
 } from "@/components/ui/empty";
 import {
   type MessagePositions,
+  MessageScrollerItem,
   MessageScrollerProvider,
   MessageTimeline,
   useFloatingDockHeight,
@@ -120,6 +122,7 @@ import {
   type TopicStatusFilter,
 } from "./topicListModel";
 import { ChatTopicView } from "./ChatTopicView";
+import { ContextResetDivider } from "./ContextResetDivider";
 import { SessionWatchBar, useSessionWatches } from "./SessionWatchBar";
 import { useRevealEntry } from "./useRevealEntry";
 import type { ClipHighlight } from "./conversationFindDom";
@@ -1251,27 +1254,11 @@ function ChatContent(props: ChatProps) {
     conversationUnreadSequence: unreadSequence,
     latestRun: view.hasPreviousPage ? undefined : mainRuns.at(-1),
   });
-  useEffect(() => {
-    if (
-      visible &&
-      !inlineTopic &&
-      !aggregateAll &&
-      !preview.file &&
-      main &&
-      hasMainMessages &&
-      effectiveReadCursor !== undefined
-    )
-      onRead(main.id, effectiveReadCursor);
-  }, [
-    main?.id,
-    visible,
-    inlineTopic,
-    aggregateAll,
-    preview.file,
-    hasMainMessages,
-    effectiveReadCursor,
-    onRead,
-  ]);
+  const acknowledgeMain = useCallback(() => {
+    if (main && effectiveReadCursor !== undefined) {
+      onRead(main.id, Math.min(unreadSequence, effectiveReadCursor));
+    }
+  }, [main?.id, effectiveReadCursor, unreadSequence, onRead]);
   const composerHasActiveMainDelegations = useMemo(
     () =>
       selectSessionDelegations(delegations, main?.id, mainRuns).some((d) =>
@@ -1561,6 +1548,7 @@ function ChatContent(props: ChatProps) {
     active: enabled && !inlineTopic && !draftActive && !aggregateAll,
     ready: !!overview && !!latestPage,
     suppressed: externalReveal || !!returnToTopic || !!anchor || find.open,
+    sessionKey: main?.id,
     readCursor: lastReadCursor,
     unreadSequence,
     latestCursor: readCursor,
@@ -1607,6 +1595,82 @@ function ChatContent(props: ChatProps) {
     () => findLatestChangeRunId(mainRuns),
     [mainRuns],
   );
+  const undoContextReset = useMutation({
+    mutationFn: (resetId: string) => {
+      if (!main) return Promise.reject(new Error("Missing main session"));
+      return host.api<Session>(
+        `/sessions/${main.id}/context-reset/undo`,
+        { resetId },
+        "POST",
+      );
+    },
+    onSuccess: () => {
+      void host.client.invalidateQueries({ queryKey: ["chat", chatId] });
+      if (main) {
+        void host.client.invalidateQueries({ queryKey: ["session", main.id] });
+      }
+      void host.client.invalidateQueries({ queryKey: ["overview"] });
+      toast.success(t("context.resetUndone"));
+    },
+    onError: (err: Error) => toast.error(err.message),
+  });
+  const timelineItems = useMemo(() => {
+    type TimelineRowItem =
+      | { rowKind: "entry"; entry: TimelineEntry }
+      | { rowKind: "context-reset"; reset: ContextReset; isTrailing: boolean };
+    const out: TimelineRowItem[] = [];
+    const resets =
+      aggregateAll || !main?.contextResets?.length ? [] : main.contextResets;
+    if (resets.length === 0) {
+      for (const entry of visibleEntries) {
+        out.push({ rowKind: "entry", entry });
+      }
+      return out;
+    }
+    const maxMainSequence = mainRuns.reduce(
+      (max, run) => (run.sequence > max ? run.sequence : max),
+      0,
+    );
+    const visibleMainRunIds = new Set(
+      visibleEntries.filter((e) => e.kind === "main").map((e) => e.runId),
+    );
+    const byRunId = new Map<string, ContextReset[]>();
+    const bySequence = new Map<number, ContextReset[]>();
+    const trailing: ContextReset[] = [];
+    const latestReset = resets.at(-1);
+    for (const reset of resets) {
+      if (reset.id === latestReset?.id && reset.afterSequence >= maxMainSequence) {
+        trailing.push(reset);
+        continue;
+      }
+      if (reset.afterRunId && visibleMainRunIds.has(reset.afterRunId)) {
+        const list = byRunId.get(reset.afterRunId) ?? [];
+        list.push(reset);
+        byRunId.set(reset.afterRunId, list);
+      } else {
+        const list = bySequence.get(reset.afterSequence) ?? [];
+        list.push(reset);
+        bySequence.set(reset.afterSequence, list);
+      }
+    }
+    for (const entry of visibleEntries) {
+      out.push({ rowKind: "entry", entry });
+      if (entry.kind === "main" && !entry.comparisonId) {
+        const matched = [
+          ...(byRunId.get(entry.runId) ?? []),
+          ...(bySequence.get(entry.sequence) ?? []),
+        ];
+        for (const reset of matched) {
+          out.push({ rowKind: "context-reset", reset, isTrailing: false });
+        }
+      }
+    }
+    for (const reset of trailing) {
+      out.push({ rowKind: "context-reset", reset, isTrailing: true });
+    }
+    return out;
+  }, [aggregateAll, main?.contextResets, mainRuns, visibleEntries]);
+  const masterSingleChat = Boolean(defaultToMain && !standalone && !draftActive);
   if (!hasOverview) {
     return activeView.error ? (
       <ErrorNotice error={activeView.error} retry={() => void activeView.refetch()} />
@@ -1804,7 +1868,7 @@ function ChatContent(props: ChatProps) {
           />
         ) : (
           <>
-            {enabled ? (
+            {masterSingleChat ? null : enabled ? (
               <ChatActiveStrip
                 agentName={agent.name}
                 currentChatId={chatId}
@@ -1956,12 +2020,18 @@ function ChatContent(props: ChatProps) {
               ) : (
                 <ConversationFindContext.Provider value={find.contextValue}>
                   <MessageTimeline
-                    items={visibleEntries}
+                    items={timelineItems}
                     historyAnchor={anchor}
                     activitySequence={aggregateAll ? 0 : unreadSequence}
+                    onVisibleEnd={visible && unreadSequence > lastReadCursor && !inlineTopic && !aggregateAll && hasMainMessages
+                      ? acknowledgeMain : undefined}
                     tailContentSig={(() => {
-                      const tailEntry = visibleEntries.at(-1);
-                      if (!tailEntry) return "";
+                      const tailItem = timelineItems.at(-1);
+                      if (!tailItem) return "";
+                      if (tailItem.rowKind === "context-reset") {
+                        return `context-reset:${tailItem.reset.id}`;
+                      }
+                      const tailEntry = tailItem.entry;
                       const tailRun =
                         liveRuns?.get(tailEntry.runId) ??
                         runs.get(tailEntry.runId);
@@ -1969,8 +2039,14 @@ function ChatContent(props: ChatProps) {
                         ? `${tailRun.id}:${tailRun.status}:${tailRun.finishedAt ?? ""}:${tailRun.items.length}:${tailRun.items.at(-1)?.status ?? ""}:${tailRun.items.at(-1)?.text.length ?? 0}`
                         : tailEntry.runId;
                     })()}
-                    itemKey={timelineKey}
-                    estimateItemSize={(entry) => {
+                    itemKey={(item) =>
+                      item.rowKind === "context-reset"
+                        ? `context-reset:${item.reset.id}`
+                        : timelineKey(item.entry)
+                    }
+                    estimateItemSize={(item) => {
+                      if (item.rowKind === "context-reset") return 44;
+                      const entry = item.entry;
                       if (entry.comparisonId) return 420;
                       const isCard =
                         entry.kind === "topic" ||
@@ -2098,7 +2174,28 @@ function ChatContent(props: ChatProps) {
                 )
               }
             >
-              {(entry) => {
+              {(item) => {
+                if (item.rowKind === "context-reset") {
+                  const latestResetId = main?.contextResets?.at(-1)?.id;
+                  const canUndoLatestReset =
+                    !activeRun && queuedRuns.length === 0 && !agent.archived;
+                  return (
+                    <MessageScrollerItem key={`context-reset:${item.reset.id}`}>
+                      <ContextResetDivider
+                        reset={item.reset}
+                        canUndo={
+                          canUndoLatestReset &&
+                          item.isTrailing &&
+                          item.reset.id === latestResetId &&
+                          item.reset.trigger !== "idle"
+                        }
+                        undoing={undoContextReset.isPending}
+                        onUndo={(id) => undoContextReset.mutate(id)}
+                      />
+                    </MessageScrollerItem>
+                  );
+                }
+                const entry = item.entry;
                 const comparison =
                   entry.comparisonId && comparisons.get(entry.comparisonId);
                 if (comparison) {
@@ -2294,15 +2391,17 @@ function ChatContent(props: ChatProps) {
           <ComposerDockSlot />
           {!aggregateAll && (
             <>
-              <ActiveDelegationsBar
-                chatId={sendChatId}
-                sessionId={main?.id}
-                delegations={delegations}
-                sessionRuns={mainRuns}
-                agents={agents}
-                requests={activeRequestsList}
-                onOpenRun={onOpenRun}
-              />
+              {!masterSingleChat && (
+                <ActiveDelegationsBar
+                  chatId={sendChatId}
+                  sessionId={main?.id}
+                  delegations={delegations}
+                  sessionRuns={mainRuns}
+                  agents={agents}
+                  requests={activeRequestsList}
+                  onOpenRun={onOpenRun}
+                />
+              )}
               <PendingQuestionPanel
                 requests={mainQuestions}
                 runs={mainRuns}

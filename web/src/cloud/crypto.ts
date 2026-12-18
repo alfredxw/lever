@@ -66,6 +66,32 @@ export async function sha256(data: Uint8Array<ArrayBuffer>): Promise<Uint8Array<
   return new Uint8Array(digest);
 }
 
+/**
+ * Derives the 8-character human-verifiable safety code ("XXXX · XXXX") bound
+ * to a device's ID and 32-byte Ed25519 public key. Wire-identical to Go
+ * `cloudclient.DeviceSafetyCode` and Swift `CloudAccountProfileHelper.deviceSafetyCode`.
+ */
+export async function deviceSafetyCode(
+  deviceId: string,
+  publicKey?: Uint8Array | string | null,
+): Promise<string> {
+  const id = deviceId.trim();
+  if (!id || !publicKey) return "";
+  let pub: Uint8Array;
+  try {
+    pub = typeof publicKey === "string" ? b64Decode(publicKey) : publicKey;
+  } catch {
+    return "";
+  }
+  if (pub.byteLength !== 32) return "";
+  const input = concatBytes(utf8Bytes(`lever-safety-code-v1\n${id}\n`), pub);
+  const sum = await sha256(input);
+  const hex = Array.from(sum.subarray(0, 4))
+    .map((b) => b.toString(16).padStart(2, "0").toUpperCase())
+    .join("");
+  return `${hex.slice(0, 4)} · ${hex.slice(4, 8)}`;
+}
+
 export async function sha256Hex(data: Uint8Array<ArrayBuffer>): Promise<string> {
   const bytes = await sha256(data);
   let out = "";

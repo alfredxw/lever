@@ -409,6 +409,7 @@ function sameConversation(a: Conversation, b: Conversation) {
     a.finishedAt === b.finishedAt &&
     a.unreadSequence === b.unreadSequence &&
     a.readSequence === b.readSequence &&
+    a.readAhead === b.readAhead &&
     a.clearedSequence === b.clearedSequence &&
     a.clearedAt === b.clearedAt &&
     a.pinnedAt === b.pinnedAt &&
@@ -729,6 +730,7 @@ export function connectEvents(
       if (
         !state ||
         !conversation ||
+        event.readAheadChanged ||
         !sequence ||
         ((conversation.readSequence ?? 0) < sequence &&
           (state.fetchStatus !== "idle" || state.isInvalidated))
@@ -1199,6 +1201,8 @@ export function connectEvents(
     } else if (event.type === "provider-usage") {
       void queryClient.invalidateQueries({ queryKey: ["provider-usage"] });
       void queryClient.invalidateQueries({ queryKey: ["peer-usage-overview"] });
+    } else if (event.type === "cloud-devices") {
+      void queryClient.invalidateQueries({ queryKey: ["remote"] });
     } else {
       if (
         event.type === "agents" ||
@@ -1419,6 +1423,62 @@ export function connectEvents(
     });
   };
 
+  const invalidateChatScope = (chatId: string) => {
+    void queryClient.invalidateQueries({
+      queryKey: ["chat", chatId],
+    });
+    const overview = queryClient.getQueryData<Overview>(["overview"]);
+    const sessionIds = new Set<string>();
+    const agentIds = new Set<string>();
+    for (const conv of overview?.conversations ?? []) {
+      if (conv.chatId === chatId) {
+        if (conv.id) sessionIds.add(conv.id);
+        if (conv.agentId) agentIds.add(conv.agentId);
+      }
+    }
+    for (const chat of overview?.chats ?? []) {
+      if (chat.id === chatId && chat.agentId) {
+        agentIds.add(chat.agentId);
+      }
+    }
+    for (const q of queryClient.getQueryCache().getAll()) {
+      if (
+        q.queryKey[0] === "session" &&
+        typeof q.queryKey[1] === "string" &&
+        q.queryKey[1]
+      ) {
+        const sid = q.queryKey[1];
+        if (sessionIds.has(sid)) continue;
+        const info = queryClient.getQueryData<SessionView>([
+          "session",
+          sid,
+          "info",
+        ]);
+        if (info?.session.chatId === chatId) {
+          sessionIds.add(sid);
+          if (info.session.agentId) agentIds.add(info.session.agentId);
+        }
+      }
+    }
+    for (const sid of sessionIds) {
+      void queryClient.invalidateQueries({
+        queryKey: ["session", sid],
+      });
+    }
+    if (agentIds.size > 0) {
+      for (const agentId of agentIds) {
+        void queryClient.invalidateQueries({
+          queryKey: ["agent-topics", agentId],
+        });
+      }
+    } else {
+      void queryClient.invalidateQueries({
+        queryKey: ["agent-topics"],
+      });
+    }
+    invalidateOverview(true);
+  };
+
   const connectStartedAt = Date.now();
   let overviewInitialSubDone = false;
   let overviewSubAt = 0;
@@ -1548,10 +1608,7 @@ export function connectEvents(
           {
             onMessage: handleEvent,
             onGap: () => {
-              void queryClient.invalidateQueries({
-                queryKey: ["chat", chatId],
-              });
-              invalidateOverview(true);
+              invalidateChatScope(chatId);
             },
             onSubscribed: ({ wasRecovering }) => {
               if (wasRecovering || chatInitialSubDone) return;

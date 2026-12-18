@@ -209,7 +209,7 @@ export function ActiveDelegationsBar({
           </span>
           <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 tabular-nums">
             <span className="font-medium text-foreground">
-              {t("chat.activeDelegations.title")}
+              {items.every(({ run }) => run.subagent) ? t("chat.subagent") : t("chat.activeDelegations.title")}
             </span>
             {waitingCount > 0 && (
               <span className="text-(--status-attention)">
@@ -277,11 +277,12 @@ export function ActiveDelegationsBar({
           >
             <div className="flex max-h-72 flex-col gap-2 overflow-y-auto p-2.5">
               {items.map(({ run, isRemote, childRequests, active }) => {
-                const agent = isRemote
+                const agent = isRemote || run.subagent
                   ? undefined
                   : agents.find((a) => a.id === run.agentId);
-                const agentName =
-                  agent?.name ?? run.agentName ?? t("chat.delegationAgent");
+                const agentName = run.subagent
+                  ? run.model || t("chat.subagent")
+                  : agent?.name ?? run.agentName ?? t("chat.delegationAgent");
                 const turns = Math.max(run.turn ?? 1, run.turns ?? 1);
                 const key =
                   run.delegationId ||

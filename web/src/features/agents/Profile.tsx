@@ -132,6 +132,7 @@ import {
   PopoverContent,
   PopoverTrigger,
 } from "@/components/ui/popover";
+import { SubagentModelRow } from "./SubagentModelRow";
 import AvatarPicker from "./AvatarPicker";
 import { resolveBakedAvatar } from "./bakeAvatar";
 
@@ -1946,6 +1947,15 @@ export function Profile({
             </div>
           </div>
         </div>
+        {(!host.peer || host.node?.features.includes("subagent_model_v1")) && (
+          <SubagentModelRow
+            mainProvider={p.provider}
+            providers={providers.data ?? []}
+            cwd={cwd}
+            value={p.subagentModel}
+            onChange={(subagentModel) => change({ subagentModel })}
+          />
+        )}
         <div className="profile-panel-row is-responsive">
           <div className="profile-row-copy">
             <span className="profile-row-label">{t("profile.permission")}</span>

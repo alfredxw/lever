@@ -21,6 +21,7 @@ import {
   cuaExistingProfileEnabled,
   cuaInstallDestinationSummary,
   cuaManualInstallCommand,
+  effectiveMcpServerStats,
   formatArgsLine,
   formatCommandLine,
   hasPlaywrightExtensionToken,
@@ -28,12 +29,14 @@ import {
   isRemoteMcpTransport,
   isSystemCapabilityMcpId,
   looksLikeSecretKey,
+  MCP_HUB_SERVER_ID,
   mcpEndpointSummary,
   mcpTransportBadge,
   normalizePlaywrightExtensionToken,
   parseCommandLine,
   parseKeyValueLines,
   parseMcpServersJson,
+  planAgentMcpFootprint,
   playwrightConnectionModeOf,
   sanitizeMcpId,
   splitArgsLine,
@@ -419,6 +422,7 @@ test("Cua Driver existing-profile grant helpers toggle flag while preserving oth
     enabled: true,
     agentScope: "selected" as const,
     command: "cua-driver",
+    disabledTools: ["click"],
     args: ["mcp", "--cursor-theme", "minimal", "--grant=existing-profile"],
     createdAt: "2026-12-10T00:00:00Z",
     updatedAt: "2026-12-10T00:00:00Z",
@@ -427,6 +431,7 @@ test("Cua Driver existing-profile grant helpers toggle flag while preserving oth
     existingProfile: false,
   });
   assert.equal(disabled.agentScope, "selected");
+  assert.deepEqual(disabled.disabledTools, ["click"]);
   assert.deepEqual(disabled.args, ["mcp", "--cursor-theme", "minimal"]);
 
   const reenabled = buildCuaDriverServerInput(existing, {
@@ -469,4 +474,88 @@ test("SSE transport is preserved in JSON import and endpoint helpers", () => {
   assert.equal(parsed.entries?.[0].input.transport, "sse");
   assert.equal(parsed.entries?.[0].input.url, "https://example.com/sse");
   assert.deepEqual(parsed.entries?.[0].secretKeys, ["Authorization"]);
+});
+
+test("effectiveMcpServerStats and planAgentMcpFootprint mirror backend auto folding and reserved hub ID", () => {
+  const reservedHub = parseMcpServersJson(
+    JSON.stringify({
+      mcpServers: { [MCP_HUB_SERVER_ID]: { url: "https://example.com/mcp" } },
+    }),
+  );
+  assert.equal(reservedHub.error, "reserved_id");
+  assert.equal(suggestUniqueMcpId("lever-tools", new Set()), "mcp-server");
+
+  const small = {
+    id: "small",
+    name: "Small",
+    transport: "http" as const,
+    enabled: true,
+    agentScope: "all" as const,
+    toolLoading: "auto" as const,
+    createdAt: "2026-12-18T00:00:00Z",
+    updatedAt: "2026-12-18T00:00:00Z",
+    probe: {
+      ok: true,
+      probedAt: "2026-12-18T00:00:00Z",
+      toolCount: 4,
+      estimatedTokens: 900,
+      tools: [
+        { name: "t1", tokens: 300 },
+        { name: "t2", tokens: 300 },
+        { name: "t3", tokens: 200 },
+        { name: "t4", tokens: 100 },
+      ],
+    },
+    disabledTools: ["t4"],
+  };
+  const stats = effectiveMcpServerStats(small);
+  assert.equal(stats.enabledTools, 3);
+  assert.equal(stats.effectiveTokens, 800);
+  assert.equal(stats.disabledCount, 1);
+
+  const heavy = {
+    id: "heavy",
+    name: "Heavy",
+    transport: "stdio" as const,
+    enabled: true,
+    agentScope: "all" as const,
+    toolLoading: "auto" as const,
+    createdAt: "2026-12-18T00:00:00Z",
+    updatedAt: "2026-12-18T00:00:00Z",
+    probe: {
+      ok: true,
+      probedAt: "2026-12-18T00:00:00Z",
+      toolCount: 40,
+      estimatedTokens: 12000,
+    },
+  };
+
+  const cua = { ...heavy, id: CUA_DRIVER_MCP_ID, cuaCliPreferred: true };
+  const cliPlan = planAgentMcpFootprint([small, cua], new Set(), {
+    skills: true,
+  });
+  assert.equal(cliPlan.initialTokens, 800);
+  assert.equal(cliPlan.deferredIds.size, 0);
+  const fallback = planAgentMcpFootprint([cua], new Set(), { skills: false });
+  assert.ok(fallback.deferredIds.has(CUA_DRIVER_MCP_ID));
+
+  // Below threshold: all direct.
+  const smallPlan = planAgentMcpFootprint([small], new Set());
+  assert.deepEqual([...smallPlan.directIds], ["small"]);
+  assert.equal(smallPlan.deferredIds.size, 0);
+  assert.equal(smallPlan.savedTokens, 0);
+
+  // Over threshold: greedy folds heavy while keeping small direct.
+  const mixedPlan = planAgentMcpFootprint([small, heavy], new Set());
+  assert.deepEqual([...mixedPlan.directIds], ["small"]);
+  assert.deepEqual([...mixedPlan.deferredIds], ["heavy"]);
+  assert.equal(mixedPlan.initialTokens, 800 + 650);
+  assert.equal(mixedPlan.savedTokens, 12000 - 650);
+
+  // Native Tool Search (official Claude) keeps auto servers direct.
+  const nativePlan = planAgentMcpFootprint([small, heavy], new Set(), {
+    nativeToolSearch: true,
+  });
+  assert.equal(nativePlan.deferredIds.size, 0);
+  assert.equal(nativePlan.directIds.size, 2);
 });

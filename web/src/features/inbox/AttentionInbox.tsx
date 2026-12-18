@@ -35,17 +35,23 @@ import {
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
+import translations from "@/i18n";
 import {
   HostProvider,
   useHost,
   useHostRegistry,
   type HostId,
+  type HostRuntime,
 } from "@/api/hostContext";
 import type {
   Agent,
   Answer,
+  AutomationRun,
+  AutomationRunBatchResult,
   AutomationRunBatchUpdate,
+  Chat,
   Issue,
+  IssueBatchResult,
   IssueBatchUpdate,
   IssueUpdate,
   Run,
@@ -54,6 +60,13 @@ import type {
   ScriptDecisionOption,
   SendInput,
 } from "@/api/types.gen";
+import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
+import {
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+} from "@/components/ui/popover";
+import { MessageResponse } from "@/components/ai-elements/message-response";
 import { Button } from "@/components/ui/button";
 import {
   Empty,
@@ -74,6 +87,7 @@ import {
 } from "@/components/ui/item";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { AgentAvatar } from "@/features/agents/AgentAvatar";
+import { displayChatTitle } from "@/features/chat/conversationTitle";
 import { automationPath } from "@/features/automations/automationsQuery";
 import { ComposerDockSlotProvider } from "@/features/chat/ComposerDockSlot";
 import { RequestCard } from "@/features/chat/RequestCard";
@@ -113,9 +127,14 @@ import {
   type ResolvedAttentionEntry,
   type SecretaryAgentMatch,
 } from "./attentionModel";
+import {
+  MasterTasksPad,
+  useMasterPadSummary,
+  type MasterSideOpenTarget,
+} from "./MasterTasksPad";
 import "./attentionInbox.css";
 
-type HistoryTab = "snoozed" | "done";
+type HistoryTab = "snoozed" | "done" | "chats";
 
 export interface InboxOriginTarget {
   hostId: HostId;
@@ -445,6 +464,9 @@ function pillInfoForItem(
       tone: "danger",
     };
   }
+  if (item.report && item.automationRun?.execution?.reportState === "kept") {
+    return { label: t("attentionInbox.readReport") };
+  }
   if (livePhase === "followup_completed") {
     return {
       label: t("attentionInbox.kind.liveFollowUpDone"),
@@ -509,12 +531,60 @@ function acceptLabelForItem(
   return t("attentionInbox.actionAccept");
 }
 
+async function resolveAutomationCard(
+  host: HostRuntime,
+  run: AutomationRun,
+  linkedAction?: "accept" | "dismiss",
+) {
+  const resultSequence = run.execution?.resultSequence;
+  if (linkedAction && resultSequence) {
+    // Resolve the proposals and the displayed result in the same transaction.
+    const result = await host.api<AutomationRunBatchResult>(
+      "/tasks/automation-runs/batch",
+      {
+        ids: [run.id],
+        resultSequences: { [run.id]: resultSequence },
+        done: true,
+        acceptLinkedIssues: linkedAction === "accept",
+        dismissLinkedIssues: linkedAction === "dismiss",
+      } satisfies AutomationRunBatchUpdate,
+      "POST",
+    );
+    if (result.skipped) throw new Error(translations.t("attentionInbox.partialUpdate"));
+    return;
+  }
+  if (linkedAction === "accept") {
+    // Legacy hosts do not advertise versioned batch actions.
+    await Promise.all((run.workItemIds ?? []).map((id) =>
+      host.api<Issue>(`/tasks/issues/${encodeURIComponent(id)}`, { action: "accept" }, "PATCH"),
+    ));
+  } else if (linkedAction === "dismiss") {
+    try {
+      await host.api("/tasks/automation-runs/batch", {
+        ids: [run.id], done: true, dismissLinkedIssues: true,
+      } satisfies AutomationRunBatchUpdate, "POST");
+      return;
+    } catch {
+      // Hosts predating batch actions only support the individual card.
+    }
+  }
+  await host.api(`/tasks/automation-runs/${encodeURIComponent(run.id)}`,
+    { done: true, resultSequence }, "PATCH");
+}
+
+function replyDraftKey(item: AttentionItem) {
+  const result = item.automationRun?.execution ?? item.issue?.execution;
+  return `${item.id}:${item.runId ?? ""}:${result?.resultSequence ?? 0}`;
+}
+
 function DecisionStreamCard({
   item,
   surface = "floating",
   isSnoozed,
   isReferenced,
   pendingInlineText,
+  inlineDraft,
+  setInlineDraft,
   nowMs,
   zh,
   locale,
@@ -526,6 +596,7 @@ function DecisionStreamCard({
   onSnoozeLocal,
   onUnsnoozeLocal,
   onAskLever,
+  onReadReport,
   onPeekOrigin,
   onOpenMemory,
   onOpenWorks,
@@ -536,6 +607,8 @@ function DecisionStreamCard({
   isSnoozed: boolean;
   isReferenced: boolean;
   pendingInlineText?: string;
+  inlineDraft: string;
+  setInlineDraft: (value: string) => void;
   nowMs: number;
   zh: boolean;
   locale: string;
@@ -551,6 +624,7 @@ function DecisionStreamCard({
   onSnoozeLocal?: (itemId: string, untilMs: number) => void;
   onUnsnoozeLocal?: (itemId: string) => void;
   onAskLever: (item: AttentionItem, liveText?: string) => void;
+  onReadReport: (text: string) => void;
   onPeekOrigin: (item: AttentionItem) => void;
   onOpenMemory?: (item: AttentionItem) => void;
   onOpenWorks?: (issueId: string, hostId?: HostId) => void;
@@ -560,7 +634,6 @@ function DecisionStreamCard({
   const host = useHost();
   const [rejectOpen, setRejectOpen] = useState(false);
   const [rejectDraft, setRejectDraft] = useState("");
-  const [inlineDraft, setInlineDraft] = useState("");
   const [busyAction, setBusyAction] = useState<string | null>(null);
 
   const liveState = useLiveSessionTurnContext(item, pendingInlineText);
@@ -605,7 +678,7 @@ function DecisionStreamCard({
             : { action: "accept", snoozedUntil: 0 };
         await host.api<Issue>(
           `/tasks/issues/${encodeURIComponent(item.issue.id)}`,
-          patch,
+          { ...patch, resultSequence: item.issue.execution?.resultSequence },
           "PATCH",
         );
         invalidateDomainQueries();
@@ -616,29 +689,14 @@ function DecisionStreamCard({
         toast.success(summary);
         onResolved(item, summary);
       } else if (item.kind === "automation_run" && item.automationRun) {
-        const linkedIds = item.automationRun.workItemIds ?? [];
-        if (linkedIds.length > 0) {
-          await Promise.allSettled(
-            linkedIds.map((id) =>
-              host.api<Issue>(
-                `/tasks/issues/${encodeURIComponent(id)}`,
-                { action: "accept" } satisfies IssueUpdate,
-                "PATCH",
-              ),
-            ),
-          );
-        }
-        await host.api(
-          `/tasks/automation-runs/${encodeURIComponent(item.automationRun.id)}`,
-          { done: true },
-          "PATCH",
-        );
+        const linkedCount = item.linkedIssues?.length ?? 0;
+        await resolveAutomationCard(host, item.automationRun, linkedCount ? "accept" : undefined);
         onUnsnoozeLocal?.(item.id);
         invalidateDomainQueries();
         const summary =
-          linkedIds.length > 0
+          linkedCount > 0
             ? t("attentionInbox.receiptAutoAcceptedLinked", {
-                count: linkedIds.length,
+                count: linkedCount,
               })
             : t("attentionInbox.receiptMarkedHandled");
         toast.success(summary);
@@ -657,7 +715,11 @@ function DecisionStreamCard({
     setBusyAction("reply");
     try {
       const isTopicReply = Boolean(item.sessionId && item.topicId);
+      const resultSequence = (item.automationRun ?? item.issue)?.execution?.resultSequence;
       const input: SendInput = {
+        readResult: item.runId && resultSequence
+          ? { runId: item.runId, sequence: resultSequence }
+          : undefined,
         commandId: `inbox-reply:${crypto.randomUUID()}`,
         chatId: item.chatId,
         ...(item.agentId ? { agentId: item.agentId } : {}),
@@ -715,38 +777,11 @@ function DecisionStreamCard({
       if (item.kind === "work_item" && item.issue) {
         await host.api<Issue>(
           `/tasks/issues/${encodeURIComponent(item.issue.id)}`,
-          { archived: true } satisfies IssueUpdate,
+          { archived: true, resultSequence: item.issue.execution?.resultSequence } satisfies IssueUpdate,
           "PATCH",
         );
       } else if (item.kind === "automation_run" && item.automationRun) {
-        const hasLinkedTriage = (item.linkedIssues ?? []).some(
-          (linked) => linked.status === "triage" && !linked.archived && !linked.done,
-        );
-        if (hasLinkedTriage) {
-          try {
-            await host.api(
-              "/tasks/automation-runs/batch",
-              {
-                ids: [item.automationRun.id],
-                done: true,
-                dismissLinkedIssues: true,
-              } satisfies AutomationRunBatchUpdate,
-              "POST",
-            );
-          } catch {
-            await host.api(
-              `/tasks/automation-runs/${encodeURIComponent(item.automationRun.id)}`,
-              { done: true },
-              "PATCH",
-            );
-          }
-        } else {
-          await host.api(
-            `/tasks/automation-runs/${encodeURIComponent(item.automationRun.id)}`,
-            { done: true },
-            "PATCH",
-          );
-        }
+        await resolveAutomationCard(host, item.automationRun, item.linkedIssues?.length ? "dismiss" : undefined);
         onUnsnoozeLocal?.(item.id);
       }
 
@@ -870,38 +905,11 @@ function DecisionStreamCard({
           item.workReason === "triage" ? { archived: true } : { done: true };
         await host.api<Issue>(
           `/tasks/issues/${encodeURIComponent(item.issue.id)}`,
-          patch,
+          { ...patch, resultSequence: item.issue.execution?.resultSequence },
           "PATCH",
         );
       } else if (item.kind === "automation_run" && item.automationRun) {
-        const hasLinkedTriage = (item.linkedIssues ?? []).some(
-          (linked) => linked.status === "triage" && !linked.archived && !linked.done,
-        );
-        if (hasLinkedTriage) {
-          try {
-            await host.api(
-              "/tasks/automation-runs/batch",
-              {
-                ids: [item.automationRun.id],
-                done: true,
-                dismissLinkedIssues: true,
-              } satisfies AutomationRunBatchUpdate,
-              "POST",
-            );
-          } catch {
-            await host.api(
-              `/tasks/automation-runs/${encodeURIComponent(item.automationRun.id)}`,
-              { done: true },
-              "PATCH",
-            );
-          }
-        } else {
-          await host.api(
-            `/tasks/automation-runs/${encodeURIComponent(item.automationRun.id)}`,
-            { done: true },
-            "PATCH",
-          );
-        }
+        await resolveAutomationCard(host, item.automationRun, item.linkedIssues?.length ? "dismiss" : undefined);
         onUnsnoozeLocal?.(item.id);
       }
       invalidateDomainQueries();
@@ -1049,6 +1057,10 @@ function DecisionStreamCard({
           />
         ) : item.kind === "automation_run" ? (
           <AutomationDecisionContext
+            onReadReport={item.report && !isSnoozed && !isLiveExecuting &&
+              liveState.live.targetRun?.id === item.report.runId &&
+              liveState.live.targetRun.unreadSequence === item.report.sequence
+              ? onReadReport : undefined}
             item={item}
             liveState={liveState}
             locale={locale}
@@ -1431,8 +1443,13 @@ export function AttentionInbox({
   activeSessionKeys,
   domainCounts,
   secretary,
+  masterChatId,
+  legacyMasterChats = [],
+  sideSplitOpen = false,
+  activeSideSessionId,
   keyboardActive,
-  resolved,
+  resolved: receipts,
+  readReports,
   focusHostId,
   focusRequestId,
   focusAgentId,
@@ -1441,12 +1458,13 @@ export function AttentionInbox({
   onRecordResolved,
   onSnoozeLocal,
   onUnsnoozeLocal,
-  onMarkTopicRead,
   onAskSecretary,
   children,
   renderOrigin,
   onClose,
   onOpenConversation,
+  onOpenMasterSideItem,
+  onOpenLegacyChat,
   onOpenWorks,
   onOpenAutomation,
 }: {
@@ -1455,6 +1473,10 @@ export function AttentionInbox({
   activeSessionKeys?: ReadonlySet<string>;
   domainCounts?: AttentionDomainCounts;
   secretary?: SecretaryAgentMatch;
+  masterChatId?: string;
+  legacyMasterChats?: Chat[];
+  sideSplitOpen?: boolean;
+  activeSideSessionId?: string;
   keyboardActive: boolean;
   resolved: ResolvedAttentionEntry[];
   focusHostId?: HostId;
@@ -1465,11 +1487,7 @@ export function AttentionInbox({
   onRecordResolved: (entry: ResolvedAttentionEntry) => void;
   onSnoozeLocal?: (itemId: string, untilMs: number) => void;
   onUnsnoozeLocal?: (itemId: string) => void;
-  onMarkTopicRead?: (
-    hostId: HostId,
-    sessionId: string,
-    unreadSequence: number,
-  ) => void;
+  readReports: AttentionItem[];
   onAskSecretary?: (item: AttentionItem, liveText?: string) => void;
   children?: ReactNode;
   renderOrigin: (target: InboxOriginTarget) => ReactNode;
@@ -1481,6 +1499,8 @@ export function AttentionInbox({
     chatId?: string;
     topicId?: string;
   }) => void;
+  onOpenMasterSideItem?: (target: MasterSideOpenTarget) => void;
+  onOpenLegacyChat?: (chat: Chat) => void;
   onOpenWorks?: (issueId: string, hostId?: HostId) => void;
   onOpenAutomation?: (automationId: string, hostId?: HostId) => void;
 }) {
@@ -1491,6 +1511,40 @@ export function AttentionInbox({
 
   const inboxRef = useRef<HTMLElement>(null);
   const shortPane = useCompactPanel(inboxRef, 520, "height");
+  const narrowForPad = useCompactPanel(inboxRef, 860, "width");
+  const [padOpen, setPadOpen] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem("lever:master:tasksPadOpen");
+      return saved === null ? true : saved === "1";
+    } catch {
+      return true;
+    }
+  });
+  const [padPopoverOpen, setPadPopoverOpen] = useState(false);
+  const toggleEmbeddedPad = useCallback(() => {
+    setPadOpen((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem("lever:master:tasksPadOpen", next ? "1" : "0");
+      } catch {
+        // Ignore storage errors in restricted environments.
+      }
+      return next;
+    });
+  }, []);
+  const padSummary = useMasterPadSummary({
+    secretary,
+    masterChatId,
+    pendingItems: items,
+  });
+  const hasMasterPad = Boolean(secretary && masterChatId && children && padSummary.host);
+  const usePopoverPad = sideSplitOpen || narrowForPad;
+  const showEmbeddedPad = Boolean(hasMasterPad && !usePopoverPad && padOpen);
+  useEffect(() => {
+    if (!usePopoverPad && padPopoverOpen) {
+      setPadPopoverOpen(false);
+    }
+  }, [usePopoverPad, padPopoverOpen]);
   const [deckMode, setDeckMode] = useState<DeckMode>("focused");
   const [domainFilter, setDomainFilter] = useState<DomainFilter>("all");
   const [dockIndex, setDockIndex] = useState(0);
@@ -1499,6 +1553,44 @@ export function AttentionInbox({
   const [originTarget, setOriginTarget] = useState<
     InboxOriginTarget | undefined
   >(undefined);
+  // Keep drafts outside the moving deck. A replacement result must never
+  // inherit a reply composed for the previous one.
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const changeDraft = (key: string, value: string) => {
+    setDrafts((old) => {
+      const next = { ...old };
+      if (value) next[key] = value;
+      else delete next[key];
+      return next;
+    });
+  };
+  const [reader, setReader] = useState<{ title: string; text: string }>();
+  const resolved = useMemo<ResolvedAttentionEntry[]>(() => [
+    ...receipts,
+    ...readReports.map((item) => ({
+      ...item,
+      id: `read:${item.id}:${item.report?.sequence}`,
+      summary: t("attentionInbox.readReport"),
+      report: item.canControl ? item.report : undefined,
+    })),
+  ], [receipts, readReports, t]);
+  const updateReport = useMutation({
+    mutationFn: async ({ hostId, report, keep }: {
+      hostId: HostId;
+      report: NonNullable<AttentionItem["report"]>;
+      keep: boolean;
+    }) => {
+      const host = registry.getHost(hostId);
+      if (!host?.capabilities.online) throw new Error(t("attentionInbox.offlineReadOnly"));
+      await host.api(`/tasks/automation-runs/${encodeURIComponent(report.id)}/read`,
+        { runId: report.runId, sequence: report.sequence, keep }, "POST");
+      for (const key of ["automation-runs", "issues", "overview"]) {
+        void host.client.invalidateQueries({ queryKey: [key] });
+      }
+      if (keep) toast.success(t("attentionInbox.returned"));
+    },
+    onError: (err) => toast.error(err.message),
+  });
   const [historyOpen, setHistoryOpen] = useState(false);
   const [historyTab, setHistoryTab] = useState<HistoryTab>("snoozed");
   const [batchBusy, setBatchBusy] = useState(false);
@@ -1871,14 +1963,6 @@ export function AttentionInbox({
       if (activeRefId === item.id) {
         setActiveRefId(null);
       }
-      if (
-        onMarkTopicRead &&
-        item.sessionId &&
-        item.sessionUnreadSequence &&
-        item.sessionUnreadSequence > 0
-      ) {
-        onMarkTopicRead(item.hostId, item.sessionId, item.sessionUnreadSequence);
-      }
       onRecordResolved({
         id: `${item.id}:${Date.now()}`,
         hostId: item.hostId,
@@ -1899,7 +1983,7 @@ export function AttentionInbox({
         topicId: item.topicId,
       });
     },
-    [activeRefId, markOptimisticallyDismissed, onMarkTopicRead, onRecordResolved],
+    [activeRefId, markOptimisticallyDismissed, onRecordResolved],
   );
 
   const handleSnoozedItem = useCallback(
@@ -1998,22 +2082,26 @@ export function AttentionInbox({
       itemHost: ReturnType<typeof resolveHost>,
       runIds: readonly string[],
       done: boolean,
+      resultSequences: Record<string, number>,
       acceptLinkedIssues = false,
     ) => {
       if (!runIds.length) return;
       try {
-        await itemHost.api(
+        const result = await itemHost.api<AutomationRunBatchResult>(
           "/tasks/automation-runs/batch",
           {
             ids: [...runIds],
+            resultSequences: Object.keys(resultSequences).length ? resultSequences : undefined,
             done,
             ...(acceptLinkedIssues ? { acceptLinkedIssues: true } : {}),
           } satisfies AutomationRunBatchUpdate,
           "POST",
         );
-      } catch {
-        // Graceful fallback for older remote hosts without the batch endpoint.
-        await Promise.allSettled(
+        if (result.skipped) throw new Error(t("attentionInbox.partialUpdate"));
+      } catch (error) {
+        if (Object.keys(resultSequences).length) throw error;
+        // Older hosts may lack the batch endpoint.
+        await Promise.all(
           runIds.map((id) =>
             itemHost.api(
               `/tasks/automation-runs/${encodeURIComponent(id)}`,
@@ -2024,7 +2112,7 @@ export function AttentionInbox({
         );
       }
     },
-    [],
+    [t],
   );
 
   const invalidateHostAttention = useCallback(
@@ -2055,6 +2143,8 @@ export function AttentionInbox({
         {
           host: ReturnType<typeof resolveHost>;
           autoRunIds: string[];
+          resultSequences: Record<string, number>;
+          issueSequences: Record<string, number>;
           autoLinkedIssueIds: string[];
           triageIssueIds: string[];
           doneIssueIds: string[];
@@ -2073,6 +2163,8 @@ export function AttentionInbox({
           bucket = {
             host: resolveHost(item.hostId, item.nodeId),
             autoRunIds: [],
+            resultSequences: {},
+            issueSequences: {},
             autoLinkedIssueIds: [],
             triageIssueIds: [],
             doneIssueIds: [],
@@ -2082,6 +2174,9 @@ export function AttentionInbox({
         }
         if (item.kind === "automation_run" && item.automationRun) {
           bucket.autoRunIds.push(item.automationRun.id);
+          if (item.automationRun.execution?.resultSequence) {
+            bucket.resultSequences[item.automationRun.id] = item.automationRun.execution.resultSequence;
+          }
           for (const linked of item.linkedIssues ?? []) {
             if (linked.status === "triage" && !linked.archived && !linked.done) {
               if (mode === "accept") {
@@ -2098,6 +2193,9 @@ export function AttentionInbox({
           }
           onUnsnoozeLocal?.(item.id);
         } else if (item.kind === "work_item" && item.issue) {
+          if (item.issue.execution?.resultSequence) {
+            bucket.issueSequences[item.issue.id] = item.issue.execution.resultSequence;
+          }
           bucket.previousIssueStates.push({
             id: item.issue.id,
             status: item.issue.status,
@@ -2112,35 +2210,31 @@ export function AttentionInbox({
       }
 
       try {
-        await Promise.allSettled(
+        await Promise.all(
           [...byHost.values()].map(async (bucket) => {
             if (bucket.autoRunIds.length > 0) {
               await batchSetAutomationRunsDone(
                 bucket.host,
                 bucket.autoRunIds,
                 true,
+                bucket.resultSequences,
                 mode === "accept",
               );
             }
-            if (bucket.triageIssueIds.length > 0) {
-              await bucket.host.api(
+            for (const [ids, action] of [
+              [bucket.triageIssueIds, mode === "accept" ? "accept" : "archive"],
+              [bucket.doneIssueIds, mode === "accept" ? "accept" : "done"],
+            ] as const) {
+              if (!ids.length) continue;
+              const result = await bucket.host.api<IssueBatchResult>(
                 "/tasks/issues/batch",
                 {
-                  ids: bucket.triageIssueIds,
-                  action: mode === "accept" ? "accept" : "archive",
+                  ids, action,
+                  resultSequences: Object.keys(bucket.issueSequences).length ? bucket.issueSequences : undefined,
                 } satisfies IssueBatchUpdate,
                 "POST",
               );
-            }
-            if (bucket.doneIssueIds.length > 0) {
-              await bucket.host.api(
-                "/tasks/issues/batch",
-                {
-                  ids: bucket.doneIssueIds,
-                  action: mode === "accept" ? "accept" : "done",
-                } satisfies IssueBatchUpdate,
-                "POST",
-              );
+              if (result.skipped) throw new Error(t("attentionInbox.partialUpdate"));
             }
             invalidateHostAttention(bucket.host);
           }),
@@ -2156,13 +2250,14 @@ export function AttentionInbox({
 
         const undoBatch = async () => {
           clearOptimisticallyDismissedMany(targetIds);
-          await Promise.allSettled(
+          await Promise.all(
             [...byHost.values()].map(async (bucket) => {
               if (bucket.autoRunIds.length > 0) {
                 await batchSetAutomationRunsDone(
                   bucket.host,
                   bucket.autoRunIds,
                   false,
+                  bucket.resultSequences,
                 );
               }
               if (bucket.autoLinkedIssueIds.length > 0) {
@@ -2212,13 +2307,14 @@ export function AttentionInbox({
             action: {
               label: t("attentionInbox.bulkUndoAction"),
               onClick: () => {
-                void undoBatch();
+                void undoBatch().catch((err) => toast.error(String(err)));
               },
             },
           },
         );
       } catch (err) {
         clearOptimisticallyDismissedMany(targetIds);
+        for (const bucket of byHost.values()) invalidateHostAttention(bucket.host);
         toast.error(err instanceof Error ? err.message : String(err));
       } finally {
         setBatchBusy(false);
@@ -2406,7 +2502,7 @@ export function AttentionInbox({
               : { action: "accept", snoozedUntil: 0 };
           await itemHost.api<Issue>(
             `/tasks/issues/${encodeURIComponent(item.issue.id)}`,
-            patch,
+            { ...patch, resultSequence: item.issue.execution?.resultSequence },
             "PATCH",
           );
           invalidateHostAttention(itemHost);
@@ -2417,29 +2513,14 @@ export function AttentionInbox({
           toast.success(summary);
           handleResolvedItem(item, summary);
         } else if (item.kind === "automation_run" && item.automationRun) {
-          const linkedIds = item.automationRun.workItemIds ?? [];
-          if (linkedIds.length > 0) {
-            await Promise.allSettled(
-              linkedIds.map((id) =>
-                itemHost.api<Issue>(
-                  `/tasks/issues/${encodeURIComponent(id)}`,
-                  { action: "accept" } satisfies IssueUpdate,
-                  "PATCH",
-                ),
-              ),
-            );
-          }
-          await itemHost.api(
-            `/tasks/automation-runs/${encodeURIComponent(item.automationRun.id)}`,
-            { done: true },
-            "PATCH",
-          );
+          const linkedCount = item.linkedIssues?.length ?? 0;
+          await resolveAutomationCard(itemHost, item.automationRun, linkedCount ? "accept" : undefined);
           onUnsnoozeLocal?.(item.id);
           invalidateHostAttention(itemHost);
           const summary =
-            linkedIds.length > 0
+            linkedCount > 0
               ? t("attentionInbox.receiptAutoAcceptedLinked", {
-                  count: linkedIds.length,
+                  count: linkedCount,
                 })
               : t("attentionInbox.receiptMarkedHandled");
           toast.success(summary);
@@ -2529,6 +2610,8 @@ export function AttentionInbox({
           isSnoozed={isSnoozed}
           isReferenced={isRef}
           pendingInlineText={inlineTracked[item.id]?.sentText}
+          inlineDraft={drafts[replyDraftKey(item)] ?? ""}
+          setInlineDraft={(value) => changeDraft(replyDraftKey(item), value)}
           nowMs={nowMs}
           zh={zh}
           locale={i18n.language}
@@ -2540,6 +2623,12 @@ export function AttentionInbox({
           onSnoozeLocal={onSnoozeLocal}
           onUnsnoozeLocal={onUnsnoozeLocal}
           onAskLever={handleAskLever}
+          onReadReport={(text) => {
+            setReader({ title: item.sourceLabel || item.agentName, text });
+            if (item.canControl && item.report && item.automationRun?.execution?.reportState === "unread") {
+              updateReport.mutate({ hostId: item.hostId, report: item.report, keep: false });
+            }
+          }}
           onPeekOrigin={handlePeekOrigin}
           onOpenMemory={handleOpenMemory}
           onOpenWorks={onOpenWorks}
@@ -3321,6 +3410,10 @@ export function AttentionInbox({
     ? resolveHost(memoryModal.hostId)
     : undefined;
   const totalHistoryCount = snoozedItems.length + resolved.length;
+  const orphanDrafts = Object.entries(drafts).filter(([key]) =>
+    !items.some((item) => replyDraftKey(item) === key) &&
+    !snoozedItems.some((item) => replyDraftKey(item) === key),
+  );
 
   return (
     <section
@@ -3367,16 +3460,17 @@ export function AttentionInbox({
         </div>
 
         <div className="attention-inbox-topbar-right">
-          <Button
+          <button
             type="button"
-            size="xs"
-            variant="outline"
-            className="rounded-full"
+            className="master-topbar-ghost-btn"
+            data-active={historyOpen || undefined}
             onClick={() => {
               setOriginTarget(undefined);
               setHistoryTab(
                 snoozedItems.length > 0 || resolved.length === 0
-                  ? "snoozed"
+                  ? legacyMasterChats.length > 0 && snoozedItems.length === 0
+                    ? "chats"
+                    : "snoozed"
                   : "done",
               );
               setHistoryOpen((prev) => !prev);
@@ -3391,25 +3485,137 @@ export function AttentionInbox({
                   })
                 : t("attentionInbox.historyButtonShort")}
             </span>
-          </Button>
+          </button>
+
+          {hasMasterPad &&
+            (usePopoverPad ? (
+              <Popover open={padPopoverOpen} onOpenChange={setPadPopoverOpen}>
+                <PopoverTrigger asChild>
+                  <button
+                    type="button"
+                    className="master-topbar-ghost-btn"
+                    data-active={padPopoverOpen || undefined}
+                  >
+                    <Layers className="size-3.5" />
+                    <span className="tabular-nums">
+                      {t("masterPad.button")}
+                      {padSummary.activeItems.length > 0
+                        ? ` ${padSummary.activeItems.length}`
+                        : ""}
+                    </span>
+                    {padSummary.waitingCount > 0 && (
+                      <span
+                        className="size-1.5 rounded-full bg-(--status-attention)"
+                        aria-hidden="true"
+                      />
+                    )}
+                  </button>
+                </PopoverTrigger>
+                <PopoverContent
+                  align="end"
+                  side="bottom"
+                  sideOffset={8}
+                  className="w-80 max-w-[calc(100vw-24px)] overflow-hidden p-0"
+                >
+                  <MasterTasksPad
+                    host={padSummary.host}
+                    activeItems={padSummary.activeItems}
+                    doneItems={padSummary.doneItems}
+                    waitingCount={padSummary.waitingCount}
+                    embedded={false}
+                    activeSideSessionId={activeSideSessionId}
+                    onOpenSideItem={onOpenMasterSideItem}
+                    onFocusPendingItem={(item) => {
+                      const idx = visibleItems.findIndex(
+                        (candidate) => candidate.id === item.id,
+                      );
+                      if (idx >= 0) {
+                        setDockIndex(idx);
+                        setDeckMode("focused");
+                      }
+                    }}
+                    onClosePopover={() => setPadPopoverOpen(false)}
+                  />
+                </PopoverContent>
+              </Popover>
+            ) : (
+              <button
+                type="button"
+                className="master-topbar-ghost-btn"
+                data-active={padOpen || undefined}
+                aria-pressed={padOpen}
+                onClick={toggleEmbeddedPad}
+              >
+                <Layers className="size-3.5" />
+                <span className="tabular-nums">
+                  {t("masterPad.button")}
+                  {padSummary.activeItems.length > 0
+                    ? ` ${padSummary.activeItems.length}`
+                    : ""}
+                </span>
+                {padSummary.waitingCount > 0 && !padOpen && (
+                  <span
+                    className="size-1.5 rounded-full bg-(--status-attention)"
+                    aria-hidden="true"
+                  />
+                )}
+              </button>
+            ))}
         </div>
       </header>
+      {orphanDrafts.length > 0 && (
+        <div className="max-h-36 overflow-auto border-b px-4 py-2">
+          <p className="text-xs text-muted-foreground">{t("attentionInbox.savedDraft")}</p>
+          {orphanDrafts.map(([key, text]) => (
+            <div key={key} className="mt-1 flex items-center gap-2">
+              <Input readOnly value={text} aria-label={t("attentionInbox.savedDraft")}
+                onFocus={(event) => event.currentTarget.select()} />
+              <Button size="icon" variant="ghost" aria-label={t("common.close")}
+                onClick={() => changeDraft(key, "")}><X className="size-4" /></Button>
+            </div>
+          ))}
+        </div>
+      )}
 
       <div className="master-main-stage">
-        <ComposerDockSlotProvider
-          content={overlayDeck ? null : dockSlotContent}
-          backdrop={overlayDeck ? null : dockBackdrop}
-        >
-          <div
-            className="secretary-native-host"
-            inert={overlayDeck && isExpanded}
-          >
-            {children}
+        <div className="master-stage-body">
+          <div className="master-chat-column">
+            <ComposerDockSlotProvider
+              content={overlayDeck ? null : dockSlotContent}
+              backdrop={overlayDeck ? null : dockBackdrop}
+            >
+              <div
+                className="secretary-native-host"
+                inert={overlayDeck && isExpanded}
+              >
+                {children}
+              </div>
+            </ComposerDockSlotProvider>
+            {(!children || (shortPane && isExpanded)) && (
+              <div className="master-standalone-inbox">{dockSlotContent}</div>
+            )}
           </div>
-        </ComposerDockSlotProvider>
-        {(!children || (shortPane && isExpanded)) && (
-          <div className="master-standalone-inbox">{dockSlotContent}</div>
-        )}
+          {showEmbeddedPad && (
+            <MasterTasksPad
+              host={padSummary.host}
+              activeItems={padSummary.activeItems}
+              doneItems={padSummary.doneItems}
+              waitingCount={padSummary.waitingCount}
+              embedded
+              activeSideSessionId={activeSideSessionId}
+              onOpenSideItem={onOpenMasterSideItem}
+              onFocusPendingItem={(item) => {
+                const idx = visibleItems.findIndex(
+                  (candidate) => candidate.id === item.id,
+                );
+                if (idx >= 0) {
+                  setDockIndex(idx);
+                  setDeckMode("focused");
+                }
+              }}
+            />
+          )}
+        </div>
 
         <AnimatePresence initial={false}>
           {originTarget && (
@@ -3537,7 +3743,11 @@ export function AttentionInbox({
                     className="w-full"
                     value={historyTab}
                     onValueChange={(value) => {
-                      if (value === "snoozed" || value === "done") {
+                      if (
+                        value === "snoozed" ||
+                        value === "done" ||
+                        value === "chats"
+                      ) {
                         setHistoryTab(value);
                       }
                     }}
@@ -3560,11 +3770,52 @@ export function AttentionInbox({
                           : t("attentionInbox.tabDone")}
                       </span>
                     </ToggleGroupItem>
+                    {legacyMasterChats.length > 0 && (
+                      <ToggleGroupItem value="chats" className="flex-1">
+                        <span className="tabular-nums">
+                          {t("masterPad.legacyChatsTab")} (
+                          {legacyMasterChats.length})
+                        </span>
+                      </ToggleGroupItem>
+                    )}
                   </ToggleGroup>
                 </div>
 
                 <div className="master-drawer-body">
-                  {historyTab === "snoozed" ? (
+                  {historyTab === "chats" ? (
+                    legacyMasterChats.length === 0 ? (
+                      <Empty className="py-12">
+                        <EmptyMedia variant="icon">
+                          <MessageSquare />
+                        </EmptyMedia>
+                        <EmptyTitle>
+                          {t("masterPad.legacyChatsEmpty")}
+                        </EmptyTitle>
+                      </Empty>
+                    ) : (
+                      <div className="flex flex-col gap-2">
+                        <p className="px-1 text-xs text-muted-foreground">
+                          {t("masterPad.legacyChatsHint")}
+                        </p>
+                        {legacyMasterChats.map((chat) => (
+                          <button
+                            key={chat.id}
+                            type="button"
+                            className="flex w-full items-center justify-between gap-2 rounded-xl border border-(--surface-border) bg-(--panel-background) px-3 py-2.5 text-left transition-colors hover:bg-control-hover"
+                            onClick={() => {
+                              setHistoryOpen(false);
+                              onOpenLegacyChat?.(chat);
+                            }}
+                          >
+                            <span className="min-w-0 flex-1 truncate text-xs font-medium text-foreground">
+                              {displayChatTitle(chat, t)}
+                            </span>
+                            <ArrowUpRight className="size-3.5 shrink-0 text-muted-foreground" />
+                          </button>
+                        ))}
+                      </div>
+                    )
+                  ) : historyTab === "snoozed" ? (
                     snoozedItems.length === 0 ? (
                       <Empty className="py-12">
                         <EmptyMedia variant="icon">
@@ -3622,9 +3873,11 @@ export function AttentionInbox({
                               </span>
                             )}
                           </div>
-                          <span className="decision-card-time">
-                            {formatWaitDuration(entry.resolvedAtMs, nowMs, zh)}
-                          </span>
+                          {entry.resolvedAtMs !== undefined && (
+                            <span className="decision-card-time">
+                              {formatWaitDuration(entry.resolvedAtMs, nowMs, zh)}
+                            </span>
+                          )}
                         </div>
                         <h3 className="decision-card-title">{entry.title}</h3>
                         {entry.tuning && (
@@ -3641,6 +3894,18 @@ export function AttentionInbox({
                         )}
                         {entry.chatId && (
                           <div className="decision-card-footer">
+                            {entry.report && entry.hostId && (
+                              <Button
+                                size="xs"
+                                variant="ghost"
+                                disabled={updateReport.isPending}
+                                onClick={() => updateReport.mutate({
+                                  hostId: entry.hostId!, report: entry.report!, keep: true,
+                                })}
+                              >
+                                {t("attentionInbox.readLater")}
+                              </Button>
+                            )}
                             <span className="truncate text-xs text-muted-foreground">
                               {entry.topicTitle}
                             </span>
@@ -3674,6 +3939,16 @@ export function AttentionInbox({
         </AnimatePresence>
       </div>
 
+      {reader && (
+        <Dialog open onOpenChange={(open) => { if (!open) setReader(undefined); }}>
+          <DialogContent className="sm:max-w-2xl" aria-describedby={undefined}>
+            <DialogTitle className="pr-8">{reader.title}</DialogTitle>
+            <div className="max-h-[72dvh] overflow-auto">
+              <MessageResponse mode="static" text={reader.text} />
+            </div>
+          </DialogContent>
+        </Dialog>
+      )}
       {memoryModal && memoryModalHost && (
         <HostProvider host={memoryModalHost}>
           <AgentMemoryModal

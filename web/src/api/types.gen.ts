@@ -161,7 +161,19 @@ export interface AutomationSnapshot {
   runs: AutomationRun[];
   eventTypes: AutomationEventType[];
 }
+export interface AutomationFollowUp {
+  key: string;
+  title: string;
+  state: string;
+  revision: string;
+  noticeId: string;
+  evidence: string;
+  reason?: string;
+  resource?: string;
+  checkAt?: number /* int64 */;
+}
 export interface AutomationRun {
+  followUps?: AutomationFollowUp[];
   canPause?: boolean;
   id: string;
   automationId: string;
@@ -202,6 +214,7 @@ export interface AutomationRun {
   execution?: TaskExecution;
 }
 export interface AutomationRunBatchUpdate {
+  resultSequences?: { [key: string]: number /* int64 */};
   ids: string[];
   done: boolean;
   snoozedUntil?: number /* int64 */;
@@ -1206,6 +1219,12 @@ export interface TaskExecution {
    * quiet or was handled. Empty for non-automation executions and old hosts.
    */
   notificationState?: '' | 'quiet' | 'active' | 'handled';
+  /**
+   * ResultSequence and ReportState describe the displayed turn, even if
+   * other messages arrived in this session after it.
+   */
+  resultSequence?: number /* int64 */;
+  reportState?: 'unread' | 'read' | 'kept';
   sessionRead?: boolean;
   sessionCleared?: boolean;
   done: boolean;
@@ -1442,6 +1461,7 @@ export interface TaskDeadlineInput {
   remindOffsets?: number /* int */[]; // nil = use default reminder offsets; non-nil = explicit list
 }
 export interface TaskReminderSettings {
+  keepReadReports?: boolean;
   defaultRemindOffsets: number /* int */[]; // Lead minutes (e.g. [30]); empty = disabled by default
   allDayReminderTime: string; // "HH:MM" local wall time, default "09:00"
 }
@@ -1538,6 +1558,7 @@ export interface IssueCreate {
   deadline?: TaskDeadlineInput;
 }
 export interface IssueUpdate {
+  resultSequence?: number /* int64 */;
   title?: string;
   body?: string;
   localNote?: string;
@@ -1554,6 +1575,7 @@ export interface IssueUpdate {
   queueId?: string;
 }
 export interface IssueBatchUpdate {
+  resultSequences?: { [key: string]: number /* int64 */};
   ids: string[];
   action: 'accept' | 'unaccept' | 'todo' | 'return_to_todo' | 'done' | 'reopen' | 'archive' | 'unarchive' | 'delete' | 'snooze' | 'unsnooze' | 'withdraw' | 'assign' | 'priority';
   snoozedUntil?: number /* int64 */;
@@ -1956,7 +1978,15 @@ export interface Project extends Scope {
   createdAt: string;
   updatedAt: string;
 }
+/**
+ * SubagentModel pins a connection and model, never a permission or workspace.
+ */
+export interface SubagentModel {
+  provider: string;
+  model: string;
+}
 export interface Profile extends Scope {
+  subagentModel?: SubagentModel;
   projectId?: string;
   description?: string;
   instructions: string;
@@ -2066,10 +2096,19 @@ export interface Conversation {
   finishedAt?: string;
   unreadSequence: number /* int64 */;
   readSequence?: number /* int64 */;
+  readAhead?: ReadRange[];
+  keptReports?: ReadRange[];
   clearedSequence?: number /* int64 */;
   clearedAt?: number /* int64 */;
   pinnedAt?: number /* int64 */;
   evidences?: SessionEvidence[];
+}
+/**
+ * ReadRange covers (After, Through] in one session's event sequence.
+ */
+export interface ReadRange {
+  after: number /* int64 */;
+  through: number /* int64 */;
 }
 export interface ReadMark {
   sessionId: string;
@@ -2252,6 +2291,10 @@ export const MCPAuthStatusNone = "none";
 export const MCPAuthStatusAuthenticated = "authenticated";
 export const MCPAuthStatusNeedsAuth = "needs_auth";
 export const MCPAuthStatusExpired = "expired";
+export const MCPToolLoadingAuto = "auto";
+export const MCPToolLoadingDirect = "direct";
+export const MCPToolLoadingOnDemand = "on_demand";
+export const MCPHubServerID = "lever-tools";
 /**
  * MCPServer is a Lever-managed external MCP server definition. Secret values are
  * stored in private 0600 files outside SQLite and are never returned to clients.
@@ -2263,11 +2306,14 @@ export interface MCPServer {
   transport: 'stdio' | 'http' | 'sse';
   enabled: boolean;
   agentScope?: 'all' | 'selected';
+  toolLoading?: 'auto' | 'direct' | 'on_demand' | '';
   authMode?: 'none' | 'headers' | 'oauth' | '';
   authStatus?: 'none' | 'authenticated' | 'needs_auth' | 'expired' | '';
   oauth?: MCPOAuthConfig;
   isolation?: 'shared' | 'workspace' | '';
   disabledTools?: string[];
+  cuaCliPreferred?: boolean;
+  schemaCached?: boolean;
   runtimeStatus?: 'idle' | 'connecting' | 'ready' | 'needs_auth' | 'backoff' | '';
   runtimeError?: string;
   command?: string;
@@ -2293,6 +2339,7 @@ export interface MCPServerInput {
   transport: 'stdio' | 'http' | 'sse';
   enabled: boolean;
   agentScope?: 'all' | 'selected' | '';
+  toolLoading?: 'auto' | 'direct' | 'on_demand' | '';
   authMode?: 'none' | 'headers' | 'oauth' | '';
   oauth?: MCPOAuthConfig;
   isolation?: 'shared' | 'workspace' | '';
@@ -2434,6 +2481,7 @@ export interface ProviderCapabilities {
   multiRoot: boolean;
   directoryContext?: boolean; // Additional paths can be included as context under the runtime's own permissions.
   mcp: boolean;
+  mcpToolSearch?: boolean;
   skills: boolean;
   skillContext?: boolean;
   resume: boolean;
@@ -2536,6 +2584,33 @@ export interface TopicOpening {
   originRunId?: string;
   originSessionId?: string;
   originTopic?: boolean;
+  autoCreated?: boolean;
+}
+/**
+ * ContextReset marks an in-stream context boundary inside a continuous logical session.
+ * Messages before AfterSequence remain visible and searchable in the transcript while
+ * the runtime begins a clean native session from this boundary.
+ */
+export interface ContextReset {
+  id: string;
+  epoch: number /* int */;
+  mode: 'summary' | 'clear';
+  trigger?: 'manual' | 'idle';
+  afterSequence: number /* int64 */;
+  afterRunId?: string;
+  summary?: string;
+  bullets?: string[];
+  previousNativeId?: string;
+  previousContext?: ContextUsage;
+  createdAt: string;
+}
+export interface ContextResetInput {
+  mode?: 'summary' | 'clear';
+  expectEpoch?: number /* int */;
+}
+export interface ContextResetResult {
+  session: Session;
+  reset: ContextReset;
 }
 /**
  * SessionEvidence stores a lightweight pinned verification status, preview link, or artifact on a Session.
@@ -2564,6 +2639,7 @@ export interface SessionEvidenceInput {
   source?: string;
 }
 export interface Session extends Scope {
+  subagent?: boolean;
   runtime?: SessionRuntime;
   projectId?: string;
   workingCopyId?: string;
@@ -2587,6 +2663,7 @@ export interface Session extends Scope {
   handoffFrom?: SessionHandoff;
   comparison?: ComparisonOrigin;
   evidences?: SessionEvidence[];
+  contextResets?: ContextReset[];
   queuePaused?: boolean;
   createdAt: string;
 }
@@ -2634,6 +2711,7 @@ export const ToolActionRead = "read";
 export const ToolActionSearch = "search";
 export type ToolAction = typeof ToolActionCommand | typeof ToolActionEdit | typeof ToolActionImage | typeof ToolActionList | typeof ToolActionRead | typeof ToolActionSearch;
 export interface SubagentActivity {
+  model?: string;
   prompt?: string;
   progress?: string;
   startedAt: string;
@@ -2696,6 +2774,7 @@ export interface Run {
   task?: RunTask;
   taskCompletionRequested?: boolean; // Explicit delivery requested by this execution.
   sequence: number /* int64 */; // Position in the conversation timeline.
+  previousUnreadSequence?: number /* int64 */;
   unreadSequence?: number /* int64 */; // Event sequence when this turn last surfaced an unread result or pending request.
   input: string;
   channelPrompt?: string; // Additional instructions captured when a personal channel accepts this turn.
@@ -2854,6 +2933,7 @@ export interface Question {
   actionLabel?: string;
   options: QuestionOption[];
   multiple: boolean;
+  allowAttachments?: boolean;
   allowCustom?: boolean;
   required?: boolean;
   initialAnswer?: string;
@@ -2871,6 +2951,8 @@ export interface RequestClarification {
   answeredAt?: string;
 }
 export interface Request {
+  unreadSequence?: number /* int64 */;
+  previousUnreadSequence?: number /* int64 */;
   nodeId?: string;
   answeredByUserId?: string;
   id: string;
@@ -2898,11 +2980,17 @@ export interface RequestOption {
   allow: boolean;
 }
 export interface Answer {
+  attachmentIds?: { [key: string]: string[]};
   allow: boolean;
   answers: { [key: string]: string[]};
   optionId?: string;
 }
+export interface ResultReceipt {
+  runId: string;
+  sequence: number /* int64 */;
+}
 export interface SendInput {
+  readResult?: ResultReceipt;
   sharedScope?: SharedScope;
   workingCopyId?: string;
   commandId: string;
@@ -3175,6 +3263,7 @@ export interface Overview {
   platform: string;
 }
 export interface Event {
+  readAheadChanged?: boolean;
   progress?: TextProgress;
   readSequence?: number /* int64 */;
   clearedSequence?: number /* int64 */;
@@ -3270,6 +3359,7 @@ export interface DelegationTarget extends RunLocation {
   title: string;
 }
 export interface DelegatedRun extends DelegationTarget {
+  subagent?: boolean;
   delegationId?: string;
   parentSessionId?: string;
   remoteRowId?: string;
@@ -3284,6 +3374,7 @@ export interface DelegatedRun extends DelegationTarget {
   remoteRequests?: Request[];
 }
 export interface DelegationReceipt {
+  subagentModel?: string;
   delegationId: string;
   hubId?: string;
   spaceId?: string;
@@ -3419,6 +3510,7 @@ export interface NotificationActionReceipt {
   muted?: boolean;
 }
 export interface ScriptNotification {
+  previousNoticeId?: string;
   id: string;
   title: string;
   body?: string;

@@ -96,7 +96,7 @@
   cursor: default;
 }
 
-/* ── Single-Column Master Stage ── */
+/* ── Single-Column Master Stage + V2 Adaptive Tasks Column ── */
 .master-main-stage {
   position: relative;
   flex: 1;
@@ -105,6 +105,264 @@
   display: flex;
   flex-direction: column;
   overflow: hidden;
+}
+
+.master-stage-body {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+}
+
+.master-chat-column {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.master-topbar-ghost-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 7px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted-foreground);
+  background: transparent;
+  white-space: nowrap;
+  transition:
+    background-color 130ms ease,
+    color 130ms ease;
+}
+.master-topbar-ghost-btn:hover {
+  background: var(--control-hover);
+  color: var(--foreground);
+}
+.master-topbar-ghost-btn[data-active="true"] {
+  background: var(--control-selected);
+  color: var(--foreground);
+}
+.master-topbar-ghost-btn:focus-visible {
+  outline: none;
+  box-shadow: none;
+  background: var(--control-focus);
+  color: var(--foreground);
+}
+
+/* ── V2 Adaptive Tasks Pad (Embedded Right Column & Floating Popover) ── */
+.master-tasks-pad {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--background);
+}
+.dark .agents-frame .master-tasks-pad.is-embedded {
+  background: #0e0e0e;
+}
+.master-tasks-pad.is-embedded {
+  width: 268px;
+  flex: none;
+  border-inline-start: 1px solid var(--surface-border);
+}
+.master-tasks-pad.is-popover {
+  max-height: min(460px, 72dvh);
+}
+
+.master-tasks-pad-head {
+  height: 40px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 12px 0 15px;
+}
+.master-tasks-pad-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted-foreground);
+  letter-spacing: 0.01em;
+}
+
+.master-tasks-pad-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 2px 10px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.master-tasks-pad-empty {
+  padding: 28px 12px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--muted-foreground);
+  line-height: 1.5;
+}
+.master-tasks-pad-empty:has(+ .master-pad-done-toggle) {
+  padding: 6px 10px 4px;
+  text-align: left;
+}
+
+.master-pad-row {
+  position: relative;
+  width: 100%;
+  padding: 9px 10px;
+  border-radius: 9px;
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+.master-pad-row:hover {
+  background: var(--control-hover);
+}
+.master-pad-row.is-selected {
+  background: var(--control-selected);
+}
+.master-pad-row:focus-visible {
+  outline: none;
+  box-shadow: none;
+  background: var(--control-focus);
+}
+.master-pad-row.is-waiting::before {
+  content: "";
+  position: absolute;
+  inset-inline-start: 0;
+  top: 9px;
+  bottom: 9px;
+  width: 2.5px;
+  border-radius: 999px;
+  background: var(--status-attention);
+}
+.master-pad-row.is-done {
+  opacity: 0.68;
+}
+.master-pad-row.is-done:hover {
+  opacity: 1;
+}
+
+.master-pad-row-icon {
+  margin-top: 1px;
+  width: 20px;
+  height: 20px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.master-pad-row-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.master-pad-row-title {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--foreground);
+  line-height: 1.38;
+  letter-spacing: -0.008em;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+.master-pad-row-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--muted-foreground);
+}
+.master-pad-row-actions {
+  margin-top: 6px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.master-pad-btn-primary {
+  height: 23px;
+  padding: 0 9px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  font-weight: 500;
+  background: var(--primary);
+  color: var(--primary-foreground);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: opacity 120ms ease;
+}
+.master-pad-btn-primary:hover {
+  opacity: 0.86;
+}
+.master-pad-btn-primary:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.master-pad-btn-ghost {
+  height: 23px;
+  padding: 0 8px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--muted-foreground);
+  border: 1px solid var(--surface-border);
+  background: var(--background);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition:
+    background-color 120ms ease,
+    color 120ms ease;
+}
+.master-pad-btn-ghost:hover {
+  background: var(--control-hover);
+  color: var(--foreground);
+}
+
+.master-pad-done-toggle {
+  margin-top: 10px;
+  padding: 8px 10px 4px;
+  border-top: 1px solid var(--surface-border);
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--muted-foreground);
+  transition: color 120ms ease;
+}
+.master-pad-done-toggle:hover {
+  color: var(--foreground);
+}
+
+.master-tasks-pad-foot {
+  flex: none;
+  padding: 8px 14px;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--muted-foreground);
+  background: var(--sidebar);
+  border-top: 1px solid var(--surface-border);
 }
 
 .master-standalone-inbox {

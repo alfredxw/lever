@@ -16,9 +16,14 @@ import {
   getAccountAvatarColor,
   isPrivateRelayEmail,
   isReauthRequiredError,
+  isWebCloudPlatform,
+  pendingCloudEndorsementDevices,
+  splitSafetyCode,
+  summarizePendingDeviceNames,
   type CloudDeviceView,
   type CloudStatus,
 } from "../src/features/cloud/cloudStatusModel.ts";
+import { deviceSafetyCode } from "../src/cloud/crypto.ts";
 
 function baseCloud(overrides: Partial<CloudStatus> = {}): CloudStatus {
   return {
@@ -196,6 +201,86 @@ test("formatSessionLabel produces readable device and user-agent labels", () => 
     }),
     "Chrome · macOS",
   );
+});
+
+test("deviceSafetyCode matches cross-language Go/Swift SHA-256 test vector", async () => {
+  const pub = new Uint8Array(32);
+  for (let i = 0; i < 32; i++) pub[i] = i;
+  const pubB64 = Buffer.from(pub).toString("base64");
+  assert.equal(await deviceSafetyCode("dev-vector-1", pub), "B114 · 35E0");
+  assert.equal(await deviceSafetyCode("dev-vector-1", pubB64), "B114 · 35E0");
+  assert.equal(await deviceSafetyCode("", pub), "");
+  assert.equal(await deviceSafetyCode("dev-vector-1", pub.subarray(0, 16)), "");
+  assert.deepEqual(splitSafetyCode("B114 · 35E0"), ["B114", "35E0"]);
+  assert.equal(splitSafetyCode("bad"), null);
+});
+
+test("pendingCloudEndorsementDevices enforces endorsed host invariant and sorts newest first", () => {
+  const devices: CloudDeviceView[] = [
+    {
+      id: "self",
+      name: "MacBook Pro",
+      platform: "darwin",
+      role: "workstation",
+      isRoot: true,
+      online: true,
+      verifiedEndorsed: true,
+      current: true,
+    },
+    {
+      id: "old-pending",
+      name: "Chrome · macOS",
+      platform: "web",
+      role: "controller",
+      createdAt: "2026-12-18T10:20:00Z",
+      isRoot: false,
+      online: false,
+      verifiedEndorsed: false,
+      current: false,
+    },
+    {
+      id: "new-pending",
+      name: "iPhone 16 Pro",
+      platform: "ios",
+      role: "controller",
+      createdAt: "2026-12-18T10:24:00Z",
+      isRoot: false,
+      online: false,
+      verifiedEndorsed: false,
+      current: false,
+    },
+    {
+      id: "revoked-pending",
+      name: "Revoked Safari",
+      platform: "web_ephemeral",
+      role: "controller",
+      revokedAt: "2026-12-18T10:25:00Z",
+      isRoot: false,
+      online: false,
+      verifiedEndorsed: false,
+      current: false,
+    },
+  ];
+
+  // Unendorsed or signed-out clients must never receive endorsement prompts.
+  assert.deepEqual(
+    pendingCloudEndorsementDevices(baseCloud({ signedIn: false, devices })),
+    [],
+  );
+  assert.deepEqual(
+    pendingCloudEndorsementDevices(baseCloud({ endorsed: false, devices })),
+    [],
+  );
+
+  const pending = pendingCloudEndorsementDevices(baseCloud({ devices }));
+  assert.deepEqual(
+    pending.map((d) => d.id),
+    ["new-pending", "old-pending"],
+  );
+  assert.equal(isWebCloudPlatform("web"), true);
+  assert.equal(isWebCloudPlatform("web_ephemeral"), true);
+  assert.equal(isWebCloudPlatform("ios"), false);
+  assert.equal(summarizePendingDeviceNames(pending, "、"), "iPhone 16 Pro、Chrome");
 });
 
 test("isReauthRequiredError detects both structured code and proxied message", () => {

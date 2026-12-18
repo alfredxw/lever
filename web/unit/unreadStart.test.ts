@@ -58,3 +58,15 @@ test("pickFirstUnreadRun falls back to the latest finished or waiting run for le
     matched: false,
   });
 });
+
+test("skip a separately acknowledged card even when the older unread page is missing", () => {
+  const acknowledged = { id: "report", status: "completed", unreadSequence: 20 };
+  const newer = { id: "next", status: "completed", unreadSequence: 30 };
+  const readAhead = [{ after: 10, through: 20 }];
+  assert.deepEqual(pickFirstUnreadRun([acknowledged, newer], 5, readAhead), {
+    run: newer, matched: true,
+  });
+  assert.deepEqual(pickFirstUnreadRun([acknowledged], 5, readAhead), {
+    run: undefined, matched: false,
+  });
+});

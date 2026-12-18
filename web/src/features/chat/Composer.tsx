@@ -49,6 +49,7 @@ import type {
   Attachment,
   Comparison,
   ComparisonInput,
+  ContextResetResult,
   Overview,
   Profile,
   Run,
@@ -958,6 +959,7 @@ export const Composer = memo(function Composer({
             files: [],
             quote: null,
             side: undefined,
+            topic: defaultToMain ? false : draft.topic,
             workingCopyId: undefined,
             comparisonAgents: undefined,
             comparisonSelection: undefined,
@@ -1262,6 +1264,68 @@ export const Composer = memo(function Composer({
       !draft.files.length &&
       !draft.quote,
   );
+  const resetContext = useMutation({
+    mutationFn: (mode: "summary" | "clear") => {
+      if (!session) {
+        return Promise.reject(new Error("Missing session"));
+      }
+      return host.api<ContextResetResult>(
+        `/sessions/${session.id}/context-reset`,
+        {
+          mode,
+          expectEpoch: session.contextResets?.length ?? 0,
+        },
+        "POST",
+      );
+    },
+    onSuccess: (_result, mode) => {
+      void queryClient.invalidateQueries({ queryKey: ["chat", chatId] });
+      if (session) {
+        void queryClient.invalidateQueries({
+          queryKey: ["session", session.id],
+        });
+      }
+      void queryClient.invalidateQueries({ queryKey: ["overview"] });
+      toast.success(
+        t(
+          mode === "clear"
+            ? "context.resetDoneClear"
+            : "context.resetDoneSummary",
+        ),
+      );
+    },
+    onError: (err: Error) => toast.error(err.message),
+  });
+  const canResetContext = Boolean(
+    !topicMode &&
+      !editingSent &&
+      !archived &&
+      !draftAgentId &&
+      session &&
+      session.kind === "main" &&
+      (hasHistory || Boolean(sessionRuntime?.context)),
+  );
+  const supportsNativeCompact = Boolean(
+    sessionRuntime?.commands?.some((cmd) => cmd.name === "compact") ||
+      runtime?.type === "claude" ||
+      runtime?.type === "codex" ||
+      runtime?.type === "pi",
+  );
+  const bareContextResetCommand: "summary" | "clear" | null = (() => {
+    if (
+      !canResetContext ||
+      draft.files.length > 0 ||
+      draft.quote ||
+      prompt.references.length > 0 ||
+      draft.comparisonAgents
+    ) {
+      return null;
+    }
+    const trimmed = prompt.text.trim().toLowerCase();
+    if (trimmed === "/new") return "summary";
+    if (trimmed === "/clear") return "clear";
+    return null;
+  })();
   const hasContent =
     !effectivePromptEmpty || draft.files.length > 0 || !!draft.quote;
   const canResume = Boolean(
@@ -1382,6 +1446,22 @@ export const Composer = memo(function Composer({
     (!editingSent || !activeRun) &&
     (!running || activeRun?.status !== "unknown" || !!draft.editing);
   function submit(alternate = false) {
+    if (
+      bareContextResetCommand &&
+      !sending &&
+      !uploading &&
+      !resetContext.isPending
+    ) {
+      if (running || queuedRuns.length > 0) {
+        toast.info(t("context.resetBusy"));
+        return;
+      }
+      const mode = bareContextResetCommand;
+      setDraft((d) => ({ ...d, content: textPrompt("") }));
+      resetContext.mutate(mode);
+      textbox.current?.focus();
+      return;
+    }
     if (bareSideCommand && !sending && !uploading) {
       setDraft((d) => ({
         ...d,
@@ -1794,6 +1874,12 @@ export const Composer = memo(function Composer({
           comparisonAgents: undefined,
           comparisonModels: undefined,
         }));
+      }
+    } else if (command === "new" || command === "clear") {
+      if (running || queuedRuns.length > 0 || sending) {
+        toast.info(t("context.resetBusy"));
+      } else if (canResetContext && !resetContext.isPending) {
+        resetContext.mutate(command === "new" ? "summary" : "clear");
       }
     } else if (command === "compare") {
       if (comparisonAgents) {
@@ -2435,6 +2521,7 @@ export const Composer = memo(function Composer({
           waitingForRuns={afterRunIds !== undefined}
           canStartSide={canStartSide}
           sideActive={sideMode}
+          canResetContext={canResetContext}
           collaboratorIds={collaboratorIds}
           remoteCollaborators={remoteCollaborators}
           onCommand={chooseCommand}
@@ -2678,14 +2765,26 @@ export const Composer = memo(function Composer({
               <div className="composer-submit">
                 {!comparisonAgents && (
                   <>
-                    {appPreferences.showContextUsage &&
+                    {(appPreferences.showContextUsage ||
+                      (defaultToMain && canResetContext)) &&
                       !topicMode &&
                       !editingSent &&
                       !archived &&
                       !draftAgentId &&
                       session &&
-                      sessionRuntime?.context && (
-                        <ContextMeter context={sessionRuntime.context} />
+                      (sessionRuntime?.context || canResetContext) && (
+                        <ContextMeter
+                          context={sessionRuntime?.context}
+                          canReset={canResetContext}
+                          busy={running || queuedRuns.length > 0 || sending}
+                          resetting={resetContext.isPending}
+                          onResetContext={(mode) => resetContext.mutate(mode)}
+                          onCompactContext={
+                            supportsNativeCompact
+                              ? () => dispatchQuickActionSend("/compact")
+                              : undefined
+                          }
+                        />
                       )}
                     <PermissionMenu
                       providerType={runtime?.type}

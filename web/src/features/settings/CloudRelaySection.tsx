@@ -1,3 +1,4 @@
+import { RelayQuickSetup } from "./RelayQuickSetup";
 import { useEffect, useState } from "react";
 import {
   keepPreviousData,
@@ -1205,7 +1206,9 @@ export function CloudAddDevicePanel({
 
 export function StandaloneRelayBlock({
   controller,
+  sshHosts,
 }: {
+  sshHosts: string[];
   controller: CloudRelayController;
 }) {
   const {
@@ -1230,8 +1233,8 @@ export function StandaloneRelayBlock({
 
   return (
     <div className="flex flex-col gap-3">
-      <div className="flex items-center justify-between gap-3">
-        <div className="min-w-0">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0 flex-1 basis-52">
           <div className="flex flex-wrap items-center gap-2 text-[13px] font-medium">
             <span>独立盲中继（自部署 lever-relay）</span>
             {relay?.enabled && (
@@ -1256,20 +1259,25 @@ export function StandaloneRelayBlock({
           >
             {relay?.error
               ? `连接异常：${relay.error}`
-              : "无需账号或数据库，仅部署单个无状态 lever-relay 二进制即可跨网端到端加密转发。"}
+              : relay?.enabled
+                ? relay.endpoint
+                : "通过 SSH 快速部署，或打开开关手动填写已有中继。"}
           </p>
         </div>
-        <Switch
-          checked={isOpen}
-          onCheckedChange={(checked) => {
-            if (!checked && relay?.enabled) {
-              relayDisconnectMutation.mutate();
-            } else {
-              setRelayExpanded(checked);
-            }
-          }}
-          aria-label="启用自部署盲中继"
-        />
+        <div className="flex shrink-0 items-center gap-2">
+          <RelayQuickSetup controller={controller} hosts={sshHosts} />
+          <Switch
+            checked={isOpen}
+            onCheckedChange={(checked) => {
+              if (!checked && relay?.enabled) {
+                relayDisconnectMutation.mutate();
+              } else {
+                setRelayExpanded(checked);
+              }
+            }}
+            aria-label="启用自部署盲中继"
+          />
+        </div>
       </div>
 
       {isOpen && (

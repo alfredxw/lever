@@ -77,6 +77,7 @@ export function useLiveSessionTurnContext(
       sessionId ?? "",
       preferredRunId ?? baseRunId ?? "",
       exactRunId ? "run" : "session",
+      item.automationRun?.execution?.resultSequence,
     ],
     queryFn: async ({ signal }) => {
       if (exactRunId) {
@@ -243,11 +244,13 @@ function formatJsonPreview(raw: string): string {
 
 function ExpandableMarkdown({
   text,
+  onReadReport,
   clampThreshold = 720,
   maxLines = 12,
   surface = "default",
 }: {
   text: string;
+  onReadReport?: (text: string) => void;
   clampThreshold?: number;
   maxLines?: number;
   surface?: "default" | "live";
@@ -272,7 +275,12 @@ function ExpandableMarkdown({
       >
         <MessageResponse mode="static" text={clean} />
       </div>
-      {needsClamp && (
+      {onReadReport ? (
+        <button type="button" className="decision-expand-btn" onClick={() => onReadReport(clean)}>
+          <ChevronRight className="size-3" />
+          <span>{t("attentionInbox.fullReport")}</span>
+        </button>
+      ) : needsClamp && (
         <button
           type="button"
           className="decision-expand-btn"
@@ -465,12 +473,14 @@ export function AutomationDecisionContext({
   liveState,
   locale,
   onOpenWorks,
+  onReadReport,
   onAllNotificationsActed,
 }: {
   item: AttentionItem;
   liveState: LiveSessionTurnState;
   locale: string;
   onOpenWorks?: (issueId: string, hostId?: string) => void;
+  onReadReport?: (text: string) => void;
   onAllNotificationsActed?: (summary: string) => void;
 }) {
   const { t } = useTranslation();
@@ -620,7 +630,7 @@ export function AutomationDecisionContext({
           )}
           {live.latestReply && (
             <div className="decision-sync-live-md">
-              <ExpandableMarkdown text={live.latestReply} surface="live" />
+              <ExpandableMarkdown text={live.latestReply} surface="live" onReadReport={onReadReport} />
             </div>
           )}
           {live.notifications.length > 0 && (
@@ -665,7 +675,7 @@ export function AutomationDecisionContext({
               </div>
               <div className="decision-live-surface-body">
                 {live.latestReply && (
-                  <ExpandableMarkdown text={live.latestReply} surface="live" />
+                  <ExpandableMarkdown text={live.latestReply} surface="live" onReadReport={onReadReport} />
                 )}
                 {live.notifications.length > 0 && (
                   <RunNotifications

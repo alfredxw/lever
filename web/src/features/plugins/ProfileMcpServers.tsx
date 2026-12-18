@@ -14,6 +14,7 @@ import {
 import { Switch } from "@/components/ui/switch";
 import {
   CUA_DRIVER_MCP_ID,
+  effectiveMcpServerStats,
   formatTokenCount,
   isBrowserCapabilityMcpId,
   isRemoteMcpTransport,
@@ -21,6 +22,7 @@ import {
   mcpEndpointSummary,
   mcpFallbackDescriptionKey,
   mcpTransportBadge,
+  planAgentMcpFootprint,
 } from "./mcpPresets";
 import { mcpServersQuery } from "./mcpQuery";
 
@@ -71,19 +73,15 @@ export function ProfileMcpServers({
     [servers],
   );
 
-  const estimatedTotalTokens = useMemo(() => {
-    let total = 0;
-    for (const srv of servers) {
-      if (
-        srv.enabled &&
-        (srv.agentScope === "all" || selectedSet.has(srv.id)) &&
-        srv.probe?.ok
-      ) {
-        total += srv.probe.estimatedTokens;
-      }
-    }
-    return total;
-  }, [servers, selectedSet]);
+  const footprint = useMemo(
+    () =>
+      planAgentMcpFootprint(servers, selectedSet, {
+        skills: provider?.capabilities.skills,
+        nativeToolSearch: Boolean(provider?.capabilities?.mcpToolSearch),
+      }),
+    [servers, selectedSet, provider?.capabilities],
+  );
+  const estimatedTotalTokens = footprint.initialTokens;
 
   const hintKey = runtimeHintKey(provider);
 
@@ -94,6 +92,15 @@ export function ProfileMcpServers({
         : [...selectedIds, serverId]
       : selectedIds.filter((item) => item !== serverId);
     onChange(next);
+  }
+
+  function loadingBadge(srv: MCPServer) {
+    if (srv.cuaCliPreferred && provider?.capabilities.skills) {
+      return t("mcp.toolLoading.cliPreferred");
+    }
+    return footprint.deferredIds.has(srv.id)
+      ? t("mcp.toolLoading.badgeOnDemand")
+      : "";
   }
 
   function serverIcon(srv: MCPServer) {
@@ -129,6 +136,8 @@ export function ProfileMcpServers({
       const checked = isAllScope
         ? srv.enabled && mcpSupported
         : selectedSet.has(srv.id);
+      const stats = effectiveMcpServerStats(srv);
+      const loading = checked && loadingBadge(srv);
       const sub = serverSubline(srv);
       return (
         <div key={srv.id} className="profile-mcp-row">
@@ -153,6 +162,14 @@ export function ProfileMcpServers({
                     {t("mcp.profile.allAgentsBadge")}
                   </Badge>
                 )}
+                {loading && (
+                  <Badge
+                    variant="outline"
+                    className="h-[18px] px-1.5 text-[10px] text-muted-foreground"
+                  >
+                    {loading}
+                  </Badge>
+                )}
                 {!srv.enabled && (
                   <Badge
                     variant="outline"
@@ -174,11 +191,11 @@ export function ProfileMcpServers({
             </div>
           </div>
           <div className="flex shrink-0 items-center gap-3">
-            {srv.probe?.ok && (
+            {stats.known && (
               <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
                 {t("mcp.toolCountTokens", {
-                  count: srv.probe.toolCount,
-                  tokens: formatTokenCount(srv.probe.estimatedTokens),
+                  count: stats.enabledTools,
+                  tokens: formatTokenCount(stats.effectiveTokens),
                 })}
               </span>
             )}
@@ -221,11 +238,16 @@ export function ProfileMcpServers({
               {t("profile.mcpSheetSub")}
             </span>
           </div>
-          {estimatedTotalTokens > 0 && (
+          {footprint.rawTokens > 0 && (
             <span className="font-mono text-[11.5px] text-muted-foreground tabular-nums">
-              {t("profile.mcpTokensEstimate", {
-                tokens: formatTokenCount(estimatedTotalTokens),
-              })}
+              {footprint.savedTokens > 0
+                ? t("mcp.profile.totalTokensFolded", {
+                    initial: formatTokenCount(footprint.initialTokens),
+                    saved: formatTokenCount(footprint.savedTokens),
+                  })
+                : t("profile.mcpTokensEstimate", {
+                    tokens: formatTokenCount(estimatedTotalTokens),
+                  })}
             </span>
           )}
         </div>
@@ -271,6 +293,8 @@ export function ProfileMcpServers({
     const checked = isAllScope
       ? srv.enabled && mcpSupported
       : selectedSet.has(srv.id);
+    const stats = effectiveMcpServerStats(srv);
+    const loading = checked && loadingBadge(srv);
     const sub = serverSubline(srv);
     return (
       <div
@@ -297,6 +321,14 @@ export function ProfileMcpServers({
                   {t("mcp.profile.allAgentsBadge")}
                 </Badge>
               )}
+              {loading && (
+                <Badge
+                  variant="outline"
+                  className="text-[10px] text-muted-foreground"
+                >
+                  {loading}
+                </Badge>
+              )}
               {!srv.enabled && (
                 <Badge
                   variant="outline"
@@ -305,11 +337,11 @@ export function ProfileMcpServers({
                   {t("mcp.profile.globallyOff")}
                 </Badge>
               )}
-              {srv.probe?.ok && (
+              {stats.known && (
                 <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
                   {t("mcp.toolCountTokens", {
-                    count: srv.probe.toolCount,
-                    tokens: formatTokenCount(srv.probe.estimatedTokens),
+                    count: stats.enabledTools,
+                    tokens: formatTokenCount(stats.effectiveTokens),
                   })}
                 </span>
               )}
@@ -349,12 +381,17 @@ export function ProfileMcpServers({
     <Card className="profile-card profile-wide">
       <CardHeader>
         <CardTitle>{t("mcp.profile.title")}</CardTitle>
-        {estimatedTotalTokens > 0 && (
+        {footprint.rawTokens > 0 && (
           <CardAction>
             <span className="font-mono text-xs text-muted-foreground tabular-nums">
-              {t("mcp.profile.totalTokens", {
-                tokens: formatTokenCount(estimatedTotalTokens),
-              })}
+              {footprint.savedTokens > 0
+                ? t("mcp.profile.totalTokensFolded", {
+                    initial: formatTokenCount(footprint.initialTokens),
+                    saved: formatTokenCount(footprint.savedTokens),
+                  })
+                : t("mcp.profile.totalTokens", {
+                    tokens: formatTokenCount(estimatedTotalTokens),
+                  })}
             </span>
           </CardAction>
         )}

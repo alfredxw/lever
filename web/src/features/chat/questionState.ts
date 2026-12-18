@@ -52,6 +52,7 @@ export type QuestionRequestLike = {
   answer?: {
     allow?: boolean;
     answers?: Record<string, string[]>;
+    attachmentIds?: Record<string, string[]>;
   };
 };
 
@@ -67,6 +68,7 @@ export type ResolvedQuestionItem = {
   selectedOptionIds: string[];
   selectedOptionLabels: string[];
   customValues: string[];
+  attachmentCount?: number;
   usedRecommendationFallback: boolean;
   maskedSecret: boolean;
   skipped: boolean;
@@ -126,6 +128,8 @@ export function resolveQuestionSummary(
         };
       }
 
+      const attachmentCount =
+        answeredMap && request.answer?.attachmentIds?.[question.id]?.length;
       const optionById = new Map<string, QuestionLikeOption>();
       for (const option of question.options ?? []) {
         optionById.set(option.id, option);
@@ -160,7 +164,8 @@ export function resolveQuestionSummary(
         customValues,
         usedRecommendationFallback,
         maskedSecret: false,
-        skipped: rawValues.length === 0,
+        ...(attachmentCount ? { attachmentCount } : {}),
+        skipped: rawValues.length === 0 && !attachmentCount,
       };
     },
   );
@@ -200,6 +205,7 @@ export function groupResolvedQuestionsByRun(
 }
 
 export type QuestionDraftAnswer = {
+  files?: File[];
   selectedOptionIds?: string[];
   customAnswer?: string;
   touched?: boolean;
@@ -303,8 +309,13 @@ export function resolveQuestionAnswer(
     }
   }
 
+  const attached =
+    question.allowAttachments &&
+    !question.secret &&
+    allowsCustomAnswer(question) &&
+    draft?.files?.length;
   if (question.options.length === 0) {
-    return isQuestionRequired(question) ? null : [];
+    return isQuestionRequired(question) && !attached ? null : [];
   }
 
   const selected = normalizeSelectedOptionIds(
@@ -314,7 +325,7 @@ export function resolveQuestionAnswer(
   if (selected.length > 0) {
     return selected;
   }
-  if (question.multiple && !isQuestionRequired(question)) {
+  if (attached || (question.multiple && !isQuestionRequired(question))) {
     return [];
   }
   return null;
@@ -337,12 +348,14 @@ export function toggleQuestionOption(
       ? current.filter((id) => id !== optionId)
       : [...current, optionId];
     return {
+      ...(draft?.files ? { files: draft.files } : {}),
       touched: true,
       customAnswer: "",
       ...(next.length > 0 ? { selectedOptionIds: next } : {}),
     };
   }
   return {
+    ...(draft?.files ? { files: draft.files } : {}),
     touched: true,
     customAnswer: "",
     selectedOptionIds: [optionId],
@@ -363,6 +376,7 @@ export function setQuestionCustomAnswer(
     ? normalizeSelectedOptionIds(question, draft?.selectedOptionIds)
     : [];
   return {
+    ...(draft?.files ? { files: draft.files } : {}),
     touched: true,
     customAnswer: value,
     ...(selected.length > 0 ? { selectedOptionIds: selected } : {}),
@@ -410,7 +424,10 @@ export function deriveQuestionProgress(
     : false;
   const selectedOptionIds =
     activeQuestion && !usingCustomAnswer
-      ? normalizeSelectedOptionIds(activeQuestion, activeDraft?.selectedOptionIds)
+      ? normalizeSelectedOptionIds(
+          activeQuestion,
+          activeDraft?.selectedOptionIds,
+        )
       : [];
   const resolvedAnswer = activeQuestion
     ? resolveQuestionAnswer(activeQuestion, activeDraft)

@@ -49,16 +49,19 @@ import { Textarea } from "@/components/ui/textarea";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { AgentAvatar } from "@/features/agents/AgentAvatar";
 import {
+  effectiveMcpToolLoading,
   formatCommandLine,
   formatTokenCount,
   isRemoteMcpTransport,
   looksLikeSecretKey,
+  MCP_HUB_SERVER_ID,
   mcpTransportBadge,
   parseCommandLine,
   parseKeyValueLines,
   parseMcpServersJson,
   sanitizeMcpId,
   suggestUniqueMcpId,
+  type EffectiveMcpToolLoading,
   type ParsedMcpEntry,
 } from "./mcpPresets";
 import {
@@ -242,6 +245,8 @@ export function McpServerDialog({
   const [transport, setTransport] = useState<"stdio" | "http" | "sse">("http");
   const [commandLine, setCommandLine] = useState("");
   const [isolation, setIsolation] = useState<"shared" | "workspace">("shared");
+  const [toolLoading, setToolLoading] =
+    useState<EffectiveMcpToolLoading>("auto");
   const [url, setUrl] = useState("");
   const [authMode, setAuthMode] = useState<"none" | "headers" | "oauth">("none");
   const [showOAuthAdvanced, setShowOAuthAdvanced] = useState(false);
@@ -326,6 +331,7 @@ export function McpServerDialog({
       setTransport(editing.transport);
       setCommandLine(formatCommandLine(editing.command, editing.args));
       setIsolation(editing.isolation === "workspace" ? "workspace" : "shared");
+      setToolLoading(effectiveMcpToolLoading(editing));
       setUrl(editing.url ?? "");
       const initialAuth =
         editing.authMode === "oauth" || editing.authMode === "headers"
@@ -371,6 +377,7 @@ export function McpServerDialog({
       setTransport("http");
       setCommandLine("");
       setIsolation("shared");
+      setToolLoading("auto");
       setUrl("");
       setAuthMode("none");
       setShowOAuthAdvanced(false);
@@ -431,9 +438,13 @@ export function McpServerDialog({
         setValidationError(t("mcp.error.nameRequired"));
         return null;
       }
-      if (!id || id === "lever") {
+      if (!id || id === "lever" || id === MCP_HUB_SERVER_ID) {
         setValidationError(
-          t(id === "lever" ? "mcp.error.reservedId" : "mcp.error.invalidId"),
+          t(
+            id === "lever" || id === MCP_HUB_SERVER_ID
+              ? "mcp.error.reservedId"
+              : "mcp.error.invalidId",
+          ),
         );
         return null;
       }
@@ -490,6 +501,8 @@ export function McpServerDialog({
         transport: "stdio",
         enabled: editing ? editing.enabled : true,
         agentScope,
+        toolLoading,
+        disabledTools: editing?.disabledTools,
         isolation,
         command,
         args,
@@ -534,6 +547,8 @@ export function McpServerDialog({
       transport,
       enabled: editing ? editing.enabled : true,
       agentScope,
+      toolLoading,
+      disabledTools: editing?.disabledTools,
       url: endpoint,
       authMode,
       oauth: hasOAuthOverrides ? oauthConfig : undefined,
@@ -916,7 +931,7 @@ export function McpServerDialog({
               {assignServer.probe?.ok &&
                 assignServer.probe.estimatedTokens >= 4000 && (
                   <p className="text-xs text-muted-foreground">
-                    {t("mcp.detail.tokenBudgetHint")}
+                    {t("mcp.detail.toolLoadingAutoHint")}
                   </p>
                 )}
             </div>
@@ -1243,6 +1258,40 @@ export function McpServerDialog({
                         />
                       </div>
                     )}
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2.5">
+                      <span className="text-xs font-medium text-muted-foreground">
+                        {t("mcp.toolLoading.label")}
+                      </span>
+                      <ToggleGroup
+                        type="single"
+                        variant="segmented"
+                        required
+                        size="sm"
+                        aria-label={t("mcp.toolLoading.label")}
+                        value={toolLoading}
+                        disabled={busy}
+                        onValueChange={(value) => {
+                          if (
+                            value === "auto" ||
+                            value === "direct" ||
+                            value === "on_demand"
+                          ) {
+                            setToolLoading(value);
+                          }
+                        }}
+                      >
+                        <ToggleGroupItem value="auto">
+                          {t("mcp.toolLoading.auto")}
+                        </ToggleGroupItem>
+                        <ToggleGroupItem value="direct">
+                          {t("mcp.toolLoading.direct")}
+                        </ToggleGroupItem>
+                        <ToggleGroupItem value="on_demand">
+                          {t("mcp.toolLoading.onDemand")}
+                        </ToggleGroupItem>
+                      </ToggleGroup>
+                    </div>
                   </section>
 
                   {/* Card 2: Connection (Transport + URL or Single-Line Command) */}
@@ -1531,6 +1580,40 @@ export function McpServerDialog({
                         </div>
                       </div>
                     )}
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2.5">
+                      <span className="text-xs font-medium text-muted-foreground">
+                        {t("mcp.toolLoading.label")}
+                      </span>
+                      <ToggleGroup
+                        type="single"
+                        variant="segmented"
+                        required
+                        size="sm"
+                        aria-label={t("mcp.toolLoading.label")}
+                        value={toolLoading}
+                        disabled={busy}
+                        onValueChange={(value) => {
+                          if (
+                            value === "auto" ||
+                            value === "direct" ||
+                            value === "on_demand"
+                          ) {
+                            setToolLoading(value);
+                          }
+                        }}
+                      >
+                        <ToggleGroupItem value="auto">
+                          {t("mcp.toolLoading.auto")}
+                        </ToggleGroupItem>
+                        <ToggleGroupItem value="direct">
+                          {t("mcp.toolLoading.direct")}
+                        </ToggleGroupItem>
+                        <ToggleGroupItem value="on_demand">
+                          {t("mcp.toolLoading.onDemand")}
+                        </ToggleGroupItem>
+                      </ToggleGroup>
+                    </div>
                   </section>
 
                   {/* Card 3: HTTP Headers / Environment Variables */}
@@ -1739,6 +1822,40 @@ export function McpServerDialog({
                         })}
                       </div>
                     )}
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2.5">
+                      <span className="text-xs font-medium text-muted-foreground">
+                        {t("mcp.toolLoading.label")}
+                      </span>
+                      <ToggleGroup
+                        type="single"
+                        variant="segmented"
+                        required
+                        size="sm"
+                        aria-label={t("mcp.toolLoading.label")}
+                        value={toolLoading}
+                        disabled={busy}
+                        onValueChange={(value) => {
+                          if (
+                            value === "auto" ||
+                            value === "direct" ||
+                            value === "on_demand"
+                          ) {
+                            setToolLoading(value);
+                          }
+                        }}
+                      >
+                        <ToggleGroupItem value="auto">
+                          {t("mcp.toolLoading.auto")}
+                        </ToggleGroupItem>
+                        <ToggleGroupItem value="direct">
+                          {t("mcp.toolLoading.direct")}
+                        </ToggleGroupItem>
+                        <ToggleGroupItem value="on_demand">
+                          {t("mcp.toolLoading.onDemand")}
+                        </ToggleGroupItem>
+                      </ToggleGroup>
+                    </div>
                   </section>
 
                   {/* Card 4: Agent Scope (Same page, defaults to All Agents!) */}

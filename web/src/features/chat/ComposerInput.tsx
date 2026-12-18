@@ -112,6 +112,7 @@ export function ComposerInput({
   waitingForRuns,
   canStartSide,
   sideActive,
+  canResetContext,
   collaboratorIds,
   remoteCollaborators,
   value,
@@ -151,6 +152,7 @@ export function ComposerInput({
   waitingForRuns?: boolean;
   canStartSide?: boolean;
   sideActive?: boolean;
+  canResetContext?: boolean;
   collaboratorIds?: string[];
   remoteCollaborators?: RemoteAgentTarget[];
   value: JSONContent;
@@ -254,6 +256,7 @@ export function ComposerInput({
         [
           ...(reply || fixedDestination ? [] : ["chat", "topic"]),
           ...(canStartSide || sideActive ? ["side"] : []),
+          ...(canResetContext ? ["new", "clear"] : []),
           ...(useAgentProfiles ? [] : ["model"]),
           ...(canStartComparison || useAgentProfiles ? ["compare"] : []),
           ...(canStartAfter || waitingForRuns ? ["after"] : []),

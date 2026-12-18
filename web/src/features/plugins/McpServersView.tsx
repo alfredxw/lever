@@ -64,6 +64,8 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { AgentAvatar } from "@/features/agents/AgentAvatar";
 import { McpServerDialog } from "./McpServerDialog";
 import {
+  effectiveMcpServerStats,
+  effectiveMcpToolLoading,
   formatTokenCount,
   isRemoteMcpTransport,
   isSystemCapabilityMcpId,
@@ -71,6 +73,7 @@ import {
   mcpFallbackDescriptionKey,
   mcpTransportBadge,
   RECOMMENDED_MCP_PRESETS,
+  type EffectiveMcpToolLoading,
   type RecommendedMcpPreset,
 } from "./mcpPresets";
 import {
@@ -84,7 +87,9 @@ import {
   probeMcpServer,
   reconnectMcpServer,
   setMcpServerAgentScope,
+  setMcpServerDisabledTools,
   setMcpServerEnabled,
+  setMcpServerToolLoading,
   startMcpOAuth,
 } from "./mcpQuery";
 
@@ -240,6 +245,44 @@ export function McpServersView({
       id: string;
       agentScope: "all" | "selected";
     }) => setMcpServerAgentScope(id, agentScope, queryClient),
+    onSuccess: (updated) => {
+      queryClient.setQueryData<MCPServer[]>(mcpServersQuery.queryKey, (prev) =>
+        prev?.map((item) => (item.id === updated.id ? updated : item)),
+      );
+      void queryClient.invalidateQueries({ queryKey: mcpServersQuery.queryKey });
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : t("common.error"));
+    },
+  });
+
+  const toolLoadingMutation = useMutation({
+    mutationFn: ({
+      id,
+      toolLoading,
+    }: {
+      id: string;
+      toolLoading: EffectiveMcpToolLoading;
+    }) => setMcpServerToolLoading(id, toolLoading, queryClient),
+    onSuccess: (updated) => {
+      queryClient.setQueryData<MCPServer[]>(mcpServersQuery.queryKey, (prev) =>
+        prev?.map((item) => (item.id === updated.id ? updated : item)),
+      );
+      void queryClient.invalidateQueries({ queryKey: mcpServersQuery.queryKey });
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : t("common.error"));
+    },
+  });
+
+  const disabledToolsMutation = useMutation({
+    mutationFn: ({
+      id,
+      disabledTools,
+    }: {
+      id: string;
+      disabledTools: string[];
+    }) => setMcpServerDisabledTools(id, disabledTools, queryClient),
     onSuccess: (updated) => {
       queryClient.setQueryData<MCPServer[]>(mcpServersQuery.queryKey, (prev) =>
         prev?.map((item) => (item.id === updated.id ? updated : item)),
@@ -531,6 +574,9 @@ export function McpServersView({
       .slice()
       .sort();
     const probe = selected.probe;
+    const toolLoadingMode = effectiveMcpToolLoading(selected);
+    const serverStats = effectiveMcpServerStats(selected);
+    const disabledToolSet = new Set(selected.disabledTools ?? []);
     const tq = toolSearch.trim().toLowerCase();
     const visibleTools = (probe?.tools ?? []).filter(
       (tool) =>
@@ -538,6 +584,15 @@ export function McpServersView({
         tool.name.toLowerCase().includes(tq) ||
         (tool.description ?? "").toLowerCase().includes(tq),
     );
+    const toggleSingleTool = (toolName: string, enabled: boolean) => {
+      const next = new Set(selected.disabledTools ?? []);
+      if (enabled) next.delete(toolName);
+      else next.add(toolName);
+      disabledToolsMutation.mutate({
+        id: selected.id,
+        disabledTools: Array.from(next).sort(),
+      });
+    };
 
     return (
       <>
@@ -686,13 +741,68 @@ export function McpServersView({
                     </span>
                   </div>
                 )}
-                {selected.runtimeStatus && selected.runtimeStatus !== "idle" && (
+                <div className="flex flex-col gap-1.5 px-4 py-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-muted-foreground">
+                      {t("mcp.toolLoading.label")}
+                    </span>
+                    <ToggleGroup
+                      type="single"
+                      variant="segmented"
+                      required
+                      size="sm"
+                      aria-label={t("mcp.toolLoading.label")}
+                      value={toolLoadingMode}
+                      disabled={toolLoadingMutation.isPending}
+                      onValueChange={(value) => {
+                        if (
+                          (value === "auto" ||
+                            value === "direct" ||
+                            value === "on_demand") &&
+                          value !== toolLoadingMode
+                        ) {
+                          toolLoadingMutation.mutate({
+                            id: selected.id,
+                            toolLoading: value,
+                          });
+                        }
+                      }}
+                    >
+                      <ToggleGroupItem value="auto">
+                        {t("mcp.toolLoading.auto")}
+                      </ToggleGroupItem>
+                      <ToggleGroupItem value="direct">
+                        {t("mcp.toolLoading.direct")}
+                      </ToggleGroupItem>
+                      <ToggleGroupItem value="on_demand">
+                        {t("mcp.toolLoading.onDemand")}
+                      </ToggleGroupItem>
+                    </ToggleGroup>
+                  </div>
+                  <p className="text-xs text-muted-foreground">
+                    {t(
+                      toolLoadingMode === "direct"
+                        ? "mcp.toolLoading.directDesc"
+                        : toolLoadingMode === "on_demand"
+                          ? "mcp.toolLoading.onDemandDesc"
+                          : selected.cuaCliPreferred
+                            ? "mcp.toolLoading.cuaAutoDesc"
+                            : "mcp.toolLoading.autoDesc",
+                    )}
+                  </p>
+                </div>
+                {((selected.runtimeStatus &&
+                  selected.runtimeStatus !== "idle") ||
+                  selected.schemaCached) && (
                   <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5">
                     <span className="text-muted-foreground">
                       {t("mcp.detail.runtimeStatus")}
                     </span>
                     <span className="text-xs">
-                      {t(`mcp.runtime.${selected.runtimeStatus}`)}
+                      {selected.runtimeStatus &&
+                      selected.runtimeStatus !== "idle"
+                        ? t(`mcp.runtime.${selected.runtimeStatus}`)
+                        : t("mcp.runtime.cachedLazy")}
                     </span>
                   </div>
                 )}
@@ -832,19 +942,45 @@ export function McpServersView({
                 <h3 className="text-sm font-semibold">
                   {t("mcp.detail.tools")}
                 </h3>
-                {probe && (
-                  <span className="text-xs text-muted-foreground tabular-nums">
-                    {probe.ok
-                      ? t("mcp.probeSummary", {
-                          count: probe.toolCount,
-                          tokens: formatTokenCount(probe.estimatedTokens),
-                          time: formatProbeTime(probe.probedAt),
+                <div className="flex flex-wrap items-center gap-2">
+                  {probe?.ok && disabledToolSet.size > 0 && (
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      disabled={disabledToolsMutation.isPending}
+                      onClick={() =>
+                        disabledToolsMutation.mutate({
+                          id: selected.id,
+                          disabledTools: [],
                         })
-                      : t("mcp.probeFailedAt", {
-                          time: formatProbeTime(probe.probedAt),
-                        })}
-                  </span>
-                )}
+                      }
+                    >
+                      {t("mcp.detail.enableAllTools")}
+                    </Button>
+                  )}
+                  {probe && (
+                    <span className="text-xs text-muted-foreground tabular-nums">
+                      {probe.ok
+                        ? serverStats.disabledCount > 0
+                          ? t("mcp.detail.toolsEnabledSummary", {
+                              enabled: serverStats.enabledTools,
+                              total: serverStats.totalTools,
+                              tokens: formatTokenCount(
+                                serverStats.effectiveTokens,
+                              ),
+                              time: formatProbeTime(probe.probedAt),
+                            })
+                          : t("mcp.probeSummary", {
+                              count: probe.toolCount,
+                              tokens: formatTokenCount(probe.estimatedTokens),
+                              time: formatProbeTime(probe.probedAt),
+                            })
+                        : t("mcp.probeFailedAt", {
+                            time: formatProbeTime(probe.probedAt),
+                          })}
+                    </span>
+                  )}
+                </div>
               </div>
               <div className="panel-surface overflow-hidden rounded-lg">
                 {!probe ? (
@@ -902,47 +1038,75 @@ export function McpServersView({
                       </p>
                     ) : (
                       <div className="max-h-72 divide-y divide-border overflow-y-auto">
-                        {visibleTools.map((tool) => (
-                          <div
-                            key={tool.name}
-                            className="flex items-start justify-between gap-3 px-4 py-2.5"
-                          >
-                            <div className="min-w-0 flex-1">
-                              <div className="flex items-center gap-1.5 font-mono text-xs font-medium">
-                                <Wrench className="size-3 shrink-0 text-muted-foreground" />
-                                <span className="truncate">{tool.name}</span>
-                                {tool.readOnly && (
-                                  <Badge
-                                    variant="secondary"
-                                    className="font-sans text-[10px] font-normal"
-                                  >
-                                    {t("mcp.toolReadOnly")}
-                                  </Badge>
+                        {visibleTools.map((tool) => {
+                          const toolEnabled = !disabledToolSet.has(tool.name);
+                          return (
+                            <div
+                              key={tool.name}
+                              className="flex items-start justify-between gap-3 px-4 py-2.5"
+                            >
+                              <div
+                                className={
+                                  toolEnabled
+                                    ? "min-w-0 flex-1"
+                                    : "min-w-0 flex-1 opacity-55"
+                                }
+                              >
+                                <div className="flex items-center gap-1.5 font-mono text-xs font-medium">
+                                  <Wrench className="size-3 shrink-0 text-muted-foreground" />
+                                  <span className="truncate">{tool.name}</span>
+                                  {tool.readOnly && (
+                                    <Badge
+                                      variant="secondary"
+                                      className="font-sans text-[10px] font-normal"
+                                    >
+                                      {t("mcp.toolReadOnly")}
+                                    </Badge>
+                                  )}
+                                </div>
+                                {tool.description && (
+                                  <p className="mt-0.5 text-xs text-muted-foreground">
+                                    {tool.description}
+                                  </p>
                                 )}
                               </div>
-                              {tool.description && (
-                                <p className="mt-0.5 text-xs text-muted-foreground">
-                                  {tool.description}
-                                </p>
-                              )}
+                              <div className="flex shrink-0 items-center gap-3 pt-0.5">
+                                {tool.tokens ? (
+                                  <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                                    {formatTokenCount(tool.tokens)}
+                                  </span>
+                                ) : null}
+                                <Switch
+                                  size="sm"
+                                  aria-label={t("mcp.detail.toggleTool", {
+                                    name: tool.name,
+                                  })}
+                                  checked={toolEnabled}
+                                  disabled={disabledToolsMutation.isPending}
+                                  onCheckedChange={(checked) =>
+                                    toggleSingleTool(tool.name, checked)
+                                  }
+                                />
+                              </div>
                             </div>
-                            {tool.tokens ? (
-                              <span className="shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums">
-                                {formatTokenCount(tool.tokens)}
-                              </span>
-                            ) : null}
-                          </div>
-                        ))}
+                          );
+                        })}
                       </div>
                     )}
                   </>
                 )}
               </div>
-              {probe?.ok && probe.estimatedTokens >= 4000 && (
-                <p className="text-xs text-muted-foreground">
-                  {t("mcp.detail.tokenBudgetHint")}
-                </p>
-              )}
+              {probe?.ok &&
+                !selected.cuaCliPreferred &&
+                serverStats.effectiveTokens >= 4000 && (
+                  <p className="text-xs text-muted-foreground">
+                    {t(
+                      toolLoadingMode === "direct"
+                        ? "mcp.detail.tokenBudgetHint"
+                        : "mcp.detail.toolLoadingAutoHint",
+                    )}
+                  </p>
+                )}
             </section>
 
             <section className="flex flex-col gap-2">
@@ -1235,17 +1399,18 @@ export function McpServersView({
                           : srv.probe && !srv.probe.ok
                             ? "error"
                             : "muted";
+                    const cardStats = effectiveMcpServerStats(srv);
                     const statusLabel = !srv.enabled
                       ? t("plugins.off")
                       : needsAuth
                         ? t("mcp.oauth.needsAuth")
                         : isBackoff
                           ? t("mcp.runtime.backoff")
-                          : srv.probe?.ok
+                          : cardStats.known
                             ? t("mcp.toolCountTokens", {
-                                count: srv.probe.toolCount,
+                                count: cardStats.enabledTools,
                                 tokens: formatTokenCount(
-                                  srv.probe.estimatedTokens,
+                                  cardStats.effectiveTokens,
                                 ),
                               })
                             : srv.probe && !srv.probe.ok

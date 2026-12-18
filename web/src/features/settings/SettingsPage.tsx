@@ -239,6 +239,8 @@ const sectionGroups = [
           "maxWorkspaceTabsDescription",
           ...(isDesktopApp() ? desktopTraySearchFields : []),
           "notifications",
+          "autoRemoveReports",
+          "autoRemoveReportsDescription",
           ...(hasDesktopNotifications
             ? ["desktopNotifications", "desktopNotificationsDescription"]
             : []),
@@ -1145,6 +1147,24 @@ export function SettingsPage({
             </SettingsGroup>
             <DesktopTraySettings />
             <SettingsGroup title={t("settings.notifications")}>
+              {taskReminders.keepReadReports !== undefined && (
+                <SettingsRow
+                  id="settings-auto-remove-reports"
+                  title={t("settings.autoRemoveReports")}
+                  description={t("settings.autoRemoveReportsDescription")}
+                >
+                  <Switch
+                    id="settings-auto-remove-reports"
+                    aria-describedby="settings-auto-remove-reports-description"
+                    checked={!taskReminders.keepReadReports}
+                    disabled={saveTaskReminders.isPending}
+                    onCheckedChange={(enabled) => saveTaskReminders.mutate(
+                      { ...taskReminders, keepReadReports: !enabled },
+                      { onError: (error) => toast.error(error.message) },
+                    )}
+                  />
+                </SettingsRow>
+              )}
               {hasDesktopNotifications && (
                 <SettingsRow
                   id="settings-desktop-notifications"

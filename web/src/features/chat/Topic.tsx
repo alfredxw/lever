@@ -695,6 +695,11 @@ export const Topic = memo(function Topic({
                   </span>
                 </span>
               ))}
+            {session.opening?.autoCreated && (
+              <span className="topic-meta-tag">
+                {t("context.autoTopicBadge")}
+              </span>
+            )}
             {topicModel && (
               <span className="topic-meta-tag max-w-36 truncate" title={topicModel}>
                 {topicModel}
@@ -1452,10 +1457,11 @@ function TopicConversationContent({
     conversationUnreadSequence: unreadSequence,
     latestRun,
   });
-  useEffect(() => {
-    if (visible && !preview.file && effectiveReadCursor !== undefined)
-      onRead(session.id, effectiveReadCursor);
-  }, [session.id, visible, preview.file, effectiveReadCursor, onRead]);
+  const acknowledgeTopic = useCallback(() => {
+    if (effectiveReadCursor !== undefined) {
+      onRead(session.id, Math.min(unreadSequence, effectiveReadCursor));
+    }
+  }, [session.id, effectiveReadCursor, unreadSequence, onRead]);
   const scroller = useMessageScroller();
   const [timelineScrolled, setTimelineScrolled] = useState(false);
   useEffect(() => {
@@ -1998,6 +2004,7 @@ function TopicConversationContent({
             items={rows}
             historyAnchor={anchor}
             activitySequence={unreadSequence}
+            onVisibleEnd={visible && unreadSequence > lastReadCursor ? acknowledgeTopic : undefined}
             tailContentSig={tailContentSig}
             itemKey={topicRowKey}
             estimateItemSize={(row) => {

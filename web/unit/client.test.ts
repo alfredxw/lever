@@ -1059,3 +1059,69 @@ test("request event arriving before initial overview resolves refetches instead 
     stream.close();
   }
 });
+
+test("chat channel onGap invalidates chat, its sessions, agent-topics, and overview", () => {
+  const subs = new Map<string, Set<ChannelHandlers<unknown>>>();
+  setRealtimeSubscribeOverride((_wsPath, channel, handlers) => {
+    let set = subs.get(channel);
+    if (!set) {
+      set = new Set();
+      subs.set(channel, set);
+    }
+    set.add(handlers);
+    return () => {
+      set?.delete(handlers);
+    };
+  });
+
+  const client = createQueryClient();
+  const chatId = "chat-gap";
+  const otherChatId = "chat-other";
+  const topicSessionId = "sess-topic-gap";
+  const otherSessionId = "sess-other";
+  const agentId = "agent-gap";
+  const otherAgentId = "agent-other";
+
+  client.setQueryData(["overview"], {
+    conversations: [
+      { id: topicSessionId, chatId, agentId, kind: "topic", title: "Topic", messageAt: "", unreadSequence: 1 },
+      { id: otherSessionId, chatId: otherChatId, agentId: otherAgentId, kind: "topic", title: "Other", messageAt: "", unreadSequence: 1 },
+    ],
+    chats: [{ id: chatId, agentId }, { id: otherChatId, agentId: otherAgentId }],
+    runs: [],
+    requests: [],
+  });
+  client.setQueryData(["chat", chatId], { pages: [{ runs: [], cursor: 1 }], pageParams: [0] });
+  client.setQueryData(["session", topicSessionId, "runs", 12], { pages: [{ runs: [], cursor: 1 }], pageParams: [0] });
+  client.setQueryData(["session", otherSessionId, "runs", 12], { pages: [{ runs: [], cursor: 1 }], pageParams: [0] });
+  client.setQueryData(["agent-topics", agentId], { pages: [{ entries: [], sessions: [], runs: [], cursor: 1 }], pageParams: [0] });
+  client.setQueryData(["agent-topics", otherAgentId], { pages: [{ entries: [], sessions: [], runs: [], cursor: 1 }], pageParams: [0] });
+
+  const obs = new QueryObserver(client, {
+    queryKey: ["chat", chatId],
+    queryFn: async () => ({ pages: [], pageParams: [] }),
+    enabled: false,
+  });
+  const unsubObs = obs.subscribe(() => {});
+  const close = connectEvents(0, undefined, { client });
+  try {
+    const chatHandlers = subs.get(`local:chat:${chatId}`);
+    assert.ok(chatHandlers && chatHandlers.size > 0);
+    for (const h of chatHandlers) {
+      h.onGap?.();
+    }
+    assert.equal(client.getQueryState(["chat", chatId])?.isInvalidated, true);
+    assert.equal(client.getQueryState(["session", topicSessionId, "runs", 12])?.isInvalidated, true);
+    assert.equal(client.getQueryState(["agent-topics", agentId])?.isInvalidated, true);
+    assert.equal(client.getQueryState(["overview"])?.isInvalidated, true);
+    // Unrelated chat's session and agent-topics stay intact.
+    assert.equal(client.getQueryState(["session", otherSessionId, "runs", 12])?.isInvalidated, false);
+    assert.equal(client.getQueryState(["agent-topics", otherAgentId])?.isInvalidated, false);
+  } finally {
+    unsubObs();
+    obs.destroy();
+    close();
+    client.clear();
+    setRealtimeSubscribeOverride(null);
+  }
+});

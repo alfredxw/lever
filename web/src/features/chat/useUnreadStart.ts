@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef } from "react";
-import type { UseInfiniteQueryResult } from "@tanstack/react-query";
-import type { Run } from "@/api/types.gen";
+import { useQueryClient, type UseInfiniteQueryResult } from "@tanstack/react-query";
+import type { Overview, Run } from "@/api/types.gen";
 import { useMessageScroller } from "@/components/ui/message-scroller";
 import { pickFirstUnreadRun } from "./unreadStart";
 
@@ -36,6 +36,7 @@ export function useUnreadStart({
   runs: readonly Run[];
   view: UseInfiniteQueryResult;
 }) {
+  const queryClient = useQueryClient();
   const scroller = useMessageScroller();
   const wasActive = useRef(false);
   const lastSessionKey = useRef(sessionKey);
@@ -75,6 +76,8 @@ export function useUnreadStart({
     const { run: target, matched } = pickFirstUnreadRun(
       runs,
       pending.readCursor,
+      queryClient.getQueryData<Overview>(["overview"])?.conversations
+        .find((conversation) => conversation.id === sessionKey)?.readAhead,
     );
     const stale =
       latestCursor < pending.unreadSequence &&
@@ -95,12 +98,12 @@ export function useUnreadStart({
     }
 
     const needsEarlierPage =
-      pending.readCursor > 0 &&
+      (pending.readCursor > 0 || !target) &&
       hasNextPage &&
       pending.pagesFetched < maxUnreadPages &&
       !isFetchNextPageError &&
       ((matched && target?.id === (oldestPagedRunId ?? runs[0]?.id)) ||
-        runs.length === 0);
+        !target);
     if (needsEarlierPage) {
       if (!isFetching) {
         pending.pagesFetched += 1;
@@ -138,5 +141,6 @@ export function useUnreadStart({
     isFetchNextPageError,
     fetchNextPage,
     scroller,
+    queryClient,
   ]);
 }

@@ -18,6 +18,7 @@ interface PoolEntry {
   refCount: number;
   cleanupWindow: () => void;
   disposed: boolean;
+  terminalDisconnect: boolean;
 }
 
 const pool = new Map<string, PoolEntry>();
@@ -92,6 +93,7 @@ function acquirePool(wsPath: string): PoolEntry {
   const client = new Centrifuge(wsUrl, {
     minReconnectDelay: 500,
     maxReconnectDelay: 15_000,
+    maxServerPingDelay: 5_000,
     ...(wsFactory ? { websocket: wsFactory } : {}),
   });
 
@@ -101,9 +103,9 @@ function acquirePool(wsPath: string): PoolEntry {
     refCount: 1,
     cleanupWindow: () => {},
     disposed: false,
+    terminalDisconnect: false,
   };
 
-  let terminalDisconnect = false;
   let stateInvalidated = false;
 
   client.on("connecting", (ctx) => {
@@ -112,7 +114,7 @@ function acquirePool(wsPath: string): PoolEntry {
     }
   });
   client.on("connected", () => {
-    terminalDisconnect = false;
+    entry.terminalDisconnect = false;
     if (stateInvalidated) {
       stateInvalidated = false;
       for (const { listeners } of entry.subs.values()) {
@@ -124,12 +126,12 @@ function acquirePool(wsPath: string): PoolEntry {
   });
   client.on("disconnected", (ctx) => {
     if (ctx.code >= 3500 && ctx.code < 4000) {
-      terminalDisconnect = true;
+      entry.terminalDisconnect = true;
     }
   });
 
   const wake = (resetBackoff: boolean) => {
-    if (terminalDisconnect || entry.disposed) {
+    if (entry.terminalDisconnect || entry.disposed) {
       return;
     }
     if (typeof document !== "undefined" && document.visibilityState === "hidden") {
@@ -162,11 +164,18 @@ function acquirePool(wsPath: string): PoolEntry {
   return entry;
 }
 
+function matchesRealtimeHost(wsUrl: string, hostId: string): boolean {
+  const encoded = encodeURIComponent(hostId);
+  return (
+    wsUrl.includes(`/api/spaces/${encoded}/realtime`) ||
+    wsUrl.includes(`/nodes/${encoded}/`)
+  );
+}
+
 export function nudgeRealtimeReconnect(hostId?: string) {
-  const needle = hostId ? `/nodes/${encodeURIComponent(hostId)}/` : "";
   for (const [wsUrl, entry] of pool.entries()) {
-    if (entry.disposed) continue;
-    if (needle && !wsUrl.includes(needle)) continue;
+    if (entry.disposed || entry.terminalDisconnect) continue;
+    if (hostId && !matchesRealtimeHost(wsUrl, hostId)) continue;
     if (entry.client.state === State.Connected) continue;
     if (entry.client.state === State.Connecting) {
       entry.client.disconnect();
