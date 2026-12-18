@@ -216,10 +216,11 @@ WHERE id=?`, session.Title, preview, run.SessionID)
 		if !model.Active(run.Status) {
 			activity.FinishedAt = run.FinishedAt
 		}
+		previousUnread := activity.UnreadSequence
 		if err := tx.QueryRow("SELECT MAX(sequence) FROM events").Scan(&activity.UnreadSequence); err != nil {
 			return err
 		}
-		if _, err := tx.Exec("UPDATE runs SET data=json_set(data,'$.unreadSequence',?) WHERE id=?", activity.UnreadSequence, run.ID); err != nil {
+		if _, err := tx.Exec("UPDATE runs SET data=json_set(data,'$.unreadSequence',?,'$.previousUnreadSequence',?) WHERE id=?", activity.UnreadSequence, previousUnread, run.ID); err != nil {
 			return err
 		}
 	}
@@ -355,10 +356,14 @@ FROM runs WHERE id=?`, request.RunID).Scan(&quietLocalDelegation); err == nil &&
 	activity.Preview = messagePreview(request.Title)
 	activity.BackgroundOnly = false
 	activity.MessageAt = time.Now().UTC().Format(activityTime)
+	previousUnread := activity.UnreadSequence
 	if err := tx.QueryRow("SELECT MAX(sequence) FROM events").Scan(&activity.UnreadSequence); err != nil {
 		return err
 	}
-	if _, err := tx.Exec("UPDATE runs SET data=json_set(data,'$.unreadSequence',?) WHERE id=?", activity.UnreadSequence, request.RunID); err != nil {
+	if _, err := tx.Exec("UPDATE runs SET data=json_set(data,'$.unreadSequence',?,'$.previousUnreadSequence',?) WHERE id=?", activity.UnreadSequence, previousUnread, request.RunID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("UPDATE requests SET data=json_set(data,'$.unreadSequence',?,'$.previousUnreadSequence',?) WHERE id=?", activity.UnreadSequence, previousUnread, request.ID); err != nil {
 		return err
 	}
 	return saveActivity(tx, activity)

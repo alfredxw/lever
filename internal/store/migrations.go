@@ -17,7 +17,8 @@ import (
 // Version 11 persists outstanding recipients of multi-target event batches.
 // Version 12 records SSH sharing consent per peer and personal account.
 // Version 13 persists automation_runs.snoozed_until for cross-device pending snooze sync.
-const CurrentSchemaVersion = 13
+// Version 14 indexes current notification revisions across automation runs.
+const CurrentSchemaVersion = 14
 
 // OpenOptions customizes Store.OpenWithOptions behavior.
 type OpenOptions struct {
@@ -29,7 +30,7 @@ func storeMigrateOptions(dbPath string, onProgress func(sqlitedb.MigrationProgre
 		Label:        "Lever",
 		DBPath:       dbPath,
 		FreshVersion: CurrentSchemaVersion,
-		FreshName:    "init_v13",
+		FreshName:    "init_v14",
 		InitFresh:    initFreshStore,
 		Migrations: []sqlitedb.Migration{
 			{
@@ -76,10 +77,23 @@ func storeMigrateOptions(dbPath string, onProgress func(sqlitedb.MigrationProgre
 				Name:    "automation_run_snooze",
 				Up:      migrateAutomationRunSnooze,
 			},
+			{Version: 14, Name: "automation_followups", Up: func(ctx context.Context, tx *sql.Tx) error {
+				_, err := tx.ExecContext(ctx, automationFollowDDL)
+				return err
+			},
+			},
 		},
 		OnProgress: onProgress,
 	}
 }
+
+const automationFollowDDL = `CREATE TABLE IF NOT EXISTS automation_followups(
+  automation_id TEXT NOT NULL REFERENCES automations(id) ON DELETE CASCADE,
+  target_id TEXT NOT NULL, agent_id TEXT NOT NULL,
+  item_key TEXT NOT NULL, run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  data TEXT NOT NULL, PRIMARY KEY(automation_id,target_id,agent_id,item_key)
+);
+CREATE INDEX IF NOT EXISTS followups_run ON automation_followups(run_id);`
 
 const runChangeDiffsDDL = `CREATE TABLE IF NOT EXISTS run_change_diffs(
   run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
@@ -125,7 +139,7 @@ WHERE a.state='active' AND json_extract(a.data,'$.trigger.kind')='event'
 }
 
 func initFreshStore(ctx context.Context, tx *sql.Tx) error {
-	if _, err := tx.ExecContext(ctx, freshStoreDDL+lateCoreTablesDDL+automationEventDeliveriesDDL); err != nil {
+	if _, err := tx.ExecContext(ctx, freshStoreDDL+lateCoreTablesDDL+automationEventDeliveriesDDL+automationFollowDDL); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, runChangeDiffsDDL); err != nil {

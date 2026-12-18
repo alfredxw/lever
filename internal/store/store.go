@@ -306,8 +306,9 @@ func SaveRunSnapshot(tx *sql.Tx, snapshot *model.Run) error {
 	if err != nil {
 		return err
 	}
-	if run.UnreadSequence == 0 {
+	if previous.UnreadSequence >= run.UnreadSequence {
 		run.UnreadSequence = previous.UnreadSequence
+		run.PreviousUnreadSequence = previous.PreviousUnreadSequence
 	}
 	if len(previous.Notifications) > 0 && len(run.Notifications) > 0 {
 		actedByID := make(map[string]*model.NotificationActionReceipt, len(previous.Notifications))

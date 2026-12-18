@@ -398,6 +398,22 @@ func EndorsementMessage(accountID, targetDeviceID string, targetPub ed25519.Publ
 	}, "\n"))
 }
 
+// DeviceSafetyCode derives an 8-character human-verifiable fingerprint
+// ("XXXX · XXXX") bound to a device's ID and 32-byte Ed25519 public key.
+func DeviceSafetyCode(deviceID string, pub ed25519.PublicKey) string {
+	id := strings.TrimSpace(deviceID)
+	if id == "" || len(pub) != ed25519.PublicKeySize {
+		return ""
+	}
+	h := sha256.New()
+	h.Write([]byte("lever-safety-code-v1\n"))
+	h.Write([]byte(id))
+	h.Write([]byte("\n"))
+	h.Write(pub)
+	sum := h.Sum(nil)
+	return fmt.Sprintf("%02X%02X · %02X%02X", sum[0], sum[1], sum[2], sum[3])
+}
+
 // VerifyEndorsementChain locally verifies each device's Ed25519 endorsement
 // chain up to pinnedRootPub (or the unique isRoot device if pinnedRootPub is empty).
 // Even if the cloud DB were compromised, devices without a valid signature chain

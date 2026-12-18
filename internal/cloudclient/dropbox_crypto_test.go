@@ -135,3 +135,19 @@ func TestVerifyEndorsementChain(t *testing.T) {
 		t.Fatalf("wrong pinned root key should verify 0 devices, got %d", len(wrongVerified))
 	}
 }
+
+func TestDeviceSafetyCodeCrossLanguageVector(t *testing.T) {
+	pub := make(ed25519.PublicKey, ed25519.PublicKeySize)
+	for i := range pub {
+		pub[i] = byte(i)
+	}
+	if got := DeviceSafetyCode("dev-vector-1", pub); got != "B114 · 35E0" {
+		t.Fatalf("DeviceSafetyCode = %q, want %q", got, "B114 · 35E0")
+	}
+	if got := DeviceSafetyCode("", pub); got != "" {
+		t.Fatalf("expected empty code for empty id, got %q", got)
+	}
+	if got := DeviceSafetyCode("dev-vector-1", pub[:8]); got != "" {
+		t.Fatalf("expected empty code for invalid key len, got %q", got)
+	}
+}

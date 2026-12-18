@@ -182,6 +182,10 @@ func New(cfg Config) (*Broker, error) {
 		UseWriteBufferPool: true,
 		Compression:        true,
 		MessageSizeLimit:   256 << 10,
+		PingPongConfig: centrifuge.PingPongConfig{
+			PingInterval: 10 * time.Second,
+			PongTimeout:  5 * time.Second,
+		},
 	})
 	return b, nil
 }

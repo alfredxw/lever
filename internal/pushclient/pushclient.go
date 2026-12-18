@@ -107,20 +107,40 @@ type RelayConfig struct {
 	Key       string            `json:"-"`
 }
 
+// DeviceEndorseNotice carries non-sensitive device registration metadata from
+// lever-cloud so trusted mobile devices receive a lock-screen alert to verify
+// and endorse a newly signed-in device.
+type DeviceEndorseNotice struct {
+	DeviceID   string `json:"deviceId"`
+	DeviceName string `json:"deviceName"`
+	Platform   string `json:"platform,omitempty"`
+	SafetyCode string `json:"safetyCode,omitempty"`
+}
+
+func (n *DeviceEndorseNotice) Valid() bool {
+	if n == nil {
+		return false
+	}
+	id := strings.TrimSpace(n.DeviceID)
+	name := strings.TrimSpace(n.DeviceName)
+	return id != "" && len(id) <= 128 && name != "" && len(name) <= 120 && len(n.SafetyCode) <= 32
+}
+
 type RelayDelivery struct {
-	Activity      *ActivityState `json:"activity,omitempty"`
-	ActivityStart bool           `json:"activityStart,omitempty"`
-	ActivityEvent string         `json:"activityEvent,omitempty"`
-	Timestamp     int64          `json:"timestamp,omitempty"`
-	StaleDate     int64          `json:"staleDate,omitempty"`
-	DismissalDate int64          `json:"dismissalDate,omitempty"`
-	Space         string         `json:"space,omitempty"`
-	Environment   string         `json:"environment,omitempty"`
-	Locale        string         `json:"locale,omitempty"`
-	Alert         bool           `json:"alert,omitempty"`
-	Platform      string         `json:"platform"`
-	Token         string         `json:"token"`
-	Notice        p.PushEnvelope `json:"notice"`
+	Activity      *ActivityState       `json:"activity,omitempty"`
+	ActivityStart bool                 `json:"activityStart,omitempty"`
+	ActivityEvent string               `json:"activityEvent,omitempty"`
+	DeviceEndorse *DeviceEndorseNotice `json:"deviceEndorse,omitempty"`
+	Timestamp     int64                `json:"timestamp,omitempty"`
+	StaleDate     int64                `json:"staleDate,omitempty"`
+	DismissalDate int64                `json:"dismissalDate,omitempty"`
+	Space         string               `json:"space,omitempty"`
+	Environment   string               `json:"environment,omitempty"`
+	Locale        string               `json:"locale,omitempty"`
+	Alert         bool                 `json:"alert,omitempty"`
+	Platform      string               `json:"platform"`
+	Token         string               `json:"token"`
+	Notice        p.PushEnvelope       `json:"notice"`
 }
 
 type Providers struct {
@@ -470,6 +490,120 @@ func (d *Providers) SendNoticeWithLocale(ctx context.Context, platform, recipien
 		"token": recipient, "notification": map[string]string{"title": "Lever", "body": body},
 		"data":    map[string]string{"lever": n.Payload},
 		"android": map[string]any{"priority": "HIGH", "ttl": "86400s", "notification": map[string]string{"tag": n.Tag}},
+	}})
+	if err != nil {
+		return "", err
+	}
+	req, err := http.NewRequestWithContext(ctx, "POST", d.FCMURL, bytes.NewReader(payload))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := d.Android.Do(req)
+	if err != nil {
+		return "", errors.New("FCM connection or authentication failed")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode/100 == 2 {
+		_, err = io.Copy(io.Discard, resp.Body)
+		return "", err
+	}
+	var result struct {
+		Error struct {
+			Details []struct {
+				Code string `json:"errorCode"`
+			}
+		}
+	}
+	_ = json.NewDecoder(io.LimitReader(resp.Body, 8192)).Decode(&result)
+	for _, v := range result.Error.Details {
+		if v.Code == "UNREGISTERED" {
+			return "", ErrInvalidPushToken
+		}
+	}
+	return "", fmt.Errorf("FCM HTTP %d", resp.StatusCode)
+}
+
+// SendDeviceEndorseNotice delivers an alert prompting a trusted mobile device
+// to open Lever and verify a newly registered device awaiting endorsement.
+func (d *Providers) SendDeviceEndorseNotice(ctx context.Context, platform, recipient, env, locale string, n DeviceEndorseNotice) (string, error) {
+	if !d.Available(platform) {
+		return "", errors.New("push platform is not configured")
+	}
+	if !n.Valid() {
+		return "", errors.New("invalid device endorsement notice")
+	}
+	normEnv, _ := NormalizeAPNsEnvironment(env)
+	normLocale := NormalizeLocale(locale)
+	if d.Relay != nil {
+		cp := n
+		return d.Relay.Forward(ctx, RelayDelivery{
+			Platform:      platform,
+			Token:         recipient,
+			Environment:   normEnv,
+			Locale:        normLocale,
+			DeviceEndorse: &cp,
+		})
+	}
+	zh := IsChineseLocale(normLocale)
+	devName := strings.TrimSpace(n.DeviceName)
+	code := strings.TrimSpace(n.SafetyCode)
+	title := "New device sign-in"
+	body := fmt.Sprintf("%s signed in to your Lever account. Open Lever to verify and approve.", devName)
+	if code != "" {
+		body = fmt.Sprintf("%s signed in · Code %s", devName, code)
+	}
+	if zh {
+		title = "新设备登录确认"
+		body = fmt.Sprintf("%s 刚登录你的 Lever 账号，打开 Lever 核对后批准", devName)
+		if code != "" {
+			body = fmt.Sprintf("%s 刚登录你的 Lever 账号 · 核对码 %s", devName, code)
+		}
+	}
+	collapseID := "device-endorse-" + strings.TrimSpace(n.DeviceID)
+	if len(collapseID) > 64 {
+		collapseID = collapseID[:64]
+	}
+	if platform == "ios" {
+		aps := map[string]any{
+			"alert":              map[string]string{"title": title, "body": body},
+			"sound":              "default",
+			"category":           "LEVER_DEVICE_ENDORSE",
+			"interruption-level": "time-sensitive",
+			"content-available":  1,
+		}
+		payload := map[string]any{
+			"aps":                    aps,
+			"leverDeviceEndorseId":   strings.TrimSpace(n.DeviceID),
+			"leverDeviceEndorseName": devName,
+		}
+		if code != "" {
+			payload["leverDeviceEndorseCode"] = code
+		}
+		msg := &apns2.Notification{
+			DeviceToken: recipient,
+			Topic:       d.Topic,
+			CollapseID:  collapseID,
+			PushType:    apns2.PushTypeAlert,
+			Priority:    apns2.PriorityHigh,
+			Expiration:  time.Now().Add(24 * time.Hour),
+			Payload:     payload,
+		}
+		return d.sendApple(ctx, normEnv, msg)
+	}
+	data := map[string]string{
+		"type":       "device_endorse",
+		"deviceId":   strings.TrimSpace(n.DeviceID),
+		"deviceName": devName,
+	}
+	if code != "" {
+		data["safetyCode"] = code
+	}
+	payload, err := json.Marshal(map[string]any{"message": map[string]any{
+		"token":        recipient,
+		"notification": map[string]string{"title": title, "body": body},
+		"data":         data,
+		"android":      map[string]any{"priority": "HIGH", "ttl": "86400s", "notification": map[string]string{"tag": collapseID}},
 	}})
 	if err != nil {
 		return "", err

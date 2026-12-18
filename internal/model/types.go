@@ -352,8 +352,15 @@ type Project struct {
 	UpdatedAt     string            `json:"updatedAt"`
 }
 
+// SubagentModel pins a connection and model, never a permission or workspace.
+type SubagentModel struct {
+	Provider string `json:"provider"`
+	Model    string `json:"model"`
+}
+
 type Profile struct {
-	ProjectID                string `json:"projectId,omitempty"`
+	SubagentModel            *SubagentModel `json:"subagentModel,omitempty"`
+	ProjectID                string         `json:"projectId,omitempty"`
 	Description              string `json:"description,omitempty"`
 	Scope                    `tstype:",extends"`
 	Instructions             string                `json:"instructions"`
@@ -519,10 +526,18 @@ type Conversation struct {
 	FinishedAt      string            `json:"finishedAt,omitempty"`
 	UnreadSequence  int64             `json:"unreadSequence"`
 	ReadSequence    int64             `json:"readSequence,omitempty"`
+	ReadAhead       []ReadRange       `json:"readAhead,omitempty"`
+	KeptReports     []ReadRange       `json:"keptReports,omitempty"`
 	ClearedSequence int64             `json:"clearedSequence,omitempty"`
 	ClearedAt       int64             `json:"clearedAt,omitempty"`
 	PinnedAt        int64             `json:"pinnedAt,omitempty"`
 	Evidences       []SessionEvidence `json:"evidences,omitempty"`
+}
+
+// ReadRange covers (After, Through] in one session's event sequence.
+type ReadRange struct {
+	After   int64 `json:"after"`
+	Through int64 `json:"through"`
 }
 
 type ReadMark struct {
@@ -708,6 +723,12 @@ const (
 	MCPAuthStatusAuthenticated = "authenticated"
 	MCPAuthStatusNeedsAuth     = "needs_auth"
 	MCPAuthStatusExpired       = "expired"
+
+	MCPToolLoadingAuto     = "auto"
+	MCPToolLoadingDirect   = "direct"
+	MCPToolLoadingOnDemand = "on_demand"
+
+	MCPHubServerID = "lever-tools"
 )
 
 // MCPServer is a Lever-managed external MCP server definition. Secret values are
@@ -719,11 +740,14 @@ type MCPServer struct {
 	Transport        string            `json:"transport" tstype:"'stdio' | 'http' | 'sse'"`
 	Enabled          bool              `json:"enabled"`
 	AgentScope       string            `json:"agentScope,omitempty" tstype:"'all' | 'selected'"`
+	ToolLoading      string            `json:"toolLoading,omitempty" tstype:"'auto' | 'direct' | 'on_demand' | ''"`
 	AuthMode         string            `json:"authMode,omitempty" tstype:"'none' | 'headers' | 'oauth' | ''"`
 	AuthStatus       string            `json:"authStatus,omitempty" tstype:"'none' | 'authenticated' | 'needs_auth' | 'expired' | ''"`
 	OAuth            *MCPOAuthConfig   `json:"oauth,omitempty"`
 	Isolation        string            `json:"isolation,omitempty" tstype:"'shared' | 'workspace' | ''"`
 	DisabledTools    []string          `json:"disabledTools,omitempty"`
+	CuaCLIPreferred  bool              `json:"cuaCliPreferred,omitempty"`
+	SchemaCached     bool              `json:"schemaCached,omitempty"`
 	RuntimeStatus    string            `json:"runtimeStatus,omitempty" tstype:"'idle' | 'connecting' | 'ready' | 'needs_auth' | 'backoff' | ''"`
 	RuntimeError     string            `json:"runtimeError,omitempty"`
 	Command          string            `json:"command,omitempty"`
@@ -748,6 +772,7 @@ type MCPServerInput struct {
 	Transport     string            `json:"transport" tstype:"'stdio' | 'http' | 'sse'"`
 	Enabled       bool              `json:"enabled"`
 	AgentScope    string            `json:"agentScope,omitempty" tstype:"'all' | 'selected' | ''"`
+	ToolLoading   string            `json:"toolLoading,omitempty" tstype:"'auto' | 'direct' | 'on_demand' | ''"`
 	AuthMode      string            `json:"authMode,omitempty" tstype:"'none' | 'headers' | 'oauth' | ''"`
 	OAuth         *MCPOAuthConfig   `json:"oauth,omitempty"`
 	Isolation     string            `json:"isolation,omitempty" tstype:"'shared' | 'workspace' | ''"`
@@ -884,6 +909,7 @@ type ProviderCapabilities struct {
 	MultiRoot        bool `json:"multiRoot"`
 	DirectoryContext bool `json:"directoryContext,omitempty"` // Additional paths can be included as context under the runtime's own permissions.
 	MCP              bool `json:"mcp"`
+	MCPToolSearch    bool `json:"mcpToolSearch,omitempty"`
 	Skills           bool `json:"skills"`
 	SkillContext     bool `json:"skillContext,omitempty"`
 	Resume           bool `json:"resume"`
@@ -1013,6 +1039,34 @@ type TopicOpening struct {
 	OriginRunID     string `json:"originRunId,omitempty"`
 	OriginSessionID string `json:"originSessionId,omitempty"`
 	OriginTopic     bool   `json:"originTopic,omitempty"`
+	AutoCreated     bool   `json:"autoCreated,omitempty"`
+}
+
+// ContextReset marks an in-stream context boundary inside a continuous logical session.
+// Messages before AfterSequence remain visible and searchable in the transcript while
+// the runtime begins a clean native session from this boundary.
+type ContextReset struct {
+	ID               string        `json:"id"`
+	Epoch            int           `json:"epoch"`
+	Mode             string        `json:"mode" tstype:"'summary' | 'clear'"`
+	Trigger          string        `json:"trigger,omitempty" tstype:"'manual' | 'idle'"`
+	AfterSequence    int64         `json:"afterSequence"`
+	AfterRunID       string        `json:"afterRunId,omitempty"`
+	Summary          string        `json:"summary,omitempty"`
+	Bullets          []string      `json:"bullets,omitempty"`
+	PreviousNativeID string        `json:"previousNativeId,omitempty"`
+	PreviousContext  *ContextUsage `json:"previousContext,omitempty"`
+	CreatedAt        string        `json:"createdAt"`
+}
+
+type ContextResetInput struct {
+	Mode        string `json:"mode,omitempty" tstype:"'summary' | 'clear'"`
+	ExpectEpoch *int   `json:"expectEpoch,omitempty"`
+}
+
+type ContextResetResult struct {
+	Session Session      `json:"session"`
+	Reset   ContextReset `json:"reset"`
 }
 
 // SessionEvidence stores a lightweight pinned verification status, preview link, or artifact on a Session.
@@ -1040,6 +1094,7 @@ type SessionEvidenceInput struct {
 }
 
 type Session struct {
+	Subagent           bool            `json:"subagent,omitempty"`
 	Runtime            *SessionRuntime `json:"runtime,omitempty"`
 	ProjectID          string          `json:"projectId,omitempty"`
 	WorkingCopyID      string          `json:"workingCopyId,omitempty"`
@@ -1064,6 +1119,7 @@ type Session struct {
 	HandoffFrom        *SessionHandoff         `json:"handoffFrom,omitempty"`
 	Comparison         *ComparisonOrigin       `json:"comparison,omitempty"`
 	Evidences          []SessionEvidence       `json:"evidences,omitempty"`
+	ContextResets      []ContextReset          `json:"contextResets,omitempty"`
 	QueuePaused        bool                    `json:"queuePaused,omitempty"`
 	CreatedAt          string                  `json:"createdAt"`
 }
@@ -1138,6 +1194,7 @@ const (
 )
 
 type SubagentActivity struct {
+	Model      string `json:"model,omitempty"`
 	Prompt     string `json:"prompt,omitempty"`
 	Progress   string `json:"progress,omitempty"`
 	StartedAt  string `json:"startedAt"`
@@ -1197,6 +1254,7 @@ type Run struct {
 	Task                    *RunTask       `json:"task,omitempty"`
 	TaskCompletionRequested bool           `json:"taskCompletionRequested,omitempty"` // Explicit delivery requested by this execution.
 	Sequence                int64          `json:"sequence"`                          // Position in the conversation timeline.
+	PreviousUnreadSequence  *int64         `json:"previousUnreadSequence,omitempty"`
 	UnreadSequence          int64          `json:"unreadSequence,omitempty"`          // Event sequence when this turn last surfaced an unread result or pending request.
 	Input                   string         `json:"input"`
 	ChannelPrompt           string         `json:"channelPrompt,omitempty"`  // Additional instructions captured when a personal channel accepts this turn.
@@ -1352,19 +1410,20 @@ type QuestionOption struct {
 }
 
 type Question struct {
-	ID            string           `json:"id"`
-	Header        string           `json:"header,omitempty"`
-	Text          string           `json:"text"`
-	ActionURL     string           `json:"actionUrl,omitempty"`
-	ActionLabel   string           `json:"actionLabel,omitempty"`
-	Options       []QuestionOption `json:"options"`
-	Multiple      bool             `json:"multiple"`
-	AllowCustom   *bool            `json:"allowCustom,omitempty"`
-	Required      *bool            `json:"required,omitempty"`
-	InitialAnswer string           `json:"initialAnswer,omitempty"`
-	Placeholder   string           `json:"placeholder,omitempty"`
-	InputType     string           `json:"inputType,omitempty"`
-	Secret        bool             `json:"secret,omitempty"`
+	ID               string           `json:"id"`
+	Header           string           `json:"header,omitempty"`
+	Text             string           `json:"text"`
+	ActionURL        string           `json:"actionUrl,omitempty"`
+	ActionLabel      string           `json:"actionLabel,omitempty"`
+	Options          []QuestionOption `json:"options"`
+	Multiple         bool             `json:"multiple"`
+	AllowAttachments bool             `json:"allowAttachments,omitempty"`
+	AllowCustom      *bool            `json:"allowCustom,omitempty"`
+	Required         *bool            `json:"required,omitempty"`
+	InitialAnswer    string           `json:"initialAnswer,omitempty"`
+	Placeholder      string           `json:"placeholder,omitempty"`
+	InputType        string           `json:"inputType,omitempty"`
+	Secret           bool             `json:"secret,omitempty"`
 }
 
 func (q Question) IsRequired() bool {
@@ -1386,6 +1445,9 @@ type RequestClarification struct {
 }
 
 type Request struct {
+	UnreadSequence         int64  `json:"unreadSequence,omitempty"`
+	PreviousUnreadSequence *int64 `json:"previousUnreadSequence,omitempty"`
+
 	NodeID            string                 `json:"nodeId,omitempty"`
 	AnsweredByUserID  string                 `json:"answeredByUserId,omitempty"`
 	ID                string                 `json:"id"`
@@ -1415,12 +1477,20 @@ type RequestOption struct {
 }
 
 type Answer struct {
-	Allow    bool                `json:"allow"`
-	Answers  map[string][]string `json:"answers"`
-	OptionID string              `json:"optionId,omitempty"`
+	AttachmentIDs map[string][]string `json:"attachmentIds,omitempty"`
+	Allow         bool                `json:"allow"`
+	Answers       map[string][]string `json:"answers"`
+	OptionID      string              `json:"optionId,omitempty"`
+}
+
+type ResultReceipt struct {
+	RunID    string `json:"runId"`
+	Sequence int64  `json:"sequence"`
 }
 
 type SendInput struct {
+	ReadResult *ResultReceipt `json:"readResult,omitempty"`
+
 	SharedScope          *SharedScope  `json:"sharedScope,omitempty"`
 	WorkingCopyID        string        `json:"workingCopyId,omitempty"`
 	CommandID            string        `json:"commandId"`
@@ -1716,6 +1786,8 @@ type Overview struct {
 }
 
 type Event struct {
+	ReadAheadChanged bool `json:"readAheadChanged,omitempty"`
+
 	Progress        *TextProgress `json:"progress,omitempty"`
 	ReadSequence    int64         `json:"readSequence,omitempty"`
 	ClearedSequence int64         `json:"clearedSequence,omitempty"`
@@ -1823,6 +1895,7 @@ type DelegationTarget struct {
 }
 
 type DelegatedRun struct {
+	Subagent         bool `json:"subagent,omitempty"`
 	DelegationTarget `tstype:",extends"`
 	DelegationID     string    `json:"delegationId,omitempty"`
 	ParentSessionID  string    `json:"parentSessionId,omitempty"`
@@ -1839,22 +1912,23 @@ type DelegatedRun struct {
 }
 
 type DelegationReceipt struct {
-	DelegationID string `json:"delegationId"`
-	HubID        string `json:"hubId,omitempty"`
-	SpaceID      string `json:"spaceId,omitempty"`
-	DeviceID     string `json:"deviceId,omitempty"`
-	DeviceName   string `json:"deviceName,omitempty"`
-	AgentID      string `json:"agentId"`
-	AgentName    string `json:"agentName"`
-	ChatID       string `json:"chatId"`
-	SessionID    string `json:"sessionId"`
-	Topic        bool   `json:"topic,omitempty"`
-	RunID        string `json:"runId"`
-	Turn         int    `json:"turn,omitempty"`
-	Status       string `json:"status"`
-	Title        string `json:"title,omitempty"`
-	Summary      string `json:"summary,omitempty"`
-	Error        string `json:"error,omitempty"`
+	SubagentModel string `json:"subagentModel,omitempty"`
+	DelegationID  string `json:"delegationId"`
+	HubID         string `json:"hubId,omitempty"`
+	SpaceID       string `json:"spaceId,omitempty"`
+	DeviceID      string `json:"deviceId,omitempty"`
+	DeviceName    string `json:"deviceName,omitempty"`
+	AgentID       string `json:"agentId"`
+	AgentName     string `json:"agentName"`
+	ChatID        string `json:"chatId"`
+	SessionID     string `json:"sessionId"`
+	Topic         bool   `json:"topic,omitempty"`
+	RunID         string `json:"runId"`
+	Turn          int    `json:"turn,omitempty"`
+	Status        string `json:"status"`
+	Title         string `json:"title,omitempty"`
+	Summary       string `json:"summary,omitempty"`
+	Error         string `json:"error,omitempty"`
 }
 
 type RemoteWorkingCopy struct {
@@ -1989,6 +2063,7 @@ type NotificationActionReceipt struct {
 }
 
 type ScriptNotification struct {
+	PreviousNoticeID string `json:"previousNoticeId,omitempty"`
 	ID        string                     `json:"id"`
 	Title     string                     `json:"title"`
 	Body      string                     `json:"body,omitempty"`

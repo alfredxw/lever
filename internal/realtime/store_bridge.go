@@ -12,7 +12,32 @@ import (
 const (
 	hydrateRetryDelay = 150 * time.Millisecond
 	maxHydrateRetries = 5
+	maxStoreRetryWait = time.Second
 )
+
+func storeRetryBackoff(attempt int) time.Duration {
+	if attempt < 0 {
+		attempt = 0
+	}
+	delay := hydrateRetryDelay << min(attempt, 3)
+	if delay > maxStoreRetryWait {
+		return maxStoreRetryWait
+	}
+	return delay
+}
+
+func waitRetryTimer(ctx context.Context, delay time.Duration, wake <-chan struct{}) bool {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-wake:
+		return true
+	case <-timer.C:
+		return true
+	}
+}
 
 var worksEventSet = func() map[string]bool {
 	out := map[string]bool{}
@@ -52,9 +77,19 @@ func WatchStore(
 	if st == nil || onBatch == nil {
 		return
 	}
-	cursor, err := st.LatestEventSequence(ctx)
-	if err != nil {
-		return
+	var cursor int64
+	for attempt := 0; ; attempt++ {
+		var err error
+		cursor, err = st.LatestEventSequence(ctx)
+		if err == nil {
+			break
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		if !waitRetryTimer(ctx, storeRetryBackoff(attempt), nil) {
+			return
+		}
 	}
 
 	if onLive != nil {
@@ -75,19 +110,21 @@ func WatchStore(
 	defer unsubscribe()
 
 	hydrateFailures := 0
+	replayFailures := 0
 	for ctx.Err() == nil {
 		page, err := st.ReplayPage(ctx, cursor)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
 			}
-			select {
-			case <-ctx.Done():
+			delay := storeRetryBackoff(replayFailures)
+			replayFailures++
+			if !waitRetryTimer(ctx, delay, watch) {
 				return
-			case <-watch:
-				continue
 			}
+			continue
 		}
+		replayFailures = 0
 		if hasListeners != nil && !hasListeners() {
 			if (page.Reset || len(page.Events) > 0) && onSkipped != nil {
 				onSkipped()

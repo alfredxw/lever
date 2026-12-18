@@ -207,7 +207,20 @@ type AutomationSnapshot struct {
 	EventTypes  []AutomationEventType `json:"eventTypes"`
 }
 
+type AutomationFollowUp struct {
+	Key      string `json:"key"`
+	Title    string `json:"title"`
+	State    string `json:"state"`
+	Revision string `json:"revision"`
+	NoticeID string `json:"noticeId"`
+	Evidence string `json:"evidence"`
+	Reason   string `json:"reason,omitempty"`
+	Resource string `json:"resource,omitempty"`
+	CheckAt  int64  `json:"checkAt,omitempty"`
+}
+
 type AutomationRun struct {
+	FollowUps        []AutomationFollowUp     `json:"followUps,omitempty"`
 	CanPause         bool                     `json:"canPause,omitempty"`
 	ID               string                   `json:"id"`
 	AutomationID     string                   `json:"automationId"`
@@ -247,11 +260,12 @@ type AutomationRun struct {
 }
 
 type AutomationRunBatchUpdate struct {
-	IDs                 []string `json:"ids"`
-	Done                bool     `json:"done"`
-	SnoozedUntil        *int64   `json:"snoozedUntil,omitempty"`
-	AcceptLinkedIssues  bool     `json:"acceptLinkedIssues,omitempty"`
-	DismissLinkedIssues bool     `json:"dismissLinkedIssues,omitempty"`
+	ResultSequences     map[string]int64 `json:"resultSequences,omitempty"`
+	IDs                 []string         `json:"ids"`
+	Done                bool             `json:"done"`
+	SnoozedUntil        *int64           `json:"snoozedUntil,omitempty"`
+	AcceptLinkedIssues  bool             `json:"acceptLinkedIssues,omitempty"`
+	DismissLinkedIssues bool             `json:"dismissLinkedIssues,omitempty"`
 }
 
 type AutomationRunBatchResult struct {

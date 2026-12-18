@@ -216,24 +216,26 @@ type Option struct {
 	Allow       bool   `json:"allow,omitempty"`
 }
 type Question struct {
-	ID            string   `json:"id"`
-	Header        string   `json:"header,omitempty"`
-	Text          string   `json:"text"`
-	ActionURL     string   `json:"actionUrl,omitempty"`
-	ActionLabel   string   `json:"actionLabel,omitempty"`
-	Multiple      bool     `json:"multiple,omitempty"`
-	AllowCustom   *bool    `json:"allowCustom,omitempty"`
-	Required      *bool    `json:"required,omitempty"`
-	InitialAnswer string   `json:"initialAnswer,omitempty"`
-	Placeholder   string   `json:"placeholder,omitempty"`
-	InputType     string   `json:"inputType,omitempty"`
-	Secret        bool     `json:"secret,omitempty"`
-	Options       []Option `json:"options,omitempty"`
+	ID               string   `json:"id"`
+	Header           string   `json:"header,omitempty"`
+	Text             string   `json:"text"`
+	ActionURL        string   `json:"actionUrl,omitempty"`
+	ActionLabel      string   `json:"actionLabel,omitempty"`
+	Multiple         bool     `json:"multiple,omitempty"`
+	AllowAttachments bool     `json:"allowAttachments,omitempty"`
+	AllowCustom      *bool    `json:"allowCustom,omitempty"`
+	Required         *bool    `json:"required,omitempty"`
+	InitialAnswer    string   `json:"initialAnswer,omitempty"`
+	Placeholder      string   `json:"placeholder,omitempty"`
+	InputType        string   `json:"inputType,omitempty"`
+	Secret           bool     `json:"secret,omitempty"`
+	Options          []Option `json:"options,omitempty"`
 }
 type Answer struct {
-	Allow    bool                `json:"allow"`
-	OptionID string              `json:"optionId,omitempty"`
-	Answers  map[string][]string `json:"answers,omitempty"`
+	AttachmentIDs map[string][]string `json:"attachmentIds,omitempty"`
+	Allow         bool                `json:"allow"`
+	OptionID      string              `json:"optionId,omitempty"`
+	Answers       map[string][]string `json:"answers,omitempty"`
 }
 type MessageQuote struct {
 	RunID  string `json:"runId"`
@@ -559,6 +561,7 @@ const (
 	FeaturePushNotices       = "push_notices_v1"
 	FeatureClearSync         = "clear_sync_v1"
 	FeatureUsage             = "usage_v1"
+	FeatureSubagentModel     = "subagent_model_v1"
 	FeatureModelRefresh      = "model_refresh_v1"
 )
 

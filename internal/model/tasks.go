@@ -279,9 +279,13 @@ type TaskExecution struct {
 	// NotificationState reports whether this execution's completed turn stayed
 	// quiet or was handled. Empty for non-automation executions and old hosts.
 	NotificationState string `json:"notificationState,omitempty" tstype:"'' | 'quiet' | 'active' | 'handled'"`
-	SessionRead       bool   `json:"sessionRead,omitempty"`
-	SessionCleared    bool   `json:"sessionCleared,omitempty"`
-	Done              bool   `json:"done"`
+	// ResultSequence and ReportState describe the displayed turn, even if
+	// other messages arrived in this session after it.
+	ResultSequence int64  `json:"resultSequence,omitempty"`
+	ReportState    string `json:"reportState,omitempty" tstype:"'unread' | 'read' | 'kept'"`
+	SessionRead    bool   `json:"sessionRead,omitempty"`
+	SessionCleared bool   `json:"sessionCleared,omitempty"`
+	Done           bool   `json:"done"`
 }
 
 type TaskLocation struct {
@@ -564,6 +568,7 @@ type TaskDeadlineInput struct {
 }
 
 type TaskReminderSettings struct {
+	KeepReadReports      *bool  `json:"keepReadReports,omitempty"`
 	DefaultRemindOffsets []int  `json:"defaultRemindOffsets"` // Lead minutes (e.g. [30]); empty = disabled by default
 	AllDayReminderTime   string `json:"allDayReminderTime"`   // "HH:MM" local wall time, default "09:00"
 }
@@ -701,6 +706,7 @@ type IssueCreate struct {
 }
 
 type IssueUpdate struct {
+	ResultSequence  int64              `json:"resultSequence,omitempty"`
 	Title           *string            `json:"title,omitempty"`
 	Body            *string            `json:"body,omitempty"`
 	LocalNote       *string            `json:"localNote,omitempty"`
@@ -718,6 +724,7 @@ type IssueUpdate struct {
 }
 
 type IssueBatchUpdate struct {
+	ResultSequences map[string]int64  `json:"resultSequences,omitempty"`
 	IDs             []string          `json:"ids"`
 	Action          string            `json:"action" tstype:"'accept' | 'unaccept' | 'todo' | 'return_to_todo' | 'done' | 'reopen' | 'archive' | 'unarchive' | 'delete' | 'snooze' | 'unsnooze' | 'withdraw' | 'assign' | 'priority'"`
 	SnoozedUntil    int64             `json:"snoozedUntil,omitempty"`

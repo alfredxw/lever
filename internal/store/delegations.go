@@ -80,7 +80,7 @@ func chatDelegationsForChatsTx(ctx context.Context, tx *sql.Tx, chatIDs []string
 	// Collect delegated runs recorded in delegation_runs (multi-turn aware) and
 	// fall back to legacy delegations rows created before delegation_runs existed.
 	rows, err := tx.QueryContext(ctx, `SELECT parent_run_id, parent_session_id, delegation_id, run_id, session_id, chat_id, agent_id, agent_name, is_topic, title, status,
-  turn, turns, provider, model, workspace, working_copy_name, run_data
+  turn, turns, provider, model, workspace, working_copy_name, subagent, run_data
 FROM (
   SELECT dr.parent_run_id AS parent_run_id,
     dr.parent_session_id AS parent_session_id,
@@ -99,6 +99,7 @@ FROM (
     COALESCE(json_extract(child.data,'$.selection.model'),'') AS model,
     COALESCE(json_extract(d.data,'$.workspace'),'') AS workspace,
     COALESCE(json_extract(cs.data,'$.workingCopyName'),'') AS working_copy_name,
+    COALESCE(json_extract(cs.data,'$.subagent'),0) AS subagent,
     child.data AS run_data,
     child.position AS sort_pos,
     dr.created_at AS sort_at
@@ -128,6 +129,7 @@ FROM (
     COALESCE(json_extract(child.data,'$.selection.model'),'') AS model,
     COALESCE(json_extract(d.data,'$.workspace'),'') AS workspace,
     COALESCE(json_extract(cs.data,'$.workingCopyName'),'') AS working_copy_name,
+    COALESCE(json_extract(cs.data,'$.subagent'),0) AS subagent,
     child.data AS run_data,
     child.position AS sort_pos,
     COALESCE(json_extract(child.data,'$.createdAt'),'') AS sort_at
@@ -150,7 +152,7 @@ FROM (
 		if err := rows.Scan(
 			&parentID, &child.ParentSessionID, &child.DelegationID, &child.RunID, &child.SessionID, &child.ChatID,
 			&child.AgentID, &child.AgentName, &child.Topic, &child.Title, &child.Status, &child.Turn, &child.Turns,
-			&child.Provider, &child.Model, &child.Workspace, &child.WorkingCopyName, &rawRun,
+			&child.Provider, &child.Model, &child.Workspace, &child.WorkingCopyName, &child.Subagent, &rawRun,
 		); err != nil {
 			return view, err
 		}
