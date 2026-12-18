@@ -150,6 +150,7 @@ func PeerList(ctx context.Context, root, path, dataDir string) ([]model.FileEntr
 	}
 	return out, nil
 }
+
 // PeerListHost lists a canonical host directory read-only for remote peers,
 // applying sensitive-path checks, custom allow filtering, and single-link regular-file checks.
 func PeerListHost(ctx context.Context, canonical string, allow func(string) bool) ([]model.FileEntry, error) {
@@ -239,6 +240,26 @@ func OpenPeerAsset(root, path, dataDir string) (*os.File, string, error) {
 }
 
 func PeerFile(root, path, dataDir string, write *model.FileWrite) (model.FileContent, error) {
+	return PeerFileContext(context.Background(), root, path, dataDir, write)
+}
+
+func PeerFileContext(ctx context.Context, root, path, dataDir string, write *model.FileWrite) (model.FileContent, error) {
+	if write == nil {
+		return peerFile(root, path, dataDir, nil)
+	}
+	if write.RootPath != root {
+		return model.FileContent{}, ErrFileConflict
+	}
+	m, err := beginMutation(ctx, root, path, "write", "", true)
+	if err != nil {
+		return model.FileContent{}, saveError(err)
+	}
+	defer m.release()
+	file, err := peerFile(m.root, path, dataDir, write)
+	return file, saveError(err)
+}
+
+func peerFile(root, path, dataDir string, write *model.FileWrite) (model.FileContent, error) {
 	var empty model.FileContent
 	if write == nil && (path == "" || path == ".") {
 		dir, err := peerDirectory(root, ".", dataDir, false)
@@ -268,9 +289,6 @@ func PeerFile(root, path, dataDir string, write *model.FileWrite) (model.FileCon
 	}
 	defer f.Close()
 	if write != nil {
-		if write.RootPath != root {
-			return empty, ErrFileConflict
-		}
 		return writeFileAt(parent, path, write.Content, write.Version)
 	}
 	return readFile(f, path)
@@ -289,8 +307,17 @@ func guardedParent(root, path, dataDir string, write bool) (*os.Root, error) {
 }
 
 func PeerCreate(root, path, dataDir string, directory bool) (model.FileEntry, error) {
+	return PeerCreateContext(context.Background(), root, path, dataDir, directory)
+}
+
+func PeerCreateContext(ctx context.Context, root, path, dataDir string, directory bool) (model.FileEntry, error) {
+	m, err := beginMutation(ctx, root, path, "create", "", true)
+	if err != nil {
+		return model.FileEntry{}, err
+	}
+	defer m.release()
 	entry := model.FileEntry{Name: filepath.Base(path), Path: path, Directory: directory}
-	parent, err := guardedParent(root, path, dataDir, true)
+	parent, err := guardedParent(m.root, path, dataDir, true)
 	if err != nil {
 		return entry, err
 	}
@@ -308,10 +335,17 @@ func PeerCreate(root, path, dataDir string, directory bool) (model.FileEntry, er
 }
 
 func PeerChange(root, path, dataDir, op, destination string) (model.FileEntry, error) {
-	fileWriteMu.Lock()
-	defer fileWriteMu.Unlock()
+	return PeerChangeContext(context.Background(), root, path, dataDir, op, destination)
+}
+
+func PeerChangeContext(ctx context.Context, root, path, dataDir, op, destination string) (model.FileEntry, error) {
 	var entry model.FileEntry
-	parent, err := guardedParent(root, path, dataDir, true)
+	m, err := beginMutation(ctx, root, path, op, destination, true)
+	if err != nil {
+		return entry, err
+	}
+	defer m.release()
+	parent, err := guardedParent(m.root, path, dataDir, true)
 	if err != nil {
 		return entry, err
 	}
@@ -339,27 +373,12 @@ func PeerChange(root, path, dataDir, op, destination string) (model.FileEntry, e
 		return entry, ErrInvalidFile
 	}
 	if op == "duplicate" {
-		ext := filepath.Ext(path)
-		if info.IsDir() || ext == name {
-			ext = ""
-		}
-		base := strings.TrimSuffix(path, ext)
-		for i := 1; ; i++ {
-			suffix := " copy"
-			if i > 1 {
-				suffix = fmt.Sprintf(" copy %d", i)
-			}
-			destination = base + suffix + ext
-			_, err = parent.Lstat(filepath.Base(destination))
-			if os.IsNotExist(err) {
-				break
-			}
-			if err != nil {
-				return entry, err
-			}
+		destination, err = m.duplicateName(parent, path, info.IsDir())
+		if err != nil {
+			return entry, err
 		}
 	}
-	dest, err := guardedParent(root, destination, dataDir, true)
+	dest, err := guardedParent(m.root, destination, dataDir, true)
 	if err != nil {
 		return entry, err
 	}
