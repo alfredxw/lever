@@ -28,6 +28,7 @@
   const TARGETS = new Set([
     "macos_arm64",
     "windows_x64",
+    "ios_testflight",
     "android_apk",
     "relay_deploy",
     "checksums",

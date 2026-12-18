@@ -106,14 +106,15 @@ Install and set up Lever (https://github.com/alfredxw/lever) on this machine in 
 2. Optional migration (ask me first): Once Lever is running, ask if I also want to migrate existing projects and scheduled tasks from other local Agent apps (such as Codex App or Claude Code) into Lever; if I skip, stop there. If I confirm, scan and show me a migration plan first (mapping projects to Lever Agents with directory Scopes via `agent create`, and schedules to Automations via `automations import-codex --dry-run` for Codex App or `automations create` for other tools), and wait for my confirmation before creating anything or disabling the original schedules.
 ```
 
-### Download Installers from GitHub Releases
+### Manual installation
 
-If you prefer manual installation, download the latest release from [GitHub Releases](https://github.com/alfredxw/lever/releases/latest) (see all versions on the [Releases page](https://github.com/alfredxw/lever/releases)):
+For iOS, join the TestFlight beta below. For other platforms, download the latest release from [GitHub Releases](https://github.com/alfredxw/lever/releases/latest) (see all versions on the [Releases page](https://github.com/alfredxw/lever/releases)):
 
-| Platform | Release Asset | How to Install |
+| Platform | Download | How to Install |
 | :--- | :--- | :--- |
 | **macOS (Apple Silicon)** | `lever-<version>-macos-arm64.dmg` | Open the DMG and drag **Lever** into **Applications**. |
 | **Windows (x64)** | `lever-<version>-windows-amd64-setup.exe` | Run the installer. Windows SmartScreen may show a warning because the installer is unsigned. |
+| **iOS** | [Join the TestFlight beta](https://testflight.apple.com/join/Jg2qQPQw) | Open the invitation on your iPhone, install TestFlight if needed, then accept the invitation and install Lever. |
 | **Android** | `lever-mobile-<version>-android.apk` | Install the APK (includes offline Demo Mode), then pair via LAN Direct, Lever Cloud, or Blind Relay. |
 | **Self-hosted Blind Relay (Linux)** | `lever-relay-<version>-linux-<arch>.tar.gz` + `lever-relay-deploy-<version>.tar.gz` | Choose `amd64` or `arm64` (includes stateless `lever-relay`, bundled zero-knowledge Web workbench, and optional `lever-node`), then follow the [Relay deployment guide](deploy/relay/README.md). |
 

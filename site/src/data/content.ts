@@ -61,6 +61,7 @@ export interface SiteCopy {
     primaryCtaDefault: string;
     primaryCtaMac: string;
     primaryCtaWin: string;
+    primaryCtaIos: string;
     primaryCtaAndroid: string;
     secondaryCta: string;
     copiedCta: string;
@@ -100,7 +101,7 @@ export interface SiteCopy {
     installPrompt: string;
     downloadHeading: string;
     platforms: {
-      key: "macos" | "windows" | "android" | "relay";
+      key: "macos" | "windows" | "ios" | "android" | "relay";
       name: string;
       spec: string;
       action: string;
@@ -145,6 +146,7 @@ export const SITE_COPY: Record<Locale, SiteCopy> = {
       primaryCtaDefault: "Download Lever",
       primaryCtaMac: "Download for macOS",
       primaryCtaWin: "Download for Windows",
+      primaryCtaIos: "Join the TestFlight beta",
       primaryCtaAndroid: "Download Android APK",
       secondaryCta: "Install via your Agent",
       copiedCta: "Install prompt copied",
@@ -304,6 +306,7 @@ export const SITE_COPY: Record<Locale, SiteCopy> = {
       platforms: [
         { key: "macos", name: "macOS", spec: "Apple Silicon (.dmg)", action: "Download" },
         { key: "windows", name: "Windows", spec: "x64 Installer (.exe)", action: "Download" },
+        { key: "ios", name: "iOS", spec: "TestFlight", action: "Join beta" },
         { key: "android", name: "Android", spec: "Companion (.apk)", action: "Download" },
         { key: "relay", name: "Linux Relay", spec: "amd64 · arm64 · Compose", action: "Deploy kit" },
       ],
@@ -354,6 +357,7 @@ export const SITE_COPY: Record<Locale, SiteCopy> = {
       primaryCtaDefault: "下载 Lever",
       primaryCtaMac: "下载 macOS 版",
       primaryCtaWin: "下载 Windows 版",
+      primaryCtaIos: "加入 TestFlight 测试",
       primaryCtaAndroid: "下载 Android APK",
       secondaryCta: "让现有 Agent 帮你装",
       copiedCta: "已复制安装提示词",
@@ -505,6 +509,7 @@ export const SITE_COPY: Record<Locale, SiteCopy> = {
       platforms: [
         { key: "macos", name: "macOS", spec: "Apple Silicon (.dmg)", action: "下载" },
         { key: "windows", name: "Windows", spec: "x64 安装器 (.exe)", action: "下载" },
+        { key: "ios", name: "iOS", spec: "TestFlight", action: "加入测试" },
         { key: "android", name: "Android", spec: "移动端 (.apk)", action: "下载" },
         { key: "relay", name: "Linux Relay", spec: "amd64 · arm64 · Compose", action: "部署包" },
       ],

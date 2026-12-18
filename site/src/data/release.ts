@@ -1,6 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
 
+export const iosTestFlightUrl = "https://testflight.apple.com/join/Jg2qQPQw";
+
 export interface ReleaseInfo {
   version: string;
   tag: string;

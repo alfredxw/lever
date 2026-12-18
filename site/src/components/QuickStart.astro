@@ -1,6 +1,6 @@
 ---
 import type { SiteCopy } from "../data/content";
-import type { ReleaseInfo } from "../data/release";
+import { iosTestFlightUrl, type ReleaseInfo } from "../data/release";
 
 interface Props {
   copy: SiteCopy;
@@ -12,12 +12,14 @@ const { copy, release } = Astro.props;
 const downloadHref = {
   macos: release.assets.macosArm64.url,
   windows: release.assets.windowsX64.url,
+  ios: iosTestFlightUrl,
   android: release.assets.androidApk.url,
   relay: release.assets.relayDeploy.url,
 };
 const downloadTarget = {
   macos: "macos_arm64",
   windows: "windows_x64",
+  ios: "ios_testflight",
   android: "android_apk",
   relay: "relay_deploy",
 } as const;
@@ -113,7 +115,7 @@ const downloadTarget = {
         </span>
       </div>
 
-      <div class="hairline-grid grid grid-cols-1 gap-px sm:grid-cols-2 lg:grid-cols-4">
+      <div class="hairline-grid grid grid-cols-1 gap-px sm:grid-cols-2 lg:grid-cols-5">
         {
           copy.quickStart.platforms.map((platform) => (
             <a
@@ -121,7 +123,7 @@ const downloadTarget = {
               data-analytics-event="download_click"
               data-analytics-location="quickstart"
               data-analytics-target={downloadTarget[platform.key]}
-              class="hairline-cell group flex items-center justify-between gap-3 p-4 transition-colors hover:bg-[var(--control-hover)] focus-visible:bg-[var(--control-focus)] sm:flex-col sm:items-start sm:justify-between sm:p-5"
+              class="hairline-cell group flex items-center justify-between gap-3 p-4 transition-colors hover:bg-[var(--control-hover)] focus-visible:bg-[var(--control-focus)] sm:max-lg:last:col-span-2 sm:flex-col sm:items-start sm:justify-between sm:p-5"
             >
               <div>
                 <div class="text-[15px] font-semibold text-[var(--foreground)]">

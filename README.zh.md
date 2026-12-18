@@ -108,12 +108,13 @@
 
 ### 手动下载安装包
 
-也可以前往 [GitHub Releases](https://github.com/alfredxw/lever/releases/latest) 直接下载最新版本安装包（历史版本见 [Releases 列表](https://github.com/alfredxw/lever/releases)）：
+iOS 通过下方 TestFlight 邀请安装测试版。其他平台可前往 [GitHub Releases](https://github.com/alfredxw/lever/releases/latest) 直接下载最新版本安装包（历史版本见 [Releases 列表](https://github.com/alfredxw/lever/releases)）：
 
-| 平台 | 发布包 | 安装方式 |
+| 平台 | 下载入口 | 安装方式 |
 | :--- | :--- | :--- |
 | **macOS（Apple Silicon）** | `lever-<version>-macos-arm64.dmg` | 打开 DMG，将 **Lever** 拖入「应用程序」。 |
 | **Windows（x64）** | `lever-<version>-windows-amd64-setup.exe` | 运行安装程序。安装器未签名，可能出现 SmartScreen 提示。 |
+| **iOS** | [加入 TestFlight 测试](https://testflight.apple.com/join/Jg2qQPQw) | 在 iPhone 上打开邀请链接，按提示安装 TestFlight，接受邀请并安装 Lever。 |
 | **Android** | `lever-mobile-<version>-android.apk` | 安装 APK（内置离线演示模式），再通过局域网直连、Lever Cloud 或自建独立盲中继与电脑配对。 |
 | **自托管盲中继（Linux）** | `lever-relay-<version>-linux-<arch>.tar.gz` + `lever-relay-deploy-<version>.tar.gz` | 按服务器架构选择 `amd64` 或 `arm64`（含无状态盲中继、内置零知识 Cloud Web 工作台与可选 `lever-node`），参考 [Relay 部署说明](deploy/relay/README.md)。 |
 

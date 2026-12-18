@@ -1,5 +1,11 @@
 # Lever 移动端
 
+## 安装 iOS 测试版
+
+在 iPhone 上打开 [Lever 的 TestFlight 邀请](https://testflight.apple.com/join/Jg2qQPQw)。如果还没有 TestFlight，先按页面提示从 App Store 安装，再回到邀请页。接受邀请后，点「安装」即可使用 Lever，无需 Xcode。
+
+## 连接电脑
+
 手机端支持三种连接方式：
 
 - **局域网直连（LAN Direct）**：无需部署任何服务。在同一 Wi-Fi 下，打开电脑端「设置 → 远程与设备」点击「配对新设备」，用手机 Lever 扫描局域网二维码或粘贴配对链接，即可通过 TLS 1.3 证书钉扎直连本机，并浏览与操作已开放 Agent 的对话与历史话题。
