@@ -61,7 +61,14 @@ func codexSharedEntry(item object, turn, id, at string) (sharedEntry, bool) {
 	case "filechange":
 		entry.Title, entry.Text = "File changes", pretty(item["changes"])
 	case "mcptoolcall", "dynamictoolcall":
-		if title, ok := codexToolSurfaceTitle(item); ok && kind == "mcptoolcall" {
+		displayArgs := item["arguments"]
+		if pres, ok := mcpHubToolDisplay(str(item["server"]), str(item["tool"]), obj(item["arguments"])); ok && kind == "mcptoolcall" {
+			entry.Title = pres.Title
+			if pres.Action != "" {
+				entry.ToolAction = pres.Action
+			}
+			displayArgs = pres.DisplayInput
+		} else if title, ok := codexToolSurfaceTitle(item); ok && kind == "mcptoolcall" {
 			entry.Title = title
 		} else {
 			entry.Title = str(item["tool"])
@@ -70,7 +77,7 @@ func codexSharedEntry(item object, turn, id, at string) (sharedEntry, bool) {
 			}
 		}
 		result := obj(item["result"])
-		parts := []string{pretty(item["arguments"])}
+		parts := []string{pretty(displayArgs)}
 		for _, value := range append(arr(result["content"]), arr(item["contentItems"])...) {
 			part := obj(value)
 			switch str(part["type"]) {
@@ -149,47 +156,50 @@ func readSharedCodexEntry(ctx context.Context, config model.Provider, id, messag
 		entry, _ := codexSharedEntry(item, turnID, itemID, "")
 		return entry, err
 	}
-	client, err := openDiscovery(ctx, config, "", nil)
+	if threads[0].mode != "paginated" {
+		var entry sharedEntry
+		err := walkSharedCodexTurns(ctx, config, id, 8, func(turn object) bool {
+			if str(turn["id"]) != turnID {
+				return true
+			}
+			for _, value := range arr(turn["items"]) {
+				if item := obj(value); str(item["id"]) == itemID {
+					entry, _ = codexSharedEntry(item, turnID, itemID, "")
+					break
+				}
+			}
+			return false
+		})
+		if err != nil {
+			return sharedEntry{}, err
+		}
+		if entry.ID == "" {
+			return sharedEntry{}, os.ErrNotExist
+		}
+		return entry, nil
+	}
+	client, err := openCodexHistory(ctx, config)
 	if err != nil {
 		return sharedEntry{}, err
 	}
 	defer client.close()
-	if threads[0].mode == "paginated" {
-		params := object{"threadId": id, "turnId": turnID, "limit": 32}
-		for {
-			result, err := client.call("thread/items/list", params)
-			if err != nil {
-				return sharedEntry{}, err
-			}
-			for _, value := range arr(result["data"]) {
-				if item := obj(obj(value)["item"]); str(item["id"]) == itemID {
-					entry, _ := codexSharedEntry(item, turnID, itemID, "")
-					return entry, nil
-				}
-			}
-			cursor := str(result["nextCursor"])
-			if cursor == "" {
-				break
-			}
-			params["cursor"] = cursor
-		}
-	} else {
-		turns, err := codexLegacySharedTurns(client, id)
+	params := object{"threadId": id, "turnId": turnID, "limit": 32}
+	for {
+		result, err := client.call("thread/items/list", params)
 		if err != nil {
 			return sharedEntry{}, err
 		}
-		for _, value := range turns {
-			turn := obj(value)
-			if str(turn["id"]) != turnID {
-				continue
-			}
-			for _, value := range arr(turn["items"]) {
-				if item := obj(value); str(item["id"]) == itemID {
-					entry, _ := codexSharedEntry(item, turnID, itemID, "")
-					return entry, nil
-				}
+		for _, value := range arr(result["data"]) {
+			if item := obj(obj(value)["item"]); str(item["id"]) == itemID {
+				entry, _ := codexSharedEntry(item, turnID, itemID, "")
+				return entry, nil
 			}
 		}
+		cursor := str(result["nextCursor"])
+		if cursor == "" {
+			break
+		}
+		params["cursor"] = cursor
 	}
 	return sharedEntry{}, os.ErrNotExist
 }

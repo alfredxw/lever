@@ -11,7 +11,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"sync"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -26,7 +26,6 @@ var (
 	ErrInvalidFile        = errors.New("file cannot be edited")
 	ErrDirectory          = errors.New("path is a directory")
 	ErrUnsupportedPreview = errors.New("file format is not supported for text preview")
-	fileWriteMu           sync.Mutex
 )
 
 func Canonical(path string) (string, error) {
@@ -172,12 +171,16 @@ func markGitIgnored(ctx context.Context, directory string, entries []model.FileE
 // Create adds one empty entry without replacing any existing file or directory.
 // OpenRoot confines both path traversal and symlink resolution to the scope.
 func Create(root, path string, directory bool) (model.FileEntry, error) {
-	if err := validateEntryPath(path); err != nil {
+	return CreateContext(context.Background(), root, path, directory)
+}
+
+func CreateContext(ctx context.Context, root, path string, directory bool) (model.FileEntry, error) {
+	m, err := beginMutation(ctx, root, path, "create", "", false)
+	if err != nil {
 		return model.FileEntry{}, err
 	}
-	fileWriteMu.Lock()
-	defer fileWriteMu.Unlock()
-	r, err := os.OpenRoot(root)
+	defer m.release()
+	r, err := os.OpenRoot(m.root)
 	if err != nil {
 		return model.FileEntry{}, err
 	}
@@ -261,21 +264,44 @@ func CreateText(root, path, content string) error {
 	if len(content) > MaxFileBytes || !utf8.ValidString(content) || strings.ContainsRune(content, 0) {
 		return ErrInvalidFile
 	}
-	r, err := os.OpenRoot(root)
+	m, err := beginMutation(context.Background(), root, path, "create", "", false)
+	if err != nil {
+		return err
+	}
+	defer m.release()
+	r, err := os.OpenRoot(m.root)
 	if err != nil {
 		return err
 	}
 	defer r.Close()
-	return CreateFile(r, path, []byte(content))
+	return createFileAt(r, path, []byte(content))
 }
 
 // CreateFile publishes bytes through a same-directory temporary file.
 func CreateFile(root *os.Root, path string, data []byte) error {
-	if err := validateEntryPath(path); err != nil {
+	m, err := beginMutation(context.Background(), root.Name(), path, "create", "", false)
+	if err != nil {
 		return err
 	}
-	fileWriteMu.Lock()
-	defer fileWriteMu.Unlock()
+	defer m.release()
+	if !directoryStillNamed(root) {
+		return ErrFileConflict
+	}
+	return createFileAt(root, path, data)
+}
+
+// A directory handle follows a rename. Check the name as well as the handle
+// for callers that already held it, and for moves by tools outside our queue.
+func directoryStillNamed(dir *os.Root) bool {
+	opened, err := dir.Stat(".")
+	if err != nil {
+		return false
+	}
+	current, err := os.Stat(dir.Name())
+	return err == nil && os.SameFile(opened, current)
+}
+
+func createFileAt(root *os.Root, path string, data []byte) error {
 	parent, err := root.OpenRoot(filepath.Dir(filepath.FromSlash(path)))
 	if err != nil {
 		return err
@@ -292,29 +318,41 @@ func CreateFile(root *os.Root, path string, data []byte) error {
 // Write replaces a complete text file. The version is the last content the
 // editor read, so stale browser drafts cannot silently overwrite newer content.
 func Write(root, path, content, version string) (model.FileContent, error) {
-	if !filepath.IsLocal(path) {
-		return model.FileContent{}, ErrInvalidFile
-	}
-	r, err := os.OpenRoot(root)
+	return WriteContext(context.Background(), root, path, content, version)
+}
+
+func WriteContext(ctx context.Context, root, path, content, version string) (model.FileContent, error) {
+	m, err := beginMutation(ctx, root, path, "write", "", false)
 	if err != nil {
-		return model.FileContent{}, err
+		return model.FileContent{}, saveError(err)
+	}
+	defer m.release()
+	r, err := os.OpenRoot(m.root)
+	if err != nil {
+		return model.FileContent{}, saveError(err)
 	}
 	defer r.Close()
 	parent, err := r.OpenRoot(filepath.Dir(filepath.FromSlash(path)))
 	if err != nil {
-		return model.FileContent{}, err
+		return model.FileContent{}, saveError(err)
 	}
 	defer parent.Close()
-	return writeFileAt(parent, path, content, version)
+	file, err := writeFileAt(parent, path, content, version)
+	return file, saveError(err)
+}
+
+// A missing target on a versioned save means the draft has lost its base.
+func saveError(err error) error {
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+		return ErrFileConflict
+	}
+	return err
 }
 
 func writeFileAt(parent *os.Root, path, content, version string) (model.FileContent, error) {
-	if !filepath.IsLocal(path) || version == "" || len(content) > MaxFileBytes || !utf8.ValidString(content) || strings.ContainsRune(content, 0) {
+	if version == "" || len(content) > MaxFileBytes || !utf8.ValidString(content) || strings.ContainsRune(content, 0) {
 		return model.FileContent{}, fmt.Errorf("%w: expected complete UTF-8 text up to 2 MiB and a file version", ErrInvalidFile)
 	}
-	// Serialize the check and replacement across tabs, clients and overlapping roots.
-	fileWriteMu.Lock()
-	defer fileWriteMu.Unlock()
 	name := filepath.Base(path)
 	info, err := parent.Lstat(name)
 	if err != nil {
@@ -346,6 +384,9 @@ func writeFileAt(parent *os.Root, path, content, version string) (model.FileCont
 	}
 	// A response may have been lost after the previous write succeeded.
 	if current.Content == content {
+		if !directoryStillNamed(parent) {
+			return model.FileContent{}, ErrFileConflict
+		}
 		return current, nil
 	}
 	if current.Version != version {
@@ -367,7 +408,7 @@ func writeFileAt(parent *os.Root, path, content, version string) (model.FileCont
 	}
 	latest, err := readFile(f, path)
 	f.Close()
-	if err != nil || latest.Version != version {
+	if err != nil || latest.Version != version || !directoryStillNamed(parent) {
 		return model.FileContent{}, ErrFileConflict
 	}
 	if err = parent.Rename(tempName, name); err != nil {

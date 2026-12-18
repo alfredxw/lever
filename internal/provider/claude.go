@@ -249,6 +249,9 @@ func claude(ctx context.Context, in Input, sink Sink) (outcome error) {
 			}
 		}
 		args := []string{"-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--replay-user-messages", "--permission-mode", nativePermission, "--allow-dangerously-skip-permissions", "--permission-prompt-tool", "stdio"}
+		if in.ManagedSubagents || in.Session.Subagent {
+			args = append(args, "--disallowedTools", "Agent", "Task")
+		}
 		if in.Selection.Model != "" {
 			args = append(args, "--model", in.Selection.Model)
 		}
@@ -328,6 +331,9 @@ func claude(ctx context.Context, in Input, sink Sink) (outcome error) {
 				cliRelay.close()
 			}
 			return err
+		}
+		if in.NativeSubagentModel != "" {
+			cmd.Env = setEnv(cmd.Env, "CLAUDE_CODE_SUBAGENT_MODEL="+in.NativeSubagentModel, "CLAUDE_CODE_SUBAGENT_MODEL_FORCE=1")
 		}
 		if in.Session.ID != "" && envValue(cmd.Env, "CLAUDE_CODE_TASK_LIST_ID") == "" {
 			cmd.Env = setEnv(cmd.Env, "CLAUDE_CODE_TASK_LIST_ID="+in.Session.ID)
@@ -454,7 +460,7 @@ func claude(ctx context.Context, in Input, sink Sink) (outcome error) {
 	if taskTailer != nil {
 		taskChunks = taskTailer.out
 	}
-	subagents := claudeSubagents{calls: map[string]*subagent{}, tasks: map[string]*subagent{}, tools: map[string]*subagent{}}
+	subagents := claudeSubagents{pinnedModel: in.NativeSubagentModel, calls: map[string]*subagent{}, tasks: map[string]*subagent{}, tools: map[string]*subagent{}}
 	nextAssistantBlock := map[string]int{}
 	messageTextIDs := map[string][]string{}
 	messageStopReason := map[string]string{}
@@ -1756,10 +1762,16 @@ func claudeApproval(ctx context.Context, p *device.Process, sink Sink, frame obj
 	if blocked := strings.TrimSpace(cmp.Or(str(r["blocked_path"]), str(r["blockedPath"]))); blocked != "" {
 		detailParts = append(detailParts, "Path: "+blocked)
 	}
-	if formatted := pretty(input); formatted != "" {
+	displayInput := any(input)
+	hubTitle := ""
+	if pres, ok := mcpHubToolDisplay("", name, input); ok {
+		hubTitle = pres.Title
+		displayInput = pres.DisplayInput
+	}
+	if formatted := pretty(displayInput); formatted != "" {
 		detailParts = append(detailParts, formatted)
 	}
-	title := strings.TrimSpace(cmp.Or(str(r["display_name"]), str(r["title"]), name))
+	title := strings.TrimSpace(cmp.Or(hubTitle, str(r["display_name"]), str(r["title"]), name))
 	request := model.Request{Kind: "approval", Title: title, Detail: clip(strings.Join(detailParts, "\n\n")), Questions: []model.Question{}, SubagentID: subagentID}
 	sessionUpdates := []object(nil)
 	if name == "AskUserQuestion" {
@@ -1777,10 +1789,11 @@ func claudeApproval(ctx context.Context, p *device.Process, sink Sink, frame obj
 				header = fmt.Sprintf("Question %d", i+1)
 			}
 			question := model.Question{
-				ID:      str(q["question"]),
-				Header:  header,
-				Text:    text,
-				Options: []model.QuestionOption{},
+				ID:               str(q["question"]),
+				AllowAttachments: true,
+				Header:           header,
+				Text:             text,
+				Options:          []model.QuestionOption{},
 			}
 			question.Multiple, _ = q["multiSelect"].(bool)
 			for _, o := range arr(q["options"]) {

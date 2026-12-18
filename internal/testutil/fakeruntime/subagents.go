@@ -3,7 +3,7 @@ package main
 func startCodexSubagents(parent, turn string) {
 	child := parent + "-child"
 	send(object{"method": "item/completed", "params": object{"threadId": parent, "turnId": turn, "item": object{
-		"id": "spawn-new", "type": "subAgentActivity", "kind": "started", "agentThreadId": child, "agentPath": "/root/check_sources",
+		"id": "spawn-new", "type": "subAgentActivity", "kind": "started", "agentThreadId": child, "agentPath": "/root/check_sources", "model": "fixture-child",
 	}}})
 	send(object{"method": "item/completed", "params": object{"threadId": parent, "turnId": turn, "item": object{
 		"id": "spawn-old", "type": "collabAgentToolCall", "tool": "spawnAgent", "status": "completed", "receiverThreadIds": []string{parent + "-unfinished"},
@@ -39,6 +39,7 @@ func startClaudeSubagents(session string) {
 			"type": "tool_result", "tool_use_id": work.call, "content": "Async agent launched successfully.",
 		}}}})
 	}
+	send(object{"type": "assistant", "parent_tool_use_id": "call-1", "message": object{"model": "fixture-child", "content": []object{}}})
 	send(object{"type": "result", "parent_tool_use_id": "call-1", "subtype": "success", "result": "child-only"})
 	send(object{"type": "system", "subtype": "task_progress", "session_id": session, "task_id": "task-1", "description": "Reading the sources"})
 	send(object{"type": "control_request", "request_id": "subagent-approval", "parent_tool_use_id": "call-1", "request": object{"subtype": "can_use_tool", "tool_name": "Bash", "input": object{"command": "echo read-only fixture"}}})

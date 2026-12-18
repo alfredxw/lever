@@ -10,12 +10,14 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"lever/internal/device"
 	"lever/internal/model"
 	"lever/internal/sqlitedb"
 )
@@ -258,59 +260,29 @@ func sharedCodexHistory(ctx context.Context, config model.Provider, thread share
 
 func readCodexSharedAPI(ctx context.Context, config model.Provider, thread sharedCodexThread, limit int) (codexSharedState, []model.SharedMessage, bool, error) {
 	var state codexSharedState
-	client, err := openDiscovery(ctx, config, "", nil)
-	if err != nil {
-		return state, nil, false, err
-	}
-	defer client.close()
 	page := sharedPage{remaining: limit}
 	turnCitations := map[string]codexCitationIndex{}
-	addTurns := func(turns []any) {
-		if state.turn == "" && len(turns) > 0 {
-			last := obj(turns[0])
-			startedAt, _ := last["startedAt"].(float64)
-			state = codexSharedState{turn: str(last["id"]), status: str(last["status"]), startedAt: int64(startedAt)}
+	err := walkSharedCodexTurns(ctx, config, thread.ID, limit, func(turn object) bool {
+		turnID := str(turn["id"])
+		if state.turn == "" {
+			startedAt, _ := turn["startedAt"].(float64)
+			state = codexSharedState{turn: turnID, status: str(turn["status"]), startedAt: int64(startedAt)}
 		}
 		if limit == 0 {
-			return
+			return false
 		}
-		for _, value := range turns {
-			turn := obj(value)
-			turnID := str(turn["id"])
-			items := arr(turn["items"])
-			for index := len(items) - 1; index >= 0; index-- {
-				item := obj(items[index])
-				recordCodexSharedCitations(turnCitations, turnID, item)
-				if entry, ok := codexSharedEntry(item, turnID, str(item["id"]), ""); ok && !page.add(entry) {
-					return
-				}
+		items := arr(turn["items"])
+		for index := len(items) - 1; index >= 0; index-- {
+			item := obj(items[index])
+			recordCodexSharedCitations(turnCitations, turnID, item)
+			if entry, ok := codexSharedEntry(item, turnID, str(item["id"]), ""); ok && !page.add(entry) {
+				return false
 			}
 		}
-	}
-	if thread.mode == "paginated" {
-		params := object{"threadId": thread.ID, "limit": min(max(1, limit), 20), "itemsView": "full", "sortDirection": "desc"}
-		if limit == 0 {
-			params["itemsView"] = "notLoaded"
-		}
-		for {
-			result, err := client.call("thread/turns/list", params)
-			if err != nil {
-				return state, nil, false, err
-			}
-			addTurns(arr(result["data"]))
-			cursor := str(result["nextCursor"])
-			if limit == 0 || page.more || cursor == "" {
-				break
-			}
-			params["cursor"] = cursor
-		}
-	} else {
-		turns, err := codexLegacySharedTurns(client, thread.ID)
-		if err != nil {
-			return state, nil, false, err
-		}
-		slices.Reverse(turns)
-		addTurns(turns)
+		return true
+	})
+	if err != nil {
+		return state, nil, false, err
 	}
 	return state, applyCodexSharedCitations(page.messages(), turnCitations), page.more, nil
 }
@@ -338,9 +310,42 @@ func applyCodexSharedCitations(messages []model.SharedMessage, turns map[string]
 	return messages
 }
 
-func codexLegacySharedTurns(client *nativeClient, id string) ([]any, error) {
-	result, err := client.call("thread/read", object{"threadId": id, "includeTurns": true})
-	return arr(obj(result["thread"])["turns"]), err
+// A single turn can contain large inline images or tool results. Keep the
+// larger frame budget local to read-only history requests.
+func openCodexHistory(ctx context.Context, config model.Provider) (*nativeClient, error) {
+	return startNativeClient(ctx, config, "", nil, 15*time.Second, func(cmd *exec.Cmd) (*device.Process, error) {
+		return device.StartFrames(cmd, 128<<20)
+	})
+}
+
+// Codex supports turns/list even for legacy rollouts. Read newest first and
+// stop as soon as the caller has enough messages or found the requested item.
+func walkSharedCodexTurns(ctx context.Context, config model.Provider, id string, limit int, visit func(object) bool) error {
+	client, err := openCodexHistory(ctx, config)
+	if err != nil {
+		return err
+	}
+	defer client.close()
+	params := object{"threadId": id, "limit": min(max(1, limit), 8), "itemsView": "full", "sortDirection": "desc"}
+	if limit == 0 {
+		params["itemsView"] = "notLoaded"
+	}
+	for {
+		result, err := client.call("thread/turns/list", params)
+		if err != nil {
+			return err
+		}
+		for _, value := range arr(result["data"]) {
+			if !visit(obj(value)) {
+				return nil
+			}
+		}
+		cursor := str(result["nextCursor"])
+		if cursor == "" {
+			return nil
+		}
+		params["cursor"] = cursor
+	}
 }
 
 // Codex Desktop's owning window runs the turn. A second app-server must never

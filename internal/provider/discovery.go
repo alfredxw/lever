@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"time"
 
 	"lever/internal/device"
@@ -26,6 +27,10 @@ func openDiscovery(ctx context.Context, config model.Provider, cwd string, optio
 }
 
 func openNativeClient(ctx context.Context, config model.Provider, cwd string, options []string, timeout time.Duration) (*nativeClient, error) {
+	return startNativeClient(ctx, config, cwd, options, timeout, device.Start)
+}
+
+func startNativeClient(ctx context.Context, config model.Provider, cwd string, options []string, timeout time.Duration, start func(*exec.Cmd) (*device.Process, error)) (*nativeClient, error) {
 	id := config.Type
 	if id != "codex" && id != "claude" {
 		return nil, errors.New("unsupported runtime")
@@ -57,7 +62,7 @@ func openNativeClient(ctx context.Context, config model.Provider, cwd string, op
 		cwd = os.TempDir()
 	}
 	cmd.Dir = cwd
-	p, err := device.Start(cmd)
+	p, err := start(cmd)
 	if err != nil {
 		return nil, err
 	}

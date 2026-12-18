@@ -30,7 +30,7 @@ const (
 var loopbackMCPServerIDRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 
 // MCPStdioHelper bridges an ACP/Pi runtime's stdio MCP transport to Lever's
-// loopback Streamable HTTP MCP endpoints (/mcp or /mcp/s/{id}).
+// loopback Streamable HTTP MCP endpoints (/mcp, /mcp/hub or /mcp/s/{id}).
 func MCPStdioHelper() bool {
 	if len(os.Args) != 2 || os.Args[1] != mcpStdioFlag {
 		return false
@@ -76,15 +76,15 @@ func mcpStdioServer(name, rawURL, token string) (acp.McpServer, error) {
 func validateLoopbackMCPURL(rawURL string) error {
 	u, err := url.Parse(rawURL)
 	if err != nil || u.Scheme != "http" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Port() == "" {
-		return errors.New("MCP bridge requires a loopback http://<host>:<port>/mcp URL")
+		return errors.New("MCP bridge requires a loopback HTTP URL with an explicit port")
 	}
-	pathOK := u.Path == "/mcp"
+	pathOK := u.Path == "/mcp" || u.EscapedPath() == "/mcp/hub"
 	if !pathOK && strings.HasPrefix(u.Path, "/mcp/s/") {
 		id := strings.TrimPrefix(u.Path, "/mcp/s/")
 		pathOK = id != "lever" && loopbackMCPServerIDRe.MatchString(id)
 	}
 	if !pathOK {
-		return errors.New("MCP bridge requires a loopback /mcp or /mcp/s/{id} URL")
+		return errors.New("MCP bridge requires a loopback /mcp, /mcp/hub or /mcp/s/{id} URL")
 	}
 	ip := net.ParseIP(u.Hostname())
 	if ip == nil || !ip.IsLoopback() {

@@ -218,3 +218,56 @@ func sharedFixtureDB(t *testing.T, dir, file, seed string) *sql.DB {
 	}
 	return db
 }
+
+func TestSharedCodexLargeLegacyHistory(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "codex")
+	// Simulate a long thread, including a single turn larger than the normal
+	// runtime frame. A status check must not load any of its items.
+	const script = `#!/bin/sh
+export LC_ALL=C
+while IFS= read -r request; do
+  case "$request" in
+    *'"method":"initialized"'*) continue ;;
+  esac
+  id=$(printf '%s' "$request" | sed -n 's/.*"id":"\(discovery-[0-9]*\)".*/\1/p')
+  printf '{"id":"%s","result":' "$id"
+  case "$request" in
+    *'"method":"initialize"'*) echo '{}}' ;;
+    *'"method":"thread/read"'*) head -c 33554433 /dev/zero | tr '\000' x; echo '}' ;;
+    *'"itemsView":"notLoaded"'*) echo '{"data":[{"id":"latest","status":"completed"}]}}' ;;
+    *'"cursor":"older"'*) echo '{"data":[{"id":"old","items":[{"id":"0","type":"agentMessage","text":"earlier"},{"id":"1","type":"userMessage","text":"question"}]}]}}' ;;
+    *'"method":"thread/turns/list"'*)
+      printf '{"data":[{"id":"latest","status":"completed","items":[{"id":"2","type":"commandExecution","command":"test","aggregatedOutput":"'
+      head -c 33554433 /dev/zero | tr '\000' x
+      echo '"},{"id":"3","type":"agentMessage","text":"answer"}]}],"nextCursor":"older"}}' ;;
+    *) exit 1 ;;
+  esac
+done
+`
+	if err := os.WriteFile(path, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	config := model.Provider{Type: "codex", Command: path, ConfigDir: dir}
+	thread := sharedCodexThread{mode: "legacy"}
+	thread.ID = "2d16dfda-dc4a-4a12-bb76-dd6f5a65ef91"
+	sharedFixtureDB(t, dir, "state_5.sqlite", `
+ CREATE TABLE threads (id TEXT, name TEXT, title TEXT, cwd TEXT, recency_at_ms INTEGER, updated_at_ms INTEGER, updated_at INTEGER,
+ history_mode TEXT, rollout_path TEXT, source TEXT, originator TEXT, archived INTEGER);
+ INSERT INTO threads VALUES ('`+thread.ID+`', 'Legacy', '', '', 0, NULL, 0, 'legacy', '', 'vscode', 'Codex Desktop', 0);`)
+	state, messages, more, err := readCodexSharedAPI(t.Context(), config, thread, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.turn != "latest" || !more || len(messages) != 3 || messages[0].Text != "question" || messages[1].ID != "latest/2" || messages[1].Text != "" || messages[2].Text != "answer" {
+		t.Fatalf("turn=%s more=%v messages=%d", state.turn, more, len(messages))
+	}
+	state, messages, more, err = readCodexSharedAPI(t.Context(), config, thread, 0)
+	if err != nil || state.turn != "latest" || len(messages) != 0 || more {
+		t.Fatalf("status: %+v %v", state, err)
+	}
+	entry, err := readSharedCodexEntry(t.Context(), config, thread.ID, "old/1")
+	if err != nil || entry.Text != "question" {
+		t.Fatalf("old entry: %q %v", entry.Text, err)
+	}
+}

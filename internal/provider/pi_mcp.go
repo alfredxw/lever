@@ -90,6 +90,9 @@ func preparePiMCP(in Input) (dir string, env []string, err error) {
 				required = append(required, "delegate_wait")
 			}
 		}
+		if in.ManagedSubagents {
+			required = append(required, "subagent_start")
+		}
 		for _, ref := range in.References {
 			if tool := ref.MCPTool(); tool != "" && !slices.Contains(required, tool) {
 				required = append(required, tool)

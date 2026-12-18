@@ -74,6 +74,8 @@ type Input struct {
 	DelegationContext                              string `json:",omitempty"`
 	RequireMCP                                     bool
 	DelegationEnabled                              bool
+	ManagedSubagents                               bool
+	NativeSubagentModel                            string
 	DelegationAllowWait                            bool
 	LeverDataDir                                   string `json:",omitempty"`
 	ForkSourceNativeID                             string `json:",omitempty"`

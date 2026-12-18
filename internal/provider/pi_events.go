@@ -151,11 +151,20 @@ func (t *piTranscript) update(frame object) error {
 		id := "tool-" + str(frame["toolCallId"])
 		item := t.items[id]
 		item.ID, item.Kind, item.Status = id, "tool", "running"
+		rawArgs := frame["args"]
 		if name := str(frame["toolName"]); name != "" {
-			item.Title = name
+			if pres, ok := mcpHubToolDisplay("", name, obj(rawArgs)); ok {
+				item.Title = pres.Title
+				if pres.Action != "" {
+					item.ToolAction = pres.Action
+				}
+				rawArgs = pres.DisplayInput
+			} else if item.Title == "" || frame["type"] == "tool_execution_start" {
+				item.Title = name
+			}
 		}
 		if frame["type"] == "tool_execution_start" {
-			args := pretty(frame["args"])
+			args := pretty(rawArgs)
 			item.ToolInput = args
 			item.Text = clip(args)
 		} else {
@@ -252,12 +261,13 @@ func answerPiDialog(ctx context.Context, p *device.Process, sink Sink, frame obj
 			questionText = "Provide your input"
 		}
 		q := model.Question{
-			ID:          "value",
-			Header:      header,
-			Text:        questionText,
-			Placeholder: placeholder,
-			Required:    boolPtr(false),
-			Options:     []model.QuestionOption{},
+			ID:               "value",
+			Header:           header,
+			AllowAttachments: method == "input",
+			Text:             questionText,
+			Placeholder:      placeholder,
+			Required:         boolPtr(false),
+			Options:          []model.QuestionOption{},
 		}
 		if method == "editor" {
 			q.InitialAnswer = str(frame["prefill"])

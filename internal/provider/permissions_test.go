@@ -148,3 +148,29 @@ func TestDefaultPermissionForCatalog(t *testing.T) {
 		t.Fatalf("named ACP yolo = %q, want yolo-mode", got)
 	}
 }
+
+func TestSelectionResolvesLegacyAntigravityPermission(t *testing.T) {
+	for _, tc := range []struct {
+		kind, command, permission, want string
+	}{
+		{"antigravity", "agy", "full_access", "turbo"},
+		{"antigravity", "/opt/bin/agy", "full_access", "turbo"},
+		{"antigravity", "agy", "auto", "auto"},
+		{"antigravity", "agy", "default", "default"},
+		{"antigravity", "agy", "unknown", "unknown"},
+		{"antigravity", "managed", "full_access", "full_access"},
+		{"acp", "agy", "full_access", "full_access"},
+		{"codex", "codex", "full_access", "full_access"},
+		{"claude", "claude", "full_access", "full_access"},
+		{"pi", "pi", "full_access", "full_access"},
+	} {
+		config := model.Provider{Type: tc.kind, Command: tc.command}
+		saved := model.Selection{Provider: "custom", Permission: tc.permission}
+		for _, input := range []model.Selection{saved, {Provider: saved.Provider}} {
+			got, err := ResolveSelectionWithDefault(input, saved, config, "")
+			if err != nil || got.Permission != tc.want {
+				t.Errorf("%s %s input=%q: got %q, %v; want %q", tc.kind, tc.command, input.Permission, got.Permission, err, tc.want)
+			}
+		}
+	}
+}

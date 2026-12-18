@@ -294,6 +294,11 @@ func ResolveSelectionWithDefault(selection, fallback model.Selection, config mod
 			selection.Permission = driver.defaultPermission
 		}
 	}
+	// Older clients could carry the portable full_access value into an agy
+	// session. Resolve it for both explicit retries and inherited selections.
+	if config.Type == "antigravity" && selection.Permission == "full_access" && IsAntigravityCLI(config, config.Command) {
+		selection.Permission = antigravityTurbo
+	}
 	if !isACP && (selection.Permission != "" || driver.defaultPermission != "") && !slices.Contains(Permissions(config.Type), selection.Permission) {
 		return selection, errors.New("Unsupported permission policy for this provider")
 	}

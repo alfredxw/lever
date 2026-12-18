@@ -233,6 +233,14 @@ func TestManagedMCPHelpersAndFingerprints(t *testing.T) {
 }
 
 func TestBridgeLoopbackGatewayMCPStdioForwardsToken(t *testing.T) {
+	for _, path := range []string{"/mcp/s/demo-srv", "/mcp/hub"} {
+		t.Run(path, func(t *testing.T) {
+			testBridgeLoopbackGateway(t, path)
+		})
+	}
+}
+
+func testBridgeLoopbackGateway(t *testing.T, path string) {
 	srv := mcp.NewServer(&mcp.Implementation{Name: "ext", Version: "1.0.0"}, nil)
 	type pingArgs struct {
 		Text string `json:"text"`
@@ -254,7 +262,7 @@ func TestBridgeLoopbackGatewayMCPStdioForwardsToken(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		done <- bridgeMCPStdio(ctx, ts.URL+"/mcp/s/demo-srv", "session-secret-tok", bridgeT)
+		done <- bridgeMCPStdio(ctx, ts.URL+path, "session-secret-tok", bridgeT)
 	}()
 
 	session, err := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1"}, nil).Connect(ctx, clientT, nil)
@@ -270,9 +278,23 @@ func TestBridgeLoopbackGatewayMCPStdioForwardsToken(t *testing.T) {
 	if len(res.Content) != 1 || res.Content[0].(*mcp.TextContent).Text != "pong:hi" {
 		t.Fatalf("unexpected tool result: %+v", res.Content)
 	}
-	if sawAuth != "Bearer session-secret-tok" || sawPath != "/mcp/s/demo-srv" {
+	if sawAuth != "Bearer session-secret-tok" || sawPath != path {
 		t.Fatalf("gateway request mismatch: auth=%q path=%q", sawAuth, sawPath)
 	}
 	cancel()
 	<-done
+}
+
+func TestRejectInvalidMCPHubURLs(t *testing.T) {
+	for _, raw := range []string{
+		"http://192.0.2.1:45123/mcp/hub",
+		"http://127.0.0.1:45123/mcp/hub/extra",
+		"http://127.0.0.1:45123/mcp%2Fhub",
+		"http://127.0.0.1:45123/mcp/hub?other=1",
+		"http://127.0.0.1:45123/mcp/other",
+	} {
+		if err := validateLoopbackMCPURL(raw); err == nil {
+			t.Errorf("unexpectedly accepted %q", raw)
+		}
+	}
 }

@@ -60,6 +60,9 @@ func ConfiguredCapabilities(config model.Provider) model.ProviderCapabilities {
 	if config.Type == "pi" {
 		caps.MCP = piAllowsMCP(config.Args)
 	}
+	if config.Type == "claude" {
+		caps.MCPToolSearch = ClaudeUsesNativeToolSearch(config)
+	}
 	return caps
 }
 

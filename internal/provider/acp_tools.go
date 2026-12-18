@@ -247,6 +247,12 @@ func normalizeACPToolItemWith(c *acpRuntime, state *acpToolState, cwd string) mo
 		action = inferACPToolAction(state.Title, command)
 	}
 	title := acpToolTitle(state, action, command, input, cwd)
+	if pres, ok := mcpHubToolDisplay("", state.Title, input); ok {
+		title = pres.Title
+		if pres.Action != "" {
+			action = pres.Action
+		}
+	}
 	text, images := acpToolDetail(c, state, command, cwd)
 	if action == model.ToolActionRead && state.Status == acp.ToolCallStatusCompleted {
 		if rawPath := acpToolRawPath(state, input); rawPath != "" {

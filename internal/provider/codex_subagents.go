@@ -32,6 +32,7 @@ func (s codexSubagents) lifecycle(item object, owner string, sink Sink) error {
 		}
 		if str(item["kind"]) == "started" {
 			agent := s.add(id)
+			agent.detail.Model = cmp.Or(str(item["model"]), agent.detail.Model)
 			name := str(item["agentPath"])
 			if name != "" && agent.item.Title == "" {
 				agent.task(strings.ReplaceAll(path.Base(name), "_", " "), "")
@@ -54,6 +55,7 @@ func (s codexSubagents) lifecycle(item object, owner string, sink Sink) error {
 			agent := s[id]
 			if str(item["tool"]) == "spawnAgent" {
 				agent = s.add(id)
+				agent.detail.Model = cmp.Or(str(item["model"]), agent.detail.Model)
 				agent.task("", str(item["prompt"]))
 			}
 			if agent == nil {

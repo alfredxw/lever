@@ -36,6 +36,19 @@ var versionPattern = regexp.MustCompile(`\b[0-9]+\.[0-9]+\.[0-9]+\b`)
 
 func runtimeVersion(output string) string { return versionPattern.FindString(output) }
 
+func HasSelectableModel(catalog *model.Catalog, id string) bool {
+	return catalog != nil && id != "" && slices.ContainsFunc(catalog.Models, func(m model.ModelInfo) bool {
+		return m.ID == id && m.RequiresVersion == ""
+	})
+}
+
+// Only use a native override when the runtime can enforce it. A default
+// that the model may override at spawn time is insufficient.
+func CanPinSubagentModel(config model.Provider, catalog *model.Catalog, id string) bool {
+	return config.Type == "claude" && id != "default" && HasSelectableModel(catalog, id) &&
+		!catalog.Provisional && versionAtLeast(runtimeVersion(catalog.Version), "2.1.257")
+}
+
 func versionAtLeast(version, minimum string) bool {
 	if minimum == "" {
 		return true

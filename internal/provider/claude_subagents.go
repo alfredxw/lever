@@ -9,10 +9,11 @@ import (
 )
 
 type claudeSubagents struct {
-	calls   map[string]*subagent
-	tasks   map[string]*subagent
-	tools   map[string]*subagent
-	reports map[*subagent]string
+	pinnedModel string
+	calls       map[string]*subagent
+	tasks       map[string]*subagent
+	tools       map[string]*subagent
+	reports     map[*subagent]string
 }
 
 var (
@@ -102,6 +103,7 @@ func (s claudeSubagents) launch(block object, sink Sink) error {
 	agent := s.calls[call]
 	if agent == nil {
 		agent = newSubagent(call)
+		agent.detail.Model = s.pinnedModel
 		s.calls[call] = agent
 	}
 	input := obj(block["input"])
@@ -138,9 +140,17 @@ func (s *claudeSubagents) frame(frame object, sink Sink) error {
 				s.tools[str(block["id"])] = parent
 			}
 		}
-		if parent != nil && parent.item.Status == "running" {
-			if text := contentText(content); text != "" {
+		if parent != nil {
+			name := str(obj(frame["message"])["model"])
+			modelChanged := name != "" && name != parent.detail.Model
+			if modelChanged {
+				parent.detail.Model = name
+			}
+			if text := contentText(content); text != "" && parent.item.Status == "running" {
 				parent.detail.Progress = clip(text)
+				return parent.publish(sink)
+			}
+			if modelChanged {
 				return parent.publish(sink)
 			}
 		}
@@ -191,6 +201,7 @@ func (s claudeSubagents) lifecycle(frame object, sink Sink) error {
 		if task != "" {
 			s.tasks[task] = agent
 		}
+		agent.detail.Model = cmp.Or(str(frame["model"]), agent.detail.Model, s.pinnedModel)
 		agent.task(str(frame["description"]), str(frame["prompt"]))
 		return agent.publish(sink)
 	case "task_progress":

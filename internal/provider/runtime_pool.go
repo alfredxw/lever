@@ -436,6 +436,8 @@ type commonLaunchSpec struct {
 	HasMCP              bool
 	MCPServers          []ManagedMCPServer
 	DelegationEnabled   bool
+	ManagedSubagents    bool
+	NativeSubagentModel string
 	DelegationAllowWait bool
 	SkillDisabled       []string
 }
@@ -451,6 +453,8 @@ func newCommonLaunchSpec(in Input, executablePath, cwd string) commonLaunchSpec 
 		HasMCP:              in.MCPURL != "",
 		MCPServers:          normalizeManagedMCPServers(in.MCPServers),
 		DelegationEnabled:   in.DelegationEnabled,
+		ManagedSubagents:    in.ManagedSubagents,
+		NativeSubagentModel: in.NativeSubagentModel,
 		DelegationAllowWait: in.DelegationAllowWait,
 		SkillDisabled:       sortedStrings(in.Skills.Disabled),
 	}

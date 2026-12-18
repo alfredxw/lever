@@ -80,6 +80,9 @@ func claudeToolAction(name string) model.ToolAction {
 	if strings.Contains(lower, "image_gen") || strings.Contains(lower, "generate_image") {
 		return model.ToolActionImage
 	}
+	if tool, ok := parseMCPHubToolName(lower); ok && tool == "search_tools" {
+		return model.ToolActionSearch
+	}
 	return ""
 }
 
@@ -87,6 +90,9 @@ func claudeToolTitle(name string, input object, cwd string) string {
 	trimmed := strings.TrimSpace(name)
 	if trimmed == "" {
 		return "Tool call"
+	}
+	if pres, ok := mcpHubToolDisplay("", trimmed, input); ok {
+		return pres.Title
 	}
 	action := claudeToolAction(trimmed)
 	if len(input) > 0 {

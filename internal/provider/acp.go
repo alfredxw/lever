@@ -1393,6 +1393,12 @@ func (c *acpRuntime) handle(ctx context.Context, method string, raw json.RawMess
 			if params.ToolCall.Title != nil {
 				request.Title = *params.ToolCall.Title
 			}
+			if pres, ok := mcpHubToolDisplay("", request.Title, obj(params.ToolCall.RawInput)); ok {
+				request.Title = pres.Title
+				if formatted := pretty(pres.DisplayInput); formatted != "" {
+					request.Detail = formatted
+				}
+			}
 			for _, option := range params.Options {
 				request.Options = append(request.Options, model.RequestOption{ID: string(option.OptionId), Name: option.Name, Allow: option.Kind == acp.PermissionOptionKindAllowOnce || option.Kind == acp.PermissionOptionKindAllowAlways})
 				if request.AllowOnce == nil && option.Kind == acp.PermissionOptionKindAllowOnce {

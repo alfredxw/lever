@@ -270,12 +270,13 @@ func codex(ctx context.Context, in Input, sink Sink) (err error) {
 					}
 					header := strings.TrimSpace(str(v["header"]))
 					question := model.Question{
-						ID:       qID,
-						Header:   header,
-						Text:     text,
-						Options:  []model.QuestionOption{},
-						Multiple: v["multiSelect"] == true,
-						Secret:   v["isSecret"] == true,
+						ID:               qID,
+						Header:           header,
+						Text:             text,
+						Options:          []model.QuestionOption{},
+						Multiple:         v["multiSelect"] == true,
+						Secret:           v["isSecret"] == true,
+						AllowAttachments: v["isSecret"] != true,
 					}
 					for j, o := range arr(v["options"]) {
 						o := obj(o)
@@ -741,6 +742,10 @@ func codex(ctx context.Context, in Input, sink Sink) (err error) {
 			sandbox = "danger-full-access"
 		}
 		config := object{"features.default_mode_request_user_input": true}
+		if in.ManagedSubagents || in.Session.Subagent {
+			config["features.multi_agent"] = false
+			config["features.multi_agent_v2"] = false
+		}
 		if in.Profile.DisableNativeMemory {
 			config["features.memories"] = false
 		}

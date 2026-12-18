@@ -208,8 +208,15 @@ func codexImageViewItem(v object, cwd, status string) model.Item {
 
 func applyCodexToolCall(item *model.Item, kind string, v object, assets, runID, cwd string, budget *turnImageBudget, citations codexCitationIndex) {
 	item.Kind = "tool"
+	displayArgs := v["arguments"]
 	if kind == "mcpToolCall" {
-		if title, ok := codexToolSurfaceTitle(v); ok {
+		if pres, ok := mcpHubToolDisplay(str(v["server"]), str(v["tool"]), obj(v["arguments"])); ok {
+			item.Title = pres.Title
+			if pres.Action != "" {
+				item.ToolAction = pres.Action
+			}
+			displayArgs = pres.DisplayInput
+		} else if title, ok := codexToolSurfaceTitle(v); ok {
 			item.Title = title
 		} else {
 			item.Title = str(v["server"]) + " / " + str(v["tool"])
@@ -224,8 +231,8 @@ func applyCodexToolCall(item *model.Item, kind string, v object, assets, runID, 
 		}
 	}
 	parts := []string{}
-	if v["arguments"] != nil {
-		if args := pretty(v["arguments"]); args != "" {
+	if displayArgs != nil {
+		if args := pretty(displayArgs); args != "" {
 			item.ToolInput = args
 			parts = append(parts, clip(args))
 		}

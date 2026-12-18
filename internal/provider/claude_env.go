@@ -68,6 +68,76 @@ func applyClaudeGatewayEnv(cmd *exec.Cmd) {
 	}
 }
 
+// ClaudeUsesNativeToolSearch reports whether a Claude Code connection will keep
+// native Tool Search enabled (direct official Anthropic endpoint without an
+// explicit ENABLE_TOOL_SEARCH=false override). Non-Claude providers and Claude
+// connections routed through third-party proxies return false so Lever's host
+// MCP hub can handle progressive tool disclosure instead.
+func ClaudeUsesNativeToolSearch(config model.Provider) bool {
+	if config.Type != "claude" {
+		return false
+	}
+	env := slices.Clone(os.Environ())
+	if config.ManagedProfile || config.ShadowHome != "" {
+		env = slices.DeleteFunc(env, func(entry string) bool {
+			key, _, _ := strings.Cut(entry, "=")
+			switch strings.ToUpper(key) {
+			case "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN",
+				"CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR", "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
+				"CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY":
+				return true
+			}
+			return false
+		})
+	}
+	for k, v := range config.Env {
+		env = setEnv(env, k+"="+v)
+	}
+	envVal := func(name string) string {
+		return strings.TrimSpace(envValue(env, name))
+	}
+	isTruthy := func(raw string) bool {
+		v := strings.ToLower(strings.TrimSpace(raw))
+		return v != "false" && v != "0" && v != "off" && v != "no"
+	}
+	isCustomGateway := func(rawBase string) bool {
+		if rawBase == "" {
+			return false
+		}
+		parsed, err := url.Parse(rawBase)
+		return err != nil || parsed.Hostname() == "" || !strings.EqualFold(parsed.Hostname(), "api.anthropic.com")
+	}
+
+	// Process env + Provider.Env take precedence and mirror applyClaudeGatewayEnv
+	// (which injects ENABLE_TOOL_SEARCH=false whenever ANTHROPIC_BASE_URL points
+	// to a non-Anthropic host and ENABLE_TOOL_SEARCH is not explicitly set).
+	if raw := envVal("ENABLE_TOOL_SEARCH"); raw != "" {
+		return isTruthy(raw)
+	}
+	if isCustomGateway(envVal("ANTHROPIC_BASE_URL")) {
+		return false
+	}
+
+	var settingsEnv map[string]string
+	if dir := ConfigurationDirectory(config); dir != "" {
+		var settings struct {
+			Env map[string]string `json:"env"`
+		}
+		if readSharedJSON(filepath.Join(dir, "settings.json"), &settings) == nil {
+			settingsEnv = settings.Env
+		}
+	}
+	if settingsEnv != nil {
+		if raw := strings.TrimSpace(settingsEnv["ENABLE_TOOL_SEARCH"]); raw != "" {
+			return isTruthy(raw)
+		}
+		if isCustomGateway(strings.TrimSpace(settingsEnv["ANTHROPIC_BASE_URL"])) {
+			return false
+		}
+	}
+	return true
+}
+
 func isDefaultClaudeConfigDir(dir string) bool {
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {

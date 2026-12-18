@@ -88,46 +88,92 @@ export default async function register(pi) {
     return JSON.parse(text);
   };
 
-  const rpcCall = async (url, method, params, signal) => {
+  const current = '2026-07-28';
+  const legacy = '2025-06-18';
+  const meta = {
+    'io.modelcontextprotocol/protocolVersion': current,
+    'io.modelcontextprotocol/clientInfo': { name: 'lever-pi', version: '1' },
+    'io.modelcontextprotocol/clientCapabilities': {},
+  };
+
+  // The stateless gateway validates annotated tool arguments against HTTP headers.
+  const addParamHeaders = (headers, schema, args) => {
+    for (const [key, prop] of Object.entries(schema?.properties ?? {})) {
+      if (!Object.hasOwn(args, key) || args[key] == null) continue;
+      const value = args[key];
+      if (typeof value === 'object') {
+        addParamHeaders(headers, prop, value);
+        continue;
+      }
+      const name = prop?.['x-mcp-header'];
+      if (!name) continue;
+      const text = String(value);
+      headers[`Mcp-Param-${name}`] = /[^ -~]|^ | $|^=\?base64\?.*\?=$/.test(text)
+        ? `=?base64?${Buffer.from(text).toString('base64')}?=` : text;
+    }
+  };
+
+  const rpcCall = async ({ url, version }, method, params, signal, schema) => {
     const id = nextID++;
+    const headers = {
+      'Content-Type': 'application/json',
+      'Accept': 'application/json, text/event-stream',
+      'Authorization': `Bearer ${LEVER_MCP_TOKEN}`,
+      'MCP-Protocol-Version': version,
+    };
+    if (version === current) {
+      headers['Mcp-Method'] = method;
+      params = { ...params, _meta: meta };
+      if (method === 'tools/call') {
+        headers['Mcp-Name'] = params.name;
+        addParamHeaders(headers, schema, params.arguments);
+      }
+    }
     const res = await fetch(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Accept': 'application/json, text/event-stream',
-        'Authorization': `Bearer ${LEVER_MCP_TOKEN}`,
-        'MCP-Protocol-Version': '2025-06-18',
-      },
-      body: JSON.stringify({ jsonrpc: '2.0', id, method, params: params ?? {} }),
+      method: 'POST', headers,
+      body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
       signal,
     });
     const text = await res.text();
-    if (!res.ok) {
+    // Only discovery may fall back. Never replay a tool call.
+    const discoveryError = method === 'server/discover' && res.status === 400;
+    if (discoveryError && /^Bad Request: Unsupported protocol version/i.test(text)) {
+      return { supportedVersions: text.match(/\d{4}-\d{2}-\d{2}/g) ?? [legacy] };
+    }
+    const contentType = res.headers.get('content-type');
+    if (!res.ok && !(discoveryError && contentType?.includes('application/json'))) {
       throw new Error(text.trim() || `MCP HTTP ${res.status}`);
     }
-    const payload = parseResponsePayload(text, res.headers.get('content-type'), id);
+    const payload = parseResponsePayload(text, contentType, id);
     if (payload?.error) {
+      if (method === 'server/discover' && [-32601, -32022].includes(payload.error.code)) {
+        return { supportedVersions: payload.error.data?.supported ?? [legacy] };
+      }
       throw new Error(payload.error.message || JSON.stringify(payload.error));
     }
+    if (!res.ok) throw new Error(`MCP HTTP ${res.status}`);
     return payload?.result ?? {};
   };
 
-  const listAllTools = async (url) => {
+  const registerTools = async (prefix, url) => {
+    const endpoint = { url, version: current };
+    const { supportedVersions } = await rpcCall(endpoint, 'server/discover', {});
+    const versions = Array.isArray(supportedVersions) ? supportedVersions : [];
+    endpoint.version = [current, '2025-11-25', legacy].find(v => versions.includes(v));
+    if (!endpoint.version) throw new Error('No compatible MCP protocol version');
+
     const tools = [];
     let cursor = undefined;
     for (let page = 0; page < 50; page++) {
       const params = cursor ? { cursor } : {};
-      const result = await rpcCall(url, 'tools/list', params);
+      const result = await rpcCall(endpoint, 'tools/list', params);
       if (Array.isArray(result?.tools)) {
         tools.push(...result.tools);
       }
       if (!result?.nextCursor) break;
       cursor = result.nextCursor;
     }
-    return tools;
-  };
 
-  const registerTools = (prefix, endpointURL, tools) => {
     for (const tool of tools) {
       pi.registerTool({
         name: `mcp__${prefix}__${tool.name}`,
@@ -136,10 +182,11 @@ export default async function register(pi) {
         parameters: tool.inputSchema,
         async execute(_id, args, signal) {
           const result = await rpcCall(
-            endpointURL,
+            endpoint,
             'tools/call',
             { name: tool.name, arguments: args ?? {} },
             signal,
+            tool.inputSchema,
           );
           if (result.isError) {
             throw new Error((result.content ?? []).map(part => part.text ?? '').join('\n') || 'MCP tool call failed');
@@ -151,14 +198,12 @@ export default async function register(pi) {
   };
 
   if (hasLever) {
-    const tools = await listAllTools(LEVER_MCP_URL);
-    registerTools('lever', LEVER_MCP_URL, tools);
+    await registerTools('lever', LEVER_MCP_URL);
   }
   for (const srv of gateways) {
     if (!srv?.id || srv.id === 'lever' || !srv.url) continue;
     try {
-      const tools = await listAllTools(srv.url);
-      registerTools(srv.id, srv.url, tools);
+      await registerTools(srv.id, srv.url);
     } catch (err) {
       console.error(`lever-pi: skipping managed MCP server "${srv.id}": ${err?.message ?? err}`);
     }

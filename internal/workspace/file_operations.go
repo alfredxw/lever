@@ -1,6 +1,7 @@
 package workspace
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -10,15 +11,19 @@ import (
 	"lever/internal/model"
 )
 
-// ChangeEntry shares the editor's write lock and confines all operations to the
+// ChangeEntry coordinates with editor saves and confines all operations to the
 // selected scope. Destinations must be new entries; copying never merges trees.
 func ChangeEntry(root, path, operation, destination string) (model.FileEntry, error) {
-	if err := validateEntryPath(path); err != nil {
+	return ChangeEntryContext(context.Background(), root, path, operation, destination)
+}
+
+func ChangeEntryContext(ctx context.Context, root, path, operation, destination string) (model.FileEntry, error) {
+	m, err := beginMutation(ctx, root, path, operation, destination, false)
+	if err != nil {
 		return model.FileEntry{}, err
 	}
-	fileWriteMu.Lock()
-	defer fileWriteMu.Unlock()
-	r, err := os.OpenRoot(root)
+	defer m.release()
+	r, err := os.OpenRoot(m.root)
 	if err != nil {
 		return model.FileEntry{}, err
 	}
@@ -31,41 +36,37 @@ func ChangeEntry(root, path, operation, destination string) (model.FileEntry, er
 		return model.FileEntry{}, r.RemoveAll(path)
 	}
 	if operation == "duplicate" {
-		ext := filepath.Ext(path)
-		if info.IsDir() || filepath.Base(path) == ext {
-			ext = ""
+		parent, err := r.OpenRoot(filepath.Dir(path))
+		if err != nil {
+			return model.FileEntry{}, err
 		}
-		base := strings.TrimSuffix(path, ext)
-		for n := 1; ; n++ {
-			suffix := " copy"
-			if n > 1 {
-				suffix += fmt.Sprintf(" %d", n)
-			}
-			destination = base + suffix + ext
-			_, err := r.Lstat(destination)
-			if os.IsNotExist(err) {
-				break
-			}
-			if err != nil {
-				return model.FileEntry{}, err
-			}
+		destination, err = m.duplicateName(parent, path, info.IsDir())
+		parent.Close()
+		if err != nil {
+			return model.FileEntry{}, err
 		}
 	} else if operation != "copy" && operation != "move" {
 		return model.FileEntry{}, fmt.Errorf("%w: unknown file operation", ErrInvalidFile)
-	}
-	if err := validateEntryPath(destination); err != nil {
-		return model.FileEntry{}, err
 	}
 	if destination == path || (info.IsDir() && strings.HasPrefix(destination, path+"/")) {
 		return model.FileEntry{}, fmt.Errorf("%w: destination is inside the source", ErrInvalidFile)
 	}
 	// Resolve the parent within the root to also catch aliases into the source.
-	parent, err := filepath.EvalSymlinks(filepath.Join(root, filepath.Dir(destination)))
+	parent, err := filepath.EvalSymlinks(filepath.Join(m.root, filepath.Dir(destination)))
 	if err != nil {
 		return model.FileEntry{}, err
 	}
-	if !Contains(root, parent) || (info.IsDir() && Contains(filepath.Join(root, path), parent)) {
+	if !Contains(m.root, parent) {
 		return model.FileEntry{}, fmt.Errorf("%w: invalid destination directory", ErrInvalidFile)
+	}
+	if info.IsDir() {
+		source, err := filepath.EvalSymlinks(filepath.Join(m.root, path))
+		if err != nil {
+			return model.FileEntry{}, err
+		}
+		if strings.HasPrefix(claimPath(parent, "."), claimPath(source, ".")) {
+			return model.FileEntry{}, fmt.Errorf("%w: destination is inside the source", ErrInvalidFile)
+		}
 	}
 	if _, err := r.Lstat(destination); !os.IsNotExist(err) {
 		if err == nil {
