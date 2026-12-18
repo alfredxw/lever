@@ -23,4 +23,15 @@ func TestFileCreateHTTP(t *testing.T) {
 	f.request("POST", url+"notes/empty.md", map[string]any{"rootPath": agent.Profile.Roots[0].Path}, 409, nil)
 	f.request("POST", url+"new", map[string]any{"rootPath": "stale-scope"}, 409, nil)
 	f.request("POST", url+"../outside", map[string]any{"rootPath": agent.Profile.Roots[0].Path}, 400, nil)
+
+	root := agent.Profile.Roots[0].Path
+	f.request("POST", "/agents/"+agent.ID+"/files/operation?root=root&path=notes", map[string]string{
+		"rootPath": root, "operation": "move", "destination": "archive",
+	}, 200, nil)
+	var failure map[string]string
+	f.request("PUT", "/agents/"+agent.ID+"/file?root=root&path=notes/empty.md",
+		model.FileWrite{RootPath: root, Version: content.Version, Content: "draft"}, 409, &failure)
+	if failure["code"] != "file_conflict" {
+		t.Fatalf("save after move: %v", failure)
+	}
 }

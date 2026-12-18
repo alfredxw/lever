@@ -212,9 +212,28 @@ func TestMCPServersControlPlaneCRUDProbeSecretsAndClaudeChrome(t *testing.T) {
 		URL:       ts.URL,
 		Headers:   map[string]string{"X-Client": "lever"},
 	}, 200, &preserved)
-	if preserved.AgentScope != model.AgentScopeAll {
-		t.Fatalf("expected agentScope=all preserved on PUT without agentScope, got %+v", preserved)
+	if preserved.AgentScope != model.AgentScopeAll || preserved.ToolLoading != model.MCPToolLoadingAuto {
+		t.Fatalf("expected agentScope=all and toolLoading=auto preserved on PUT, got %+v", preserved)
 	}
+	f.request("PATCH", "/mcp-servers/demo-http/tool-loading", map[string]string{"toolLoading": "bogus"}, 400, nil)
+	updated = model.MCPServer{}
+	f.request("PATCH", "/mcp-servers/demo-http/tool-loading", map[string]string{"toolLoading": model.MCPToolLoadingOnDemand}, 200, &updated)
+	if updated.ToolLoading != model.MCPToolLoadingOnDemand {
+		t.Fatalf("expected toolLoading=on_demand after PATCH, got %+v", updated)
+	}
+	updated = model.MCPServer{}
+	f.request("PATCH", "/mcp-servers/demo-http/disabled-tools", map[string][]string{"disabledTools": {"ping"}}, 200, &updated)
+	if !slices.Equal(updated.DisabledTools, []string{"ping"}) {
+		t.Fatalf("expected disabledTools=[ping] after PATCH, got %+v", updated.DisabledTools)
+	}
+	// Reject creating reserved built-in hub server ID.
+	f.request("POST", "/mcp-servers", model.MCPServerInput{
+		ID:        model.MCPHubServerID,
+		Name:      "Reserved Hub",
+		Transport: "http",
+		Enabled:   true,
+		URL:       ts.URL,
+	}, 400, nil)
 	updated = model.MCPServer{}
 	f.request("PATCH", "/mcp-servers/demo-http/enabled", map[string]bool{"enabled": false}, 200, &updated)
 	if updated.Enabled || updated.AgentScope != model.AgentScopeAll {

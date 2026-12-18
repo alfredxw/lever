@@ -715,6 +715,9 @@ func TestNativeSubagentsKeepTheirOwnResultsAndStatus(t *testing.T) {
 			for _, item := range run.Items {
 				switch {
 				case item.Kind == "subagent" && item.ID == request.SubagentID && item.Status == "completed" && item.Text == "Checked both source references.":
+					if item.Subagent == nil || item.Subagent.Model != "fixture-child" {
+						t.Fatalf("missing reported child model: %+v", item.Subagent)
+					}
 					done++
 				case item.Kind == "subagent" && item.Status == "unknown" && item.Text == "":
 					unknown++

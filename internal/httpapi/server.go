@@ -179,6 +179,7 @@ func New(a *app.App, address, devOrigin string, assets fs.FS) (*Server, error) {
 	mux.Handle("/api/", s.auth(s.analyticsMiddleware(api)))
 	mux.HandleFunc("POST "+automationHook+"{id}", s.receiveAutomationEvent)
 	mux.HandleFunc("/mcp", a.MCP)
+	mux.HandleFunc("/mcp/hub", a.MCPHubGateway)
 	mux.HandleFunc("/mcp/s/{id}", a.MCPServerGateway)
 	s.mountAgentCLIRoutes(mux)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -1050,6 +1051,26 @@ func (s *Server) routes(mux *http.ServeMux) {
 			return
 		}
 		v, err := a.ForkSession(r.Context(), r.PathValue("id"), in)
+		respond(w, v, err)
+	})
+	mux.HandleFunc("POST /api/sessions/{id}/context-reset", func(w http.ResponseWriter, r *http.Request) {
+		var in model.ContextResetInput
+		if err := read(w, r, &in); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		v, err := a.ResetSessionContext(r.Context(), r.PathValue("id"), in)
+		respond(w, v, err)
+	})
+	mux.HandleFunc("POST /api/sessions/{id}/context-reset/undo", func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			ResetID string `json:"resetId,omitempty"`
+		}
+		if err := read(w, r, &in); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		v, err := a.UndoSessionContextReset(r.Context(), r.PathValue("id"), in.ResetID)
 		respond(w, v, err)
 	})
 	mux.HandleFunc("POST /api/sessions/read", func(w http.ResponseWriter, r *http.Request) {

@@ -72,7 +72,7 @@ func (s *Server) fileRoutes(mux *http.ServeMux, base string, resolve fileScopeRe
 			respond(w, nil, &app.Error{Status: 409, Message: "Scope changed; reopen the directory before creating"})
 			return
 		}
-		v, err := workspace.Create(root, r.URL.Query().Get("path"), input.Directory)
+		v, err := workspace.CreateContext(r.Context(), root, r.URL.Query().Get("path"), input.Directory)
 		switch {
 		case errors.Is(err, os.ErrExist):
 			err = &app.Error{Status: 409, Message: "A file or directory with this name already exists"}
@@ -156,7 +156,7 @@ func (s *Server) fileRoutes(mux *http.ServeMux, base string, resolve fileScopeRe
 			respond(w, nil, &app.Error{Status: 409, Message: "Scope changed; reopen the file before saving"})
 			return
 		}
-		v, err := workspace.Write(root, r.URL.Query().Get("path"), input.Content, input.Version)
+		v, err := workspace.WriteContext(r.Context(), root, r.URL.Query().Get("path"), input.Content, input.Version)
 		switch {
 		case errors.Is(err, workspace.ErrInvalidFile):
 			err = &app.Error{Status: 400, Message: err.Error()}
@@ -190,7 +190,7 @@ func (s *Server) fileRoutes(mux *http.ServeMux, base string, resolve fileScopeRe
 			respond(w, nil, &app.Error{Status: 400, Message: "SKILL.md must remain at the root of its skill directory"})
 			return
 		}
-		entry, err := workspace.ChangeEntry(root, path, input.Operation, input.Destination)
+		entry, err := workspace.ChangeEntryContext(r.Context(), root, path, input.Operation, input.Destination)
 		switch {
 		case errors.Is(err, os.ErrExist):
 			err = &app.Error{Status: 409, Message: "A file or directory with this name already exists"}

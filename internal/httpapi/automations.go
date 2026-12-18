@@ -117,6 +117,17 @@ func (s *Server) automationRoutes(mux *http.ServeMux) {
 		runs, err := a.AllAutomationRuns(r.Context(), 120)
 		respond(w, runs, err)
 	})
+	mux.HandleFunc("POST /api/tasks/automation-runs/{id}/read", func(w http.ResponseWriter, r *http.Request) {
+		var input struct {
+			model.ResultReceipt
+			Keep bool `json:"keep"`
+		}
+		if err := read(w, r, &input); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		respond(w, nil, a.ReadAutomationReport(r.Context(), r.PathValue("id"), input.RunID, input.Sequence, input.Keep))
+	})
 	mux.HandleFunc("POST /api/tasks/automation-runs/batch", func(w http.ResponseWriter, r *http.Request) {
 		var input model.AutomationRunBatchUpdate
 		if err := read(w, r, &input); err != nil {
@@ -128,18 +139,24 @@ func (s *Server) automationRoutes(mux *http.ServeMux) {
 	})
 	mux.HandleFunc("PATCH /api/tasks/automation-runs/{id}", func(w http.ResponseWriter, r *http.Request) {
 		var input struct {
-			Done         *bool  `json:"done"`
-			SnoozedUntil *int64 `json:"snoozedUntil"`
+			ResultSequence  int64  `json:"resultSequence"`
+			RestoreRevision string `json:"restoreRevision"`
+			Done            *bool  `json:"done"`
+			SnoozedUntil    *int64 `json:"snoozedUntil"`
 		}
 		if err := read(w, r, &input); err != nil {
 			respond(w, nil, err)
+			return
+		}
+		if input.RestoreRevision != "" {
+			respond(w, nil, a.RestoreFollowUp(r.Context(), r.PathValue("id"), input.RestoreRevision))
 			return
 		}
 		if input.Done == nil && input.SnoozedUntil == nil {
 			respond(w, nil, &app.Error{Status: 400, Message: "Provide done or snoozedUntil"})
 			return
 		}
-		respond(w, nil, a.UpdateAutomationRun(r.Context(), r.PathValue("id"), input.Done, input.SnoozedUntil))
+		respond(w, nil, a.UpdateAutomationResult(r.Context(), r.PathValue("id"), input.Done, input.SnoozedUntil, input.ResultSequence))
 	})
 }
 
