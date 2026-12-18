@@ -40,6 +40,7 @@ type Management struct {
 	Path            string            `json:"path,omitempty"`
 	Body            json.RawMessage   `json:"body,omitempty"`
 	SSH             *SSHAddConfig     `json:"ssh,omitempty"`
+	RelayAddress    string            `json:"relayAddress,omitempty"`
 	SSHHost         string            `json:"sshHost,omitempty"`
 	RemoteBin       string            `json:"remoteBin,omitempty"`
 	Rebuild         bool              `json:"rebuild,omitempty"`
@@ -197,6 +198,10 @@ func (h *Host) Manage(ctx context.Context, in Management) (any, error) {
 		return true, h.setSSHSharing(ctx, in.ID, in.Enabled)
 	case "ssh_list":
 		return h.sshPeerConfigs(ctx)
+	case "relay_deploy":
+		return h.deployRelay(ctx, in.SSHHost, in.RelayAddress)
+	case "relay_invite":
+		return h.relayInvitation(ctx)
 	case "ssh_deploy":
 		return h.RedeploySSHHost(ctx, in.ID, in.Rebuild, in.BinaryPath)
 	case "ssh_reconnect", "peer_reconnect":

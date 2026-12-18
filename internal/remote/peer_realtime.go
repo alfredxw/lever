@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"lever/internal/model"
@@ -164,17 +165,23 @@ func (h *Host) brokerRetainingHistoryLocked(scope model.SharedScope, broker *rea
 	return !last.IsZero() && now.Sub(last) < peerRealtimeRecoveryGrace
 }
 
-func (h *Host) activePeerBrokers() []activePeerBroker {
-	now := time.Now()
+// partitionPeerBrokers enforces the single delivery invariant for committed
+// SQLite batches: every scope broker either receives the batch into its
+// Centrifuge history ring (publish) or has its recovery gap marked (gap).
+func (h *Host) partitionPeerBrokers(now time.Time) (publish []activePeerBroker, gap []*realtime.Broker) {
 	h.rtMu.Lock()
 	defer h.rtMu.Unlock()
-	var out []activePeerBroker
 	for scope, broker := range h.rtByScope {
+		if broker == nil {
+			continue
+		}
 		if h.brokerRetainingHistoryLocked(scope, broker, now) {
-			out = append(out, activePeerBroker{scope: scope, broker: broker})
+			publish = append(publish, activePeerBroker{scope: scope, broker: broker})
+		} else {
+			gap = append(gap, broker)
 		}
 	}
-	return out
+	return publish, gap
 }
 
 func (h *Host) connectedPeerBrokers() []activePeerBroker {
@@ -194,6 +201,17 @@ func (h *Host) connectedPeerBrokers() []activePeerBroker {
 	return out
 }
 
+func (h *Host) hasConnectedPeerRealtimeClients() bool {
+	h.rtMu.Lock()
+	defer h.rtMu.Unlock()
+	for _, broker := range h.rtByScope {
+		if broker != nil && broker.NumClients() > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func (h *Host) hasPeerRealtimeClients() bool {
 	now := time.Now()
 	h.rtMu.Lock()
@@ -206,22 +224,17 @@ func (h *Host) hasPeerRealtimeClients() bool {
 	return false
 }
 
-func (h *Host) clearPeerRealtimeHistory(nodeID string, inactiveOnly bool) {
+func (h *Host) clearPeerRealtimeHistory(nodeID string) {
 	if nodeID == "" {
 		return
 	}
-	now := time.Now()
 	prefix := "node:" + nodeID + ":"
 	h.rtMu.Lock()
 	brokers := make([]*realtime.Broker, 0, len(h.rtByScope))
-	for scope, broker := range h.rtByScope {
-		if broker == nil {
-			continue
+	for _, broker := range h.rtByScope {
+		if broker != nil {
+			brokers = append(brokers, broker)
 		}
-		if inactiveOnly && h.brokerRetainingHistoryLocked(scope, broker, now) {
-			continue
-		}
-		brokers = append(brokers, broker)
 	}
 	h.rtMu.Unlock()
 	for _, broker := range brokers {
@@ -230,14 +243,17 @@ func (h *Host) clearPeerRealtimeHistory(nodeID string, inactiveOnly bool) {
 }
 
 // runPeerRealtimeWatcher runs a single SQLite replay/hydration loop and fans out
-// policy-filtered, sanitized events only to scopes with active connected clients.
-// Whenever committed events are skipped for a broker with zero clients, its
-// recovery history is cleared so returning clients receive Recovered=false and
-// perform a full resync instead of silently missing events.
+// policy-filtered, sanitized events to scope brokers. Every committed batch is
+// either published into a broker's recovery ring (active or within the 3-minute
+// grace window) or marks a recovery gap so returning clients deterministically
+// resync without silent event loss. Ephemeral live frames are dispatched through
+// a single-owner latest-wins queue off the execution hot path.
 func (h *Host) runPeerRealtimeWatcher(ctx context.Context) {
 	nodeID := h.App.Store.DeviceID
+	prefix := "node:" + nodeID + ":"
 	const liveVisCacheTTL = 500 * time.Millisecond
 	const maxLiveVisCache = 512
+	const maxLiveQueue = 512
 	type liveVisKey struct {
 		scope  model.SharedScope
 		chatID string
@@ -247,50 +263,112 @@ func (h *Host) runPeerRealtimeWatcher(ctx context.Context) {
 		until   time.Time
 		version uint64
 	}
-	liveVisCache := make(map[liveVisKey]liveVisEntry, 16)
+	type liveQueueKey struct {
+		chatID string
+		runID  string
+		itemID string
+	}
+
+	liveCtx, liveCancel := context.WithCancel(ctx)
+	var (
+		liveMu      sync.Mutex
+		livePending = make(map[liveQueueKey]model.Event, 8)
+		liveWake    = make(chan struct{}, 1)
+		liveDone    = make(chan struct{})
+	)
+	go func() {
+		defer close(liveDone)
+		liveVisCache := make(map[liveVisKey]liveVisEntry, 16)
+		for {
+			select {
+			case <-liveCtx.Done():
+				return
+			case <-liveWake:
+			}
+			for {
+				liveMu.Lock()
+				if len(livePending) == 0 {
+					liveMu.Unlock()
+					break
+				}
+				batch := livePending
+				livePending = make(map[liveQueueKey]model.Event, 8)
+				liveMu.Unlock()
+
+				targets := h.connectedPeerBrokers()
+				if len(targets) == 0 {
+					continue
+				}
+				now := time.Now()
+				ver := h.policyVersion.Load()
+				for _, e := range batch {
+					if liveCtx.Err() != nil {
+						return
+					}
+					for _, target := range targets {
+						key := liveVisKey{scope: target.scope, chatID: e.ChatID}
+						var visible bool
+						if c, ok := liveVisCache[key]; ok && c.version == ver && now.Before(c.until) {
+							visible = c.visible
+						} else {
+							probe := e
+							ok, err := h.peerEventVisible(liveCtx, target.scope, false, "", &probe)
+							if err != nil {
+								continue
+							}
+							visible = ok
+							if len(liveVisCache) >= maxLiveVisCache {
+								clear(liveVisCache)
+							}
+							liveVisCache[key] = liveVisEntry{visible: ok, until: now.Add(liveVisCacheTTL), version: ver}
+						}
+						if !visible {
+							continue
+						}
+						ev := e
+						ev.NodeID = nodeID
+						_, _ = target.broker.PublishNoHistory(realtime.NodeLiveChannel(nodeID, ev.ChatID), ev)
+					}
+				}
+			}
+		}
+	}()
+	defer func() {
+		liveCancel()
+		<-liveDone
+	}()
+
 	realtime.WatchStore(
 		ctx,
 		h.App.Store,
 		h.hasPeerRealtimeClients,
 		func() {
-			h.clearPeerRealtimeHistory(nodeID, false)
+			h.clearPeerRealtimeHistory(nodeID)
 		},
 		func(e model.Event) {
-			if e.ChatID == "" {
+			if e.ChatID == "" || e.Progress == nil || !h.hasConnectedPeerRealtimeClients() {
 				return
 			}
-			now := time.Now()
-			ver := h.policyVersion.Load()
-			for _, target := range h.connectedPeerBrokers() {
-				key := liveVisKey{scope: target.scope, chatID: e.ChatID}
-				var visible bool
-				if c, ok := liveVisCache[key]; ok && c.version == ver && now.Before(c.until) {
-					visible = c.visible
-				} else {
-					probe := e
-					ok, err := h.peerEventVisible(ctx, target.scope, false, "", &probe)
-					if err != nil {
-						continue
-					}
-					visible = ok
-					if len(liveVisCache) >= maxLiveVisCache {
-						clear(liveVisCache)
-					}
-					liveVisCache[key] = liveVisEntry{visible: ok, until: now.Add(liveVisCacheTTL), version: ver}
-				}
-				if !visible {
-					continue
-				}
-				ev := e
-				ev.NodeID = nodeID
-				_, _ = target.broker.PublishNoHistory(realtime.NodeLiveChannel(nodeID, ev.ChatID), ev)
+			key := liveQueueKey{chatID: e.ChatID, runID: e.RunID, itemID: e.Progress.ID}
+			liveMu.Lock()
+			if _, exists := livePending[key]; !exists && len(livePending) >= maxLiveQueue {
+				clear(livePending)
+			}
+			livePending[key] = e
+			liveMu.Unlock()
+			select {
+			case liveWake <- struct{}{}:
+			default:
 			}
 		},
 		func(events []model.Event, reset bool, cursor int64) {
+			publishTargets, gapTargets := h.partitionPeerBrokers(time.Now())
 			if reset || len(events) > 0 {
-				h.clearPeerRealtimeHistory(nodeID, true)
+				for _, broker := range gapTargets {
+					broker.MarkRecoveryGapPrefix(prefix)
+				}
 			}
-			for _, target := range h.connectedPeerBrokers() {
+			for _, target := range publishTargets {
 				if reset {
 					resetEv := model.Event{Type: "reset", Sequence: cursor, Epoch: h.App.Store.Epoch(), NodeID: nodeID}
 					realtime.RouteRemoteEvent(target.broker, nodeID, resetEv)
@@ -300,6 +378,7 @@ func (h *Host) runPeerRealtimeWatcher(ctx context.Context) {
 				}
 				level, ok := h.scopeAccessLevel(ctx, target.scope)
 				if !ok {
+					target.broker.MarkRecoveryGapPrefix(prefix)
 					continue
 				}
 				allowWorkspace := level.Allows(p.AccessWorkspace)
@@ -316,7 +395,8 @@ func (h *Host) runPeerRealtimeWatcher(ctx context.Context) {
 						} else {
 							v, err := h.peerEventVisible(ctx, target.scope, allowWorkspace, "", &ev)
 							if err != nil {
-								continue
+								target.broker.MarkRecoveryGapPrefix(prefix)
+								break
 							}
 							batchChatVis[ev.ChatID] = v
 							visible = v
@@ -324,7 +404,8 @@ func (h *Host) runPeerRealtimeWatcher(ctx context.Context) {
 					} else {
 						v, err := h.peerEventVisible(ctx, target.scope, allowWorkspace, "", &ev)
 						if err != nil {
-							continue
+							target.broker.MarkRecoveryGapPrefix(prefix)
+							break
 						}
 						visible = v
 					}

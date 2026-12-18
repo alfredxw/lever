@@ -118,8 +118,9 @@ type CloudStatus struct {
 // CloudDeviceView augments a cloud device record with local endorsement verification.
 type CloudDeviceView struct {
 	cloudclient.Device
-	VerifiedEndorsed bool `json:"verifiedEndorsed"`
-	Current          bool `json:"current"`
+	VerifiedEndorsed bool   `json:"verifiedEndorsed"`
+	Current          bool   `json:"current"`
+	SafetyCode       string `json:"safetyCode,omitempty"`
 }
 
 // CloudHandshakeInput is sent over TLS 1.3 (pinned to Host's Ed25519 cert) by a
@@ -197,6 +198,7 @@ type relayCloudManager struct {
 	cloudHostIDs         map[string]bool
 	lastEntitlements     *cloudclient.Entitlements
 	lastDevices          []CloudDeviceView
+	lastDevicesDigest    string
 	lastIdentities       []cloudclient.AuthIdentity
 	lastSessions         []cloudclient.SessionInfo
 	lastFreshPrimaryAuth bool
@@ -1033,6 +1035,12 @@ func (m *relayCloudManager) connectCloudOnce(ctx context.Context, cfg CloudConfi
 		switch f.Type {
 		case "dropbox_notify":
 			go drainFn()
+		case "devices_changed":
+			go func() {
+				sCtx, cancel := context.WithTimeout(connCtx, 15*time.Second)
+				defer cancel()
+				_, _ = m.SyncCloudDevices(sCtx)
+			}()
 		case "revoke":
 			slog.Warn("Lever Relay severed host tunnel", "reason", f.Reason)
 			if f.Reason != "replaced by newer tunnel" {
@@ -1492,6 +1500,7 @@ func (m *relayCloudManager) SyncCloudDevices(ctx context.Context) ([]CloudDevice
 			Device:           d,
 			VerifiedEndorsed: isVer,
 			Current:          d.ID == cli.DeviceID,
+			SafetyCode:       cloudclient.DeviceSafetyCode(d.ID, d.PublicKey),
 		})
 	}
 
@@ -1510,9 +1519,13 @@ func (m *relayCloudManager) SyncCloudDevices(ctx context.Context) ([]CloudDevice
 		return views, nil
 	}
 
+	digest := cloudDevicesDigest(views)
 	m.mu.Lock()
 	m.verifiedDevices = verified
 	m.cloudHostIDs = hostIDs
+	m.lastDevices = append([]CloudDeviceView(nil), views...)
+	devicesChanged := m.lastDevicesDigest != digest
+	m.lastDevicesDigest = digest
 	if meVerified {
 		m.cloudDraining = me.Draining
 		m.cloudDeviceName = strings.TrimSpace(me.Name)
@@ -1526,6 +1539,11 @@ func (m *relayCloudManager) SyncCloudDevices(ctx context.Context) ([]CloudDevice
 		}
 	}
 	m.mu.Unlock()
+	if devicesChanged && m.host != nil && m.host.App != nil && m.host.App.Store != nil {
+		_ = m.host.App.Store.Write(ctx, func(tx *sql.Tx) error {
+			return store.Event(tx, model.Event{Type: "cloud-devices"})
+		})
+	}
 
 	// Declaratively reconcile Cloud-managed trusted controllers against the
 	// locally cryptographically verified device set. Any previously trusted
@@ -1598,6 +1616,21 @@ func cloudDeviceExpiresAtUnix(d cloudclient.Device) int64 {
 		return d.EndorsementExp.UTC().Unix()
 	}
 	return 0
+}
+
+func cloudDevicesDigest(views []CloudDeviceView) string {
+	if len(views) == 0 {
+		return "empty"
+	}
+	parts := make([]string, 0, len(views))
+	for _, v := range views {
+		rev := "0"
+		if v.RevokedAt != nil {
+			rev = "1"
+		}
+		parts = append(parts, fmt.Sprintf("%s:%t:%s:%s", v.ID, v.VerifiedEndorsed, rev, v.Name))
+	}
+	return strings.Join(parts, "|")
 }
 
 // purgeAllCloudDevices removes every locally cached trusted controller, peer

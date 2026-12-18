@@ -46,7 +46,7 @@ const (
 // ControlFrame is exchanged over Stream #1 of a Host tunnel strictly for
 // transport lifecycle signaling (never business content).
 type ControlFrame struct {
-	Type           string `json:"type"` // "hello" | "ping" | "pong" | "dropbox_notify" | "revoke"
+	Type           string `json:"type"` // "hello" | "ping" | "pong" | "dropbox_notify" | "devices_changed" | "revoke"
 	RelayID        string `json:"relayId,omitempty"`
 	HostID         string `json:"hostId,omitempty"`
 	MaxBytes       int64  `json:"maxBytes,omitempty"`

@@ -102,6 +102,7 @@ type core struct {
 	stopWatch    context.CancelFunc
 	watchCtx     context.Context
 	watchGen     uint64
+	watchStopped bool
 	directRTs    map[string]*directPeerRealtime
 	chatWatchMu  sync.Mutex
 	chatWatchKey string
@@ -132,6 +133,7 @@ type core struct {
 	setFn        C.lever_secret_set_fn
 	delFn        C.lever_secret_del_fn
 	eventFn      C.lever_event_fn
+	eventHook    func(kind, payload string)
 	freeFn       C.lever_free_fn
 	discoverFn   C.lever_discover_hook_fn
 	platformName string
@@ -376,7 +378,11 @@ func (c *core) secretDelete(key string) error {
 func (c *core) emit(kind, payload string) {
 	c.cbMu.RLock()
 	fn := c.eventFn
+	hook := c.eventHook
 	c.cbMu.RUnlock()
+	if hook != nil {
+		hook(kind, payload)
+	}
 	if fn == nil {
 		return
 	}
@@ -623,6 +629,7 @@ func (c *core) restartWatchIfActive() bool {
 	if active {
 		c.stopWatch()
 		c.stopWatch = nil
+		c.watchStopped = true
 		c.closeRealtimeLocked()
 	}
 	c.mu.Unlock()
@@ -709,6 +716,7 @@ func (c *core) forget(st p.ClientState) (bool, error) {
 		c.stopWatch()
 		c.stopWatch = nil
 	}
+	c.watchStopped = false
 	c.closeRealtimeLocked()
 	c.mu.Unlock()
 	c.stopChatWatchStream()
@@ -803,7 +811,14 @@ func (c *core) pair(link, deviceName string) error {
 		}
 		return bonjour.DiscoverAddrs(dctx, host)
 	}
-	if err = a.PairWithDiscover(ctx, link, name, c.clientPlatform(), discover); err != nil {
+	u, _ := url.Parse(strings.TrimSpace(link))
+	var enrolled *mobileRelayConfig
+	if u != nil && u.Query().Has("enroll") {
+		enrolled, err = c.enrollAndPair(ctx, &a, link, name, u.Query())
+		if err != nil {
+			return err
+		}
+	} else if err = a.PairWithDiscover(ctx, link, name, c.clientPlatform(), discover); err != nil {
 		// If direct LAN pairing failed while a Standalone or Cloud Relay is configured,
 		// automatically fall back to pairing with the target Host over Blind Relay.
 		if params, isDirect, perr := p.ParseDirectPairLink(link); isDirect && perr == nil && params.HostID != "" && len(params.HostPub) == ed25519.PublicKeySize && c.canDialRelayPeer(params.HostID) {
@@ -818,7 +833,17 @@ func (c *core) pair(link, deviceName string) error {
 	if err != nil {
 		return err
 	}
+	var previous mobileRelayConfig
+	if enrolled != nil {
+		previous = c.loadMobileRelayConfig()
+		if err = c.saveMobileRelayConfig(*enrolled); err != nil {
+			return err
+		}
+	}
 	if err = c.secretSet(accountKey, raw); err != nil {
+		if enrolled != nil {
+			_ = c.saveMobileRelayConfig(previous)
+		}
 		return err
 	}
 	c.clearDemoModeLocked()
@@ -829,6 +854,7 @@ func (c *core) pair(link, deviceName string) error {
 		c.stopWatch()
 		c.stopWatch = nil
 	}
+	c.watchStopped = false
 	c.closeRealtimeLocked()
 	c.mu.Unlock()
 	c.stopChatWatchStream()
@@ -1305,6 +1331,7 @@ func (c *core) watch(active bool, gen uint64) error {
 		if c.stopWatch != nil {
 			c.stopWatch()
 			c.stopWatch = nil
+			c.watchStopped = true
 		}
 		c.closeRealtimeLocked()
 		c.mu.Unlock()
@@ -1315,6 +1342,8 @@ func (c *core) watch(active bool, gen uint64) error {
 		c.mu.Unlock()
 		return nil
 	}
+	resumed := c.watchStopped
+	c.watchStopped = false
 	ctx, cancel := context.WithCancel(context.Background())
 	c.stopWatch = cancel
 	c.watchCtx = ctx
@@ -1330,6 +1359,9 @@ func (c *core) watch(active bool, gen uint64) error {
 				continue
 			}
 			dr := newDirectPeerRealtime(c, peer, hostID)
+			if resumed {
+				dr.enableResumeReconcile()
+			}
 			c.directRTs[hostID] = dr
 			createdDirect = append(createdDirect, dr)
 		}

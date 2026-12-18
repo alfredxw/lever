@@ -247,6 +247,8 @@ jobs:
             "lever-mobile-$version-android.apk"
             "lever-relay-$version-linux-amd64.tar.gz"
             "lever-relay-$version-linux-arm64.tar.gz"
+            "lever-relay-linux-amd64"
+            "lever-relay-linux-arm64"
             "lever-relay-deploy-$version.tar.gz"
           )
           for asset in "${assets[@]}"; do

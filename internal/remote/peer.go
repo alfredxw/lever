@@ -75,7 +75,7 @@ func (h *Host) peerPolicy(ctx context.Context, a peerActor) (peerPolicy, error) 
 }
 
 func (h *Host) descriptor(ctx context.Context, m p.Membership) (p.NodeDescriptor, error) {
-	features := []string{p.FeatureSSHIngress, p.FeaturePeer, p.FeatureFiles, p.FeatureHostFiles, p.FeatureWorkspaceAssets, p.FeatureManage, p.FeatureTerminal, p.FeatureTerminalV2, p.FeatureDelegate, p.FeatureGit, p.FeaturePushNotices, p.FeatureChatControls, p.FeatureHealth, p.FeatureAgentSkills, p.FeatureDelegationTargets, p.FeatureMailbox, p.FeatureLiveRuns, p.FeatureUsage, p.FeatureModelRefresh}
+	features := []string{p.FeatureSSHIngress, p.FeaturePeer, p.FeatureFiles, p.FeatureHostFiles, p.FeatureWorkspaceAssets, p.FeatureManage, p.FeatureTerminal, p.FeatureTerminalV2, p.FeatureDelegate, p.FeatureGit, p.FeaturePushNotices, p.FeatureChatControls, p.FeatureHealth, p.FeatureAgentSkills, p.FeatureDelegationTargets, p.FeatureMailbox, p.FeatureLiveRuns, p.FeatureUsage, p.FeatureModelRefresh, p.FeatureSubagentModel}
 	n := p.NodeDescriptor{NodeID: h.App.Store.DeviceID, Platform: runtime.GOOS, Online: true, CanControl: m.Role.Controls(), ProtocolVersion: p.Version, MinCompatibleProtocol: p.Version}
 	n.Name, _ = os.Hostname()
 	if id := h.directScopeID(); id != "" && m.Hub.ID == id && m.SpaceID == id {
@@ -208,6 +208,8 @@ func (h *Host) peerRoutes() http.Handler {
 	handle("GET /peer/v1/sessions/{id}/runs", p.AccessChat, "session", (*peerRequest).runs)
 	handle("GET /peer/v1/sessions/{id}/inherited-runs", p.AccessChat, "session", (*peerRequest).inheritedRuns)
 	handle("POST /peer/v1/sessions/{id}/fork", p.AccessChat, "session", (*peerRequest).forkSession)
+	handle("POST /peer/v1/sessions/{id}/context-reset", p.AccessChat, "session", (*peerRequest).contextReset)
+	handle("POST /peer/v1/sessions/{id}/context-reset/undo", p.AccessChat, "session", (*peerRequest).undoContextReset)
 	handle("POST /peer/v1/sessions/{id}/delegations/stop", p.AccessChat, "session", (*peerRequest).stopSessionDelegations)
 	handle("GET /peer/v1/runs/{id}", p.AccessChat, "run", (*peerRequest).run)
 	handle("GET /peer/v1/runs/{id}/requests", p.AccessChat, "run", (*peerRequest).runRequests)
@@ -274,6 +276,8 @@ func (h *Host) peerRoutes() http.Handler {
 	}
 	handle("PATCH /peer/v1/mcp-servers/{id}/enabled", p.AccessAdmin, "", (*peerRequest).setMCPServerEnabled)
 	handle("PATCH /peer/v1/mcp-servers/{id}/scope", p.AccessAdmin, "", (*peerRequest).setMCPServerScope)
+	handle("PATCH /peer/v1/mcp-servers/{id}/tool-loading", p.AccessAdmin, "", (*peerRequest).setMCPServerToolLoading)
+	handle("PATCH /peer/v1/mcp-servers/{id}/disabled-tools", p.AccessAdmin, "", (*peerRequest).setMCPServerDisabledTools)
 	handle("POST /peer/v1/mcp-servers/{id}/probe", p.AccessAdmin, "", (*peerRequest).probeMCPServer)
 	handle("POST /peer/v1/mcp-servers/{id}/reconnect", p.AccessAdmin, "", (*peerRequest).reconnectMCPServer)
 	handle("DELETE /peer/v1/mcp-servers/{id}/oauth", p.AccessAdmin, "", (*peerRequest).logoutMCPOAuth)
@@ -330,12 +334,16 @@ func (h *Host) servePeer(w http.ResponseWriter, r *http.Request, a peerActor) {
 func peerError(w http.ResponseWriter, err error) {
 	var ae *app.Error
 	switch {
-	case errors.Is(err, workspace.ErrDirectory):
+	case errors.Is(err, workspace.ErrFileConflict), errors.Is(err, workspace.ErrDirectory):
+		status, code := http.StatusConflict, "file_conflict"
+		if errors.Is(err, workspace.ErrDirectory) {
+			status, code = http.StatusBadRequest, "file_is_directory"
+		}
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.WriteHeader(http.StatusBadRequest)
+		w.WriteHeader(status)
 		_ = json.NewEncoder(w).Encode(map[string]string{
 			"error": err.Error(),
-			"code":  "file_is_directory",
+			"code":  code,
 		})
 	case errors.Is(err, workspace.ErrCloudOnly):
 		http.Error(w, err.Error(), http.StatusConflict)
@@ -772,10 +780,7 @@ func (q *peerRequest) agentTopics(_ http.ResponseWriter, r *http.Request) (any, 
 		page.TopicPreviews[sid] = preview
 	}
 	for i := range page.Sessions {
-		page.Sessions[i].NativeID = ""
-		if !allowWorkspace {
-			page.Sessions[i].Scope = model.Scope{}
-		}
+		peerSession(&page.Sessions[i], allowWorkspace)
 	}
 	if page.Delegations != nil {
 		page.Requests = q.appendDelegatedChildRequests(r.Context(), page.Requests, *page.Delegations)
@@ -809,10 +814,7 @@ func (q *peerRequest) chat(_ http.ResponseWriter, r *http.Request) (any, error) 
 		projectPeerSteps(&page.Runs[i], steps)
 	}
 	for i := range page.Sessions {
-		page.Sessions[i].NativeID = ""
-		if !allowWorkspace {
-			page.Sessions[i].Scope = model.Scope{}
-		}
+		peerSession(&page.Sessions[i], allowWorkspace)
 	}
 	page.Requests, e = q.pageRequests(r.Context(), page.Chat.ID, "", page.Runs)
 	if e != nil {
@@ -891,10 +893,7 @@ func (q *peerRequest) runs(_ http.ResponseWriter, r *http.Request) (any, error) 
 				s.Title = chatTitle
 			}
 		}
-		s.NativeID = ""
-		if !allowWorkspace {
-			s.Scope = model.Scope{}
-		}
+		peerSession(&s, allowWorkspace)
 		sess = &s
 	}
 	queued, err := store.List[model.Run](r.Context(), q.host.App.Store.DB, `SELECT `+store.RunWithWaitingOn+` FROM runs r
@@ -947,14 +946,47 @@ func (q *peerRequest) forkSession(w http.ResponseWriter, r *http.Request) (any, 
 		return nil, err
 	}
 	allowWorkspace := q.policy.level.Allows(p.AccessWorkspace)
-	v.Session.NativeID = ""
-	if !allowWorkspace {
-		v.Session.Scope = model.Scope{}
-	}
+	peerSession(&v.Session, allowWorkspace)
 	if v.Root != nil {
 		peerRun(v.Root, allowWorkspace)
 	}
 	return v, nil
+}
+func (q *peerRequest) contextReset(w http.ResponseWriter, r *http.Request) (any, error) {
+	var in model.ContextResetInput
+	if err := peerBody(w, r, &in); err != nil {
+		return nil, err
+	}
+	v, err := q.host.App.ResetSessionContext(r.Context(), r.PathValue("id"), in)
+	if err != nil {
+		return nil, err
+	}
+	peerSession(&v.Session, q.policy.level.Allows(p.AccessWorkspace))
+	return v, nil
+}
+func (q *peerRequest) undoContextReset(w http.ResponseWriter, r *http.Request) (any, error) {
+	var in struct {
+		ResetID string `json:"resetId,omitempty"`
+	}
+	if err := peerBody(w, r, &in); err != nil {
+		return nil, err
+	}
+	sess, err := q.host.App.UndoSessionContextReset(r.Context(), r.PathValue("id"), in.ResetID)
+	if err != nil {
+		return nil, err
+	}
+	peerSession(&sess, q.policy.level.Allows(p.AccessWorkspace))
+	return sess, nil
+}
+
+func peerSession(s *model.Session, allowWorkspace bool) {
+	s.NativeID = ""
+	for i := range s.ContextResets {
+		s.ContextResets[i].PreviousNativeID = ""
+	}
+	if !allowWorkspace {
+		s.Scope = model.Scope{}
+	}
 }
 func peerBody(w http.ResponseWriter, r *http.Request, v any) error {
 	limit := int64(p.MaxFrame)
@@ -1152,10 +1184,7 @@ func (q *peerRequest) comparison(_ http.ResponseWriter, r *http.Request) (any, e
 		if _, err := q.target(ctx, "agent", item.Session.AgentID); err != nil {
 			continue
 		}
-		item.Session.NativeID = ""
-		if !allowWorkspace {
-			item.Session.Scope = model.Scope{}
-		}
+		peerSession(&item.Session, allowWorkspace)
 		peerRun(&item.Run, allowWorkspace)
 		if lazySteps {
 			item.Run.DeferCompletedSteps()
@@ -1183,12 +1212,13 @@ func (q *peerRequest) receipt(_ http.ResponseWriter, r *http.Request) (any, erro
 }
 func (q *peerRequest) command(w http.ResponseWriter, r *http.Request, resource, kind string) (any, error) {
 	var in struct {
-		CommandID    string              `json:"commandId"`
-		Allow        *bool               `json:"allow"`
-		Permission   string              `json:"permission"`
-		OptionID     string              `json:"optionId"`
-		Answers      map[string][]string `json:"answers"`
-		NativeTurnID string              `json:"nativeTurnId"`
+		CommandID     string              `json:"commandId"`
+		Allow         *bool               `json:"allow"`
+		Permission    string              `json:"permission"`
+		OptionID      string              `json:"optionId"`
+		AttachmentIDs map[string][]string `json:"attachmentIds,omitempty"`
+		Answers       map[string][]string `json:"answers"`
+		NativeTurnID  string              `json:"nativeTurnId"`
 	}
 	if err := peerBody(w, r, &in); err != nil {
 		return nil, err
@@ -1213,7 +1243,7 @@ func (q *peerRequest) command(w http.ResponseWriter, r *http.Request, resource, 
 	case "request":
 		i.RequestID = id
 		if kind == "answer" {
-			i.Answer = &p.Answer{Allow: in.Allow != nil && *in.Allow, OptionID: in.OptionID, Answers: in.Answers}
+			i.Answer = &p.Answer{Allow: in.Allow != nil && *in.Allow, OptionID: in.OptionID, Answers: in.Answers, AttachmentIDs: in.AttachmentIDs}
 		}
 	}
 	return q.apply(r, i)

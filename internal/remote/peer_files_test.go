@@ -545,4 +545,32 @@ func TestPeerWorkspaceICloudAndCloudOnlyStatus(t *testing.T) {
 	if evictedHostW.Code != http.StatusConflict || !strings.Contains(evictedHostW.Body.String(), "stored only in the cloud") {
 		t.Fatalf("GET host cloud-only file = %d %s, want 409 cloud-only", evictedHostW.Code, evictedHostW.Body.String())
 	}
+
+	// The peer editor uses the same conflict code as local autosave. Other
+	// 409s (such as a cloud placeholder) must not be treated as a stale draft.
+	var file model.FileContent
+	if err := json.Unmarshal(fileW.Body.Bytes(), &file); err != nil {
+		t.Fatal(err)
+	}
+	save := func(path string) *httptest.ResponseRecorder {
+		body := model.FileWrite{RootPath: notesRoot, Version: file.Version, Content: "draft"}
+		req := httptest.NewRequest(http.MethodPut, "/peer/v1/agents/notes-agent/file?root=notes-root&path="+url.QueryEscape(path), strings.NewReader(store.JSON(body)))
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, req.WithContext(context.WithValue(req.Context(), actorContextKey{}, actor)))
+		return w
+	}
+	if w := save(filepath.Base(evictedFile)); w.Code != http.StatusConflict || strings.Contains(w.Body.String(), "file_conflict") {
+		t.Fatalf("cloud-only save = %d %s", w.Code, w.Body.String())
+	}
+	if _, err := workspace.ChangeEntry(notesRoot, file.Path, "move", "archive.md"); err != nil {
+		t.Fatal(err)
+	}
+	w := save(file.Path)
+	var failure map[string]string
+	if w.Code != http.StatusConflict || json.Unmarshal(w.Body.Bytes(), &failure) != nil || failure["code"] != "file_conflict" {
+		t.Fatalf("save after move = %d %s", w.Code, w.Body.String())
+	}
+	if w := save("archive.md"); w.Code != http.StatusOK {
+		t.Fatalf("save at new path = %d %s", w.Code, w.Body.String())
+	}
 }

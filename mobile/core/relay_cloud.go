@@ -29,19 +29,20 @@ import (
 )
 
 const (
-	mobileRelayConfigKey       = "lever.relay.config.v1"
-	mobileCloudConfigKey       = "lever.cloud.config.v1"
-	mobileCloudStatusCacheKey  = "lever.cloud.status.cache.v1"
-	mobileIdentityKey          = "lever.device.identity.v1"
-	mobileOAuthPendingKey      = "lever.cloud.oauth.pending.v1"
+	mobileRelayConfigKey      = "lever.relay.config.v1"
+	mobileCloudConfigKey      = "lever.cloud.config.v1"
+	mobileCloudStatusCacheKey = "lever.cloud.status.cache.v1"
+	mobileIdentityKey         = "lever.device.identity.v1"
+	mobileOAuthPendingKey     = "lever.cloud.oauth.pending.v1"
 
 	defaultMobileCloudOrigin = "https://api.lever.wang"
 )
 
 type mobileCloudDeviceView struct {
 	cloudclient.Device
-	VerifiedEndorsed bool `json:"verifiedEndorsed"`
-	Current          bool `json:"current"`
+	VerifiedEndorsed bool   `json:"verifiedEndorsed"`
+	Current          bool   `json:"current"`
+	SafetyCode       string `json:"safetyCode,omitempty"`
 }
 
 type mobileCloudStatusCache struct {
@@ -687,6 +688,11 @@ func (c *core) handleRelayCloudRequest(reqID uint64, method, path, body string) 
 			out["entitlements"] = *cache.Entitlements
 		}
 		if len(cache.Devices) > 0 {
+			for i := range cache.Devices {
+				if cache.Devices[i].SafetyCode == "" {
+					cache.Devices[i].SafetyCode = cloudclient.DeviceSafetyCode(cache.Devices[i].ID, cache.Devices[i].PublicKey)
+				}
+			}
 			out["devices"] = cache.Devices
 		}
 		if len(cache.Identities) > 0 {
@@ -866,6 +872,7 @@ func (c *core) handleRelayCloudRequest(reqID uint64, method, path, body string) 
 							Device:           d,
 							VerifiedEndorsed: isVer,
 							Current:          d.ID == id.ID,
+							SafetyCode:       cloudclient.DeviceSafetyCode(d.ID, d.PublicKey),
 						})
 					}
 					out["devices"] = views
@@ -2384,8 +2391,10 @@ func (c *core) pairDirectViaRelay(ctx context.Context, accounts *multinode.Accou
 	}
 	relayParams := params
 	relayParams.LANAddr = "relay-peer.invalid:443"
-	relayParams.DialContext = func(dCtx context.Context, _, _ string) (net.Conn, error) {
-		return c.dialRelayPeer(dCtx, params.HostID, p.RelayAddrPrefix+params.HostID)
+	if relayParams.DialContext == nil {
+		relayParams.DialContext = func(dCtx context.Context, _, _ string) (net.Conn, error) {
+			return c.dialRelayPeer(dCtx, params.HostID, p.RelayAddrPrefix+params.HostID)
+		}
 	}
 	_, receipt, err := p.PairDirect(ctx, relayParams, pi, priv)
 	if err != nil {
@@ -2592,4 +2601,45 @@ func isOfflineTransportError(err error) bool {
 		return he.Status >= 500
 	}
 	return true
+}
+
+// Pair over the new relay before replacing any persisted connection settings.
+func (c *core) enrollAndPair(ctx context.Context, accounts *multinode.Accounts, link, name string, q url.Values) (*mobileRelayConfig, error) {
+	params, direct, err := p.ParseDirectPairLink(link)
+	if err != nil || !direct || params.HostID == "" || len(params.HostPub) != ed25519.PublicKeySize {
+		return nil, errors.New("中继配对链接无效")
+	}
+	cfg := mobileRelayConfig{Enabled: true, Endpoint: q.Get("relay"), TLSPin: q.Get("pin")}
+	if q.Has("quic") {
+		cfg.QUICPort, err = strconv.Atoi(q.Get("quic"))
+		if err != nil || cfg.QUICPort < 1 || cfg.QUICPort > 65535 {
+			return nil, errors.New("中继端口无效")
+		}
+	}
+	var tc *tls.Config
+	if cfg.TLSPin != "" {
+		if !p.ValidTLSPin(cfg.TLSPin) {
+			return nil, errors.New("中继指纹无效")
+		}
+		tc = p.PinnedTLSConfig(cfg.TLSPin)
+	}
+	old := c.loadMobileRelayConfig()
+	if old.Enabled && (old.Endpoint != cfg.Endpoint || old.TLSPin != cfg.TLSPin) {
+		return nil, errors.New("正在使用其他独立中继。如需切换，请先在设置中关闭原中继")
+	}
+	id, err := c.loadOrCreateMobileIdentity()
+	if err != nil {
+		return nil, err
+	}
+	cfg.Secret, err = relay.RedeemEnrollment(ctx, cfg.Endpoint, params.HostID, q.Get("enroll"), tc)
+	if err != nil {
+		return nil, err
+	}
+	params.DialContext = func(dCtx context.Context, _, _ string) (net.Conn, error) {
+		return relay.DialConnect(dCtx, relay.DialOptions{Endpoint: cfg.Endpoint, QUICPort: cfg.QUICPort, Ticket: cfg.Secret, DeviceID: id.ID, TargetHostID: params.HostID, Protocol: relay.ProtocolMTLS, TLSConfig: tc})
+	}
+	if err = c.pairDirectViaRelay(ctx, accounts, params, name); err != nil {
+		return nil, fmt.Errorf("中继配对失败，请重新生成二维码：%w", err)
+	}
+	return &cfg, nil
 }

@@ -16,9 +16,17 @@ import (
 	p "lever/internal/remoteproto"
 )
 
-func subscribeNodeOverviewPair(client *cgo.Client, c *core, nodeID string) []*cgo.Subscription {
+const (
+	lanRealtimeMaxErrors     = 2
+	relayRealtimeMaxErrors   = 4
+	resumeChatReconcileLimit = 15 * time.Second
+)
+
+func subscribeNodeOverviewPair(client *cgo.Client, c *core, nodeID string, onOverviewSub func(cgo.SubscribedEvent)) []*cgo.Subscription {
 	var created []*cgo.Subscription
-	for _, ch := range []string{realtime.NodeOverviewChannel(nodeID), realtime.NodeWorksChannel(nodeID)} {
+	overviewCh := realtime.NodeOverviewChannel(nodeID)
+	for _, ch := range []string{overviewCh, realtime.NodeWorksChannel(nodeID)} {
+		isOverview := ch == overviewCh
 		sub, err := client.NewSubscription(ch, cgo.SubscriptionConfig{
 			Positioned:  true,
 			Recoverable: true,
@@ -34,6 +42,10 @@ func subscribeNodeOverviewPair(client *cgo.Client, c *core, nodeID string) []*cg
 		sub.OnSubscribed(func(e cgo.SubscribedEvent) {
 			if e.WasRecovering && !e.Recovered {
 				c.emit("refresh", "")
+				return
+			}
+			if isOverview && !e.WasRecovering && onOverviewSub != nil {
+				onOverviewSub(e)
 			}
 		})
 		_ = sub.Subscribe()
@@ -42,7 +54,7 @@ func subscribeNodeOverviewPair(client *cgo.Client, c *core, nodeID string) []*cg
 	return created
 }
 
-func subscribeChatPair(client *cgo.Client, c *core, nodeID, chatID string) []*cgo.Subscription {
+func subscribeChatPair(client *cgo.Client, c *core, nodeID, chatID string, onChatSub func(cgo.SubscribedEvent)) []*cgo.Subscription {
 	var created []*cgo.Subscription
 	if chatSub, err := client.NewSubscription(realtime.NodeChatChannel(nodeID, chatID), cgo.SubscriptionConfig{
 		Positioned:  true,
@@ -66,6 +78,10 @@ func subscribeChatPair(client *cgo.Client, c *core, nodeID, chatID string) []*cg
 		chatSub.OnSubscribed(func(e cgo.SubscribedEvent) {
 			if e.WasRecovering && !e.Recovered {
 				c.emit("chat_event", `{"nodeId":`+strconv.Quote(nodeID)+`,"chatId":`+strconv.Quote(chatID)+`,"event":{"type":"reset"}}`)
+				return
+			}
+			if !e.WasRecovering && onChatSub != nil {
+				onChatSub(e)
 			}
 		})
 		_ = chatSub.Subscribe()
@@ -90,11 +106,14 @@ func subscribeChatPair(client *cgo.Client, c *core, nodeID, chatID string) []*cg
 // multiplexing of overview, works, active chat, and ephemeral live frames on
 // one socket.
 type directPeerRealtime struct {
-	core      *core
-	st        p.ClientState
-	nodeID    string
-	connected atomic.Bool
-	viaRelay  atomic.Bool
+	core                   *core
+	st                     p.ClientState
+	nodeID                 string
+	connected              atomic.Bool
+	viaRelay               atomic.Bool
+	reconcileOverviewOnSub atomic.Bool
+	reconcileChatOnSub     atomic.Bool
+	startedAtUnixNano      atomic.Int64
 
 	mu             sync.Mutex
 	closed         bool
@@ -120,6 +139,33 @@ func newDirectPeerRealtime(c *core, st p.ClientState, nodeID string) *directPeer
 	}
 }
 
+// enableResumeReconcile closes the brief foreground-resume blind window where
+// Swift/Kotlin's warm HTTP/2 refreshAll can finish before a newly recreated
+// Centrifuge WebSocket finishes subscribing after watch(false) discarded its
+// prior recovery offset.
+func (dr *directPeerRealtime) enableResumeReconcile() {
+	if dr == nil {
+		return
+	}
+	dr.reconcileOverviewOnSub.Store(true)
+	dr.reconcileChatOnSub.Store(true)
+}
+
+func (dr *directPeerRealtime) onOverviewSubscribed(_ cgo.SubscribedEvent) {
+	if dr.reconcileOverviewOnSub.Swap(false) {
+		dr.core.emit("node_event", `{"type":"sync","nodeId":`+strconv.Quote(dr.nodeID)+`}`)
+	}
+}
+
+func (dr *directPeerRealtime) onChatSubscribed(chatID string, _ cgo.SubscribedEvent) {
+	if !dr.reconcileChatOnSub.Swap(false) {
+		return
+	}
+	if started := dr.startedAtUnixNano.Load(); started > 0 && time.Since(time.Unix(0, started)) < resumeChatReconcileLimit {
+		dr.core.emit("chat_event", `{"nodeId":`+strconv.Quote(dr.nodeID)+`,"chatId":`+strconv.Quote(chatID)+`,"event":{"type":"reset"}}`)
+	}
+}
+
 func (dr *directPeerRealtime) IsConnected() bool {
 	return dr != nil && dr.connected.Load()
 }
@@ -140,7 +186,7 @@ func (dr *directPeerRealtime) SetOverviewActive(active bool) {
 	}
 	if active {
 		if len(dr.overviewSubs) == 0 {
-			dr.overviewSubs = subscribeNodeOverviewPair(dr.client, dr.core, dr.nodeID)
+			dr.overviewSubs = subscribeNodeOverviewPair(dr.client, dr.core, dr.nodeID, dr.onOverviewSubscribed)
 		}
 		return
 	}
@@ -153,6 +199,7 @@ func (dr *directPeerRealtime) SetOverviewActive(active bool) {
 
 func (dr *directPeerRealtime) Start(parent context.Context) {
 	ctx, cancel := context.WithCancel(parent)
+	dr.startedAtUnixNano.Store(time.Now().UnixNano())
 	dr.mu.Lock()
 	if dr.closed {
 		dr.mu.Unlock()
@@ -209,7 +256,9 @@ func (dr *directPeerRealtime) WatchChat(chatID string) {
 	}
 	dr.chatSubs = nil
 	if chatID != "" {
-		dr.chatSubs = subscribeChatPair(dr.client, dr.core, dr.nodeID, chatID)
+		dr.chatSubs = subscribeChatPair(dr.client, dr.core, dr.nodeID, chatID, func(e cgo.SubscribedEvent) {
+			dr.onChatSubscribed(chatID, e)
+		})
 	}
 }
 
@@ -268,15 +317,16 @@ func (dr *directPeerRealtime) supervise(ctx context.Context) {
 
 		var errCount atomic.Int32
 		client := cgo.NewJsonClient(target.URL, cgo.Config{
-			TLSConfig:         target.TLSConfig,
-			NetDialContext:    target.DialContext,
-			Proxy:             target.Proxy,
-			HandshakeTimeout:  15 * time.Second,
-			ReadTimeout:       20 * time.Second,
-			WriteTimeout:      12 * time.Second,
-			EnableCompression: true,
-			MinReconnectDelay: 500 * time.Millisecond,
-			MaxReconnectDelay: 10 * time.Second,
+			TLSConfig:          target.TLSConfig,
+			NetDialContext:     target.DialContext,
+			Proxy:              target.Proxy,
+			HandshakeTimeout:   10 * time.Second,
+			ReadTimeout:        12 * time.Second,
+			WriteTimeout:       12 * time.Second,
+			MaxServerPingDelay: 5 * time.Second,
+			EnableCompression:  true,
+			MinReconnectDelay:  500 * time.Millisecond,
+			MaxReconnectDelay:  6 * time.Second,
 			GetToken: func(_ cgo.ConnectionTokenEvent) (string, error) {
 				return realtime.SignLANToken(currentGrant, dr.st.Key)
 			},
@@ -295,6 +345,8 @@ func (dr *directPeerRealtime) supervise(ctx context.Context) {
 				go dr.core.reconcileRealtimeRoutes()
 			}
 			if needsFullRefresh.Swap(false) {
+				dr.reconcileOverviewOnSub.Store(false)
+				dr.reconcileChatOnSub.Store(false)
 				dr.core.emit("refresh", "")
 				dr.mu.Lock()
 				activeChat := dr.chatID
@@ -305,10 +357,15 @@ func (dr *directPeerRealtime) supervise(ctx context.Context) {
 			}
 		})
 		client.OnError(func(_ cgo.ErrorEvent) {
-			// Allow transient weak-network/elevator drops enough attempts for
-			// centrifuge-go to reconnect in-place and preserve (offset, epoch)
-			// stream recovery before recycling the client and re-probing.
-			if errCount.Add(1) >= 6 {
+			// Fail over pinned LAN targets quickly so Host IP changes or Wi-Fi
+			// departure switch to Relay in ~2-4s, while giving Relay sockets
+			// enough in-place retries to preserve Centrifuge stream recovery
+			// across brief cellular blips.
+			maxErrors := int32(lanRealtimeMaxErrors)
+			if dr.viaRelay.Load() {
+				maxErrors = relayRealtimeMaxErrors
+			}
+			if errCount.Add(1) >= maxErrors {
 				// Host IP/port may have rotated or authorization changed; re-resolve via HostInfo.
 				triggerCycle()
 			}
@@ -333,10 +390,13 @@ func (dr *directPeerRealtime) supervise(ctx context.Context) {
 		}
 		dr.client = client
 		if dr.overviewActive {
-			dr.overviewSubs = subscribeNodeOverviewPair(client, dr.core, dr.nodeID)
+			dr.overviewSubs = subscribeNodeOverviewPair(client, dr.core, dr.nodeID, dr.onOverviewSubscribed)
 		}
 		if dr.chatID != "" {
-			dr.chatSubs = subscribeChatPair(client, dr.core, dr.nodeID, dr.chatID)
+			chatID := dr.chatID
+			dr.chatSubs = subscribeChatPair(client, dr.core, dr.nodeID, chatID, func(e cgo.SubscribedEvent) {
+				dr.onChatSubscribed(chatID, e)
+			})
 		}
 		dr.mu.Unlock()
 

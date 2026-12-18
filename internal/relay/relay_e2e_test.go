@@ -493,12 +493,37 @@ func TestStandaloneModeAndEncryptedDropbox(t *testing.T) {
 		t.Fatal("expected DropboxEnabled=true in standalone hello")
 	}
 
-	notifyCh := make(chan relay.ControlFrame, 1)
+	notifyCh := make(chan relay.ControlFrame, 2)
+	devicesCh := make(chan relay.ControlFrame, 2)
 	go hc.RunControlLoop(ctx, func(f relay.ControlFrame) {
 		if f.Type == "dropbox_notify" {
 			notifyCh <- f
 		}
+		if f.Type == "devices_changed" {
+			devicesCh <- f
+		}
 	})
+
+	// Internal notify-devices pushes devices_changed control frame immediately to online hosts.
+	notifyDevicesReq, _ := http.NewRequest(
+		http.MethodPost,
+		srv.URL+"/relay/v1/internal/notify-devices",
+		bytes.NewBufferString(`{"accountId":"standalone","excludeDeviceId":"`+phoneID+`","reason":"device_registered"}`),
+	)
+	notifyDevicesReq.Header.Set("Authorization", "Bearer "+secret)
+	notifyDevicesResp, err := http.DefaultClient.Do(notifyDevicesReq)
+	if err != nil || notifyDevicesResp.StatusCode != http.StatusOK {
+		t.Fatalf("notify-devices failed: err=%v resp=%v", err, notifyDevicesResp)
+	}
+	notifyDevicesResp.Body.Close()
+	select {
+	case f := <-devicesCh:
+		if f.Reason != "device_registered" {
+			t.Fatalf("expected reason=device_registered, got %+v", f)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("host did not receive devices_changed control frame")
+	}
 
 	// Standalone /relay/v1/hosts lists connected host.
 	req, _ := http.NewRequest(http.MethodGet, srv.URL+"/relay/v1/hosts", nil)

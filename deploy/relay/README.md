@@ -4,6 +4,19 @@
 
 ## 1. 个人零知识自部署（Standalone 模式）
 
+### 桌面端 SSH 快速部署
+
+在「设置 → 远程与设备 → 高级中继与自托管通道」选择「SSH 快速部署」，选择已保存的主机或输入 `user@host`、SSH 别名。默认取 SSH 配置解析出的主机地址。如果通过私网、跳板或不同域名访问服务器，填写手机可达的公网 IP 或域名。点击「部署并连接」，再用手机 Lever 的添加设备入口扫码。无需域名、Docker 或 Lever Cloud 账号。
+
+- 服务器需要 Linux amd64/arm64、systemd、Bash、curl、sha256sum、ss 和 flock。桌面端需要能通过系统 SSH 非交互登录并已信任主机指纹，远端使用 root 或免密 sudo。
+- 桌面端通过 SSH 传入与客户端同版本的 [安装脚本](install.sh)。服务器从 GitHub 最新正式版下载 `lever-relay-linux-<架构>` 并核对 `SHA256SUMS`。正式版需包含这些文件。
+- 脚本按顺序选择 TCP 和 UDP 均空闲的 8443、9443、10443，不修改防火墙。若连通性检查失败，按提示放行所选 TCP 端口，QUIC 另需放行同号 UDP 端口。重试会复用已有安装和证书，不会重新安装或重启正在运行的服务。
+- 服务名为 `lever-relay-standalone.service`，由 systemd 以动态用户运行。状态目录 `/var/lib/lever-relay-standalone` 保存接入密钥、证书私钥和加密离线投递数据，请妥善保管。桌面端断开连接不会卸载服务。
+- 扫码使用十分钟有效的一次性凭证，扫码者可领取中继密钥并配对电脑，请勿分享二维码。重新生成会替换上一张二维码，电脑断开中继后旧码也会失效。手机若已启用其他独立中继，需先在设置里关闭原中继。旧版服务可继续手动配置。
+- 快速部署仅安装原生中继。需要浏览器工作台、自有域名或推送配置时，请按下面的 Compose 方式部署。已有支持扫码的独立中继也可直接在桌面端点「手机扫码接入」。
+
+### 手动使用 Docker Compose 部署
+
 从 [GitHub Releases](https://github.com/alfredxw/lever/releases/latest) 下载部署包 `lever-relay-deploy-<版本>.tar.gz` 与对应服务器架构的镜像包 `lever-relay-<版本>-linux-<架构>.tar.gz`（Intel/AMD 选 `amd64`，ARM 选 `arm64`，镜像包内含 `lever-relay` 与可选 `lever-node`）。
 
 解压部署包并导入镜像后，即可一键启动（无需初始化管理员密码、无需数据库备份；首次启动会自动在数据目录生成高熵接入密钥 `relay.secret`，并默认通过 `/srv/web` 提供内置的零知识 Cloud Web 工作台）：

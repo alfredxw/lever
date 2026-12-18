@@ -52,6 +52,8 @@ func (h *Host) manageRelayCloud(ctx context.Context, in Management) (any, error)
 		return m.RelayStatus(ctx), nil
 
 	case "relay_save":
+		h.configMu.Lock()
+		defer h.configMu.Unlock()
 		if in.Relay == nil {
 			return nil, errors.New("relay configuration is required")
 		}
@@ -67,6 +69,8 @@ func (h *Host) manageRelayCloud(ctx context.Context, in Management) (any, error)
 		return m.RelayStatus(ctx), nil
 
 	case "relay_disconnect":
+		h.configMu.Lock()
+		defer h.configMu.Unlock()
 		cfg := m.loadRelayConfig(ctx)
 		cfg.Enabled = false
 		if err := m.saveRelayConfig(ctx, cfg); err != nil {

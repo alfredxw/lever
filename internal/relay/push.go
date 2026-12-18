@@ -49,6 +49,36 @@ func (r *Relay) handlePush(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
+	if d.DeviceEndorse != nil {
+		if !r.push.Available(d.Platform) || len(d.Token) < 16 || len(d.Token) > 4096 || strings.ContainsAny(d.Token, " \t\r\n") || !d.DeviceEndorse.Valid() {
+			writeError(w, http.StatusBadRequest, "invalid device endorsement notification")
+			return
+		}
+		if d.Platform == "ios" {
+			if _, err := hex.DecodeString(d.Token); err != nil {
+				writeError(w, http.StatusBadRequest, "invalid APNs token")
+				return
+			}
+		}
+		ctx, cancel := context.WithTimeout(req.Context(), 12*time.Second)
+		defer cancel()
+		resolvedEnv, err := r.push.SendDeviceEndorseNotice(ctx, d.Platform, d.Token, apnsEnv, d.Locale, *d.DeviceEndorse)
+		if errors.Is(err, pushclient.ErrInvalidPushToken) {
+			writeError(w, http.StatusGone, "device token expired")
+			return
+		}
+		if err != nil {
+			writeError(w, http.StatusBadGateway, "platform delivery failed")
+			return
+		}
+		if resolvedEnv != "" {
+			w.Header().Set(pushclient.RelayAPNsEnvHeader, resolvedEnv)
+		}
+		r.metrics.pushDelivered.Add(1)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		return
+	}
+
 	if d.Activity != nil {
 		token, err := hex.DecodeString(d.Token)
 		if err != nil || len(token) < 16 || len(token) > 256 || d.Platform != "ios" || !d.Activity.Valid() || !pushclient.ValidActivitySpace(d.Space) {

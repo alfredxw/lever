@@ -89,6 +89,8 @@ type hostTunnel struct {
 
 	mu      sync.Mutex
 	bridges map[*activeBridge]struct{}
+
+	invite enrollment // protected by mu, discarded on disconnect
 }
 
 func (h *hostTunnel) addBridge(b *activeBridge) {
@@ -320,16 +322,16 @@ func New(cfg Config) (*Relay, error) {
 	}
 
 	r := &Relay{
-		cfg:        cfg,
-		logger:     cfg.Logger,
-		httpClient: cfg.HTTPClient,
-		keySet:     newKeySet(cfg.ControlPlaneOrigin, cfg.SigningKeys, cfg.HTTPClient),
-		jti:        newJTICache(),
-		usage:      newUsageTracker(),
-		dropbox:    dbx,
-		push:       cfg.Push,
-		corsSet:    corsSet,
-		corsAny:    corsAny,
+		cfg:              cfg,
+		logger:           cfg.Logger,
+		httpClient:       cfg.HTTPClient,
+		keySet:           newKeySet(cfg.ControlPlaneOrigin, cfg.SigningKeys, cfg.HTTPClient),
+		jti:              newJTICache(),
+		usage:            newUsageTracker(),
+		dropbox:          dbx,
+		push:             cfg.Push,
+		corsSet:          corsSet,
+		corsAny:          corsAny,
 		startedAt:        time.Now().UTC(),
 		hosts:            map[hostKey]*hostTunnel{},
 		revokedAt:        map[string]int64{},
@@ -489,6 +491,10 @@ func (r *Relay) Handler() http.Handler {
 // RegisterRoutes mounts /relay/v1/* endpoints onto mux. When standaloneRoot is
 // true, top-level /health and /healthz (and optional /api/push-relay) are also mounted.
 func (r *Relay) RegisterRoutes(mux *http.ServeMux, standaloneRoot bool) {
+	if r.cfg.Mode == ModeStandalone {
+		mux.HandleFunc("POST /relay/v1/enroll/issue", r.issueEnrollment)
+		mux.HandleFunc("POST /relay/v1/enroll/redeem", r.redeemEnrollment)
+	}
 	mux.HandleFunc("GET /relay/v1/health", r.handleHealth)
 	mux.HandleFunc("GET /relay/v1/metrics", r.handleMetrics)
 	mux.HandleFunc("GET /relay/v1/host", r.handleHostWS)
@@ -502,6 +508,7 @@ func (r *Relay) RegisterRoutes(mux *http.ServeMux, standaloneRoot bool) {
 	mux.HandleFunc("GET /relay/v1/push/config", r.handlePushConfig)
 	mux.HandleFunc("POST /relay/v1/push", r.handlePush)
 	mux.HandleFunc("POST /relay/v1/internal/disconnect", r.handleInternalDisconnect)
+	mux.HandleFunc("POST /relay/v1/internal/notify-devices", r.handleInternalNotifyDevices)
 
 	if standaloneRoot {
 		mux.HandleFunc("GET /health", r.handleHealth)
@@ -720,6 +727,82 @@ func (r *Relay) handleInternalDisconnect(w http.ResponseWriter, req *http.Reques
 		"hostsClosed":   hostsClosed,
 		"bridgesClosed": bridgesClosed,
 	})
+}
+
+func (r *Relay) handleInternalNotifyDevices(w http.ResponseWriter, req *http.Request) {
+	if r.cfg.InternalToken == "" && r.cfg.Mode == ModeCloud {
+		writeError(w, http.StatusServiceUnavailable, "internal notify disabled")
+		return
+	}
+	tok := bearerToken(req)
+	if !constantTimeSecretMatch(tok, r.cfg.InternalToken) &&
+		!(r.cfg.Mode == ModeStandalone && constantTimeSecretMatch(tok, r.cfg.Secret)) {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	var in struct {
+		AccountID       string `json:"accountId"`
+		ExcludeDeviceID string `json:"excludeDeviceId,omitempty"`
+		Reason          string `json:"reason,omitempty"`
+	}
+	if err := decodeJSONLimit(req, &in, 16<<10); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if r.cfg.Mode == ModeStandalone && in.AccountID == "" {
+		in.AccountID = StandaloneAccountID
+	}
+	if in.AccountID == "" {
+		writeError(w, http.StatusBadRequest, "accountId is required")
+		return
+	}
+	notified := r.NotifyDevicesChanged(in.AccountID, in.ExcludeDeviceID, in.Reason)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"notified": notified,
+	})
+}
+
+// NotifyDevicesChanged sends a lightweight devices_changed control frame to
+// online host tunnels of accountID (except excludeDeviceID) so they immediately
+// sync pending device endorsements or clear resolved ones.
+func (r *Relay) NotifyDevicesChanged(accountID, excludeDeviceID, reason string) int {
+	type targetHost struct {
+		hostID string
+		tunnel *hostTunnel
+	}
+	var targets []targetHost
+	r.mu.RLock()
+	for k, h := range r.hosts {
+		if k.accountID != accountID {
+			continue
+		}
+		if excludeDeviceID != "" && k.hostID == excludeDeviceID {
+			continue
+		}
+		targets = append(targets, targetHost{hostID: k.hostID, tunnel: h})
+	}
+	r.mu.RUnlock()
+
+	if reason == "" {
+		reason = "devices_changed"
+	}
+	now := time.Now().Unix()
+	notified := 0
+	for _, t := range targets {
+		if t.tunnel.ctrl == nil {
+			continue
+		}
+		if err := t.tunnel.ctrl.WriteFrame(ControlFrame{
+			Type:      "devices_changed",
+			HostID:    t.hostID,
+			Reason:    reason,
+			Timestamp: now,
+		}); err == nil {
+			notified++
+		}
+	}
+	return notified
 }
 
 func (r *Relay) notifyPresenceChanged() {

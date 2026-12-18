@@ -209,12 +209,12 @@ func (q *peerRequest) file(w http.ResponseWriter, r *http.Request) (any, error) 
 		if err = peerBody(w, r, write); err != nil {
 			return nil, err
 		}
+		if write.RootPath != root {
+			return nil, &app.Error{Status: 409, Message: "Workspace changed. Reopen the file."}
+		}
 	}
-	file, err := workspace.PeerFile(root, r.URL.Query().Get("path"), dataDir, write)
-	switch {
-	case errors.Is(err, workspace.ErrFileConflict):
-		return nil, &app.Error{Status: 409, Message: err.Error()}
-	case errors.Is(err, workspace.ErrInvalidFile), errors.Is(err, workspace.ErrUnsupportedPreview):
+	file, err := workspace.PeerFileContext(r.Context(), root, r.URL.Query().Get("path"), dataDir, write)
+	if errors.Is(err, workspace.ErrInvalidFile) || errors.Is(err, workspace.ErrUnsupportedPreview) {
 		return nil, &app.Error{Status: 400, Message: err.Error()}
 	}
 	return file, err
@@ -679,9 +679,9 @@ func (q *peerRequest) changeFile(w http.ResponseWriter, r *http.Request) (any, e
 	relPath := r.URL.Query().Get("path")
 	var entry model.FileEntry
 	if r.Pattern == "POST /peer/v1/agents/{id}/files" {
-		entry, err = workspace.PeerCreate(root, relPath, data, in.Directory)
+		entry, err = workspace.PeerCreateContext(r.Context(), root, relPath, data, in.Directory)
 	} else {
-		entry, err = workspace.PeerChange(root, relPath, data, in.Operation, in.Destination)
+		entry, err = workspace.PeerChangeContext(r.Context(), root, relPath, data, in.Operation, in.Destination)
 	}
 	if errors.Is(err, os.ErrExist) {
 		return nil, &app.Error{Status: 409, Message: "Destination already exists"}

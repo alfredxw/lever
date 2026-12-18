@@ -13,11 +13,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"lever/internal/multinode"
+	"lever/internal/realtime"
 	p "lever/internal/remoteproto"
 )
 
@@ -494,5 +496,202 @@ func TestMobileSnapshotNetworkTransition(t *testing.T) {
 	t.Logf("after path change: %v, %s", time.Since(start), got)
 	if got != `{"fresh":true}` || attempts.Load() != 2 {
 		t.Fatal("did not recover on new path")
+	}
+}
+
+func startTestRealtimePeer(t *testing.T, hostID string, hostPriv ed25519.PrivateKey, failWS *atomic.Bool, wsAttempts *atomic.Int32) (string, *realtime.Broker, func()) {
+	t.Helper()
+	broker, err := realtime.New(realtime.Config{
+		CheckOrigin: func(*http.Request) bool { return true },
+		AuthenticateToken: func(_ context.Context, raw string) (string, error) {
+			if _, err := realtime.ParseLANToken(raw); err != nil {
+				return "", err
+			}
+			return "ctrl-1", nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr, stopHTTP := startTestPeer(t, hostID, "Mac", hostPriv, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/peer/v1/realtime" {
+			http.NotFound(w, r)
+			return
+		}
+		if wsAttempts != nil {
+			wsAttempts.Add(1)
+		}
+		if failWS != nil && failWS.Load() {
+			http.Error(w, "lan ws down", http.StatusBadGateway)
+			return
+		}
+		broker.ServeClient(w, r, "")
+	}))
+	return addr, broker, func() {
+		stopHTTP()
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = broker.Close(ctx)
+		cancel()
+	}
+}
+
+func TestDirectPeerRealtimeLANFailoverToRelayOnTwoErrors(t *testing.T) {
+	c := newCore()
+	st, priv := mobileRelayState()
+	hostID := st.Membership.Hub.ID
+
+	var lanFailWS atomic.Bool
+	lanFailWS.Store(true)
+	var lanWSAttempts atomic.Int32
+	lanAddr, _, stopLAN := startTestRealtimePeer(t, hostID, priv, &lanFailWS, &lanWSAttempts)
+	var stopOnce sync.Once
+	killLAN := func() { stopOnce.Do(stopLAN) }
+	defer killLAN()
+
+	relayAddr, _, stopRelay := startTestRealtimePeer(t, hostID, priv, nil, nil)
+	defer stopRelay()
+
+	st.LANAddr = lanAddr
+	st.LANAddrs = []string{lanAddr}
+	c.lan.SetLANAvailable(true)
+	c.lan.CanDialRelay = func(string) bool { return true }
+	c.lan.DialCustom = func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", relayAddr)
+	}
+
+	// Simulate LAN becoming unreachable right after initial probe succeeds
+	// (no OS NetworkChanged callback): after lanRealtimeMaxErrors (2) failed WS
+	// attempts, directPeerRealtime must cycle, re-probe, and fail over to Relay.
+	go func() {
+		deadline := time.Now().Add(4 * time.Second)
+		for time.Now().Before(deadline) {
+			if lanWSAttempts.Load() >= 1 {
+				killLAN()
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}()
+
+	dr := newDirectPeerRealtime(c, st, hostID)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	defer dr.Close()
+	dr.Start(ctx)
+
+	deadline := time.Now().Add(6 * time.Second)
+	for time.Now().Before(deadline) {
+		if dr.IsConnected() && dr.IsViaRelay() {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !dr.IsConnected() || !dr.IsViaRelay() {
+		t.Fatalf("expected failover to relay after %d LAN errors, got connected=%v viaRelay=%v lanAttempts=%d",
+			lanRealtimeMaxErrors, dr.IsConnected(), dr.IsViaRelay(), lanWSAttempts.Load())
+	}
+	if got := lanWSAttempts.Load(); got > lanRealtimeMaxErrors {
+		t.Fatalf("expected LAN failover within %d WS attempts, got %d", lanRealtimeMaxErrors, got)
+	}
+}
+
+func TestDirectPeerRealtimeResumeReconcilesAfterSubscribe(t *testing.T) {
+	c := newCore()
+	st, priv := mobileRelayState()
+	hostID := st.Membership.Hub.ID
+
+	addr, _, stopPeer := startTestRealtimePeer(t, hostID, priv, nil, nil)
+	defer stopPeer()
+
+	c.lan.SetLANAvailable(false)
+	c.lan.DialCustom = func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+	}
+	raw, err := json.Marshal(multinode.Accounts{ClientState: st})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.secretSet(accountKey, raw); err != nil {
+		t.Fatal(err)
+	}
+
+	type emittedEvent struct {
+		kind    string
+		payload string
+	}
+	var (
+		evMu   sync.Mutex
+		events []emittedEvent
+	)
+	c.cbMu.Lock()
+	c.eventHook = func(kind, payload string) {
+		evMu.Lock()
+		events = append(events, emittedEvent{kind: kind, payload: payload})
+		evMu.Unlock()
+	}
+	c.cbMu.Unlock()
+
+	// Cold start: watch(true) should NOT emit spurious resume sync events.
+	if err := c.watch(true, 1); err != nil {
+		t.Fatal(err)
+	}
+	waitConnected := func() {
+		t.Helper()
+		deadline := time.Now().Add(4 * time.Second)
+		for time.Now().Before(deadline) {
+			c.mu.Lock()
+			dr := c.directRTs[hostID]
+			c.mu.Unlock()
+			if dr != nil && dr.IsConnected() {
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Fatal("timed out waiting for directPeerRealtime to connect")
+	}
+	waitConnected()
+	time.Sleep(150 * time.Millisecond)
+
+	evMu.Lock()
+	for _, ev := range events {
+		if ev.kind == "node_event" && strings.Contains(ev.payload, `"type":"sync"`) {
+			evMu.Unlock()
+			t.Fatalf("unexpected sync event on cold start: %+v", ev)
+		}
+	}
+	events = nil
+	evMu.Unlock()
+
+	// Background -> foreground resume: watch(false) then watch(true) with an
+	// active chat must emit targeted node sync and chat reset once subscribed.
+	if err := c.watch(false, 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.watch(true, 3); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.watch(false, 4) }()
+	c.watchChat(hostID, "chat-active", "", false)
+	waitConnected()
+
+	deadline := time.Now().Add(4 * time.Second)
+	var sawSync, sawChatReset bool
+	for time.Now().Before(deadline) && (!sawSync || !sawChatReset) {
+		evMu.Lock()
+		for _, ev := range events {
+			if ev.kind == "node_event" && strings.Contains(ev.payload, `"type":"sync"`) && strings.Contains(ev.payload, hostID) {
+				sawSync = true
+			}
+			if ev.kind == "chat_event" && strings.Contains(ev.payload, `"chat-active"`) && strings.Contains(ev.payload, `"reset"`) {
+				sawChatReset = true
+			}
+		}
+		evMu.Unlock()
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !sawSync || !sawChatReset {
+		evMu.Lock()
+		defer evMu.Unlock()
+		t.Fatalf("expected post-resume sync & chat reset, got sawSync=%v sawChatReset=%v events=%+v", sawSync, sawChatReset, events)
 	}
 }

@@ -50,6 +50,7 @@ build_relay_arch() {
   REQUIRE_WEB=1 WITH_NODE=1 RELAY_ARCH="$arch" bash deploy/relay/build-image.sh "$VERSION"
   [[ "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")" == "linux/$arch" ]]
   [[ "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$node_image")" == "linux/$arch" ]]
+  CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -ldflags='-s -w' -o "$package_dir/lever-relay-linux-$arch" ./cmd/lever-relay
   docker save "$image" "$node_image" | gzip -n > "$package_dir/lever-relay-$VERSION-linux-$arch.tar.gz"
   if [[ "$check_health" == true ]]; then
     local container endpoint

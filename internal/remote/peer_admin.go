@@ -421,6 +421,10 @@ func (q *peerRequest) saveAgent(w http.ResponseWriter, r *http.Request) (any, er
 		}
 		if r.Method == http.MethodPatch {
 			next = saved
+			if saved.Profile.SubagentModel != nil {
+				sub := *saved.Profile.SubagentModel
+				next.Profile.SubagentModel = &sub
+			}
 			next.Profile.Roots = slices.Clone(saved.Profile.Roots)
 			next.Profile.Skills = slices.Clone(saved.Profile.Skills)
 			next.Profile.DisabledSkills = slices.Clone(saved.Profile.DisabledSkills)
@@ -619,6 +623,26 @@ func (q *peerRequest) setMCPServerScope(w http.ResponseWriter, r *http.Request) 
 		return nil, err
 	}
 	return q.host.App.SetMCPServerAgentScope(r.Context(), r.PathValue("id"), in.AgentScope)
+}
+
+func (q *peerRequest) setMCPServerToolLoading(w http.ResponseWriter, r *http.Request) (any, error) {
+	var in struct {
+		ToolLoading string `json:"toolLoading"`
+	}
+	if err := peerBody(w, r, &in); err != nil {
+		return nil, err
+	}
+	return q.host.App.SetMCPServerToolLoading(r.Context(), r.PathValue("id"), in.ToolLoading)
+}
+
+func (q *peerRequest) setMCPServerDisabledTools(w http.ResponseWriter, r *http.Request) (any, error) {
+	var in struct {
+		DisabledTools []string `json:"disabledTools"`
+	}
+	if err := peerBody(w, r, &in); err != nil {
+		return nil, err
+	}
+	return q.host.App.SetMCPServerDisabledTools(r.Context(), r.PathValue("id"), in.DisabledTools)
 }
 
 func (q *peerRequest) probeMCPServer(_ http.ResponseWriter, r *http.Request) (any, error) {

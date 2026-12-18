@@ -144,7 +144,7 @@ func run(args []string) error {
 		}
 	}
 
-	rcfg, secretVal, secretCreated, err := buildRelayConfig(effectiveMode, relayOptions{
+	rcfg, _, secretCreated, err := buildRelayConfig(effectiveMode, relayOptions{
 		DataDir:       *dir,
 		RelayID:       *relayID,
 		Region:        *region,
@@ -264,8 +264,8 @@ func run(args []string) error {
 	} else {
 		fmt.Fprintf(os.Stderr, "Lever Relay (%s) listening on %s\n", effectiveMode, *listen)
 	}
-	if effectiveMode == relay.ModeStandalone && secretCreated && secretVal != "" {
-		fmt.Fprintf(os.Stderr, "Generated standalone relay secret: %s\n", secretVal)
+	if effectiveMode == relay.ModeStandalone && secretCreated {
+		fmt.Fprintln(os.Stderr, "Generated standalone relay secret. Use the secret subcommand to read it.")
 	}
 
 	select {

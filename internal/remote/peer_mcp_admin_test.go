@@ -17,6 +17,8 @@ func TestPeerAdminMCPServerOperationsAndAccessControl(t *testing.T) {
 	// Workspace-only actor must be forbidden from admin MCP mutations.
 	wsHost, wsActor, _ := setupPeerTestHost(t, p.AccessWorkspace)
 	callPeer(t, wsHost, wsActor, http.MethodPatch, "/peer/v1/mcp-servers/demo/enabled", map[string]bool{"enabled": false}, http.StatusForbidden)
+	callPeer(t, wsHost, wsActor, http.MethodPatch, "/peer/v1/mcp-servers/demo/tool-loading", map[string]string{"toolLoading": model.MCPToolLoadingOnDemand}, http.StatusForbidden)
+	callPeer(t, wsHost, wsActor, http.MethodPatch, "/peer/v1/mcp-servers/demo/disabled-tools", map[string][]string{"disabledTools": {"ping"}}, http.StatusForbidden)
 	callPeer(t, wsHost, wsActor, http.MethodPost, "/peer/v1/mcp-servers/demo/probe", map[string]any{}, http.StatusForbidden)
 
 	h, actor, _ := setupPeerTestHost(t, p.AccessAdmin)
@@ -62,6 +64,22 @@ func TestPeerAdminMCPServerOperationsAndAccessControl(t *testing.T) {
 	}
 	if scoped.AgentScope != model.AgentScopeAll {
 		t.Fatalf("expected agentScope=all, got %q", scoped.AgentScope)
+	}
+
+	var loading model.MCPServer
+	if err := json.Unmarshal(callPeer(t, h, actor, http.MethodPatch, "/peer/v1/mcp-servers/remote-demo/tool-loading", map[string]string{"toolLoading": model.MCPToolLoadingOnDemand}, http.StatusOK), &loading); err != nil {
+		t.Fatal(err)
+	}
+	if loading.ToolLoading != model.MCPToolLoadingOnDemand {
+		t.Fatalf("expected toolLoading=on_demand, got %q", loading.ToolLoading)
+	}
+
+	var disabled model.MCPServer
+	if err := json.Unmarshal(callPeer(t, h, actor, http.MethodPatch, "/peer/v1/mcp-servers/remote-demo/disabled-tools", map[string][]string{"disabledTools": {"ping"}}, http.StatusOK), &disabled); err != nil {
+		t.Fatal(err)
+	}
+	if len(disabled.DisabledTools) != 1 || disabled.DisabledTools[0] != "ping" {
+		t.Fatalf("expected disabledTools=[ping], got %v", disabled.DisabledTools)
 	}
 
 	var toggled model.MCPServer
