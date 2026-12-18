@@ -198,38 +198,51 @@ while IFS= read -r pid; do
         WINDOW_PIDS+=("${pid}")
     fi
 done < <(lsof -w -t -- "${DATA_DIR}/desktop.log" 2>/dev/null || true)
-QUIT_TIMEOUT_MS=120000
-if [ "${FORCE_RESTART}" = true ]; then
-    QUIT_TIMEOUT_MS=10000
-fi
-if ! QUIT_TIMEOUT_MS="${QUIT_TIMEOUT_MS}" osascript -l JavaScript - ${WINDOW_PIDS[@]+"${WINDOW_PIDS[@]}"} <<'JXA'
+request_window_quit() {
+    osascript -l JavaScript - "$@" <<'JXA'
 ObjC.import('AppKit')
-ObjC.import('Foundation')
 
 function run(pids) {
-    const apps = pids.map(pid => $.NSRunningApplication.runningApplicationWithProcessIdentifier(Number(pid)))
-        .filter(app => !app.isNil() && !app.isTerminated)
-    for (const app of apps) {
-        if (!app.isTerminated && !app.terminate && !app.isTerminated) {
-            throw new Error('Could not request a normal quit. Quit Lever and rerun this script.')
+    for (const pid of pids) {
+        const app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(Number(pid))
+        if (!app.isNil() && !app.isTerminated && !app.terminate && !app.isTerminated) {
+            throw new Error('Could not request a normal quit for Lever (PID ' + pid + ').')
         }
-    }
-
-    const timeoutMs = Number(ObjC.unwrap($.NSProcessInfo.processInfo.environment.objectForKey('QUIT_TIMEOUT_MS')) || 120000)
-    const deadline = Date.now() + timeoutMs
-    while (apps.some(app => !app.isTerminated)) {
-        if (Date.now() >= deadline) {
-            throw new Error('Timed out waiting for Lever to quit. Quit Lever and rerun this script.')
-        }
-        $.NSRunLoop.currentRunLoop.runUntilDate($.NSDate.dateWithTimeIntervalSinceNow(0.25))
     }
 }
 JXA
-then
+}
+
+wait_for_windows() {
+    local timeout=120 pid deadline remaining
     if [ "${FORCE_RESTART}" = true ]; then
-        stop_checkout_pids "desktop window" ${WINDOW_PIDS[@]+"${WINDOW_PIDS[@]}"}
-    else
-        exit 1
+        timeout=10
+    fi
+    deadline=$((SECONDS + timeout))
+    # AppKit can still report a running app after Electron has exited.
+    # Check the original processes directly, ignoring unreaped zombies.
+    while true; do
+        remaining=()
+        for pid in "$@"; do
+            if kill -0 "${pid}" 2>/dev/null && [[ "$(ps -p "${pid}" -o stat=)" != Z* ]]; then
+                remaining+=("${pid}")
+            fi
+        done
+        [ ${#remaining[@]} -gt 0 ] || return 0
+        if [ "${SECONDS}" -ge "${deadline}" ]; then
+            echo "Timed out after ${timeout}s waiting for Lever (PID ${remaining[*]}). Check for an unsaved changes dialog." >&2
+            return 1
+        fi
+        sleep 0.25
+    done
+}
+
+if [ ${#WINDOW_PIDS[@]} -gt 0 ]; then
+    if ! request_window_quit "${WINDOW_PIDS[@]}" || ! wait_for_windows "${WINDOW_PIDS[@]}"; then
+        if [ "${FORCE_RESTART}" = false ]; then
+            exit 1
+        fi
+        stop_checkout_pids "desktop window" "${WINDOW_PIDS[@]}"
     fi
 fi
 
