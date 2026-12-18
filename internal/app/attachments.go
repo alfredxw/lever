@@ -256,3 +256,50 @@ func (a *App) DeleteAttachment(ctx context.Context, id string) error {
 	}
 	return a.removeAttachmentFile(file)
 }
+
+// Preserve IDs on the request. Only the provider receives host-local paths.
+func (a *App) questionFileAnswer(ctx context.Context, tx *sql.Tx, req model.Request, ans model.Answer) (model.Answer, error) {
+	if req.Kind != "question" || !ans.Allow || req.ChatID == "" {
+		return ans, invalid("Unexpected question attachment")
+	}
+	var ids, keys []string
+	for key, list := range ans.AttachmentIDs {
+		allowed := false
+		for _, q := range req.Questions {
+			if q.ID == key {
+				allowed = q.AllowAttachments && q.AllowsCustom() && !q.Secret && q.InputType == ""
+			}
+		}
+		if !allowed || len(list) == 0 || len(ids)+len(list) > MaxAttachments {
+			return ans, invalid("Unsupported question attachment or too many files")
+		}
+		for _, id := range list {
+			keys = append(keys, key)
+			ids = append(ids, id)
+		}
+	}
+	files, err := a.messageAttachments(ctx, tx, req.ChatID, "", ids)
+	if err != nil {
+		return ans, err
+	}
+	values := map[string][]string{}
+	for k, v := range ans.Answers {
+		values[k] = append([]string(nil), v...)
+	}
+	for i, file := range files {
+		if _, err := tx.ExecContext(ctx, "INSERT OR IGNORE INTO run_attachments(run_id,attachment_id) VALUES(?,?)", req.RunID, file.ID); err != nil {
+			return ans, err
+		}
+		k := keys[i]
+		if len(values[k]) == 0 {
+			values[k] = []string{""}
+		}
+		last := len(values[k]) - 1
+		if values[k][last] != "" {
+			values[k][last] += "\n"
+		}
+		values[k][last] += "Attachment: " + a.AttachmentPath(file)
+	}
+	ans.Answers = values
+	return ans, nil
+}

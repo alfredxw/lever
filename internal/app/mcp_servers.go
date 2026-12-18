@@ -172,8 +172,8 @@ func normalizeMCPServerID(raw string) (string, error) {
 	if !mcpServerIDRe.MatchString(id) {
 		return "", invalid("MCP server ID must start with a lowercase letter or digit and use only a-z, 0-9, -, _ (up to 64 characters)")
 	}
-	if id == "lever" {
-		return "", invalid(`"lever" is reserved for Lever's built-in MCP server`)
+	if id == "lever" || id == model.MCPHubServerID {
+		return "", invalid(fmt.Sprintf("%q is reserved for Lever's built-in MCP server", id))
 	}
 	return id, nil
 }
@@ -313,6 +313,32 @@ func normalizeMCPAuthMode(raw string) (string, error) {
 	}
 }
 
+func normalizeMCPToolLoading(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "":
+		return "", nil
+	case model.MCPToolLoadingAuto:
+		return model.MCPToolLoadingAuto, nil
+	case model.MCPToolLoadingDirect:
+		return model.MCPToolLoadingDirect, nil
+	case model.MCPToolLoadingOnDemand:
+		return model.MCPToolLoadingOnDemand, nil
+	default:
+		return "", invalid("toolLoading must be 'auto', 'direct', or 'on_demand'")
+	}
+}
+
+func effectiveMCPToolLoading(srv model.MCPServer) string {
+	switch srv.ToolLoading {
+	case model.MCPToolLoadingDirect:
+		return model.MCPToolLoadingDirect
+	case model.MCPToolLoadingOnDemand:
+		return model.MCPToolLoadingOnDemand
+	default:
+		return model.MCPToolLoadingAuto
+	}
+}
+
 func normalizeMCPDisabledTools(items []string) ([]string, error) {
 	if len(items) == 0 {
 		return nil, nil
@@ -377,6 +403,17 @@ func prepareMCPServer(input model.MCPServerInput, prior *model.MCPServer, priorS
 			scope = model.AgentScopeSelected
 		}
 	}
+	toolLoading, err := normalizeMCPToolLoading(input.ToolLoading)
+	if err != nil {
+		return model.MCPServer{}, mcpSecretsFile{}, false, false, err
+	}
+	if toolLoading == "" {
+		if prior != nil {
+			toolLoading = effectiveMCPToolLoading(*prior)
+		} else {
+			toolLoading = model.MCPToolLoadingAuto
+		}
+	}
 	isolation, err := normalizeMCPIsolation(input.Isolation)
 	if err != nil {
 		return model.MCPServer{}, mcpSecretsFile{}, false, false, err
@@ -405,6 +442,7 @@ func prepareMCPServer(input model.MCPServerInput, prior *model.MCPServer, priorS
 		Transport:     transport,
 		Enabled:       input.Enabled,
 		AgentScope:    scope,
+		ToolLoading:   toolLoading,
 		DisabledTools: disabledTools,
 		CreatedAt:     ts,
 		UpdatedAt:     ts,
@@ -498,7 +536,8 @@ func prepareMCPServer(input model.MCPServerInput, prior *model.MCPServer, priorS
 			prior.URL != srv.URL ||
 			!slices.Equal(prior.DisabledTools, srv.DisabledTools) ||
 			prior.Enabled != srv.Enabled ||
-			effectiveMCPServerAgentScope(*prior) != effectiveMCPServerAgentScope(srv)
+			effectiveMCPServerAgentScope(*prior) != effectiveMCPServerAgentScope(srv) ||
+			effectiveMCPToolLoading(*prior) != effectiveMCPToolLoading(srv)
 		connectionChanged = prior.Transport != srv.Transport ||
 			prior.Command != srv.Command ||
 			!slices.Equal(prior.Args, srv.Args) ||
@@ -526,12 +565,15 @@ func effectiveMCPServerAgentScope(srv model.MCPServer) string {
 
 func (a *App) decorateMCPServer(srv model.MCPServer) model.MCPServer {
 	srv.AgentScope = effectiveMCPServerAgentScope(srv)
+	srv.ToolLoading = effectiveMCPToolLoading(srv)
 	if srv.Transport == "stdio" && srv.Isolation == "" {
 		srv.Isolation = model.MCPIsolationShared
 	}
-	secrets, _ := a.readMCPSecrets(srv.ID)
+	secrets, secretErr := a.readMCPSecrets(srv.ID)
+	srv.CuaCLIPreferred = secretErr == nil && len(secrets.Env) == 0 && prefersCuaCLI(srv)
 	srv.AuthMode = effectiveMCPAuthMode(srv, secrets)
 	srv.AuthStatus = computeMCPAuthStatus(srv, secrets)
+	srv.SchemaCached = a.hasMCPToolCache(srv)
 	if a.mcpGateway != nil {
 		srv.RuntimeStatus, srv.RuntimeError = a.mcpGateway.statusFor(srv.ID)
 	}
@@ -676,6 +718,9 @@ func (a *App) saveMCPServer(ctx context.Context, input model.MCPServerInput, cre
 	if connectionChanged || (prior != nil && !srv.Enabled) {
 		a.mcpGateway.InvalidateServer(normID)
 	}
+	if connectionChanged {
+		a.removeMCPToolCache(normID)
+	}
 	oldScope := ""
 	wasEnabled := false
 	if prior != nil {
@@ -778,6 +823,87 @@ func (a *App) SetMCPServerAgentScope(ctx context.Context, id, rawScope string) (
 	return a.decorateMCPServer(srv), err
 }
 
+// SetMCPServerToolLoading switches how a managed MCP server's tool schemas are
+// exposed to runtimes ('auto', 'direct', or 'on_demand').
+func (a *App) SetMCPServerToolLoading(ctx context.Context, id, rawMode string) (model.MCPServer, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	normID, err := normalizeMCPServerID(id)
+	if err != nil {
+		return model.MCPServer{}, err
+	}
+	mode, err := normalizeMCPToolLoading(rawMode)
+	if err != nil || mode == "" {
+		return model.MCPServer{}, invalid("toolLoading must be 'auto', 'direct', or 'on_demand'")
+	}
+	var srv model.MCPServer
+	var changed bool
+	err = a.Store.Write(ctx, func(tx *sql.Tx) error {
+		var err error
+		srv, err = store.Get[model.MCPServer](ctx, tx, "SELECT data FROM mcp_servers WHERE id=?", normID)
+		if err != nil {
+			return err
+		}
+		if effectiveMCPToolLoading(srv) == mode {
+			srv.ToolLoading = mode
+			return nil
+		}
+		srv.ToolLoading = mode
+		srv.UpdatedAt = now()
+		changed = true
+		if _, err := tx.ExecContext(ctx, "UPDATE mcp_servers SET data=? WHERE id=?", store.JSON(srv), normID); err != nil {
+			return err
+		}
+		return store.Event(tx, model.Event{Type: "mcp-servers"})
+	})
+	if err == nil && changed {
+		scope := effectiveMCPServerAgentScope(srv)
+		a.evictAgentsForMCPServer(ctx, normID, scope, scope, srv.Enabled, srv.Enabled, nil)
+	}
+	return a.decorateMCPServer(srv), err
+}
+
+// SetMCPServerDisabledTools updates the per-tool disable list for a managed MCP
+// server and evicts idle resident runtimes so the change takes effect cleanly.
+func (a *App) SetMCPServerDisabledTools(ctx context.Context, id string, rawDisabled []string) (model.MCPServer, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	normID, err := normalizeMCPServerID(id)
+	if err != nil {
+		return model.MCPServer{}, err
+	}
+	disabled, err := normalizeMCPDisabledTools(rawDisabled)
+	if err != nil {
+		return model.MCPServer{}, err
+	}
+	var srv model.MCPServer
+	var changed bool
+	err = a.Store.Write(ctx, func(tx *sql.Tx) error {
+		var err error
+		srv, err = store.Get[model.MCPServer](ctx, tx, "SELECT data FROM mcp_servers WHERE id=?", normID)
+		if err != nil {
+			return err
+		}
+		if slices.Equal(srv.DisabledTools, disabled) {
+			return nil
+		}
+		srv.DisabledTools = disabled
+		srv.UpdatedAt = now()
+		changed = true
+		if _, err := tx.ExecContext(ctx, "UPDATE mcp_servers SET data=? WHERE id=?", store.JSON(srv), normID); err != nil {
+			return err
+		}
+		return store.Event(tx, model.Event{Type: "mcp-servers"})
+	})
+	if err == nil && changed {
+		scope := effectiveMCPServerAgentScope(srv)
+		a.evictAgentsForMCPServer(ctx, normID, scope, scope, srv.Enabled, srv.Enabled, nil)
+	}
+	return a.decorateMCPServer(srv), err
+}
+
 // DeleteMCPServer removes a Lever-managed MCP server, its private secret file,
 // and any Agent profile references to it.
 func (a *App) DeleteMCPServer(ctx context.Context, id string) error {
@@ -832,6 +958,7 @@ func (a *App) DeleteMCPServer(ctx context.Context, id string) error {
 	}
 	_ = a.CancelMCPOAuth(normID)
 	a.mcpGateway.InvalidateServer(normID)
+	a.removeMCPToolCache(normID)
 	a.removeMCPSecrets(normID)
 	oldScope := effectiveMCPServerAgentScope(prior)
 	a.evictAgentsForMCPServer(ctx, normID, oldScope, model.AgentScopeSelected, prior.Enabled, false, prunedAgentIDs)
@@ -849,6 +976,7 @@ func (a *App) ReconnectMCPServer(ctx context.Context, id string) (model.MCPServe
 	if err != nil {
 		return model.MCPServer{}, err
 	}
+	a.removeMCPToolCache(normID)
 	connErr := a.mcpGateway.ReconnectServer(ctx, srv)
 	_ = a.Store.Write(ctx, func(tx *sql.Tx) error {
 		return store.Event(tx, model.Event{Type: "mcp-servers"})
@@ -1028,6 +1156,7 @@ func mcpServerSurfaceRevision(srv model.MCPServer) string {
 		Command       string   `json:"command,omitempty"`
 		Args          []string `json:"args,omitempty"`
 		URL           string   `json:"url,omitempty"`
+		ToolLoading   string   `json:"toolLoading,omitempty"`
 		DisabledTools []string `json:"disabledTools,omitempty"`
 	}{
 		ID:            srv.ID,
@@ -1035,50 +1164,11 @@ func mcpServerSurfaceRevision(srv model.MCPServer) string {
 		Command:       srv.Command,
 		Args:          srv.Args,
 		URL:           srv.URL,
+		ToolLoading:   effectiveMCPToolLoading(srv),
 		DisabledTools: srv.DisabledTools,
 	})
 	h.Write(raw)
 	return hex.EncodeToString(h.Sum(nil))[:16]
-}
-
-// resolveAgentGatewayMCPServers builds secret-free loopback MCP gateway
-// endpoints (/mcp/s/{id}) for every enabled MCP server assigned to the Agent.
-func (a *App) resolveAgentGatewayMCPServers(ctx context.Context, ids []string, baseURL, sessionToken string) ([]provider.ManagedMCPServer, error) {
-	rows, err := a.MCPServers(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if len(rows) == 0 || strings.TrimSpace(baseURL) == "" {
-		return nil, nil
-	}
-	selected := make(map[string]bool, len(ids))
-	for _, id := range ids {
-		selected[id] = true
-	}
-	trimmedBase := strings.TrimRight(strings.TrimSpace(baseURL), "/")
-	var out []provider.ManagedMCPServer
-	for _, srv := range rows {
-		if !srv.Enabled {
-			continue
-		}
-		if effectiveMCPServerAgentScope(srv) != model.AgentScopeAll && !selected[srv.ID] {
-			continue
-		}
-		var hdrs map[string]string
-		if sessionToken != "" {
-			hdrs = map[string]string{"Authorization": "Bearer " + sessionToken}
-		}
-		out = append(out, provider.ManagedMCPServer{
-			ID:        srv.ID,
-			Name:      srv.Name,
-			Transport: "http",
-			URL:       trimmedBase + "/mcp/s/" + srv.ID,
-			Headers:   hdrs,
-			Gateway:   true,
-			Revision:  mcpServerSurfaceRevision(srv),
-		})
-	}
-	return out, nil
 }
 
 func scrubSecrets(text string, secretVals []string) string {
@@ -1113,6 +1203,11 @@ func mergeProcessEnv(base []string, extra map[string]string) []string {
 }
 
 func probeResolvedMCPServer(ctx context.Context, a *App, srv model.MCPServer, resolved provider.ManagedMCPServer, secretVals []string, useOAuth bool, chromeCfg chromeDevToolsPreflightConfig) model.MCPProbeResult {
+	res, _, _ := probeResolvedMCPServerWithTools(ctx, a, srv, resolved, secretVals, useOAuth, chromeCfg)
+	return res
+}
+
+func probeResolvedMCPServerWithTools(ctx context.Context, a *App, srv model.MCPServer, resolved provider.ManagedMCPServer, secretVals []string, useOAuth bool, chromeCfg chromeDevToolsPreflightConfig) (model.MCPProbeResult, []*mcp.Tool, string) {
 	probeCtx, cancel := context.WithTimeout(ctx, mcpProbeTimeout)
 	defer cancel()
 
@@ -1122,7 +1217,7 @@ func probeResolvedMCPServer(ctx context.Context, a *App, srv model.MCPServer, re
 	if errCode, errMsg := preflightChromeDevTools(probeCtx, resolved, chromeCfg); errMsg != "" {
 		result.ErrorCode = errCode
 		result.Error = scrubSecrets(errMsg, secretVals)
-		return result
+		return result, nil, ""
 	}
 
 	session, cmd, _, connErr := connectMCPUpstream(probeCtx, a, srv, resolved, useOAuth, "", nil, false)
@@ -1132,7 +1227,7 @@ func probeResolvedMCPServer(ctx context.Context, a *App, srv model.MCPServer, re
 			result.ErrorCode = "oauth_required"
 		}
 		result.Error = scrubSecrets(connErr.Error(), secretVals)
-		return result
+		return result, nil, ""
 	}
 	defer closeMCPUpstream(session, cmd)
 
@@ -1152,30 +1247,21 @@ func probeResolvedMCPServer(ctx context.Context, a *App, srv model.MCPServer, re
 			result.ErrorCode = "oauth_required"
 		}
 		result.Error = scrubSecrets(listErr.Error(), secretVals)
-		return result
+		return result, nil, ""
 	}
 	sortMCPTools(rawTools)
 
-	var tools []model.MCPToolSummary
-	var totalTokens int
-	for _, tool := range rawTools {
-		raw, _ := json.Marshal(tool)
-		est := max(1, (len(raw)+3)/4)
-		totalTokens += est
-		if len(tools) < maxMCPProbeToolsStored {
-			tools = append(tools, model.MCPToolSummary{
-				Name:        tool.Name,
-				Description: clipRunes(strings.TrimSpace(tool.Description), mcpProbeToolDescMaxRune),
-				Tokens:      est,
-				ReadOnly:    tool.Annotations != nil && tool.Annotations.ReadOnlyHint,
-			})
-		}
+	var instructions string
+	if initRes := session.InitializeResult(); initRes != nil {
+		instructions = initRes.Instructions
 	}
+
+	tools, totalTokens := summarizeMCPToolsForProbe(rawTools)
 	result.OK = true
 	result.ToolCount = len(rawTools)
 	result.EstimatedTokens = totalTokens
 	result.Tools = tools
-	return result
+	return result, rawTools, instructions
 }
 
 func isProbeAuthRequired(err error, resolved provider.ManagedMCPServer, useOAuth bool) bool {
@@ -1271,6 +1357,8 @@ func (a *App) ProbeMCPServer(ctx context.Context, id string) (model.MCPServer, e
 		return model.MCPServer{}, err
 	}
 	var result model.MCPProbeResult
+	var probedTools []*mcp.Tool
+	var probedInstructions string
 	resolved, secretVals, expandErr := a.resolveMCPServerForRuntime(srv, secrets)
 	if expandErr != nil {
 		result = model.MCPProbeResult{
@@ -1279,7 +1367,10 @@ func (a *App) ProbeMCPServer(ctx context.Context, id string) (model.MCPServer, e
 		}
 	} else {
 		useOAuth := effectiveMCPAuthMode(srv, secrets) == model.MCPAuthModeOAuth
-		result = probeResolvedMCPServer(ctx, a, srv, resolved, secretVals, useOAuth, a.chromePreflightCfg())
+		result, probedTools, probedInstructions = probeResolvedMCPServerWithTools(ctx, a, srv, resolved, secretVals, useOAuth, a.chromePreflightCfg())
+	}
+	if result.OK {
+		_ = a.writeMCPToolCache(srv, "", probedInstructions, probedTools)
 	}
 
 	var updated model.MCPServer

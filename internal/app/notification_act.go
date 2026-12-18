@@ -56,6 +56,11 @@ func (h *notificationActHook) apply(ctx context.Context, tx *sql.Tx, createdRun 
 		if updated[idx].Acted != nil {
 			return conflict("This notification action has already been executed")
 		}
+		if source.AutomationID != "" {
+			if _, err := tx.ExecContext(ctx, "DELETE FROM automation_followups WHERE run_id=? AND data->>'$.noticeId'=?", source.ID, item.noticeID); err != nil {
+				return err
+			}
+		}
 		updated[idx].Acted = &model.NotificationActionReceipt{
 			ActionID:   item.actionID,
 			Label:      item.label,
@@ -71,7 +76,7 @@ func (h *notificationActHook) apply(ctx context.Context, tx *sql.Tx, createdRun 
 		return err
 	}
 	h.updatedSourceRun = &source
-	return nil
+	return readRunTx(ctx, tx, source.ID)
 }
 
 func formatNotificationHeading(n model.ScriptNotification) string {

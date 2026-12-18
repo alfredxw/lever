@@ -180,7 +180,7 @@ func (a *App) ApplyPeer(ctx context.Context, scope model.SharedScope, i p.Intent
 	}
 	switch i.Kind {
 	case "answer":
-		if err = a.answer(ctx, i.RequestID, model.Answer{Allow: i.Answer.Allow, OptionID: i.Answer.OptionID, Answers: i.Answer.Answers}, &o); err != nil {
+		if err = a.answer(ctx, i.RequestID, model.Answer{Allow: i.Answer.Allow, OptionID: i.Answer.OptionID, Answers: i.Answer.Answers, AttachmentIDs: i.Answer.AttachmentIDs}, &o); err != nil {
 			return empty, err
 		}
 		return a.RemoteReceipt(ctx, receiptScope, i)

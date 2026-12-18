@@ -545,7 +545,7 @@ func (e *execution) isMemoryIsolated(ctx context.Context, profile model.Profile)
 }
 
 func (e *execution) turnMemoryContext(ctx context.Context) (string, error) {
-	if e.recovery != nil {
+	if e.session.Subagent || e.recovery != nil {
 		return "", nil
 	}
 	if e.session.Runtime != nil && e.session.Runtime.MemoryInjected {

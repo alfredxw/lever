@@ -1,11 +1,14 @@
 ---
 name: lever-topics
-description: Split ideas, proposals, or parallel discussion points into separate ready-to-discuss Lever Topics in the current Chat via the `lever topic` CLI, without auto-running them. Use when the user asks to create or split items into separate topics.
+description: Split ideas, proposals, or parallel workstreams into standalone Lever Topics in the current Chat via the `lever topic` CLI. By default Topics stay idle for user alignment; pass `--run` when offloading heavy, multi-step, or long-output work into a background Topic so the main chat stays clean.
 ---
 
 # Create Lever Topics
 
-Use the `lever` CLI (already on `PATH` and authenticated for this turn via environment variables) to create standalone Topics in the current Chat. Created Topics stay idle with an opening brief until the user opens one and replies.
+Use the `lever` CLI (already on `PATH` and authenticated for this turn via environment variables) to create standalone Topics in the current Chat.
+
+- **Default (no `--run`)**: Topic stays idle with an opening brief until the user opens it and replies (ideal for proposals, options, or discussion points).
+- **Background execution (`--run`)**: Immediately starts executing the brief in an isolated Topic context (up to 3 concurrent auto-running Topics per Chat). Use `--run` when a task in your own scope is multi-step, noisy, or long-running and would otherwise bloat the main conversation; delegate to a specialist Agent instead when the work belongs to a different repository, machine, or specialist role.
 
 ## Create one Topic
 
@@ -15,6 +18,18 @@ lever topic create \
   --request-key "idea-1" \
   --brief - <<'EOF'
 Background, proposal summary, and open questions to align on.
+EOF
+```
+
+Add `--run` when you want the Topic to execute immediately in the background:
+
+```bash
+lever topic create \
+  --title "Audit 24h relay reconnect logs" \
+  --request-key "audit-relay-logs" \
+  --run \
+  --brief - <<'EOF'
+Inspect the past 24h reconnect logs across local and remote nodes, summarize disconnect causes, and list actionable findings.
 EOF
 ```
 

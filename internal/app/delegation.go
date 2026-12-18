@@ -553,6 +553,46 @@ func (a *App) listEligibleTargets(ctx context.Context, owner *execution, query, 
 	return targets
 }
 
+// Resolve once per turn so the MCP tool list, runtime launch and dispatch
+// agree even if the profile changes while this run is active.
+func (a *App) configureSubagentsLocked(e *execution) {
+	sub := e.profile.SubagentModel
+	if sub == nil || e.run.DisableWriteTools || e.session.Subagent || !e.session.DelegationDepthAllowsMore() {
+		return
+	}
+	if e.provider.ID == sub.Provider {
+		key := catalogKey{sub.Provider, provider.ConfigurationDirectory(e.provider), workspace.CWD(e.session.Scope)}
+		if entry := a.catalogs[key]; entry != nil && entry.confirmed && time.Now().Before(entry.expires) && provider.CanPinSubagentModel(e.provider, entry.value, sub.Model) {
+			e.nativeSubagentModel = sub.Model
+			return
+		}
+	}
+	e.managedSubagent = sub
+}
+
+type subagentInput struct {
+	RequestKey string `json:"requestKey" jsonschema:"Unique task key within this turn. Reuse it when retrying the same task."`
+	Task       string `json:"task" jsonschema:"Self-contained task with necessary context. The subagent shares the workspace but not the conversation."`
+}
+
+func (a *App) addSubagentTool(server *mcp.Server, owner *execution) {
+	type started struct {
+		RunID     string `json:"runId"`
+		SessionID string `json:"sessionId"`
+		Model     string `json:"model"`
+	}
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "subagent_start",
+		Description: "Start one background subagent using the configured model. Start independent tasks in parallel with distinct keys. Avoid overlapping writes. End your turn after dispatch; results automatically resume this conversation.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in subagentInput) (*mcp.CallToolResult, *started, error) {
+		d, err := a.startDelegation(ctx, owner, delegateInput{AgentID: owner.session.AgentID, RequestKey: in.RequestKey, Task: in.Task}, owner.managedSubagent)
+		if err != nil {
+			return nil, nil, err
+		}
+		return nil, &started{RunID: d.RunID, SessionID: d.SessionID, Model: owner.managedSubagent.Model}, nil
+	})
+}
+
 func (a *App) addDelegationTools(server *mcp.Server, owner *execution) {
 	allowWait := owner.allowsDelegationWait()
 	startDesc := "Start a task on another collaborator Agent (child permissions are capped to this turn's permission level; delegation depth and cycles are enforced by session policy). Call delegate_targets first to inspect collaborator IDs, remote deviceIds, descriptions, models, busy status, and available workingCopies—or pass the agentId (and deviceId for remote Agents) directly when already provided in the conversation. Omit deviceId for a local Agent (defaults to workspace='inherit' to share the current checkout for tight same-task collaboration; pass workspace='agent' for its own scope—auto-picking an idle pre-created worktree if its default checkout is busy—or pass workingCopyId to target a specific worktree), or pass deviceId (and optional workingCopyId) for a remote device Agent. "
@@ -641,6 +681,12 @@ WHERE d.id=? AND (COALESCE(json_extract(d.data,'$.parentSessionId'),'')=? OR par
 }
 
 func (a *App) delegate(ctx context.Context, parent *execution, in delegateInput) (model.Delegation, error) {
+	return a.startDelegation(ctx, parent, in, nil)
+}
+
+// Only the host may select a subagent target. The public delegate_start schema
+// cannot override a collaborator's model or bypass its acceptance policy.
+func (a *App) startDelegation(ctx context.Context, parent *execution, in delegateInput, sub *model.SubagentModel) (model.Delegation, error) {
 	parent.delegationMu.Lock()
 	defer parent.delegationMu.Unlock()
 	var d model.Delegation
@@ -655,6 +701,9 @@ func (a *App) delegate(ctx context.Context, parent *execution, in delegateInput)
 		in.DeviceID = ""
 	}
 	if in.DeviceID != "" {
+		if sub != nil {
+			return d, invalid("Subagents run on the current device")
+		}
 		return a.delegateRemote(ctx, parent, in)
 	}
 	wsMode := strings.TrimSpace(in.Workspace)
@@ -675,10 +724,20 @@ func (a *App) delegate(ctx context.Context, parent *execution, in delegateInput)
 		autoWake = *in.AutoWake
 	}
 	rule, permitted := parent.delegationRuleFor("", in.AgentID)
-	if !permitted {
+	if sub != nil {
+		if in.AgentID != parent.session.AgentID || wsMode != "inherit" || parent.managedSubagent != sub {
+			return d, invalid("Subagent model is not enabled for this turn")
+		}
+	} else if !permitted {
 		return d, invalid("Target is not allowed by this session's delegation rules")
 	}
 	digest := hash(in)
+	if sub != nil {
+		digest = hash(struct {
+			Task  delegateInput
+			Model model.SubagentModel
+		}{in, *sub})
+	}
 	existing, err := store.Get[model.Delegation](ctx, a.Store.DB, "SELECT data FROM delegations WHERE parent_run_id=? AND request_key=?", parent.run.ID, in.RequestKey)
 	if err == nil {
 		var h string
@@ -695,6 +754,17 @@ func (a *App) delegate(ctx context.Context, parent *execution, in delegateInput)
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return d, err
 	}
+	// Discovery can start a process. Do it before the admission lock and
+	// after idempotency lookup, so retries can still return a known run.
+	if sub != nil {
+		catalog, _, err := a.runtimeCatalog(ctx, sub.Provider, workspace.CWD(parent.session.Scope), false)
+		if err != nil {
+			return d, fmt.Errorf("subagent %s unavailable: %w", sub.Model, err)
+		}
+		if !provider.HasSelectableModel(catalog, sub.Model) {
+			return d, invalid("Subagent model unavailable: " + sub.Provider + " / " + sub.Model)
+		}
+	}
 	var targetScope *delegationWorkspace
 	if d.ID == "" {
 		if err := a.checkDelegationConcurrency(ctx, parent.session.ID); err != nil {
@@ -707,7 +777,7 @@ func (a *App) delegate(ctx context.Context, parent *execution, in delegateInput)
 		if target.Archived {
 			return d, conflict("Target agent is archived")
 		}
-		if !target.Profile.CanAcceptDelegations() {
+		if sub == nil && !target.Profile.CanAcceptDelegations() {
 			return d, invalid("Target agent does not accept delegated tasks")
 		}
 		if in.WorkingCopyID != "" {
@@ -753,7 +823,7 @@ func (a *App) delegate(ctx context.Context, parent *execution, in delegateInput)
 		return d, parent.ctx.Err()
 	}
 	delegationScope := targetScope
-	if delegationScope == nil && wsMode == "inherit" && len(parent.session.Scope.Roots) > 0 {
+	if delegationScope == nil && wsMode == "inherit" && (sub != nil || len(parent.session.Scope.Roots) > 0) {
 		delegationScope = &delegationWorkspace{
 			projectID:       parent.session.ProjectID,
 			scope:           cloneScope(parent.session.Scope),
@@ -768,6 +838,12 @@ func (a *App) delegate(ctx context.Context, parent *execution, in delegateInput)
 	settings, _ := delegationSettings(ctx, a.Store.DB)
 	chatMode := settings.EffectiveChatMode()
 	quiet := settings.EffectiveVisibility() != model.DelegationVisibilityAlways
+	depthLimit := min(parent.delegationMaxDepth, model.MaxDelegationHops)
+	var selection *model.Selection
+	if sub != nil {
+		selection = &model.Selection{Provider: sub.Provider, Model: sub.Model}
+		chatMode, quiet, depthLimit = model.DelegationChatModeBySender, true, 1
+	}
 	quietFailure := quiet && autoWake
 	operation := "main"
 	sessionTitle := ""
@@ -792,7 +868,7 @@ func (a *App) delegate(ctx context.Context, parent *execution, in delegateInput)
 			if target.Archived {
 				return conflict("Target agent is archived")
 			}
-			if !target.Profile.CanAcceptDelegations() {
+			if sub == nil && !target.Profile.CanAcceptDelegations() {
 				return invalid("Target agent does not accept delegated tasks")
 			}
 			d.AgentName = target.Name
@@ -815,6 +891,9 @@ func (a *App) delegate(ctx context.Context, parent *execution, in delegateInput)
 			}, in.Task)
 			if err != nil {
 				return err
+			}
+			if sub != nil {
+				dest.chatTitle = "Subagents"
 			}
 			operation = dest.operation
 			sessionTitle = dest.sessionTitle
@@ -851,6 +930,7 @@ func (a *App) delegate(ctx context.Context, parent *execution, in delegateInput)
 	}
 	run, err := a.sendLocked(ctx, model.SendInput{
 		CommandID: model.DelegationCommandPrefix + d.ID,
+		Selection: selection,
 		ChatID:    d.ChatID,
 		Operation: operation,
 		Text:      in.Task,
@@ -863,7 +943,8 @@ func (a *App) delegate(ctx context.Context, parent *execution, in delegateInput)
 		localDelegation:        true,
 		maxPermissionMode:      maxPerm,
 		delegationDepth:        parent.session.EffectiveDelegationDepth() + 1,
-		delegationMaxDepth:     min(parent.delegationMaxDepth, model.MaxDelegationHops),
+		delegationMaxDepth:     depthLimit,
+		subagent:               sub != nil,
 		delegationChain:        parent.nextDelegationChain(),
 	})
 	if err != nil {
@@ -1195,7 +1276,8 @@ FROM delegations d
 JOIN runs parent ON parent.id=d.parent_run_id
 JOIN runs r ON r.id=json_extract(d.data,'$.runId')
 LEFT JOIN agents ag ON ag.id=r.agent_id
-WHERE COALESCE(json_extract(d.data,'$.deviceId'),'')='' AND (COALESCE(json_extract(d.data,'$.parentSessionId'),'')=? OR parent.session_id=?)
+LEFT JOIN sessions cs ON cs.id=r.session_id
+WHERE COALESCE(json_extract(cs.data,'$.subagent'),0)=0 AND COALESCE(json_extract(d.data,'$.deviceId'),'')='' AND (COALESCE(json_extract(d.data,'$.parentSessionId'),'')=? OR parent.session_id=?)
 ORDER BY COALESCE(json_extract(r.data,'$.createdAt'),'')`, owner.session.ID, owner.session.ID)
 	if err != nil {
 		return nil, err
@@ -1522,12 +1604,13 @@ func (a *App) deliverPendingDelegationReceiptsLocked(parentSessionID string) {
 		turn         int
 		chatTitle    string
 		isTopic      bool
+		subagent     bool
 		agentName    string
 		childRaw     string
 	}
 	rows, err := a.Store.DB.QueryContext(a.ctx, `SELECT dr.id, dr.delegation_id, dr.parent_run_id, dr.turn,
   COALESCE(NULLIF(json_extract(cs.data,'$.title'),''), COALESCE(json_extract(c.data,'$.title'),'')),
-  COALESCE(cs.kind,'')='topic',
+  COALESCE(cs.kind,'')='topic', COALESCE(json_extract(cs.data,'$.subagent'),0),
   COALESCE(json_extract(ag.data,'$.name'),''), child.data
 FROM delegation_runs dr
 JOIN runs parent ON parent.id=dr.parent_run_id
@@ -1546,7 +1629,7 @@ ORDER BY dr.created_at`, parentSessionID)
 	var pendingLocal []pendingLocalRow
 	for rows.Next() {
 		var row pendingLocalRow
-		if err := rows.Scan(&row.drID, &row.delegationID, &row.parentRunID, &row.turn, &row.chatTitle, &row.isTopic, &row.agentName, &row.childRaw); err != nil {
+		if err := rows.Scan(&row.drID, &row.delegationID, &row.parentRunID, &row.turn, &row.chatTitle, &row.isTopic, &row.subagent, &row.agentName, &row.childRaw); err != nil {
 			rows.Close()
 			return
 		}
@@ -1621,7 +1704,11 @@ ORDER BY dr.created_at`, parentSessionID)
 	}
 	receipts := make([]model.DelegationReceipt, 0, len(pendingLocal)+len(pendingRemote))
 	var prompt strings.Builder
-	prompt.WriteString("[Delegation receipt]\nThe following delegated collaborator task(s) finished. Review the result(s) and continue the workflow. Use delegate_reply to follow up in the same collaborator conversation or `lever context read --target <sessionId>` if you need full transcript details.\n")
+	if len(pendingRemote) == 0 && !slices.ContainsFunc(pendingLocal, func(row pendingLocalRow) bool { return !row.subagent }) {
+		prompt.WriteString("[Subagent results] Review these reports and continue the task. Read full details only if needed with `lever context read --target <sessionId>`.\n")
+	} else {
+		prompt.WriteString("[Delegation receipt]\nThe following delegated collaborator task(s) finished. Review the result(s) and continue the workflow. Use delegate_reply to follow up in the same collaborator conversation or `lever context read --target <sessionId>` if you need full transcript details.\n")
+	}
 	localIDs := make([]string, 0, len(pendingLocal))
 	remoteIDs := make([]string, 0, len(pendingRemote))
 	parentRunIDs := make([]string, 0, len(pendingLocal)+len(pendingRemote))
@@ -1650,12 +1737,20 @@ ORDER BY dr.created_at`, parentSessionID)
 			Summary:      summary,
 			Error:        child.Error,
 		}
+		if row.subagent {
+			receipt.SubagentModel = child.Selection.Model
+			output = truncateRunes(output, 1600)
+		}
 		receipts = append(receipts, receipt)
 		localIDs = append(localIDs, row.drID)
 		parentRunIDs = append(parentRunIDs, row.parentRunID)
 
-		fmt.Fprintf(&prompt, "\n- Agent: %s (%s)\n  Delegation ID: %s (Turn %d)\n  Session ID: %s\n  Status: %s\n",
-			row.agentName, child.AgentID, row.delegationID, row.turn, child.SessionID, child.Status)
+		if row.subagent {
+			fmt.Fprintf(&prompt, "\n- Subagent: %s\n  Task: %s\n  Session ID: %s\n  Status: %s\n", child.Selection.Model, row.chatTitle, child.SessionID, child.Status)
+		} else {
+			fmt.Fprintf(&prompt, "\n- Agent: %s (%s)\n  Delegation ID: %s (Turn %d)\n  Session ID: %s\n  Status: %s\n",
+				row.agentName, child.AgentID, row.delegationID, row.turn, child.SessionID, child.Status)
+		}
 		if child.Error != "" {
 			fmt.Fprintf(&prompt, "  Error: %s\n", child.Error)
 		}
@@ -1889,7 +1984,7 @@ LEFT JOIN delegation_runs dr ON dr.child_run_id=r.id
 LEFT JOIN agents ag ON ag.id=r.agent_id
 LEFT JOIN chats c ON c.id=r.chat_id
 LEFT JOIN sessions cs ON cs.id=r.session_id
-WHERE COALESCE(json_extract(d.data,'$.deviceId'),'')='' AND (COALESCE(json_extract(d.data,'$.parentSessionId'),'')=? OR parent.session_id=?)
+WHERE COALESCE(json_extract(cs.data,'$.subagent'),0)=0 AND COALESCE(json_extract(d.data,'$.deviceId'),'')='' AND (COALESCE(json_extract(d.data,'$.parentSessionId'),'')=? OR parent.session_id=?)
 ORDER BY COALESCE(json_extract(r.data,'$.createdAt'),'') DESC`, sessionID, sessionID)
 	if err == nil {
 		for rows.Next() {

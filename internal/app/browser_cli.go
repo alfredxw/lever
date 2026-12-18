@@ -146,7 +146,7 @@ func browserSessionName(sessionID string) string {
 	return fmt.Sprintf("lever-%x", sha256.Sum256([]byte(sessionID)))[:18]
 }
 
-func browserGuide(mode, sessionID string, command []string) string {
+func browserGuide(mode, sessionID string, command []string, automatic bool) string {
 	session := browserSessionName(sessionID)
 	cmd := strings.Join(command, " ")
 	switch mode {
@@ -154,13 +154,24 @@ func browserGuide(mode, sessionID string, command []string) string {
 		return "For browser tasks, run `ego-browser skill` and follow the installed guide. Use a dedicated Space for this conversation."
 	case "agent-browser":
 		return fmt.Sprintf("For browser tasks use `%s --session %s open <url>`, then snapshot -i and interact by ref. Keep --session %s on every call. If the browser binary is missing use `%s install`.", cmd, session, session, cmd)
-	default:
+	}
+
+	cli := cmd + " -s=" + session
+	var connect string
+	if mode == "extension" && automatic {
+		connect = "If disconnected, run `lever browser attach` and work from the returned directory. Never request or print credentials. If connection fails, report the error instead of opening a manual connection."
+	} else {
 		start := "open --headed --persistent"
 		if mode == "extension" {
 			start = "attach --extension=chrome"
 		}
-		return fmt.Sprintf("For browser tasks use Playwright CLI. Reuse this conversation's session if running, otherwise run `%s -s=%s %s`. Use `%s -s=%s snapshot` and keep the same -s flag on all commands. If approval is required, wait for the user. Do not switch browsers or close other sessions.", cmd, session, start, cmd, session)
+		connect = fmt.Sprintf("If disconnected, run `%s %s`. If approval is required, wait for the user.", cli, start)
 	}
+	return "For browser tasks reuse this conversation's Playwright session. " + connect +
+		" Keep the same directory and -s flag for every command. Do not switch browsers or close other sessions.\n" +
+		"- Reuse the empty startup tab (about:blank) for the first destination with `" + cli + " goto <url>`. Verify the destination with `" + cli + " snapshot`. If navigation fails, check the error before opening more tabs.\n" +
+		"- Use `tab-new <url>` only for parallel work or to preserve an existing page. Open the real destination directly. Never navigate to about:blank or its fragments as a placeholder or test. Do not test browser edge cases in a user's live profile.\n" +
+		"- At task end, close only unused blank tabs you created and can still identify. Preserve user tabs and pages with content. Avoid `tab-list` or `snapshot` after closing the last tab because they can open another blank tab."
 }
 
 func browserAssigned(c *model.BrowserCLI, session model.Session, profile model.Profile) bool {
@@ -177,10 +188,7 @@ func (a *App) browserSkill(ctx context.Context, session model.Session, profile m
 	if err != nil {
 		return "", "", err
 	}
-	guide := browserGuide(c.Mode, session.ID, cmd)
-	if c.Mode == "extension" && a.hasBrowserToken() {
-		guide = fmt.Sprintf("For browser tasks reuse this conversation's Playwright session. If disconnected, run `lever browser attach` to connect automatically. From the returned directory run `%s -s=%s snapshot` and keep the same directory and -s flag for every command. Never request or print credentials. If connection fails, report the error instead of opening a manual connection.", strings.Join(cmd, " "), browserSessionName(session.ID))
-	}
+	guide := browserGuide(c.Mode, session.ID, cmd, c.Mode == "extension" && a.hasBrowserToken())
 	dir := filepath.Join(a.Store.Dir, "sessions", session.ID, "browser-source", "lever-browser")
 	path, err := writeBuiltinSkill(dir, []byte("---\nname: lever-browser\ndescription: Use the browser selected in Lever for web navigation, interaction, forms and screenshots.\n---\n\n"+guide+"\n"))
 	return path, guide, err

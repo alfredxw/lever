@@ -650,6 +650,10 @@ func (g *mcpGateway) ensureConnected(ctx context.Context, srv model.MCPServer, c
 	entry.lastUsed = time.Now()
 	entry.mu.Unlock()
 
+	if g.app != nil {
+		_ = g.app.writeMCPToolCache(srv, scopeCWD, instructions, tools)
+	}
+
 	// Monitor unexpected upstream exit so the next call reconnects cleanly.
 	go func(watched *mcp.ClientSession, cancelFn context.CancelFunc) {
 		_ = watched.Wait()
@@ -808,12 +812,22 @@ func (g *mcpGateway) callTool(ctx context.Context, srv model.MCPServer, cwd stri
 		}
 		entry.mu.Lock()
 		sess := entry.session
+		liveTools := slices.Clone(entry.tools)
 		entry.mu.Unlock()
 		if sess == nil {
 			if attempt+1 < maxAttempts {
 				continue
 			}
 			return nil, fmt.Errorf("MCP server %q disconnected", srv.ID)
+		}
+		if len(liveTools) > 0 && !slices.ContainsFunc(liveTools, func(t *mcp.Tool) bool { return t != nil && t.Name == name }) {
+			available := make([]string, 0, min(8, len(liveTools)))
+			for _, t := range liveTools {
+				if t != nil && t.Name != "" && len(available) < 8 {
+					available = append(available, t.Name)
+				}
+			}
+			return nil, fmt.Errorf("MCP tool %q is not available on %q (schema cache refreshed; available tools include: %s)", name, srv.ID, strings.Join(available, ", "))
 		}
 		entry.pushCaller(owner)
 		res, callErr := sess.CallTool(ctx, &mcp.CallToolParams{
@@ -854,6 +868,42 @@ func mcpToolAllowed(tool *mcp.Tool, disabledSet map[string]bool, readOnly bool) 
 	return true
 }
 
+// loadServerTools returns a server's tool definitions without spawning an
+// upstream process when either an active session or a valid host-local disk
+// schema cache is already available.
+func (g *mcpGateway) loadServerTools(ctx context.Context, srv model.MCPServer, cwd string, forceConnect bool) ([]*mcp.Tool, string, error) {
+	scopeCWD := mcpCacheScopeCWD(srv, cwd)
+	if !forceConnect {
+		g.mu.Lock()
+		entry := g.entries[mcpGatewayKey{serverID: srv.ID, cwd: scopeCWD}]
+		g.mu.Unlock()
+		if entry != nil {
+			entry.mu.Lock()
+			hasLive := entry.session != nil && entry.tools != nil
+			tools := slices.Clone(entry.tools)
+			instructions := entry.instructions
+			entry.mu.Unlock()
+			if hasLive {
+				return tools, instructions, nil
+			}
+		}
+		if g.app != nil {
+			if cached, ok := g.app.readMCPToolCache(srv, scopeCWD); ok {
+				return slices.Clone(cached.Tools), cached.Instructions, nil
+			}
+		}
+	}
+	entry, err := g.ensureConnected(ctx, srv, cwd)
+	if err != nil {
+		return nil, "", err
+	}
+	entry.mu.Lock()
+	tools := slices.Clone(entry.tools)
+	instructions := entry.instructions
+	entry.mu.Unlock()
+	return tools, instructions, nil
+}
+
 func (g *mcpGateway) serveHTTP(w http.ResponseWriter, r *http.Request, owner *execution, serverID string) {
 	normID, err := normalizeMCPServerID(serverID)
 	if err != nil {
@@ -877,16 +927,11 @@ func (g *mcpGateway) serveHTTP(w http.ResponseWriter, r *http.Request, owner *ex
 		return
 	}
 
-	entry, err := g.ensureConnected(r.Context(), srv, cwd)
+	tools, instructions, err := g.loadServerTools(r.Context(), srv, cwd, false)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
-
-	entry.mu.Lock()
-	tools := slices.Clone(entry.tools)
-	instructions := entry.instructions
-	entry.mu.Unlock()
 
 	disabledSet := make(map[string]bool, len(srv.DisabledTools))
 	for _, name := range srv.DisabledTools {

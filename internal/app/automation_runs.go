@@ -39,6 +39,7 @@ func (a *App) StartAutomations() {
 	}
 	a.automationStarted = true
 	a.wg.Go(a.checkIdleCompactions)
+	a.wg.Go(a.checkIdleContextResets)
 	a.wg.Go(a.runKeepAwakeLoop)
 	a.wg.Add(1)
 	go func() {
@@ -618,6 +619,24 @@ const pendingNotificationRun = `(` + automationCycle + `
     AND NOT ` + supersededByUserReply + `
   ORDER BY sr.position DESC LIMIT 1)`
 
+// The outstanding decision can belong to an earlier turn than the latest
+// follow-up. Use the same target for the displayed card and its receipt.
+const automationAttentionJoin = automationCycleJoin + ` LEFT JOIN runs notified ON notified.id=` + pendingNotificationRun
+
+// Use the same projection for the automation feed and its board mirror.
+// SessionRead remains available to clients that predate per-result receipts.
+func resultReadSQL(data string) string {
+	return strings.ReplaceAll(`'resultSequence',$SEQ,
+    'reportState',CASE
+      WHEN COALESCE($SEQ,0)<=0 THEN NULL
+      WHEN EXISTS (SELECT 1 FROM json_each(s.activity,'$.keptReports') k
+                   WHERE $SEQ>k.value->>'$.after' AND $SEQ<=k.value->>'$.through') THEN 'kept'
+      WHEN $SEQ<=s.activity->>'$.readSequence'
+        OR EXISTS (SELECT 1 FROM json_each(s.activity,'$.readAhead') h
+                   WHERE $SEQ>h.value->>'$.after' AND $SEQ<=h.value->>'$.through') THEN 'read'
+      ELSE 'unread' END,`, "$SEQ", "("+data+"->>'$.unreadSequence')")
+}
+
 const sessionReadSQL = `json(CASE WHEN s.activity IS NOT NULL
   AND COALESCE(json_extract(s.activity,'$.readSequence'),0) > 0
   AND COALESCE(json_extract(s.activity,'$.readSequence'),0) >= COALESCE(json_extract(s.activity,'$.unreadSequence'),0)
@@ -662,6 +681,7 @@ var automationExecution = `json_object(
   'dispatchedAt',ar.created_at,
   'activityAt',COALESCE(NULLIF(json_extract(r.data,'$.finishedAt'),''),NULLIF(json_extract(r.data,'$.startedAt'),''),ar.created_at),
   'notificationState',` + automationNotificationStateSQL("r") + `,
+  ` + resultReadSQL("COALESCE(notified.data,lr.data)") + `
   'sessionRead',` + sessionReadSQL + `,
   'sessionCleared',` + sessionClearedSQL + `,
   'done',json(CASE ar.done WHEN 1 THEN 'true' ELSE 'false' END))`
@@ -684,6 +704,7 @@ var automationRunSelect = `SELECT json_object(
     'finishedAt',NULLIF(COALESCE(json_extract(r.data,'$.finishedAt'),''),''),
     'eventCount',ar.event_count,
     'eventPayload',NULLIF(ar.event_payload,''),
+    'followUps',(SELECT json_group_array(json(f.data)) FROM automation_followups f WHERE f.run_id=ar.run_id),
     'status',COALESCE(r.status,NULLIF(ar.status,''),'cancelled'),
     'done',json(CASE ar.done WHEN 1 THEN 'true' ELSE 'false' END),
     'snoozedUntil',NULLIF(ar.snoozed_until,0),
@@ -692,7 +713,7 @@ var automationRunSelect = `SELECT json_object(
       WHERE root.value->>'id'=s.data->>'primaryRootId' LIMIT 1),json_extract(s.data,'$.roots[0].path')),
     'nextFireSequence',next_fire.position,
     'replyCount',` + automationReplyCount + `,
-    'pendingNotificationRunId',` + pendingNotificationRun + `,
+    'pendingNotificationRunId',notified.id,
     'latestRunId',NULLIF(COALESCE(lr.id,''),''),
     'latestStatus',NULLIF(COALESCE(lr.status,''),''),
     'latestError',NULLIF(COALESCE(json_extract(lr.data,'$.error'),''),''),
@@ -717,7 +738,7 @@ var automationRunSelect = `SELECT json_object(
     WHERE item.value->>'kind'='text' AND trim(item.value->>'text')<>'' ORDER BY item.key DESC LIMIT 1
   ) ELSE '' END,
   'native',json_extract(r.data,'$.turnDiff'), 'changes',json_extract(r.data,'$.changes')
-)` + automationCycleJoin
+)` + automationAttentionJoin
 
 func (a *App) queryAutomationRuns(ctx context.Context, suffix string, args ...any) ([]model.AutomationRun, error) {
 	rows, err := store.List[automationRunRow](ctx, a.Store.ReadDB(), automationRunSelect+suffix, args...)
@@ -774,7 +795,7 @@ LIMIT 1`, sessionID).Scan(&hasIssue)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		if hasIssue == 1 {
+		if hasIssue == 1 || emitAutomations {
 			if err := store.Event(tx, model.Event{Type: "issues"}); err != nil {
 				return err
 			}
@@ -799,6 +820,10 @@ func (a *App) SetAutomationRunDone(ctx context.Context, id string, done bool) er
 }
 
 func (a *App) UpdateAutomationRun(ctx context.Context, id string, done *bool, snoozedUntil *int64) error {
+	return a.UpdateAutomationResult(ctx, id, done, snoozedUntil, 0)
+}
+
+func (a *App) UpdateAutomationResult(ctx context.Context, id string, done *bool, snoozedUntil *int64, sequence int64) error {
 	if done == nil && snoozedUntil == nil {
 		return invalid("Provide done or snoozedUntil")
 	}
@@ -807,7 +832,7 @@ func (a *App) UpdateAutomationRun(ctx context.Context, id string, done *bool, sn
 			return err
 		}
 		if done != nil {
-			if err := updateAutomationRunDoneTx(ctx, tx, id, "", *done); err != nil {
+			if err := setUserResultDoneTx(ctx, tx, id, *done, sequence); err != nil {
 				return err
 			}
 		}
@@ -886,7 +911,7 @@ WHERE source_kind='manual' AND origin_run_id=? AND deleted=0 AND archived=0 AND 
 					}
 				}
 			}
-			if err := updateAutomationRunDoneTx(ctx, tx, id, "", input.Done); err != nil {
+			if err := setUserResultDoneTx(ctx, tx, id, input.Done, input.ResultSequences[id]); err != nil {
 				if errors.Is(err, sql.ErrNoRows) {
 					res.Skipped++
 					continue

@@ -248,7 +248,7 @@ func runRun(args []string, dataDir string, in io.Reader, out, errOut io.Writer) 
 		fmt.Fprintln(out, "       lever run pause --id <run-id> [flags]")
 		fmt.Fprintln(out, "       lever run resume --id <run-id> [--native-turn <id>] [flags]")
 		fmt.Fprintln(out, "       lever run answer --request <req-id> [--allow=true|false] [--option <id>] [--answers <json>] [flags]")
-		fmt.Fprintln(out, "       lever run notify [--title <title>] [--body <body>] [--inline] [--badge <tag>] [--meta <item>]... [--payload <text>] [--payload-label <label>] [--payload-readonly] [--action <[style:]label[=reply]>]... [--actions-json <json>] [--key <dedupe-key>] [--error] [flags]")
+		fmt.Fprintln(out, "       lever run notify [--title <title>] [--body <body>] [--inline] [--badge <tag>] [--meta <item>]... [--payload <text>] [--payload-label <label>] [--payload-readonly] [--action <[style:]label[=reply]>]... [--actions-json <json>] [--key <key>] [--follow list|open|wait|resolve] [--revision <revision>] [--evidence <message-id>] [--resource <id>] [--check-at <unix-seconds>] [--error] [flags]")
 		fmt.Fprintln(out, "       lever run silence [flags]")
 		return nil
 	}
@@ -366,7 +366,12 @@ func runRun(args []string, dataDir string, in io.Reader, out, errOut io.Writer) 
 		flags.BoolVar(&payloadReadOnly, "payload-readonly", false, "Make --payload read-only instead of locally editable")
 		flags.Var(&actionFlags, "action", "Optional custom capsule action '[primary|default|danger|subtle:]Label[=Reply text]' (repeatable, max 6)")
 		flags.StringVar(&actionsJSON, "actions-json", "", "Optional JSON array of NotificationAction objects")
-		flags.StringVar(&input.Key, "key", "", "Optional deduplication key within this session (24h TTL)")
+		flags.StringVar(&input.Key, "key", "", "Session deduplication key or stable automation follow-up key")
+		flags.StringVar(&input.Follow, "follow", "", "Automation follow-up: list, open, wait, resolve")
+		flags.StringVar(&input.Revision, "revision", "", "Current revision from --follow list when updating")
+		flags.StringVar(&input.Evidence, "evidence", "", "New source message ID or due checkpoint")
+		flags.StringVar(&input.Resource, "resource", "", "Source resource ID")
+		flags.Int64Var(&input.CheckAt, "check-at", 0, "Next check, Unix seconds")
 		flags.BoolVar(&input.Error, "error", false, "Mark immediate alert as error/urgent")
 		if err := parseFlags(flags, args[1:]); err != nil {
 			if errors.Is(err, flag.ErrHelp) {

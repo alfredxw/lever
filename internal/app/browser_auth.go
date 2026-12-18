@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	_ "embed"
 	"errors"
 	"net/http"
 	"os"
@@ -80,6 +81,7 @@ func (a *App) AttachBrowserCLI(ctx context.Context, auth string) (string, error)
 	cmd := device.Command(exe, args...)
 	cmd.Dir = dir
 	cmd.Env = append(cmd.Env, playwrightExtensionTokenEnv+"="+token)
+	cmd.Env = append(cmd.Env, a.browserStartupTabEnv(owner.ctx, dir)...)
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 	stop := context.AfterFunc(owner.ctx, cancel)
@@ -88,4 +90,37 @@ func (a *App) AttachBrowserCLI(ctx context.Context, auth string) (string, error)
 		return "", conflict("Playwright automatic connection failed. Check the Chrome extension and its token in Browser settings.")
 	}
 	return dir, nil
+}
+
+//go:embed browser_startup_tab.cjs
+var browserStartupTabHook []byte
+
+// The Playwright daemon outlives both the attach request and the turn. Signal
+// the original Page at turn end instead of enumerating tabs: even tab-list can
+// create a new blank tab when the user has already closed the last one.
+func (a *App) browserStartupTabEnv(turn context.Context, dir string) []string {
+	// Leave custom initialization and resumed tab groups in the user's hands.
+	if os.Getenv("PLAYWRIGHT_MCP_INIT_PAGE") != "" || os.Getenv("PLAYWRIGHT_MCP_RESUME_SESSION") != "" || os.Getenv("PLAYWRIGHT_MCP_CONFIG") != "" {
+		return nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil
+	}
+	for _, base := range []string{home, dir} {
+		if _, err := os.Stat(filepath.Join(base, ".playwright", "cli.config.json")); !errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+	}
+	hook := filepath.Join(a.Store.Dir, "tools", "browser-startup-tab.cjs")
+	if err := writePrivateSecret(hook, browserStartupTabHook); err != nil {
+		return nil
+	}
+	marker, err := os.CreateTemp(dir, ".attach-*")
+	if err != nil {
+		return nil
+	}
+	_ = marker.Close()
+	context.AfterFunc(turn, func() { _ = os.Remove(marker.Name()) })
+	return []string{"PLAYWRIGHT_MCP_INIT_PAGE=" + hook, "LEVER_BROWSER_TURN=" + marker.Name()}
 }

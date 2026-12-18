@@ -148,6 +148,9 @@ func (a *App) SetRunApprovals(ctx context.Context, id string, allow bool) error 
 				if err := store.SaveRequest(tx, request); err != nil {
 					return err
 				}
+				if err := readRequestTx(ctx, tx, request); err != nil {
+					return err
+				}
 				approved = append(approved, request)
 			}
 		}

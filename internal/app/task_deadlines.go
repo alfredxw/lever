@@ -27,6 +27,7 @@ const (
 )
 
 var defaultTaskReminderSettings = model.TaskReminderSettings{
+	KeepReadReports:      new(false),
 	DefaultRemindOffsets: []int{30},
 	AllDayReminderTime:   "09:00",
 }
@@ -192,6 +193,9 @@ func (a *App) TaskReminderSettings(ctx context.Context) (model.TaskReminderSetti
 	if err != nil {
 		return defaultTaskReminderSettings, nil
 	}
+	if normalized.KeepReadReports == nil {
+		normalized.KeepReadReports = new(false)
+	}
 	return normalized, nil
 }
 
@@ -201,6 +205,13 @@ func (a *App) SaveTaskReminderSettings(ctx context.Context, input model.TaskRemi
 		return model.TaskReminderSettings{}, err
 	}
 	err = a.Store.Write(ctx, func(tx *sql.Tx) error {
+		if normalized.KeepReadReports == nil {
+			keep, err := keepReadReportsTx(ctx, tx)
+			if err != nil {
+				return err
+			}
+			normalized.KeepReadReports = &keep
+		}
 		if _, err := tx.ExecContext(ctx, `
 INSERT INTO settings(key,value) VALUES(?,?)
 ON CONFLICT(key) DO UPDATE SET value=excluded.value`, taskReminderSettingsKey, store.JSON(normalized)); err != nil {

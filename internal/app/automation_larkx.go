@@ -54,8 +54,44 @@ AND (r.status='completed' OR (ar.status='skipped' AND ar.error=?))`, fire.plan.I
 		output = "MESSAGE_BATCH since " + since + " until " + until
 	}
 	result, err := a.QueryResourceSource(ctx, model.ResourceQueryInput{Source: "lever.larkx/messages", Limit: 1, Params: params})
-	if err != nil || len(result.Items) == 0 {
+	if err != nil || len(result.Items) > 0 {
+		return output, err
+	}
+	if !assistant {
+		return "", nil
+	}
+	scope := followScope{fire.plan.ID, fire.target.ID, a.resolveAutomationAgentID(ctx, fire.plan, fire.target)}
+	items, err := scope.list(ctx, a.Store.ReadDB(), "")
+	if err != nil {
 		return "", err
 	}
-	return output, nil
+	watched := map[string]bool{}
+	for _, item := range items {
+		if item.CheckAt > 0 && item.CheckAt <= fire.plannedAt {
+			return output + " FOLLOW_UP_DUE", nil
+		}
+		if item.Resource != "" {
+			watched[item.Resource] = true
+		}
+	}
+	if len(watched) == 0 {
+		return "", nil
+	}
+	// Include our own replies and non-mention continuations only in tracked discussions.
+	query := model.ResourceQueryInput{Source: "lever.larkx/messages", Limit: 100, Params: map[string]any{"since": since, "until": params["until"]}}
+	for {
+		page, err := a.QueryResourceSource(ctx, query)
+		if err != nil {
+			return "", err
+		}
+		for _, row := range page.Items {
+			if watched[row.ID] {
+				return output + " FOLLOW_UP_CHANGED", nil
+			}
+		}
+		if !page.HasMore || len(page.Items) == 0 {
+			return "", nil
+		}
+		query.Offset += len(page.Items)
+	}
 }

@@ -16,6 +16,7 @@ import (
 
 const (
 	maxCreatedTopicsPerRun  = 10
+	maxConcurrentAutoTopics = 3
 	maxTopicTitleRunes      = 120
 	maxTopicBriefBytes      = 32 << 10
 	maxTopicRequestKeyBytes = 100
@@ -27,14 +28,24 @@ type TopicCreateItem struct {
 	Brief         string `json:"brief,omitempty"`
 	RequestKey    string `json:"requestKey,omitempty"`
 	CarryContext  bool   `json:"carryContext,omitempty"`
+	AutoRun       bool   `json:"autoRun,omitempty"`
 	WorkingCopyID string `json:"workingCopyId,omitempty"`
 }
 
 type TopicCreateResult struct {
-	SessionID string `json:"sessionId"`
-	ChatID    string `json:"chatId"`
-	Title     string `json:"title"`
-	Created   bool   `json:"created"`
+	SessionID   string `json:"sessionId"`
+	ChatID      string `json:"chatId"`
+	Title       string `json:"title"`
+	Created     bool   `json:"created"`
+	AutoStarted bool   `json:"autoStarted,omitempty"`
+}
+
+type autoTopicDispatch struct {
+	index     int
+	chatID    string
+	sessionID string
+	brief     string
+	selection model.Selection
 }
 
 type ListTopicsCLIInput struct {
@@ -56,6 +67,9 @@ func normalizeTopicCreateItem(item TopicCreateItem) (TopicCreateItem, error) {
 	}
 	if len(item.RequestKey) > maxTopicRequestKeyBytes || strings.ContainsAny(item.RequestKey, "\r\n\x00") {
 		return item, invalid(fmt.Sprintf("Use a request key up to %d bytes", maxTopicRequestKeyBytes))
+	}
+	if item.AutoRun && item.Brief == "" {
+		return item, invalid("A non-empty brief is required when autoRun is enabled")
 	}
 	return item, nil
 }
@@ -167,10 +181,10 @@ func (a *App) createTopicsFromExecution(ctx context.Context, authHeader string, 
 	}
 
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	owner.mu.Lock()
-	defer owner.mu.Unlock()
 	if a.closed || a.active[owner.run.ID] != owner || !owner.canCreateTopicsLocked() {
+		owner.mu.Unlock()
+		a.mu.Unlock()
 		return nil, conflict("Topic creation requires an active interactive run with write or plan permissions")
 	}
 
@@ -180,23 +194,33 @@ func (a *App) createTopicsFromExecution(ctx context.Context, authHeader string, 
 	}
 	batchHashByKey := make(map[string]string, len(items))
 	newCount := 0
+	newAutoCount := 0
 	for i, item := range items {
 		if prev, ok := existingByKey[item.RequestKey]; ok {
 			if prev.InputHash != digests[i] {
+				owner.mu.Unlock()
+				a.mu.Unlock()
 				return nil, conflict("This request key already belongs to a different Topic creation")
 			}
 			continue
 		}
 		if prevHash, ok := batchHashByKey[item.RequestKey]; ok {
 			if prevHash != digests[i] {
+				owner.mu.Unlock()
+				a.mu.Unlock()
 				return nil, conflict("This request key already belongs to a different Topic creation")
 			}
 			continue
 		}
 		batchHashByKey[item.RequestKey] = digests[i]
 		newCount++
+		if item.AutoRun {
+			newAutoCount++
+		}
 	}
 	if len(owner.run.CreatedTopics)+newCount > maxCreatedTopicsPerRun {
+		owner.mu.Unlock()
+		a.mu.Unlock()
 		return nil, conflict(fmt.Sprintf("A single run can create at most %d topics", maxCreatedTopicsPerRun))
 	}
 
@@ -206,12 +230,15 @@ func (a *App) createTopicsFromExecution(ctx context.Context, authHeader string, 
 			prev := existingByKey[item.RequestKey]
 			results[i] = TopicCreateResult{SessionID: prev.SessionID, ChatID: prev.ChatID, Title: prev.Title, Created: false}
 		}
+		owner.mu.Unlock()
+		a.mu.Unlock()
 		return results, nil
 	}
 
 	next := owner.run
 	next.CreatedTopics = append([]model.CreatedTopic(nil), owner.run.CreatedTopics...)
 	createdInBatch := make(map[string]model.CreatedTopic, newCount)
+	var dispatches []autoTopicDispatch
 	err := a.Store.Write(ctx, func(tx *sql.Tx) error {
 		chat, err := store.Get[model.Chat](ctx, tx, "SELECT data FROM chats WHERE id=?", owner.run.ChatID)
 		if err != nil {
@@ -219,6 +246,19 @@ func (a *App) createTopicsFromExecution(ctx context.Context, authHeader string, 
 		}
 		if err := checkDesktopChat(chat); err != nil {
 			return err
+		}
+		if newAutoCount > 0 {
+			var activeAuto int
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(DISTINCT s.id) FROM sessions s
+JOIN runs r ON r.session_id=s.id
+WHERE s.chat_id=? AND s.kind='topic'
+  AND coalesce(json_extract(s.data,'$.opening.autoCreated'), 0)=1
+  AND r.status IN ('queued','starting','running','waiting_user','unknown','steering')`, chat.ID).Scan(&activeAuto); err != nil {
+				return err
+			}
+			if activeAuto+newAutoCount > maxConcurrentAutoTopics {
+				return conflict(fmt.Sprintf("At most %d auto-running topics can run concurrently in a Chat", maxConcurrentAutoTopics))
+			}
 		}
 		agent, err := store.Get[model.Agent](ctx, tx, "SELECT data FROM agents WHERE id=?", chat.AgentID)
 		if err != nil {
@@ -260,6 +300,7 @@ func (a *App) createTopicsFromExecution(ctx context.Context, authHeader string, 
 					OriginRunID:     owner.run.ID,
 					OriginSessionID: owner.session.ID,
 					OriginTopic:     owner.session.Kind == "topic",
+					AutoCreated:     item.AutoRun,
 				},
 			}
 			if item.CarryContext {
@@ -295,14 +336,41 @@ func (a *App) createTopicsFromExecution(ctx context.Context, authHeader string, 
 			createdInBatch[item.RequestKey] = receipt
 			next.CreatedTopics = append(next.CreatedTopics, receipt)
 			results[i] = TopicCreateResult{SessionID: session.ID, ChatID: session.ChatID, Title: session.Title, Created: true}
+			if item.AutoRun {
+				dispatches = append(dispatches, autoTopicDispatch{
+					index:     i,
+					chatID:    session.ChatID,
+					sessionID: session.ID,
+					brief:     item.Brief,
+					selection: session.Selection,
+				})
+			}
 		}
 		return store.SaveRunSnapshot(tx, &next)
 	})
 	if err != nil {
+		owner.mu.Unlock()
+		a.mu.Unlock()
 		return nil, err
 	}
 	owner.run.CreatedTopics, owner.run.Items = next.CreatedTopics, next.Items
 	owner.syncCheckpointsLocked(time.Now())
+	owner.mu.Unlock()
+	a.mu.Unlock()
+
+	for _, d := range dispatches {
+		sel := d.selection
+		if _, err := a.Send(ctx, model.SendInput{
+			CommandID: "auto-topic-" + d.sessionID,
+			ChatID:    d.chatID,
+			SessionID: d.sessionID,
+			Operation: "reply",
+			Text:      d.brief,
+			Selection: &sel,
+		}); err == nil {
+			results[d.index].AutoStarted = true
+		}
+	}
 	return results, nil
 }
 
@@ -313,6 +381,7 @@ func (a *App) createTopicsAsOperator(ctx context.Context, items []TopicCreateIte
 		}
 	}
 	results := make([]TopicCreateResult, len(items))
+	var dispatches []autoTopicDispatch
 	err := a.Store.Write(ctx, func(tx *sql.Tx) error {
 		for i, item := range items {
 			chat, err := store.Get[model.Chat](ctx, tx, "SELECT data FROM chats WHERE id=?", item.ChatID)
@@ -345,7 +414,7 @@ func (a *App) createTopicsAsOperator(ctx context.Context, items []TopicCreateIte
 				CreatedAt: now(),
 			}
 			if item.Brief != "" {
-				session.Opening = &model.TopicOpening{Brief: item.Brief}
+				session.Opening = &model.TopicOpening{Brief: item.Brief, AutoCreated: item.AutoRun}
 			}
 			if main, mainErr := store.Get[model.Session](ctx, tx, "SELECT data FROM sessions WHERE chat_id=? AND kind='main'", chat.ID); mainErr == nil {
 				session.ProjectID = main.ProjectID
@@ -391,11 +460,33 @@ ORDER BY position DESC LIMIT 1`, main.ID).Scan(&upToRunID, &upTo)
 				return err
 			}
 			results[i] = TopicCreateResult{SessionID: session.ID, ChatID: session.ChatID, Title: session.Title, Created: true}
+			if item.AutoRun {
+				dispatches = append(dispatches, autoTopicDispatch{
+					index:     i,
+					chatID:    session.ChatID,
+					sessionID: session.ID,
+					brief:     item.Brief,
+					selection: session.Selection,
+				})
+			}
 		}
 		return nil
 	})
 	if err != nil {
 		return nil, err
+	}
+	for _, d := range dispatches {
+		sel := d.selection
+		if _, err := a.Send(ctx, model.SendInput{
+			CommandID: "auto-topic-" + d.sessionID,
+			ChatID:    d.chatID,
+			SessionID: d.sessionID,
+			Operation: "reply",
+			Text:      d.brief,
+			Selection: &sel,
+		}); err == nil {
+			results[d.index].AutoStarted = true
+		}
 	}
 	return results, nil
 }

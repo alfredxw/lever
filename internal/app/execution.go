@@ -52,6 +52,8 @@ type execution struct {
 	session            model.Session
 	profile            model.Profile
 	profileUpdatedAt   string
+	managedSubagent     *model.SubagentModel
+	nativeSubagentModel string
 	delegationPolicy   model.DelegationPolicy
 	delegationMaxDepth int
 	delegationWaitMode model.DelegationWaitMode
@@ -88,6 +90,7 @@ type execution struct {
 	guardrail          runGuardrail
 	analyticsRun       analytics.Run
 	turnCaptures       []*workspace.TurnCapture
+	deferredMCPServers []string
 }
 
 func isTransientStoreError(err error) bool {
@@ -154,12 +157,25 @@ func (e *execution) providerInput(run model.Run) provider.Input {
 		LeverDataDir: e.app.Store.Dir,
 	}
 	var directives []string
+	if e.session.Subagent {
+		directives = append(directives, "Complete this subtask directly without spawning other agents. Return a short report with conclusions, evidence, changed files, checks and blockers. Omit raw logs.")
+	} else if e.managedSubagent != nil {
+		input.ManagedSubagents = true
+		directives = append(directives, "For subagents use only Lever subagent_start, never native spawn tools. If unavailable or unsuccessful, report the limitation instead of switching models. Use delegate_start only for named collaborators.")
+	} else {
+		input.NativeSubagentModel = e.nativeSubagentModel
+	}
 	if run.Task != nil && !e.app.isReadOnlyRun(e.ctx, e.provider, e.session.Scope, run) {
 		directives = append(directives, "This turn is assigned a Lever task. Run `lever task complete` when you have delivered the original assigned task. Leave it open for progress updates, unrelated follow-ups, outstanding input or work, or a review requested by the user.")
 	}
-	if run.AutomationID != "" && run.Quiet && run.MemoryReview == "" {
-		if plan, err := store.Get[model.AutomationInput](e.ctx, e.app.Store.ReadDB(), "SELECT data FROM automations WHERE id=?", run.AutomationID); err == nil && plan.EffectiveNotifyPolicy() == "actionable" {
-			directives = append(directives, "This automation runs in actionable-only mode and stays quiet in the background unless promoted. When you find actionable items or outputs that deserve the user's attention, run `lever run notify` (bare command to surface this session, or with `--title`/`--body` for an immediate alert; creating a work item also promotes it automatically). If nothing needs the user's attention, finish without calling `lever run notify` so the run stays quiet.")
+	if run.AutomationID != "" && run.MemoryReview == "" {
+		if plan, err := store.Get[model.AutomationInput](e.ctx, e.app.Store.ReadDB(), "SELECT data FROM automations WHERE id=?", run.AutomationID); err == nil {
+			if plan.PreRunHook != nil && plan.PreRunHook.EffectiveKind() == "larkx_assistant" {
+				directives = append(directives, messageFollowInstructions)
+			}
+			if run.Quiet && plan.EffectiveNotifyPolicy() == "actionable" {
+				directives = append(directives, "This automation runs in actionable-only mode and stays quiet in the background unless promoted. When you find actionable items or outputs that deserve the user's attention, run `lever run notify` (bare command to surface this session, or with `--title`/`--body` for an immediate alert; creating a work item also promotes it automatically). If nothing needs the user's attention, finish without a public alert. Follow-up list, wait and resolve do not promote a quiet run.")
+			}
 		}
 	}
 	if len(directives) > 0 {
@@ -814,7 +830,15 @@ func (e *execution) execute() error {
 		}
 	}
 	profile := e.profile
-	var browserHint string
+	var servers []model.MCPServer
+	var cuaHint, browserHint string
+	if !e.run.DisableWriteTools && provider.ConfiguredCapabilities(e.provider).MCP {
+		rows, err := e.app.MCPServers(e.ctx)
+		if err != nil {
+			return err
+		}
+		servers, cuaHint = e.prepareCuaCLI(rows, &profile, assets)
+	}
 	if !e.run.DisableWriteTools && e.run.Selection.Permission != "read_only" {
 		path, hint, err := e.app.browserSkill(e.ctx, e.session, profile)
 		if err != nil {
@@ -873,8 +897,10 @@ func (e *execution) execute() error {
 		e.mu.Lock()
 		run := e.run
 		input := e.providerInput(run)
-		if browserHint != "" {
-			input.TaskPrompt = strings.TrimSpace(input.TaskPrompt + "\n" + browserHint)
+		for _, hint := range []string{browserHint, cuaHint} {
+			if hint != "" {
+				input.TaskPrompt = strings.TrimSpace(input.TaskPrompt + "\n" + hint)
+			}
 		}
 		e.mu.Unlock()
 		if len(input.Attachments) > 0 {
@@ -894,8 +920,12 @@ func (e *execution) execute() error {
 		input.MCPToken = sessionMCPToken
 		input.StableMCPToken = true
 		input.ContextToken = e.contextToken
-		if err == nil && !run.DisableWriteTools && provider.ConfiguredCapabilities(e.provider).MCP {
-			input.MCPServers, err = e.app.resolveAgentGatewayMCPServers(e.ctx, e.profile.MCPServers, e.app.URL, sessionMCPToken)
+		if err == nil && !run.DisableWriteTools {
+			var deferredIDs []string
+			input.MCPServers, deferredIDs = e.app.gatewayMCPServers(servers, e.profile.MCPServers, e.provider, workspace.CWD(e.session.Scope), e.app.URL, sessionMCPToken)
+			e.mu.Lock()
+			e.deferredMCPServers = deferredIDs
+			e.mu.Unlock()
 		}
 		input.DelegationEnabled = e.canDelegate()
 		input.DelegationAllowWait = e.allowsDelegationWait()

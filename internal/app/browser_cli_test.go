@@ -2,10 +2,12 @@ package app
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"lever/internal/model"
 )
@@ -121,9 +123,36 @@ func TestBrowserCLIConversationIsolation(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		guide := func(id string) string { return browserGuide(mode, id, cmd) }
+		guide := func(id string) string { return browserGuide(mode, id, cmd, false) }
 		if guide("a") == guide("b") || guide("a") != guide("a") {
 			t.Fatalf("unstable or shared %s browser", mode)
+		}
+	}
+}
+
+func TestPlaywrightTabGuide(t *testing.T) {
+	cmd := []string{"npx", "-y", "@playwright/cli"}
+	prefix := strings.Join(cmd, " ") + " -s=" + browserSessionName("chat")
+	for _, tc := range []struct {
+		mode      string
+		automatic bool
+		start     string
+	}{
+		{"extension", true, "lever browser attach"},
+		{"extension", false, prefix + " attach --extension=chrome"},
+		{"standalone", false, prefix + " open --headed --persistent"},
+	} {
+		guide := browserGuide(tc.mode, "chat", cmd, tc.automatic)
+		for _, want := range []string{
+			tc.start, prefix + " goto <url>", prefix + " snapshot", "tab-new <url>",
+			"Never navigate to about:blank", "live profile", "unused blank tabs", "last tab",
+		} {
+			if !strings.Contains(guide, want) {
+				t.Errorf("%s missing %q in %s", tc.start, want, guide)
+			}
+		}
+		if tc.automatic && strings.Contains(guide, "--extension") {
+			t.Error("automatic connection suggests manual attach")
 		}
 	}
 }
@@ -139,6 +168,9 @@ func TestBrowserAutomaticConnection(t *testing.T) {
 	t.Cleanup(func() { a.Shutdown() })
 	ctx := t.Context()
 	owner, sess := seedWatchExecution(t, a, "browser", "bound", "", false)
+	t.Setenv("PLAYWRIGHT_MCP_INIT_PAGE", "")
+	t.Setenv("PLAYWRIGHT_MCP_RESUME_SESSION", "")
+	t.Setenv("PLAYWRIGHT_MCP_CONFIG", "")
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	bin := filepath.Join(home, ".local", "bin")
@@ -148,6 +180,7 @@ func TestBrowserAutomaticConnection(t *testing.T) {
 	script := `#!/bin/sh
 if [ "$*" = "--help attach" ]; then echo --extension; exit 0; fi
 test "$*" = "-s=` + browserSessionName(sess.ID) + ` attach --extension=chrome" || exit 2
+test -s "$PLAYWRIGHT_MCP_INIT_PAGE" && test -f "$LEVER_BROWSER_TURN" || exit 4
 echo "$PLAYWRIGHT_MCP_EXTENSION_TOKEN" >&2
 test "$PLAYWRIGHT_MCP_EXTENSION_TOKEN" = "private-token" || exit 3
 `
@@ -194,4 +227,36 @@ test "$PLAYWRIGHT_MCP_EXTENSION_TOKEN" = "private-token" || exit 3
 		t.Fatal(err)
 	}
 	attach("Bearer bound", false)
+	dir := filepath.Join(a.Store.Dir, "sessions", sess.ID, "browser")
+	markers := func() int {
+		paths, err := filepath.Glob(filepath.Join(dir, ".attach-*"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(paths)
+	}
+	if markers() == 0 {
+		t.Fatal("startup page released before the execution ended")
+	}
+	owner.cancel()
+	waitUntil(t, time.Second, func() bool { return markers() == 0 }, "release startup pages")
+	for _, key := range []string{"PLAYWRIGHT_MCP_INIT_PAGE", "PLAYWRIGHT_MCP_RESUME_SESSION", "PLAYWRIGHT_MCP_CONFIG"} {
+		t.Run(key, func(t *testing.T) {
+			t.Setenv(key, "1")
+			if env := a.browserStartupTabEnv(ctx, dir); env != nil {
+				t.Fatalf("overrode %s: %v", key, env)
+			}
+		})
+	}
+}
+
+func TestBrowserStartupTab(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("Node.js unavailable")
+	}
+	cmd := exec.CommandContext(t.Context(), node, "--test", "browser_startup_tab.test.cjs")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("startup page lifecycle: %v\n%s", err, out)
+	}
 }

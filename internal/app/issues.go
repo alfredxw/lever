@@ -51,6 +51,7 @@ non_auto_exec AS (
           AND sr.status NOT IN ('queued','steering','steered','cancelled')
           AND NOT COALESCE(json_extract(sr.data,'$.superseded'),0)
       )) ELSE 0 END,
+      ` + resultReadSQL("r.data") + `
       'sessionRead', ` + sessionReadSQL + `,
       'sessionCleared', ` + sessionClearedSQL + `,
       'done', json(CASE WHEN i2.status='done' THEN 'true' ELSE 'false' END)
@@ -80,6 +81,7 @@ auto_exec AS (
     'activityAt', COALESCE(NULLIF(json_extract(COALESCE(lr.data, r.data),'$.finishedAt'),''),NULLIF(json_extract(COALESCE(lr.data, r.data),'$.startedAt'),''),ar.created_at),
     'notificationState',` + automationNotificationStateSQL("lr") + `,
     'replyCount',` + automationReplyCount + `,
+    ` + resultReadSQL("lr.data") + `
     'sessionRead',` + sessionReadSQL + `,
     'sessionCleared',` + sessionClearedSQL + `,
     'done', json(CASE ar.done WHEN 1 THEN 'true' ELSE 'false' END)
@@ -1021,6 +1023,16 @@ func (a *App) UpdateIssue(ctx context.Context, id string, patch model.IssueUpdat
 			return err
 		}
 
+		if patch.ResultSequence > 0 && ((patch.Done != nil && *patch.Done) || (patch.Archived != nil && *patch.Archived) ||
+			(patch.Status != nil && *patch.Status == model.IssueStatusDone) || patch.Action == "accept") {
+			if current.Execution == nil || current.Execution.ResultSequence != patch.ResultSequence {
+				return conflict("Result changed. Refresh to view the latest result.")
+			}
+			if err := readRunTx(ctx, tx, current.Execution.RunID); err != nil {
+				return err
+			}
+		}
+
 		// Workflow actions first so they can compose cleanly with optional field edits.
 		if patch.Action == "withdraw" {
 			var res sql.Result
@@ -1426,7 +1438,7 @@ func (a *App) BatchUpdateIssues(ctx context.Context, input model.IssueBatchUpdat
 		var err error
 		switch input.Action {
 		case "accept":
-			_, err = a.UpdateIssue(ctx, id, model.IssueUpdate{Action: "accept"})
+			_, err = a.UpdateIssue(ctx, id, model.IssueUpdate{Action: "accept", ResultSequence: input.ResultSequences[id]})
 		case "unaccept":
 			_, err = a.UpdateIssue(ctx, id, model.IssueUpdate{Action: "unaccept"})
 		case "withdraw":
@@ -1439,10 +1451,10 @@ func (a *App) BatchUpdateIssues(ctx context.Context, input model.IssueBatchUpdat
 			_, err = a.UpdateIssue(ctx, id, model.IssueUpdate{Status: &st, Archived: &ar})
 		case "done":
 			d := true
-			_, err = a.UpdateIssue(ctx, id, model.IssueUpdate{Done: &d})
+			_, err = a.UpdateIssue(ctx, id, model.IssueUpdate{Done: &d, ResultSequence: input.ResultSequences[id]})
 		case "reopen", "unarchive":
 			ar := false
-			_, err = a.UpdateIssue(ctx, id, model.IssueUpdate{Archived: &ar})
+			_, err = a.UpdateIssue(ctx, id, model.IssueUpdate{Archived: &ar, ResultSequence: input.ResultSequences[id]})
 		case "archive":
 			ar := true
 			_, err = a.UpdateIssue(ctx, id, model.IssueUpdate{Archived: &ar})

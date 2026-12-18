@@ -137,6 +137,9 @@ func (a *App) MCP(w http.ResponseWriter, r *http.Request) {
 	// stay intact and resident runtimes never observe drifted tool lists.
 	// Only delegation tools stay on built-in MCP; browser/computer control runs
 	// through managed MCP servers and other Agent capabilities use `lever` CLI.
+	if owner.managedSubagent != nil {
+		a.addSubagentTool(server, owner)
+	}
 	if owner.canDelegate() {
 		a.addDelegationTools(server, owner)
 	}
@@ -157,4 +160,20 @@ func (a *App) MCPServerGateway(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.mcpGateway.serveHTTP(w, r, owner, r.PathValue("id"))
+}
+
+// MCPHubGateway serves the stateless progressive-disclosure MCP hub (/mcp/hub)
+// exposing search_tools, call_readonly_tool, and call_tool across the execution's
+// deferred managed MCP servers.
+func (a *App) MCPHubGateway(w http.ResponseWriter, r *http.Request) {
+	owner := a.executionWithToken(r.Header.Get("Authorization"), true)
+	if owner == nil || !provider.ConfiguredCapabilities(owner.provider).MCP {
+		http.Error(w, "Invalid or expired execution capability", http.StatusUnauthorized)
+		return
+	}
+	if a.mcpGateway == nil {
+		http.Error(w, "MCP gateway unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	a.mcpGateway.serveHubHTTP(w, r, owner)
 }

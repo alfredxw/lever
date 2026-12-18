@@ -516,6 +516,16 @@ func (a *App) saveAgentLocked(ctx context.Context, agent model.Agent, afterSave 
 	}
 	p.Provider = strings.TrimSpace(p.Provider)
 	p.Model = strings.TrimSpace(p.Model)
+	if sub := p.SubagentModel; sub != nil {
+		sub = &model.SubagentModel{Provider: strings.TrimSpace(sub.Provider), Model: strings.TrimSpace(sub.Model)}
+		p.SubagentModel = sub
+		if sub.Provider == "" || sub.Model == "" {
+			return agent, invalid("Choose a connection and model for subagents")
+		}
+		if err := validateSelection(&model.Selection{Model: sub.Model}); err != nil {
+			return agent, err
+		}
+	}
 	p.Effort = strings.TrimSpace(p.Effort)
 	p.Speed = strings.TrimSpace(p.Speed)
 	if _, ok := model.NormalizeSpeed(p.Speed); !ok {
@@ -618,6 +628,7 @@ func (a *App) saveAgentLocked(ctx context.Context, agent model.Agent, afterSave 
 	var profileChanged bool
 	var visibilityChanged bool
 	err = a.Store.Write(ctx, func(tx *sql.Tx) error {
+		var oldSubagent *model.SubagentModel
 		checkAvatarImage := agent.Avatar != nil && agent.Avatar.Kind == "image"
 		if !creating {
 			old, err := store.Get[model.Agent](ctx, tx, "SELECT data FROM agents WHERE id=?", agent.ID)
@@ -627,6 +638,7 @@ func (a *App) saveAgentLocked(ctx context.Context, agent model.Agent, afterSave 
 			if agent.UpdatedAt != old.UpdatedAt {
 				return conflict("Profile changed elsewhere. Reload before saving.")
 			}
+			oldSubagent = old.Profile.SubagentModel
 			profileChanged = store.JSON(old.Profile) != store.JSON(agent.Profile) || old.Archived != agent.Archived
 			visibilityChanged = old.Archived != agent.Archived || old.LocalOnly != agent.LocalOnly
 			if !available && old.Profile.Provider != p.Provider {
@@ -653,6 +665,11 @@ func (a *App) saveAgentLocked(ctx context.Context, agent model.Agent, afterSave 
 				if _, err := tx.ExecContext(ctx, "UPDATE automation_event_deliveries SET error='' WHERE agent_id=? AND error<>''", agent.ID); err != nil {
 					return err
 				}
+			}
+		}
+		if sub := p.SubagentModel; sub != nil && (oldSubagent == nil || *oldSubagent != *sub) {
+			if _, err := configuredProvider(ctx, tx, sub.Provider); err != nil {
+				return err
 			}
 		}
 		if checkAvatarImage && !a.hasAvatarImage(agent.Avatar.Value) {
@@ -813,26 +830,12 @@ func (a *App) MarkSessionsRead(ctx context.Context, items []model.ReadMark) erro
 		return invalid("Too many read cursors in one request")
 	}
 	return a.Store.Write(ctx, func(tx *sql.Tx) error {
+		keep, err := keepReadReportsTx(ctx, tx)
+		if err != nil {
+			return err
+		}
 		for _, item := range items {
-			if item.SessionID == "" || item.Sequence <= 0 {
-				continue
-			}
-			event := model.Event{Type: "conversation-read", SessionID: item.SessionID}
-			err := tx.QueryRow(`UPDATE sessions
-SET activity=json_set(activity,'$.readSequence',min(?1,COALESCE(json_extract(activity,'$.unreadSequence'),0)))
-WHERE id=?2 AND activity IS NOT NULL
-  AND COALESCE(json_extract(activity,'$.readSequence'),0) < min(?1,COALESCE(json_extract(activity,'$.unreadSequence'),0))
-RETURNING chat_id,json_extract(activity,'$.readSequence')`, item.Sequence, item.SessionID).Scan(&event.ChatID, &event.ReadSequence)
-			if errors.Is(err, sql.ErrNoRows) {
-				continue
-			}
-			if err != nil {
-				return err
-			}
-			if err = store.Event(tx, event); err != nil {
-				return err
-			}
-			if err = emitSessionLinkedWorkEventsTx(ctx, tx, item.SessionID, false); err != nil {
+			if err := markReadTx(ctx, tx, item.SessionID, model.ReadRange{Through: item.Sequence}, keep); err != nil {
 				return err
 			}
 		}
@@ -1047,6 +1050,7 @@ type sendOrigin struct {
 	delegationQuiet        bool
 	delegationQuietFailure bool
 	localDelegation        bool
+	subagent               bool
 	delegationWake         *delegationReceiptWake
 	task                   *model.TaskDispatch
 	taskRecord             model.TaskRecord
@@ -1076,7 +1080,7 @@ func (o sendOrigin) isZero() bool {
 		o.delegationSessionTitle == "" &&
 		!o.delegationQuiet &&
 		!o.delegationQuietFailure &&
-		!o.localDelegation &&
+		!o.localDelegation && !o.subagent &&
 		o.delegationWake == nil &&
 		o.task == nil &&
 		o.taskRecord == "" &&
@@ -1497,6 +1501,7 @@ LEFT JOIN channel_deliveries d ON d.run_id=r.id AND d.part='answer' WHERE r.comm
 			kind := input.Operation
 			session = model.Session{ID: ID(), ChatID: chat.ID, AgentID: agent.ID, Kind: kind, ParentRunID: origin.parentRunID, ProjectID: agent.Profile.ProjectID, Scope: agent.Profile.Scope, Selection: profileRuntimeSelection(agent.Profile), CreatedAt: now()}
 			if origin.parentRunID != "" && origin.remoteDelegation == nil {
+				session.Subagent = origin.subagent
 				session.DelegationDepth = max(origin.delegationDepth, 1)
 				session.DelegationMaxDepth = min(origin.delegationMaxDepth, model.MaxDelegationHops)
 				session.DelegationChain = slices.Clone(origin.delegationChain)
@@ -2062,6 +2067,11 @@ WHERE id=? AND state='queued' AND error=''`, run.ID, time.Now().UnixMilli(), que
 		if _, err = tx.Exec("UPDATE chats SET data=json_set(data,'$.title',?,'$.updatedAt',?) WHERE id=?", chat.Title, chat.UpdatedAt, chat.ID); err != nil {
 			return err
 		}
+		if receipt := input.ReadResult; receipt != nil {
+			if err := readReplyResultTx(ctx, tx, run.SessionID, *receipt); err != nil {
+				return err
+			}
+		}
 		if origin.notificationAct != nil {
 			if err := origin.notificationAct.apply(ctx, tx, run); err != nil {
 				return err
@@ -2158,6 +2168,10 @@ func (a *App) launchLocked(run model.Run, session model.Session, profile model.P
 func (a *App) newExecution(run model.Run, session model.Session, profile model.Profile, profileUpdatedAt string, config model.Provider, recovery *provider.Recovery) *execution {
 	runCtx, cancel := context.WithCancel(a.ctx)
 	runtimeCtx, interrupt := context.WithCancelCause(runCtx)
+	if session.Subagent {
+		profile.SubagentModel = nil
+		profile.DisableNativeMemory = true
+	}
 	defaults, _ := delegationSettings(a.ctx, a.Store.DB)
 	maxDepth := profile.EffectiveMaxDelegationDepth(defaults)
 	if session.ParentRunID != "" || session.DelegatedFrom != nil {
@@ -2166,6 +2180,7 @@ func (a *App) newExecution(run model.Run, session model.Session, profile model.P
 	guardCfg, _ := guardrailSettings(a.ctx, a.Store.ReadDB())
 	unattended := run.AutomationID != "" || session.ParentRunID != "" || run.LocalDelegation || session.Channel != nil || run.Channel != nil || run.ChannelPrompt != ""
 	execution := &execution{app: a, ctx: runCtx, cancel: cancel, runtimeCtx: runtimeCtx, interrupt: interrupt, run: run, session: session, profile: profile, profileUpdatedAt: profileUpdatedAt, delegationPolicy: profile.EffectiveDelegationPolicy(defaults), delegationMaxDepth: maxDepth, delegationWaitMode: profile.EffectiveDelegationWaitMode(defaults), provider: config, recovery: recovery, requests: map[string]chan model.Answer{}, token: ID() + ID(), contextToken: ID() + ID(), done: make(chan struct{}), persisted: make(chan struct{}), steers: make(chan struct{}, 1), unattended: unattended, guardrail: newRunGuardrail(guardCfg.Enabled, currentGuardrailConfig(), time.Now())}
+	a.configureSubagentsLocked(execution)
 	return execution
 }
 
@@ -2482,7 +2497,7 @@ func (a *App) answer(ctx context.Context, id string, answer model.Answer, origin
 	}
 	if request.Kind == "question" && answer.Allow {
 		for _, q := range request.Questions {
-			if q.IsRequired() && len(answer.Answers[q.ID]) == 0 {
+			if q.IsRequired() && len(answer.Answers[q.ID]) == 0 && len(answer.AttachmentIDs[q.ID]) == 0 {
 				return invalid("Answer every question")
 			}
 		}
@@ -2505,7 +2520,17 @@ func (a *App) answer(ctx context.Context, id string, answer model.Answer, origin
 		request.AnsweredByUserID = origin.intent.ActorUserID
 	}
 	if err = a.Store.Write(ctx, func(tx *sql.Tx) error {
+		if len(answer.AttachmentIDs) > 0 {
+			var err error
+			answer, err = a.questionFileAnswer(ctx, tx, request, answer)
+			if err != nil {
+				return err
+			}
+		}
 		if err := store.SaveRequest(tx, request); err != nil {
+			return err
+		}
+		if err := readRequestTx(ctx, tx, request); err != nil {
 			return err
 		}
 		if origin != nil {

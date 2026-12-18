@@ -19,7 +19,7 @@ import (
 func runTopic(args []string, dataDir string, in io.Reader, out, errOut io.Writer) error {
 	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
 		fmt.Fprintln(out, "Usage: lever topic list [--chat <id>] [--limit <n>] [flags]")
-		fmt.Fprintln(out, "       lever topic create --title <title> [--brief <markdown|->] [--request-key <key>] [--carry-context] [--working-copy <id>] [--chat <id>] [flags]")
+		fmt.Fprintln(out, "       lever topic create --title <title> [--brief <markdown|->] [--request-key <key>] [--carry-context] [--run] [--working-copy <id>] [--chat <id>] [flags]")
 		fmt.Fprintln(out, "       lever topic create --json <object-or-array|-> [--chat <id>] [flags]")
 		return nil
 	}
@@ -60,12 +60,13 @@ func runTopic(args []string, dataDir string, in io.Reader, out, errOut io.Writer
 		flags.SetOutput(errOut)
 		flags.StringVar(&dataDir, "data-dir", dataDir, "Lever data directory (or LEVER_DATA_DIR)")
 		var chatID, title, brief, requestKey, workingCopyID, jsonRaw string
-		var carryContext bool
+		var carryContext, autoRun bool
 		flags.StringVar(&chatID, "chat", "", "Chat ID (required outside an active Lever execution; forbidden inside one)")
 		flags.StringVar(&title, "title", "", "Single-line topic title up to 120 characters (required without --json)")
 		flags.StringVar(&brief, "brief", "", "Opening markdown brief for the user to align on (or '-' / piped stdin)")
 		flags.StringVar(&requestKey, "request-key", "", "Stable idempotency key; required inside an active Lever execution")
 		flags.BoolVar(&carryContext, "carry-context", false, "Also hand off prior conversation history on the topic's first reply")
+		flags.BoolVar(&autoRun, "run", false, "Immediately execute the topic brief in the background (up to 3 concurrent per chat)")
 		flags.StringVar(&workingCopyID, "working-copy", "", "Optional working copy ID")
 		flags.StringVar(&jsonRaw, "json", "", "Topic JSON object or array of objects, or '-' to read stdin")
 		if err := parseFlags(flags, args[1:]); err != nil {
@@ -76,8 +77,8 @@ func runTopic(args []string, dataDir string, in io.Reader, out, errOut io.Writer
 		}
 		chatID = strings.TrimSpace(chatID)
 		if strings.TrimSpace(jsonRaw) != "" {
-			if title != "" || brief != "" || requestKey != "" || workingCopyID != "" || carryContext {
-				return errors.New("--json cannot be combined with --title, --brief, --request-key, --carry-context, or --working-copy")
+			if title != "" || brief != "" || requestKey != "" || workingCopyID != "" || carryContext || autoRun {
+				return errors.New("--json cannot be combined with --title, --brief, --request-key, --carry-context, --run, or --working-copy")
 			}
 			rawText, err := readTextArg(jsonRaw, in, 512<<10)
 			if err != nil {
@@ -131,6 +132,7 @@ func runTopic(args []string, dataDir string, in io.Reader, out, errOut io.Writer
 			Brief:         briefText,
 			RequestKey:    requestKey,
 			CarryContext:  carryContext,
+			AutoRun:       autoRun,
 			WorkingCopyID: strings.TrimSpace(workingCopyID),
 		}
 		return request(dataDir, http.MethodPost, "/topics", token, item, out)

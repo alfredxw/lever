@@ -532,15 +532,20 @@ const (
 )
 
 type RunNotifyInput struct {
-	Title   string                     `json:"title,omitempty"`
-	Body    string                     `json:"body,omitempty"`
-	Key     string                     `json:"key,omitempty"`
-	Error   bool                       `json:"error,omitempty"`
-	Inline  bool                       `json:"inline,omitempty"`
-	Badge   string                     `json:"badge,omitempty"`
-	Meta    []string                   `json:"meta,omitempty"`
-	Payload *model.NotificationPayload `json:"payload,omitempty"`
-	Actions []model.NotificationAction `json:"actions,omitempty"`
+	Follow   string                     `json:"follow,omitempty"`
+	Revision string                     `json:"revision,omitempty"`
+	Evidence string                     `json:"evidence,omitempty"`
+	Resource string                     `json:"resource,omitempty"`
+	CheckAt  int64                      `json:"checkAt,omitempty"`
+	Title    string                     `json:"title,omitempty"`
+	Body     string                     `json:"body,omitempty"`
+	Key      string                     `json:"key,omitempty"`
+	Error    bool                       `json:"error,omitempty"`
+	Inline   bool                       `json:"inline,omitempty"`
+	Badge    string                     `json:"badge,omitempty"`
+	Meta     []string                   `json:"meta,omitempty"`
+	Payload  *model.NotificationPayload `json:"payload,omitempty"`
+	Actions  []model.NotificationAction `json:"actions,omitempty"`
 }
 
 func normalizeNotificationMeta(raw []string) ([]string, error) {
@@ -651,9 +656,10 @@ func normalizeNotificationActions(raw []model.NotificationAction) ([]model.Notif
 }
 
 type RunNotifyResult struct {
-	Notified     bool `json:"notified"`
-	Promoted     bool `json:"promoted,omitempty"`
-	Deduplicated bool `json:"deduplicated,omitempty"`
+	FollowUps    []model.AutomationFollowUp `json:"followUps,omitempty"`
+	Notified     bool                       `json:"notified"`
+	Promoted     bool                       `json:"promoted,omitempty"`
+	Deduplicated bool                       `json:"deduplicated,omitempty"`
 }
 
 type RunSilenceResult struct {
@@ -709,6 +715,13 @@ func (a *App) RunNotifyCLI(ctx context.Context, authHeader string, input RunNoti
 	if owner.finished || owner.ctx.Err() != nil {
 		owner.mu.Unlock()
 		return RunNotifyResult{}, conflict("Run is no longer active")
+	}
+	if input.Follow != "" {
+		defer owner.mu.Unlock()
+		input.Key = key
+		input.Title = title
+		input.Body = body
+		return a.followNotification(ctx, owner, input, model.ScriptNotification{ID: ID(), Title: title, Body: body, Badge: badge, Meta: meta, Payload: payload, Actions: actions, Inline: input.Inline, Severity: "info", CreatedAt: now()})
 	}
 	owner.notifyCalled = true
 	owner.silenceRequested = false
@@ -793,6 +806,13 @@ func (a *App) RunNotifyCLI(ctx context.Context, authHeader string, input RunNoti
 	next.CustomNotified = true
 	next.Notifications = append(append([]model.ScriptNotification(nil), owner.run.Notifications...), notice)
 	if len(next.Notifications) > maxRunNotifications {
+		var tracked bool
+		err = a.Store.ReadDB().QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM automation_followups WHERE run_id=? AND data->>'$.noticeId'=?)", next.ID, next.Notifications[0].ID).Scan(&tracked)
+		if err != nil || tracked {
+			owner.mu.Unlock()
+			rollbackDedupe()
+			return RunNotifyResult{}, conflict("Notification limit reached")
+		}
 		next.Notifications = next.Notifications[len(next.Notifications)-maxRunNotifications:]
 	}
 	err = a.Store.Write(ctx, func(tx *sql.Tx) error {
