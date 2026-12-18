@@ -28,6 +28,7 @@ MAX_CONTEXT_WINDOW = 50
 WATCHED_THREAD_TTL_SECONDS = 14 * 24 * 3600
 PRUNE_INTERVAL_SECONDS = 3600
 BACKFILL_WINDOW_SECONDS = 72 * 3600
+BACKFILL_MIN_INTERVAL_SECONDS = 120
 BACKFILL_MAX_CHATS = 40
 BACKFILL_MAX_THREADS = 20
 BACKFILL_MAX_POSITIONS = 30
@@ -461,6 +462,42 @@ def _thread_key_for(chat_id, chat_type, thread_id):
     return f"chat:{chat_id}"
 
 
+def _message_position(raw, thread_id):
+    if thread_id:
+        val = raw.get("threadPosition")
+        if val is None or val == "":
+            return -1
+        try:
+            return int(val)
+        except (TypeError, ValueError):
+            return -1
+    try:
+        return int(raw.get("position") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _is_missing_thread_error(err):
+    resp = getattr(err, "response", None)
+    status = getattr(resp, "status_code", 0)
+    if status in (404, 410):
+        return True
+    chunks = [str(err)]
+    if resp is not None:
+        content = getattr(resp, "content", None)
+        if isinstance(content, (bytes, bytearray)) and content:
+            chunks.append(content.decode("utf-8", errors="ignore"))
+        else:
+            text = getattr(resp, "text", None)
+            if isinstance(text, str) and text:
+                chunks.append(text)
+    combined = " ".join(chunks).lower()
+    return any(
+        marker in combined
+        for marker in ("failed to find thread", "get empty thread", "thread not found", "thread_not_found")
+    )
+
+
 def _build_app_link(domain, chat_info, raw):
     if not domain:
         return ""
@@ -555,6 +592,7 @@ class MessageArchive:
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA busy_timeout=3000")
         conn.executescript(SCHEMA_SQL)
+        self._migrate_watched_threads_locked(conn)
         conn.commit()
         try:
             os.chmod(self.db_path, 0o600)
@@ -562,6 +600,36 @@ class MessageArchive:
             pass
         self._conn = conn
         return conn
+
+    def _migrate_watched_threads_locked(self, conn):
+        if conn.execute("SELECT 1 FROM meta WHERE key='watched_threads_migrated_v1'").fetchone():
+            return
+        # Older versions misclassified DM and normal-group quote-replies as threads.
+        # Drop DM watches and normal-group watches that never recorded a positive threadPosition.
+        conn.execute(
+            """DELETE FROM watched_threads
+               WHERE EXISTS (
+                   SELECT 1 FROM threads t
+                   WHERE t.chat_id = watched_threads.chat_id
+                     AND t.thread_id = watched_threads.thread_id
+                     AND t.chat_type = 'dm'
+               )"""
+        )
+        conn.execute(
+            """DELETE FROM watched_threads
+               WHERE EXISTS (
+                   SELECT 1 FROM threads t
+                   WHERE t.chat_id = watched_threads.chat_id
+                     AND t.thread_id = watched_threads.thread_id
+                     AND t.chat_type = 'group'
+               )
+               AND COALESCE((
+                   SELECT MAX(m.position) FROM messages m
+                   WHERE m.chat_id = watched_threads.chat_id
+                     AND m.thread_id = watched_threads.thread_id
+               ), 0) <= 0"""
+        )
+        conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('watched_threads_migrated_v1', '1')")
 
     def close(self):
         self._closed = True
@@ -695,7 +763,7 @@ class MessageArchive:
                 elif kind == "backfill":
                     with self._config_lock:
                         self._backfill_scheduled = False
-                    self.run_backfill()
+                    self.run_backfill(min_interval=BACKFILL_MIN_INTERVAL_SECONDS)
             except Exception:
                 pass
             finally:
@@ -803,14 +871,20 @@ class MessageArchive:
             for mid, item in self._pull_messages_by_ids(list(dict.fromkeys(refs))).items():
                 if _visible_message(item, chat_id):
                     collected[mid] = item
-        pos = int(raw.get("threadPosition" if thread_id else "position") or 0)
-        positions = list(range(max(0, pos - limit), pos))
+        pos = _message_position(raw, thread_id)
+        positions = list(range(max(0, pos - limit), pos)) if pos > 0 else []
         if positions:
             try:
                 if thread_id:
                     resp = self.client.api(
                         "thread.PullThreadMessagesByPositionsRequest",
-                        {"threadId": thread_id, "channelId": chat_id, "positions": positions, "onlyVisibleMessages": True},
+                        {
+                            "threadId": thread_id,
+                            "channelId": chat_id,
+                            "positions": positions,
+                            "onlyVisibleMessages": True,
+                            "direction": 1,
+                        },
                     )
                 else:
                     resp = self.client.api(
@@ -860,6 +934,8 @@ class MessageArchive:
             return self.decoders.message_dict(raw)
 
     def _resolve_thread_id(self, raw, raw_kind, chat_info, msg_id):
+        if raw_kind == 1:
+            return ""
         mode = raw.get("threadMessageType", 0)
         if mode in (2, "THREAD_REPLY_MESSAGE"):
             return _norm_id(raw.get("threadId"))
@@ -902,12 +978,19 @@ class MessageArchive:
             is_at_all = True
 
         # Fast-path skip checks before resolving chat info or calling APIs.
+        # Note: in normal groups and DMs, quote-replies carry threadId=<quoted_msg_id> with
+        # threadMessageType=0 even though no server thread exists. Only use that candidate to
+        # probe watched_threads for topic-group replies; never fall back to it as thread_id.
         mode = raw.get("threadMessageType", 0)
         raw_thread_id = _norm_id(raw.get("threadId"))
-        tentative_thread = (
-            raw_thread_id
-            if (mode in (1, 2, "THREAD_ROOT_MESSAGE", "THREAD_REPLY_MESSAGE") or raw_kind == 3 or (raw_thread_id and raw_thread_id != msg_id))
-            else ""
+        explicit_thread = ""
+        if raw_kind != 1:
+            if mode in (2, "THREAD_REPLY_MESSAGE"):
+                explicit_thread = raw_thread_id
+            elif mode in (1, "THREAD_ROOT_MESSAGE") or raw_kind == 3:
+                explicit_thread = raw_thread_id or msg_id
+        probe_thread = explicit_thread or (
+            raw_thread_id if (raw_kind == 2 and raw_thread_id and raw_thread_id != msg_id) else ""
         )
 
         with self._db_lock:
@@ -917,10 +1000,10 @@ class MessageArchive:
             if conn.execute("SELECT 1 FROM messages WHERE msg_id=? AND is_context_only=0", (msg_id,)).fetchone():
                 return False
             is_watched_thread = False
-            if tentative_thread:
+            if probe_thread:
                 row = conn.execute(
                     "SELECT 1 FROM watched_threads WHERE chat_id=? AND thread_id=? AND expires_at>?",
-                    (chat_id, tentative_thread, now),
+                    (chat_id, probe_thread, now),
                 ).fetchone()
                 is_watched_thread = row is not None
             after_key = f"chat_after:{chat_id}"
@@ -941,7 +1024,7 @@ class MessageArchive:
         if chat_id in cfg.watched_chats:
             triggers.append("watched_chat")
 
-        is_trailing_context = not triggers and not tentative_thread and after_remaining > 0
+        is_trailing_context = not triggers and not explicit_thread and after_remaining > 0
         if not triggers and not is_trailing_context:
             return False
 
@@ -953,11 +1036,14 @@ class MessageArchive:
         thread_chat = bool(chat_info and callable(getattr(self.decoders, "is_thread_chat", None)) and self.decoders.is_thread_chat(chat_info))
         chat_type = _chat_type_label(raw_kind, thread_chat=thread_chat)
         thread_id = self._resolve_thread_id(raw, raw_kind, chat_info, msg_id)
-        if not thread_id and tentative_thread:
-            thread_id = tentative_thread
+
+        if not thread_id and "watched_thread" in triggers:
+            triggers = [t for t in triggers if t != "watched_thread"]
+        if thread_id:
+            is_trailing_context = False
 
         # Re-check watched_thread if topic-group thread_id was resolved from chat_info.
-        if thread_id and thread_id != tentative_thread and "watched_thread" not in triggers:
+        if thread_id and thread_id != probe_thread and "watched_thread" not in triggers:
             with self._db_lock:
                 conn = self._ensure_db_locked()
                 row = conn.execute(
@@ -978,7 +1064,7 @@ class MessageArchive:
         parent_id = _norm_id(raw.get("parentId") or raw.get("rootId"))
         if parent_id == msg_id:
             parent_id = ""
-        position = int(raw.get("threadPosition" if thread_id else "position") or 0)
+        position = _message_position(raw, thread_id)
 
         context_rows = []
         if fetch_context and triggers and cfg.context_before > 0:
@@ -1001,7 +1087,7 @@ class MessageArchive:
                 ctx_parent = _norm_id(ctx_raw.get("parentId") or ctx_raw.get("rootId"))
                 if ctx_parent == ctx_id:
                     ctx_parent = ""
-                ctx_pos = int(ctx_raw.get("threadPosition" if thread_id else "position") or 0)
+                ctx_pos = _message_position(ctx_raw, thread_id)
                 context_rows.append((
                     ctx_id, chat_id, chat_name, chat_type, thread_key, thread_id, ctx_parent, ctx_pos,
                     ctx_sender, ctx_sender_name, int(ctx_bot), int(ctx_mine), int(ctx_at_me), int(ctx_at_all),
@@ -1239,7 +1325,33 @@ class MessageArchive:
         conn.execute("DELETE FROM watched_threads WHERE expires_at <= ?", (now,))
         conn.execute("DELETE FROM sent_messages WHERE created_at < ?", (now - SENT_ID_TTL_SECONDS,))
 
-    def run_backfill(self):
+    def _unwatch_threads(self, pairs):
+        if not pairs or self._closed:
+            return
+        with self._db_lock:
+            conn = self._ensure_db_locked()
+            conn.executemany(
+                "DELETE FROM watched_threads WHERE chat_id=? AND thread_id=?",
+                pairs,
+            )
+            conn.commit()
+
+    def _fetch_thread_metadata(self, thread_ids):
+        if not thread_ids:
+            return {}, None
+        try:
+            resp = self.client.api("thread.PullThreadsByIDsRequest", {"threadIds": list(thread_ids)})
+        except Exception as err:
+            return None, err
+        if not isinstance(resp, dict):
+            return None, None
+        if isinstance(resp.get("threads"), dict):
+            return resp["threads"], None
+        if resp == {}:
+            return {}, None
+        return None, None
+
+    def run_backfill(self, *, min_interval=0):
         """Best-effort bounded catch-up after websocket reconnect or sleep."""
         cfg = self.config
         if not cfg.enabled or self._closed:
@@ -1248,6 +1360,13 @@ class MessageArchive:
         since = now - min(BACKFILL_WINDOW_SECONDS, cfg.retention_days * 86400)
         with self._db_lock:
             conn = self._ensure_db_locked()
+            if min_interval > 0:
+                last_row = conn.execute("SELECT value FROM meta WHERE key='last_backfill_at'").fetchone()
+                last_run = int(last_row[0]) if last_row and str(last_row[0]).isdigit() else 0
+                if last_run > 0 and 0 <= now - last_run < min_interval:
+                    return 0
+            conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('last_backfill_at', ?)", (str(now),))
+            conn.commit()
             chat_rows = conn.execute(
                 """SELECT chat_id, MAX(position) FROM messages
                    WHERE thread_id='' AND position>0 AND created_at>=?
@@ -1255,7 +1374,7 @@ class MessageArchive:
                 (since, BACKFILL_MAX_CHATS),
             ).fetchall()
             thread_rows = conn.execute(
-                """SELECT w.chat_id, w.thread_id, COALESCE(MAX(m.position), 0)
+                """SELECT w.chat_id, w.thread_id, COALESCE(MAX(m.position), -1)
                    FROM watched_threads w
                    LEFT JOIN messages m ON m.chat_id=w.chat_id AND m.thread_id=w.thread_id
                    WHERE w.expires_at>?
@@ -1321,17 +1440,63 @@ class MessageArchive:
                 if self.ingest_message(raw, fetch_context=True):
                     ingested += 1
 
-        for cid, tid, max_pos in thread_rows:
-            if self._closed or cid in cfg.excluded_chats or not tid:
+        eligible_threads = [
+            (cid, tid, int(max_pos if max_pos is not None else -1))
+            for cid, tid, max_pos in thread_rows
+            if cid and tid and cid not in cfg.excluded_chats
+        ]
+        if not eligible_threads or self._closed:
+            return ingested
+
+        threads_meta, meta_err = self._fetch_thread_metadata([tid for _, tid, _ in eligible_threads])
+        if meta_err is not None and not isinstance(meta_err, ValueError):
+            return ingested
+
+        missing_threads = []
+        for cid, tid, max_pos in eligible_threads:
+            if self._closed:
+                break
+            start_pos = max(0, max_pos + 1)
+            end_pos = start_pos + BACKFILL_MAX_POSITIONS
+            if threads_meta is not None:
+                info = threads_meta.get(tid)
+                if not isinstance(info, dict) or info.get("isNoTraceRemoved"):
+                    missing_threads.append((cid, tid))
+                    continue
+                reply_count = info.get("replyCount")
+                if reply_count is not None:
+                    try:
+                        if int(reply_count) <= 0:
+                            continue
+                    except (TypeError, ValueError):
+                        pass
+                last_pos = info.get("lastMessagePosition")
+                if last_pos is not None:
+                    try:
+                        last_pos_int = int(last_pos)
+                    except (TypeError, ValueError):
+                        last_pos_int = None
+                    if last_pos_int is not None:
+                        if last_pos_int < start_pos:
+                            continue
+                        end_pos = min(last_pos_int + 1, end_pos)
+            positions = list(range(start_pos, end_pos))
+            if not positions:
                 continue
-            start_pos = int(max_pos or 0) + 1
-            positions = list(range(start_pos, start_pos + BACKFILL_MAX_POSITIONS))
             try:
                 resp = self.client.api(
                     "thread.PullThreadMessagesByPositionsRequest",
-                    {"threadId": tid, "channelId": cid, "positions": positions, "onlyVisibleMessages": True},
+                    {
+                        "threadId": tid,
+                        "channelId": cid,
+                        "positions": positions,
+                        "onlyVisibleMessages": True,
+                        "direction": 2,
+                    },
                 )
-            except Exception:
+            except Exception as err:
+                if _is_missing_thread_error(err):
+                    missing_threads.append((cid, tid))
                 continue
             items = sorted(
                 (m for m in (resp or {}).get("messages", {}).values() if isinstance(m, dict)),
@@ -1342,4 +1507,6 @@ class MessageArchive:
                     continue
                 if self.ingest_message(raw, fetch_context=False):
                     ingested += 1
+        if missing_threads:
+            self._unwatch_threads(missing_threads)
         return ingested

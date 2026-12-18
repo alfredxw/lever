@@ -20,6 +20,7 @@ SAFE_RETRY_METHODS = (
     "chatters.PullChattersByIdsRequest",
     "feed.PullFeedCardsRequest",
     "messages.PullMessagesByPositionsRequest",
+    "thread.PullThreadsByIDsRequest",
     "thread.PullThreadMessagesByPositionsRequest",
     "improto.PullPacketsBySidsRequest",
     "reactions.PutReactionRequest",
@@ -1616,7 +1617,8 @@ class Channel:
             try:
                 if thread:
                     result = self.client.api("thread.PullThreadMessagesByPositionsRequest",
-                                             {"threadId": thread, "channelId": chat, "positions": positions, "onlyVisibleMessages": True})
+                                             {"threadId": thread, "channelId": chat, "positions": positions,
+                                              "onlyVisibleMessages": True, "direction": 1})
                 else:
                     result = self.client.api("messages.PullMessagesByPositionsRequest", {"chatId": chat, "positions": positions})
             except Exception:

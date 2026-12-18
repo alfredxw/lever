@@ -227,6 +227,282 @@ class ArchiveTest(unittest.TestCase):
         # Re-running backfill is idempotent.
         self.assertEqual(self.archive.run_backfill(), 0)
 
+    def test_quote_replies_in_group_and_dm_are_not_watched_as_threads(self):
+        self.archive.configure({
+            "enabled": True,
+            "mentions": True,
+            "directMessages": True,
+            "myReplies": True,
+            "contextBefore": 2,
+            "contextAfter": 1,
+        })
+        api_calls = []
+
+        def api_side_effect(method, params):
+            api_calls.append((method, params))
+            return {"messages": {}}
+
+        self.client.api.side_effect = api_side_effect
+
+        # Normal group quote-reply carries threadId=<quoted_msg_id> with threadMessageType=0.
+        self.assertTrue(self.archive.ingest_message({
+            "id": "102", "chatId": "100", "fromId": "34", "kind": 2, "position": 92,
+            "rootId": "101", "parentId": "101", "threadId": "101", "threadMessageType": 0,
+            "isAtMe": True, "body": "引用回复一下", "createTime": self.now,
+        }))
+        # Trailing context quote-reply right after a trigger in a normal group should still be captured.
+        self.assertTrue(self.archive.ingest_message({
+            "id": "103", "chatId": "100", "fromId": "56", "kind": 2, "position": 93,
+            "rootId": "101", "parentId": "102", "threadId": "101", "threadMessageType": 0,
+            "body": "补充一条引用回复", "createTime": self.now + 5,
+        }))
+        # DM quote-reply also carries threadId=<quoted_msg_id>.
+        self.assertTrue(self.archive.ingest_message({
+            "id": "202", "chatId": "500", "fromId": "34", "kind": 1, "position": 15,
+            "rootId": "201", "parentId": "201", "threadId": "201", "threadMessageType": 0,
+            "body": "私聊引用", "createTime": self.now + 10,
+        }))
+
+        self.assertEqual(self._query("SELECT chat_id, thread_id FROM watched_threads"), [])
+        self.assertEqual(
+            self._query("SELECT msg_id, thread_key, thread_id, parent_id, position FROM messages ORDER BY msg_id"),
+            [
+                ("102", "chat:100", "", "101", 92),
+                ("103", "chat:100", "", "102", 93),
+                ("202", "dm:500", "", "201", 15),
+            ],
+        )
+        self.assertFalse(any(m == "thread.PullThreadMessagesByPositionsRequest" for m, _ in api_calls))
+
+    def test_topic_group_root_and_followup_watched_thread(self):
+        self.client.get_chat_info.side_effect = lambda cid: {
+            "name": "话题群", "chatMode": 2, "openChatId": f"oc_{cid}",
+        }
+        self.archive.configure({"enabled": True, "mentions": True, "myReplies": True, "contextBefore": 0})
+
+        # Topic root has threadMessageType=0 and threadPosition=-1.
+        self.assertTrue(self.archive.ingest_message({
+            "id": "301", "chatId": "600", "fromId": "34", "kind": 2, "position": 40,
+            "threadId": "301", "threadMessageType": 0, "threadPosition": -1,
+            "isAtMe": True, "body": "新开一个话题", "createTime": self.now,
+        }))
+        # Follow-up reply in the same topic without @mention has threadMessageType=0 and threadPosition=0.
+        self.assertTrue(self.archive.ingest_message({
+            "id": "302", "chatId": "600", "fromId": "56", "kind": 2, "position": 41,
+            "rootId": "301", "parentId": "301", "threadId": "301", "threadMessageType": 0, "threadPosition": 0,
+            "body": "跟进一条回复", "createTime": self.now + 10,
+        }))
+
+        self.assertEqual(self._query("SELECT chat_id, thread_id FROM watched_threads"), [("600", "301")])
+        self.assertEqual(
+            self._query("SELECT msg_id, thread_key, thread_id, position FROM messages ORDER BY msg_id"),
+            [
+                ("301", "thread:600:301", "301", -1),
+                ("302", "thread:600:301", "301", 0),
+            ],
+        )
+
+    def test_thread_backfill_validates_prunes_missing_and_skips_caught_up(self):
+        self.client.get_chat_info.side_effect = lambda cid: {
+            "name": "话题群" if str(cid) == "600" else "研发群",
+            "chatMode": 2 if str(cid) == "600" else 1,
+            "openChatId": f"oc_{cid}",
+        }
+        self.archive.configure({"enabled": True, "mentions": True, "myReplies": True, "contextBefore": 0})
+
+        # 1. Real group thread with new replies on server (local max_pos=2, server lastMessagePosition=3).
+        self.archive.ingest_message({
+            "id": "50", "chatId": "100", "fromId": "12", "kind": 2,
+            "threadId": "40", "threadMessageType": 2, "threadPosition": 2,
+            "body": "我看一下", "createTime": self.now - 100,
+        })
+        # 2. Topic root with 0 replies on server (should stay watched, not pulled).
+        self.archive.ingest_message({
+            "id": "601", "chatId": "600", "fromId": "12", "kind": 2,
+            "threadId": "601", "threadMessageType": 0, "threadPosition": -1,
+            "body": "发个新话题", "createTime": self.now - 90,
+        })
+        # 3. Caught-up thread (local max_pos=5, server lastMessagePosition=5).
+        self.archive.ingest_message({
+            "id": "705", "chatId": "100", "fromId": "12", "kind": 2,
+            "threadId": "700", "threadMessageType": 2, "threadPosition": 5,
+            "body": "已同步", "createTime": self.now - 80,
+        })
+        # 4. Deleted / non-existent thread injected into watched_threads.
+        conn = sqlite3.connect(str(Path(self.tmp.name) / "archive.db"))
+        try:
+            conn.execute(
+                "INSERT INTO watched_threads(chat_id, thread_id, reason, updated_at, expires_at) VALUES(?,?,?,?,?)",
+                ("100", "999", "mention", self.now - 70, self.now + 3600),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        pulled_threads = []
+
+        def api_side_effect(method, params):
+            if method == "thread.PullThreadsByIDsRequest":
+                return {
+                    "threads": {
+                        "40": {"id": "40", "channelId": "100", "lastMessagePosition": 3, "replyCount": 4},
+                        "601": {"id": "601", "channelId": "600", "lastMessagePosition": -1, "replyCount": 0},
+                        "700": {"id": "700", "channelId": "100", "lastMessagePosition": 5, "replyCount": 6},
+                    }
+                }
+            if method == "thread.PullThreadMessagesByPositionsRequest":
+                pulled_threads.append(params)
+                return {"messages": {
+                    "3": {
+                        "id": "51", "chatId": "100", "fromId": "34", "kind": 2,
+                        "threadId": "40", "threadMessageType": 2, "threadPosition": 3,
+                        "body": "补拉到的回复", "createTime": self.now - 10,
+                    }
+                }}
+            return {"messages": {}}
+
+        self.client.api.side_effect = api_side_effect
+        added = self.archive.run_backfill()
+        self.assertEqual(added, 1)
+        self.assertEqual(len(pulled_threads), 1)
+        self.assertEqual(pulled_threads[0]["threadId"], "40")
+        self.assertEqual(pulled_threads[0]["positions"], [3])
+        self.assertEqual(pulled_threads[0]["direction"], 2)
+        watched = sorted(self._query("SELECT chat_id, thread_id FROM watched_threads"))
+        self.assertEqual(watched, [("100", "40"), ("100", "700"), ("600", "601")])
+
+    def test_thread_backfill_prunes_on_missing_error_but_keeps_on_transient_error(self):
+        self.archive.configure({"enabled": True, "myReplies": True, "contextBefore": 0})
+        self.archive.ingest_message({
+            "id": "50", "chatId": "100", "fromId": "12", "kind": 2,
+            "threadId": "40", "threadMessageType": 2, "threadPosition": 2,
+            "body": "我看一下", "createTime": self.now - 100,
+        })
+
+        # Transient error on PullThreadsByIDsRequest keeps watched_threads intact and skips thread pulls.
+        def transient_err(method, params):
+            if method == "thread.PullThreadsByIDsRequest":
+                raise TimeoutError("network timeout")
+            if method == "thread.PullThreadMessagesByPositionsRequest":
+                self.fail("should not pull thread messages after metadata timeout")
+            return {"messages": {}}
+
+        self.client.api.side_effect = transient_err
+        self.assertEqual(self.archive.run_backfill(), 0)
+        self.assertEqual(self._query("SELECT thread_id FROM watched_threads"), [("40",)])
+
+        # Direct PullThreadMessagesByPositionsRequest missing-thread error prunes watched_threads.
+        def missing_err(method, params):
+            if method == "thread.PullThreadsByIDsRequest":
+                return {"messages": {}}  # Simulate mock/fallback path without metadata map.
+            if method == "thread.PullThreadMessagesByPositionsRequest":
+                raise RuntimeError("biz error: [mysql] failed to find thread / get empty thread")
+            return {"messages": {}}
+
+        self.client.api.side_effect = missing_err
+        self.assertEqual(self.archive.run_backfill(), 0)
+        self.assertEqual(self._query("SELECT thread_id FROM watched_threads"), [])
+
+    def test_migration_cleans_legacy_invalid_watched_threads(self):
+        db_path = Path(self.tmp.name) / "archive.db"
+        self.archive.close()
+        conn = sqlite3.connect(str(db_path))
+        try:
+            conn.executescript(
+                """
+                CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE messages (
+                    msg_id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, chat_name TEXT NOT NULL DEFAULT '',
+                    chat_type TEXT NOT NULL DEFAULT 'group', thread_key TEXT NOT NULL, thread_id TEXT NOT NULL DEFAULT '',
+                    parent_id TEXT NOT NULL DEFAULT '', position INTEGER NOT NULL DEFAULT 0,
+                    sender_id TEXT NOT NULL DEFAULT '', sender_name TEXT NOT NULL DEFAULT '',
+                    from_bot INTEGER NOT NULL DEFAULT 0, is_mine INTEGER NOT NULL DEFAULT 0,
+                    is_at_me INTEGER NOT NULL DEFAULT 0, is_at_all INTEGER NOT NULL DEFAULT 0,
+                    msg_type INTEGER NOT NULL DEFAULT 0, text TEXT NOT NULL DEFAULT '',
+                    links_json TEXT NOT NULL DEFAULT '[]', app_link TEXT NOT NULL DEFAULT '',
+                    trigger_reason TEXT NOT NULL DEFAULT '', is_context_only INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL DEFAULT 0, captured_at INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE threads (
+                    thread_key TEXT PRIMARY KEY, chat_id TEXT NOT NULL, chat_name TEXT NOT NULL DEFAULT '',
+                    chat_type TEXT NOT NULL DEFAULT 'group', thread_id TEXT NOT NULL DEFAULT '',
+                    title TEXT NOT NULL DEFAULT '', triggers TEXT NOT NULL DEFAULT '',
+                    participants_json TEXT NOT NULL DEFAULT '[]', message_count INTEGER NOT NULL DEFAULT 0,
+                    signal_count INTEGER NOT NULL DEFAULT 0, first_msg_at INTEGER NOT NULL DEFAULT 0,
+                    last_msg_at INTEGER NOT NULL DEFAULT 0, last_msg_id TEXT NOT NULL DEFAULT '',
+                    last_signal_at INTEGER NOT NULL DEFAULT 0, last_signal_id TEXT NOT NULL DEFAULT '',
+                    last_sender_id TEXT NOT NULL DEFAULT '', last_sender_name TEXT NOT NULL DEFAULT '',
+                    last_sender_is_me INTEGER NOT NULL DEFAULT 0, last_preview TEXT NOT NULL DEFAULT '',
+                    my_last_reply_at INTEGER NOT NULL DEFAULT 0, other_last_msg_at INTEGER NOT NULL DEFAULT 0,
+                    app_link TEXT NOT NULL DEFAULT '', updated_seq INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE watched_threads (
+                    chat_id TEXT NOT NULL, thread_id TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '',
+                    updated_at INTEGER NOT NULL DEFAULT 0, expires_at INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (chat_id, thread_id)
+                );
+                CREATE TABLE sent_messages (msg_id TEXT PRIMARY KEY, created_at INTEGER NOT NULL DEFAULT 0);
+                """
+            )
+            exp = self.now + 3600
+            # Legacy DM fake thread watch -> must be deleted.
+            conn.execute("INSERT INTO threads(thread_key, chat_id, chat_type, thread_id) VALUES('thread:1:11', '1', 'dm', '11')")
+            conn.execute("INSERT INTO messages(msg_id, chat_id, chat_type, thread_key, thread_id, position) VALUES('12', '1', 'dm', 'thread:1:11', '11', 0)")
+            conn.execute("INSERT INTO watched_threads VALUES('1', '11', 'my_reply', ?, ?)", (self.now, exp))
+            # Legacy normal-group quote-reply fake watch (max pos=0) -> must be deleted.
+            conn.execute("INSERT INTO threads(thread_key, chat_id, chat_type, thread_id) VALUES('thread:2:21', '2', 'group', '21')")
+            conn.execute("INSERT INTO messages(msg_id, chat_id, chat_type, thread_key, thread_id, position) VALUES('22', '2', 'group', 'thread:2:21', '21', 0)")
+            conn.execute("INSERT INTO watched_threads VALUES('2', '21', 'mention', ?, ?)", (self.now, exp))
+            # Valid normal-group real thread watch (max pos > 0) -> must be kept.
+            conn.execute("INSERT INTO threads(thread_key, chat_id, chat_type, thread_id) VALUES('thread:2:31', '2', 'group', '31')")
+            conn.execute("INSERT INTO messages(msg_id, chat_id, chat_type, thread_key, thread_id, position) VALUES('32', '2', 'group', 'thread:2:31', '31', 4)")
+            conn.execute("INSERT INTO watched_threads VALUES('2', '31', 'mention', ?, ?)", (self.now, exp))
+            # Valid topic-group thread watch (max pos = -1) -> must be kept.
+            conn.execute("INSERT INTO threads(thread_key, chat_id, chat_type, thread_id) VALUES('thread:3:41', '3', 'topic', '41')")
+            conn.execute("INSERT INTO messages(msg_id, chat_id, chat_type, thread_key, thread_id, position) VALUES('41', '3', 'topic', 'thread:3:41', '41', -1)")
+            conn.execute("INSERT INTO watched_threads VALUES('3', '41', 'mention', ?, ?)", (self.now, exp))
+            conn.commit()
+        finally:
+            conn.close()
+
+        reopened = MessageArchive(
+            self.tmp.name, self.client, owner="12", decoders=FakeDecoder,
+            region="feishu", clock=lambda: self.now, start_worker=False,
+        )
+        self.addCleanup(reopened.close)
+        reopened.configure({"enabled": True, "contextBefore": 0})
+        remaining = sorted(self._query("SELECT chat_id, thread_id FROM watched_threads"))
+        self.assertEqual(remaining, [("2", "31"), ("3", "41")])
+
+    def test_backfill_cooldown_persists_across_restarts(self):
+        self.archive.configure({"enabled": True, "directMessages": True, "contextBefore": 0})
+        self.archive.ingest_message({
+            "id": "70", "chatId": "500", "fromId": "34", "kind": 1, "position": 5,
+            "body": "在线消息", "createTime": self.now - 100,
+        })
+        self.client.api.reset_mock()
+
+        self.archive.run_backfill(min_interval=120)
+        first_calls = self.client.api.call_count
+        self.assertGreater(first_calls, 0)
+
+        # Simulate process restart 15 seconds later: backfill is throttled via persisted last_backfill_at.
+        self.archive.close()
+        self.now += 15
+        restarted = MessageArchive(
+            self.tmp.name, self.client, owner="12", decoders=FakeDecoder,
+            region="feishu", clock=lambda: self.now, start_worker=False,
+        )
+        self.addCleanup(restarted.close)
+        self.client.api.reset_mock()
+        self.assertEqual(restarted.run_backfill(min_interval=120), 0)
+        self.assertEqual(self.client.api.call_count, 0)
+
+        # Once cooldown passes, backfill runs again.
+        self.now += 120
+        restarted.run_backfill(min_interval=120)
+        self.assertGreater(self.client.api.call_count, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
